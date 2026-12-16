@@ -208,13 +208,32 @@ pub fn end_own_raise(did: &str) {
 }
 
 /// Whether `public_key` (a `KeyRecord::public_key`) is material refused for
-/// any of this VTA's DIDs: refused while a rotation is pending, or retired
-/// from its live secrets for good ([`own_secret_retired`]).
+/// any of this VTA's DIDs: refused while a rotation is pending, retired from
+/// its live secrets for good, or withdrawn by a failed switch until a switch
+/// installs it again ([`own_secret_retired`]) — so a load from the key store
+/// refuses it as every other door does (#3342 re-review, L-J).
 pub fn own_material_refused(public_key: &str) -> bool {
-    refusals().values().any(|r| r.material.contains(public_key))
-        || retired_own()
-            .iter()
-            .any(|m| m.multibase.as_deref() == Some(public_key))
+    // One lock at a time: the sets are taken in other orders elsewhere.
+    let pending = refusals().values().any(|r| r.material.contains(public_key));
+    let named = |m: &RetiredMaterial| m.multibase.as_deref() == Some(public_key);
+    pending
+        || retired_own().iter().any(named)
+        || (ADMITTING_WITHDRAWN.try_with(|_| ()).is_err() && withdrawn_own().iter().any(named))
+}
+
+tokio::task_local! {
+    /// Set only around the loads of a switch to the keys the document lists
+    /// (`own_key_switch::load_own_live_keys`): the one reader that may load
+    /// withdrawn material, because installing it is what re-admits it. Retired
+    /// material stays refused inside it.
+    static ADMITTING_WITHDRAWN: ();
+}
+
+/// Run `load` — a switch's load of the keys its document lists — where the
+/// key store's door does not refuse material a failed switch withdrew
+/// ([`WITHDRAWN_OWN_SECRETS`]). Material retired for good is still refused.
+pub async fn admitting_withdrawn<F: std::future::Future>(load: F) -> F::Output {
+    ADMITTING_WITHDRAWN.scope((), load).await
 }
 
 /// One own secret taken out of the live holders for good
@@ -229,6 +248,15 @@ struct RetiredMaterial {
     /// Its public key multibase, where the key type has one: how a key record
     /// names the same material (`KeyRecord::public_key`).
     multibase: Option<String>,
+}
+
+impl RetiredMaterial {
+    /// Whether `other` is the same key material, whatever identity or id it
+    /// was held under.
+    fn same_key(&self, other: &RetiredMaterial) -> bool {
+        self.public == other.public
+            || (self.multibase.is_some() && self.multibase == other.multibase)
+    }
 }
 
 /// The material of every own secret this process took out of its live
@@ -370,11 +398,14 @@ pub fn any_own_records_refused() -> bool {
     refusals().values().any(|r| r.records.is_some())
 }
 
-/// Whether the store's door has anything to refuse.
+/// Whether the store's door has anything to refuse: material refused while a
+/// rotation is pending, records refused by name, or own material retired or
+/// withdrawn from the live holders.
 pub fn any_own_store_refusal() -> bool {
-    refusals()
+    let pending = refusals()
         .values()
-        .any(|r| !r.material.is_empty() || r.records.is_some())
+        .any(|r| !r.material.is_empty() || r.records.is_some());
+    pending || !retired_own().is_empty() || !withdrawn_own().is_empty()
 }
 
 /// Record that the host refused the keys held for `did`, whose material is
@@ -1403,10 +1434,15 @@ pub async fn switch_own_keys(
     live.store(next.ids.clone());
     // What a failed switch withdrew and this one installs is in force again,
     // under the id the document lists.
+    // By material — its public key, however a copy names it — not by the
+    // id it was held under: the switch installs it under the id the document
+    // lists now, and the key store's door refuses withdrawn material by its
+    // multibase alone (#3342 re-review, L-J).
     {
         let mut withdrawn = withdrawn_own();
         for secret in &next.secrets {
-            withdrawn.remove(&retired_material_of(secret));
+            let installed = retired_material_of(secret);
+            withdrawn.retain(|m| !m.same_key(&installed));
         }
     }
     // 3.

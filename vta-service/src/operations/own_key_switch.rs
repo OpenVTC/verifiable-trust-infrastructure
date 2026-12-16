@@ -282,19 +282,21 @@ pub async fn switch_to_own_document(
     {
         return Ok(None);
     }
-    let refused = match load_own_live_keys(vta_did, stores, channel).await {
-        Ok(next) => match own_identity::switch_own_keys(holders, next).await {
-            Ok(switched) => {
-                clear_owed(vta_did);
-                if let Some(material) = &listed_material {
-                    own_identity::retire_withdrawn_unlisted(vta_did, material);
+    let refused =
+        match own_identity::admitting_withdrawn(load_own_live_keys(vta_did, stores, channel)).await
+        {
+            Ok(next) => match own_identity::switch_own_keys(holders, next).await {
+                Ok(switched) => {
+                    clear_owed(vta_did);
+                    if let Some(material) = &listed_material {
+                        own_identity::retire_withdrawn_unlisted(vta_did, material);
+                    }
+                    return Ok(Some(switched));
                 }
-                return Ok(Some(switched));
-            }
-            Err(e) => e.to_string(),
-        },
-        Err(e) => e,
-    };
+                Err(e) => e.to_string(),
+            },
+            Err(e) => e,
+        };
     let still_listed: BTreeSet<String> = std::iter::once(&listed.authentication)
         .chain(listed.key_agreement.as_ref())
         .chain(&ml_kem)

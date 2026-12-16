@@ -1370,7 +1370,10 @@ pub async fn require_key_in_force(
 /// id is the held key until the completion promotes its successor there, and
 /// the successor must load for the completion to install it. Every load from
 /// the key store passes here — the issuer and VC-issuance signers, the
-/// sealed-transfer producer key — so a retired own key signs nothing from it.
+/// sealed-transfer producer key — so a retired own key signs nothing from it,
+/// and neither does material a failed switch withdrew, until a switch
+/// installs it again (`own_identity::admitting_withdrawn` scopes that one
+/// load; #3342 re-review, L-J).
 ///
 /// After a boot that could not read its staged rotations, which material is
 /// held is not known, so the records the boot names are refused until the

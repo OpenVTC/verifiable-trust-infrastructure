@@ -2682,6 +2682,28 @@ mod own_identity {
         assert!(own::own_secret_retired(&old_ml_kem));
         assert!(!own::own_secret_retired_for_good(&old_ml_kem));
         assert!(own::own_material_withdrawn(&did));
+        let carried = doc["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|vm| vm["publicKeyMultibase"] == old_ml_kem.get_public_keymultibase().unwrap())
+            .map(|vm| auth_id(&did, &json!({ "authentication": [vm["id"]] })))
+            .expect("the ML-KEM-1024 key is carried");
+        // #3342 re-review, L-J: the key store's door refuses withdrawn
+        // material too, though its record under the new id is active.
+        let in_force = || {
+            crate::operations::key_custody::require_key_in_force(
+                &h.state.keys_ks,
+                &h.state.audit_sink,
+                "t",
+                &carried,
+                "t",
+            )
+        };
+        assert!(
+            in_force().await.is_err(),
+            "a key-store load of withdrawn own material is refused"
+        );
 
         // The retry, as `retry_owed_switch` runs it.
         crate::operations::own_key_switch::switch_to_own_document(
@@ -2694,13 +2716,9 @@ mod own_identity {
         .expect("the retry switches");
         assert!(!crate::operations::own_key_switch::switch_owed(&did));
         assert_eq!(reply_signer(&h).await, auth_id(&did, &doc));
-        let carried = doc["verificationMethod"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|vm| vm["publicKeyMultibase"] == old_ml_kem.get_public_keymultibase().unwrap())
-            .map(|vm| auth_id(&did, &json!({ "authentication": [vm["id"]] })))
-            .expect("the ML-KEM-1024 key is carried");
+        in_force()
+            .await
+            .expect("the switch re-admits the carried key at the key store");
         let held = shared
             .get_secret(&carried)
             .await

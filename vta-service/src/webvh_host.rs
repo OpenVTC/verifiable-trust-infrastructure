@@ -954,8 +954,12 @@ pub async fn fetch_public_log(url: &str) -> Result<Option<String>, AppError> {
             "the hosting service names a log URL this VTA will not fetch: {e}"
         ))
     })?;
+    // A cache between this VTA and the host must not answer for it: the read
+    // decides what the host serves now (#3342 re-review, L-K).
     let mut answer = vta_sdk::http::foreign_fetch_client_for(policy)
         .get(url)
+        .header(reqwest::header::CACHE_CONTROL, "no-cache")
+        .header(reqwest::header::PRAGMA, "no-cache")
         .timeout(SERVED_LOG_TIMEOUT)
         .send()
         .await
