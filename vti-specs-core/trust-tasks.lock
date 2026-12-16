@@ -636,13 +636,13 @@ digest = "sha256:5332130d91588f6faf8f17f6d7589290db754f4095894538e9c0e395e95cafb
 slug = "device/list"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/device/list/0.3"
-digest = "sha256:601ee8f0fa38559cdeac89cbdecf7fd3bb51573bd24b1a085fa118bcf05dfe69"
+digest = "sha256:271104ac4e01dee52162670a3e8af07fca3f769bfa637400d0e2a0d43dfd6597"
 
 [[task]]
 slug = "device/register"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/device/register/0.2"
-digest = "sha256:d4b414255a250d59ea2605f4aa4f811fcfee0cd271b27ff60ce897224eec533f"
+digest = "sha256:e2e6b51db2ef270d3079b51814e4151e81a27f94e7ed43ccb667d632f750e3f3"
 
 [[task]]
 slug = "device/set-wake"
@@ -1537,6 +1537,12 @@ slug = "keys/sign-document"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/keys/sign-document/0.5"
 digest = "sha256:e9ff4f15c1c431d6ec2977c7ae60b9291c2dd6f41d361c8b9ee469b411154429"
+
+[[task]]
+slug = "keys/sign-http-message"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/keys/sign-http-message/0.1"
+digest = "sha256:368daffc5e2f385cc20ab6b6c0d66bac333dac10977a354a37b0a4f8e662f0fd"
 
 [[task]]
 slug = "keys/sign-jws"

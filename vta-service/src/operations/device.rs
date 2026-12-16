@@ -1806,20 +1806,17 @@ mod tests {
             "pcsVoter",
             "pcsTrustee",
             "credentialPresent",
+            "signHttpMessage",
+            // Registered by `device/_shared` (trust-tasks-tf #1571) alongside
+            // `signHttpMessage` (#1574); before, it was carried under `ext`.
+            "signAttestation",
         ] {
             assert!(
                 p.contains(&cap.to_string()),
                 "{cap} must be published: {p:?}"
             );
         }
-        // `signAttestation` (Appendix C.2, VTI-VTA-009) is implied by the
-        // administrator role but not yet registered by `device/_shared`, so it
-        // is carried under `ext` rather than dropped.
-        assert_eq!(
-            l,
-            vec!["signAttestation".to_string()],
-            "only unregistered ones go in ext"
-        );
+        assert!(l.is_empty(), "only unregistered ones go in ext: {l:?}");
     }
 
     /// An entry whose stored list is only an additive grant holds its whole role

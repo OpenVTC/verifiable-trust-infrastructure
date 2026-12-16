@@ -799,6 +799,15 @@ When adding a flow, add it here and a line to the root index.
   A retirement or revocation that removes its last ML-KEM key drops that
   `accept` entry in the same entry (`vta_key_roles::render::drop_pq_hybrid_accept`,
   CONVENTIONS 0.4 §14 item 8).
+- **HTTP message signatures** (`keys/sign-http-message/0.1`): an RFC 9421
+  signature from an Ed25519 or P-256 key; any other key is
+  `keyTypeUnsupported`. The VTA checks every covered component, requires
+  `@authority` or `@target-uri` (`originNotCovered`), writes `created`,
+  `expires`, `alg` and `keyid` itself and builds the base with
+  `vta_signing::http_sig`, signed as `ProtocolDefined`. Never accept a
+  caller-built base or a caller-chosen `alg` or `created`: either makes the
+  narrow grant a general oracle. Gated on `sign-http-message` **only**. The
+  audit row names components, never their values.
 - **Delegated identities**: `keys/derive-and-sign*` signs as a path without a
   key record. Super-admin only, confined to `m/26'/9'`, audited with a digest
   of what was signed.

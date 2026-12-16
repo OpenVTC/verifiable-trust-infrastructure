@@ -138,6 +138,7 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     ("keys/sign-jws", Risk::Sensitive),
     ("keys/sign-csr", Risk::Sensitive),
     ("keys/sign-document", Risk::Sensitive),
+    ("keys/sign-http-message", Risk::Sensitive),
     ("keys/derive-and-sign", Risk::Sensitive),
     ("keys/derive-and-sign-document", Risk::Sensitive),
     ("keys/import", Risk::Sensitive),

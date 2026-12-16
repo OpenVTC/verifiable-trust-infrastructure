@@ -770,6 +770,24 @@ fn protocol_sign_refusal(
             format!("the signer DID does not list the key under {purpose}"),
             Some(serde_json::json!({ "proofPurpose": purpose })),
         ),
+        R::Format(F::ComponentInvalid { index, reason }) => super::helpers::reject_with_code(
+            doc,
+            declared_code(
+                codes
+                    .http_message
+                    .map_or(codes.invalid_argument, |h| h.component_invalid),
+            ),
+            format!("covered component {index}: {reason}"),
+            Some(serde_json::json!({ "index": index })),
+        ),
+        R::Format(F::OriginNotCovered) => reject_declared(
+            doc,
+            codes
+                .http_message
+                .map_or(codes.invalid_argument, |h| h.origin_not_covered),
+            "no covered component is @authority or @target-uri, so the signature would name no origin"
+                .to_string(),
+        ),
         // A key bound to a role this task may not use (VTI-VTA-009,
         // VTI-KEY-113): `keys/sign-document` names "bound to a protocol other
         // than" this one as `failedPrecondition`, and the other signing tasks
@@ -811,6 +829,14 @@ struct ProtocolSignCodes {
     payload_invalid: Option<trust_tasks_rs::DeclaredErrorCode>,
     subject_invalid: Option<trust_tasks_rs::DeclaredErrorCode>,
     document: Option<DocumentSignCodes>,
+    http_message: Option<HttpMessageSignCodes>,
+}
+
+/// The codes only `keys/sign-http-message` declares.
+#[derive(Clone, Copy)]
+struct HttpMessageSignCodes {
+    component_invalid: trust_tasks_rs::DeclaredErrorCode,
+    origin_not_covered: trust_tasks_rs::DeclaredErrorCode,
 }
 
 fn declared_code(code: trust_tasks_rs::DeclaredErrorCode) -> trust_tasks_rs::TrustTaskCode {
@@ -915,6 +941,122 @@ pub(super) async fn handle_sign_jws(
                 payload_invalid: Some(error_codes::PAYLOAD_INVALID),
                 subject_invalid: None,
                 document: None,
+                http_message: None,
+            },
+        ),
+    }
+}
+
+/// Handler for `keys/sign-http-message/0.1` — an RFC 9421 HTTP message
+/// signature from a key that never leaves the VTA. Parsed into the generated
+/// payload, answered with the generated response; every declared refusal is
+/// rendered with its code.
+pub(super) async fn handle_sign_http_message(
+    state: &AppState,
+    auth: &AuthClaims,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use vta_sdk::protocols::key_management::sign_http_message::{
+        SignHttpMessageAlgorithm, SignHttpMessageResponse, component, error_codes, message_type,
+    };
+
+    if let Err(e) = auth.require_write() {
+        return app_error_to_reject(&doc, e);
+    }
+    let req: vta_sdk::specs::keys::sign_http_message::v0_1::Payload = match parse_payload(&doc) {
+        Ok(r) => r,
+        Err(resp) => return resp,
+    };
+    let named = match key_names::resolve(state, auth, &doc).await {
+        Ok(n) => n,
+        Err(resp) => return resp,
+    };
+    let Some(kind) = message_type(req.message_type) else {
+        return reject_declared(
+            &doc,
+            error_codes::INVALID_ARGUMENT,
+            format!("unsupported messageType {}", req.message_type),
+        );
+    };
+    let components: Vec<_> = req.components.iter().map(component).collect();
+    let request = operations::keys::HttpMessageRequest {
+        named_key_id: named.wire.as_str(),
+        message_type: kind,
+        components: &components,
+        lifetime_secs: req.lifetime.get(),
+        label: req.label.as_str(),
+        keyid: req.keyid.as_ref().map(|k| k.as_str()),
+        nonce: req.nonce.as_ref().map(|n| n.as_str()),
+        tag: req.tag.as_ref().map(|t| t.as_str()),
+    };
+    let signed = operations::keys::sign_http_message(
+        &state.keys_ks,
+        &state.imported_ks,
+        &state.internal_ks,
+        &state.contexts_ks,
+        &state.acl_ks,
+        &state.key_engine,
+        &state.audit_sink,
+        auth,
+        &named.storage,
+        &request,
+        TRANSPORT_TRUST_TASK,
+    )
+    .await;
+    match signed {
+        Ok(signed) => {
+            let response = (|| {
+                let instant = |secs: u64| {
+                    affinidi_time::Rfc3339Timestamp::from_system_time_secs(
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+                    )
+                    .map_err(|e| e.to_string())
+                };
+                SignHttpMessageResponse::try_from(
+                    SignHttpMessageResponse::builder()
+                        .key_id(named.wire.as_str())
+                        .algorithm(
+                            signed
+                                .algorithm
+                                .parse::<SignHttpMessageAlgorithm>()
+                                .map_err(|e| e.to_string())?,
+                        )
+                        .label(req.label.as_str())
+                        .signature_input(signed.signed.signature_input)
+                        .signature(signed.signed.signature)
+                        .signature_base(signed.signed.signature_base)
+                        .created_at(instant(signed.created)?)
+                        .expires_at(instant(signed.expires)?),
+                )
+                .map_err(|e| e.to_string())
+            })();
+            match response {
+                Ok(r) => success_response(&doc, r),
+                Err(e) => reject_with(
+                    &doc,
+                    RejectReason::InternalError {
+                        reason: format!("keys/sign-http-message response: {e}"),
+                    },
+                ),
+            }
+        }
+        Err(refusal) => protocol_sign_refusal(
+            &doc,
+            &named,
+            refusal,
+            ProtocolSignCodes {
+                not_found: error_codes::NOT_FOUND,
+                invalid_argument: error_codes::INVALID_ARGUMENT,
+                failed_precondition: error_codes::FAILED_PRECONDITION,
+                key_type_unsupported: error_codes::KEY_TYPE_UNSUPPORTED,
+                header_member_forbidden: None,
+                payload_invalid: None,
+                subject_invalid: None,
+                document: None,
+                http_message: Some(HttpMessageSignCodes {
+                    component_invalid: error_codes::COMPONENT_INVALID,
+                    origin_not_covered: error_codes::ORIGIN_NOT_COVERED,
+                }),
             },
         ),
     }
@@ -991,6 +1133,7 @@ pub(super) async fn handle_sign_csr(
                 payload_invalid: None,
                 subject_invalid: Some(error_codes::SUBJECT_INVALID),
                 document: None,
+                http_message: None,
             },
         ),
     }
@@ -1135,6 +1278,7 @@ pub(super) async fn handle_sign_document(
                     issuer_mismatch: error_codes::ISSUER_MISMATCH,
                     purpose_not_authorized: error_codes::PURPOSE_NOT_AUTHORIZED,
                 }),
+                http_message: None,
             },
         ),
     }

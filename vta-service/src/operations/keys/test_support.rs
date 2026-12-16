@@ -523,3 +523,49 @@ pub(super) fn x5c_for(record: &KeyRecord) -> String {
         .unwrap();
     base64::engine::general_purpose::STANDARD.encode(leaf.der())
 }
+
+// ── keys/sign-http-message ─────────────────────────────────────────
+
+/// A request for `@method`, `@authority`, `@path` and `x-secret` (a value the
+/// audit row must never carry) of a POST to `example.com/foo`.
+pub(super) fn http_request_components() -> Vec<vta_signing::http_sig::Component> {
+    use vta_signing::http_sig::Component;
+    vec![
+        Component::new("@method", "POST"),
+        Component::new("@authority", "example.com"),
+        Component::new("@path", "/foo"),
+        Component::new("x-secret", "do-not-audit-me"),
+    ]
+}
+
+pub(super) async fn http_message(
+    h: &TestHarness,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    components: &[vta_signing::http_sig::Component],
+) -> Result<SignedHttpMessage, ProtocolSignRefusal> {
+    sign_http_message(
+        &h.keys_ks,
+        &h.imported_ks,
+        &h.internal_ks,
+        &h.contexts_ks,
+        &h.acl_ks,
+        &h.engine,
+        audit,
+        auth,
+        key_id,
+        &HttpMessageRequest {
+            named_key_id: key_id,
+            message_type: vta_signing::http_sig::MessageType::Request,
+            components,
+            lifetime_secs: 300,
+            label: "sig1",
+            keyid: None,
+            nonce: None,
+            tag: Some("web-bot-auth"),
+        },
+        "test",
+    )
+    .await
+}

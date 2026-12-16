@@ -20,6 +20,9 @@
 //!   `proofValue` base by the suite; and Data Integrity proof sets
 //!   (VTI-KEY-103), one `assertionMethod` proof per key.
 //! - [`sshsig`]: the statement `keys/sign-sshsig/0.1` signs.
+//! - [`http_sig`]: the RFC 9421 signature base of
+//!   `keys/sign-http-message/0.1`, its checks of every covered component, the
+//!   `Signature-Input` and `Signature` members, and verification.
 //! - [`did_methods`]: which key may sign as which DID.
 //! - [`FormatRefusal`]: why a request cannot be turned into bytes to sign, each
 //!   a code the specification declares.
@@ -41,6 +44,7 @@ pub mod di;
 pub mod did_methods;
 mod error;
 pub mod framing;
+pub mod http_sig;
 pub mod jws;
 mod key;
 mod ml_dsa;

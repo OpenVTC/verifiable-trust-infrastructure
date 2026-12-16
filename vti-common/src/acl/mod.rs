@@ -210,6 +210,17 @@ pub enum Capability {
     ///
     /// Derived by every role that derives `Sign`.
     SignDocument,
+    /// HTTP message signing — `keys/sign-http-message/0.1`: an RFC 9421
+    /// signature over an HTTP request or response (an agent identifying itself
+    /// to a site, a webhook, a client authenticating to an API by key) from a
+    /// key that never leaves the VTA. Registered upstream as `signHttpMessage`.
+    /// The VTA checks every covered component and builds the signature base
+    /// itself, so a holder obtains an HTTP message signature that names its
+    /// origin, and nothing else; `sign` is not accepted in its place, for the
+    /// reason given on [`Capability::SignJws`].
+    ///
+    /// Derived by every role that derives `Sign`.
+    SignHttpMessage,
     /// Mutating the **archival lifecycle** of a stored credential — the
     /// `vault/credentials/{archive,unarchive,delete,restore,purge}/0.1`
     /// tasks. Distinct from `VaultWrite` (which gates `vault/credentials/
@@ -593,12 +604,13 @@ pub fn capabilities_beyond_role(role: &Role, requested: &[Capability]) -> Vec<Ca
 /// every narrow signing grant. An agent provisioned for a person is granted none
 /// of them ([`without_persona_signing`]): its keys are its own, and a delegate
 /// must not sign as the person whose personas its scope reaches.
-pub const PERSONA_SIGNING_CAPABILITIES: [Capability; 7] = [
+pub const PERSONA_SIGNING_CAPABILITIES: [Capability; 8] = [
     Capability::Sign,
     Capability::SignSshsig,
     Capability::SignJws,
     Capability::SignCsr,
     Capability::SignDocument,
+    Capability::SignHttpMessage,
     Capability::SignTrustTask,
     // An agent's administrator entry signs no identity's attestation artefacts
     // either: the seal of an identity in its scope is not its to use.
@@ -651,6 +663,7 @@ pub fn derived_capabilities_for_role(role: &Role) -> Vec<Capability> {
             Capability::SignJws,
             Capability::SignCsr,
             Capability::SignDocument,
+            Capability::SignHttpMessage,
             Capability::SignTrustTask,
             Capability::KeyMint,
             Capability::KeyExport,
@@ -685,6 +698,7 @@ pub fn derived_capabilities_for_role(role: &Role) -> Vec<Capability> {
             Capability::SignJws,
             Capability::SignCsr,
             Capability::SignDocument,
+            Capability::SignHttpMessage,
             Capability::SignTrustTask,
             Capability::KeyMint,
             Capability::ExternalAuthUse,
@@ -724,6 +738,7 @@ pub fn derived_capabilities_for_role(role: &Role) -> Vec<Capability> {
             Capability::SignJws,
             Capability::SignCsr,
             Capability::SignDocument,
+            Capability::SignHttpMessage,
             Capability::SignTrustTask,
             Capability::MemoryRead,
             Capability::MemoryWrite,
@@ -2474,6 +2489,7 @@ mod tests {
                     "sign-jws",
                     "sign-csr",
                     "sign-document",
+                    "sign-http-message",
                     "sign-trust-task",
                     "key-mint",
                     "key-export",
@@ -2509,6 +2525,7 @@ mod tests {
                     "sign-jws",
                     "sign-csr",
                     "sign-document",
+                    "sign-http-message",
                     "sign-trust-task",
                     "key-mint",
                     "external-auth-use",
@@ -2531,6 +2548,7 @@ mod tests {
                     "sign-jws",
                     "sign-csr",
                     "sign-document",
+                    "sign-http-message",
                     "sign-trust-task",
                     "memory-read",
                     "memory-write",
@@ -2974,7 +2992,7 @@ mod tests {
         assert!(!entry_has_capability(&entry, Capability::VaultRead));
     }
 
-    /// `sign-jws`, `sign-csr` and `sign-document` follow `sign` through the
+    /// `sign-jws`, `sign-csr`, `sign-document` and `sign-http-message` follow `sign` through the
     /// roles, and a holder narrowed to one holds neither the general oracle
     /// nor another's, on the wire under their registered names.
     #[test]
@@ -2990,6 +3008,7 @@ mod tests {
                 Capability::SignJws,
                 Capability::SignCsr,
                 Capability::SignDocument,
+                Capability::SignHttpMessage,
             ] {
                 assert_eq!(
                     role_has_capability(&role, Capability::Sign),
@@ -3018,6 +3037,14 @@ mod tests {
         assert_eq!(
             serde_json::to_value(Capability::SignCsr).unwrap(),
             "sign-csr"
+        );
+        entry.capabilities = vec![Capability::SignHttpMessage];
+        assert!(entry_has_capability(&entry, Capability::SignHttpMessage));
+        assert!(!entry_has_capability(&entry, Capability::Sign));
+        assert!(!entry_has_capability(&entry, Capability::SignJws));
+        assert_eq!(
+            serde_json::to_value(Capability::SignHttpMessage).unwrap(),
+            "sign-http-message"
         );
     }
 

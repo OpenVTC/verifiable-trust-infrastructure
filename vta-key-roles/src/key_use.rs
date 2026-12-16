@@ -34,7 +34,8 @@ use crate::role_keys::RoleBinding;
 pub enum KeyUse<'a> {
     /// A signature a caller drives: the generic oracle (`keys/sign`) and the
     /// formats built around a caller's request (`keys/sign-jws`,
-    /// `keys/sign-csr`, `keys/sign-sshsig`, `keys/sign-document`), a holder's
+    /// `keys/sign-csr`, `keys/sign-sshsig`, `keys/sign-document`,
+    /// `keys/sign-http-message`), a holder's
     /// presentation, a room's credential. None of these parses its input as an
     /// attestation artefact of the key's identity, so none may use an
     /// `attestation` key (VTI-VTA-009), and none is a history entry.

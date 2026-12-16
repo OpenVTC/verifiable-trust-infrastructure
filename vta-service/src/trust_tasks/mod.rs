@@ -3354,6 +3354,9 @@ dispatch_table! {
     // The same task under owner namespaces (VTI-B084).
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_CSR_0_2 => keys::handle_sign_csr
         [ None None true ],
+    // An RFC 9421 HTTP message signature, the base built by the VTA.
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_HTTP_MESSAGE_0_1 => keys::handle_sign_http_message
+        [ None None true ],
     // sideEffects none, discloses none, actsAsSubject — the proof is the
     // signer DID's own assertion.
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1 => keys::handle_sign_document

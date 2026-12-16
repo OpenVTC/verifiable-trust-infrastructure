@@ -782,6 +782,160 @@ pub async fn sign_jws(
     ))
 }
 
+/// What a `keys/sign-http-message/0.1` request asks to be signed, past the
+/// key: the message, its covered components and the parameters the producer
+/// may choose.
+#[derive(Debug, Clone)]
+pub struct HttpMessageRequest<'a> {
+    /// The key as the request named it, for the default `keyid`.
+    pub named_key_id: &'a str,
+    pub message_type: vta_signing::http_sig::MessageType,
+    pub components: &'a [vta_signing::http_sig::Component],
+    pub lifetime_secs: u64,
+    pub label: &'a str,
+    /// The request's `keyid`; absent, the key's DID URL.
+    pub keyid: Option<&'a str>,
+    pub nonce: Option<&'a str>,
+    pub tag: Option<&'a str>,
+}
+
+/// A `keys/sign-http-message/0.1` signature: the two members, the base, the
+/// algorithm's registry name and the times written into it.
+#[derive(Debug, Clone)]
+pub struct SignedHttpMessage {
+    pub signed: vta_signing::http_sig::SignedHttpMessage,
+    pub algorithm: &'static str,
+    pub created: u64,
+    pub expires: u64,
+}
+
+/// The `keyid` the custodian writes when the request names none: the key's DID
+/// URL — the name the request used when that is a DID URL, else the `did:key`
+/// DID URL of the key's public half (`keys/sign-http-message/0.1`, *Signature
+/// parameters*).
+fn default_keyid(named_key_id: &str, public: &vta_signing::PublicKey) -> String {
+    if named_key_id.starts_with("did:") && named_key_id.contains('#') {
+        named_key_id.to_string()
+    } else {
+        public.to_did_key_vm()
+    }
+}
+
+/// `keys/sign-http-message/0.1`: an RFC 9421 HTTP message signature from a key
+/// that never leaves the VTA.
+///
+/// The VTA checks every covered component, requires the origin to be covered,
+/// writes `created` from its own clock and `expires`, `alg` and `keyid` itself,
+/// and builds the signature base (`vta_signing::http_sig`) — signed as
+/// [`SigningDomain::ProtocolDefined`], since a signature base is its own domain
+/// separation (VTI-VTA-004: the VTA parses and constrains what it signs). Gated
+/// on `sign-http-message` alone, for the reason [`ensure_may_protocol_sign`]
+/// gives. Scope, the context's signing policy and its daily quota apply through
+/// the same chokepoint as `keys/sign`. The audit row records the algorithm,
+/// the covered component names, the origin, the tag, `created` and the SHA-256
+/// of the base — never another component value, which may be a credential
+/// (VTI-VTA-006).
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_http_message(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    internal_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    key_id: &str,
+    request: &HttpMessageRequest<'_>,
+    channel: &str,
+) -> Result<SignedHttpMessage, ProtocolSignRefusal> {
+    use sha2::{Digest, Sha256};
+    use vta_signing::http_sig;
+    ensure_may_protocol_sign(
+        acl_ks,
+        auth,
+        "keys/sign-http-message",
+        Capability::SignHttpMessage,
+        "sign-http-message",
+    )
+    .await?;
+    let (record, algorithm, _) =
+        protocol_signing_key(keys_ks, auth, key_id, KeysVocabulary::Shared0_3).await?;
+    // The HTTP Signature Algorithms registry names Ed25519 and P-256 of the
+    // keys this VTA holds; an ML-DSA key has no algorithm to sign as.
+    let core = algorithm.core();
+    let Some(alg) = http_sig::algorithm_name(core) else {
+        return Err(ProtocolSignRefusal::KeyTypeUnsupported(record.key_type));
+    };
+    let public = vta_signing::PublicKey::from_did_key(&format!("did:key:{}", record.public_key))
+        .map_err(|e| AppError::Internal(format!("key {key_id}'s public key: {e}")))?;
+    let keyid = match request.keyid {
+        Some(k) => k.to_string(),
+        None => default_keyid(request.named_key_id, &public),
+    };
+    let created = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let mut params = http_sig::SignatureParams::new(created, request.lifetime_secs, keyid)
+        .with_label(request.label);
+    if let Some(nonce) = request.nonce {
+        params = params.with_nonce(nonce);
+    }
+    if let Some(tag) = request.tag {
+        params = params.with_tag(tag);
+    }
+    let base =
+        http_sig::prepare_http_message(core, request.message_type, request.components, &params)?;
+
+    // The origin the signature names: `@authority`, or the authority of
+    // `@target-uri` — what the audit line answers "where was this meant for"
+    // with, without a header value.
+    let origin = request
+        .components
+        .iter()
+        .find_map(|c| match c.name.as_str() {
+            "@authority" => Some(c.value.as_str()),
+            "@target-uri" => c
+                .value
+                .split_once("://")
+                .and_then(|(_, rest)| rest.split(['/', '?', '#']).next()),
+            _ => None,
+        })
+        .unwrap_or("-");
+    let names: Vec<&str> = request.components.iter().map(|c| c.name.as_str()).collect();
+    let detail = format!(
+        "alg={alg} origin={origin} components={} tag={} created={created} sha256={}",
+        names.join(","),
+        request.tag.unwrap_or("-"),
+        hex::encode(Sha256::digest(base.bytes()))
+    );
+    let signature = sign_payload_bytes(
+        keys_ks,
+        imported_ks,
+        internal_ks,
+        contexts_ks,
+        acl_ks,
+        engine,
+        audit,
+        auth,
+        key_id,
+        base.bytes(),
+        &algorithm,
+        SigningDomain::ProtocolDefined,
+        channel,
+        SignAuditRow {
+            action: "keys.sign-http-message",
+            detail: Some(&detail),
+        },
+        vta_key_roles::key_use::KeyUse::GeneralSigning,
+    )
+    .await?;
+    Ok(SignedHttpMessage {
+        signed: http_sig::finish_http_message(&base, &signature),
+        algorithm: alg,
+        created: base.created(),
+        expires: base.expires(),
+    })
+}
+
 /// Whether a key of `key_type` signs as `algorithm`: the one algorithm the key
 /// fixes (RFC 8725 §2.1), never one the caller picks for it.
 fn signs_as(algorithm: &SignAlgorithm, key_type: &KeyType) -> bool {
@@ -3461,6 +3615,139 @@ mod tests {
             ),
             "{refused:?}"
         );
+    }
+
+    // ── keys/sign-http-message ─────────────────────────────────────
+
+    /// An RFC 9421 signature from an Ed25519 and a P-256 key: the registry's
+    /// algorithm name for the key, `keyid` the key's DID URL, `expires` the
+    /// lifetime after `created`, and a signature that verifies under the key.
+    #[tokio::test]
+    async fn sign_http_message_signs_what_verifies_under_the_key() {
+        let h = TestHarness::new().await;
+        let auth = verifier(&h, vec![Capability::SignHttpMessage]).await;
+        let components = http_request_components();
+        for (key_id, key_type, want_alg) in [
+            ("agent-ed", KeyType::Ed25519, "ed25519"),
+            ("agent-p256", KeyType::P256, "ecdsa-p256-sha256"),
+        ] {
+            let record = mint_of_type(&h, key_id, key_type).await;
+            let signed = http_message(&h, &h.audit, &auth, key_id, &components)
+                .await
+                .expect("a sign-http-message holder signs");
+            assert_eq!(signed.algorithm, want_alg);
+            assert_eq!(signed.expires, signed.created + 300);
+            let public =
+                vta_signing::PublicKey::from_did_key(&format!("did:key:{}", record.public_key))
+                    .unwrap();
+            vta_signing::http_sig::verify_http_message(&signed.signed, &public)
+                .expect("verifies under the key");
+            let input = &signed.signed.signature_input;
+            assert!(input.contains(&format!("alg=\"{want_alg}\"")), "{input}");
+            assert!(
+                input.contains(&format!("keyid=\"{}\"", public.to_did_key_vm())),
+                "{input}"
+            );
+            assert!(input.ends_with(";tag=\"web-bot-auth\""), "{input}");
+        }
+    }
+
+    /// `sign` does not authorize it, nor does another narrow signing grant.
+    #[tokio::test]
+    async fn sign_http_message_takes_its_own_capability_only() {
+        let h = TestHarness::new().await;
+        mint_of_type(&h, "agent-ed", KeyType::Ed25519).await;
+        let components = http_request_components();
+        for held in [Capability::Sign, Capability::SignJws] {
+            let auth = verifier(&h, vec![held]).await;
+            let denied = http_message(&h, &h.audit, &auth, "agent-ed", &components).await;
+            assert!(
+                matches!(denied, Err(ProtocolSignRefusal::App(AppError::Forbidden(ref m))) if m.contains("sign-http-message")),
+                "{held:?}: {denied:?}"
+            );
+        }
+    }
+
+    /// The refusals `keys/sign-http-message/0.1` declares, each before a
+    /// signature is made.
+    #[tokio::test]
+    async fn sign_http_message_declared_refusals() {
+        use vta_signing::FormatRefusal;
+        use vta_signing::http_sig::Component;
+        let h = TestHarness::new().await;
+        mint_of_type(&h, "agent-ed", KeyType::Ed25519).await;
+        mint_of_type(&h, "pq-65", KeyType::MlDsa65).await;
+        let auth = verifier(&h, vec![Capability::SignHttpMessage]).await;
+
+        let r = http_message(&h, &h.audit, &auth, "pq-65", &http_request_components()).await;
+        assert!(
+            matches!(
+                r,
+                Err(ProtocolSignRefusal::KeyTypeUnsupported(KeyType::MlDsa65))
+            ),
+            "{r:?}"
+        );
+
+        let no_origin = [
+            Component::new("@method", "POST"),
+            Component::new("@path", "/"),
+        ];
+        let r = http_message(&h, &h.audit, &auth, "agent-ed", &no_origin).await;
+        assert!(
+            matches!(
+                r,
+                Err(ProtocolSignRefusal::Format(FormatRefusal::OriginNotCovered))
+            ),
+            "{r:?}"
+        );
+
+        let response_only = [
+            Component::new("@authority", "example.com"),
+            Component::new("@status", "200"),
+        ];
+        let r = http_message(&h, &h.audit, &auth, "agent-ed", &response_only).await;
+        assert!(
+            matches!(
+                r,
+                Err(ProtocolSignRefusal::Format(
+                    FormatRefusal::ComponentInvalid { index: 1, .. }
+                ))
+            ),
+            "{r:?}"
+        );
+    }
+
+    /// One row per signature naming the algorithm, the origin, the component
+    /// names, the tag and the base's digest — and no component value.
+    #[tokio::test]
+    async fn sign_http_message_audits_names_never_values() {
+        let h = TestHarness::new().await;
+        mint_of_type(&h, "agent-ed", KeyType::Ed25519).await;
+        let auth = verifier(&h, vec![Capability::SignHttpMessage]).await;
+        let sink = recording_sink(false);
+        let audit: vta_audit::SharedAuditSink = sink.clone();
+
+        http_message(&h, &audit, &auth, "agent-ed", &http_request_components())
+            .await
+            .expect("signs");
+
+        let rows = sink.rows.lock().await;
+        let signed: Vec<_> = rows
+            .iter()
+            .filter(|r| r.action.starts_with("keys.sign"))
+            .collect();
+        assert_eq!(signed.len(), 1, "exactly one signing row: {rows:?}");
+        assert_eq!(signed[0].action, "keys.sign-http-message");
+        let detail = signed[0].detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.starts_with(
+                "alg=ed25519 origin=example.com components=@method,@authority,@path,x-secret tag=web-bot-auth created="
+            ),
+            "{detail}"
+        );
+        assert!(detail.contains(" sha256="), "{detail}");
+        assert!(!detail.contains("do-not-audit-me"), "{detail}");
+        assert!(!detail.contains("POST"), "{detail}");
     }
 }
 
