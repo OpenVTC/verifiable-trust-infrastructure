@@ -12986,8 +12986,8 @@ dependencies = [
 name = "vti-vetting-pcs"
 version = "0.46.0"
 dependencies = [
+ "affinidi-time",
  "ark-serialize",
- "chrono",
  "group 0.14.0",
  "hex",
  "predicate-credential-system",

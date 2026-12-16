@@ -573,7 +573,7 @@ pub async fn decide(
     // The ledger moves into the verifier for the call and comes back with what it took.
     let ledger = Box::new(ledger);
     verifier.tokens.set_ledger(ledger);
-    let mut decision = verifier.submit(&submission, now)?;
+    let mut decision = verifier.submit(&submission, std::time::SystemTime::from(now))?;
     explain_statements(
         applicant_did,
         requirements_digest,
