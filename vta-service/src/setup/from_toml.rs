@@ -779,8 +779,9 @@ pub enum VtaDidInput {
         /// Without it the DID is serverless: this VTA serves its own log.
         #[serde(default)]
         hosting: Option<HostingRegistrationInput>,
-        /// The key assurance level of the VTA's own identity: `1` (the
-        /// default) or `2` (VTI-KEY-196).
+        /// The key assurance level of the VTA's own identity: `2` (the
+        /// default for a new VTA, by the user's decision of 2026-12-16) or
+        /// `1` (VTI-KEY-196).
         ///
         /// Level 1 is one key: `#key-0` signs and updates the log, `#key-1`
         /// agrees keys. Level 2 mints a key-role identity from the built-in
@@ -791,12 +792,19 @@ pub enum VtaDidInput {
         /// in the document (VTI-KEY-197, VTI-KEY-223, VTI-KEY-224). Level 2
         /// fixes `portable = false` and one committed update key, and refuses
         /// the advanced modes (`did_document_file`, `did_log_file`,
-        /// `signing_key_id`, `ka_key_id`).
+        /// `signing_key_id`, `ka_key_id`) when asked for explicitly.
         ///
-        /// Opt in only when every consumer of this VTA verifies proof sets
-        /// (vta-sdk with the level-2 verifier): a level-2 VTA signs its
-        /// credentials and provisioning bundles with every attestation key,
-        /// and an older SDK refuses them. Provisioning an integration from a
+        /// Left out of a `vta setup --from` file, the level is 2 unless the
+        /// file sets something only level 1 has — an advanced mode,
+        /// `portable = true` or a `pre_rotation_count` other than 1 — which
+        /// keeps level 1 ([`parse_setup_inputs`]). Deserialized any other
+        /// way, an unset level is 2.
+        ///
+        /// A level-2 VTA signs its credentials and attestations with every
+        /// attestation key, an ML-DSA-44 + Ed25519 proof set, which a peer
+        /// verifies only with vta-sdk 0.112.0 or later (#3328) — the
+        /// mediator included. `key_assurance_level = 1` keeps the single-key
+        /// layout every SDK verifies. Provisioning an integration from a
         /// level-2 VTA also needs a super-admin, who alone holds
         /// `sign-attestation` for the VTA's own identity.
         #[serde(default = "default_key_assurance_level")]
@@ -849,10 +857,11 @@ fn default_true() -> bool {
     true
 }
 
-/// Level 1 until the SDK that verifies a level-2 VTA's proof sets ships in a
-/// named release (decision D); then this becomes 2.
+/// Level 2: a new VTA's own did:webvh holds role-separated keys (the user's
+/// decision of 2026-12-16; vta-sdk 0.112.0 verifies its proof sets).
+/// `key_assurance_level = 1` is the opt-out.
 fn default_key_assurance_level() -> u8 {
-    1
+    2
 }
 
 fn default_pre_rotation_count() -> u32 {
@@ -869,12 +878,57 @@ fn default_pre_rotation_count() -> u32 {
 /// effect at level 2 (the identity is not portable and commits one successor
 /// update key), and their defaults make an explicit value invisible after
 /// parsing. So the raw table is read first.
+///
+/// The same raw read tells an unset `key_assurance_level` from an explicit
+/// one: unset, a file that sets something only level 1 has (an advanced
+/// mode, `portable = true`, a `pre_rotation_count` other than 1) keeps level
+/// 1 rather than being refused or having that setting ignored; an explicit 2
+/// beside one is still refused.
 pub(crate) fn parse_setup_inputs(raw: &str) -> Result<WizardInputs, String> {
     let table: toml::Table = toml::from_str(raw).map_err(|e| e.to_string())?;
-    if let Some(vta_did) = table.get("vta_did").and_then(toml::Value::as_table) {
-        refuse_ignored_vta_did_keys(vta_did)?;
+    let level_one_by_settings = match table.get("vta_did").and_then(toml::Value::as_table) {
+        Some(vta_did) => {
+            refuse_ignored_vta_did_keys(vta_did)?;
+            unset_level_means_one(vta_did)
+        }
+        None => false,
+    };
+    let mut inputs: WizardInputs = toml::from_str(raw).map_err(|e| e.to_string())?;
+    if level_one_by_settings
+        && let VtaDidInput::CreateWebvh {
+            key_assurance_level,
+            ..
+        } = &mut inputs.vta_did
+    {
+        *key_assurance_level = 1;
     }
-    toml::from_str(raw).map_err(|e| e.to_string())
+    Ok(inputs)
+}
+
+/// Whether a `create_webvh` table that leaves `key_assurance_level` out sets
+/// something only a level-1 identity has, so the level it gets is 1, not the
+/// default 2: an advanced mode (`did_document_file`, `did_log_file`,
+/// `signing_key_id`, `ka_key_id`), `portable = true`, or a
+/// `pre_rotation_count` other than 1.
+fn unset_level_means_one(vta_did: &toml::Table) -> bool {
+    if vta_did.get("kind").and_then(toml::Value::as_str) != Some("create_webvh")
+        || vta_did.contains_key("key_assurance_level")
+    {
+        return false;
+    }
+    [
+        "did_document_file",
+        "did_log_file",
+        "signing_key_id",
+        "ka_key_id",
+    ]
+    .iter()
+    .any(|k| vta_did.contains_key(*k))
+        || vta_did.get("portable").and_then(toml::Value::as_bool) == Some(true)
+        || vta_did
+            .get("pre_rotation_count")
+            .and_then(toml::Value::as_integer)
+            .is_some_and(|n| n != 1)
 }
 
 fn refuse_ignored_vta_did_keys(vta_did: &toml::Table) -> Result<(), String> {
@@ -1434,6 +1488,11 @@ pub async fn apply_inputs(
                 )
                 .await?
             } else {
+                say!(
+                    ui,
+                    "\n  The VTA's own did:webvh is at key assurance level 1 (one key signs and \
+                     updates its log): key_assurance_level = 1, or a setting only level 1 has."
+                );
                 // Resolve the advanced-mode inputs (validated mutually exclusive in
                 // `validate_inputs`): a DID-document template file is parsed as
                 // JSON, a pre-signed log file is read verbatim.
@@ -1904,9 +1963,10 @@ fn validate_inputs(inputs: &WizardInputs) -> Result<(), Box<dyn std::error::Erro
                 ] {
                     if set {
                         errors.push(format!(
-                            "vta_did.{name} cannot be used with key_assurance_level = 2: a \
-                             level-2 VTA's keys and document come from the `vta-key-roles` \
-                             template; remove {name}, or set key_assurance_level = 1"
+                            "vta_did.{name} cannot be used with key_assurance_level = 2 (the \
+                             default): a level-2 VTA's keys and document come from the \
+                             `vta-key-roles` template; remove {name}, or set \
+                             key_assurance_level = 1"
                         ));
                     }
                 }
@@ -2787,6 +2847,15 @@ pub(crate) fn own_level2_services(
     }
 }
 
+/// What setup tells the operator about a level-2 VTA's peers: shown, never
+/// a refusal (the default is level 2 by the user's decision of 2026-12-16).
+pub(crate) const LEVEL_TWO_PEER_WARNING: &str = "  \
+    Note: this VTA's credentials and attestations carry an ML-DSA-44 + Ed25519 proof set,\n  \
+    which a peer verifies only with vta-sdk 0.112.0 or later (#3328). Its mediator must\n  \
+    run such an SDK too. key_assurance_level = 1 (in the wizard: Level 1) keeps the\n  \
+    single-key layout older peers verify. Provisioning an integration from a level-2\n  \
+    VTA needs a super-admin.";
+
 /// Mint this VTA's own did:webvh at key assurance level 2 (VTI-KEY-196)
 /// through `did_webvh::key_roles::create_own_identity`, on the first-boot
 /// authority only setup holds (VTI-VTA-008), and keep its log as level 1's
@@ -2849,11 +2918,8 @@ async fn create_vta_did_webvh_level2(
         ui,
         "  Key assurance level 2: separate attestation, operational, messaging and update keys."
     );
-    say!(
-        ui,
-        "  Consumers of this VTA need a vta-sdk that verifies proof sets, and provisioning an \
-         integration needs a super-admin."
-    );
+    say!(ui, "{}", LEVEL_TWO_PEER_WARNING);
+
     let canonical = config.store.data_dir.join("did-logs").join("VTA-did.jsonl");
     if let Some(log_path) = ui.did_log_path("VTA", &canonical) {
         if let Some(parent) = log_path.parent() {
@@ -3070,8 +3136,10 @@ async fn seed_staff(
 mod tests {
     use super::*;
 
+    /// Parse as `vta setup --from` does (`parse_setup_inputs`), so an unset
+    /// `key_assurance_level` beside a level-1 setting reads as level 1.
     fn parse(toml_str: &str) -> Result<WizardInputs, Box<dyn std::error::Error>> {
-        Ok(toml::from_str::<WizardInputs>(toml_str)?)
+        Ok(parse_setup_inputs(toml_str)?)
     }
 
     #[test]
@@ -3639,13 +3707,41 @@ mod tests {
         assert_eq!(strict.authentication.vm_id, auth[0]);
     }
 
-    /// Decision D: the setting left out is level 1 — the single-key document
+    /// The user's decision of 2026-12-16: the setting left out is level 2 —
+    /// a key-role identity, `keyAssurance` declared, the raise marker set.
+    #[cfg(feature = "keyring")]
+    #[tokio::test]
+    async fn the_default_setup_is_level_two() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let inputs = own_webvh_inputs(dir.path(), "vta-test-level2-default", None);
+        validate_inputs(&inputs).expect("validates");
+        apply_inputs(inputs, &SilentUi).await.expect("setup");
+
+        let config = AppConfig::load(Some(dir.path().join("config.toml"))).expect("config");
+        let vta_did = config.vta_did.clone().expect("vta_did");
+        let (store, key) = open_setup_store(dir.path()).await;
+        let webvh_ks = store
+            .keyspace(crate::keyspaces::WEBVH)
+            .unwrap()
+            .with_encryption(key);
+        let entry = own_log_entry(&webvh_ks, &vta_did).await;
+        let doc = &entry["state"];
+        assert_eq!(doc["keyAssurance"]["level"], 2, "{doc:#}");
+        assert!(!doc.to_string().contains("#key-0"), "{doc:#}");
+        assert!(
+            crate::webvh_store::own_raised(&webvh_ks, &vta_did)
+                .await
+                .unwrap()
+        );
+    }
+
+    /// `key_assurance_level = 1` is the opt-out: the single-key document
     /// every released SDK verifies, no `keyAssurance`, no raise marker.
     #[cfg(feature = "keyring")]
     #[tokio::test]
-    async fn the_default_setup_is_still_level_one() {
+    async fn level_one_is_the_explicit_opt_out() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let inputs = own_webvh_inputs(dir.path(), "vta-test-level1-default", None);
+        let inputs = own_webvh_inputs(dir.path(), "vta-test-level1-optout", Some(1));
         apply_inputs(inputs, &SilentUi).await.expect("setup");
 
         let config = AppConfig::load(Some(dir.path().join("config.toml"))).expect("config");
@@ -3694,9 +3790,6 @@ mod tests {
         assert_eq!(keys.signing.vm_id, keys.authentication.vm_id, "one key");
     }
 
-    /// Level 2 takes nothing from the advanced modes, and there is no level 3
-    /// or 0 for a VTA's own identity.
-    #[cfg(feature = "keyring")]
     /// #3344 review L1: what serde would silently ignore in `[vta_did]` is
     /// refused at parse time, never dropped.
     #[test]
@@ -3744,16 +3837,76 @@ mod tests {
         raw_check(&format!("{base}kind = \"create_did_key\"\n")).expect("bare did:key");
     }
 
+    /// The level left out of a setup file is 2, unless the file sets
+    /// something only level 1 has — an advanced mode, `portable = true`, a
+    /// `pre_rotation_count` other than 1 — which keeps level 1 rather than
+    /// being refused or ignored. An explicit level always wins, and an
+    /// explicit 2 beside such a setting is refused.
+    #[test]
+    fn an_unset_level_is_two_unless_the_file_asks_for_level_one() {
+        let level_of = |extra: &str| -> u8 {
+            let raw = format!(
+                "config_path = \"/tmp/vta-l/config.toml\"\n\
+                 data_dir = \"/tmp/vta-l/data\"\n\
+                 [secrets]\nbackend = \"keyring\"\n\
+                 [vta_did]\nkind = \"create_webvh\"\n\
+                 url = \"https://t.example.com/dids/vta\"\n{extra}\n"
+            );
+            let inputs = parse_setup_inputs(&raw).unwrap_or_else(|e| panic!("{extra}: {e}"));
+            match inputs.vta_did {
+                VtaDidInput::CreateWebvh {
+                    key_assurance_level,
+                    ..
+                } => key_assurance_level,
+                other => panic!("{other:?}"),
+            }
+        };
+        for (extra, level) in [
+            ("", 2),
+            ("portable = false", 2),
+            ("pre_rotation_count = 1", 2),
+            ("portable = true", 1),
+            ("pre_rotation_count = 0", 1),
+            ("pre_rotation_count = 3", 1),
+            ("did_log_file = \"did.jsonl\"", 1),
+            ("did_document_file = \"doc.json\"", 1),
+            ("signing_key_id = \"k\"", 1),
+            ("signing_key_id = \"k\"\nka_key_id = \"a\"", 1),
+            ("key_assurance_level = 1", 1),
+            ("key_assurance_level = 2", 2),
+        ] {
+            assert_eq!(level_of(extra), level, "{extra}");
+        }
+    }
+
+    /// Level 2 takes nothing from the advanced modes, and there is no level 3
+    /// or 0 for a VTA's own identity. Asked for by default (inputs built
+    /// without the setup file's raw read) or explicitly, level 2 with an
+    /// advanced mode is refused, naming the opt-out.
+    #[cfg(feature = "keyring")]
     #[test]
     fn level_two_refuses_the_advanced_modes_and_other_levels() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let mut inputs = own_webvh_inputs(dir.path(), "vta-test-level2-advanced", Some(2));
-        if let VtaDidInput::CreateWebvh { did_log_file, .. } = &mut inputs.vta_did {
-            *did_log_file = Some("did.jsonl".into());
+        for level in [None, Some(2)] {
+            let mut inputs = own_webvh_inputs(dir.path(), "vta-test-level2-advanced", level);
+            if let VtaDidInput::CreateWebvh { did_log_file, .. } = &mut inputs.vta_did {
+                *did_log_file = Some("did.jsonl".into());
+            }
+            let err = validate_inputs(&inputs).expect_err("refused").to_string();
+            assert!(
+                err.contains("did_log_file")
+                    && err.contains("key_assurance_level = 2")
+                    && err.contains("set key_assurance_level = 1"),
+                "{err}"
+            );
         }
-        let err = validate_inputs(&inputs).expect_err("refused").to_string();
+        let err = parse_setup_inputs(
+            "[vta_did]\nkind = \"create_webvh\"\nurl = \"https://t.example.com/dids/vta\"\n\
+             key_assurance_level = 2\nportable = true\n",
+        )
+        .expect_err("an explicit 2 beside portable = true is refused");
         assert!(
-            err.contains("did_log_file") && err.contains("key_assurance_level = 2"),
+            err.contains("key_assurance_level = 2 would ignore"),
             "{err}"
         );
         for level in [0u8, 3] {
