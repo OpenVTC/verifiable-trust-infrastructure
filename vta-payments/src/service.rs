@@ -44,7 +44,9 @@ use crate::model::{
 };
 use crate::money::Currency;
 use crate::rail::{EnrolOutcome, EnrolRequest, Rail, RailError};
-use crate::store::{FreezeMark, InstrumentRecord, OwnerMark, PaymentStores, Retention, StoreError};
+use crate::store::{
+    FreezeMark, Governance, InstrumentRecord, OwnerMark, PaymentStores, Retention, StoreError,
+};
 
 /// The most steps one `payments/pay` takes before it answers.
 const MAX_STEPS: usize = 16;
@@ -85,6 +87,11 @@ pub struct Caller<'a> {
     pub acts_in: &'a (dyn Fn(&str) -> bool + Send + Sync),
     /// The transport the task arrived on, for the audit row.
     pub channel: &'a str,
+    /// How many **other** administrators the host has verified approved
+    /// exactly this request. Zero from every task handler that has not
+    /// collected and spent such approvals; it counts only on a community
+    /// instrument.
+    pub co_approvals: u32,
 }
 
 /// A payment waiting for its owner, as the host shows it to them: what the
@@ -135,6 +142,26 @@ pub trait Directory: Send + Sync {
     async fn holds_entry(&self, did: &str) -> Result<bool, DirectoryError> {
         Ok(self.entry_made_at(did).await?.is_some())
     }
+    /// The administrators who may act in `context` now (`None`: in the
+    /// whole VTA), each once. They govern a community instrument. A host
+    /// that cannot say answers none, so nobody governs.
+    async fn administrators_of(
+        &self,
+        _context: Option<&str>,
+    ) -> Result<Vec<String>, DirectoryError> {
+        Ok(Vec::new())
+    }
+}
+
+/// Which way a change to an instrument moves what may be spent. A stop is
+/// one administrator's to make on a community instrument; anything else
+/// needs the instrument's approvals when it has several administrators.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// Starts or widens spending, or removes a record.
+    Widens,
+    /// Only stops, or touches nothing that can be spent (a note, a flag).
+    Stops,
 }
 
 /// The directory could not be read. Nothing is decided without it.
@@ -193,6 +220,16 @@ pub enum ServiceError {
     /// The VTA failed. The text is for the operator's log, never the caller.
     #[error("internal: {0}")]
     Internal(String),
+    /// A community instrument with several administrators: the change needs
+    /// more of them to approve it. Nothing was done; the host collects the
+    /// approvals and the caller sends the request again.
+    #[error("more administrators must approve")]
+    NeedsApprovals {
+        /// The instrument.
+        instrument: String,
+        /// How many more administrators must approve.
+        still_needed: u32,
+    },
 }
 
 impl From<StoreError> for ServiceError {
@@ -378,6 +415,31 @@ fn policy_from_wire(value: &Value) -> Result<Policy, ServiceError> {
 
 /// The approval rules in `value`'s `approval`. Absent is no rules: every
 /// approval then needs the proof.
+/// `governance` of an enrolment: absent, the owner decides alone.
+fn governance_from_wire(value: &Value) -> Result<Option<Governance>, ServiceError> {
+    let Some(governance) = value.get("governance") else {
+        return Ok(None);
+    };
+    let number = |name: &str, least: u32, default: u32| match governance.get(name) {
+        None => Ok(default),
+        Some(value) => value
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (least..=Governance::MAX_APPROVALS).contains(n))
+            .ok_or(ServiceError::Malformed(
+                "a number of approvals is out of range",
+            )),
+    };
+    Ok(Some(Governance {
+        approvals: number(
+            "approvals",
+            Governance::MIN_APPROVALS,
+            Governance::MIN_APPROVALS,
+        )?,
+        payment_approvals: number("paymentApprovals", 1, 1)?,
+    }))
+}
+
 fn approval_from_wire(value: &Value) -> Result<ApprovalPolicy, ServiceError> {
     let Some(approval) = value.get("approval") else {
         return Ok(ApprovalPolicy::default());
@@ -491,6 +553,13 @@ fn record_to_wire(record: &InstrumentRecord, reader: &str) -> Value {
         && record.instrument.owner == reader
     {
         wire["freeze"] = json!(freeze);
+    }
+    if let Some(governance) = &record.governance {
+        wire["governance"] = json!({
+            "kind": "administrators",
+            "approvals": governance.approvals,
+            "paymentApprovals": governance.payment_approvals,
+        });
     }
     wire
 }
@@ -918,12 +987,52 @@ impl Payments {
         id: &str,
         capability: bool,
         action: &str,
+        change: Change,
     ) -> Result<InstrumentRecord, ServiceError> {
         let record = self.visible(caller, id, None).await?;
-        if !capability || record.instrument.owner != caller.did {
+        if !capability {
             return Err(self.refused(caller, action, id).await);
         }
-        Ok(record)
+        let Some(governance) = record.governance else {
+            if record.instrument.owner != caller.did {
+                return Err(self.refused(caller, action, id).await);
+            }
+            return Ok(record);
+        };
+        // A community instrument: its scope's administrators, as the host
+        // names them now. Unreadable or empty, nobody decides.
+        let administrators = self.governors(&record).await;
+        if !administrators.iter().any(|did| did == caller.did) {
+            return Err(self.refused(caller, action, id).await);
+        }
+        if administrators.len() == 1 || change == Change::Stops {
+            return Ok(record);
+        }
+        let have = caller.co_approvals.saturating_add(1);
+        if have >= governance.approvals {
+            return Ok(record);
+        }
+        Err(ServiceError::NeedsApprovals {
+            instrument: id.to_owned(),
+            still_needed: governance.approvals - have,
+        })
+    }
+
+    /// The administrators who govern a community instrument now. Empty when
+    /// the host cannot say.
+    pub async fn governors(&self, record: &InstrumentRecord) -> Vec<String> {
+        let context = match &record.instrument.scope {
+            Scope::Vta => None,
+            Scope::Context { path } | Scope::ContextTree { path } => Some(path.as_str()),
+        };
+        let mut administrators = self
+            .directory
+            .administrators_of(context)
+            .await
+            .unwrap_or_default();
+        administrators.sort();
+        administrators.dedup();
+        administrators
     }
 
     fn rail(&self, id: &RailId) -> Option<&Arc<dyn Rail>> {
@@ -1024,11 +1133,23 @@ impl Payments {
             approval: approval_from_wire(&payload)?,
             retention: Retention::default(),
             freeze: None,
+            governance: governance_from_wire(&payload)?,
             pending_rail: Some(rail_id.clone()),
             scope_since: now,
         };
         if !self.stands(&record).await? {
             return Err(ServiceError::Malformed("the scope names no context"));
+        }
+        // A community instrument is enrolled by one of the administrators
+        // who will govern it, and by nobody else.
+        if record.governance.is_some()
+            && !self
+                .governors(&record)
+                .await
+                .iter()
+                .any(|did| did == caller.did)
+        {
+            return Err(self.refused(caller, actions::INSTRUMENT_ENROL, "-").await);
         }
         self.audit(
             caller,
@@ -1106,7 +1227,17 @@ impl Payments {
         to: InstrumentStatus,
     ) -> Result<Value, ServiceError> {
         let mut record = self
-            .owned(caller, id, caller.capabilities.instrument_manage, action)
+            .owned(
+                caller,
+                id,
+                caller.capabilities.instrument_manage,
+                action,
+                if to == InstrumentStatus::Suspended {
+                    Change::Stops
+                } else {
+                    Change::Widens
+                },
+            )
             .await?;
         if record.instrument.status == from {
             self.audit(caller, action, id, "success", json!({})).await?;
@@ -1199,7 +1330,13 @@ impl Payments {
         let id = text(&payload, "instrumentId")?;
         let action = actions::INSTRUMENT_UNFREEZE;
         let mut record = self
-            .owned(caller, id, caller.capabilities.instrument_manage, action)
+            .owned(
+                caller,
+                id,
+                caller.capabilities.instrument_manage,
+                action,
+                Change::Widens,
+            )
             .await?;
         let lifted = match record.instrument.status {
             InstrumentStatus::Frozen => Some(InstrumentStatus::Active),
@@ -1257,7 +1394,13 @@ impl Payments {
         let id = text(&payload, "instrumentId")?;
         let action = actions::INSTRUMENT_RESUME;
         let mut record = self
-            .owned(caller, id, caller.capabilities.instrument_manage, action)
+            .owned(
+                caller,
+                id,
+                caller.capabilities.instrument_manage,
+                action,
+                Change::Widens,
+            )
             .await?;
         match record.instrument.status {
             InstrumentStatus::Suspended => {
@@ -1288,7 +1431,13 @@ impl Payments {
         let id = text(&payload, "instrumentId")?;
         let action = actions::INSTRUMENT_DELETE;
         let mut record = self
-            .owned(caller, id, caller.capabilities.instrument_manage, action)
+            .owned(
+                caller,
+                id,
+                caller.capabilities.instrument_manage,
+                action,
+                Change::Widens,
+            )
             .await?;
         if record.instrument.status != InstrumentStatus::Deleted {
             let ledger = self.stores.ledger(id).await?.ledger;
@@ -1324,7 +1473,13 @@ impl Payments {
         let id = text(&payload, "instrumentId")?;
         let action = actions::POLICY_SET;
         let mut record = self
-            .owned(caller, id, caller.capabilities.policy_manage, action)
+            .owned(
+                caller,
+                id,
+                caller.capabilities.policy_manage,
+                action,
+                Change::Widens,
+            )
             .await?;
         if record.instrument.status == InstrumentStatus::Deleted {
             return Err(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND));
@@ -1367,7 +1522,13 @@ impl Payments {
         let id = text(&payload, "instrumentId")?;
         let action = actions::SCOPE_SET;
         let mut record = self
-            .owned(caller, id, caller.capabilities.instrument_manage, action)
+            .owned(
+                caller,
+                id,
+                caller.capabilities.instrument_manage,
+                action,
+                Change::Widens,
+            )
             .await?;
         if record.instrument.status == InstrumentStatus::Deleted {
             return Err(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND));
@@ -1410,7 +1571,7 @@ impl Payments {
         let id = text(&payload, "instrumentId")?;
         let action = actions::MANDATE_CREATE;
         let record = self
-            .owned(caller, id, caller.capabilities.pay, action)
+            .owned(caller, id, caller.capabilities.pay, action, Change::Widens)
             .await?;
         if record.instrument.status == InstrumentStatus::Deleted {
             return Err(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND));
@@ -1507,7 +1668,7 @@ impl Payments {
         let id = text(&payload, "instrumentId")?;
         let mandate = text(&payload, "mandateId")?;
         let action = actions::MANDATE_REVOKE;
-        self.owned(caller, id, caller.capabilities.pay, action)
+        self.owned(caller, id, caller.capabilities.pay, action, Change::Stops)
             .await?;
         self.audit(caller, action, id, "success", json!({"mandate": mandate}))
             .await?;
@@ -1750,7 +1911,13 @@ impl Payments {
         let id = text(&payload, "instrumentId")?;
         let action = actions::RETENTION_SET;
         let mut record = self
-            .owned(caller, id, caller.capabilities.policy_manage, action)
+            .owned(
+                caller,
+                id,
+                caller.capabilities.policy_manage,
+                action,
+                Change::Widens,
+            )
             .await?;
         if record.instrument.status == InstrumentStatus::Deleted {
             return Err(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND));
@@ -1788,6 +1955,7 @@ impl Payments {
             capabilities: Capabilities::default(),
             acts_in: &no_context,
             channel: "rotation",
+            co_approvals: 0,
         };
         let mut moved = 0;
         for mut record in self.stores.instruments().await? {
@@ -1886,7 +2054,7 @@ impl Payments {
         let payload = from_wire(payload)?;
         let id = text(&payload, "instrumentId")?;
         let action = actions::CREDENTIAL_REVOKE;
-        self.owned(caller, id, caller.capabilities.pay, action)
+        self.owned(caller, id, caller.capabilities.pay, action, Change::Stops)
             .await?;
         let reference = PaymentReference::new(text(&payload, "reference")?)
             .map_err(|_| ServiceError::Malformed("not a payment reference"))?;
@@ -2090,6 +2258,7 @@ impl Payments {
             capabilities: Capabilities::default(),
             acts_in: &no_context,
             channel: "sweeper",
+            co_approvals: 0,
         };
         let mut removed = 0;
         for record in self.stores.instruments().await? {
@@ -2153,7 +2322,7 @@ impl Payments {
         action: &str,
     ) -> Result<(String, PaymentReference, OwnerMark), ServiceError> {
         let id = text(payload, "instrumentId")?;
-        self.owned(caller, id, caller.capabilities.pay, action)
+        self.owned(caller, id, caller.capabilities.pay, action, Change::Stops)
             .await?;
         let reference = PaymentReference::new(text(payload, "reference")?)
             .map_err(|_| ServiceError::Malformed("not a payment reference"))?;

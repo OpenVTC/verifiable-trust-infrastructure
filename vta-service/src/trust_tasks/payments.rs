@@ -106,6 +106,18 @@ fn refuse(doc: &TrustTask<Value>, error: ServiceError) -> TrustTaskOutcome {
             tracing::error!(type_uri = %doc.type_uri, cause, "payments task failed");
             internal("internal error".to_owned())
         }
+        // A community instrument with several administrators. Collecting
+        // their approvals (payments-tasks.md C3) is not built, so the change
+        // is refused, never made on one administrator's word.
+        ServiceError::NeedsApprovals { still_needed, .. } => reject_with(
+            doc,
+            RejectReason::PermissionDenied {
+                reason: format!(
+                    "{still_needed} more administrator(s) of this instrument's context must \
+                     approve this change, and this VTA cannot collect their approvals yet"
+                ),
+            },
+        ),
         _ => internal("internal error".to_owned()),
     }
 }
@@ -128,6 +140,7 @@ macro_rules! handler {
                 capabilities: capabilities(state, auth).await,
                 acts_in: &acts_in,
                 channel: TRANSPORT_TRUST_TASK,
+                co_approvals: 0,
             };
             match state.payments.service.$method(&caller, &payload $(, $now)?).await {
                 Ok(response) => success_response(&doc, response),
@@ -177,6 +190,7 @@ pub(super) async fn handle_freeze(
         capabilities: capabilities(state, auth).await,
         acts_in: &acts_in,
         channel: TRANSPORT_TRUST_TASK,
+        co_approvals: 0,
     };
     let now = chrono::Utc::now();
     match state.payments.service.freeze(&caller, &payload, now).await {
@@ -212,6 +226,7 @@ pub(super) async fn handle_unfreeze(
         capabilities: capabilities(state, auth).await,
         acts_in: &acts_in,
         channel: TRANSPORT_TRUST_TASK,
+        co_approvals: 0,
     };
     match state
         .payments
@@ -272,6 +287,7 @@ pub(super) async fn handle_pay(
         capabilities: capabilities(state, auth).await,
         acts_in: &acts_in,
         channel: TRANSPORT_TRUST_TASK,
+        co_approvals: 0,
     };
     let now = chrono::Utc::now();
     match state.payments.service.pay(&caller, &payload, now).await {

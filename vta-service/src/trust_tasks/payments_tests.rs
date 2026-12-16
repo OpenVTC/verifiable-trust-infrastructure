@@ -1307,3 +1307,72 @@ async fn the_owner_is_told_once_when_their_card_is_frozen() {
             .all(|push| push.body["type"] != uris::INSTRUMENTS_FROZEN)
     );
 }
+
+#[tokio::test]
+async fn a_community_card_follows_the_contexts_administrators() {
+    let (state, _dir) = world().await;
+    // The fixture's own administrators would govern `home` too: an
+    // unrestricted administrator administers every context.
+    for entry in vti_common::acl::list_acl_entries(&state.acl_ks)
+        .await
+        .unwrap()
+    {
+        if entry.role == Role::Admin && entry.did != OWNER {
+            vti_common::acl::delete_acl_entry(&state.acl_ks, &entry.did)
+                .await
+                .unwrap();
+        }
+    }
+    let owner = claims(OWNER, Role::Admin);
+    let mut enrol = enrol_payload();
+    enrol["governance"] = json!({"kind": "administrators"});
+    let card =
+        ok(&handle_instruments_enrol(&state, &owner, doc(uris::INSTRUMENTS_ENROL, enrol)).await);
+    let id = card["instrument"]["instrumentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(card["instrument"]["governance"]["approvals"], 2, "{card:#}");
+
+    // One administrator of `home`: they manage it alone.
+    let set = || {
+        doc(
+            uris::POLICY_SET,
+            json!({"instrumentId": id, "policy": limits()}),
+        )
+    };
+    ok(&handle_policy_set(&state, &owner, set()).await);
+
+    // A second administrator of `home` is granted; an agent's entry and an
+    // administrator of another context change nothing.
+    let second = "did:key:z6MkSecondAdmin";
+    grant(
+        &state,
+        second,
+        Role::Admin,
+        &[
+            Capability::PaymentInstrumentRead,
+            Capability::PaymentPolicyManage,
+            Capability::PaymentInstrumentManage,
+        ],
+    )
+    .await;
+    let mut elsewhere = AclEntry::new("did:key:z6MkElsewhere", Role::Admin, "did:key:z6MkOperator");
+    elsewhere.allowed_contexts = vec!["work".to_string()];
+    store_acl_entry(&state.acl_ks, &elsewhere).await.unwrap();
+
+    // Now neither widens alone...
+    for one in [&owner, &claims(second, Role::Admin)] {
+        let out = handle_policy_set(&state, one, set()).await;
+        assert_eq!(code(&out), "permissionDenied", "{:?}", body(&out));
+        assert!(
+            body(&out).to_string().contains("1 more administrator"),
+            "{}",
+            body(&out)
+        );
+    }
+    // ...and either stops it.
+    let pause = doc(uris::INSTRUMENTS_SUSPEND, json!({"instrumentId": id}));
+    let paused = ok(&handle_instruments_suspend(&state, &claims(second, Role::Admin), pause).await);
+    assert_eq!(paused["instrument"]["status"], "suspended");
+}

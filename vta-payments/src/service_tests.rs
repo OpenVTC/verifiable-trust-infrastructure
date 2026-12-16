@@ -54,6 +54,7 @@ fn owner() -> Caller<'static> {
         },
         acts_in: &everywhere,
         channel: "test",
+        co_approvals: 0,
     }
 }
 
@@ -67,6 +68,7 @@ fn agent(did: &'static str) -> Caller<'static> {
         },
         acts_in: &in_home,
         channel: "test",
+        co_approvals: 0,
     }
 }
 
@@ -97,6 +99,8 @@ struct TestDirectory {
     gone: std::sync::Mutex<Vec<String>>,
     /// Entries made again, and when.
     remade: std::sync::Mutex<Vec<(String, DateTime<Utc>)>>,
+    /// The administrators of every context.
+    admins: std::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
@@ -115,6 +119,9 @@ impl Directory for TestDirectory {
         let made = remade.iter().rev().find(|(remade, _)| remade == did);
         // Otherwise an entry as old as the test's world.
         Ok(Some(made.map_or(DateTime::<Utc>::MIN_UTC, |(_, at)| *at)))
+    }
+    async fn administrators_of(&self, _: Option<&str>) -> Result<Vec<String>, DirectoryError> {
+        Ok(self.admins.lock().unwrap().clone())
     }
 }
 
@@ -1414,5 +1421,120 @@ async fn a_freeze_goes_ahead_when_the_audit_log_is_down_and_nothing_else_does() 
     assert!(matches!(
         world.payments.unfreeze(&owner(), &by_card(&id), true).await,
         Err(ServiceError::AuditUnavailable)
+    ));
+}
+
+const SECOND_ADMIN: &str = "did:example:second-admin";
+
+/// `did` as an administrator of the community, with `others` approvals the
+/// host collected from other administrators.
+fn admin(did: &'static str, others: u32) -> Caller<'static> {
+    Caller {
+        did,
+        co_approvals: others,
+        ..owner()
+    }
+}
+
+impl World {
+    /// A community card in `home`, enrolled by `OWNER` as an administrator.
+    async fn community_card(&self, admins: &[&str]) -> String {
+        *self.directory.admins.lock().unwrap() = admins.iter().map(|a| (*a).to_owned()).collect();
+        let enrol = wire(json!({
+            "label": "Family card", "railId": SIMULATED_RAIL_ID,
+            "scope": {"kind": "contextTree", "path": "home"},
+            "policy": limits(5_000, 10_000),
+            "governance": {"kind": "administrators"},
+        }));
+        let response = self.payments.enrol(&owner(), &enrol, now()).await.unwrap();
+        let card = json_of(&response);
+        assert_eq!(card["instrument"]["governance"]["approvals"], 2, "{card:#}");
+        card["instrument"]["instrumentId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+}
+
+#[tokio::test]
+async fn a_community_card_with_one_administrator_is_that_administrators_alone() {
+    let world = World::new();
+    let id = world.community_card(&[OWNER]).await;
+    let set = wire(json!({"instrumentId": id, "policy": limits(1_000, 2_000)}));
+    world.payments.set_policy(&owner(), &set).await.unwrap();
+    // Someone who administers nothing here decides nothing.
+    assert!(matches!(
+        world
+            .payments
+            .set_policy(&admin(SECOND_ADMIN, 5), &set)
+            .await,
+        Err(ServiceError::PermissionDenied)
+    ));
+}
+
+#[tokio::test]
+async fn a_community_card_with_several_administrators_needs_a_quorum_to_widen() {
+    let world = World::new();
+    let id = world.community_card(&[OWNER]).await;
+    // A second administrator arrives: nothing is reconfigured.
+    world
+        .directory
+        .admins
+        .lock()
+        .unwrap()
+        .push(SECOND_ADMIN.to_owned());
+    let set = wire(json!({"instrumentId": id, "policy": limits(1_000, 2_000)}));
+
+    // Neither decides alone, the one who enrolled it included.
+    for alone in [admin(OWNER, 0), admin(SECOND_ADMIN, 0)] {
+        match world.payments.set_policy(&alone, &set).await {
+            Err(ServiceError::NeedsApprovals { still_needed, .. }) => assert_eq!(still_needed, 1),
+            other => panic!("decided alone: {other:?}"),
+        }
+    }
+    // With the other's approval, either does.
+    world
+        .payments
+        .set_policy(&admin(SECOND_ADMIN, 1), &set)
+        .await
+        .unwrap();
+
+    // Any one of them stops it, and nobody alone starts it again.
+    world
+        .payments
+        .suspend(&admin(SECOND_ADMIN, 0), &by_card(&id))
+        .await
+        .unwrap();
+    assert!(matches!(
+        world.payments.resume(&admin(OWNER, 0), &by_card(&id)).await,
+        Err(ServiceError::NeedsApprovals { .. })
+    ));
+    world
+        .payments
+        .resume(&admin(OWNER, 1), &by_card(&id))
+        .await
+        .unwrap();
+
+    // The administrators gone, nobody decides.
+    world.directory.admins.lock().unwrap().clear();
+    assert!(matches!(
+        world.payments.set_policy(&admin(OWNER, 9), &set).await,
+        Err(ServiceError::PermissionDenied)
+    ));
+}
+
+#[tokio::test]
+async fn only_an_administrator_of_the_context_enrols_a_community_card() {
+    let world = World::new();
+    *world.directory.admins.lock().unwrap() = vec![SECOND_ADMIN.to_owned()];
+    let enrol = wire(json!({
+        "label": "Family card", "railId": SIMULATED_RAIL_ID,
+        "scope": {"kind": "contextTree", "path": "home"},
+        "policy": limits(5_000, 10_000),
+        "governance": {"kind": "administrators", "approvals": 3},
+    }));
+    assert!(matches!(
+        world.payments.enrol(&owner(), &enrol, now()).await,
+        Err(ServiceError::PermissionDenied)
     ));
 }

@@ -363,12 +363,15 @@ growing an allowlist.
 
 Design: payments.md §10, *Who governs a community instrument*.
 
-- [ ] **C1 — Governance in the core.** `InstrumentRecord::governance`
+- [x] **C1 — Governance in the core.** `InstrumentRecord::governance`
   (context, `approvals`, `paymentApprovals`), `Directory::administrators_of`,
   and `owned` resolving who decides: the owner, the one administrator, or a
   quorum (`ServiceError::NeedsApprovals`). Stops by any one administrator.
-- [ ] **C2 — The wire.** `governance` on `instruments/enrol` and on
-  `Instrument`; a declared `payments:approvalsRequired`; a task to change it.
+- [ ] **C2 — The wire.** Done: `governance` on `instruments/enrol` and on
+  `Instrument`; the host's `VtaDirectory::administrators_of` (live admin
+  entries whose act scope covers the context). Until C3 a change that needs
+  more administrators is refused `permissionDenied`, saying so. Open: a task
+  to change `governance` on an instrument that exists.
 - [ ] **C3 — Collecting approvals.** A consent request to the context's other
   administrators, bound to the request's digest; the resubmission spends it.
 - [ ] **C4 — A waiting payment** put to every administrator.

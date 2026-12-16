@@ -65,6 +65,10 @@ pub struct InstrumentRecord {
     /// suspension so that lifting one never lifts the other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze: Option<FreezeMark>,
+    /// Set on a community instrument: the administrators of its scope decide
+    /// in place of a single owner. Absent, the owner decides alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub governance: Option<Governance>,
     /// The rail an enrolment was started on and has not finished at. Present
     /// only while the instrument is pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -72,6 +76,26 @@ pub struct InstrumentRecord {
     /// When the instrument was given its scope. A scope names a context as
     /// it existed then: one created later at the same path is not it.
     pub scope_since: DateTime<Utc>,
+}
+
+/// How a community instrument is governed: by the administrators of the
+/// context its scope names, read from the host at each request and never
+/// kept here. One administrator decides alone; two or more need these many.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Governance {
+    /// Distinct administrators a change that starts or widens spending
+    /// needs, the one asking included. Two at least.
+    pub approvals: u32,
+    /// Distinct administrators a waiting payment needs. One at least.
+    pub payment_approvals: u32,
+}
+
+impl Governance {
+    /// The fewest administrators a change may ask for when there are several.
+    pub const MIN_APPROVALS: u32 = 2;
+    /// The most either number may be.
+    pub const MAX_APPROVALS: u32 = 16;
 }
 
 /// Who froze an instrument, when, and the reason they gave.
@@ -370,6 +394,7 @@ mod tests {
             approval: Default::default(),
             retention: Default::default(),
             freeze: None,
+            governance: None,
             pending_rail: None,
             scope_since: now(),
         }

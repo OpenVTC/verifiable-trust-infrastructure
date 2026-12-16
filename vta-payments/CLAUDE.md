@@ -72,6 +72,14 @@ Rules to keep:
   see the instrument (an administrator or an agent that uses it) may call: it
   only stops, and `unfreeze` goes through `owned`. Never add a second
   exception, and never one that can start spending.
+- **A community instrument is its administrators'.** With
+  `InstrumentRecord::governance`, `owned` asks the `Directory` who administers
+  the scope's context now: one administrator decides alone; several need
+  `approvals` of them for a `Change::Widens` (`ServiceError::NeedsApprovals`),
+  and any one makes a `Change::Stops`. Never copy the administrators onto the
+  record, never read none or an unreadable directory as "anyone", and class a
+  new changing method `Widens` unless it can only stop. Only the host sets
+  `Caller::co_approvals`, from approvals it verified and spent.
 - **A freeze and a suspension are two stops.** The freeze is
   `InstrumentRecord::freeze`; the suspension is the status. `resume` lifts
   only the suspension (a recorded freeze then makes the status `Frozen`) and

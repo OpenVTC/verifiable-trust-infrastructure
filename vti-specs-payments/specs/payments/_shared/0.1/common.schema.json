@@ -283,6 +283,10 @@
         "freeze": {
           "$ref": "#/$defs/FreezeMark",
           "description": "Present, to the owner only, while a freeze stands: on a `frozen` instrument, and on a `suspended` one that was frozen while suspended and will be `frozen` when resumed."
+        },
+        "governance": {
+          "$ref": "#/$defs/Governance",
+          "description": "Present on a community instrument: its scope's administrators decide in place of a single owner. Absent, the owner decides alone."
         }
       }
     },
@@ -759,6 +763,31 @@
           "minLength": 1,
           "maxLength": 200,
           "description": "The reason given, if one was."
+        }
+      }
+    },
+    "Governance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "description": "How a community instrument is governed. Its governors are the administrators who may act in the context its scope names (for a `vta` scope, the Wallet's unrestricted administrators), read when each request arrives. One administrator decides alone, as an owner does. Two or more need `approvals` of them for a change that starts or widens spending; any one of them may stop.",
+      "properties": {
+        "kind": {
+          "const": "administrators"
+        },
+        "approvals": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 16,
+          "description": "Distinct administrators a change that starts or widens spending needs when there are two or more, the one asking included. Absent means 2."
+        },
+        "paymentApprovals": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16,
+          "description": "Distinct administrators a payment waiting for approval needs. Absent means 1."
         }
       }
     }

@@ -150,6 +150,27 @@ impl vta_payments::service::Directory for VtaDirectory {
                 chrono::DateTime::from_timestamp(i64::try_from(entry.created_at).ok()?, 0)
             }))
     }
+
+    async fn administrators_of(
+        &self,
+        context: Option<&str>,
+    ) -> Result<Vec<String>, vta_payments::service::DirectoryError> {
+        let entries = vti_common::acl::list_acl_entries(&self.acl)
+            .await
+            .map_err(|_| vta_payments::service::DirectoryError)?;
+        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+        Ok(entries
+            .into_iter()
+            .filter(|entry| entry.role == vti_common::acl::Role::Admin && !entry.is_expired(now))
+            // Through the act scope, never the context list's emptiness.
+            .filter(|entry| match (entry.act_scope(), context) {
+                (vta_sdk::acl::ActScope::All, _) => true,
+                (vta_sdk::acl::ActScope::Contexts(_), Some(context)) => entry.can_act_in(context),
+                _ => false,
+            })
+            .map(|entry| entry.did)
+            .collect())
+    }
 }
 
 /// Where the Stripe rail reads its restricted key: the external-accounts

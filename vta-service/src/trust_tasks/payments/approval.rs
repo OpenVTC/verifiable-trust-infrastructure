@@ -479,6 +479,7 @@ async fn unfreeze_decided(
         },
         acts_in: &nowhere,
         channel: proof.channel(),
+        co_approvals: 0,
     };
     let payload = match serde_json::from_value(json!({ "instrumentId": standing.instrument_id })) {
         Ok(payload) => payload,
@@ -845,6 +846,7 @@ pub(crate) async fn consent_decided(
         },
         acts_in: &nowhere,
         channel: proof.map_or(CHANNEL, Proof::channel),
+        co_approvals: 0,
     };
     let applied = if approved {
         let payload = serde_json::from_value(json!({

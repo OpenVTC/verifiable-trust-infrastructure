@@ -340,6 +340,17 @@ Also: `cards limits`, `cards move`, `cards unfreeze`, `cards suspend`,
 identity needs `payment-instrument-read` and `payment-request`. A read-only
 bridge refuses `payments_pay`.
 
+## Community cards (in progress)
+
+A card enrolled with `"governance": {"kind": "administrators"}` belongs to
+the administrators of the context its scope names, not to one person. While
+that context has one administrator, they manage the card alone. Once it has
+two or more, any one of them can stop it (freeze, pause, revoke), but a
+change that starts or widens spending needs two of them (`approvals`, per
+card). **Collecting the second administrator's approval is not built yet**,
+so on a card with several administrators those changes are refused for now.
+Only an administrator of that context can enrol such a card.
+
 ## Not built yet
 
 A wallet that sends the proof (the VTA side is built; no wallet app sends one

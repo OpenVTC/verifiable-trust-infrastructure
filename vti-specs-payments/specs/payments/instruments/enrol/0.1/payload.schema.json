@@ -40,6 +40,10 @@
       "maxLength": 2048,
       "pattern": "^https://",
       "description": "Where the provider sends the owner's device when enrolment ends. OPTIONAL."
+    },
+    "governance": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Governance",
+      "description": "Makes this a community instrument, governed by the administrators of the context `scope` names in place of a single owner. The issuer MUST be one of them. OPTIONAL; absent, the issuer alone owns the instrument."
     }
   },
   "$defs": {

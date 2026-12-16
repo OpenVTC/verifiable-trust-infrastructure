@@ -169,6 +169,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 1. The Wallet MUST refuse, with `payments:cardDataRefused`, a request whose `label` or any other member carries what reads as a card number.
 2. The Wallet MUST NOT accept a card number, expiry date or security code in any Trust Task. A rail that cannot enrol without one being sent through the Wallet is not a rail this task can use.
 3. An instrument MUST NOT be usable for a payment while it is `pending`.
+4. With `governance`, the instrument is a community instrument. The Wallet MUST refuse the enrolment with `permissionDenied` unless the issuer is one of the administrators who may act in the context `scope` names. From then on the instrument's governors are those administrators, read from the Wallet's access list when each request arrives and never copied onto the instrument: where one administrator stands, that administrator decides alone, exactly as an owner does; where two or more stand, a request that starts or widens spending is held until `approvals` distinct administrators have approved it, the issuer included, and any one of them may stop the instrument, revoke a mandate or a credential, or cancel a payment. Where none stands, the instrument pays nothing. The issuer stays recorded as `owner` and has no more say than any other administrator.
 
 ## Errors
 
