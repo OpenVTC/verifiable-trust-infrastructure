@@ -43,6 +43,7 @@ use vta_key_roles::plan::{
     ApplyRefusal, ApplyRequest, DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanSubject,
     StaleReason, new_preview_id, request_digest, requires_bound_step_up,
 };
+use vta_key_roles::posture::{CryptoPosture, PlanOptions, PostureRefusal};
 use vta_key_roles::registry::registration_by_name;
 use vta_key_roles::role_keys::{
     ExportPolicy, KeySlot, PendingKey, PendingMaterial, RoleKeyRefusal, RoleKeyRequest,
@@ -213,13 +214,48 @@ struct Prepared {
 }
 
 /// A request's members this module reads, from the generated payload.
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 struct Request {
     raw: Value,
     payload: spec::Payload,
     type_uri: String,
+    /// The posture the identity starts in (`vta/dids/create/1.5`): the
+    /// request's, else `[crypto] posture`; `classical` before 1.5.
+    posture: CryptoPosture,
+}
+
+/// The posture a `vta/dids/create` request asks for, and its payload with
+/// `posture` taken out, which is 1.4's: 1.5 is 1.4 with `posture` (and
+/// `KeyType` over `_shared/0.5`, whose `mlkem768x25519` the 1.4 read refuses
+/// as an unknown key type).
+fn read_posture(
+    deps: &CreateDidWebvhDeps<'_>,
+    type_uri: &str,
+    raw: &Value,
+) -> Result<(CryptoPosture, Value), KeyRoleCreateError> {
+    if type_uri != vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_5 {
+        return Ok((CryptoPosture::Classical, raw.clone()));
+    }
+    let mut rest = raw.clone();
+    let asked = rest
+        .as_object_mut()
+        .and_then(|o| o.remove("posture"))
+        .and_then(|v| v.as_str().map(str::to_string));
+    let posture = match asked {
+        Some(p) => p.parse().map_err(AppError::Validation)?,
+        None => deps
+            .config
+            .crypto
+            .new_identity_posture()
+            .as_str()
+            .parse()
+            .map_err(AppError::Internal)?,
+    };
+    Ok((posture, rest))
 }
 
 /// `vta/dids/create/1.2` for `auth`, under the did:webvh profile.
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 pub async fn create_key_role_identity(
     deps: &CreateDidWebvhDeps<'_>,
     plans_ks: &KeyspaceHandle,
@@ -227,13 +263,36 @@ pub async fn create_key_role_identity(
     type_uri: &str,
     raw: &Value,
 ) -> Result<KeyRoleCreate, KeyRoleCreateError> {
-    let payload: spec::Payload = serde_json::from_value(raw.clone())
-        .map_err(|e| AppError::Validation(format!("vta/dids/create/1.2 payload: {e}")))?;
+    let (posture, payload) = read_posture(deps, type_uri, raw)?;
+    let payload: spec::Payload = serde_json::from_value(payload)
+        .map_err(|e| AppError::Validation(format!("{type_uri} payload: {e}")))?;
     let request = Request {
         raw: raw.clone(),
         payload,
         type_uri: type_uri.to_string(),
+        posture,
     };
+    if request.type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_5
+        && deps.config.crypto.posture == Some(vti_common::config::CryptoPostureSetting::Pq)
+    {
+        return Err(refused(
+            vta_key_roles::posture::PQ_REQUIRED,
+            "this VTA's own identity is `pq`, and the request carries no verifying ML-DSA \
+             proof: this build verifies none on a Trust Task yet. Set [crypto] posture = \
+             \"hybrid\" to create identities",
+        ));
+    }
+    // §21.5: a `pq` identity accepts only the hybrid envelope, which the
+    // VTA's own identity must speak to reach it.
+    if posture == CryptoPosture::Pq && !own_identity_reaches_pq(deps).await? {
+        return Err(refused(
+            vta_key_roles::posture::OWN_IDENTITY_CLASSICAL,
+            "a `pq` identity accepts only the post-quantum DIDComm envelope, and this VTA's own \
+             identity does not speak it, so the VTA could not reach the new identity. Give the \
+             VTA's own identity an ML-KEM-1024 key-agreement key with [crypto] posture = \
+             \"hybrid\" first, or create it `hybrid`",
+        ));
+    }
     let now = Utc::now().timestamp();
 
     // §7: the context, then the right to mint. An unreachable context is
@@ -289,6 +348,7 @@ pub async fn create_key_role_identity(
 }
 
 /// `assuranceLevel`, and the recovery commitment it requires or forbids.
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 fn requested_level(request: &Request) -> Result<KeyAssuranceLevel, KeyRoleCreateError> {
     let n = *request.payload.assurance_level;
     let level = u64::try_from(n)
@@ -401,6 +461,7 @@ impl WebvhCreateParameters {
 }
 
 /// The key-role template the request names (CONVENTIONS §4 item 1).
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 async fn resolve_key_role_template(
     deps: &CreateDidWebvhDeps<'_>,
     request: &Request,
@@ -547,7 +608,8 @@ fn refuse_unlisted_key_types(
 ) -> Result<(), KeyRoleCreateError> {
     #[allow(deprecated)] // superseded by 1.3, still served
     let before_shared_0_3 = type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_2;
-    let before_shared_0_4 = type_uri != vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_4;
+    let before_shared_0_4 = type_uri != vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_4
+        && type_uri != vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_5;
     match requests.iter().find(|r| {
         (before_shared_0_3 && r.key_type == KeyType::Mldsa87)
             || (before_shared_0_4 && r.key_type == KeyType::Mlkem1024)
@@ -559,6 +621,38 @@ fn refuse_unlisted_key_types(
         .into()),
         _ => Ok(()),
     }
+}
+
+fn posture_refusal(e: PostureRefusal) -> KeyRoleCreateError {
+    let details = match &e {
+        PostureRefusal::Unsupported { missing, .. } => Some(json!({ "missing": missing })),
+        _ => None,
+    };
+    match e.code() {
+        Some(code) => KeyRoleCreateError::Refused {
+            code,
+            message: e.to_string(),
+            details,
+        },
+        None => KeyRoleCreateError::App(AppError::Validation(e.to_string())),
+    }
+}
+
+/// Whether the VTA's own identity speaks the hybrid DIDComm envelope
+/// (`ownIdentityClassical`, CONVENTIONS §21.5).
+///
+/// TODO(crypto-posture): the shared classifier (`affinidi-did-common`'s
+/// `crypto_posture`) once the TDK publishes it.
+async fn own_identity_reaches_pq(deps: &CreateDidWebvhDeps<'_>) -> Result<bool, AppError> {
+    let Some(own) = deps.config.vta_did.as_deref() else {
+        return Ok(false);
+    };
+    let Some(log_did) = webvh_store::log_did_for(deps.webvh_ks, own).await? else {
+        return Ok(false);
+    };
+    Ok(super::key_role_append::read_head(deps.webvh_ks, &log_did)
+        .await?
+        .is_some_and(|h| vta_key_roles::posture::reaches_pq_hybrid(&h.document)))
 }
 
 /// One generated enum to another of the same wire shape.
@@ -589,6 +683,36 @@ async fn preview(
     // The document's non-key members, before any key is minted, so a
     // template-variable mistake costs nothing.
     let non_key = render_non_key(deps, request, ctx, template)?;
+    // `vta/dids/create/1.5` item 8: the posture suite's keys beside the
+    // layout's, for the channels the document has.
+    let layout: Vec<(IdentityKeyRole, KeyType)> = requests
+        .iter()
+        .filter(|r| r.slot == KeySlot::Current && r.role != IdentityKeyRole::Update)
+        .map(|r| (r.role, r.key_type))
+        .collect();
+    let suite = vta_key_roles::posture::create_mints(
+        &non_key,
+        &layout,
+        request.posture,
+        &PlanOptions::new(None, true),
+    )
+    .map_err(posture_refusal)?;
+    let mut requests: Vec<RoleKeyRequest> = requests.to_vec();
+    let at = requests
+        .iter()
+        .position(|r| r.role == IdentityKeyRole::Update)
+        .unwrap_or(requests.len());
+    for (i, (role, key_type)) in suite.into_iter().enumerate() {
+        requests.insert(
+            at + i,
+            RoleKeyRequest {
+                role,
+                key_type,
+                slot: KeySlot::Current,
+            },
+        );
+    }
+    let requests = requests.as_slice();
 
     // Where the log goes. A hosting service reserves the URI now: the DID is
     // derived from it, and the preview shows the DID.
@@ -652,7 +776,9 @@ async fn preview(
             })
         })
         .collect::<Result<Vec<_>, KeyRoleCreateError>>()?;
-    let document = vta_key_roles::render(&non_key, &role_keys, &[], &Assurance::RoleSeparated)?;
+    let mut document = vta_key_roles::render(&non_key, &role_keys, &[], &Assurance::RoleSeparated)?;
+    vta_key_roles::posture::finish_new_document(&mut document, request.posture)
+        .map_err(posture_refusal)?;
 
     let update = pending_of(&pending, IdentityKeyRole::Update, KeySlot::Current)?;
     let successor = pending_of(&pending, IdentityKeyRole::Update, KeySlot::Successor)?;
@@ -786,6 +912,7 @@ async fn preview(
 
 /// The template's document, every placeholder filled: the caller's
 /// variables and the ambient ones (CONVENTIONS §4: non-key members only).
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 fn render_non_key(
     deps: &CreateDidWebvhDeps<'_>,
     request: &Request,
@@ -1452,6 +1579,7 @@ pub(crate) fn own_identity_template(
 /// `Conflict` once this VTA has an identity; otherwise what a creation
 /// refuses.
 #[cfg(feature = "setup")]
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 pub async fn create_own_identity(
     deps: &CreateDidWebvhDeps<'_>,
     plans_ks: &KeyspaceHandle,
@@ -1514,6 +1642,9 @@ pub async fn create_own_identity(
         raw: raw.clone(),
         payload,
         type_uri: type_uri.to_string(),
+        // The own identity's keys follow its template (VTI-KEY-196); its
+        // posture is `[crypto] posture`'s, applied by the own-identity path.
+        posture: CryptoPosture::Classical,
     };
     let params = WebvhCreateParameters::read(raw.get("methodParameters"))?;
     check_level_floor(&template.template, level)?;

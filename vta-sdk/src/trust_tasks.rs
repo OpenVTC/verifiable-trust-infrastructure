@@ -641,6 +641,7 @@ pub const TASK_VTA_DIDS_UPGRADE_1_2: &str = spec_uri!(
 // name.
 
 /// `spec/vta/dids/create/1.4` — as 1.3 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by create 1.5 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_CREATE_1_4: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::create::v1_4::Payload,
@@ -648,6 +649,7 @@ pub const TASK_VTA_DIDS_CREATE_1_4: &str = spec_uri!(
 );
 
 /// `spec/vta/dids/keys/list/1.2` — as 1.1 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by keys/list 1.3 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_LIST_1_2: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::list::v1_2::Payload,
@@ -665,6 +667,7 @@ pub const TASK_VTA_DIDS_ATTEST_0_1: &str = spec_uri!(
 );
 
 /// `spec/vta/dids/update/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by update 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_UPDATE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::update::v1_3::Payload,
@@ -673,6 +676,7 @@ pub const TASK_VTA_DIDS_UPDATE_1_3: &str = spec_uri!(
 
 /// `spec/vta/dids/keys/add/1.4` — as 1.3 over `vta/dids/_shared/0.4`: an
 /// `mlkem1024` key may join `messaging`.
+#[allow(deprecated)] // superseded by keys/add 1.5 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_ADD_1_4: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::add::v1_4::Payload,
@@ -680,6 +684,7 @@ pub const TASK_VTA_DIDS_KEYS_ADD_1_4: &str = spec_uri!(
 );
 
 /// `spec/vta/dids/keys/rotate/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by keys/rotate 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_ROTATE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::rotate::v1_3::Payload,
@@ -688,6 +693,7 @@ pub const TASK_VTA_DIDS_KEYS_ROTATE_1_3: &str = spec_uri!(
 
 /// `spec/vta/dids/keys/retire/1.3` — as 1.2 over `vta/dids/_shared/0.4`: an
 /// `mlkem1024` key may be retired, completing or aborting its rotation.
+#[allow(deprecated)] // superseded by keys/retire 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_RETIRE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::retire::v1_3::Payload,
@@ -697,6 +703,7 @@ pub const TASK_VTA_DIDS_KEYS_RETIRE_1_3: &str = spec_uri!(
 /// `spec/vta/dids/keys/revoke/1.3` — as 1.2 over `vta/dids/_shared/0.4`: an
 /// `mlkem1024` key may be revoked, and its replacement is an ML-KEM key of
 /// the same or a higher parameter set (CONVENTIONS §14 item 7).
+#[allow(deprecated)] // superseded by keys/revoke 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_REVOKE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::revoke::v1_3::Payload,
@@ -704,10 +711,33 @@ pub const TASK_VTA_DIDS_KEYS_REVOKE_1_3: &str = spec_uri!(
 );
 
 /// `spec/vta/dids/upgrade/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by upgrade 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_UPGRADE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::upgrade::v1_3::Payload,
     "https://trusttasks.org/spec/vta/dids/upgrade/1.3"
+);
+
+// ─── vta/dids over vta/dids/_shared/0.5: cryptographic posture ────────────
+//
+// CONVENTIONS §21: an identity's posture — `classical`, `hybrid` or `pq` —
+// fixes the post-quantum keys it holds, its DIDComm `accept` lists, its
+// pre-rotation and its `cryptoPosture` declaration.
+
+/// `spec/vta/dids/create/1.5` — as 1.4 over `vta/dids/_shared/0.5`, with
+/// `posture`: the new identity's cryptographic posture.
+pub const TASK_VTA_DIDS_CREATE_1_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::create::v1_5::Payload,
+    "https://trusttasks.org/spec/vta/dids/create/1.5"
+);
+
+/// `spec/vta/dids/posture/set/1.0` — move an identity to a cryptographic
+/// posture: preview, then apply, one version. Auth: super-admin.
+pub const TASK_VTA_DIDS_POSTURE_SET_1_0: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::posture::set::v1_0::Payload,
+    "https://trusttasks.org/spec/vta/dids/posture/set/1.0"
 );
 
 /// `spec/vta/dids/methods/list/0.1` — the DID methods the VTA holds, lists and
@@ -5574,6 +5604,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_KEYS_RETIRE_1_3,
     TASK_VTA_DIDS_KEYS_REVOKE_1_3,
     TASK_VTA_DIDS_UPGRADE_1_3,
+    TASK_VTA_DIDS_CREATE_1_5,
+    TASK_VTA_DIDS_POSTURE_SET_1_0,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,
     TASK_VTA_DIDS_RESOLVE_0_2,

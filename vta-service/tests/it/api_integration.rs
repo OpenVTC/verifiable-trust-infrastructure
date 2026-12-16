@@ -1563,6 +1563,7 @@ const TASK_UPDATE_1_3: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3;
 /// does not hold is the declared `mlKemKeyNotHeld`.
 #[cfg(feature = "webvh")]
 #[tokio::test]
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 async fn update_1_3_lists_the_ml_kem_1024_key_over_the_spine() {
     let (app, ctx) = TestApp::new().await;
     let (_token, _scid, did) = create_test_webvh_did(&app, &ctx, "mlkem-spine").await;

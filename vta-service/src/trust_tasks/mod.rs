@@ -125,6 +125,8 @@ mod dids_keys_retire;
 mod dids_keys_revoke;
 #[cfg(feature = "webvh")]
 mod dids_keys_rotate;
+#[cfg(feature = "webvh")]
+mod dids_posture;
 mod dids_step_up;
 #[cfg(feature = "webvh")]
 mod dids_update;
@@ -4446,6 +4448,10 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_4 => dids_create::handle_create
         [ Mutating None false ],
+    // 1.5 over `vta/dids/_shared/0.5`: `posture` (CONVENTIONS §21).
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_5 => dids_create::handle_create
+        [ Mutating None false ],
     // A key-role identity's keys, role by role (key-roles plan, step 8): a
     // read of its log and custodian records. The custody projection discloses
     // the custody layout to the identity's administrators only (CONVENTIONS
@@ -4500,6 +4506,12 @@ dispatch_table! {
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_4 => dids_keys_add::handle_keys_add
+        [ Destructive None false ],
+    // An identity moved to a cryptographic posture (CONVENTIONS §21.7): one
+    // did:webvh log entry minting or retiring role keys and rewriting the
+    // DIDComm `accept` lists, held for a step-up bound to its preview.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0 => dids_posture::handle_posture_set
         [ Destructive None false ],
     // A role of a key-role identity rotated (key-roles plan, step 9): one
     // did:webvh log entry that moves the update key, and for every role but

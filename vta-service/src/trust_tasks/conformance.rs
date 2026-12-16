@@ -8130,6 +8130,120 @@ fn table() -> Vec<(&'static str, Conformance)> {
         ));
     }
 
+    // ─── vta/dids over vta/dids/_shared/0.5: cryptographic posture ──
+    //
+    // `vta/dids/create/1.5` (1.4 with `posture`) and `vta/dids/posture/set/1.0`,
+    // in the shapes `operations::did_webvh::key_roles` and `key_roles_posture`
+    // build them (CONVENTIONS §21).
+    #[cfg(feature = "webvh")]
+    {
+        const DID: &str = "did:webvh:QmScid:vtc.example";
+        t.push((
+            uris::TASK_VTA_DIDS_CREATE_1_5,
+            checked!(
+                specs::vta::dids::create::v1_5::Payload,
+                specs::vta::dids::create::v1_5::Response,
+                json!({
+                    "contextId": "vtc-example",
+                    "method": "webvh",
+                    "template": "vta-key-roles",
+                    "templateVars": { "URL": "https://vtc.example" },
+                    "assuranceLevel": 2,
+                    "posture": "hybrid",
+                    "methodParameters": { "serverId": "host-1" },
+                    "previewId": "pv_0123456789abcdef0123456789abcdef",
+                }),
+                json!({
+                    "did": DID,
+                    "outcome": "applied",
+                    "method": "webvh",
+                    "contextId": "vtc-example",
+                    "assuranceLevel": 2,
+                    "newVersionId": "1-QmEntry",
+                    "publication": { "selfPublish": false },
+                    "keys": [{
+                        "role": "messaging",
+                        "keyType": "mlkem1024",
+                        "state": "active",
+                        "publicKeyMultibase": "z2SyKem",
+                        "verificationMethod": format!("{DID}#zQmKem"),
+                        "relationships": ["keyAgreement"],
+                        "publishedInVersionId": "1-QmEntry",
+                    }],
+                })
+            ),
+        ));
+        let request = json!({
+            "did": DID,
+            "posture": "hybrid",
+            "attestationKeyType": "mldsa44",
+            "expectedVersionId": "2-QmEntry",
+            "previewId": "pv_0123456789abcdef0123456789abcdef",
+        });
+        let preview = json!({
+            "did": DID,
+            "posture": "classical",
+            "outcome": "preview",
+            "preview": {
+                "previewId": "pv_0123456789abcdef0123456789abcdef",
+                "method": "webvh",
+                "expiresAt": "2026-12-16T12:00:00Z",
+                "baseVersionId": "2-QmEntry",
+                "assuranceLevel": 2,
+                "changes": [
+                    {
+                        "op": "addKey",
+                        "role": "messaging",
+                        "keyType": "mlkem1024",
+                        "publicKeyMultibase": "z2SyKem",
+                        "verificationMethod": format!("{DID}#zQmKem"),
+                        "relationships": ["keyAgreement"],
+                    },
+                    {
+                        "op": "setServiceAccept",
+                        "role": "messaging",
+                        "service": "#didcomm",
+                        "accept": ["didcomm/v2", "didcomm/v2;env=pq-hybrid"],
+                    },
+                    {
+                        "op": "rotateUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "publicKeyMultibase": "z6MkCommitted",
+                    },
+                    {
+                        "op": "commitUpdateKey",
+                        "role": "update",
+                        "keyType": "ed25519",
+                        "commitment": "QmSuccessorHash",
+                    },
+                ],
+                "document": { "id": DID },
+                "updateKeyRotates": true,
+                "warnings": ["noWitnesses", "roleKeysInBackups", "cachedDocumentsSendClassical"],
+            },
+            "keys": [{
+                "role": "messaging",
+                "keyType": "mlkem1024",
+                "state": "pending",
+                "publicKeyMultibase": "z2SyKem",
+                "verificationMethod": format!("{DID}#zQmKem"),
+                "relationships": ["keyAgreement"],
+            }],
+        });
+        // The applied answer is parsed into the same generated type by the
+        // handler on the way out (`dids_posture_tests`).
+        t.push((
+            uris::TASK_VTA_DIDS_POSTURE_SET_1_0,
+            checked!(
+                specs::vta::dids::posture::set::v1_0::Payload,
+                specs::vta::dids::posture::set::v1_0::Response,
+                request,
+                preview
+            ),
+        ));
+    }
+
     // ─── vta/dids/keys/rotate/1.1 and 1.2: a role rotated (step 9) ─
     //
     // The applied responses — the `update` authority moved (1.1) and an
