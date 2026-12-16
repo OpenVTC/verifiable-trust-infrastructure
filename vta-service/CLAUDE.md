@@ -1881,7 +1881,7 @@ When adding a flow, add it here and a line to the root index.
   never holds a credential. The subsystem is `vta-payments`
   (`AppState.payments`, configured by `[payments]`); `trust_tasks/payments.rs`
   is the spine's half: it authenticates and describes the caller, the
-  subsystem decides. Twenty draft tasks, pinned in `vti-specs-payments`
+  subsystem decides. Twenty-two draft tasks, pinned in `vti-specs-payments`
   under a provisional authority (`trust-tasks.affinidi.com`), are served
   behind the feature.
 - **Invariants to preserve**: the seven `payment-*` capabilities are

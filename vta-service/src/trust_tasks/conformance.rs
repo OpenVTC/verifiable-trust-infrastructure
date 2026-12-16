@@ -9309,6 +9309,30 @@ fn payments_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 parses::<w::unfreeze::v0_1::Response>,
             ),
         ),
+        (
+            p::TRANSACTIONS_ANNOTATE,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "reference": "order-1", "note": "for the garden"}),
+                parses::<w::transactions::annotate::v0_1::Payload>,
+                validates::<w::transactions::annotate::v0_1::Payload>,
+            ),
+            (
+                json!({"reference": "order-1", "note": "for the garden"}),
+                parses::<w::transactions::annotate::v0_1::Response>,
+            ),
+        ),
+        (
+            p::TRANSACTIONS_FLAG,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "reference": "order-1", "flag": "notReceived"}),
+                parses::<w::transactions::flag::v0_1::Payload>,
+                validates::<w::transactions::flag::v0_1::Payload>,
+            ),
+            (
+                json!({"reference": "order-1", "note": "for the garden", "flag": "notReceived"}),
+                parses::<w::transactions::flag::v0_1::Response>,
+            ),
+        ),
     ]
 }
 

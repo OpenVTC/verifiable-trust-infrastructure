@@ -586,7 +586,7 @@
         "payment",
         "history"
       ],
-      "description": "One payment as an export carries it: the payment, every state it entered, and its receipt when it has one.",
+      "description": "One payment as an export carries it: the payment, every state it entered, its receipt when it has one, and the owner's note and flag when it has them.",
       "properties": {
         "payment": {
           "$ref": "#/$defs/Payment"
@@ -601,6 +601,22 @@
         },
         "receipt": {
           "$ref": "#/$defs/Receipt"
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "The owner's own note on the payment. Absent when there is none."
+        },
+        "flag": {
+          "type": "string",
+          "enum": [
+            "unrecognised",
+            "wrongAmount",
+            "notReceived",
+            "other"
+          ],
+          "description": "Why the owner questions the payment. Absent when it is not flagged."
         }
       }
     }

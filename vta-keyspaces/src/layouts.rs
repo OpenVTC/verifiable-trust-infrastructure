@@ -2064,6 +2064,13 @@ pub const PAYMENTS_INSTRUMENTS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"mandate:",
             segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
         },
+        // `mark:<instrument id>\0<payment reference>`: the owner's own note
+        // and flag on a payment. Point reads only.
+        Family {
+            name: "mark",
+            head: b"mark:",
+            segments: &[Segment::hidden(b'\0'), Segment::hidden_rest()],
+        },
     ],
 };
 

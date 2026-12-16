@@ -96,6 +96,10 @@ fn mandate_prefix(instrument: &str) -> Result<String, StoreError> {
     Ok(format!("mandate:{}\0", segment(instrument)?))
 }
 
+fn mark_prefix(instrument: &str) -> Result<String, StoreError> {
+    Ok(format!("mark:{}\0", segment(instrument)?))
+}
+
 fn ledger_key(instrument: &str) -> Result<String, StoreError> {
     Ok(format!("ledger:{}", segment(instrument)?))
 }
@@ -120,6 +124,19 @@ async fn scan<T: serde::de::DeserializeOwned>(
         .into_iter()
         .map(|(_, value)| serde_json::from_slice(&value).map_err(|_| StoreError::Corrupt(what)))
         .collect()
+}
+
+/// What an owner keeps with one payment for their own records. Never sent
+/// to a seller, a provider or an agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OwnerMark {
+    /// The owner's note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Why the owner questions the payment, as the flag task names it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag: Option<String>,
 }
 
 /// The payments keyspaces.
@@ -181,6 +198,31 @@ impl PaymentStores {
     pub async fn remove_mandate(&self, instrument: &str, id: &str) -> Result<(), StoreError> {
         let key = mandate_prefix(instrument)? + segment(id)?;
         Ok(self.instruments.remove(key).await?)
+    }
+
+    /// The owner's note and flag on one payment. An empty mark is removed.
+    pub async fn put_mark(
+        &self,
+        instrument: &str,
+        reference: &PaymentReference,
+        mark: &OwnerMark,
+    ) -> Result<(), StoreError> {
+        checked("mark", mark)?;
+        let key = mark_prefix(instrument)? + reference.as_str();
+        if mark.note.is_none() && mark.flag.is_none() {
+            return Ok(self.instruments.remove(key).await?);
+        }
+        Ok(self.instruments.insert(key, mark).await?)
+    }
+
+    /// The owner's note and flag on one payment; empty when there is none.
+    pub async fn mark(
+        &self,
+        instrument: &str,
+        reference: &PaymentReference,
+    ) -> Result<OwnerMark, StoreError> {
+        let key = mark_prefix(instrument)? + reference.as_str();
+        Ok(self.instruments.get(key).await?.unwrap_or_default())
     }
 
     /// An instrument's ledger, read for a [`commit`](Self::commit).

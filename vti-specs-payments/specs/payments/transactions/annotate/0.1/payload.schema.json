@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/transactions/annotate/0.1",
+  "title": "Payments — Annotate Transaction — payload",
+  "description": "The request payload of payments/transactions/annotate. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "instrumentId",
+    "reference",
+    "note"
+  ],
+  "properties": {
+    "instrumentId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The instrument."
+    },
+    "reference": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/PaymentReference",
+      "description": "The payment."
+    },
+    "note": {
+      "type": "string",
+      "maxLength": 500,
+      "description": "The note to keep with the payment, replacing any note held. An empty string removes it."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Annotate Transaction — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "reference"
+      ],
+      "properties": {
+        "reference": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/PaymentReference",
+          "description": "The payment."
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "The note held. Absent when there is none."
+        },
+        "flag": {
+          "type": "string",
+          "enum": [
+            "unrecognised",
+            "wrongAmount",
+            "notReceived",
+            "other"
+          ],
+          "description": "Why the owner flagged the payment. Absent when it is not flagged."
+        }
+      }
+    }
+  }
+}

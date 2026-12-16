@@ -487,6 +487,8 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     // Stops an instrument: it can only reduce what may be spent.
     ("payments/freeze", Risk::Mutating),
     ("payments/unfreeze", Risk::Mutating),
+    ("payments/transactions/annotate", Risk::Mutating),
+    ("payments/transactions/flag", Risk::Mutating),
     ("payments/instruments/enrol", Risk::Mutating),
     ("payments/instruments/suspend", Risk::Mutating),
     ("payments/instruments/resume", Risk::Mutating),
@@ -1696,6 +1698,8 @@ mod tests {
             "transactions/export",
             "freeze",
             "unfreeze",
+            "transactions/annotate",
+            "transactions/flag",
         ] {
             let slug = format!("payments/{task}");
             assert!(

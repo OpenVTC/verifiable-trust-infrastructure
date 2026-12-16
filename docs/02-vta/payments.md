@@ -89,7 +89,7 @@ any of them, an administrator's included.
 | `payment-instrument-read` | see instruments it owns or may use (brand, last four digits, state), their limits and usage, and its own mandates |
 | `payment-instrument-manage` | enrol an instrument, and suspend, resume, unfreeze, move or delete one **it owns**; freeze one it may see |
 | `payment-policy-manage` | set the limits of an instrument it owns |
-| `payment-pay` | give and revoke mandates on an instrument it owns, and deny a waiting payment |
+| `payment-pay` | give and revoke mandates on an instrument it owns, deny a waiting payment, and keep a note or a flag on one of its payments |
 | `payment-request` | as an agent, ask for a payment in a context it may act in, and read or withdraw its own; freeze a card it may use |
 | `payment-history-read` | read every payment on an instrument it may see |
 | `payment-history-export` | take a copy of the payments, histories and receipts of a card it owns, or of one it may see and holds `payment-history-read` for |
@@ -180,6 +180,14 @@ The owner can also decide without a device prompt, with
 - **A receipt** (`payments/receipts/get`): the seller's receipt for one
   payment, as the VTA kept it, for anyone who may see that payment. It is the
   seller's own text.
+- **A note or a flag** (`payments/transactions/annotate`,
+  `payments/transactions/flag`): the owner keeps a note of their own with a
+  payment, or marks it as one they question (`unrecognised`, `wrongAmount`,
+  `notReceived`, `other`). Both are the owner's records only: they change
+  nothing about the payment, stop nothing, and are never sent to a seller or
+  an agent. A flag is not a dispute; a dispute is raised with the card's
+  issuer or the provider, and the export is what the owner takes there. The
+  audit trail records that a note was set, not what it says.
 - **Export** (`payments/transactions/export`): a copy of a card's payments
   with their histories and receipts, optionally for a period. It needs
   `payment-history-export`, which reading history does not give, and each

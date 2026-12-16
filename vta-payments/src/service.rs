@@ -44,7 +44,7 @@ use crate::model::{
 };
 use crate::money::Currency;
 use crate::rail::{EnrolOutcome, EnrolRequest, Rail, RailError};
-use crate::store::{InstrumentRecord, PaymentStores, StoreError};
+use crate::store::{InstrumentRecord, OwnerMark, PaymentStores, StoreError};
 
 /// The most steps one `payments/pay` takes before it answers.
 const MAX_STEPS: usize = 16;
@@ -221,6 +221,10 @@ pub mod actions {
     pub const INSTRUMENT_FREEZE: &str = "payments.instrument.freeze";
     /// A frozen instrument was put back into use by its owner.
     pub const INSTRUMENT_UNFREEZE: &str = "payments.instrument.unfreeze";
+    /// The owner set or removed their note on a payment.
+    pub const PAYMENT_ANNOTATE: &str = "payments.payment.annotate";
+    /// The owner set or removed their flag on a payment.
+    pub const PAYMENT_FLAG: &str = "payments.payment.flag";
     /// A copy of an instrument's payments was taken out.
     pub const HISTORY_EXPORT: &str = "payments.history.export";
 
@@ -240,6 +244,8 @@ pub mod actions {
         HISTORY_EXPORT,
         INSTRUMENT_FREEZE,
         INSTRUMENT_UNFREEZE,
+        PAYMENT_ANNOTATE,
+        PAYMENT_FLAG,
     ];
 }
 
@@ -530,6 +536,17 @@ fn denial_to_wire(denial: &Denial) -> (&'static str, Option<&str>) {
         Denial::SellerDeclined { reason } => ("sellerDeclined", Some(reason)),
         Denial::NeverCharged => ("neverCharged", None),
     }
+}
+
+fn mark_to_wire(reference: &PaymentReference, mark: &OwnerMark) -> Value {
+    let mut wire = json!({ "reference": reference });
+    if let Some(note) = &mark.note {
+        wire["note"] = json!(note);
+    }
+    if let Some(flag) = &mark.flag {
+        wire["flag"] = json!(flag);
+    }
+    wire
 }
 
 /// A receipt as kept. The engine removed what read as card data before it
@@ -1544,6 +1561,70 @@ impl Payments {
         to_wire(response)
     }
 
+    /// The owner's payment for a note or a flag, and the mark held on it.
+    async fn marked(
+        &self,
+        caller: &Caller<'_>,
+        payload: &Value,
+        action: &str,
+    ) -> Result<(String, PaymentReference, OwnerMark), ServiceError> {
+        let id = text(payload, "instrumentId")?;
+        self.owned(caller, id, caller.capabilities.pay, action)
+            .await?;
+        let reference = PaymentReference::new(text(payload, "reference")?)
+            .map_err(|_| ServiceError::Malformed("not a payment reference"))?;
+        if self.stores.payment(id, &reference).await?.is_none() {
+            return Err(ServiceError::Declared(codes::PAYMENT_NOT_FOUND));
+        }
+        let mark = self.stores.mark(id, &reference).await?;
+        Ok((id.to_owned(), reference, mark))
+    }
+
+    /// `payments/transactions/annotate`: the owner's own note on a payment.
+    pub async fn annotate(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::transactions::annotate::v0_1::Payload,
+    ) -> Result<wire::transactions::annotate::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        if guard::check_json(&payload).is_err() {
+            return Err(ServiceError::Declared(codes::CARD_DATA_REFUSED));
+        }
+        let action = actions::PAYMENT_ANNOTATE;
+        let (id, reference, mut mark) = self.marked(caller, &payload, action).await?;
+        let note = Some(bounded(text(&payload, "note")?, 500)).filter(|note| !note.is_empty());
+        if note != mark.note {
+            // The audit trail says a note was set, never what it says.
+            let detail = json!({"reference": reference, "set": note.is_some()});
+            self.audit(caller, action, &id, "success", detail).await?;
+            mark.note = note;
+            self.stores.put_mark(&id, &reference, &mark).await?;
+        }
+        to_wire(mark_to_wire(&reference, &mark))
+    }
+
+    /// `payments/transactions/flag`: the owner questions a payment. Their
+    /// own record; it moves no money and stops nothing.
+    pub async fn flag(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::transactions::flag::v0_1::Payload,
+    ) -> Result<wire::transactions::flag::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let action = actions::PAYMENT_FLAG;
+        let (id, reference, mut mark) = self.marked(caller, &payload, action).await?;
+        let flag = Some(text(&payload, "flag")?)
+            .filter(|flag| *flag != "none")
+            .map(str::to_owned);
+        if flag != mark.flag {
+            let detail = json!({"reference": reference, "before": mark.flag, "after": flag});
+            self.audit(caller, action, &id, "success", detail).await?;
+            mark.flag = flag;
+            self.stores.put_mark(&id, &reference, &mark).await?;
+        }
+        to_wire(mark_to_wire(&reference, &mark))
+    }
+
     /// `payments/transactions/export`: a copy of an instrument's payments,
     /// with their histories and receipts. Recorded before it is answered.
     pub async fn export_payments(
@@ -1613,9 +1694,14 @@ impl Payments {
             })
             .filter(|payment| after.is_none_or(|after| payment.reference.as_str() > after));
         let page: Vec<PaymentRecord> = matching.by_ref().take(limit).collect();
+        let mut marks = Vec::with_capacity(page.len());
+        for payment in &page {
+            marks.push(self.stores.mark(id, &payment.reference).await?);
+        }
         let exported: Vec<Value> = page
             .iter()
-            .map(|payment| {
+            .zip(&marks)
+            .map(|(payment, mark)| {
                 let history: Vec<Value> = payment
                     .history
                     .iter()
@@ -1627,6 +1713,12 @@ impl Payments {
                 let mut entry = json!({"payment": payment_to_wire(payment), "history": history});
                 if let Some(receipt) = &payment.receipt {
                     entry["receipt"] = receipt_to_wire(receipt);
+                }
+                if let Some(note) = &mark.note {
+                    entry["note"] = json!(note);
+                }
+                if let Some(flag) = &mark.flag {
+                    entry["flag"] = json!(flag);
                 }
                 entry
             })

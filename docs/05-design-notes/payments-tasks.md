@@ -40,12 +40,13 @@ growing an allowlist.
     capability, `PaymentHistoryExport`, recorded before it is answered),
     `freeze` and `unfreeze` (decided 2026-12-16: an administrator of the
     context or an agent that may use the card freezes; only the owner
-    unfreezes). Specified, pinned, served, in the SDK catalogue and the MCP
+    unfreezes), `transactions/annotate` and `transactions/flag` (the owner's
+    own note and flag on a payment, kept beside it and exported with it;
+    neither changes the payment). Specified, pinned, served, in the SDK catalogue and the MCP
     guard.
     Verify: `cargo nextest run -p vta-service --features payments --lib -E
     'test(payments::tests) | test(conformance)'`.
-  - Open: `credentials/{request,list,revoke}`, `transactions/{annotate,flag}`,
-    `retention/{set,get}`, `providers/{configure,status}`.
+  - Open: `credentials/{request,list,revoke}`, `retention/{set,get}`, `providers/{configure,status}`.
 
 - [x] **S2 — The `payment.authorize` consent effect.** In the family's
   conventions (`_shared/0.1/CONVENTIONS.md` §5): who is asked (the

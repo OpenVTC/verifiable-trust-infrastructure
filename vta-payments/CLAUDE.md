@@ -67,6 +67,10 @@ Rules to keep:
   see the instrument (an administrator or an agent that uses it) may call: it
   only moves `Active` to `Frozen`, and `unfreeze` goes through `owned`. Never
   add a second exception, and never one that can start spending.
+- **An owner's note and flag are theirs alone.** `OwnerMark` is kept beside a
+  payment (`mark:`), never in `PaymentRecord`, so the engine never reads or
+  writes it. Never send one to a seller, a provider or an agent, never let it
+  change a payment's state, and never put a note's text in an audit row.
 - **Not visible is not found.** Use `visible` / `visible_payment`; never
   answer `permissionDenied` for an instrument the caller cannot see.
 - **An instrument is checked against the host before it pays.**

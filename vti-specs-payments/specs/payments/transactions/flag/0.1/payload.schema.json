@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/transactions/flag/0.1",
+  "title": "Payments — Flag Transaction — payload",
+  "description": "The request payload of payments/transactions/flag. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "instrumentId",
+    "reference",
+    "flag"
+  ],
+  "properties": {
+    "instrumentId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The instrument."
+    },
+    "reference": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/PaymentReference",
+      "description": "The payment."
+    },
+    "flag": {
+      "type": "string",
+      "enum": [
+        "unrecognised",
+        "wrongAmount",
+        "notReceived",
+        "other",
+        "none"
+      ],
+      "description": "Why the owner questions the payment; `none` removes the flag."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Flag Transaction — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "reference"
+      ],
+      "properties": {
+        "reference": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/PaymentReference",
+          "description": "The payment."
+        },
+        "note": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "The note held. Absent when there is none."
+        },
+        "flag": {
+          "type": "string",
+          "enum": [
+            "unrecognised",
+            "wrongAmount",
+            "notReceived",
+            "other"
+          ],
+          "description": "Why the owner flagged the payment. Absent when it is not flagged."
+        }
+      }
+    }
+  }
+}

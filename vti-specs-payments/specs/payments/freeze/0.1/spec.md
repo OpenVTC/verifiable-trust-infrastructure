@@ -46,6 +46,10 @@ errorCodes:
     meaning: >-
       No instrument has this identifier, or the caller may not see it. The two are not told apart.
     retryable: false
+  - code: payments:cardDataRefused
+    meaning: >-
+      A member carried what reads as a card number. The Wallet stores and forwards none, and the request was not acted on.
+    retryable: false
 related:
   - payments/unfreeze
   - payments/instruments/suspend
@@ -145,6 +149,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 | Code | Meaning | Retryable |
 |---|---|---|
 | `payments:instrumentNotFound` | No instrument has this identifier, or the caller may not see it. The two are not told apart. | no |
+| `payments:cardDataRefused` | A member carried what reads as a card number. The Wallet stores and forwards none, and the request was not acted on. | no |
 
 The framework's standard codes apply as well: `permissionDenied`, and `malformedRequest` for a payload that does not match the schema.
 

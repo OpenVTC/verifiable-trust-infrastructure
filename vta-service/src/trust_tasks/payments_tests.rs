@@ -880,3 +880,64 @@ async fn an_agent_or_an_administrator_freezes_and_only_the_owner_unfreezes() {
     let still = ok(&handle_freeze(&state, &agent, freeze()).await);
     assert_eq!(still["instrument"]["status"], "suspended");
 }
+
+// ── The owner's note and flag ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_owner_keeps_a_note_and_a_flag_with_a_payment_and_exports_them() {
+    let (state, _dir, id) = paid_world().await;
+    let owner = claims(OWNER, Role::Admin);
+    let agent = claims(AGENT, Role::Application);
+    let on = |extra: Value| {
+        let mut payload = json!({"instrumentId": id, "reference": "order-1"});
+        for (name, value) in extra.as_object().unwrap() {
+            payload[name] = value.clone();
+        }
+        payload
+    };
+    let annotate = |note: &str| doc(uris::TRANSACTIONS_ANNOTATE, on(json!({"note": note})));
+    let flag = |flag: &str| doc(uris::TRANSACTIONS_FLAG, on(json!({"flag": flag})));
+
+    let noted = ok(&handle_transactions_annotate(&state, &owner, annotate("for the garden")).await);
+    assert_eq!(noted["note"], "for the garden");
+    let flagged = ok(&handle_transactions_flag(&state, &owner, flag("notReceived")).await);
+    assert_eq!(flagged["flag"], "notReceived");
+    assert_eq!(flagged["note"], "for the garden");
+
+    // The agent that made the payment sets neither.
+    let out = handle_transactions_annotate(&state, &agent, annotate("mine")).await;
+    assert_eq!(code(&out), "permissionDenied", "{:#}", body(&out));
+    let out = handle_transactions_flag(&state, &agent, flag("none")).await;
+    assert_eq!(code(&out), "permissionDenied", "{:#}", body(&out));
+
+    // A note that reads as a card number is refused and not kept.
+    let out =
+        handle_transactions_annotate(&state, &owner, annotate("card 4242 4242 4242 4242")).await;
+    assert_eq!(code(&out), "payments:cardDataRefused", "{:#}", body(&out));
+
+    // A payment that does not exist.
+    let missing = json!({"instrumentId": id, "reference": "order-9", "flag": "other"});
+    let out = handle_transactions_flag(&state, &owner, doc(uris::TRANSACTIONS_FLAG, missing)).await;
+    assert_eq!(code(&out), "payments:paymentNotFound", "{:#}", body(&out));
+
+    // Both are in the export; the payment itself is unchanged.
+    let mut entry = crate::acl::get_acl_entry(&state.acl_ks, OWNER)
+        .await
+        .unwrap()
+        .unwrap();
+    entry.capabilities.push(Capability::PaymentHistoryExport);
+    store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+    let export = doc(uris::TRANSACTIONS_EXPORT, json!({"instrumentId": id}));
+    let all = ok(&handle_transactions_export(&state, &owner, export).await);
+    assert_eq!(all["payments"][0]["note"], "for the garden");
+    assert_eq!(all["payments"][0]["flag"], "notReceived");
+    assert_eq!(all["payments"][0]["payment"]["state"], "captured");
+
+    // Removing both leaves nothing behind.
+    ok(&handle_transactions_annotate(&state, &owner, annotate("")).await);
+    let cleared = ok(&handle_transactions_flag(&state, &owner, flag("none")).await);
+    assert!(
+        cleared.get("note").is_none() && cleared.get("flag").is_none(),
+        "{cleared:#}"
+    );
+}

@@ -1540,6 +1540,12 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // A stopped instrument stays stopped; an active one stays active.
     (trust_tasks::TASK_PAYMENTS_FREEZE_0_1, RetrySafe),
     (trust_tasks::TASK_PAYMENTS_UNFREEZE_0_1, RetrySafe),
+    // The note or flag given replaces the one held.
+    (
+        trust_tasks::TASK_PAYMENTS_TRANSACTIONS_ANNOTATE_0_1,
+        RetrySafe,
+    ),
+    (trust_tasks::TASK_PAYMENTS_TRANSACTIONS_FLAG_0_1, RetrySafe),
     // Replaces the setting whole. A blind re-run could put back a setting the
     // person has since replaced, so a retry is absorbed by the document id.
     (trust_tasks::TASK_HCP_CONTEXT_SOURCES_SET_0_1, Keyed),

@@ -588,8 +588,9 @@ pub const HCP: &[&str] = &[
 // stored have no field for one, and what a provider returns is checked by
 // `vta_payments::guard` before it is stored.
 
-/// Payment instruments, each with its own limits (`inst:<id>`), and the
-/// mandates in force on them (`mandate:<instrument>\0<id>`).
+/// Payment instruments, each with its own limits (`inst:<id>`), the
+/// mandates in force on them (`mandate:<instrument>\0<id>`), and the owner's
+/// own note and flag on a payment (`mark:<instrument>\0<reference>`).
 ///
 /// In [`BACKED_UP`]: the owner's instruments, limits and standing approvals.
 /// An instrument row holds a provider's reference to an enrolled payment

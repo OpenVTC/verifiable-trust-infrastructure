@@ -1,0 +1,17 @@
+[
+  {
+    "note": "Missing `flag`.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "reference": "order-1"
+    }
+  },
+  {
+    "note": "A flag the task does not define.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "reference": "order-1",
+      "flag": "fraud"
+    }
+  }
+]

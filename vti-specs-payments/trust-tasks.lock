@@ -24,7 +24,7 @@ source = "affinidi"
 slug = "payments/freeze"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/freeze/0.1"
-digest = "sha256:3e913cbad11f559a2bfed83b2f504b9542335b32f0e67ec918bbfd1da2c96473"
+digest = "sha256:59a52e62e8b3ce884534b72908bcc97fbcedd7658f2a2b3e4fb04b9d2521c5a0"
 
 [[task]]
 source = "affinidi"
@@ -126,10 +126,24 @@ digest = "sha256:1ae924c9eb8a9933402c4c1c1b9f4f66a5752139047b04505b3ea532b12d282
 
 [[task]]
 source = "affinidi"
+slug = "payments/transactions/annotate"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/transactions/annotate/0.1"
+digest = "sha256:5572541e6938526ce1eb6d0509d4c5b855b7ff4cf590780d8e2f6d966194ba18"
+
+[[task]]
+source = "affinidi"
 slug = "payments/transactions/export"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/transactions/export/0.1"
-digest = "sha256:bbba358fa06627e2647694184001c26f614cbb690400cbbcfcc07ed44bcc67ed"
+digest = "sha256:c6b88ef821cee568a4ec9969cfd2cc0160554948d9d6327753f6ea1001bc7409"
+
+[[task]]
+source = "affinidi"
+slug = "payments/transactions/flag"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/transactions/flag/0.1"
+digest = "sha256:0a9d3ff32694f48ff82ab0b393a9571e5c6c15cde27b524664d6ba18b019062b"
 
 [[task]]
 source = "affinidi"
