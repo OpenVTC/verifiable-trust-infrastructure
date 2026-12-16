@@ -850,6 +850,24 @@ pub async fn build_app_state(
     // The node's key engine: the one holder of the seed store past this point.
     let key_engine = Arc::new(crate::keys::engine::KeyEngine::new(seed_store.clone()));
 
+    // A raise of this VTA's own identity to key roles (VTI-KEY-147,
+    // `did_webvh::own_raise`): once marked, a document that cannot be read
+    // strictly refuses the start, whatever `allow_degraded` says — never the
+    // level-1 keys the raise retired (VTI-KEY-125); and a raise held with a
+    // signed entry is in flight again, its keys refused at every door until
+    // the supervisor settles it.
+    #[cfg(feature = "webvh")]
+    if let Some(vta_did) = config.vta_did.as_deref() {
+        crate::operations::did_webvh::own_raise::refuse_boot_if_unreadable(
+            vta_did,
+            Some(&webvh_ks),
+            Some(&webs_ks),
+        )
+        .await?;
+        crate::operations::did_webvh::own_raise::held_at_boot(&dids_plans_ks, &webvh_ks, vta_did)
+            .await;
+    }
+
     let auth = init_auth(
         &config,
         &key_engine,
@@ -1782,6 +1800,13 @@ pub async fn run_with(
         // in process, bounded, from the document as it then reads; `/readyz`
         // answers 503 while one is owed (#3340 review, L1).
         spawn_own_key_switch_retry(app_state.clone(), shutdown_rx.clone());
+
+        // A raise of this VTA's own identity left in flight — its publish
+        // unconfirmed, or held at boot — is settled in the background and the
+        // VTA switched to the level-2 keys once the host serves it
+        // (`operations::did_webvh::own_raise`, VTI-KEY-147).
+        #[cfg(feature = "webvh")]
+        crate::operations::did_webvh::own_raise::spawn(app_state.clone(), shutdown_rx.clone());
 
         // A change to a key-role identity whose request stopped while it was
         // being applied is finished by the service once the apply lease has
@@ -4223,7 +4248,9 @@ fn spawn_own_key_switch_retry(state: AppState, mut stop: watch::Receiver<bool>) 
 
 /// Where the running VTA's own keys are read from, for a switch to changed
 /// own key ids (`own_key_switch`).
-fn own_key_stores(state: &AppState) -> crate::operations::own_key_switch::OwnKeyStores<'_> {
+pub(crate) fn own_key_stores(
+    state: &AppState,
+) -> crate::operations::own_key_switch::OwnKeyStores<'_> {
     #[cfg(feature = "webvh")]
     let webvh_ks = Some(&state.webvh_ks);
     #[cfg(not(feature = "webvh"))]

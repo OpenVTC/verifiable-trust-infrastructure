@@ -1308,8 +1308,11 @@ in `retry_safety`.
   the session ended (it reconnects on the one socket with the new keys). No
   restart (`rotating_this_vtas_own_role_keys_switches_to_the_new_ids_in_process`).
   The document is read with no fallback (`self_keys::self_keys_strict`): a
-  switch that cannot read it retires every key held and leaves the switch
-  owed — not ready, retried with bounded backoff — rather than keep the
+  switch that cannot read it takes every key held out of use — withdrawn,
+  not retired, so a retry whose read lists the material under a new id
+  installs it; material a successful read proves unlisted is retired for good
+  (#3342 review, S1) — and leaves the switch owed — not ready, retried with
+  bounded backoff — rather than keep the
   conventional `#key-0`/`#key-1`, which after a raise are the retired keys
   (`an_unreadable_own_document_after_a_rotation_leaves_the_old_keys_refused_everywhere`).
   A crash between the publish and the switch recovers at boot, which reads
@@ -1323,9 +1326,10 @@ in `retry_safety`.
   must reload its secrets at a switch and at a retirement — which
   `own_key_switch::switch_to_own_document` now does, hooked into the own
   completion of a webvh / did:scid entry (`rotate::try_complete_own_rotation`)
-  and the did:webs role rotation; the raise and the retire/revoke doors keep
-  their refusals (`OWN_IDENTITY_UPGRADE_REFUSAL`, `OWN_IDENTITY_REFUSAL`) until
-  they call it. A restart loads only keys in force, because boot derives them
+  and the did:webs role rotation, and the raise of the VTA's own identity at
+  `vta/dids/upgrade/1.3` (`own_raise::switch_in`; 1.1 and 1.2 keep
+  `OWN_IDENTITY_UPGRADE_REFUSAL`); the retire/revoke doors keep their refusal
+  (`OWN_IDENTITY_REFUSAL`) until they call it. A restart loads only keys in force, because boot derives them
   through `derive_record_key`.
 - **Recorded, not changed:**
   - *No upper bound on `activatesAt` / `overlapUntil`, and no abort before

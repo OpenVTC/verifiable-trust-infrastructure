@@ -224,6 +224,39 @@ pub async fn set_published_version(
         .await
 }
 
+fn own_raised_key(did: &str) -> String {
+    format!("own_raised:{did}")
+}
+
+/// Record that `did`, the log DID of this VTA's own identity, is being or was
+/// raised to key roles (`vta/dids/upgrade`, VTI-KEY-147), naming the plan
+/// that raises it. Written before the raise is published and never removed:
+/// from then on the VTA reads its own document strictly — at boot and
+/// wherever it finds its own keys — and never falls back to the level-1
+/// convention (`#key-0`, `#key-1`), which after a raise names retired keys.
+/// A raise that was withdrawn leaves it: a level-1 document still reads.
+pub async fn mark_own_raised(
+    ks: &KeyspaceHandle,
+    did: &str,
+    preview_id: &str,
+) -> Result<(), AppError> {
+    ks.insert_raw(own_raised_key(did), preview_id.as_bytes().to_vec())
+        .await
+}
+
+/// Whether [`mark_own_raised`] recorded a raise of `did`.
+pub async fn own_raised(ks: &KeyspaceHandle, did: &str) -> Result<bool, AppError> {
+    Ok(ks.get_raw(own_raised_key(did)).await?.is_some())
+}
+
+/// The plan [`mark_own_raised`] last recorded as raising `did`, if any.
+pub async fn own_raise_plan(ks: &KeyspaceHandle, did: &str) -> Result<Option<String>, AppError> {
+    Ok(ks
+        .get_raw(own_raised_key(did))
+        .await?
+        .map(|raw| String::from_utf8_lossy(&raw).into_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2027,12 +2027,15 @@ fn plan_removals(plan: &Plan) -> Vec<(String, String)> {
 }
 
 /// Whether `plan` raises a level-1 identity (`vta/dids/upgrade`), whose entry
-/// is signed by the level-1 update key's one admission.
-#[cfg(feature = "webvh")] // the reconciler's `settle`, its one caller
+/// is signed by the level-1 update key's one admission. Every served
+/// version: 1.3 was left out when it was added, so a stopped 1.3 raise was
+/// released rather than set aside, and a held own raise went unrecognised.
+#[cfg(feature = "webvh")] // the reconciler's `settle` and `own_raise`
 pub(crate) fn is_raise_plan(plan: &Plan) -> bool {
     let task = vta_key_roles::plan::bare(&plan.type_uri);
     task == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
         || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
+        || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3
 }
 
 /// Whether `plan` is a revocation for compromise: its change revokes a key

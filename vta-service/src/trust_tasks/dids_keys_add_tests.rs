@@ -1052,20 +1052,22 @@ async fn the_hybrid_profile_is_not_added_where_the_vta_cannot_open_it() {
         Vec::<String>::new()
     );
 
-    // Its own, setting on, but the key added is classical.
+    // Its own, setting on, but the key added is classical: refused outright
+    // (#3342 review — the own identity takes only an ML-KEM-1024 key here),
+    // and the document is left as it was.
     let h = H::new().await;
     let did = h.create_with_didcomm(&sa).await;
     h.make_own(&did, true).await;
-    h.add(
-        &sa,
-        ADD_1_4,
-        json!({ "did": did, "role": "messaging", "keyType": "x25519" }),
-    )
-    .await;
-    assert_eq!(
-        didcomm_accepts(&h.document(&did).await),
-        Vec::<String>::new()
-    );
+    let before = h.document(&did).await;
+    let b = h
+        .call(
+            &sa,
+            ADD_1_4,
+            json!({ "did": did, "role": "messaging", "keyType": "x25519" }),
+        )
+        .await;
+    assert!(b.to_string().contains("vta/dids/upgrade/1.3"), "{b}");
+    assert_eq!(h.document(&did).await, before);
 }
 
 /// No automatic republication: an own identity that already carries an
