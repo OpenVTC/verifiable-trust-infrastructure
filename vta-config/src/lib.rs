@@ -3054,7 +3054,7 @@ mod validate_tests {
         if vti_common::config::PQ_POSTURE_AVAILABLE {
             assert!(loaded.is_ok());
         } else {
-            let err = loaded.err().expect("refused").to_string();
+            let err = loaded.expect_err("refused").to_string();
             assert!(err.contains("posture = \"hybrid\""), "{err}");
         }
     }
