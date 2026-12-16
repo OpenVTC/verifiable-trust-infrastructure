@@ -1505,7 +1505,7 @@ pub async fn apply_inputs(
                     inputs.public_url.as_deref(),
                     messaging.as_ref().map(|m| m.mediator_did.as_str()),
                     didcomm,
-                    didcomm && wizard_config.crypto.pq_hybrid_didcomm,
+                    didcomm && wizard_config.crypto.own_pq_hybrid_didcomm(),
                 );
                 let plans_ks = store.keyspace(crate::keyspaces::DIDS_PLANS)?;
                 create_vta_did_webvh_level2(
