@@ -1881,7 +1881,7 @@ When adding a flow, add it here and a line to the root index.
   never holds a credential. The subsystem is `vta-payments`
   (`AppState.payments`, configured by `[payments]`); `trust_tasks/payments.rs`
   is the spine's half: it authenticates and describes the caller, the
-  subsystem decides. Eighteen draft tasks, pinned in `vti-specs-payments`
+  subsystem decides. Twenty draft tasks, pinned in `vti-specs-payments`
   under a provisional authority (`trust-tasks.affinidi.com`), are served
   behind the feature.
 - **Invariants to preserve**: the seven `payment-*` capabilities are
@@ -1920,6 +1920,10 @@ When adding a flow, add it here and a line to the root index.
   `evidenceRequired` / `evidenceInvalid` leaving the payment waiting. This is
   the only place the decision handler accepts `evidence`: never widen that to
   other approver sets, and never treat a carried proof as optional to verify.
+  `freeze` is the one change to an instrument that is not its owner's: whoever
+  may see it and holds `PaymentInstrumentManage` or `PaymentRequest` may stop
+  it, and only the owner unfreezes. Keep it that way round: a freeze may only
+  ever reduce what can be spent.
   `transactions/export` takes records out of the VTA: it needs
   `PaymentHistoryExport` (reading history is not enough) and writes its audit
   row before it answers.

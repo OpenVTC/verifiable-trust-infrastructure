@@ -217,6 +217,10 @@ pub mod actions {
     pub const PAYMENT_CANCEL: &str = "payments.payment.cancel";
     /// An instrument's scope was replaced.
     pub const SCOPE_SET: &str = "payments.scope.set";
+    /// An instrument was frozen by a party that may use or administer it.
+    pub const INSTRUMENT_FREEZE: &str = "payments.instrument.freeze";
+    /// A frozen instrument was put back into use by its owner.
+    pub const INSTRUMENT_UNFREEZE: &str = "payments.instrument.unfreeze";
     /// A copy of an instrument's payments was taken out.
     pub const HISTORY_EXPORT: &str = "payments.history.export";
 
@@ -234,6 +238,8 @@ pub mod actions {
         PAYMENT_CANCEL,
         SCOPE_SET,
         HISTORY_EXPORT,
+        INSTRUMENT_FREEZE,
+        INSTRUMENT_UNFREEZE,
     ];
 }
 
@@ -992,6 +998,67 @@ impl Payments {
             return Err(self.refused(caller, action, id).await);
         }
         Ok(json!({ "instrument": instrument_to_wire(&record.instrument) }))
+    }
+
+    /// `payments/freeze`: the stop button for a party that is not the owner.
+    ///
+    /// The one change to an instrument that does not go through `owned`:
+    /// whoever may see it, as an administrator (`PaymentInstrumentManage`) or
+    /// as an agent that may use it (`PaymentRequest`), may stop it. It can
+    /// only stop spending, and only the owner undoes it.
+    pub async fn freeze(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::freeze::v0_1::Payload,
+    ) -> Result<wire::freeze::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        if guard::check_json(&payload).is_err() {
+            return Err(ServiceError::Declared(codes::CARD_DATA_REFUSED));
+        }
+        let id = text(&payload, "instrumentId")?;
+        let action = actions::INSTRUMENT_FREEZE;
+        let context = payload.get("context").and_then(Value::as_str);
+        let mut record = self.visible(caller, id, context).await?;
+        if !(caller.capabilities.instrument_manage || caller.capabilities.request) {
+            return Err(self.refused(caller, action, id).await);
+        }
+        match record.instrument.status {
+            InstrumentStatus::Active => {
+                let reason = payload
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(|reason| bounded(reason, 200));
+                self.audit(caller, action, id, "success", json!({"reason": reason}))
+                    .await?;
+                record.instrument.status = InstrumentStatus::Frozen;
+                self.stores.put_instrument(&record).await?;
+            }
+            // Already stopped: a freeze never replaces the owner's suspension.
+            InstrumentStatus::Frozen | InstrumentStatus::Suspended => {}
+            _ => return Err(self.refused(caller, action, id).await),
+        }
+        to_wire(json!({ "instrument": instrument_to_wire(&record.instrument) }))
+    }
+
+    /// `payments/unfreeze`: the owner, and nobody else, puts a frozen
+    /// instrument back into use.
+    pub async fn unfreeze(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::unfreeze::v0_1::Payload,
+    ) -> Result<wire::unfreeze::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let response = self
+            .set_status(
+                caller,
+                id,
+                actions::INSTRUMENT_UNFREEZE,
+                InstrumentStatus::Frozen,
+                InstrumentStatus::Active,
+            )
+            .await?;
+        to_wire(response)
     }
 
     /// `payments/instruments/suspend`.

@@ -9285,6 +9285,30 @@ fn payments_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 parses::<w::transactions::export::v0_1::Response>,
             ),
         ),
+        (
+            p::FREEZE,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "context": "home", "reason": "an unknown seller"}),
+                parses::<w::freeze::v0_1::Payload>,
+                validates::<w::freeze::v0_1::Payload>,
+            ),
+            (
+                json!({"instrument": {"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "kind": "ownerCard", "owner": "did:key:z6MkPaymentsOwnerExample", "label": "Everyday card", "scope": {"kind": "context", "path": "home"}, "status": "frozen", "rails": ["org.openvtc.payments.simulated"]}}),
+                parses::<w::freeze::v0_1::Response>,
+            ),
+        ),
+        (
+            p::UNFREEZE,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710"}),
+                parses::<w::unfreeze::v0_1::Payload>,
+                validates::<w::unfreeze::v0_1::Payload>,
+            ),
+            (
+                json!({"instrument": {"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "kind": "ownerCard", "owner": "did:key:z6MkPaymentsOwnerExample", "label": "Everyday card", "scope": {"kind": "context", "path": "home"}, "status": "active", "rails": ["org.openvtc.payments.simulated"]}}),
+                parses::<w::unfreeze::v0_1::Response>,
+            ),
+        ),
     ]
 }
 

@@ -53,7 +53,7 @@ related:
 
 ## Abstract
 
-The **Payments — Set Scope** Trust Task. An *Owner* tells a *Wallet* where an instrument may be used from now on: anywhere in the Wallet, in one context, or in a context and everything beneath it. The new scope replaces the old one and binds the next payment. To read an instrument's scope, use [`payments/instruments/get`](../../instruments/get/0.1/spec.md).
+The **Payments — Set Scope** Trust Task. An *Owner* tells a *Wallet* where an instrument may be used from now on: anywhere in the Wallet, in one context, or in a context and everything beneath it. The new scope replaces the old one and binds the next payment. To read an instrument's scope, use [`payments/instruments/get`](../../../instruments/get/0.1/spec.md).
 
 It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../../_shared/0.1/CONVENTIONS.md).
 

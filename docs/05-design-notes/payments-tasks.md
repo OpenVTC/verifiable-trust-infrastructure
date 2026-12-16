@@ -37,14 +37,15 @@ growing an allowlist.
 - [ ] **S1c — The rest of the family.**
   - Done: `scope/set` (an owner moves an instrument; `scope/get` is
     `instruments/get`), `receipts/get`, `transactions/export` (its own
-    capability, `PaymentHistoryExport`, recorded before it is answered).
-    Specified, pinned, served, in the SDK catalogue and the MCP guard.
+    capability, `PaymentHistoryExport`, recorded before it is answered),
+    `freeze` and `unfreeze` (decided 2026-12-16: an administrator of the
+    context or an agent that may use the card freezes; only the owner
+    unfreezes). Specified, pinned, served, in the SDK catalogue and the MCP
+    guard.
     Verify: `cargo nextest run -p vta-service --features payments --lib -E
     'test(payments::tests) | test(conformance)'`.
   - Open: `credentials/{request,list,revoke}`, `transactions/{annotate,flag}`,
-    `retention/{set,get}`, `freeze`, `unfreeze`,
-    `providers/{configure,status}`. `freeze` needs a decision first: who,
-    other than the owner, may stop an instrument.
+    `retention/{set,get}`, `providers/{configure,status}`.
 
 - [x] **S2 — The `payment.authorize` consent effect.** In the family's
   conventions (`_shared/0.1/CONVENTIONS.md` §5): who is asked (the

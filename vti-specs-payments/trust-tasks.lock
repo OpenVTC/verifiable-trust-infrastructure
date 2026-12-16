@@ -21,6 +21,13 @@ digest = "sha256:4c6ca524eead7244ca102280ca3c7438e1120e4f4d919a5a48e271232786614
 
 [[task]]
 source = "affinidi"
+slug = "payments/freeze"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/freeze/0.1"
+digest = "sha256:3e913cbad11f559a2bfed83b2f504b9542335b32f0e67ec918bbfd1da2c96473"
+
+[[task]]
+source = "affinidi"
 slug = "payments/instruments/delete"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/delete/0.1"
@@ -130,3 +137,10 @@ slug = "payments/transactions/list"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/transactions/list/0.1"
 digest = "sha256:0957b39f449367de94b540d7f95aa4ad0371c48c393aa09bb57fc56dc95937dc"
+
+[[task]]
+source = "affinidi"
+slug = "payments/unfreeze"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/unfreeze/0.1"
+digest = "sha256:cb17ddd1adbd9d4b9cb73ab092d58b7a772cdd10ff5db0e8eb44a4390724b6c9"

@@ -87,10 +87,10 @@ any of them, an administrator's included.
 | Capability | Lets its holder |
 |---|---|
 | `payment-instrument-read` | see instruments it owns or may use (brand, last four digits, state), their limits and usage, and its own mandates |
-| `payment-instrument-manage` | enrol an instrument, and suspend, resume or delete one **it owns** |
+| `payment-instrument-manage` | enrol an instrument, and suspend, resume, unfreeze, move or delete one **it owns**; freeze one it may see |
 | `payment-policy-manage` | set the limits of an instrument it owns |
 | `payment-pay` | give and revoke mandates on an instrument it owns, and deny a waiting payment |
-| `payment-request` | as an agent, ask for a payment in a context it may act in, and read or withdraw its own |
+| `payment-request` | as an agent, ask for a payment in a context it may act in, and read or withdraw its own; freeze a card it may use |
 | `payment-history-read` | read every payment on an instrument it may see |
 | `payment-history-export` | take a copy of the payments, histories and receipts of a card it owns, or of one it may see and holds `payment-history-read` for |
 
@@ -164,12 +164,19 @@ The owner can also decide without a device prompt, with
 `payments/mandates/create` (a mandate for that one payment) or
 `payments/cancel`.
 
-## Moving a card, receipts and export
+## Moving a card, freezing, receipts and export
 
 - **Moving a card** (`payments/scope/set`): the owner changes where a card
   may be used. The new place must be a context that exists; mandates are
   kept, and an agent can then pay only where the card now is. This is also
   how an owner takes a context that was deleted and made again.
+- **Freezing a card** (`payments/freeze`): the stop button for someone who
+  is not the owner. An administrator of the context the card is used in
+  (`payment-instrument-manage`), or an agent that may use the card
+  (`payment-request`), stops it at once, with an optional reason that is
+  written to the audit trail. Nothing new is paid until the **owner** sends
+  `payments/unfreeze`; nobody else can. A freeze only ever stops spending. It
+  does mean an agent that misbehaves can block a card until its owner acts.
 - **A receipt** (`payments/receipts/get`): the seller's receipt for one
   payment, as the VTA kept it, for anyone who may see that payment. It is the
   seller's own text.

@@ -484,6 +484,9 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     // A copy of every payment, history and receipt leaves the VTA.
     ("payments/transactions/export", Risk::Sensitive),
     ("payments/scope/set", Risk::Mutating),
+    // Stops an instrument: it can only reduce what may be spent.
+    ("payments/freeze", Risk::Mutating),
+    ("payments/unfreeze", Risk::Mutating),
     ("payments/instruments/enrol", Risk::Mutating),
     ("payments/instruments/suspend", Risk::Mutating),
     ("payments/instruments/resume", Risk::Mutating),
@@ -1691,6 +1694,8 @@ mod tests {
             "scope/set",
             "receipts/get",
             "transactions/export",
+            "freeze",
+            "unfreeze",
         ] {
             let slug = format!("payments/{task}");
             assert!(

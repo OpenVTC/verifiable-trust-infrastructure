@@ -438,6 +438,8 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_PAYMENTS_SCOPE_SET_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_RECEIPTS_GET_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_TRANSACTIONS_EXPORT_0_1,
+    vta_sdk::trust_tasks::TASK_PAYMENTS_FREEZE_0_1,
+    vta_sdk::trust_tasks::TASK_PAYMENTS_UNFREEZE_0_1,
     vta_sdk::trust_tasks::TASK_HCP_CONTEXT_SOURCES_SET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_CONTEXT_SOURCES_GET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
@@ -4748,6 +4750,14 @@ dispatch_table! {
     // Takes payment records out of the VTA: recorded before it is answered.
     #[cfg(feature = "payments")]
     payments::uris::TRANSACTIONS_EXPORT => payments::handle_transactions_export
+        [ Mutating Metadata false ],
+    // The stop button for a party that is not the owner; only the owner
+    // unfreezes.
+    #[cfg(feature = "payments")]
+    payments::uris::FREEZE => payments::handle_freeze
+        [ Mutating Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::UNFREEZE => payments::handle_unfreeze
         [ Mutating Metadata false ],
     // Standing rules (HCP 6.3): governance, the Management Client's only.
     #[cfg(feature = "hcp")]

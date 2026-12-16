@@ -41,6 +41,8 @@ pub(super) mod uris {
     pub(crate) const SCOPE_SET: &str = t::TASK_PAYMENTS_SCOPE_SET_0_1;
     pub(crate) const RECEIPTS_GET: &str = t::TASK_PAYMENTS_RECEIPTS_GET_0_1;
     pub(crate) const TRANSACTIONS_EXPORT: &str = t::TASK_PAYMENTS_TRANSACTIONS_EXPORT_0_1;
+    pub(crate) const FREEZE: &str = t::TASK_PAYMENTS_FREEZE_0_1;
+    pub(crate) const UNFREEZE: &str = t::TASK_PAYMENTS_UNFREEZE_0_1;
 }
 
 /// The payment capabilities `auth` holds. Each is additive, so each is read
@@ -147,6 +149,8 @@ handler!(
 handler!(handle_mandates_list, mandates::list, list_mandates);
 handler!(handle_scope_set, scope::set, set_scope, chrono::Utc::now());
 handler!(handle_receipts_get, receipts::get, receipt);
+handler!(handle_freeze, freeze, freeze);
+handler!(handle_unfreeze, unfreeze, unfreeze);
 handler!(
     handle_transactions_export,
     transactions::export,

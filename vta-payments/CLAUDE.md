@@ -63,7 +63,10 @@ Rules to keep:
 - **Only the owner changes an instrument.** Every changing method in
   `service` goes through `owned`, which checks the capability *and* that the
   caller's DID is the instrument's owner. A capability alone is never enough,
-  whatever the caller's role.
+  whatever the caller's role. The one exception is `freeze`, which whoever may
+  see the instrument (an administrator or an agent that uses it) may call: it
+  only moves `Active` to `Frozen`, and `unfreeze` goes through `owned`. Never
+  add a second exception, and never one that can start spending.
 - **Not visible is not found.** Use `visible` / `visible_payment`; never
   answer `permissionDenied` for an instrument the caller cannot see.
 - **An instrument is checked against the host before it pays.**

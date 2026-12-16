@@ -808,3 +808,75 @@ async fn an_export_needs_its_own_capability_and_is_bounded_by_its_period() {
     let out = handle_transactions_export(&state, &owner, backwards).await;
     assert!(!out.status.is_success(), "{:#}", body(&out));
 }
+
+// ── Freeze ─────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_agent_or_an_administrator_freezes_and_only_the_owner_unfreezes() {
+    let (state, _dir, id) = paid_world().await;
+    let owner = claims(OWNER, Role::Admin);
+    let agent = claims(AGENT, Role::Application);
+    let pay = |reference: &str| {
+        let payload = json!({
+            "reference": reference, "instrumentId": id, "context": "home", "target": TARGET,
+        });
+        doc(uris::PAY, payload)
+    };
+    let freeze = || {
+        doc(
+            uris::FREEZE,
+            json!({"instrumentId": id, "reason": "an unknown seller"}),
+        )
+    };
+    let unfreeze = || doc(uris::UNFREEZE, json!({"instrumentId": id}));
+
+    // The agent that uses the card stops it; nothing new is paid.
+    let frozen = ok(&handle_freeze(&state, &agent, freeze()).await);
+    assert_eq!(frozen["instrument"]["status"], "frozen");
+    let refused = handle_pay(&state, &agent, pay("order-2")).await;
+    assert_ne!(body(&refused)["payload"]["payment"]["state"], "captured");
+    // Freezing again changes nothing, and the agent cannot undo it.
+    ok(&handle_freeze(&state, &agent, freeze()).await);
+    let out = handle_unfreeze(&state, &agent, unfreeze()).await;
+    assert_eq!(code(&out), "permissionDenied", "{:#}", body(&out));
+
+    // Nor can an administrator of the context who is not the owner.
+    let admin = "did:key:z6MkAnotherAdminExample";
+    grant(
+        &state,
+        admin,
+        Role::Admin,
+        &[Capability::PaymentInstrumentManage],
+    )
+    .await;
+    let admin = claims(admin, Role::Admin);
+    let out = handle_unfreeze(&state, &admin, unfreeze()).await;
+    assert_eq!(code(&out), "permissionDenied", "{:#}", body(&out));
+
+    // The owner does, and the card pays again.
+    let active = ok(&handle_unfreeze(&state, &owner, unfreeze()).await);
+    assert_eq!(active["instrument"]["status"], "active");
+    let paid = ok(&handle_pay(&state, &agent, pay("order-3")).await);
+    assert_eq!(paid["payment"]["state"], "captured", "{paid:#}");
+
+    // The administrator freezes too; a party with neither capability does not.
+    let frozen = ok(&handle_freeze(&state, &admin, freeze()).await);
+    assert_eq!(frozen["instrument"]["status"], "frozen");
+    ok(&handle_unfreeze(&state, &owner, unfreeze()).await);
+    let reader = "did:key:z6MkReaderExample";
+    grant(
+        &state,
+        reader,
+        Role::Admin,
+        &[Capability::PaymentInstrumentRead],
+    )
+    .await;
+    let out = handle_freeze(&state, &claims(reader, Role::Admin), freeze()).await;
+    assert_eq!(code(&out), "permissionDenied", "{:#}", body(&out));
+
+    // A freeze never replaces the owner's own suspension.
+    let suspend = doc(uris::INSTRUMENTS_SUSPEND, json!({"instrumentId": id}));
+    ok(&handle_instruments_suspend(&state, &owner, suspend).await);
+    let still = ok(&handle_freeze(&state, &agent, freeze()).await);
+    assert_eq!(still["instrument"]["status"], "suspended");
+}

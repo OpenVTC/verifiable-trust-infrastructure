@@ -1,0 +1,22 @@
+[
+  {
+    "note": "Missing `instrumentId`.",
+    "payload": {
+      "reason": "looks wrong"
+    }
+  },
+  {
+    "note": "An empty reason.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "reason": ""
+    }
+  },
+  {
+    "note": "Unknown member.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "until": "2026-12-31T00:00:00Z"
+    }
+  }
+]

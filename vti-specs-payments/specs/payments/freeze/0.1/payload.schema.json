@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/freeze/0.1",
+  "title": "Payments — Freeze — payload",
+  "description": "The request payload of payments/freeze. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "instrumentId"
+  ],
+  "properties": {
+    "instrumentId": {
+      "$ref": "../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The instrument."
+    },
+    "context": {
+      "$ref": "../../_shared/0.1/common.schema.json#/$defs/ContextPath",
+      "description": "The context the issuer uses or administers the instrument in, where that is not the context the instrument's scope names. OPTIONAL."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Why, in the issuer's words, for the owner and the audit record. OPTIONAL."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Freeze — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "instrument"
+      ],
+      "properties": {
+        "instrument": {
+          "$ref": "../../_shared/0.1/common.schema.json#/$defs/Instrument",
+          "description": "The instrument as it now stands."
+        }
+      }
+    }
+  }
+}

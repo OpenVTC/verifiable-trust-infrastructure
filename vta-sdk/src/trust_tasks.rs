@@ -5521,6 +5521,18 @@ pub const TASK_PAYMENTS_TRANSACTIONS_EXPORT_0_1: &str = spec_uri!(
     vti_specs::affinidi::payments::transactions::export::v0_1::Payload,
     "https://trust-tasks.affinidi.com/spec/payments/transactions/export/0.1"
 );
+/// `payments/freeze/0.1`.
+pub const TASK_PAYMENTS_FREEZE_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::freeze::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/freeze/0.1"
+);
+/// `payments/unfreeze/0.1`.
+pub const TASK_PAYMENTS_UNFREEZE_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::unfreeze::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/unfreeze/0.1"
+);
 
 /// Every `payments/*` URI in this module.
 pub const PAYMENTS_URIS: &[&str] = &[
@@ -5542,6 +5554,8 @@ pub const PAYMENTS_URIS: &[&str] = &[
     TASK_PAYMENTS_SCOPE_SET_0_1,
     TASK_PAYMENTS_RECEIPTS_GET_0_1,
     TASK_PAYMENTS_TRANSACTIONS_EXPORT_0_1,
+    TASK_PAYMENTS_FREEZE_0_1,
+    TASK_PAYMENTS_UNFREEZE_0_1,
 ];
 
 /// Every URI registered in this module — handy for the dispatcher's
@@ -6194,6 +6208,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_PAYMENTS_SCOPE_SET_0_1,
     TASK_PAYMENTS_RECEIPTS_GET_0_1,
     TASK_PAYMENTS_TRANSACTIONS_EXPORT_0_1,
+    TASK_PAYMENTS_FREEZE_0_1,
+    TASK_PAYMENTS_UNFREEZE_0_1,
 ];
 
 /// The subset of [`ALL_URIS`] **not reachable through the session-gated
@@ -6288,7 +6304,7 @@ mod tests {
 
     #[test]
     fn payments_uris_are_catalogued_payments_tasks() {
-        assert_eq!(PAYMENTS_URIS.len(), 18);
+        assert_eq!(PAYMENTS_URIS.len(), 20);
         for uri in PAYMENTS_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(uri.starts_with(PAYMENTS_SPEC_PREFIX), "{uri}");
