@@ -31,7 +31,65 @@ pub struct DidSecretsBundle {
     /// The DID these secrets belong to.
     pub did: String,
     /// Secret entries (one per verification method).
+    ///
+    /// An entry whose `key_type` this SDK does not know is skipped with a
+    /// warning on reading ([`deserialize_known_secrets`]), so a VTA that has
+    /// learnt a new key type never stops an older client loading the rest.
+    #[serde(deserialize_with = "deserialize_known_secrets")]
     pub secrets: Vec<SecretEntry>,
+}
+
+/// Reads a list of [`SecretEntry`], skipping — with a `warn!` naming the key
+/// id and the key type, never the secret — every entry whose `key_type` this
+/// SDK does not know. Any other malformation still fails the whole list.
+///
+/// Additive key types are the norm (`keys/_shared` grows one at a time), and
+/// a client that refused the bundle over one it cannot use would lose every
+/// key it can. Nothing unknown is ever kept, so nothing unknown can be written
+/// back or derived from.
+pub(crate) fn deserialize_known_secrets<'de, D>(
+    deserializer: D,
+) -> Result<Vec<SecretEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    /// A key type as read: one this SDK knows, or the string it does not.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ReadKeyType {
+        Known(KeyType),
+        Unknown(String),
+    }
+
+    /// [`SecretEntry`]'s wire form with a tolerant key type. Keep its fields
+    /// in step with [`SecretEntry`]'s.
+    #[derive(Deserialize)]
+    struct ReadEntry {
+        key_id: String,
+        key_type: ReadKeyType,
+        private_key_multibase: String,
+    }
+
+    let read = Vec::<ReadEntry>::deserialize(deserializer)?;
+    Ok(read
+        .into_iter()
+        .filter_map(|entry| match entry.key_type {
+            ReadKeyType::Known(key_type) => Some(SecretEntry {
+                key_id: entry.key_id,
+                key_type,
+                private_key_multibase: entry.private_key_multibase,
+            }),
+            ReadKeyType::Unknown(key_type) => {
+                tracing::warn!(
+                    key_id = %entry.key_id,
+                    key_type = %key_type,
+                    "skipping a secret whose key type this SDK does not know"
+                );
+                // `entry.private_key_multibase` is dropped here unread.
+                None
+            }
+        })
+        .collect())
 }
 
 /// A single secret entry within a [`DidSecretsBundle`].
@@ -314,6 +372,35 @@ mod tests {
             bundle.secrets[0].private_key_multibase
         );
         assert_eq!(decoded.secrets[1].key_type, KeyType::X25519);
+    }
+
+    #[test]
+    fn a_bundle_with_an_unknown_key_type_loads_its_other_entries() {
+        let json = serde_json::json!({
+            "did": "did:example:123",
+            "secrets": [
+                { "key_id": "did:example:123#key-0", "key_type": "ed25519",
+                  "private_key_multibase": "z1" },
+                { "key_id": "did:example:123#key-9", "key_type": "madeup9000",
+                  "private_key_multibase": "uSECRET" },
+                { "key_id": "did:example:123#key-1", "key_type": "x25519",
+                  "private_key_multibase": "z2" }
+            ]
+        });
+        let bundle: DidSecretsBundle = serde_json::from_value(json).unwrap();
+        let ids: Vec<_> = bundle.secrets.iter().map(|e| e.key_id.as_str()).collect();
+        assert_eq!(ids, ["did:example:123#key-0", "did:example:123#key-1"]);
+        assert_eq!(bundle.secrets[0].key_type, KeyType::Ed25519);
+        assert_eq!(bundle.secrets[1].key_type, KeyType::X25519);
+    }
+
+    #[test]
+    fn a_known_entry_missing_its_secret_still_fails_the_bundle() {
+        let json = serde_json::json!({
+            "did": "did:example:123",
+            "secrets": [ { "key_id": "did:example:123#key-0", "key_type": "ed25519" } ]
+        });
+        assert!(serde_json::from_value::<DidSecretsBundle>(json).is_err());
     }
 
     #[test]
