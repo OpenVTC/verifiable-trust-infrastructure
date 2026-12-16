@@ -71,6 +71,10 @@ Rules to keep:
   payment (`mark:`), never in `PaymentRecord`, so the engine never reads or
   writes it. Never send one to a seller, a provider or an agent, never let it
   change a payment's state, and never put a note's text in an audit row.
+- **Retention removes a receipt's document and nothing else.** A payment's
+  record, amount, states and times stay for as long as the instrument does:
+  the ledger counts from them and a reference is never usable twice. Do not
+  add a retention that deletes a `PaymentRecord` or a ledger entry.
 - **Not visible is not found.** Use `visible` / `visible_payment`; never
   answer `permissionDenied` for an instrument the caller cannot see.
 - **An instrument is checked against the host before it pays.**

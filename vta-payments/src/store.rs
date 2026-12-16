@@ -57,6 +57,10 @@ pub struct InstrumentRecord {
     /// written before this existed reads as "always".
     #[serde(default)]
     pub approval: crate::limits::ApprovalPolicy,
+    /// How long what need not be kept is kept. Absent members mean kept for
+    /// as long as the instrument is.
+    #[serde(default)]
+    pub retention: Retention,
     /// The rail an enrolment was started on and has not finished at. Present
     /// only while the instrument is pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,6 +128,17 @@ async fn scan<T: serde::de::DeserializeOwned>(
         .into_iter()
         .map(|(_, value)| serde_json::from_slice(&value).map_err(|_| StoreError::Corrupt(what)))
         .collect()
+}
+
+/// How long an instrument's owner has the VTA keep what it need not keep.
+/// It never removes a payment, an amount, a state or a time.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Retention {
+    /// Days a seller's receipt document is kept after its payment last
+    /// changed state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_days: Option<u16>,
 }
 
 /// What an owner keeps with one payment for their own records. Never sent
@@ -336,6 +351,7 @@ mod tests {
             },
             policy: policy(),
             approval: Default::default(),
+            retention: Default::default(),
             pending_rail: None,
             scope_since: now(),
         }

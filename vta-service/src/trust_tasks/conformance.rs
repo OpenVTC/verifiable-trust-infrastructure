@@ -9621,6 +9621,30 @@ fn payments_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 parses::<w::transactions::flag::v0_1::Response>,
             ),
         ),
+        (
+            p::RETENTION_SET,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "retention": {"receiptDays": 90}}),
+                parses::<w::retention::set::v0_1::Payload>,
+                validates::<w::retention::set::v0_1::Payload>,
+            ),
+            (
+                json!({"retention": {"receiptDays": 90}}),
+                parses::<w::retention::set::v0_1::Response>,
+            ),
+        ),
+        (
+            p::RETENTION_GET,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710"}),
+                parses::<w::retention::get::v0_1::Payload>,
+                validates::<w::retention::get::v0_1::Payload>,
+            ),
+            (
+                json!({"retention": {}}),
+                parses::<w::retention::get::v0_1::Response>,
+            ),
+        ),
     ]
 }
 

@@ -1877,6 +1877,18 @@ pub async fn run_with(
             });
         }
 
+        #[cfg(feature = "payments")]
+        {
+            let state = app_state.clone();
+            let mut stop = shutdown_rx.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.changed() => {}
+                    _ = crate::operations::payments::sweep_loop(state) => {}
+                }
+            });
+        }
+
         // Signed audit checkpoints: a commitment to the log's head and entry
         // count, signed with this VTA's own key, every
         // `[audit] checkpoint_interval_secs`. Off the startup path, ended at

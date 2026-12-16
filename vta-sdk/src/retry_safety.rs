@@ -1564,6 +1564,9 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
         RetrySafe,
     ),
     (trust_tasks::TASK_PAYMENTS_TRANSACTIONS_FLAG_0_1, RetrySafe),
+    // The retention given replaces the retention held.
+    (trust_tasks::TASK_PAYMENTS_RETENTION_SET_0_1, RetrySafe),
+    (trust_tasks::TASK_PAYMENTS_RETENTION_GET_0_1, ReadOnly),
     // Replaces the setting whole. A blind re-run could put back a setting the
     // person has since replaced, so a retry is absorbed by the document id.
     (trust_tasks::TASK_HCP_CONTEXT_SOURCES_SET_0_1, Keyed),

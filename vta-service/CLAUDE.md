@@ -1984,7 +1984,7 @@ When adding a flow, add it here and a line to the root index.
   never holds a credential. The subsystem is `vta-payments`
   (`AppState.payments`, configured by `[payments]`); `trust_tasks/payments.rs`
   is the spine's half: it authenticates and describes the caller, the
-  subsystem decides. Twenty-two draft tasks, pinned in `vti-specs-payments`
+  subsystem decides. Twenty-four draft tasks, pinned in `vti-specs-payments`
   under a provisional authority (`trust-tasks.affinidi.com`), are served
   behind the feature.
 - **Invariants to preserve**: the seven `payment-*` capabilities are
@@ -2030,6 +2030,11 @@ When adding a flow, add it here and a line to the root index.
   `transactions/export` takes records out of the VTA: it needs
   `PaymentHistoryExport` (reading history is not enough) and writes its audit
   row before it answers.
+  Retention (`retention/set`) removes one thing, a receipt's document, in
+  `operations::payments::sweep_loop` (every six hours, the one retry owner):
+  never a payment, an amount, a state or a time, which the limits and the
+  reference's single use are counted from, and never the receipt of a payment
+  its owner has flagged.
   Deletions bind at the payment: `operations::payments::VtaDirectory` answers
   from the contexts and the access list, so no deletion path calls into
   payments, and none needs to.

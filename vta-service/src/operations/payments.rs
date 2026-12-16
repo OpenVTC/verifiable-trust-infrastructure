@@ -354,6 +354,32 @@ impl HttpFetch for ForeignFetch {
     }
 }
 
+/// How often [`sweep_loop`] makes a retention pass. The specification asks
+/// for at least one a day.
+const RETENTION_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// Make a retention pass every [`RETENTION_SWEEP_INTERVAL`] for the life of
+/// the process: receipt documents past their instrument's retention are
+/// removed (`payments/retention/set`). Spawned once at startup, off the
+/// startup path, and ended at shutdown (`server::run`). The one owner of the
+/// retry: a pass that fails is logged and the next pass tries again.
+pub async fn sweep_loop(state: crate::server::AppState) {
+    let mut tick = tokio::time::interval(RETENTION_SWEEP_INTERVAL);
+    loop {
+        tick.tick().await;
+        match state
+            .payments
+            .service
+            .sweep_retention(chrono::Utc::now())
+            .await
+        {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "payments retention pass removed receipts"),
+            Err(error) => tracing::warn!(%error, "payments retention pass failed"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

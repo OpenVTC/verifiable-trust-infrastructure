@@ -46,7 +46,7 @@ official Trust Tasks registry, while the family is specific to agent payments.
 |---|---|
 | `PaymentInstrumentRead` | see instruments it owns or may use, their limits, usage and its own mandates |
 | `PaymentInstrumentManage` | enrol an instrument, and suspend, resume, unfreeze, delete or change the scope of one it owns; freeze one it may see |
-| `PaymentPolicyManage` | set the limits of an instrument it owns |
+| `PaymentPolicyManage` | set the limits and the retention of an instrument it owns |
 | `PaymentPay` | give and revoke mandates on an instrument it owns, deny a waiting payment, and keep a note or a flag on one of its payments |
 | `PaymentRequest` | ask for a payment in a context it may act in, and read or withdraw its own; freeze an instrument it may use |
 | `PaymentHistoryRead` | read every payment on an instrument it may see |

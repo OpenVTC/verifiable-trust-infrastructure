@@ -450,6 +450,8 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_PAYMENTS_UNFREEZE_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_TRANSACTIONS_ANNOTATE_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_TRANSACTIONS_FLAG_0_1,
+    vta_sdk::trust_tasks::TASK_PAYMENTS_RETENTION_SET_0_1,
+    vta_sdk::trust_tasks::TASK_PAYMENTS_RETENTION_GET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_CONTEXT_SOURCES_SET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_CONTEXT_SOURCES_GET_0_1,
     vta_sdk::trust_tasks::TASK_HCP_ENTRIES_HARD_DELETE_0_1,
@@ -4827,6 +4829,12 @@ dispatch_table! {
     #[cfg(feature = "payments")]
     payments::uris::TRANSACTIONS_FLAG => payments::handle_transactions_flag
         [ Mutating Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::RETENTION_SET => payments::handle_retention_set
+        [ Mutating Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::RETENTION_GET => payments::handle_retention_get
+        [ None Metadata false ],
     // Standing rules (HCP 6.3): governance, the Management Client's only.
     #[cfg(feature = "hcp")]
     vta_sdk::trust_tasks::TASK_HCP_RULES_SET_0_1 => hcp::handle_rules_set

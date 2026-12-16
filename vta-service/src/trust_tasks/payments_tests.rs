@@ -941,3 +941,67 @@ async fn the_owner_keeps_a_note_and_a_flag_with_a_payment_and_exports_them() {
         "{cleared:#}"
     );
 }
+
+// ── Retention ──────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_receipt_document_is_removed_once_past_the_owners_retention() {
+    let (state, _dir, id) = paid_world().await;
+    let owner = claims(OWNER, Role::Admin);
+    let agent = claims(AGENT, Role::Application);
+    let set = |retention: Value| {
+        doc(
+            uris::RETENTION_SET,
+            json!({"instrumentId": id, "retention": retention}),
+        )
+    };
+    let get = || doc(uris::RETENTION_GET, json!({"instrumentId": id}));
+    let receipt = || {
+        doc(
+            uris::RECEIPTS_GET,
+            json!({"instrumentId": id, "reference": "order-1"}),
+        )
+    };
+    let flag = |flag: &str| {
+        let payload = json!({"instrumentId": id, "reference": "order-1", "flag": flag});
+        doc(uris::TRANSACTIONS_FLAG, payload)
+    };
+    let service = &state.payments.service;
+    let later = chrono::Utc::now() + chrono::Duration::days(3);
+
+    // Nothing set: everything is kept, whatever its age.
+    assert_eq!(
+        ok(&handle_retention_get(&state, &owner, get()).await)["retention"],
+        json!({})
+    );
+    assert_eq!(service.sweep_retention(later).await.unwrap(), 0);
+
+    // Only the owner sets it; the agent reads it.
+    let out = handle_retention_set(&state, &agent, set(json!({"receiptDays": 1}))).await;
+    assert_eq!(code(&out), "permissionDenied", "{:#}", body(&out));
+    let held = ok(&handle_retention_set(&state, &owner, set(json!({"receiptDays": 1}))).await);
+    assert_eq!(held["retention"]["receiptDays"], 1);
+    assert_eq!(
+        ok(&handle_retention_get(&state, &agent, get()).await)["retention"]["receiptDays"],
+        1
+    );
+
+    // Not yet past it; and a flagged payment keeps its receipt however old.
+    assert_eq!(
+        service.sweep_retention(chrono::Utc::now()).await.unwrap(),
+        0
+    );
+    ok(&handle_transactions_flag(&state, &owner, flag("notReceived")).await);
+    assert_eq!(service.sweep_retention(later).await.unwrap(), 0);
+    ok(&handle_transactions_flag(&state, &owner, flag("none")).await);
+
+    // Past it: the document goes, the payment and the charge reference stay.
+    assert_eq!(service.sweep_retention(later).await.unwrap(), 1);
+    let got = ok(&handle_receipts_get(&state, &owner, receipt()).await);
+    assert_eq!(got["state"], "captured");
+    assert_eq!(got["receipt"]["document"], "");
+    assert!(got["receipt"]["removedAt"].is_string(), "{got:#}");
+    assert!(got["receipt"]["charge"].is_string(), "{got:#}");
+    // A second pass finds nothing left to remove.
+    assert_eq!(service.sweep_retention(later).await.unwrap(), 0);
+}

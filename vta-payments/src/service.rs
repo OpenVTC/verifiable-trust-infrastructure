@@ -44,7 +44,7 @@ use crate::model::{
 };
 use crate::money::Currency;
 use crate::rail::{EnrolOutcome, EnrolRequest, Rail, RailError};
-use crate::store::{InstrumentRecord, OwnerMark, PaymentStores, StoreError};
+use crate::store::{InstrumentRecord, OwnerMark, PaymentStores, Retention, StoreError};
 
 /// The most steps one `payments/pay` takes before it answers.
 const MAX_STEPS: usize = 16;
@@ -221,6 +221,10 @@ pub mod actions {
     pub const INSTRUMENT_FREEZE: &str = "payments.instrument.freeze";
     /// A frozen instrument was put back into use by its owner.
     pub const INSTRUMENT_UNFREEZE: &str = "payments.instrument.unfreeze";
+    /// The owner replaced an instrument's retention.
+    pub const RETENTION_SET: &str = "payments.retention.set";
+    /// A pass removed receipt documents past an instrument's retention.
+    pub const RETENTION_SWEEP: &str = "payments.retention.sweep";
     /// The owner set or removed their note on a payment.
     pub const PAYMENT_ANNOTATE: &str = "payments.payment.annotate";
     /// The owner set or removed their flag on a payment.
@@ -246,6 +250,8 @@ pub mod actions {
         INSTRUMENT_UNFREEZE,
         PAYMENT_ANNOTATE,
         PAYMENT_FLAG,
+        RETENTION_SET,
+        RETENTION_SWEEP,
     ];
 }
 
@@ -551,13 +557,16 @@ fn mark_to_wire(reference: &PaymentReference, mark: &OwnerMark) -> Value {
 
 /// A receipt as kept. The engine removed what read as card data before it
 /// was stored; the document is bounded to what the schema carries.
-fn receipt_to_wire(receipt: &crate::checkout::Receipt) -> Value {
+fn receipt_to_wire(receipt: &crate::checkout::Receipt, removed: Option<DateTime<Utc>>) -> Value {
     let mut wire = json!({
         "verified": receipt.verified,
         "document": bounded(&receipt.document, 65_536),
     });
     if !receipt.charge.is_empty() {
         wire["charge"] = json!(bounded(&receipt.charge, 256));
+    }
+    if let Some(removed) = removed {
+        wire["removedAt"] = json!(removed);
     }
     wire
 }
@@ -922,6 +931,7 @@ impl Payments {
             },
             policy: policy_from_wire(&payload["policy"])?,
             approval: approval_from_wire(&payload)?,
+            retention: Retention::default(),
             pending_rail: Some(rail_id.clone()),
             scope_since: now,
         };
@@ -1556,9 +1566,123 @@ impl Payments {
             "state": state_to_wire(payment.state),
         });
         if let Some(receipt) = &payment.receipt {
-            response["receipt"] = receipt_to_wire(receipt);
+            response["receipt"] = receipt_to_wire(receipt, payment.receipt_removed_at);
         }
         to_wire(response)
+    }
+
+    /// `payments/retention/set`: the owner replaces how long receipts are
+    /// kept. It binds the next pass, for receipts already held too.
+    pub async fn set_retention(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::retention::set::v0_1::Payload,
+    ) -> Result<wire::retention::set::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let action = actions::RETENTION_SET;
+        let mut record = self
+            .owned(caller, id, caller.capabilities.policy_manage, action)
+            .await?;
+        if record.instrument.status == InstrumentStatus::Deleted {
+            return Err(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND));
+        }
+        let retention: Retention = serde_json::from_value(payload["retention"].clone())
+            .map_err(|_| ServiceError::Malformed("not a retention"))?;
+        if retention != record.retention {
+            let detail = json!({"before": record.retention, "after": retention});
+            self.audit(caller, action, id, "success", detail).await?;
+            record.retention = retention;
+            self.stores.put_instrument(&record).await?;
+        }
+        to_wire(json!({ "retention": record.retention }))
+    }
+
+    /// `payments/retention/get`.
+    pub async fn get_retention(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::retention::get::v0_1::Payload,
+    ) -> Result<wire::retention::get::v0_1::Response, ServiceError> {
+        if !caller.capabilities.instrument_read {
+            return Err(ServiceError::PermissionDenied);
+        }
+        let payload = from_wire(payload)?;
+        let context = payload.get("context").and_then(Value::as_str);
+        let record = self
+            .visible(caller, text(&payload, "instrumentId")?, context)
+            .await?;
+        to_wire(json!({ "retention": record.retention }))
+    }
+
+    /// One retention pass over every instrument: removes the receipt
+    /// documents now past their instrument's retention. Answers how many
+    /// were removed.
+    ///
+    /// A document goes only from a payment that is captured or can no longer
+    /// change, and never from one its owner has flagged. The audit row for an
+    /// instrument is written before its first removal; with no row, nothing
+    /// of that instrument's is removed.
+    pub async fn sweep_retention(&self, now: DateTime<Utc>) -> Result<usize, ServiceError> {
+        let no_context = |_: &str| false;
+        let sweeper = Caller {
+            did: "system:sweeper",
+            capabilities: Capabilities::default(),
+            acts_in: &no_context,
+            channel: "sweeper",
+        };
+        let mut removed = 0;
+        for record in self.stores.instruments().await? {
+            let Some(days) = record.retention.receipt_days else {
+                continue;
+            };
+            let id = &record.instrument.id;
+            let cutoff = now - chrono::Duration::days(i64::from(days));
+            let mut due = Vec::new();
+            for payment in self.stores.payments(id).await? {
+                let kept = payment
+                    .receipt
+                    .as_ref()
+                    .is_some_and(|receipt| !receipt.document.is_empty());
+                let settled = payment.state.is_final() || payment.state == PaymentState::Captured;
+                let old = payment.history.last().is_some_and(|(at, _)| *at <= cutoff);
+                if kept
+                    && settled
+                    && old
+                    && self
+                        .stores
+                        .mark(id, &payment.reference)
+                        .await?
+                        .flag
+                        .is_none()
+                {
+                    due.push(payment);
+                }
+            }
+            if due.is_empty() {
+                continue;
+            }
+            let detail = json!({"receiptDays": days, "due": due.len()});
+            self.audit(&sweeper, actions::RETENTION_SWEEP, id, "success", detail)
+                .await?;
+            for mut payment in due {
+                if let Some(receipt) = payment.receipt.as_mut() {
+                    receipt.document.clear();
+                }
+                payment.receipt_removed_at = Some(now);
+                // Written with the ledger unchanged, as every payment write
+                // is. A payment that moved meanwhile is left for the next
+                // pass, which reads it again.
+                let read = self.stores.ledger(id).await?;
+                let current = self.stores.payment(id, &payment.reference).await?;
+                if current.as_ref().map(|current| current.state) == Some(payment.state)
+                    && self.stores.commit(&read, &read.ledger, &payment).await?
+                {
+                    removed += 1;
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// The owner's payment for a note or a flag, and the mark held on it.
@@ -1712,7 +1836,7 @@ impl Payments {
                     .collect();
                 let mut entry = json!({"payment": payment_to_wire(payment), "history": history});
                 if let Some(receipt) = &payment.receipt {
-                    entry["receipt"] = receipt_to_wire(receipt);
+                    entry["receipt"] = receipt_to_wire(receipt, payment.receipt_removed_at);
                 }
                 if let Some(note) = &mark.note {
                     entry["note"] = json!(note);

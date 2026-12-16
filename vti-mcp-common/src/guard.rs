@@ -490,6 +490,9 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     ("payments/unfreeze", Risk::Mutating),
     ("payments/transactions/annotate", Risk::Mutating),
     ("payments/transactions/flag", Risk::Mutating),
+    // A shorter retention removes receipts for good at the next pass.
+    ("payments/retention/set", Risk::Destructive),
+    ("payments/retention/get", Risk::ReadOnly),
     ("payments/instruments/enrol", Risk::Mutating),
     ("payments/instruments/suspend", Risk::Mutating),
     ("payments/instruments/resume", Risk::Mutating),
@@ -1701,6 +1704,8 @@ mod tests {
             "unfreeze",
             "transactions/annotate",
             "transactions/flag",
+            "retention/set",
+            "retention/get",
         ] {
             let slug = format!("payments/{task}");
             assert!(

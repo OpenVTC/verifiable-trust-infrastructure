@@ -1,0 +1,26 @@
+[
+  {
+    "note": "Missing `retention`.",
+    "payload": {
+      "instrumentId": "ins_1"
+    }
+  },
+  {
+    "note": "Zero days.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "retention": {
+        "receiptDays": 0
+      }
+    }
+  },
+  {
+    "note": "Unknown member.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "retention": {
+        "paymentDays": 30
+      }
+    }
+  }
+]

@@ -88,7 +88,7 @@ any of them, an administrator's included.
 |---|---|
 | `payment-instrument-read` | see instruments it owns or may use (brand, last four digits, state), their limits and usage, and its own mandates |
 | `payment-instrument-manage` | enrol an instrument, and suspend, resume, unfreeze, move or delete one **it owns**; freeze one it may see |
-| `payment-policy-manage` | set the limits of an instrument it owns |
+| `payment-policy-manage` | set the limits and the retention of an instrument it owns |
 | `payment-pay` | give and revoke mandates on an instrument it owns, deny a waiting payment, and keep a note or a flag on one of its payments |
 | `payment-request` | as an agent, ask for a payment in a context it may act in, and read or withdraw its own; freeze a card it may use |
 | `payment-history-read` | read every payment on an instrument it may see |
@@ -188,6 +188,14 @@ The owner can also decide without a device prompt, with
   an agent. A flag is not a dispute; a dispute is raised with the card's
   issuer or the provider, and the export is what the owner takes there. The
   audit trail records that a note was set, not what it says.
+- **Retention** (`payments/retention/set`, `payments/retention/get`): the
+  owner sets how many days a seller's receipt is kept after its payment last
+  changed (`{"receiptDays": 90}`; 1 to 3650; nothing set keeps everything).
+  The VTA checks every six hours and removes the receipt text of payments
+  past it, keeping the charge reference and noting when it was removed. This
+  cannot be undone. It never removes a payment, its amount, its seller or its
+  history, and it leaves the receipt of a payment the owner has flagged.
+  Through `vta-mcp` setting it is classed destructive.
 - **Export** (`payments/transactions/export`): a copy of a card's payments
   with their histories and receipts, optionally for a period. It needs
   `payment-history-export`, which reading history does not give, and each

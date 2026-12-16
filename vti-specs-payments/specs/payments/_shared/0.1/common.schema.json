@@ -558,7 +558,11 @@
         "document": {
           "type": "string",
           "maxLength": 65536,
-          "description": "The receipt as the seller sent it. It carries no card number: a Wallet removes what reads as one before keeping it."
+          "description": "The receipt as the seller sent it. It carries no card number: a Wallet removes what reads as one before keeping it. Empty once the Wallet has removed it under the instrument's retention."
+        },
+        "removedAt": {
+          "$ref": "#/$defs/Instant",
+          "description": "When the Wallet removed the document under the instrument's retention. Absent while it is kept."
         }
       }
     },
@@ -617,6 +621,19 @@
             "other"
           ],
           "description": "Why the owner questions the payment. Absent when it is not flagged."
+        }
+      }
+    },
+    "Retention": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "How long a Wallet keeps what it need not keep for an instrument's payments. A member that is absent means kept for as long as the instrument is.",
+      "properties": {
+        "receiptDays": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3650,
+          "description": "Days a seller's receipt document is kept after its payment last changed state."
         }
       }
     }

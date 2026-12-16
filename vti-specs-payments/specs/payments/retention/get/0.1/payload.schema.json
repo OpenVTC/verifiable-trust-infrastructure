@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/retention/get/0.1",
+  "title": "Payments — Get Retention — payload",
+  "description": "The request payload of payments/retention/get. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "instrumentId"
+  ],
+  "properties": {
+    "instrumentId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The instrument."
+    },
+    "context": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/ContextPath",
+      "description": "The context the issuer uses the instrument in, where that is not the context the instrument's scope names. OPTIONAL."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Get Retention — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "retention"
+      ],
+      "properties": {
+        "retention": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Retention",
+          "description": "The retention held."
+        }
+      }
+    }
+  }
+}

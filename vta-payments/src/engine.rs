@@ -150,6 +150,10 @@ pub struct PaymentRecord {
     /// Why it ended unpaid; while the outcome is unknown, why it is expected
     /// to.
     pub denial: Option<Denial>,
+    /// When the receipt's document was removed under the instrument's
+    /// retention. The receipt's charge reference and verification stay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_removed_at: Option<DateTime<Utc>>,
 }
 
 impl PaymentRecord {
@@ -178,6 +182,7 @@ impl PaymentRecord {
             credential: None,
             receipt: None,
             denial: None,
+            receipt_removed_at: None,
         }
     }
 
