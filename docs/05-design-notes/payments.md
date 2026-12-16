@@ -212,6 +212,46 @@ leaves the audit row that it existed.
 
 A mode is checked at start-up, and a rail declares the modes it serves.
 
+### Who governs a community instrument
+
+Decided 2026-12-16: it follows the community's administrator structure.
+
+A community instrument is held by the community's VTA and names a context.
+Its **governors** are the administrators who may act in that context, read
+from the access list at each request, never copied onto the instrument.
+
+| Administrators of the context | Who decides |
+|---|---|
+| One | That administrator, alone, exactly as an owner does |
+| Two or more | A change needs `approvals` distinct administrators, the one asking included. Set per instrument, 2 at least, 2 by default |
+| None | Nobody. The instrument pays nothing until there is one |
+
+So a family with one parent administering works like a personal card, and
+the same card asks for a second administrator the day a second one is added,
+with nothing to reconfigure.
+
+Which requests need the approvals follows the failure direction above:
+
+- **Needs the approvals**: anything that starts or widens spending
+  (`policy/set`, `scope/set`, `mandates/create`, `unfreeze`,
+  `instruments/resume`, `retention/set`, `instruments/delete`).
+- **Any one administrator**: anything that only stops (`freeze`,
+  `instruments/suspend`, `mandates/revoke`, `credentials/revoke`, `cancel`),
+  and every read an owner has.
+- **A payment waiting for approval** is put to every administrator and needs
+  `paymentApprovals` of them (1 by default), each proven present where the
+  instrument's approval rules ask.
+
+The administrator who enrolled the payment method stays recorded as its
+`owner`: the provider's link is theirs and decision 4 holds them to answer
+for the spending. That record gives them no say beyond any other
+administrator's.
+
+Approvals are collected with task consent, as every other multi-party
+decision in the VTA is: the request is answered as held, the other
+administrators are asked on their devices, and the administrator who asked
+sends it again once enough have approved.
+
 ## 11. Decisions
 
 1. Tokens only in version 1, in every mode.
@@ -229,6 +269,8 @@ A mode is checked at start-up, and a rail declares the modes it serves.
 9. Coinbase and Safe are the first wallet links.
 10. MPP joins the first phase as a checkout protocol. x402 stays in the second.
 11. The payment `reference` is the one idempotency key end to end.
+12. A community instrument is governed by the administrators of its context:
+    one administrator decides alone; two or more need a quorum (§10).
 
 ## 12. Open
 

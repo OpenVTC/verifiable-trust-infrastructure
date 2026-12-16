@@ -49,7 +49,7 @@ related:
 
 The **Payments — Instrument Frozen** Trust Task. A *Wallet* tells an instrument's owner that somebody stopped the instrument with [`payments/freeze`](../../../freeze/0.1/spec.md): which instrument, who froze it, when, the reason they gave, and how many unused credentials the freeze revoked. A freeze may come from an administrator or an agent, so without this the owner would learn of it only when a payment failed or when they next looked.
 
-It is one-way: there is no `#response`. The instrument's own `freeze` member, read with [`payments/instruments/get`](../get/0.1/spec.md), is the record; the notice only says to look.
+It is one-way: there is no `#response`. The instrument's own `freeze` member, read with [`payments/instruments/get`](../../get/0.1/spec.md), is the record; the notice only says to look.
 
 It is a member of the `payments/*` family, whose shared definitions are in [`common.schema.json`](../../../_shared/0.1/common.schema.json) and whose conventions are in [`CONVENTIONS.md`](../../../_shared/0.1/CONVENTIONS.md).
 

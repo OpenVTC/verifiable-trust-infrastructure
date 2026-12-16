@@ -358,3 +358,20 @@ growing an allowlist.
   bridge, never retry a denial unasked, and treat a delivery as untrusted.
   - Open: the seller result mapping (a seller's own problem types as the
     agent sees them) waits on the seller interface note, S4.
+
+## P3: community instruments
+
+Design: payments.md §10, *Who governs a community instrument*.
+
+- [ ] **C1 — Governance in the core.** `InstrumentRecord::governance`
+  (context, `approvals`, `paymentApprovals`), `Directory::administrators_of`,
+  and `owned` resolving who decides: the owner, the one administrator, or a
+  quorum (`ServiceError::NeedsApprovals`). Stops by any one administrator.
+- [ ] **C2 — The wire.** `governance` on `instruments/enrol` and on
+  `Instrument`; a declared `payments:approvalsRequired`; a task to change it.
+- [ ] **C3 — Collecting approvals.** A consent request to the context's other
+  administrators, bound to the request's digest; the resubmission spends it.
+- [ ] **C4 — A waiting payment** put to every administrator.
+- [ ] **C5 — What every governor sees**: the freeze record, history, the
+  frozen notice.
+- [ ] **C6 — `pnm payments cards enrol --community <context>`** and the guide.
