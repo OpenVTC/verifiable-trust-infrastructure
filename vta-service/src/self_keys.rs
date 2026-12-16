@@ -192,6 +192,19 @@ pub async fn self_keys(
     // (VTI-KEY-125). Serve no key rather than those (#3340 review, note (c)).
     let raised = own_identity_raised(&key_record_did, webvh_ks).await;
     let ids = match own_document(&key_record_did, webvh_ks, webs_ks).await {
+        // A key-role did:webvh document with no raise marker: the marker was
+        // deleted (every such identity is marked before it is committed), so
+        // the document is not one the VTA can trust to be its current one.
+        // Serve no key (#3364 review, S1); boot refuses to start on it
+        // (`own_raise::refuse_boot_if_unreadable`).
+        Some(document) if !raised && claims_key_roles(&key_record_did, &document) => {
+            tracing::error!(
+                did = %key_record_did, security_alert = true,
+                "this VTA's own DID document is a key-role identity but the raise marker is \
+                 missing; the VTA signs, decrypts and asserts with no key"
+            );
+            return SelfKeys::unusable(vta_did, &key_record_did);
+        }
         Some(document) => match NodeKeyIds::from_document(&key_record_did, &document) {
             Ok(ids) => ids,
             // A key-role document names its keys by role and no convention
@@ -260,6 +273,32 @@ pub async fn own_identity_raised(key_record_did: &str, webvh_ks: Option<&Keyspac
     false
 }
 
+/// Whether `document`, the own document of a VTA whose records are named under
+/// `key_record_did`, claims key roles where the raise marker
+/// ([`own_identity_raised`]) gates strictness: a `did:webvh`, whose key-role
+/// identities are all marked before they are committed (creation and raise
+/// alike). Read by `vta_key_roles::is_single_key_identity`, so a malformed
+/// `keyAssurance` claims key roles too. A `did:webs` keeps no marker.
+fn claims_key_roles(key_record_did: &str, document: &serde_json::Value) -> bool {
+    key_record_did.starts_with("did:webvh:") && !vta_key_roles::is_single_key_identity(document)
+}
+
+/// Whether the VTA's own stored document is a key-role identity while the raise
+/// marker is missing — which only a deletion of the marker produces, never a
+/// level-1 VTA (#3364 review, S1). False when the document cannot be read.
+pub async fn unmarked_key_role_document(
+    key_record_did: &str,
+    webvh_ks: Option<&KeyspaceHandle>,
+    webs_ks: Option<&KeyspaceHandle>,
+) -> bool {
+    if own_identity_raised(key_record_did, webvh_ks).await {
+        return false;
+    }
+    own_document(key_record_did, webvh_ks, webs_ks)
+        .await
+        .is_some_and(|document| claims_key_roles(key_record_did, &document))
+}
+
 /// [`self_keys`] and [`ml_kem_keys`] read only from the VTA's own stored
 /// document, with **no fallback**: an unreadable or unparseable document is
 /// an error, never the did:webvh convention (`#key-0`, `#key-1`). For a
@@ -288,6 +327,14 @@ pub async fn self_keys_strict(
         };
     let document =
         document.ok_or_else(|| format!("the own document of {key_record_did} cannot be read"))?;
+    if claims_key_roles(&key_record_did, &document)
+        && !own_identity_raised(&key_record_did, webvh_ks).await
+    {
+        return Err(format!(
+            "the own document of {key_record_did} is a key-role identity and the raise marker \
+             is missing: the store has been altered"
+        ));
+    }
     let ids = NodeKeyIds::from_document(&key_record_did, &document)
         .map_err(|e| format!("the own document of {key_record_did} lists no usable key: {e}"))?;
     Ok((

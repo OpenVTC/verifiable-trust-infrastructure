@@ -258,6 +258,24 @@ pub async fn refuse_boot_if_unreadable(
 ) -> Result<(), AppError> {
     let key_record_did = crate::self_keys::key_record_did_for(vta_did, webvh_ks).await;
     if !crate::self_keys::own_identity_raised(&key_record_did, webvh_ks).await {
+        // No marker. A key-role document here means the marker was deleted:
+        // every key-role own did:webvh is marked before it is committed, and
+        // the marker is never removed. Never read that as level 1 (#3364
+        // review, S1).
+        if crate::self_keys::unmarked_key_role_document(&key_record_did, webvh_ks, webs_ks).await {
+            error!(
+                security_alert = true,
+                did = %vta_did,
+                "this VTA's own did:webvh document is a key-role identity but the raise marker \
+                 is missing; refusing to start"
+            );
+            return Err(AppError::Internal(format!(
+                "this VTA's own identity {vta_did} is a key-role identity (key assurance level \
+                 2), and the raise marker every such identity carries is missing from the store: \
+                 the store has been altered. The VTA does not start on it; recover by restoring \
+                 a backup (`vta/backup/*`), which carries the log and the marker"
+            )));
+        }
         return Ok(());
     }
     match crate::self_keys::self_keys_strict(vta_did, webvh_ks, webs_ks).await {

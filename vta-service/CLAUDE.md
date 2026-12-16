@@ -150,6 +150,15 @@ When adding a flow, add it here and a line to the root index.
   over a lost log would hand boot a document whose keys may be retired; the
   strict boot read refuses instead. A backup restore carries the marker as an
   ordinary `webvh` row beside the two TEE rows (`vta-backup` enclave test).
+  The marker is not in the anti-rollback manifest, so a missing marker is
+  never "level 1" beside a key-role document (#3364 review, S1): the backfill
+  refuses a key-role (or unreadable) `tee:did_log` with `Forbidden`, which
+  `vta-enclave` stops the boot on whatever the platform; and a key-role own
+  did:webvh document without the marker refuses the boot
+  (`refuse_boot_if_unreadable`), the strict read and `self_keys`
+  (`self_keys::unmarked_key_role_document`). Never weaken either into a
+  fallback. An adopted identity whose host the current template no longer
+  names is kept and logged (store wins, as `did_autogen`).
 - **A did:webs VTA** (`vta_did` kind `create_webs`, alpha): setup mints a
   key-role identity (`CreateDidWebsParams { key_roles, defer_publish }`) and
   records it unpublished — setup is offline and the VTA has no standing at the

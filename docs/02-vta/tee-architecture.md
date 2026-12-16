@@ -669,6 +669,21 @@ strictly and refuses to start on a log it cannot read. In particular, the
 entry, in place of a lost log. A backup restore carries the marker with the
 identity.
 
+The marker is a store row like any other, and the anti-rollback manifest does
+not cover it (see *Coverage*), so the parent can delete it. Its absence is
+never read as "level 1":
+
+- If the log and the marker are both gone, the backfill refuses to restore a
+  `tee:did_log` whose document is a key-role identity, or one it cannot read.
+  The enclave stops the boot on every platform (`security_alert`).
+- If only the marker is gone, a key-role document is treated as tampering.
+  Boot refuses to start (`own_raise::refuse_boot_if_unreadable`), the strict
+  read refuses, and `self_keys` serves no key.
+
+The recovery in both cases is a backup restore. In any case, a key a
+rotation or retirement took out of force never loads again, whatever document
+names it, because every loader refuses a record that is not active.
+
 Peers verify the VTA's credentials and attestations, which carry an
 ML-DSA-44 + Ed25519 proof set, only with vta-sdk 0.112.0 or later, and its
 mediator needs such an SDK too. First boot logs this as a warning. To keep the
@@ -812,6 +827,8 @@ surface: this is egress only.
 | Attacker replays a **stale-but-valid** ciphertext snapshot (rollback) | Confidentiality alone does **not** stop this — KMS faithfully decrypts any ciphertext that was ever validly produced under the key, including a stale one. Mitigated by the **anti-rollback anchor** (P0.2, see below): a MAC'd integrity manifest pins the protected singletons, and an external attestation-gated monotonic counter pins "the latest version." A replayed snapshot has `version < authoritative` ⇒ boot **fails closed**. |
 | Parent rolls back carve-out / ACL to a **consistent** past snapshot (e.g. reopen the single-use Mode-B carve-out, resurrect a revoked admin, force BIP-32 counter reuse) | Detected at boot via the version pin (anti-rollback anchor, P0.2); fail closed. AAD (P0.1) stops *relocation* but not *rollback*; the anchor is what enforces freshness. |
 | **Root-on-parent** rolls back the external counter too (it shares the enclave's instance-role credentials) | The counter table denies `UpdateItem` to the instance role; the only permitted writer (`vta-anchor-writer`) is reachable solely via a credential KMS-sealed under the PCR0/PCR8 attestation conditions, which a compromised parent cannot decrypt or forge (P0.2c). So a root-on-parent attacker can roll the *local* store back but **not** the counter ⇒ boot fails closed. Holds within the operator's AWS-account trust root (IAM/KMS/DynamoDB control-plane intact) — the same root the seed already relies on; cross-account isolation is the deferred Option C (P0.2e). Without the sealed writer credential configured the deployment is P0.2b (instance-role writes) and this row does **not** hold. |
+| Parent deletes `webvh ▸ log:<did>` and `own_raised:<did>` (the raise marker) of a level-2 enclave, so the first entry in `tee:did_log` stands in for the current log | Not detected by the manifest, which covers neither row. The backfill refuses to restore a key-role `tee:did_log` without its marker, and boot refuses a key-role document without its marker (`security_alert`); the recovery is a backup restore. A key a rotation or retirement took out of force never loads, because every loader refuses a record that is not active. **Gap:** a *raised level-1* enclave's `tee:did_log` holds the level-1 genesis, which carries no key roles, so deleting its log and marker restores that genesis. A retired key it names loads nothing, because the raise revoked that key's record, so the VTA does not come up with a working identity: a denial of service, not a key resurrection. Pinning the marker (or the own log head) in the manifest would detect it. That is a follow-up, because it changes the manifest format and needs a migration. |
+| Parent deletes `keys ▸ tee:vta_did` and the `vta` context row, forcing a fresh mint | Not detected: the next boot is a first boot and mints a new identity on the same seed, at fresh counter-pinned paths, still enclave-held (the manifest verifies, because the storage key is unchanged). That is an identity swap that confuses peers, with no key exposure. Level 1 behaves the same way, where deleting `tee:vta_did` alone is enough. The fleet tenant overlay cannot cause it, because it carries no `vta_did` and refuses `key_assurance_level`. Pinning `tee:vta_did` in the manifest is the same follow-up as the row above. |
 | Parent denies egress to the anchor | DoS only — the parent can already DoS by not starting the enclave. Enclave fails closed (refuses boot / security-relevant ops). Documented break-glass `tee.kms.allow_unanchored` for incident recovery, off by default. |
 | Mnemonic exfiltration | Never displayed on console. Export requires: super admin auth + time-limited window + env var at boot. One-time use, entropy zeroed after export. |
 | Signing key theft | Key stored in CI/CD or HSM, never on EC2. If stolen: revoke, generate new key, rebuild + re-sign, update PCR8 in KMS policy. |
@@ -1070,6 +1087,13 @@ ways they can go away are each already caught:
 
 The JWT-fingerprint check is a separate control, against substituting the JWT
 signing key.
+
+The VTA's own identity rows are **not** covered either: `tee:vta_did`, the
+`vta` context, and the `webvh` log and raise marker. The threat model lists
+what deleting them does and what catches it. A content check on the document
+covers a level-2 identity. Pinning the rows themselves would also cover a
+raised level-1 identity and a forced re-mint, but it needs a new manifest
+format and a migration, so it is a follow-up.
 
 ## Implementation Phases
 

@@ -93,6 +93,7 @@ pub async fn backfill_serverless_webvh_identity(
             let log_content = String::from_utf8(bytes).map_err(|e| {
                 AppError::Internal(format!("corrupt stored VTA did.jsonl log: {e}"))
             })?;
+            refuse_key_role_backfill(vta_did, &log_content)?;
             webvh_store::store_did_log(&webvh_ks, vta_did, &log_content).await?;
             persisted = true;
         }
@@ -115,6 +116,41 @@ pub async fn backfill_serverless_webvh_identity(
     }
 
     Ok(())
+}
+
+/// Refuse to copy `log` (the `tee:did_log` row) over a lost `webvh` log when
+/// its document is a key-role identity, or cannot be read (#3364 review, S1).
+///
+/// Only a level-1 identity's log may be backfilled: `did_autogen` writes it
+/// whole, as one entry. A key-role identity reaches here only when the raise
+/// marker is gone too — and the marker is written before such an identity is
+/// committed and never removed, so its absence beside a key-role document is a
+/// deletion by whoever holds the disk (the parent, in an enclave), never a
+/// level-1 VTA. Copying the first entry back would hand boot a document whose
+/// keys a later rotation or retirement may have taken out of force, read
+/// without the strict check the marker turns on. The refusal is
+/// `Forbidden` so `vta-enclave` stops the boot on it whatever the platform.
+/// The recovery is a backup restore, which carries the log and the marker.
+fn refuse_key_role_backfill(vta_did: &str, log: &str) -> Result<(), AppError> {
+    let why = match crate::operations::protocol::document::current_document_from_log(log) {
+        Ok(document) if vta_key_roles::is_single_key_identity(&document) => return Ok(()),
+        Ok(_) => "its document is a key-role identity, and the raise marker that every such \
+                  identity carries is missing"
+            .to_string(),
+        Err(e) => format!("its document cannot be read ({e})"),
+    };
+    tracing::error!(
+        did = %vta_did,
+        security_alert = true,
+        "this VTA's own did:webvh log is missing from the webvh keyspace and its stored first \
+         entry is not a level-1 identity's; refusing to restore it in place of the log"
+    );
+    Err(AppError::Forbidden(format!(
+        "this VTA's own did:webvh log ({vta_did}) is missing, and the copy kept in \
+         `{TEE_DID_LOG_STORE_KEY}` cannot stand in for it: {why}. The store has been altered \
+         (the log and the raise marker were removed); the VTA does not start on that copy. \
+         Recover by restoring a backup (`vta/backup/*`), which carries the log and the marker"
+    )))
 }
 
 /// What peers of a level-2 enclave VTA need, as `vta setup` warns
@@ -196,7 +232,7 @@ pub async fn maybe_generate_key_role_vta_did(
         .await?
         .and_then(|ctx| ctx.did);
     let (did, log) = match in_progress {
-        Some(did) => adopt(&did, &webvh_ks).await?,
+        Some(did) => adopt(&did, &template, &webvh_ks).await?,
         None => {
             mint(
                 config,
@@ -230,7 +266,16 @@ pub async fn maybe_generate_key_role_vta_did(
 }
 
 /// The identity an interrupted level-2 first boot committed: its DID and log.
-async fn adopt(did: &str, webvh_ks: &KeyspaceHandle) -> Result<(String, String), AppError> {
+///
+/// The identity is adopted whatever the template says now, as `did_autogen`
+/// keeps a stored identity over a changed configuration (store wins): it is
+/// committed, with keys minted for it, and minting a second would leave two.
+/// A template changed since the interrupted boot is logged with both values.
+async fn adopt(
+    did: &str,
+    template: &str,
+    webvh_ks: &KeyspaceHandle,
+) -> Result<(String, String), AppError> {
     let log_did = crate::self_keys::key_record_did_for(did, Some(webvh_ks)).await;
     if !webvh_store::own_raised(webvh_ks, &log_did).await? {
         return Err(AppError::Config(format!(
@@ -246,8 +291,27 @@ async fn adopt(did: &str, webvh_ks: &KeyspaceHandle) -> Result<(String, String),
                 "the vta context holds {did}, and its log is not in the store"
             ))
         })?;
+    if !did_matches_template(did, template) {
+        warn!(
+            did = %did,
+            template = %template,
+            "adopting the level-2 did:webvh an earlier first boot minted, which the current \
+             [tee.kms] vta_did_template no longer names; the stored identity is kept"
+        );
+    }
     info!(did = %did, "adopting the level-2 did:webvh an earlier first boot minted");
     Ok((did.to_string(), log))
+}
+
+/// Whether `did` is what `template` mints: the same method-specific id after
+/// the SCID (host, port and path).
+fn did_matches_template(did: &str, template: &str) -> bool {
+    let Some(after) = template.strip_prefix("did:webvh:{SCID}:") else {
+        return false;
+    };
+    did.strip_prefix("did:webvh:")
+        .and_then(|rest| rest.split_once(':'))
+        .is_some_and(|(_scid, tail)| tail == after)
 }
 
 /// The mint itself: `CreateDidWebvhDeps` built by hand, before any `AppState`
@@ -899,6 +963,123 @@ mod tests {
             1,
             "one identity"
         );
+    }
+
+    /// #3364 review, S1: a parent that deletes both the log and the raise
+    /// marker of a level-2 enclave does not get the first entry restored from
+    /// `tee:did_log` in their place: the backfill refuses (`Forbidden`, which
+    /// `vta-enclave` stops the boot on), and writes nothing.
+    #[tokio::test]
+    async fn deleting_the_log_and_the_marker_of_a_level_two_enclave_refuses_boot() {
+        let enclave = Enclave::new(None);
+        let did = enclave.boot().await.unwrap().vta_did.unwrap();
+        let webvh = enclave.keyspace(crate::keyspaces::WEBVH);
+        webvh.remove(format!("log:{did}")).await.unwrap();
+        webvh.remove(format!("own_raised:{did}")).await.unwrap();
+
+        let refused = enclave.boot().await.expect_err("the backfill refuses");
+        assert!(matches!(refused, AppError::Forbidden(_)), "{refused:?}");
+        assert!(refused.to_string().contains("backup"), "{refused}");
+        assert!(
+            webvh_store::get_did_log(&webvh, &did)
+                .await
+                .unwrap()
+                .is_none(),
+            "the first entry is not restored in place of the log"
+        );
+        assert!(!webvh_store::own_raised(&webvh, &did).await.unwrap());
+        // Nor does the convention load a key: a level-2 identity has no
+        // `#key-0` record.
+        let keys = crate::self_keys::self_keys(&did, Some(&webvh), None).await;
+        assert!(
+            crate::server::find_vta_key_records(&keys, &enclave.keyspace(crate::keyspaces::KEYS))
+                .await
+                .is_err()
+        );
+    }
+
+    /// #3364 review, S1: a key-role document whose raise marker is gone is
+    /// tampering, never level 1 — boot refuses, the strict read refuses, and
+    /// the VTA's own keys are unusable rather than read from it.
+    #[tokio::test]
+    async fn a_key_role_document_without_its_marker_refuses() {
+        let enclave = Enclave::new(None);
+        let did = enclave.boot().await.unwrap().vta_did.unwrap();
+        let webvh = enclave.keyspace(crate::keyspaces::WEBVH);
+        webvh.remove(format!("own_raised:{did}")).await.unwrap();
+
+        // The log is still there, so the backfill has nothing to do.
+        enclave.boot().await.expect("the identity steps run");
+        let refused = crate::operations::did_webvh::own_raise::refuse_boot_if_unreadable(
+            &did,
+            Some(&webvh),
+            None,
+        )
+        .await
+        .expect_err("a key-role document without its marker refuses the start");
+        assert!(refused.to_string().contains("marker"), "{refused}");
+        assert!(
+            crate::self_keys::self_keys_strict(&did, Some(&webvh), None)
+                .await
+                .is_err()
+        );
+        let keys = crate::self_keys::self_keys(&did, Some(&webvh), None).await;
+        assert_eq!(keys.authentication.vm_id, format!("{did}#"), "unusable");
+        assert!(keys.attestation.is_empty());
+    }
+
+    /// The reviewer's question on S1: the ids `SelfKeys::from_ids` names are
+    /// only names; a key is loaded from its record, and a retired record
+    /// (`role_keys` revokes it in the batch that retires it) is refused by
+    /// every loader. So no retired key loads, whatever document names it —
+    /// and the deletion that would hand boot an older document is refused
+    /// before any document is read.
+    #[tokio::test]
+    async fn no_retired_own_key_loads() {
+        let enclave = Enclave::new(None);
+        let did = enclave.boot().await.unwrap().vta_did.unwrap();
+        let webvh = enclave.keyspace(crate::keyspaces::WEBVH);
+        let keys_ks = enclave.keyspace(crate::keyspaces::KEYS);
+        let own = crate::self_keys::self_keys(&did, Some(&webvh), None).await;
+        crate::server::find_vta_key_records(&own, &keys_ks)
+            .await
+            .expect("the active keys load");
+
+        // Retire the operational key as `role_keys` does: its record revoked.
+        let store_key = crate::keys::store_key(&own.authentication.record_id);
+        let mut record: crate::keys::KeyRecord =
+            keys_ks.get(store_key.clone()).await.unwrap().unwrap();
+        record.status = vta_sdk::keys::KeyStatus::Revoked;
+        keys_ks.insert(store_key, &record).await.unwrap();
+
+        let refused = crate::server::find_vta_key_records(&own, &keys_ks)
+            .await
+            .expect_err("a retired record is never loaded as the VTA's key");
+        assert!(refused.to_string().contains("not active"), "{refused}");
+
+        // With the log and the marker deleted on top, the boot stops first.
+        webvh.remove(format!("log:{did}")).await.unwrap();
+        webvh.remove(format!("own_raised:{did}")).await.unwrap();
+        assert!(matches!(enclave.boot().await, Err(AppError::Forbidden(_))));
+    }
+
+    /// #3364 review, N1: what an adopted identity is compared with.
+    #[test]
+    fn a_did_matches_the_template_that_minted_it() {
+        let did = "did:webvh:QmScid:identity.example.com:logs:vta";
+        assert!(did_matches_template(did, TEMPLATE));
+        assert!(!did_matches_template(
+            did,
+            "did:webvh:{SCID}:other.example.com:logs:vta"
+        ));
+        assert!(!did_matches_template(
+            did,
+            "did:webvh:{SCID}:identity.example.com"
+        ));
+        assert!(!did_matches_template(
+            "did:webs:identity.example.com",
+            TEMPLATE
+        ));
     }
 
     #[test]

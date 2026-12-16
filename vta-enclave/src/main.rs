@@ -487,6 +487,14 @@ async fn main() {
         )
         .await
     {
+        // `Forbidden` is the backfill refusing to restore a key-role
+        // identity's first entry over a deleted log and raise marker (#3364
+        // review, S1): the store was altered, so the boot stops on every
+        // platform. Anything else leaves the read paths to report it.
+        if matches!(e, vta_service::error::AppError::Forbidden(_)) {
+            tracing::error!(security_alert = true, "FATAL: {e}. Refusing to boot.");
+            std::process::exit(1);
+        }
         tracing::warn!("webvh identity backfill failed: {e}");
     }
 
