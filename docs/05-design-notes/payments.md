@@ -119,6 +119,26 @@ requested → awaiting_approval → held → submitted → captured → refunded
 - A payment counts in the windows of the moment it was authorised, and a
   refund returns budget to those windows.
 
+### Which way a task fails
+
+Every task that changes something is refused when its audit row cannot be
+written or a subsystem it needs is down. That is the right default: a change
+nobody can account for does not happen. It is the wrong answer for a stop.
+Refusing a freeze because the audit log is down leaves the card spending,
+and a party that wants it to keep spending has every reason to take the log
+down first.
+
+So each task has a safe direction, and fails towards it:
+
+| Task | When audit or a rail is down | Why |
+|---|---|---|
+| `freeze`, and the revocations it makes | goes ahead; alert raised; who, when and why kept on the card | it can only reduce what may be spent |
+| `pay`, `mandates/create`, `unfreeze` (which also needs the owner proven present where the card's rules ask), `resume`, `policy/set`, `scope/set`, `instruments/enrol` | refused | each can start or widen spending |
+| `cancel`, `mandates/revoke`, `instruments/suspend`, `credentials/revoke` | refused today | each only reduces spending, so each is a candidate for the freeze's rule; not yet decided |
+| reads | answered; `transactions/export` refused | an export takes records out and must be accounted for |
+
+A new task states which row it belongs to in its specification.
+
 ## 6. Approvals
 
 A payment inside an open mandate needs no prompt. Anything else is a task

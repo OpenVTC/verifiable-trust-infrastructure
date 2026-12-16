@@ -44,6 +44,8 @@ zeroize = { workspace = true }
 [dev-dependencies]
 # `store::test_fixture`, which opens a test store from a template.
 vti-common = { path = "../vti-common", version = "0.88", features = ["test-support"] }
+# The audit entry type, to stand in an audit sink a test can take down.
+vta-sdk = { path = "../vta-sdk", version = "0.112" }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 

@@ -2023,10 +2023,18 @@ When adding a flow, add it here and a line to the root index.
   `evidenceRequired` / `evidenceInvalid` leaving the payment waiting. This is
   the only place the decision handler accepts `evidence`: never widen that to
   other approver sets, and never treat a carried proof as optional to verify.
+  An unfreeze the card's rules want proven goes through the same ceremony
+  (`approval::ask_unfreeze`, effect `payment.instrument.unfreeze`, bound to
+  the owner and to that freeze): `check_proof` refuses its approval without
+  a proof, and `unfreeze_decided` is the only caller that passes
+  `proven = true`.
   `freeze` is the one change to an instrument that is not its owner's: whoever
   may see it and holds `PaymentInstrumentManage` or `PaymentRequest` may stop
   it, and only the owner unfreezes. Keep it that way round: a freeze may only
-  ever reduce what can be spent. `handle_pay` puts a payment to its owner
+  ever reduce what can be spent. It is also the one payments task that
+  proceeds without its audit row (it fails towards stopped) and it asks the
+  rails to revoke unused credentials; never copy that to a task that can
+  start spending. `handle_pay` puts a payment to its owner
   only when the answer's `next` is `awaitingApproval`, never on the payment's
   state: one waiting on a stopped card answers `tryLater` and must not
   prompt.

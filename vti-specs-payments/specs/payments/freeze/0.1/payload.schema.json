@@ -32,12 +32,19 @@
       "additionalProperties": false,
       "description": "The success response. Failures use trust-task-error, not this shape.",
       "required": [
-        "instrument"
+        "instrument",
+        "credentialsRevoked"
       ],
       "properties": {
         "instrument": {
           "$ref": "../../_shared/0.1/common.schema.json#/$defs/Instrument",
           "description": "The instrument as it now stands."
+        },
+        "credentialsRevoked": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000,
+          "description": "How many payments ended because this request revoked their unused credential."
         }
       }
     }

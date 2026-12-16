@@ -12045,6 +12045,7 @@ dependencies = [
  "tracing",
  "vta-audit",
  "vta-keyspaces",
+ "vta-sdk",
  "vti-common",
  "vti-specs-payments",
  "zeroize",

@@ -28,6 +28,13 @@
         "instrument": {
           "$ref": "../../_shared/0.1/common.schema.json#/$defs/Instrument",
           "description": "The instrument as it now stands."
+        },
+        "next": {
+          "type": "string",
+          "enum": [
+            "ownerVerification"
+          ],
+          "description": "Present when nothing was changed yet: the instrument's approval rules ask for a proof that the owner was verified on their device, and the Wallet has put the unfreeze to the owner's device. The instrument stays as it was until the owner approves there."
         }
       }
     }

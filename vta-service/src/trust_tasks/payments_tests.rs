@@ -683,6 +683,13 @@ async fn paid_world() -> (AppState, tempfile::TempDir, String) {
         "policy": limits(), "sellers": {"kind": "anyVerified"},
     }});
     ok(&handle_mandates_create(&state, &owner, doc(uris::MANDATES_CREATE, mandate)).await);
+    // Rules that never ask for a proof, so the owner's own request unfreezes:
+    // the proof itself is `unfreezing_needs_the_owner_proven_present_…`.
+    let rules = json!({
+        "instrumentId": id, "policy": limits(),
+        "approval": {"lines": [{"currency": "USD", "proof": "never"}]},
+    });
+    ok(&handle_policy_set(&state, &owner, doc(uris::POLICY_SET, rules)).await);
     let pay =
         json!({"reference": "order-1", "instrumentId": id, "context": "home", "target": TARGET});
     let agent = claims(AGENT, Role::Application);
@@ -1193,4 +1200,74 @@ async fn the_owner_is_not_asked_again_about_a_payment_on_a_frozen_card() {
     let seen = ok(&handle_instruments_get(&state, &owner, get).await);
     assert_eq!(seen["instrument"]["freeze"]["by"], AGENT, "{seen:#}");
     assert_eq!(seen["instrument"]["freeze"]["reason"], "odd requests");
+}
+
+#[tokio::test]
+async fn unfreezing_needs_the_owner_proven_present_where_the_cards_rules_ask() {
+    // No approval rules: every approval needs a proof, an unfreeze included.
+    let (state, _dir, id, _request) = waiting_world_with(None).await;
+    enrol_uv_key(
+        &state,
+        json!({"kind": "hardwareKey", "did": did_for_seed(UV_SEED).0}),
+    )
+    .await;
+    let owner = claims(&did_for_seed(OWNER_SEED).0, Role::Admin);
+    let agent = claims(AGENT, Role::Application);
+    let by_card = |uri| doc(uri, json!({"instrumentId": id}));
+    ok(&handle_freeze(&state, &agent, by_card(uris::FREEZE)).await);
+    consent_requests(&state);
+
+    // The owner's request alone lifts nothing: it goes to their device.
+    let asked = ok(&handle_unfreeze(&state, &owner, by_card(uris::UNFREEZE)).await);
+    assert_eq!(asked["next"], "ownerVerification", "{asked:#}");
+    assert_eq!(asked["instrument"]["status"], "frozen");
+    let requests = consent_requests(&state);
+    assert_eq!(requests.len(), 1, "one request, to the owner");
+    let (recipient, request) = &requests[0];
+    assert_eq!(recipient, &did_for_seed(OWNER_SEED).0);
+    let effect = &request["payload"]["effects"][0];
+    assert_eq!(effect["kind"], approval::EFFECT_UNFREEZE, "{request:#}");
+    assert!(
+        effect["summary"].as_str().unwrap().contains(AGENT),
+        "{effect:#}"
+    );
+    // Asking again while it is pending rings nothing more.
+    ok(&handle_unfreeze(&state, &owner, by_card(uris::UNFREEZE)).await);
+    assert!(consent_requests(&state).is_empty());
+
+    // An approval with no proof is refused, and the card stays frozen.
+    let refused = decide(&state, OWNER_SEED, request, "approve").await;
+    assert!(refused_as(&refused, "evidenceRequired"), "{refused:#}");
+    let state_ref = &state;
+    let owner_ref = &owner;
+    let id = &id;
+    let status = || async move {
+        let get = doc(uris::INSTRUMENTS_GET, json!({"instrumentId": id}));
+        ok(&handle_instruments_get(state_ref, owner_ref, get).await)["instrument"]["status"].clone()
+    };
+    assert_eq!(status().await, "frozen");
+
+    // Proven on the device: lifted.
+    let (challenge, digest) = (
+        &request["payload"]["challenge"],
+        &request["payload"]["payloadDigest"],
+    );
+    let proof = device_key_decision(&state, UV_SEED, challenge, digest).await;
+    let decided = decide_with(&state, OWNER_SEED, request, "approve", proof).await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided:#}");
+    assert_eq!(status().await, "active");
+}
+
+#[tokio::test]
+async fn a_card_whose_rules_never_ask_for_proof_is_unfrozen_by_its_owners_request() {
+    let (state, _dir, id, _request) = waiting_world().await;
+    let owner = claims(&did_for_seed(OWNER_SEED).0, Role::Admin);
+    let agent = claims(AGENT, Role::Application);
+    let by_card = |uri| doc(uri, json!({"instrumentId": id}));
+    ok(&handle_freeze(&state, &agent, by_card(uris::FREEZE)).await);
+    consent_requests(&state);
+    let lifted = ok(&handle_unfreeze(&state, &owner, by_card(uris::UNFREEZE)).await);
+    assert!(lifted["next"].is_null(), "{lifted:#}");
+    assert_eq!(lifted["instrument"]["status"], "active");
+    assert!(consent_requests(&state).is_empty());
 }

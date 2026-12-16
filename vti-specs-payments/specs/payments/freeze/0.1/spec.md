@@ -129,7 +129,8 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
       "rails": [
         "org.openvtc.payments.simulated"
       ]
-    }
+    },
+    "credentialsRevoked": 1
   }
 }
 ```
@@ -141,11 +142,13 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 3. An instrument on which a freeze already stands is left as it is and answered as it stands; the first freeze's issuer, time and reason are kept.
 4. The Wallet records who froze the instrument, when and the reason, and shows them to the owner as the instrument's `freeze` member.
 5. A `pending` or `removed` instrument cannot be frozen; the request is refused with `permissionDenied`.
-6. A payment for which a credential has already been issued is not undone by a freeze; its owner stops it with `payments/credentials/revoke`. A payment whose budget is held and for which no credential has been issued ends unpaid and its hold is released the next time it is carried forward.
-7. A payment waiting for its owner stays waiting: `payments/pay` answers `tryLater` with `wait: instrumentStopped`, the owner is not asked again, and an approval given while the instrument is stopped is refused. The owner unfreezes first.
-8. Mandates, limits and history are kept.
-9. The Wallet records who froze the instrument and the `reason`. `reason` is the issuer's own text: a consumer shows it as such and never acts on it.
-10. Only the owner can undo a freeze. Nobody who froze an instrument can unfreeze it unless they own it.
+6. The Wallet then asks each rail to revoke every credential issued under the instrument whose payment is not settled. The rail decides: an unused credential is revoked, its payment ends unpaid and its hold is released; one the seller has already charged is not revoked and its payment runs its course. `credentialsRevoked` counts the payments ended this way. A freeze sent again while one stands changes nothing about the instrument and asks the rails again.
+7. A payment whose budget is held and for which no credential has been issued ends unpaid and its hold is released the next time it is carried forward.
+8. A freeze fails towards stopped. The Wallet MUST stop the instrument even when it cannot write its audit record or reach a rail: it MUST NOT refuse or delay the stop for either, MUST keep who froze the instrument, when and why with the instrument itself, and SHOULD raise an operator alert. This is the one task of the family that proceeds without its audit record, because refusing it leaves spending possible.
+9. A payment waiting for its owner stays waiting: `payments/pay` answers `tryLater` with `wait: instrumentStopped`, the owner is not asked again, and an approval given while the instrument is stopped is refused. The owner unfreezes first.
+10. Mandates, limits and history are kept.
+11. The Wallet records who froze the instrument and the `reason`. `reason` is the issuer's own text: a consumer shows it as such and never acts on it.
+12. Only the owner can undo a freeze. Nobody who froze an instrument can unfreeze it unless they own it.
 
 ## Errors
 

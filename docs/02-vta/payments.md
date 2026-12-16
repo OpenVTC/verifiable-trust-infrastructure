@@ -184,8 +184,30 @@ The owner can also decide without a device prompt, with
     owner unfreezes first.
   - A payment that was approved but has no payment token yet ends unpaid and
     its budget is returned.
-  - A payment whose token was already issued is **not** stopped by the
-    freeze. Its owner stops it with `payments/credentials/revoke`.
+  - A payment whose token was already issued: the VTA asks the provider to
+    revoke the token. If it was still unused it is revoked, the payment
+    fails and its budget is returned. If the seller had already charged it,
+    nothing is revoked and the payment runs its course. The answer's
+    `credentialsRevoked` says how many payments ended this way. Sending the
+    freeze again asks the provider again, which is how to retry when the
+    provider could not be reached.
+
+  A freeze is the one payments task that goes ahead when the audit log
+  cannot be written or the provider cannot be reached. Every other change is
+  refused without its audit row; a stop is not, because refusing it would
+  leave the card spending, and someone trying to keep it spending could aim
+  at exactly that. The VTA logs a security alert, and who froze the card,
+  when and why are kept on the card itself.
+
+  **Unfreezing needs the owner present.** Lifting a freeze starts spending
+  again, so it follows the card's approval rules. Unless every rule on the
+  card says a proof is never needed, `payments/unfreeze` alone lifts nothing:
+  the VTA answers `next: ownerVerification` and sends the unfreeze to the
+  owner's device, showing the card, who froze it and why. It is lifted when
+  the owner approves there with a passkey, the device's key or its PIN. A
+  card with no approval rules always needs this. A wallet app that sends
+  these proofs does not exist yet, so for now only a card whose rules are
+  all `"proof": "never"` can be unfrozen in practice.
 
   A freeze and the owner's own pause (`suspend`) are separate. A card frozen
   while paused stays paused, and becomes frozen, not active, when the owner

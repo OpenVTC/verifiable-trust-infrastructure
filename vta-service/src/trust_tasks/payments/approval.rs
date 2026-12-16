@@ -11,7 +11,7 @@
 
 use serde_json::{Value, json};
 use vta_payments::model::PaymentReference;
-use vta_payments::service::{Caller, Capabilities, Waiting};
+use vta_payments::service::{Caller, Capabilities, Standing, Waiting};
 use vti_common::acl::Capability;
 
 use super::uris;
@@ -204,6 +204,242 @@ async fn raise(
     }
 }
 
+/// The effect of lifting a freeze, as the owner's device shows it.
+pub(crate) const EFFECT_UNFREEZE: &str = "payment.instrument.unfreeze";
+
+/// How long the owner has to approve an unfreeze on their device.
+const UNFREEZE_WINDOW_SECS: u64 = 600;
+
+/// What the owner's decision to unfreeze is bound to: the instrument and the
+/// freeze that stands on it. A later freeze is another decision.
+fn bound_unfreeze(standing: &Standing) -> Value {
+    json!({
+        "instrumentId": standing.instrument_id,
+        "frozenAt": rfc3339(standing.frozen_at),
+        "frozenBy": standing.frozen_by,
+    })
+}
+
+/// Put lifting the freeze on `instrument` to its owner's device. Called when
+/// the owner asked to unfreeze and the instrument's rules want a proof that
+/// they are present. Raised once per freeze while it is pending. Best
+/// effort: the instrument stays frozen either way.
+pub(super) async fn ask_unfreeze(
+    state: &AppState,
+    instrument: &str,
+    asked_by: &str,
+    thread: Option<&str>,
+) {
+    let standing = match state.payments.service.standing_freeze(instrument).await {
+        // Only ever put to the owner, and only at the owner's own asking.
+        Ok(Some(standing)) if standing.owner == asked_by => standing,
+        Ok(_) => return,
+        Err(error) => {
+            tracing::warn!(%error, "freeze not read; its lifting was not put to the owner");
+            return;
+        }
+    };
+    if let Err(error) = raise_unfreeze(state, &standing, thread).await {
+        tracing::warn!(%error, "an unfreeze was not put to the owner's device");
+    }
+}
+
+async fn raise_unfreeze(
+    state: &AppState,
+    standing: &Standing,
+    thread: Option<&str>,
+) -> Result<(), crate::error::AppError> {
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let expires_at = now + UNFREEZE_WINDOW_SECS;
+    let task_payload = bound_unfreeze(standing);
+    let challenge = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let pending = PendingTaskConsent {
+        digest: consent::payload_digest(uris::UNFREEZE, &task_payload)?,
+        wire_digest: consent::wire_digest(uris::UNFREEZE, &task_payload, &challenge)?,
+        correlator: format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        type_uri: uris::UNFREEZE.to_owned(),
+        requester_did: standing.owner.clone(),
+        approver_set: APPROVER_SET.to_owned(),
+        min_approvals: 1,
+        // The owner asked; the owner, proven present, decides.
+        exclude_requester: false,
+        challenge,
+        approvals: Vec::new(),
+        state_pin: None,
+        guards: Default::default(),
+        subject_context: None,
+        requester_authorized: true,
+        bound_approver: Some(standing.owner.clone()),
+        created_at: now,
+        expires_at,
+    };
+    if !consent::store_bound_pending(&state.task_consent_ks, &pending, expires_at).await? {
+        return Ok(());
+    }
+    let card = match &standing.last_four {
+        Some(four) => format!("{} ending {four}", standing.label),
+        None => standing.label.clone(),
+    };
+    // The reason is its giver's own text: bounded, and shown as theirs.
+    let reason: String = standing
+        .reason
+        .as_deref()
+        .unwrap_or("no reason given")
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(120)
+        .collect();
+    let mut effect = Effect::new(
+        EFFECT_UNFREEZE,
+        format!(
+            "Unfreeze {card} and let it pay again. Frozen by {}: \"{reason}\"",
+            standing.frozen_by
+        ),
+    );
+    let mut detail = serde_json::Map::new();
+    for (name, value) in [
+        ("instrumentId", json!(standing.instrument_id)),
+        ("frozenBy", json!(standing.frozen_by)),
+        ("frozenAt", json!(rfc3339(standing.frozen_at))),
+        ("reason", json!(standing.reason)),
+        ("userVerification", json!("required")),
+    ] {
+        detail.insert(name.to_owned(), value);
+    }
+    effect.detail = Some(detail);
+    let minted = async {
+        let class = super::super::class_for(uris::UNFREEZE).ok_or_else(|| {
+            crate::error::AppError::Internal("payments/unfreeze is unclassified".into())
+        })?;
+        super::super::consent_request::mint_signed_requests(
+            state,
+            &pending,
+            std::slice::from_ref(&standing.owner),
+            class,
+            &[effect],
+            None,
+            None,
+            thread,
+            None,
+        )
+        .await
+    }
+    .await;
+    match minted {
+        Ok(requests) => {
+            super::super::boxed_task(|| {
+                super::super::consent_request::push_signed_requests(state, &requests)
+            })
+            .await;
+            Ok(())
+        }
+        Err(error) => {
+            if let Err(discard) =
+                consent::discard_bound_pending(&state.task_consent_ks, &pending).await
+            {
+                tracing::warn!(error = %discard, "unfreeze consent request not withdrawn");
+            }
+            Err(error)
+        }
+    }
+}
+
+/// The owner's proven approval to lift a freeze: applied as the owner's own
+/// `payments/unfreeze`, so it is refused wherever theirs would be.
+async fn unfreeze_decided(
+    state: &AppState,
+    pending: &PendingTaskConsent,
+    approver: &str,
+    approved: bool,
+    proof: Option<Proof>,
+) {
+    if !approved {
+        return;
+    }
+    let now = chrono::Utc::now();
+    // Spent here, whatever comes of it: one decision, one use.
+    let spent = consent::consume_grant(
+        &state.task_consent_ks,
+        &pending.requester_did,
+        uris::UNFREEZE,
+        &pending.digest,
+        u64::try_from(now.timestamp()).unwrap_or(0),
+    )
+    .await;
+    if !matches!(spent, Ok(Some(_))) {
+        tracing::warn!("unfreeze approval had no unspent grant; ignored");
+        return;
+    }
+    // Held here as well as in the decision handler: never without a proof.
+    let Some(proof) = proof else {
+        tracing::warn!("unfreeze approval without a proof of user verification; ignored");
+        return;
+    };
+    // The freeze it was raised for, and no later one.
+    let standing = match frozen_for(state, pending, approver).await {
+        Ok(Some(standing)) => standing,
+        Ok(None) => {
+            tracing::info!("unfreeze approved for a freeze that no longer stands");
+            return;
+        }
+        Err(error) => {
+            tracing::warn!(%error, "freeze not read; the owner's approval was not applied");
+            return;
+        }
+    };
+    let nowhere = |_: &str| false;
+    let manage = super::super::helpers::did_holds_capability(
+        state,
+        approver,
+        Capability::PaymentInstrumentManage,
+    )
+    .await;
+    let owner = Caller {
+        did: approver,
+        capabilities: Capabilities {
+            instrument_manage: manage,
+            ..Capabilities::default()
+        },
+        acts_in: &nowhere,
+        channel: proof.channel(),
+    };
+    let payload = match serde_json::from_value(json!({ "instrumentId": standing.instrument_id })) {
+        Ok(payload) => payload,
+        Err(error) => {
+            tracing::error!(%error, "approval is not an unfreeze payload");
+            return;
+        }
+    };
+    if let Err(error) = state
+        .payments
+        .service
+        .unfreeze(&owner, &payload, true)
+        .await
+    {
+        tracing::warn!(%error, "the owner's approval to unfreeze could not be applied");
+    }
+}
+
+/// The freeze `pending` was raised for, if it still stands and is `owner`'s.
+async fn frozen_for(
+    state: &AppState,
+    pending: &PendingTaskConsent,
+    owner: &str,
+) -> Result<Option<Standing>, vta_payments::service::ServiceError> {
+    let mut found = None;
+    for standing in state.payments.service.standing_freezes_of(owner).await? {
+        let digest = consent::payload_digest(uris::UNFREEZE, &bound_unfreeze(&standing)).ok();
+        if digest.as_deref() == Some(pending.digest.as_str()) {
+            found = Some(standing);
+        }
+    }
+    Ok(found)
+}
+
 /// How the owner was verified on their device for an approval, beyond the
 /// device's signature (conventions §5 item 7).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -384,6 +620,11 @@ pub(crate) async fn check_proof(
     // No proof on an approval: the rules, as they stand, decide. A payment
     // no longer waiting needs none, since nothing will be approved; rules
     // that cannot be read are taken to ask for it.
+    // Lifting a freeze is only ever put to the owner because the rules ask
+    // for a proof: an approval of it without one is never enough.
+    if pending.type_uri == uris::UNFREEZE {
+        return Err(ProofRefusal::Required);
+    }
     match waiting_for(state, pending, owner).await {
         Ok(Some(waiting)) if !waiting.needs_proof => Ok(None),
         Ok(None) => Ok(None),
@@ -468,7 +709,17 @@ pub(crate) async fn consent_decided(
     approved: bool,
     proof: Option<Proof>,
 ) {
-    if pending.approver_set != APPROVER_SET || pending.type_uri != uris::PAY {
+    if pending.approver_set != APPROVER_SET {
+        return;
+    }
+    if pending.type_uri == uris::UNFREEZE {
+        if pending.bound_approver.as_deref() != Some(approver) {
+            tracing::warn!("unfreeze decided by a party it was not put to; ignored");
+            return;
+        }
+        return unfreeze_decided(state, pending, approver, approved, proof).await;
+    }
+    if pending.type_uri != uris::PAY {
         return;
     }
     if pending.bound_approver.as_deref() != Some(approver) {

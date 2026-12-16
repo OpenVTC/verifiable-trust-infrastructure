@@ -150,6 +150,15 @@ pub struct ApprovalPolicy {
 
 impl ApprovalPolicy {
     /// Whether approving a payment of `amount` needs the proof.
+    /// Whether lifting a freeze needs a proof that the owner was verified on
+    /// their device: yes, unless there are rules and every one of them says
+    /// a proof is never needed. Lifting a freeze names no amount, so it is
+    /// held to the strictest rule the instrument has.
+    pub fn unfreeze_needs_proof(&self) -> bool {
+        self.lines.is_empty() || self.lines.values().any(|rule| *rule != ProofRule::Never)
+    }
+
+    /// Whether approving a payment of `amount` needs that proof.
     pub fn needs_proof(&self, amount: &crate::money::Money) -> bool {
         match self.lines.get(&amount.currency) {
             Some(ProofRule::Never) => false,

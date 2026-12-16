@@ -9581,7 +9581,7 @@ fn payments_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 validates::<w::freeze::v0_1::Payload>,
             ),
             (
-                json!({"instrument": {"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "kind": "ownerCard", "owner": "did:key:z6MkPaymentsOwnerExample", "label": "Everyday card", "scope": {"kind": "context", "path": "home"}, "status": "frozen", "rails": ["org.openvtc.payments.simulated"]}}),
+                json!({"instrument": {"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "kind": "ownerCard", "owner": "did:key:z6MkPaymentsOwnerExample", "label": "Everyday card", "scope": {"kind": "context", "path": "home"}, "status": "frozen", "rails": ["org.openvtc.payments.simulated"]}, "credentialsRevoked": 0}),
                 parses::<w::freeze::v0_1::Response>,
             ),
         ),

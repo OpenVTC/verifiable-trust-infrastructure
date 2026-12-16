@@ -180,7 +180,16 @@ pub async fn cmd_cards_freeze(
 /// `cards unfreeze`.
 pub async fn cmd_cards_unfreeze(client: &VtaClient, id: &str) -> CliResult {
     let req = payload::<pay::unfreeze::v0_1::Payload>("payments/unfreeze", card(id))?;
-    show(&client.payments_unfreeze(&req).await?)
+    let answer = client.payments_unfreeze(&req).await?;
+    show(&answer)?;
+    if serde_json::to_value(&answer)?["next"] == "ownerVerification" {
+        eprintln!(
+            "\nThe card is still frozen. Its rules ask for proof that you are present, so the \
+             request was sent to your device: approve it there (passkey, device key or PIN). \
+             Then check with:\n\n  pnm payments cards show {id}"
+        );
+    }
+    Ok(())
 }
 
 /// `cards usage`.

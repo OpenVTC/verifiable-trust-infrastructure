@@ -106,6 +106,19 @@ Rules to keep:
   (`Mandate::binds_entry_made`). Never match a mandate on the agent's
   identifier alone, and set `bound_at` whenever a mandate is moved to another
   identifier.
+- **Lifting a freeze follows the approval rules.** `unfreeze` lifts nothing
+  on the owner's request alone when `ApprovalPolicy::unfreeze_needs_proof`
+  (no rules, or any rule other than `never`): it answers
+  `next: ownerVerification`. Only the host passes `proven = true`, and only
+  after it verified a proof of user verification. Never pass it from a task
+  handler.
+- **A stop fails towards stopped.** `freeze`, and the revocations it makes,
+  go ahead when the audit row cannot be written (`audit_or_alert`, which
+  logs `security_alert`) or a rail cannot be reached. This is for a change
+  that can only reduce what may be spent, and for nothing else: `unfreeze`,
+  `resume` and every change that can start or widen spending stay under
+  "audit first" and are refused without their row. When adding a task, decide
+  which way is safe for it and say so in its specification.
 - **Audit first.** `Payments::audit` before a change, and stop if it fails.
   A new action is added to `service::actions` and its `ALL`.
 - **Responses are built as JSON and parsed into the generated type**

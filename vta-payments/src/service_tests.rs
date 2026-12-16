@@ -118,7 +118,31 @@ impl Directory for TestDirectory {
     }
 }
 
+/// The audit sink of a test VTA, which a test can take down.
+struct SwitchedSink {
+    inner: vta_audit::SharedAuditSink,
+    down: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl vta_audit::AuditSink for SwitchedSink {
+    async fn record(
+        &self,
+        entry: &vta_sdk::protocols::audit_management::list::AuditLogEntry,
+    ) -> Result<(), vti_common::error::AppError> {
+        if self.down.load(Ordering::Relaxed) {
+            return Err(vti_common::error::AppError::Internal("sink is down".into()));
+        }
+        self.inner.record(entry).await
+    }
+    async fn commit(&self, value: &str) -> Option<String> {
+        self.inner.commit(value).await
+    }
+}
+
 struct World {
+    /// Set to take the audit log down.
+    audit_down: Arc<std::sync::atomic::AtomicBool>,
     directory: Arc<TestDirectory>,
     _dir: tempfile::TempDir,
     payments: Payments,
@@ -140,6 +164,11 @@ impl World {
             audit.clone(),
             store.keyspace(vta_keyspaces::AUDIT_KEY).unwrap(),
         );
+        let audit_down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sink: vta_audit::SharedAuditSink = Arc::new(SwitchedSink {
+            inner: sink,
+            down: audit_down.clone(),
+        });
         let rail = Arc::new(SimulatedRail::new());
         let seller = Arc::new(SimulatedSeller::new(rail.clone(), now()));
         seller.set_price(
@@ -161,6 +190,7 @@ impl World {
             directory.clone(),
         );
         Self {
+            audit_down,
             directory,
             _dir: dir,
             payments,
@@ -1188,7 +1218,7 @@ async fn a_freeze_and_the_owners_pause_are_lifted_separately() {
     let unfrozen = json_of(
         &world
             .payments
-            .unfreeze(&owner(), &by_card(&id))
+            .unfreeze(&owner(), &by_card(&id), true)
             .await
             .unwrap(),
     );
@@ -1209,7 +1239,7 @@ async fn a_freeze_and_the_owners_pause_are_lifted_separately() {
     let still = json_of(
         &world
             .payments
-            .unfreeze(&owner(), &by_card(&id))
+            .unfreeze(&owner(), &by_card(&id), true)
             .await
             .unwrap(),
     );
@@ -1229,7 +1259,7 @@ async fn a_freeze_and_the_owners_pause_are_lifted_separately() {
         .await
         .unwrap();
     assert!(matches!(
-        world.payments.unfreeze(&owner(), &by_card(&id)).await,
+        world.payments.unfreeze(&owner(), &by_card(&id), true).await,
         Err(ServiceError::PermissionDenied)
     ));
 }
@@ -1280,7 +1310,7 @@ async fn a_payment_waiting_for_its_owner_waits_out_a_freeze() {
     );
     world
         .payments
-        .unfreeze(&owner(), &by_card(&id))
+        .unfreeze(&owner(), &by_card(&id), true)
         .await
         .unwrap();
     world
@@ -1292,4 +1322,97 @@ async fn a_payment_waiting_for_its_owner_waits_out_a_freeze() {
         world.pay(&agent(AGENT), &id, "order-1").await["next"],
         "paid"
     );
+}
+
+#[tokio::test]
+async fn a_freeze_revokes_what_is_unused_and_leaves_what_was_charged() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    world.open_mandate(&id, AGENT).await;
+    // Two payments the seller is reviewing: a token is out for each. The
+    // seller charges the second without saying so.
+    for reference in ["order-1", "order-2"] {
+        world.seller.review_next();
+        let held = world.pay(&agent(AGENT), &id, reference).await;
+        assert_eq!(held["wait"], "sellerReview", "{held:#}");
+    }
+    let charged = crate::model::PaymentReference::new("order-2").unwrap();
+    assert!(world.rail.charge(&charged));
+
+    let freeze = wire(json!({"instrumentId": id}));
+    let frozen = json_of(
+        &world
+            .payments
+            .freeze(&agent(AGENT), &freeze, now())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(frozen["instrument"]["status"], "frozen");
+    assert_eq!(frozen["credentialsRevoked"], 1, "{frozen:#}");
+
+    let payments = &world.payments;
+    let status = |reference: &'static str| {
+        let ask = wire(json!({"instrumentId": id, "reference": reference}));
+        async move { json_of(&payments.status(&owner(), &ask).await.unwrap()) }
+    };
+    assert_eq!(status("order-1").await["payment"]["state"], "failed");
+    // Charged: never revoked, and its budget stays held.
+    assert_eq!(status("order-2").await["payment"]["state"], "unknown");
+    let usage = wire(json!({"instrumentId": id, "currency": "USD"}));
+    let usage = json_of(&world.payments.usage(&owner(), &usage, now()).await.unwrap());
+    assert_eq!(
+        usage["day"]["amountUsed"], 1_250,
+        "only the charged one: {usage:#}"
+    );
+    // Freezing again asks again and ends nothing more.
+    let again = json_of(
+        &world
+            .payments
+            .freeze(&agent(AGENT), &freeze, now())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(again["credentialsRevoked"], 0);
+}
+
+#[tokio::test]
+async fn a_freeze_goes_ahead_when_the_audit_log_is_down_and_nothing_else_does() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    world.open_mandate(&id, AGENT).await;
+    world.seller.review_next();
+    world.pay(&agent(AGENT), &id, "order-1").await;
+    world.audit_down.store(true, Ordering::Relaxed);
+
+    // Every other change is refused without its audit row.
+    assert!(matches!(
+        world.payments.suspend(&owner(), &by_card(&id)).await,
+        Err(ServiceError::AuditUnavailable)
+    ));
+    // The stop is not: the card is frozen and the unused token revoked.
+    let freeze = wire(json!({"instrumentId": id, "reason": "odd requests"}));
+    let frozen = json_of(
+        &world
+            .payments
+            .freeze(&agent(AGENT), &freeze, now())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(frozen["instrument"]["status"], "frozen", "{frozen:#}");
+    assert_eq!(frozen["credentialsRevoked"], 1);
+    // Who and why are kept with the card, the audit log notwithstanding.
+    let seen = json_of(
+        &world
+            .payments
+            .get_instrument(&owner(), &by_card(&id))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(seen["instrument"]["freeze"]["by"], AGENT);
+    assert_eq!(seen["instrument"]["freeze"]["reason"], "odd requests");
+    // Starting to spend again still needs its row.
+    assert!(matches!(
+        world.payments.unfreeze(&owner(), &by_card(&id), true).await,
+        Err(ServiceError::AuditUnavailable)
+    ));
 }

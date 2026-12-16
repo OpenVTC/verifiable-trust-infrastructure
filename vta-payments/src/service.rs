@@ -142,6 +142,36 @@ pub trait Directory: Send + Sync {
 #[error("the directory could not be read")]
 pub struct DirectoryError;
 
+/// A freeze that stands on an instrument, for the host to put its lifting
+/// to the owner.
+#[derive(Debug, Clone)]
+pub struct Standing {
+    /// The instrument.
+    pub instrument_id: String,
+    /// The owner's name for it.
+    pub label: String,
+    /// The last four digits, when known.
+    pub last_four: Option<String>,
+    /// The owner, the only party asked.
+    pub owner: String,
+    /// Who froze it.
+    pub frozen_by: String,
+    /// When. A decision is bound to this freeze and no later one.
+    pub frozen_at: DateTime<Utc>,
+    /// The reason given.
+    pub reason: Option<String>,
+}
+
+/// What asking a rail to revoke one payment's credential came to.
+enum Revoked {
+    /// The rail was asked and the payment stands as recorded here.
+    Step(PaymentRecord),
+    /// The payment was already over, or paid: nothing was asked.
+    Settled(PaymentRecord),
+    /// No credential has been issued for it yet.
+    NoCredential,
+}
+
 /// A task was refused.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -722,6 +752,41 @@ impl Payments {
         Ok(Self::waiting_from(&record, &payment))
     }
 
+    /// The freeze standing on `instrument`, as its owner's device is shown
+    /// it when asked to lift it. `None` when there is none.
+    pub async fn standing_freeze(
+        &self,
+        instrument: &str,
+    ) -> Result<Option<Standing>, ServiceError> {
+        let Some(record) = self.stores.instrument(instrument).await? else {
+            return Ok(None);
+        };
+        Ok(record.freeze.as_ref().map(|freeze| Standing {
+            instrument_id: record.instrument.id.clone(),
+            label: record.instrument.label.clone(),
+            last_four: record
+                .instrument
+                .last_four
+                .as_ref()
+                .map(|four| four.as_str().to_owned()),
+            owner: record.instrument.owner.clone(),
+            frozen_by: freeze.by.clone(),
+            frozen_at: freeze.at,
+            reason: freeze.reason.clone(),
+        }))
+    }
+
+    /// Every freeze standing on an instrument `owner` owns.
+    pub async fn standing_freezes_of(&self, owner: &str) -> Result<Vec<Standing>, ServiceError> {
+        let mut standing = Vec::new();
+        for record in self.stores.instruments().await? {
+            if record.instrument.owner == owner {
+                standing.extend(self.standing_freeze(&record.instrument.id).await?);
+            }
+        }
+        Ok(standing)
+    }
+
     /// Every payment waiting for `owner`, on the instruments they own.
     pub async fn waiting_of(&self, owner: &str) -> Result<Vec<Waiting>, ServiceError> {
         let mut waiting = Vec::new();
@@ -1094,8 +1159,11 @@ impl Payments {
                 .get("reason")
                 .and_then(Value::as_str)
                 .map(|reason| bounded(reason, 200));
-            self.audit(caller, action, id, "success", json!({"reason": reason}))
-                .await?;
+            // A stop fails towards stopped: the audit log being down, by
+            // accident or by design, never keeps a card spending. Who, when
+            // and why are kept with the instrument itself.
+            self.audit_or_alert(caller, action, id, json!({"reason": reason}))
+                .await;
             record.instrument.status = status;
             record.freeze = Some(FreezeMark {
                 by: caller.did.to_owned(),
@@ -1104,15 +1172,28 @@ impl Payments {
             });
             self.stores.put_instrument(&record).await?;
         }
-        to_wire(json!({ "instrument": record_to_wire(&record, caller.did) }))
+        // On every freeze, a repeated one included: the rails are asked to
+        // revoke whatever is still unused.
+        let revoked = self.revoke_under_freeze(caller, id, now).await;
+        to_wire(json!({
+            "instrument": record_to_wire(&record, caller.did),
+            "credentialsRevoked": revoked,
+        }))
     }
 
     /// `payments/unfreeze`: the owner, and nobody else, lifts a freeze. A
     /// suspended instrument that was frozen while suspended stays suspended.
+    ///
+    /// Lifting a freeze starts spending again, so it is held to the
+    /// instrument's approval rules: unless `proven` (the host verified a
+    /// proof that the owner was present on their device), an instrument
+    /// whose rules ask for one is answered unchanged with
+    /// `next: ownerVerification`, and the host puts it to the owner's device.
     pub async fn unfreeze(
         &self,
         caller: &Caller<'_>,
         payload: &wire::unfreeze::v0_1::Payload,
+        proven: bool,
     ) -> Result<wire::unfreeze::v0_1::Response, ServiceError> {
         let payload = from_wire(payload)?;
         let id = text(&payload, "instrumentId")?;
@@ -1129,8 +1210,15 @@ impl Payments {
             // Suspended and never frozen, pending or removed.
             _ => return Err(self.refused(caller, action, id).await),
         };
+        if lifted.is_some() && !proven && record.approval.unfreeze_needs_proof() {
+            return to_wire(json!({
+                "instrument": record_to_wire(&record, caller.did),
+                "next": "ownerVerification",
+            }));
+        }
         if let Some(status) = lifted {
-            self.audit(caller, action, id, "success", json!({})).await?;
+            self.audit(caller, action, id, "success", json!({"proven": proven}))
+                .await?;
             record.instrument.status = status;
             record.freeze = None;
             self.stores.put_instrument(&record).await?;
@@ -1815,6 +1903,27 @@ impl Payments {
                 "settled": settled(payment),
             }))
         };
+        match self
+            .revoke_in_flight(caller, id, &reference, now, None)
+            .await?
+        {
+            Revoked::Step(payment) | Revoked::Settled(payment) => answer(&payment),
+            Revoked::NoCredential => Err(ServiceError::Declared(codes::NO_CREDENTIAL)),
+        }
+    }
+
+    /// Asks the rail to revoke the credential of one payment in flight and
+    /// commits what the rail said. With `cause` (a freeze), a missing audit
+    /// row does not stop it: stopping is the safe direction.
+    async fn revoke_in_flight(
+        &self,
+        caller: &Caller<'_>,
+        id: &str,
+        reference: &PaymentReference,
+        now: DateTime<Utc>,
+        cause: Option<&str>,
+    ) -> Result<Revoked, ServiceError> {
+        let action = actions::CREDENTIAL_REVOKE;
         let rails: Vec<&dyn Rail> = self.rails.iter().map(AsRef::as_ref).collect();
         let env = Env {
             checkout: self.checkout.as_ref(),
@@ -1825,32 +1934,95 @@ impl Payments {
         let mut recorded = false;
         for _ in 0..=MAX_CONTENTION {
             let read = self.stores.ledger(id).await?;
-            let Some(mut payment) = self.stores.payment(id, &reference).await? else {
+            let Some(mut payment) = self.stores.payment(id, reference).await? else {
                 return Err(ServiceError::Declared(codes::PAYMENT_NOT_FOUND));
             };
             match payment.state {
                 PaymentState::Submitted | PaymentState::Unknown => {}
                 PaymentState::Requested | PaymentState::AwaitingApproval | PaymentState::Held => {
-                    return Err(ServiceError::Declared(codes::NO_CREDENTIAL));
+                    return Ok(Revoked::NoCredential);
                 }
-                _ => return answer(&payment),
+                _ => return Ok(Revoked::Settled(payment)),
             }
             // Recorded before the rail is asked to revoke anything.
             if !recorded {
-                let detail = json!({
+                let mut detail = json!({
                     "reference": reference,
                     "state": state_to_wire(payment.state),
                 });
-                self.audit(caller, action, id, "success", detail).await?;
+                match cause {
+                    Some(cause) => {
+                        detail["cause"] = json!(cause);
+                        self.audit_or_alert(caller, action, id, detail).await;
+                    }
+                    None => self.audit(caller, action, id, "success", detail).await?,
+                }
                 recorded = true;
             }
             let mut ledger = read.ledger.clone();
             engine::revoke_credential(&mut payment, &mut ledger, &env, now).await;
             if self.stores.commit(&read, &ledger, &payment).await? {
-                return answer(&payment);
+                return Ok(Revoked::Step(payment));
             }
         }
         Err(ServiceError::Declared(codes::BUSY))
+    }
+
+    /// The audit row of a stop. A stop fails towards stopped: when the row
+    /// cannot be written the stop still happens, and an operator is alerted.
+    /// Only for a change that can do nothing but reduce what may be spent.
+    async fn audit_or_alert(
+        &self,
+        caller: &Caller<'_>,
+        action: &str,
+        resource: &str,
+        detail: Value,
+    ) {
+        if self
+            .audit(caller, action, resource, "success", detail)
+            .await
+            .is_err()
+        {
+            tracing::error!(
+                action,
+                resource,
+                security_alert = true,
+                "a stop went ahead without its audit row: the audit log could not be written"
+            );
+        }
+    }
+
+    /// Revokes what can still be revoked under a frozen instrument. Answers
+    /// how many payments ended. Best effort: a rail that cannot be reached
+    /// leaves its payments for another freeze or the owner's own revocation.
+    async fn revoke_under_freeze(&self, caller: &Caller<'_>, id: &str, now: DateTime<Utc>) -> u64 {
+        let payments = match self.stores.payments(id).await {
+            Ok(payments) => payments,
+            Err(error) => {
+                tracing::error!(%error, security_alert = true, "payments under a frozen instrument not read");
+                return 0;
+            }
+        };
+        let mut ended = 0;
+        for payment in payments {
+            if !matches!(
+                payment.state,
+                PaymentState::Submitted | PaymentState::Unknown
+            ) {
+                continue;
+            }
+            match self
+                .revoke_in_flight(caller, id, &payment.reference, now, Some("freeze"))
+                .await
+            {
+                Ok(Revoked::Step(after)) if after.state == PaymentState::Failed => ended += 1,
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(%error, "a credential under a frozen instrument was not revoked");
+                }
+            }
+        }
+        ended
     }
 
     /// `payments/providers/status`: the rails this VTA is set up with and

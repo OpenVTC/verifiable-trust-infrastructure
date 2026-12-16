@@ -130,10 +130,11 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 
 ## Rules
 
-1. A `frozen` instrument becomes `active` and its `freeze` record is removed.
-2. A `suspended` instrument that was frozen while suspended stays `suspended` and its `freeze` record is removed, so resuming it makes it `active`.
-3. An `active` instrument is left as it is. An instrument in any other state is refused with `permissionDenied`: a suspended one with no freeze is resumed with `payments/instruments/resume`.
-4. Mandates and limits are as they were before the freeze.
+1. Lifting a freeze starts spending again, so it is held to the instrument's approval rules (CONVENTIONS §5): unless every rule says a proof is never needed, the Wallet MUST NOT lift the freeze on this request alone. It answers the instrument unchanged with `next: ownerVerification` and puts one consent request to the owner, bound to the owner and to this freeze, whose effect `payment.instrument.unfreeze` shows the instrument, who froze it and why. The freeze is lifted when the owner approves it with a proof of user verification that verifies; an approval without one is refused `evidenceRequired`. An instrument with no approval rules always needs the proof.
+2. A `frozen` instrument becomes `active` and its `freeze` record is removed.
+3. A `suspended` instrument that was frozen while suspended stays `suspended` and its `freeze` record is removed, so resuming it makes it `active`.
+4. An `active` instrument is left as it is. An instrument in any other state is refused with `permissionDenied`: a suspended one with no freeze is resumed with `payments/instruments/resume`.
+5. Mandates and limits are as they were before the freeze.
 
 ## Errors
 
