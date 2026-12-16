@@ -73,6 +73,11 @@ growing an allowlist.
     payments.md §1 as requirements, the capabilities, and the audit events.
   - Deps: S1.
 
+- [ ] **S4a — The seller's tasks** (decided 2026-12-16: Agent Pay and the
+  VTA speak Trust Tasks over DIDComm; no MCP or HTTP client for it). Drafted
+  and pinned: `payments/seller/{describe,quote,pay,status}/0.1`, sent by the
+  VTA and never served. Open: Agent Pay's review; the `CheckoutProtocol`
+  adapter that sends them; a delegation-chain member if a surface needs one.
 - [ ] **S4 — The seller interface note.**
   - Acceptance: one note, agreed with the seller gateway team: the challenge,
     the credential, the status lookup, the signed seller identity, the

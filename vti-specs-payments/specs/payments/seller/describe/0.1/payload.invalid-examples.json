@@ -1,0 +1,13 @@
+[
+  {
+    "note": "No surface.",
+    "payload": {}
+  },
+  {
+    "note": "Unknown member: a Wallet says nothing of its owner or agent.",
+    "payload": {
+      "surfaceId": "shop",
+      "agent": "did:web:agent.example"
+    }
+  }
+]

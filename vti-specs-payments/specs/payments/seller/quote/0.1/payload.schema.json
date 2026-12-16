@@ -1,0 +1,83 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/seller/quote/0.1",
+  "title": "Payments — Seller: Quote — payload",
+  "description": "The request payload of payments/seller/quote, sent by a Wallet to a Seller. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "surfaceId",
+    "pointId",
+    "reference"
+  ],
+  "properties": {
+    "surfaceId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._$:-]+$",
+      "description": "The Seller's identifier for what is being paid for (a payable surface)."
+    },
+    "pointId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "One of the Seller's payment points: one way to pay it."
+    },
+    "requestId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._:-]+$",
+      "description": "A charge request the Seller opened for one charge, where its price is set per charge."
+    },
+    "reference": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/PaymentReference",
+      "description": "The Wallet's reference for this payment. One reference is one payment: the Seller answers a repeat with the same quote while it stands."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Seller: Quote — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "quoteId",
+        "amount",
+        "payee",
+        "expiresAt"
+      ],
+      "properties": {
+        "quoteId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096,
+          "description": "The Seller's own token for a quote. Opaque to the Wallet, which returns it unchanged."
+        },
+        "amount": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Money",
+          "description": "Exactly what will be charged."
+        },
+        "payee": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Who the credential must be limited to: the Seller's account at the point's processor."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "What the charge is for, in the Seller's words."
+        },
+        "expiresAt": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Instant",
+          "description": "Until when the quote can be paid."
+        }
+      }
+    }
+  }
+}

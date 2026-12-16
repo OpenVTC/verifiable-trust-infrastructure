@@ -1,0 +1,19 @@
+[
+  {
+    "note": "No reference.",
+    "payload": {
+      "surfaceId": "shop"
+    }
+  },
+  {
+    "note": "A credential. Status is asked without one.",
+    "payload": {
+      "surfaceId": "shop",
+      "reference": "order-1",
+      "credential": {
+        "kind": "sharedPaymentToken",
+        "token": "spt_x"
+      }
+    }
+  }
+]

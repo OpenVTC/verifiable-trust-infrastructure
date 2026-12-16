@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/seller/describe/0.1",
+  "title": "Payments — Seller: Describe — payload",
+  "description": "The request payload of payments/seller/describe, sent by a Wallet to a Seller. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "surfaceId"
+  ],
+  "properties": {
+    "surfaceId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._$:-]+$",
+      "description": "The Seller's identifier for what is being paid for (a payable surface)."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Seller: Describe — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "surfaceId",
+        "name",
+        "price",
+        "paymentPoints"
+      ],
+      "properties": {
+        "surfaceId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._$:-]+$",
+          "description": "The Seller's identifier for what is being paid for (a payable surface)."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "The surface's name, in the Seller's words."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "What is sold, in the Seller's words."
+        },
+        "price": {
+          "$ref": "#/$defs/Price"
+        },
+        "paymentPoints": {
+          "type": "array",
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/PaymentPoint"
+          },
+          "description": "The ways the surface can be paid. Empty when it cannot be paid now."
+        }
+      }
+    },
+    "Price": {
+      "description": "What the surface charges.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "amount"
+          ],
+          "properties": {
+            "kind": {
+              "const": "fixed"
+            },
+            "amount": {
+              "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Money",
+              "description": "The price."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "currencies"
+          ],
+          "properties": {
+            "kind": {
+              "const": "perCharge"
+            },
+            "currencies": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Currency"
+              },
+              "description": "The currencies a charge may be in."
+            },
+            "least": {
+              "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Money",
+              "description": "The least a charge may be, where the Seller says."
+            },
+            "most": {
+              "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Money",
+              "description": "The most a charge may be, where the Seller says."
+            }
+          }
+        }
+      ]
+    },
+    "PaymentPoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pointId",
+        "label",
+        "credentialKinds"
+      ],
+      "description": "One way to pay the surface.",
+      "properties": {
+        "pointId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9._:-]+$",
+          "description": "One of the Seller's payment points: one way to pay it."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "The Seller's name for it, for a person."
+        },
+        "credentialKinds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "sharedPaymentToken",
+              "networkToken",
+              "stablecoinAuthorization"
+            ]
+          },
+          "description": "The kinds of credential it takes."
+        },
+        "processor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9_.-]+$",
+          "description": "The processor the credential is redeemed through, so the Wallet can tell whether one of its rails can issue for it."
+        }
+      }
+    }
+  }
+}

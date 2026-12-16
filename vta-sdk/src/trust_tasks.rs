@@ -5687,6 +5687,35 @@ pub const TASK_PAYMENTS_INSTRUMENTS_FROZEN_0_1: &str = spec_uri!(
     "https://trust-tasks.affinidi.com/spec/payments/instruments/frozen/0.1"
 );
 
+/// `payments/seller/describe/0.1`: the VTA asks a seller. Sent, never served, so
+/// it is not in [`PAYMENTS_URIS`] or `ALL_URIS`.
+pub const TASK_PAYMENTS_SELLER_DESCRIBE_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::seller::describe::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/seller/describe/0.1"
+);
+/// `payments/seller/quote/0.1`: the VTA asks a seller. Sent, never served, so
+/// it is not in [`PAYMENTS_URIS`] or `ALL_URIS`.
+pub const TASK_PAYMENTS_SELLER_QUOTE_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::seller::quote::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/seller/quote/0.1"
+);
+/// `payments/seller/pay/0.1`: the VTA asks a seller. Sent, never served, so
+/// it is not in [`PAYMENTS_URIS`] or `ALL_URIS`.
+pub const TASK_PAYMENTS_SELLER_PAY_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::seller::pay::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/seller/pay/0.1"
+);
+/// `payments/seller/status/0.1`: the VTA asks a seller. Sent, never served, so
+/// it is not in [`PAYMENTS_URIS`] or `ALL_URIS`.
+pub const TASK_PAYMENTS_SELLER_STATUS_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::seller::status::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/seller/status/0.1"
+);
+
 /// Every `payments/*` URI in this module.
 pub const PAYMENTS_URIS: &[&str] = &[
     TASK_PAYMENTS_INSTRUMENTS_ENROL_0_1,

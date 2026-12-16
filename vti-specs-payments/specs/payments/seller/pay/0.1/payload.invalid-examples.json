@@ -1,0 +1,35 @@
+[
+  {
+    "note": "No credential.",
+    "payload": {
+      "quoteId": "q_1",
+      "reference": "order-1"
+    }
+  },
+  {
+    "note": "What reads as a card number in place of a token.",
+    "payload": {
+      "quoteId": "q_1",
+      "reference": "order-1",
+      "credential": {
+        "kind": "sharedPaymentToken",
+        "token": "4242 4242 4242 4242"
+      }
+    }
+  },
+  {
+    "note": "An amount. What is charged is the quote's.",
+    "payload": {
+      "quoteId": "q_1",
+      "reference": "order-1",
+      "credential": {
+        "kind": "sharedPaymentToken",
+        "token": "spt_x"
+      },
+      "amount": {
+        "amount": 1,
+        "currency": "USD"
+      }
+    }
+  }
+]

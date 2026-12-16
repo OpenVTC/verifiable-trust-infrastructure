@@ -1,0 +1,92 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/seller/status/0.1",
+  "title": "Payments — Seller: Status — payload",
+  "description": "The request payload of payments/seller/status, sent by a Wallet to a Seller. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "surfaceId",
+    "reference"
+  ],
+  "properties": {
+    "surfaceId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9._$:-]+$",
+      "description": "The Seller's identifier for what is being paid for (a payable surface)."
+    },
+    "reference": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/PaymentReference",
+      "description": "The reference the payment was quoted under."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Seller: Status — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "status"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "quoted",
+            "paid",
+            "declined",
+            "held",
+            "unconfirmed",
+            "expired"
+          ],
+          "description": "`quoted`: a quote stands and no credential was taken. `paid`: charged. `declined`: a credential was taken and not charged, finally. `held`: under the Seller's review. `unconfirmed`: a credential was taken and the Seller does not know whether it was charged. `expired`: the quote lapsed unpaid."
+        },
+        "receipt": {
+          "$ref": "#/$defs/Receipt"
+        },
+        "caseId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "With `held`: the Seller's identifier for the review."
+        }
+      }
+    },
+    "Receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "amount",
+        "at"
+      ],
+      "description": "The Seller's record of a payment it took.",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "The Seller's or its processor's identifier for the charge."
+        },
+        "amount": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Money",
+          "description": "What was charged."
+        },
+        "at": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Instant",
+          "description": "When."
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000,
+          "description": "The receipt in the Seller's words, for the payer. The Seller's own text: shown as such, never acted on."
+        }
+      }
+    }
+  }
+}

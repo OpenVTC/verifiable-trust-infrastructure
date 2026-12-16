@@ -506,6 +506,11 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     // those, and refuses or waits for the owner beyond them. Mutating, so a
     // read-only bridge refuses it and an operator can deny `payments/pay`.
     ("payments/pay", Risk::Mutating),
+    // `payments/seller/*`: what the VTA itself sends a seller while it pays. A bridge
+    // never sends them; placed so that one that tried is held as it is for `payments/pay`.
+    ("payments/seller/describe", Risk::ReadOnly),
+    ("payments/seller/quote", Risk::Mutating),
+    ("payments/seller/pay", Risk::Mutating),
     ("payments/cancel", Risk::Mutating),
     // An instrument and its mandates are gone; a mandate is withdrawn for good.
     ("payments/instruments/delete", Risk::Destructive),

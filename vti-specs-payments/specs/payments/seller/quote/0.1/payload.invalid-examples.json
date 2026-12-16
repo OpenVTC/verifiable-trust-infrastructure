@@ -1,0 +1,21 @@
+[
+  {
+    "note": "No reference: the Seller could not tell a repeat from a second payment.",
+    "payload": {
+      "surfaceId": "shop",
+      "pointId": "mpp:stripe:stripe"
+    }
+  },
+  {
+    "note": "A price proposed by the Wallet. The Seller sets the price.",
+    "payload": {
+      "surfaceId": "shop",
+      "pointId": "mpp:stripe:stripe",
+      "reference": "order-1",
+      "amount": {
+        "amount": 100,
+        "currency": "USD"
+      }
+    }
+  }
+]
