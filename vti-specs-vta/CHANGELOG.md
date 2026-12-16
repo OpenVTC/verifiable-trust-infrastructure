@@ -2,6 +2,89 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.23.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.22.0...vti-specs-vta-v0.23.0) — 2026-12-16
+
+
+### Added
+
+- Serve vta/dids/attest/0.1 and route attestation signing through it (VTI-VTA-009) ([#3337](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3337))
+
+Serve vta/dids/attest/0.1 (tf#1568) and route every attestation signature
+  the VTA makes through it (VTI-VTA-009, VTI-VTA-006, VTI-KEY-080, VTI-KEY-103):
+  parse the artefact, sign with every active attestation key as one proof set,
+  record and audit before answering. Register sign-attestation (vti-spec#189
+  Appendix C.2). At key assurance level 2 or 3, credentials/issue and
+  provisioning sign as their caller, so provisioning needs unrestricted act
+  authority or a DID-qualified grant written by one. The internal key loaders
+  refuse attestation and update keys.
+
+- **vta**: Serve vta/webvh/dids/update/1.3 — ML-KEM-1024 key and hybrid DIDComm profile on an existing did:webvh ([#3336](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3336))
+
+* build(vti-specs-vta): pin vta/webvh/dids/update/1.3
+
+  Pins vta/webvh/dids/update/1.3 (trust-tasks-tf #1570: mlKem1024KeyAgreement,
+  pqHybridDidcomm, mlKemKeyNotHeld, pqHybridKeyUnavailable) beside 1.0 - 1.2,
+  vendored with the trust-tasks CLI from trusttasks.org. 1.0 - 1.2 are
+  re-vendored because their bundles now state they are superseded by 1.3;
+  nothing else in them changed.
+
+- **vta**: Serve vta/webvh/dids/update/1.2 — list or remove the derived X-Wing key-agreement key ([#3333](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3333))
+
+A community minted before vtc-host carried an X-Wing key publishes none, so
+  a VTA at sealed-transfer floor 2 refuses it. `update/1.2`
+  (trustoverip/dtgwg-trust-tasks-tf#1569) adds `xwingKeyAgreement`. It lists
+  or removes the `XWingKeyAgreementKey2026` method whose key the VTA derives
+  from the DID's X25519 key-agreement secret (keys/_shared/0.2 CONVENTIONS §7).
+  The caller never computes or sends the key.
+
+  - `true`: the document must list exactly one X25519 key-agreement method
+    whose secret this VTA holds (else `xwingKeyUnavailable`). Any X-Wing
+    method publishing another key is replaced. The derived key is listed
+    under `keyAgreement` after every other entry, so a stack taking the first
+    entry that decodes as X25519 never takes it, and the term is defined in
+    `@context`.
+  - `false`: every X-Wing method, its references and the term are removed.
+  - Asking for what the document already has is `noChange`. A change rotates
+    the update key, as `document` does. The response reports
+    `xwingKeyAgreement` as published.
+  - Without the flag, a supplied document (any version) must list an X-Wing
+    method after the X25519 key, as well as publish the derived key
+    (item 4).
+  - 1.2 extends 1.1 and is served by the same handler. `gated_as` now follows
+    a chain, so an approval rule naming 1.0, 1.1 or 1.2 gates 1.2.
+
+- **sealed-transfer**: Trust Tasks carry the v3 ML-KEM-1024 recipient key ([#3327](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3327))
+
+The follow-ups to sealed transfer v3 (#3270, trust-tasks-tf #1558): every
+  Trust Task that names a sealed-transfer recipient now carries an ML-KEM-1024
+  key at its new version, so v3 is reachable end to end.
+
+  - provision/integration/0.5: the holder's VP carries `mlKem1024Key` under its
+    proof; the VTA seals v3 to it, and the holder refuses any other version. A
+    VP naming both `kemKey` and `mlKem1024Key` is refused.
+  - vta/attestation/mnemonic-export/1.3: a request may carry `mlKem1024Key`
+    (at most one KEM key); the seed is sealed v3 to it.
+  - keys/import-wrapping-key/0.3: the wrapping key publishes `mlKem1024Key`
+    beside `kemKey`; the custodian opens v1, v2 and v3. Producers seal v3 when
+    it is present (`Recipient::for_published_key`), and the DidSigned v3
+    assertion binds the wrapping key's ML-KEM key.
+  - vtc/storage/credentials/recipient/0.4: the community publishes an
+    ML-KEM-1024 key derived from its signing seed and opens v3 blocks; `cnm`
+    asks 0.4, then 0.3, then 0.2.
+  - `RequestedSuite::V3`, and v3 in `open_bundle_by_version`.
+  - `--suite v1|v2|v3` on `vta`/`pnm bootstrap provision-request` and
+    `bootstrap request` (`cnm` too); `ProvisionRequestBuilder::sealed_transfer_v3`.
+    Requests stay v2 by default: v3 is opt-in.
+  - `[crypto] min_sealed_transfer_version = 3` is accepted, with a boot warning
+    naming what it refuses (every external credential among them: no DID
+    publishes an ML-KEM-1024 key to seal to).
+  - Docs: the floor (security model, post-quantum design note), the suite
+    choice in provision-integration, and the VTC note on storage credentials:
+    the floor that matters for a `vta` config is the community's VTA's, which
+    at 2 refuses a community whose DID publishes no X-Wing key.
+
+
+
 ## [0.22.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.21.0...vti-specs-vta-v0.22.0) — 2026-12-15
 
 

@@ -1,7 +1,7 @@
 [package]
 name = "vta-service"
 description = "Service for Verifiable Trust Agents operating in Verifiable Trust Communities"
-version = "0.104.0"
+version = "0.105.0"
 edition.workspace = true
 # Published for one reason: `openvtc-core` dev-depends on it for
 # `test_support::MockVta`, the in-process VTA its end-to-end tests run against.
@@ -196,7 +196,7 @@ path = "tests/it/main.rs"
 [dependencies]
 # `mediator-account`: `[messaging] setup_acl`, the VTA opening its own mediator
 # account on the transport the mediator speaks, again after every reconnect.
-vti-common = { path = "../vti-common", version = "0.87", features = ["encryption", "openapi", "rate-limit", "mediator-account"] }
+vti-common = { path = "../vti-common", version = "0.88", features = ["encryption", "openapi", "rate-limit", "mediator-account"] }
 # Passkey ceremonies and storage (passkey VMs), shared with the VTC; the
 # relying party underneath is `vti_webauthn::rp` (aws-lc-rs, no OpenSSL).
 vti-passkey = { path = "../vti-passkey", version = "0.8" }
@@ -204,7 +204,7 @@ vti-passkey = { path = "../vti-passkey", version = "0.8" }
 # from this crate into a shared crate so external integrations can reuse them).
 # Per-backend features are activated by this crate's matching features below.
 vti-secrets = { path = "../vti-secrets", version = "0.60" }
-vta-keyspaces = { path = "../vta-keyspaces", version = "0.61" }
+vta-keyspaces = { path = "../vta-keyspaces", version = "0.62" }
 # The durable accepted-document-id record (`StoreAcceptedIds`, VTI-OPS-025 …
 # 027), shared with the VTC.
 vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.33" }
@@ -222,12 +222,12 @@ vta-config = { path = "../vta-config", version = "0.64", features = ["tee"] }
 vta-support = { path = "../vta-support", version = "0.62" }
 # Key management (seed store, BIP-32 derivation, wrapping), extracted and
 # re-exported as `crate::keys`. Backend features chain to `vta-keys/*`.
-vta-keys = { path = "../vta-keys", version = "0.65" }
+vta-keys = { path = "../vta-keys", version = "0.66" }
 # Key roles (VTI-KEY-070 onward): the key-role-identity check that keeps the
 # level-1 webvh tasks off a key-role identity (CONVENTIONS §3.1).
-vta-key-roles = { path = "../vta-key-roles", version = "0.4" }
+vta-key-roles = { path = "../vta-key-roles", version = "0.5" }
 # The bytes a JWS or an eddsa-jcs-2022 proof signs, and the signature itself.
-vta-signing = { path = "../vta-signing", version = "0.3" }
+vta-signing = { path = "../vta-signing", version = "0.4" }
 # Holder credential vault (storage/query/receive/present/status), extracted to
 # its own crate and re-exported as `crate::vault`. Feature edges: this crate's
 # `bbs` / `webvh` features enable `vta-vault/bbs` / `vta-vault/webvh`.
@@ -283,8 +283,8 @@ vta-hcp = { path = "../vta-hcp", version = "0.15", optional = true }
 vta-policy = { path = "../vta-policy", version = "0.60" }
 # The local did:webvh store, extracted to its own crate and re-exported as
 # crate::webvh_store behind this crate's `webvh` feature.
-vta-webvh = { path = "../vta-webvh", version = "0.61", optional = true }
-vta-sdk = { path = "../vta-sdk", version = "0.111", features = ["didcomm", "sealed-transfer", "provision-integration", "openapi", "crypto-provider", "acl-setup", "x509-issuers"] }
+vta-webvh = { path = "../vta-webvh", version = "0.62", optional = true }
+vta-sdk = { path = "../vta-sdk", version = "0.112", features = ["didcomm", "sealed-transfer", "provision-integration", "openapi", "crypto-provider", "acl-setup", "x509-issuers"] }
 # DID-VM-resolved WebAuthn assertion verifier — drives the
 # `vta/auth/passkey-login-{start,finish}/1.0` trust-task handlers against
 # DID-document VMs. Its relying party (`rp`, through `vti-passkey`) drives the
@@ -307,7 +307,7 @@ trust-tasks-tsp = { workspace = true, optional = true }
 # generation, bundle opening). Used by `vta bootstrap request` /
 # `vta bootstrap open` so cold-start clients can run the offline flow
 # without depending on `pnm`. Binary-only, so behind `cli-synthesis` (#2566).
-vta-cli-common = { path = "../vta-cli-common", version = "0.84", optional = true }
+vta-cli-common = { path = "../vta-cli-common", version = "0.85", optional = true }
 affinidi-crypto = { workspace = true }
 # Low-level `Secret` type for loading the VTA's signing key at
 # provision time. Already transitively present via affinidi-tdk; made
@@ -519,7 +519,7 @@ vta-service = { path = ".", features = ["test-support", "config-seed"] }
 # `key-assurance-webvh` compiles `vta_sdk::key_assurance::webvh` for the
 # workspace test run, so its unit tests (a real, witnessed did:webvh log) run
 # in CI; nothing in a build of this crate uses it yet.
-vta-sdk = { path = "../vta-sdk", version = "0.111", features = [
+vta-sdk = { path = "../vta-sdk", version = "0.112", features = [
   "provision-client",
   "test-loopback",
   "key-assurance-webvh",
