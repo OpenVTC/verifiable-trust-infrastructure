@@ -179,13 +179,18 @@ pub async fn maybe_generate_key_role_vta_did(
     };
     let url = crate::tee::did_autogen::template_to_url(&template)?;
 
-    let with_enc = |ks: KeyspaceHandle| match storage_encryption_key {
-        Some(key) => ks.with_encryption(key),
-        None => ks,
+    // The enclave's store is not sealed yet at first boot (D10), so its
+    // handles take the storage key here, in this one place.
+    let open = |name: &str| -> Result<KeyspaceHandle, AppError> {
+        let ks = store.keyspace(name)?;
+        Ok(match storage_encryption_key {
+            Some(key) => ks.with_encryption(key),
+            None => ks,
+        })
     };
-    let keys_ks = with_enc(store.keyspace(crate::keyspaces::KEYS)?);
-    let contexts_ks = with_enc(store.keyspace(crate::keyspaces::CONTEXTS)?);
-    let webvh_ks = with_enc(store.keyspace(crate::keyspaces::WEBVH)?);
+    let keys_ks = open(crate::keyspaces::KEYS)?;
+    let contexts_ks = open(crate::keyspaces::CONTEXTS)?;
+    let webvh_ks = open(crate::keyspaces::WEBVH)?;
 
     let in_progress = crate::contexts::get_context(&contexts_ks, OWN_IDENTITY_CONTEXT)
         .await?
@@ -197,8 +202,7 @@ pub async fn maybe_generate_key_role_vta_did(
                 config,
                 &url,
                 seed_store,
-                store,
-                storage_encryption_key,
+                &open,
                 &keys_ks,
                 &contexts_ks,
                 &webvh_ks,
@@ -248,13 +252,11 @@ async fn adopt(did: &str, webvh_ks: &KeyspaceHandle) -> Result<(String, String),
 
 /// The mint itself: `CreateDidWebvhDeps` built by hand, before any `AppState`
 /// exists (as `tee_webs` builds its deps), offline.
-#[allow(clippy::too_many_arguments)]
 async fn mint(
     config: &AppConfig,
     url: &str,
     seed_store: &Arc<dyn SeedStore>,
-    store: &Store,
-    storage_encryption_key: Option<[u8; 32]>,
+    open: &dyn Fn(&str) -> Result<KeyspaceHandle, AppError>,
     keys_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     webvh_ks: &KeyspaceHandle,
@@ -263,14 +265,10 @@ async fn mint(
         OwnKeyRoleIdentity, create_own_identity, own_level2_services,
     };
 
-    let with_enc = |ks: KeyspaceHandle| match storage_encryption_key {
-        Some(key) => ks.with_encryption(key),
-        None => ks,
-    };
-    let imported_ks = with_enc(store.keyspace(crate::keyspaces::IMPORTED_SECRETS)?);
-    let did_templates_ks = with_enc(store.keyspace(crate::keyspaces::DID_TEMPLATES)?);
-    let plans_ks = with_enc(store.keyspace(crate::keyspaces::DIDS_PLANS)?);
-    let audit = vta_audit::shared_keyspace_sink(with_enc(store.keyspace(crate::keyspaces::AUDIT)?));
+    let imported_ks = open(crate::keyspaces::IMPORTED_SECRETS)?;
+    let did_templates_ks = open(crate::keyspaces::DID_TEMPLATES)?;
+    let plans_ks = open(crate::keyspaces::DIDS_PLANS)?;
+    let audit = vta_audit::shared_keyspace_sink(open(crate::keyspaces::AUDIT)?);
     let key_engine = crate::keys::engine::KeyEngine::new(seed_store.clone());
     // Local mode, never asked: the serverless create publishes nothing and
     // resolves no peer.
