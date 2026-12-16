@@ -2040,6 +2040,10 @@ When adding a flow, add it here and a line to the root index.
   never a payment, an amount, a state or a time, which the limits and the
   reference's single use are counted from, and never the receipt of a payment
   its owner has flagged.
+  A key rotation carries payments state the way it carries collection claims:
+  `operations::payments::carry_identity` at both sites in `trust_tasks/acl.rs`
+  (swap-key and the hand-off rollover). A new path that moves an entry to a
+  successor DID must call it, or the successor owns no card.
   Deletions bind at the payment: `operations::payments::VtaDirectory` answers
   from the contexts and the access list, so no deletion path calls into
   payments, and none needs to.

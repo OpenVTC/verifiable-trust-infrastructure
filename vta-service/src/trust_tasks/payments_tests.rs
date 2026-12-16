@@ -1118,3 +1118,52 @@ async fn a_payment_still_waiting_for_its_owner_has_no_credential_to_revoke() {
     let out = handle_credentials_revoke(&state, &owner, doc(uris::CREDENTIALS_REVOKE, ask)).await;
     assert_eq!(code(&out), "payments:noCredential", "{:#}", body(&out));
 }
+
+// ── Deletions and rotations ────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_agent_entry_deleted_and_granted_again_keeps_no_mandate() {
+    let (state, _dir, id) = paid_world().await;
+    let agent = claims(AGENT, Role::Application);
+    let pay = |reference: &str| {
+        let payload = json!({
+            "reference": reference, "instrumentId": id, "context": "home", "target": TARGET,
+        });
+        doc(uris::PAY, payload)
+    };
+    // The same identifier, granted again later than the mandate was given.
+    let mut entry = crate::acl::get_acl_entry(&state.acl_ks, AGENT)
+        .await
+        .unwrap()
+        .unwrap();
+    entry.created_at += 3_600;
+    store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+    let asked = ok(&handle_pay(&state, &agent, pay("order-2")).await);
+    assert_eq!(asked["next"], "awaitingApproval", "{asked:#}");
+    assert_ne!(asked["payment"]["state"], "captured");
+}
+
+#[tokio::test]
+async fn a_rotated_owner_keeps_its_card() {
+    let (state, _dir, id) = paid_world().await;
+    let successor = "did:key:z6MkOwnerRotatedExample";
+    grant(
+        &state,
+        successor,
+        Role::Admin,
+        &[
+            Capability::PaymentInstrumentRead,
+            Capability::PaymentInstrumentManage,
+        ],
+    )
+    .await;
+    crate::operations::payments::carry_identity(&state, OWNER, successor).await;
+
+    let ask = || doc(uris::INSTRUMENTS_GET, json!({"instrumentId": id}));
+    let got = ok(&handle_instruments_get(&state, &claims(successor, Role::Admin), ask()).await);
+    assert_eq!(got["instrument"]["owner"], successor);
+    // The identifier it rotated from no longer owns it.
+    let suspend = doc(uris::INSTRUMENTS_SUSPEND, json!({"instrumentId": id}));
+    let out = handle_instruments_suspend(&state, &claims(OWNER, Role::Admin), suspend).await;
+    assert_eq!(code(&out), "permissionDenied", "{:#}", body(&out));
+}

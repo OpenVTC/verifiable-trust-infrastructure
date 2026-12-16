@@ -174,11 +174,18 @@ growing an allowlist.
     a context created again at the same path inherits no instrument. A
     payment already begun runs its course. Enrolment into a context that is
     not there is refused.
-  - Open: an agent's entry deleted and granted again keeps its mandates (an
-    ACL entry records no creation time to compare a mandate with); a rotated
-    owner DID (`acl/swap-key`, rollover) leaves its instruments ownerless
-    until they are carried; reconciling each instrument against its rails'
-    events after a restore, which waits on `Rail::events`.
+  - Done: a mandate binds the agent's access-list entry that existed when it
+    was issued (`Mandate::binds_entry_made`, against `AclEntry::created_at`,
+    to the second): an entry deleted and granted again pays under none of the
+    old mandates and is put to the owner like any agent without one. A key
+    rotation (`acl/swap-key`) or a hand-off rollover carries the rotated
+    identifier's instruments and the mandates given to it
+    (`Payments::carry_identity`, called beside the collection claims and the
+    key namespace; a carried mandate is bound at the carry).
+  - Open: a payment begun before an agent's rotation keeps the old agent
+    identifier, so the successor cannot continue or read it (the owner can);
+    reconciling each instrument against its rails' events after a restore,
+    which waits on `Rail::events`.
   - Deps: W5.
 - [x] **W2 — Audit vocabulary.** `service::actions`: ten `payments.*`
   dotted actions in the chained audit sink, written before the change and

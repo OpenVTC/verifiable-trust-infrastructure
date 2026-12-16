@@ -364,6 +364,7 @@ mod tests {
             owner: "did:example:owner".to_owned(),
             agent: "did:example:agent".to_owned(),
             issued_at: now(),
+            bound_at: None,
             terms: MandateTerms::Open {
                 policy: policy(),
                 sellers: SellerRule::AnyVerified,

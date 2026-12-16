@@ -100,6 +100,7 @@ impl World {
             owner: "did:example:owner".to_owned(),
             agent: AGENT.to_owned(),
             issued_at: start(),
+            bound_at: None,
             terms: MandateTerms::Open {
                 policy: policy(2_000, 3_000),
                 sellers: SellerRule::AnyVerified,
@@ -117,6 +118,7 @@ impl World {
             owner: "did:example:owner".to_owned(),
             agent: AGENT.to_owned(),
             issued_at: self.now,
+            bound_at: None,
             terms: MandateTerms::Closed {
                 reference: record.reference.clone(),
                 seller: quote.seller.id.clone(),

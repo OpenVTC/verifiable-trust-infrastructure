@@ -127,8 +127,14 @@ pub trait Directory: Send + Sync {
     /// When the context at `path` was created; `None` when there is none.
     async fn context_created_at(&self, path: &str)
     -> Result<Option<DateTime<Utc>>, DirectoryError>;
+    /// When `did`'s live entry on the host's access list was made; `None`
+    /// when it holds none. An entry deleted and made again answers the later
+    /// time.
+    async fn entry_made_at(&self, did: &str) -> Result<Option<DateTime<Utc>>, DirectoryError>;
     /// Whether `did` still holds an entry on the host's access list.
-    async fn holds_entry(&self, did: &str) -> Result<bool, DirectoryError>;
+    async fn holds_entry(&self, did: &str) -> Result<bool, DirectoryError> {
+        Ok(self.entry_made_at(did).await?.is_some())
+    }
 }
 
 /// The directory could not be read. Nothing is decided without it.
@@ -223,6 +229,8 @@ pub mod actions {
     pub const INSTRUMENT_FREEZE: &str = "payments.instrument.freeze";
     /// A frozen instrument was put back into use by its owner.
     pub const INSTRUMENT_UNFREEZE: &str = "payments.instrument.unfreeze";
+    /// A key rotation carried instruments and mandates to a successor.
+    pub const IDENTITY_CARRY: &str = "payments.identity.carry";
     /// The owner asked for a payment's credential to be revoked.
     pub const CREDENTIAL_REVOKE: &str = "payments.credential.revoke";
     /// The owner replaced an instrument's retention.
@@ -257,6 +265,7 @@ pub mod actions {
         RETENTION_SET,
         RETENTION_SWEEP,
         CREDENTIAL_REVOKE,
+        IDENTITY_CARRY,
     ];
 }
 
@@ -1307,6 +1316,7 @@ impl Payments {
             owner: caller.did.to_owned(),
             agent: agent.to_owned(),
             issued_at: now,
+            bound_at: None,
             terms,
         };
         self.audit(
@@ -1408,7 +1418,18 @@ impl Payments {
             {
                 return Err(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND));
             }
-            let mandates = self.stores.mandates(id).await?;
+            // A mandate was given to the agent's entry as it stood then. One
+            // deleted and granted again is not that entry.
+            let agent_since = self
+                .directory
+                .entry_made_at(caller.did)
+                .await
+                .map_err(|_| ServiceError::Internal("the directory could not be read".into()))?;
+            let mut mandates = self.stores.mandates(id).await?;
+            mandates.retain(|mandate| {
+                mandate.agent != caller.did
+                    || agent_since.is_some_and(|since| mandate.binds_entry_made(since))
+            });
             let read = self.stores.ledger(id).await?;
             let mut record = match self.stores.payment(id, &reference).await? {
                 Some(record) => {
@@ -1601,6 +1622,66 @@ impl Payments {
             self.stores.put_instrument(&record).await?;
         }
         to_wire(json!({ "retention": record.retention }))
+    }
+
+    /// Carries what `from` holds to `to`, its successor after a key rotation
+    /// the host has already made: the instruments `from` owns, and the
+    /// mandates given to `from` as an agent. Answers how many records moved.
+    ///
+    /// Called by the host only, after the rotation succeeded and with the
+    /// rotated identifier as `from`; no task reaches it. A payment already
+    /// begun keeps the agent identifier it began under.
+    pub async fn carry_identity(
+        &self,
+        from: &str,
+        to: &str,
+        now: DateTime<Utc>,
+    ) -> Result<usize, ServiceError> {
+        if from == to {
+            return Ok(0);
+        }
+        let no_context = |_: &str| false;
+        let rotated = Caller {
+            did: from,
+            capabilities: Capabilities::default(),
+            acts_in: &no_context,
+            channel: "rotation",
+        };
+        let mut moved = 0;
+        for mut record in self.stores.instruments().await? {
+            let id = record.instrument.id.clone();
+            let owned = record.instrument.owner == from;
+            let mandates: Vec<Mandate> = self
+                .stores
+                .mandates(&id)
+                .await?
+                .into_iter()
+                .filter(|mandate| mandate.agent == from || mandate.owner == from)
+                .collect();
+            if !owned && mandates.is_empty() {
+                continue;
+            }
+            let detail = json!({"to": to, "owner": owned, "mandates": mandates.len()});
+            self.audit(&rotated, actions::IDENTITY_CARRY, &id, "success", detail)
+                .await?;
+            if owned {
+                record.instrument.owner = to.to_owned();
+                self.stores.put_instrument(&record).await?;
+                moved += 1;
+            }
+            for mut mandate in mandates {
+                if mandate.owner == from {
+                    mandate.owner = to.to_owned();
+                }
+                if mandate.agent == from {
+                    mandate.agent = to.to_owned();
+                    mandate.bound_at = Some(now);
+                }
+                self.stores.put_mandate(&mandate).await?;
+                moved += 1;
+            }
+        }
+        Ok(moved)
     }
 
     /// `payments/credentials/list`: the owner's payments for which a

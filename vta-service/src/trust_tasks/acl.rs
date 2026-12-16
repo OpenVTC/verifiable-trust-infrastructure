@@ -374,6 +374,11 @@ pub(super) async fn handle_create(
     {
         tracing::warn!(error = %e, "could not carry collection claims across a rollover");
     }
+    // And the payment instruments it owns and the mandates it was given.
+    #[cfg(feature = "payments")]
+    if rollover && result.is_ok() {
+        operations::payments::carry_identity(state, &auth.did, &successor).await;
+    }
     // And its key namespace (keys/_shared/0.2 CONVENTIONS §6.2 item 3).
     if rollover && result.is_ok() {
         operations::keys::owners::carry_owner_namespace(&state.keys_ks, &auth.did, &successor)
@@ -628,6 +633,9 @@ pub(super) async fn handle_swap_key(
             {
                 tracing::warn!(error = %e, "could not carry collection claims across a key swap");
             }
+            // And the payment instruments it owns and the mandates it was given.
+            #[cfg(feature = "payments")]
+            operations::payments::carry_identity(state, &auth.did, &result.did).await;
             // And its key namespace (keys/_shared/0.2 CONVENTIONS §6.2 item 3).
             operations::keys::owners::carry_owner_namespace(&state.keys_ks, &auth.did, &result.did)
                 .await;

@@ -219,6 +219,20 @@ The owner can also decide without a device prompt, with
   export is written to the audit trail before it is answered. Through
   `vta-mcp` it asks for approval on every call.
 
+## When access is removed or a key is rotated
+
+- **An agent's access removed and granted again**: the agent's old approvals
+  (mandates) no longer apply. Its next payment is put to the owner, who gives
+  a new mandate if they still want the agent to pay unattended. The same
+  identifier granted again is treated as a new grant of access.
+- **A key rotated** (the `acl/swap-key` task, or the first-boot hand-over): the
+  cards the old identifier owned, and the mandates it held as an agent, move
+  to the new identifier at the rotation. Nothing needs enrolling again. A
+  payment an agent had already begun stays under the old identifier: its
+  owner can still see and settle it, and the agent starts a new one.
+- **An owner's access removed**: their cards pay nothing new until the owner
+  holds an entry again.
+
 ## For an assistant
 
 `vta-mcp` has `payments_instruments`, `payments_budget`, `payments_pay`,

@@ -135,13 +135,20 @@ impl vta_payments::service::Directory for VtaDirectory {
         Ok(context.map(|context| context.created_at.into()))
     }
 
-    async fn holds_entry(&self, did: &str) -> Result<bool, vta_payments::service::DirectoryError> {
+    async fn entry_made_at(
+        &self,
+        did: &str,
+    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, vta_payments::service::DirectoryError> {
         // An entry that is live: one that has expired holds nothing.
         let entry = vti_common::acl::get_acl_entry(&self.acl, did)
             .await
             .map_err(|_| vta_payments::service::DirectoryError)?;
         let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
-        Ok(entry.is_some_and(|entry| !entry.is_expired(now)))
+        Ok(entry
+            .filter(|entry| !entry.is_expired(now))
+            .and_then(|entry| {
+                chrono::DateTime::from_timestamp(i64::try_from(entry.created_at).ok()?, 0)
+            }))
     }
 }
 
@@ -366,6 +373,27 @@ impl HttpFetch for ForeignFetch {
             headers,
             body,
         })
+    }
+}
+
+/// Carry `from`'s instruments and mandates to `to` after a key rotation or a
+/// hand-off rollover the access list has already made, beside the collection
+/// claims and the key namespace. Best effort like those: a failure is logged
+/// with `security_alert`, since the successor then owns nothing until the
+/// rotation is repeated or the owner enrols again.
+pub async fn carry_identity(state: &crate::server::AppState, from: &str, to: &str) {
+    match state
+        .payments
+        .service
+        .carry_identity(from, to, chrono::Utc::now())
+        .await
+    {
+        Ok(0) => {}
+        Ok(moved) => tracing::info!(moved, "payments carried across a key rotation"),
+        Err(error) => tracing::error!(
+            %error, security_alert = true,
+            "payments could not be carried across a key rotation"
+        ),
     }
 }
 

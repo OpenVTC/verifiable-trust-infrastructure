@@ -95,6 +95,8 @@ struct TestDirectory {
     /// When `home` was created; `None` once it is deleted.
     home: std::sync::Mutex<Option<DateTime<Utc>>>,
     gone: std::sync::Mutex<Vec<String>>,
+    /// Entries made again, and when.
+    remade: std::sync::Mutex<Vec<(String, DateTime<Utc>)>>,
 }
 
 #[async_trait::async_trait]
@@ -105,8 +107,14 @@ impl Directory for TestDirectory {
     ) -> Result<Option<DateTime<Utc>>, DirectoryError> {
         Ok(in_home(path).then(|| *self.home.lock().unwrap()).flatten())
     }
-    async fn holds_entry(&self, did: &str) -> Result<bool, DirectoryError> {
-        Ok(!self.gone.lock().unwrap().iter().any(|gone| gone == did))
+    async fn entry_made_at(&self, did: &str) -> Result<Option<DateTime<Utc>>, DirectoryError> {
+        if self.gone.lock().unwrap().iter().any(|gone| gone == did) {
+            return Ok(None);
+        }
+        let remade = self.remade.lock().unwrap();
+        let made = remade.iter().rev().find(|(remade, _)| remade == did);
+        // Otherwise an entry as old as the test's world.
+        Ok(Some(made.map_or(DateTime::<Utc>::MIN_UTC, |(_, at)| *at)))
     }
 }
 
@@ -1017,4 +1025,114 @@ async fn a_credential_already_charged_is_never_revoked_and_its_budget_never_retu
     let again = world.pay(&agent(AGENT), &id, "order-1").await;
     assert_eq!(again["payment"]["state"], "unknown", "{again:#}");
     assert_eq!(again["next"], "tryLater");
+}
+
+#[tokio::test]
+async fn a_mandate_does_not_pass_to_an_agent_entry_made_after_it() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    world.open_mandate(&id, AGENT).await;
+    assert_eq!(
+        world.pay(&agent(AGENT), &id, "order-1").await["next"],
+        "paid"
+    );
+
+    // The agent's entry is deleted and granted again: the same identifier,
+    // and not the entry the owner gave the mandate to.
+    let later = now() + chrono::Duration::hours(1);
+    let remade = (AGENT.to_owned(), later);
+    world.directory.remade.lock().unwrap().push(remade);
+    let asked = world.pay(&agent(AGENT), &id, "order-2").await;
+    assert_eq!(asked["next"], "awaitingApproval", "{asked:#}");
+
+    // A mandate given to the entry that is there now pays again.
+    let terms = json!({
+        "kind": "open", "notAfter": "2027-01-16T12:00:00Z",
+        "policy": limits(2_000, 3_000), "sellers": {"kind": "anyVerified"},
+    });
+    let mandate = wire(json!({"instrumentId": id, "agent": AGENT, "terms": terms}));
+    world
+        .payments
+        .create_mandate(&owner(), &mandate, later)
+        .await
+        .unwrap();
+    assert_eq!(
+        world.pay(&agent(AGENT), &id, "order-3").await["next"],
+        "paid"
+    );
+}
+
+#[tokio::test]
+async fn a_key_rotation_carries_an_owners_instruments_and_an_agents_mandates() {
+    const NEW_OWNER: &str = "did:example:owner-rotated";
+    const NEW_AGENT: &str = "did:example:agent-rotated";
+    let world = World::new();
+    let id = world.enrolled().await;
+    world.open_mandate(&id, AGENT).await;
+    let later = now() + chrono::Duration::hours(1);
+
+    // The agent rotates: its successor's entry is new, and the mandate is
+    // carried to it. The old identifier pays nothing more.
+    assert_eq!(
+        world
+            .payments
+            .carry_identity(AGENT, NEW_AGENT, later)
+            .await
+            .unwrap(),
+        1
+    );
+    let entry = (NEW_AGENT.to_owned(), later);
+    world.directory.remade.lock().unwrap().push(entry);
+    assert_eq!(
+        world.pay(&agent(NEW_AGENT), &id, "order-1").await["next"],
+        "paid"
+    );
+    let old = world.pay(&agent(AGENT), &id, "order-2").await;
+    assert_eq!(old["next"], "awaitingApproval", "{old:#}");
+
+    // The owner rotates: the instrument and its mandate follow, and the old
+    // identifier no longer owns it.
+    assert_eq!(
+        world
+            .payments
+            .carry_identity(OWNER, NEW_OWNER, later)
+            .await
+            .unwrap(),
+        2
+    );
+    world.directory.gone.lock().unwrap().push(OWNER.to_owned());
+    let successor = Caller {
+        did: NEW_OWNER,
+        ..owner()
+    };
+    world
+        .payments
+        .suspend(&successor, &wire(json!({"instrumentId": id})))
+        .await
+        .unwrap();
+    world
+        .payments
+        .resume(&successor, &wire(json!({"instrumentId": id})))
+        .await
+        .unwrap();
+    assert!(matches!(
+        world
+            .payments
+            .suspend(&owner(), &wire(json!({"instrumentId": id})))
+            .await,
+        Err(ServiceError::PermissionDenied)
+    ));
+    assert_eq!(
+        world.pay(&agent(NEW_AGENT), &id, "order-3").await["next"],
+        "paid"
+    );
+    // Carrying again moves nothing.
+    assert_eq!(
+        world
+            .payments
+            .carry_identity(OWNER, NEW_OWNER, later)
+            .await
+            .unwrap(),
+        0
+    );
 }

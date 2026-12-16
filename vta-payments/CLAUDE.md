@@ -91,6 +91,11 @@ Rules to keep:
 - **No approval rule means a proof is needed.** `ApprovalPolicy::needs_proof`
   answers yes for a currency with no rule; `policy/set` replaces the rules
   whole. Never default a missing rule to "never".
+- **A mandate binds the entry it was given to.** `pay` drops a mandate whose
+  agent's access-list entry was made after the mandate was issued or carried
+  (`Mandate::binds_entry_made`). Never match a mandate on the agent's
+  identifier alone, and set `bound_at` whenever a mandate is moved to another
+  identifier.
 - **Audit first.** `Payments::audit` before a change, and stop if it fails.
   A new action is added to `service::actions` and its `ALL`.
 - **Responses are built as JSON and parsed into the generated type**

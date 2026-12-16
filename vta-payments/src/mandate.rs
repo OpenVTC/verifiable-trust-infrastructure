@@ -77,6 +77,11 @@ pub struct Mandate {
     pub agent: String,
     /// When it was signed.
     pub issued_at: DateTime<Utc>,
+    /// When the mandate was carried to the agent's present identifier by a
+    /// key rotation. A mandate binds an agent's entry that existed when it
+    /// was issued or carried, never one made afterwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_at: Option<DateTime<Utc>>,
     /// What it authorises.
     pub terms: MandateTerms,
 }
@@ -98,6 +103,14 @@ pub struct SellerView {
 }
 
 impl Mandate {
+    /// Whether the mandate binds an agent whose entry on the host's access
+    /// list was made at `entry_made`. An entry made after the mandate was
+    /// issued (or carried) is another grant of access: the owner gave this
+    /// mandate to the entry that was there then.
+    pub fn binds_entry_made(&self, entry_made: DateTime<Utc>) -> bool {
+        entry_made <= self.bound_at.unwrap_or(self.issued_at)
+    }
+
     /// Whether the mandate covers paying `amount` to `seller` at `now`.
     ///
     /// For an open mandate this is who and when; how much is the ledger's
@@ -232,6 +245,7 @@ mod tests {
             owner: "did:example:owner".to_owned(),
             agent: "did:example:agent".to_owned(),
             issued_at: at("2026-12-01T00:00:00Z"),
+            bound_at: None,
             terms,
         }
     }

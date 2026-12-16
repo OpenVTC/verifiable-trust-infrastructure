@@ -23,6 +23,15 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'package(vtc-service) & test(/::r1_probes::/)'
 slow-timeout = { period = "120s", terminate-after = 10 }
 
+# The audit census builds a fresh store for every consequential task, one after
+# another, so its time is the number of such tasks times a store's creation,
+# which is bound by disk (`F_FULLFSYNC` on macOS). With the `payments` feature
+# on it outlasts the 5-minute budget on a loaded machine: a property of the
+# test, not a hang.
+[[profile.default.overrides]]
+filter = 'package(vta-service) & test(every_consequential_task_records_an_audit_entry)'
+slow-timeout = { period = "120s", terminate-after = 10 }
+
 [profile.ci]
 fail-fast = false
 slow-timeout = { period = "60s", terminate-after = 5 }
