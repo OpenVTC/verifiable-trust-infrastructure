@@ -22,7 +22,6 @@
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use chrono::Utc;
 use serde_json::Value;
 use trust_tasks_rs::{FreshnessPolicy, RejectReason, StandardCode, TrustTask, TrustTaskCode};
 use uuid::Uuid;
@@ -118,7 +117,7 @@ impl AppState {
     pub async fn sweep_accepted_ids(&self) -> Result<usize, AppError> {
         vti_trust_task_server::accepted_store::sweep_expired(
             &self.accepted_ids_ks,
-            std::time::SystemTime::from(Utc::now()),
+            std::time::SystemTime::now(),
         )
         .await
     }
@@ -706,7 +705,7 @@ async fn run(
             },
         );
     };
-    let now = Utc::now();
+    let now = std::time::SystemTime::now();
 
     // A cast's costly checks — the pairing, a tallied ballot's proofs — run without the ballot
     // box, so one sender's casts never hold up every other community's tasks (VTI-VOT-045).
@@ -837,7 +836,7 @@ async fn check_cast(
     state: &AppState,
     task: Task,
     payload: &Value,
-    now: chrono::DateTime<Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Option<VerifiedCast>, Failure> {
     let (community, election_id) = named_election(task, payload);
     let shard = state.ballot_boxes.for_task(community, election_id);
