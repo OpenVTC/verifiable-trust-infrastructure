@@ -61,7 +61,9 @@ Rules:
   `vta_cli_common::duration::format_local_datetime`, or
   `vta_cli_common::time_fmt::format_local` for the shorter layouts). Each
   instant is shown at the system time zone's offset for that instant, so
-  daylight saving is right on both sides of a change.
+  daylight saving is right on both sides of a change. The zone comes from the
+  OS on macOS, Linux and Windows (Windows with jiff's bundled tzdb); only
+  where none can be determined are times UTC.
 - A `--rendered` or `--raw` flag may emit pretty-printed JSON instead —
   useful for scripting (`jq` pipelines) or showing a DID document
   inside a template record. The decision is per-command, not workspace-

@@ -11,9 +11,9 @@
 //! instant*, as chrono's `Local` did: a January instant in New York reads
 //! `-05:00` and a July one `-04:00`, whenever the command runs. The zone and its
 //! rules come from the operating system (`TZ`, `/etc/localtime`, the zoneinfo
-//! directory; the registry on Windows) through `jiff`, read once per process.
-//! Where no zone can be determined (or, on Windows, resolved without a bundled
-//! database) local times are UTC (`+00:00`). Never a panic.
+//! directory; on Windows the registry's zone, with jiff's bundled tzdb, as
+//! Windows has none) through `jiff`, read once per process. Where no zone can
+//! be determined local times are UTC (`+00:00`). Never a panic.
 
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -408,13 +408,10 @@ mod tests {
         per_instant_offsets(&TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap());
     }
 
-    /// The same through the system tzdb, where the machine has one (every
-    /// macOS and Linux host this runs on; Windows has none to read).
+    /// The same through a tzdb: the system's on macOS and Linux, jiff's
+    /// bundled one on Windows (`tzdb-bundle-platform`).
     #[test]
     fn local_time_uses_each_instants_own_offset_in_an_iana_zone() {
-        if cfg!(windows) {
-            return;
-        }
         per_instant_offsets(&TimeZone::get("America/New_York").unwrap());
     }
 
