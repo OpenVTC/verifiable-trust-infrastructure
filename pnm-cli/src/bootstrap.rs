@@ -697,6 +697,16 @@ fn parse_config_report(
         .get_mut("payload")
         .map(serde_json::Value::take)
         .ok_or("config attestation: the response has no payload")?;
+    let mut payload = payload;
+    // The Trust Task carries `generatedAt` as RFC 3339; the SDK type holds Unix seconds.
+    if let Some(at) = payload.get_mut("generatedAt").filter(|at| at.is_string()) {
+        let secs = chrono::DateTime::parse_from_rfc3339(at.as_str().unwrap_or_default())
+            .map_err(|e| format!("config attestation: generatedAt is not RFC 3339: {e}"))?
+            .timestamp();
+        *at = serde_json::json!(
+            u64::try_from(secs).map_err(|_| "config attestation: generatedAt is before 1970")?
+        );
+    }
     serde_json::from_value(payload)
         .map_err(|e| format!("config attestation: the payload is not a config report: {e}").into())
 }
@@ -1907,14 +1917,16 @@ mod tests {
             "nonce": "00",
             "teeType": "nitro",
             "evidence": "AAAA",
-            "generatedAt": 0
+            "generatedAt": "2026-12-16T17:01:52Z"
         });
         let ok = serde_json::json!({ "type": "x#response", "payload": report });
-        super::parse_config_report(ok.to_string().as_bytes()).unwrap();
+        let parsed = super::parse_config_report(ok.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.generated_at, 1_797_440_512);
         for bad in [
             serde_json::json!({ "type": "x#error", "payload": { "code": "notAttested" } }),
             serde_json::json!({ "type": "x#response" }),
             serde_json::json!({ "type": "x#response", "payload": { "extra": 1 } }),
+            serde_json::json!({ "type": "x#response", "payload": { "generatedAt": "yesterday" } }),
         ] {
             assert!(
                 super::parse_config_report(bad.to_string().as_bytes()).is_err(),
@@ -1952,7 +1964,7 @@ mod tests {
                         "nonce": "00",
                         "teeType": "nitro",
                         "evidence": "AAAA",
-                        "generatedAt": 0
+                        "generatedAt": "2026-12-16T17:01:52Z"
                     }
                 })
                 .to_string();
