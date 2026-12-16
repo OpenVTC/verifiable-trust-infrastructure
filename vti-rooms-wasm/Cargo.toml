@@ -54,7 +54,6 @@ getrandom = { workspace = true, features = ["wasm_js"] }
 # in it, so blocking on it is exact rather than a workaround.
 futures-lite = "2"
 
-chrono = { workspace = true }
 multibase = { workspace = true }
 # Resolving a `did:peer` — pure computation, so it reaches wasm and needs no network.
 # The same resolver `vta-sdk`'s verifier uses, so a member and a host cannot disagree

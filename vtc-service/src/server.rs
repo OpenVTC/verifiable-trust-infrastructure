@@ -1886,7 +1886,7 @@ pub async fn run(
         let mut shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(e) = watches.sweep(chrono::Utc::now()).await {
+                if let Err(e) = watches.sweep(vti_rooms::clock::now()).await {
                     warn!(error = %e, "room watch sweep failed");
                 }
                 tokio::select! {

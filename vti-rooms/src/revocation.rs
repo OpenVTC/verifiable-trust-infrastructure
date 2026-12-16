@@ -25,7 +25,9 @@
 //! The list's **signature** is not checked here: that needs a resolver, and lives with the
 //! credential verifier ([`crate::authz::ChainVerifier::verify_room_signature`]).
 
-use chrono::{DateTime, Utc};
+use std::time::{Duration, SystemTime};
+
+use crate::clock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Digest as _;
@@ -36,7 +38,7 @@ pub const MAX_ENTRIES: usize = 4096;
 /// How far past an entry's `until` a key holder keeps it when building the next list —
 /// `rooms/owner/revoke` item 3: a host whose clock is behind the key holder's must not see
 /// an entry it still counts as live dropped, and refuse the list `notAppendOnly`.
-pub const DROP_MARGIN: chrono::Duration = chrono::Duration::hours(24);
+pub const DROP_MARGIN: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// What a host knows about one presented credential: enough to match it against a list,
 /// and nothing about what it grants.
@@ -55,8 +57,12 @@ pub struct CredentialFacts {
     /// Its `issuer`.
     pub issuer: String,
     /// Its `validFrom`. Absent is treated as issued before every entry (fail closed).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub valid_from: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub valid_from: Option<SystemTime>,
 }
 
 /// Every credential a presentation carried, as the verifier read them.
@@ -86,26 +92,26 @@ pub enum Entry {
     /// One credential, by `id`.
     Credential {
         credential_id: String,
-        revoked_at: DateTime<Utc>,
-        until: Option<DateTime<Utc>>,
+        revoked_at: SystemTime,
+        until: Option<SystemTime>,
     },
     /// A party: every credential naming them as subject **or issuer**, issued before
     /// `revoked_at`.
     Subject {
         subject: String,
-        revoked_at: DateTime<Utc>,
-        until: Option<DateTime<Utc>>,
+        revoked_at: SystemTime,
+        until: Option<SystemTime>,
     },
     /// Every credential issued before `revoked_at`.
     Room {
-        revoked_at: DateTime<Utc>,
-        until: Option<DateTime<Utc>>,
+        revoked_at: SystemTime,
+        until: Option<SystemTime>,
     },
 }
 
 impl Entry {
     /// `until`, after which every credential this entry matches has expired anyway.
-    pub fn until(&self) -> Option<DateTime<Utc>> {
+    pub fn until(&self) -> Option<SystemTime> {
         match self {
             Entry::Credential { until, .. }
             | Entry::Subject { until, .. }
@@ -114,7 +120,7 @@ impl Entry {
     }
 
     /// When the room made the withdrawal.
-    pub fn revoked_at(&self) -> DateTime<Utc> {
+    pub fn revoked_at(&self) -> SystemTime {
         match self {
             Entry::Credential { revoked_at, .. }
             | Entry::Subject { revoked_at, .. }
@@ -123,14 +129,14 @@ impl Entry {
     }
 
     /// Whether the entry still counts as live at `now`: no `until`, or one not yet passed.
-    pub fn live_at(&self, now: DateTime<Utc>) -> bool {
+    pub fn live_at(&self, now: SystemTime) -> bool {
         self.until().is_none_or(|until| until >= now)
     }
 
     /// Whether this entry withdraws `c` (`RevocationEntry`, and `rooms/revocations/put`
     /// *Matching*). A credential without `validFrom` is issued before every entry.
     pub fn matches(&self, c: &CredentialFacts) -> bool {
-        let issued_before = |at: &DateTime<Utc>| c.valid_from.is_none_or(|from| from < *at);
+        let issued_before = |at: &SystemTime| c.valid_from.is_none_or(|from| from < *at);
         match self {
             Entry::Credential { credential_id, .. } => c.id.as_deref() == Some(credential_id),
             Entry::Subject {
@@ -158,9 +164,7 @@ impl Entry {
     pub fn to_wire(&self) -> Value {
         let mut v = serde_json::json!({
             "kind": self.kind(),
-            "revokedAt": self
-                .revoked_at()
-                .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            "revokedAt": clock::rfc3339(self.revoked_at()),
         });
         match self {
             Entry::Credential { credential_id, .. } => {
@@ -178,12 +182,12 @@ impl Entry {
     fn parse(raw: &Value, index: usize) -> Result<Self, ListRefusal> {
         let invalid = |why: &str| ListRefusal::ListInvalid(format!("entry {index}: {why}"));
         let obj = raw.as_object().ok_or_else(|| invalid("is not an object"))?;
-        let time = |name: &str| -> Result<Option<DateTime<Utc>>, ListRefusal> {
+        let time = |name: &str| -> Result<Option<SystemTime>, ListRefusal> {
             match obj.get(name) {
                 None => Ok(None),
-                Some(Value::String(s)) => DateTime::parse_from_rfc3339(s)
-                    .map(|t| Some(t.with_timezone(&Utc)))
-                    .map_err(|_| invalid(&format!("`{name}` is not an RFC 3339 date-time"))),
+                Some(Value::String(s)) => clock::parse_rfc3339(s)
+                    .map(Some)
+                    .ok_or_else(|| invalid(&format!("`{name}` is not an RFC 3339 date-time"))),
                 Some(_) => Err(invalid(&format!("`{name}` is not a string"))),
             }
         };
@@ -311,7 +315,7 @@ impl RevocationList {
             .filter(|s| *s >= 1)
             .ok_or_else(|| invalid("`sequence` is not an integer of at least 1".into()))?;
         match obj.get("issuedAt").and_then(Value::as_str) {
-            Some(s) if DateTime::parse_from_rfc3339(s).is_ok() => {}
+            Some(s) if clock::parse_rfc3339(s).is_some() => {}
             _ => return Err(invalid("`issuedAt` is not an RFC 3339 date-time".into())),
         }
         if !obj.get("proof").is_some_and(Value::is_object) {
@@ -391,7 +395,7 @@ impl RevocationList {
         &self,
         visibility: crate::Visibility,
         held: Option<&RevocationList>,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Acceptance, ListRefusal> {
         if matches!(visibility, crate::Visibility::Private) && self.names_anyone() {
             return Err(ListRefusal::EntryNotPermitted);
@@ -433,7 +437,7 @@ impl RevocationList {
     /// held: one whose membership it cannot see, so it cannot establish that no credential
     /// predates a live `room` entry (`RevocationEntry`, *Tiers*). A `room` entry past its
     /// `until` reaches only credentials that have expired anyway.
-    pub fn bars_private(&self, now: DateTime<Utc>) -> bool {
+    pub fn bars_private(&self, now: SystemTime) -> bool {
         self.entries
             .iter()
             .any(|e| matches!(e, Entry::Room { .. }) && e.live_at(now))
@@ -447,7 +451,7 @@ impl RevocationList {
         &self,
         visibility: crate::Visibility,
         presented: &Presented,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> bool {
         if matches!(visibility, crate::Visibility::Private) {
             if self.bars_private(now) {
@@ -487,8 +491,8 @@ pub fn digest_multibase(value: &Value) -> String {
 }
 
 /// RFC 3339 at second precision, `Z`.
-pub fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+pub fn rfc3339(t: SystemTime) -> String {
+    clock::rfc3339_secs(t)
 }
 
 /// The next list a key holder signs (`rooms/owner/revoke` item 3), without its `proof`:
@@ -500,12 +504,12 @@ pub fn next_unsigned(
     room_id: &str,
     held: Option<&RevocationList>,
     added: &[Entry],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Value {
-    let kept = held
-        .into_iter()
-        .flat_map(|h| h.entries.iter())
-        .filter(|e| e.until().is_none_or(|until| until + DROP_MARGIN >= now));
+    let kept = held.into_iter().flat_map(|h| h.entries.iter()).filter(|e| {
+        e.until()
+            .is_none_or(|until| clock::add(until, DROP_MARGIN) >= now)
+    });
     let entries: Vec<Value> = kept.chain(added.iter()).map(Entry::to_wire).collect();
     serde_json::json!({
         "roomId": room_id,
@@ -523,7 +527,8 @@ pub struct HeldList {
     /// it unaltered.
     pub list: Value,
     /// When this host began refusing what it withdraws.
-    pub in_force_at: DateTime<Utc>,
+    #[serde(with = "clock::serde_rfc3339")]
+    pub in_force_at: SystemTime,
 }
 
 impl HeldList {
@@ -668,10 +673,88 @@ mod tests {
     use super::*;
     use crate::Visibility;
 
+    /// What a host stores with a list and with a transfer — `HeldList` and
+    /// `CredentialFacts` — as the chrono-era host wrote them, read back and written again
+    /// byte for byte; never `SystemTime`'s own struct form.
+    #[test]
+    fn stored_forms_written_by_chrono_round_trip_byte_for_byte() {
+        for at in [
+            "2026-12-16T09:30:00Z",
+            "2026-12-16T09:30:00.500Z",
+            "2026-12-16T09:30:00.000001Z",
+            "2026-12-16T09:30:00.123456789Z",
+        ] {
+            let held =
+                format!(r#"{{"list":{{"roomId":"{ROOM}","sequence":1}},"inForceAt":"{at}"}}"#);
+            let h: HeldList = serde_json::from_str(&held).unwrap();
+            assert_eq!(h.in_force_at, t(at));
+            assert_eq!(serde_json::to_string(&h).unwrap(), held);
+
+            let facts = format!(
+                r#"{{"membership":{{"id":"urn:uuid:m","subject":"did:key:zA","issuer":"did:key:zB","validFrom":"{at}"}},"authority":[{{"subject":"did:key:zB","issuer":"did:key:zC"}}]}}"#
+            );
+            let p: Presented = serde_json::from_str(&facts).unwrap();
+            assert_eq!(p.membership.as_ref().unwrap().valid_from, Some(t(at)));
+            assert_eq!(p.authority[0].valid_from, None);
+            assert_eq!(serde_json::to_string(&p).unwrap(), facts);
+        }
+        // An offset other than `Z` is read as its instant and written as chrono wrote it.
+        let h: HeldList =
+            serde_json::from_str(r#"{"list":{},"inForceAt":"2026-12-16T15:00:00.5+05:30"}"#)
+                .unwrap();
+        assert_eq!(
+            serde_json::to_string(&h).unwrap(),
+            r#"{"list":{},"inForceAt":"2026-12-16T09:30:00.500Z"}"#
+        );
+    }
+
+    /// An entry's wire form is what the chrono-era key holder wrote: `revokedAt` to the
+    /// precision it needs, `until` to the second, both `Z` — so the next list a key holder
+    /// builds over a held one (and so its digest) is unchanged.
+    #[test]
+    fn entry_wire_forms_are_unchanged() {
+        let raw = serde_json::json!({
+            "kind": "subject",
+            "subject": "did:key:zA",
+            "revokedAt": "2026-12-16T09:30:00.250+00:00",
+            "until": "2027-01-01T00:00:00.9Z",
+        });
+        let e = Entry::parse(&raw, 0).unwrap();
+        assert_eq!(
+            e.to_wire(),
+            serde_json::json!({
+                "kind": "subject",
+                "subject": "did:key:zA",
+                "revokedAt": "2026-12-16T09:30:00.250Z",
+                "until": "2027-01-01T00:00:00Z",
+            })
+        );
+        assert_eq!(
+            rfc3339(t("2026-12-16T09:30:00.999Z")),
+            "2026-12-16T09:30:00Z"
+        );
+        let next = next_unsigned(ROOM, None, &[e], t("2026-12-16T09:30:00.750Z"));
+        assert_eq!(next["issuedAt"], "2026-12-16T09:30:00Z");
+        assert_eq!(
+            digest_multibase(&next),
+            digest_multibase(&serde_json::json!({
+                "roomId": ROOM,
+                "sequence": 1,
+                "issuedAt": "2026-12-16T09:30:00Z",
+                "entries": [{
+                    "kind": "subject",
+                    "subject": "did:key:zA",
+                    "revokedAt": "2026-12-16T09:30:00.250Z",
+                    "until": "2027-01-01T00:00:00Z",
+                }],
+            }))
+        );
+    }
+
     const ROOM: &str = "did:webvh:QmRoom:rooms.example:deal";
 
-    fn t(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn t(s: &str) -> SystemTime {
+        clock::parse_rfc3339(s).unwrap()
     }
 
     fn list(sequence: u64, entries: Vec<Value>) -> Value {
@@ -748,7 +831,7 @@ mod tests {
             vec![subject("did:key:zA", "2026-10-16T09:00:00Z")],
         ));
         assert_eq!(
-            naming.accept(Visibility::Private, None, Utc::now()),
+            naming.accept(Visibility::Private, None, clock::now()),
             Err(ListRefusal::EntryNotPermitted)
         );
         let reset = parsed(&list(
@@ -756,7 +839,7 @@ mod tests {
             vec![serde_json::json!({"kind": "room", "revokedAt": "2026-10-16T09:00:00Z"})],
         ));
         assert_eq!(
-            reset.accept(Visibility::Private, None, Utc::now()),
+            reset.accept(Visibility::Private, None, clock::now()),
             Ok(Acceptance::New)
         );
     }
@@ -768,7 +851,7 @@ mod tests {
         let held = parsed(&list(4, vec![]));
         let old = parsed(&list(3, vec![]));
         assert_eq!(
-            old.accept(Visibility::Open, Some(&held), Utc::now()),
+            old.accept(Visibility::Open, Some(&held), clock::now()),
             Err(ListRefusal::Stale { held_sequence: 4 })
         );
     }
@@ -777,7 +860,7 @@ mod tests {
     fn the_same_list_again_is_a_repeat_and_a_different_one_a_conflict() {
         let held = parsed(&list(2, vec![]));
         assert_eq!(
-            parsed(&list(2, vec![])).accept(Visibility::Open, Some(&held), Utc::now()),
+            parsed(&list(2, vec![])).accept(Visibility::Open, Some(&held), clock::now()),
             Ok(Acceptance::Repeat)
         );
         let fork = parsed(&list(
@@ -785,7 +868,7 @@ mod tests {
             vec![subject("did:key:zA", "2026-10-16T09:00:00Z")],
         ));
         assert_eq!(
-            fork.accept(Visibility::Open, Some(&held), Utc::now()),
+            fork.accept(Visibility::Open, Some(&held), clock::now()),
             Err(ListRefusal::SequenceConflict)
         );
     }
@@ -796,7 +879,7 @@ mod tests {
         let held = parsed(&list(1, vec![a.clone()]));
         let dropped = parsed(&list(2, vec![]));
         assert_eq!(
-            dropped.accept(Visibility::Open, Some(&held), Utc::now()),
+            dropped.accept(Visibility::Open, Some(&held), clock::now()),
             Err(ListRefusal::NotAppendOnly)
         );
         let kept = parsed(&list(
@@ -804,7 +887,7 @@ mod tests {
             vec![a, subject("did:key:zB", "2026-10-16T10:00:00Z")],
         ));
         assert_eq!(
-            kept.accept(Visibility::Open, Some(&held), Utc::now()),
+            kept.accept(Visibility::Open, Some(&held), clock::now()),
             Ok(Acceptance::New)
         );
     }
@@ -829,7 +912,7 @@ mod tests {
     #[test]
     fn a_host_holding_nothing_accepts_any_sequence() {
         assert_eq!(
-            parsed(&list(7, vec![])).accept(Visibility::Open, None, Utc::now()),
+            parsed(&list(7, vec![])).accept(Visibility::Open, None, clock::now()),
             Ok(Acceptance::New)
         );
     }
@@ -929,10 +1012,10 @@ mod tests {
                 facts("did:key:zA", ROOM, Some("2026-10-01T00:00:00Z")),
             ],
         };
-        assert!(l.withdraws(Visibility::Attributed, &p, Utc::now()));
+        assert!(l.withdraws(Visibility::Attributed, &p, clock::now()));
         let blind = Presented::default();
-        assert!(l.withdraws(Visibility::Open, &blind, Utc::now()));
-        assert!(!parsed(&list(1, vec![])).withdraws(Visibility::Open, &blind, Utc::now()));
+        assert!(l.withdraws(Visibility::Open, &blind, clock::now()));
+        assert!(!parsed(&list(1, vec![])).withdraws(Visibility::Open, &blind, clock::now()));
     }
 
     #[test]
@@ -941,7 +1024,7 @@ mod tests {
             1,
             vec![serde_json::json!({"kind": "room", "revokedAt": "2026-10-16T09:00:00Z"})],
         ));
-        assert!(l.withdraws(Visibility::Private, &Presented::default(), Utc::now()));
+        assert!(l.withdraws(Visibility::Private, &Presented::default(), clock::now()));
         let lapsed = parsed(&list(
             1,
             vec![

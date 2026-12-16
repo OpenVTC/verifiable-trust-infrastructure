@@ -125,7 +125,7 @@ pub struct VerifiedChain {
     /// valid, where the verifier read one — what bounds a state a host keeps on the strength
     /// of this presentation (`rooms/watch/0.1` Host item 5: a watch lapses no later). `None`
     /// is "none of them expires", or a verifier that does not say.
-    pub valid_until: Option<chrono::DateTime<chrono::Utc>>,
+    pub valid_until: Option<std::time::SystemTime>,
     /// The purposes the chain grants (VTI-ACL-102): those its leaf states, read by the
     /// chain rule of `rooms/owner/issue-authority/0.3`, *Purposes along a chain* — a link
     /// stating none takes its parent's. [`ChainPurposes::Any`] where no link states any.
@@ -281,7 +281,7 @@ impl AuthorizedAction {
     }
     /// When the first credential of the presentation stops being valid
     /// ([`VerifiedChain::valid_until`]).
-    pub fn valid_until(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub fn valid_until(&self) -> Option<std::time::SystemTime> {
         self.verified.valid_until
     }
     /// The purposes the chain grants ([`VerifiedChain::purposes`]).
@@ -648,7 +648,7 @@ async fn check(
     // which any link is withdrawn confers nothing (`rooms/revocations/put`, *Enforcement*
     // item 1). Checked last because only a verified chain says which credentials these are.
     if let Some(list) = held {
-        let at = chrono::DateTime::from_timestamp(now as i64, 0).unwrap_or_else(chrono::Utc::now);
+        let at = crate::clock::from_unix_secs(now);
         if list.withdraws(room.visibility, &verified.presented, at) {
             tracing::info!(room = %room.room_id, "a presentation the room's revocation list withdraws was refused");
             return Err(withdrawn(&room.room_id));

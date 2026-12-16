@@ -90,6 +90,9 @@ pub mod blob_tasks;
 /// Room files on the host side: the blob index, uploads, downloads, limits and usage.
 #[cfg(feature = "host")]
 pub mod blobs;
+/// Instants, spans and calendar days over std types, in the text forms the stored and wire
+/// records carry.
+pub mod clock;
 pub mod error;
 /// Files: the blob manifest everywhere; the file key and STREAM sealing behind `files`.
 pub mod files;
@@ -598,9 +601,10 @@ pub struct Record {
 /// A value beyond what a timestamp can express renders as the epoch rather than panicking:
 /// a listing is a read path, and a corrupt stored time should not take the room down.
 pub(crate) fn rfc3339(unix_seconds: u64) -> String {
-    chrono::DateTime::from_timestamp(unix_seconds as i64, 0)
-        .unwrap_or_else(|| chrono::DateTime::from_timestamp(0, 0).expect("epoch is in range"))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    if unix_seconds > 253_402_300_799 {
+        return clock::rfc3339_secs(std::time::UNIX_EPOCH);
+    }
+    clock::rfc3339_secs(clock::from_unix_secs(unix_seconds))
 }
 
 impl Record {
@@ -762,17 +766,18 @@ impl Record {
     /// is read nowhere: the only check against it (`storage::put_record`) runs
     /// on a write that a retracted record can never take again.
     pub fn from_wire(record: &wire::CommittedRecord) -> Result<Self, FromWireError> {
-        let parsed = chrono::DateTime::parse_from_rfc3339(&record.updated_at).map_err(|_| {
+        let parsed = affinidi_time::parse_rfc3339(&record.updated_at).map_err(|_| {
             FromWireError::UpdatedAt {
                 key: record.key.clone(),
                 value: record.updated_at.clone(),
             }
         })?;
-        let updated_at =
-            u64::try_from(parsed.timestamp()).map_err(|_| FromWireError::UpdatedAt {
+        let updated_at = u64::try_from(affinidi_time::unix_seconds(parsed)).map_err(|_| {
+            FromWireError::UpdatedAt {
                 key: record.key.clone(),
                 value: record.updated_at.clone(),
-            })?;
+            }
+        })?;
         Ok(Self {
             key: record.key.clone(),
             version: record.version,

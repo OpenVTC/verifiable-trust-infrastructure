@@ -33,7 +33,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
+use std::time::{Duration, SystemTime};
+
+use crate::clock;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -85,8 +87,8 @@ pub const DEFAULT_ORPHAN_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
 /// A download handle's idle lifetime; fetching chunks slides it forward, never
 /// past [`DOWNLOAD_LIFETIME_SECS`] from opening. The same floors an upload slot
 /// has, so a slow link that can upload a file can download it too.
-const DOWNLOAD_TTL_SECS: i64 = 15 * 60;
-const DOWNLOAD_LIFETIME_SECS: i64 = 24 * 60 * 60;
+const DOWNLOAD_TTL_SECS: u64 = 15 * 60;
+const DOWNLOAD_LIFETIME_SECS: u64 = 24 * 60 * 60;
 
 /// How long an upload that `begin` answered `alreadyCommitted` stays committable.
 const ALREADY_COMMITTED_TTL_SECS: u64 = 15 * 60;
@@ -569,7 +571,8 @@ struct DirectState {
     part_size: u64,
     /// Each part's sha2-256, as `DigestMultibase`, in order.
     part_digests: Vec<String>,
-    expires_at: DateTime<Utc>,
+    #[serde(with = "clock::serde_rfc3339")]
+    expires_at: SystemTime,
 }
 
 impl DirectState {
@@ -592,9 +595,9 @@ impl DirectState {
 
 /// How long a direct upload's slot lives after the begin that last resumed it
 /// (begin/0.2 item 11: no sooner than 15 minutes), up to [`DIRECT_LIFETIME`].
-const DIRECT_IDLE: Duration = Duration::minutes(30);
+const DIRECT_IDLE: Duration = Duration::from_secs(30 * 60);
 /// The longest a direct upload's slot lives in all (item 11: at least 24 hours).
-const DIRECT_LIFETIME: Duration = Duration::hours(24);
+const DIRECT_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 /// The most part targets one begin answers with (`targets`: at most 128). Below it,
 /// because one answer is one presign issuance, and a sealed set of more does not
 /// fit the custodian's answer.
@@ -795,7 +798,7 @@ pub enum DownloadV2 {
 /// The longest a direct target may live (`TransferTarget`: never more than 5
 /// minutes), with a few seconds for the clocks of this host and the party that
 /// presigned it to disagree.
-const MAX_TARGET_LIFETIME: Duration = Duration::seconds(5 * 60 + 10);
+const MAX_TARGET_LIFETIME: Duration = Duration::from_secs(5 * 60 + 10);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -804,8 +807,10 @@ struct DownloadRecord {
     room_id: String,
     opener: String,
     blob_ref: String,
-    expires_at: DateTime<Utc>,
-    ceiling: DateTime<Utc>,
+    #[serde(with = "clock::serde_rfc3339")]
+    expires_at: SystemTime,
+    #[serde(with = "clock::serde_rfc3339")]
+    ceiling: SystemTime,
     /// The member the reader's chain descends from, whose activity the chunks
     /// served count under; `None` on a `private` room.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -828,7 +833,7 @@ struct StorageUsage {
 pub struct Begun {
     pub upload_id: Uuid,
     pub missing: Vec<u64>,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
     /// The BlobRef is already committed in this room; commit answers with it.
     pub already_committed: bool,
     /// How the bytes move. Always [`TransferMode::Proxied`] for a `0.1` upload.
@@ -843,7 +848,7 @@ pub struct Begun {
 pub struct ChunkStored {
     pub stored: bool,
     pub remaining_count: u64,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
 }
 
 /// What `commit` answers.
@@ -858,7 +863,7 @@ pub struct Committed {
 pub struct Download {
     pub download_id: Uuid,
     pub manifest: Value,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
 }
 
 /// One served chunk.
@@ -1181,9 +1186,8 @@ fn config_usage_key(config_id: &str) -> String {
 }
 
 /// When an `alreadyCommitted` upload stops being committable.
-fn already_expiry(rec: &UploadRecord) -> DateTime<Utc> {
-    DateTime::from_timestamp((rec.created_at + ALREADY_COMMITTED_TTL_SECS) as i64, 0)
-        .unwrap_or_else(Utc::now)
+fn already_expiry(rec: &UploadRecord) -> SystemTime {
+    clock::from_unix_secs(rec.created_at.saturating_add(ALREADY_COMMITTED_TTL_SECS))
 }
 
 /// The storage-wide counter, and the config's when the upload names one.
@@ -1198,15 +1202,15 @@ fn storage_keys(config_id: Option<&str>) -> Vec<String> {
 /// Whether a read target may be handed to a reader: one `GET`, over HTTPS,
 /// unexpired and expiring within [`MAX_TARGET_LIFETIME`].
 fn fit_read_target(t: &PresignedRequest) -> bool {
-    let now = Utc::now();
+    let now = clock::now();
     t.method.eq_ignore_ascii_case("GET")
         && t.url.starts_with("https://")
-        && chrono::DateTime::<chrono::Utc>::from(t.expires_at) > now
-        && chrono::DateTime::<chrono::Utc>::from(t.expires_at) <= now + MAX_TARGET_LIFETIME
+        && t.expires_at > now
+        && t.expires_at <= clock::add(now, MAX_TARGET_LIFETIME)
 }
 
 fn now_secs() -> u64 {
-    Utc::now().timestamp().max(0) as u64
+    clock::unix_secs(clock::now())
 }
 
 fn checked_sub(a: u64, b: u64, what: &str) -> u64 {
@@ -1323,13 +1327,13 @@ impl BlobHost {
     /// host's transfers, which hold at most a few open slots per party, each for minutes.
     /// A failed read counts as no.
     pub async fn holds_open_upload(&self, opener: &str) -> bool {
-        let now = chrono::Utc::now();
+        let now = clock::now();
         match bundle_store::list_bundles(&self.transfers).await {
             Ok(all) => all.iter().any(|b| {
                 b.created_by == opener
                     && b.kind == bundle_store::BundleKind::Import
                     && !b.state.is_terminal()
-                    && chrono::DateTime::<chrono::Utc>::from(b.expires_at) > now
+                    && b.expires_at > now
             }),
             Err(_) => false,
         }
@@ -1363,7 +1367,7 @@ impl BlobHost {
         }
         let id = Uuid::parse_str(transfer_id).ok()?;
         match self.blobs.get::<DownloadRecord>(download_key(&id)).await {
-            Ok(Some(r)) if r.opener == opener && r.expires_at > Utc::now() => Some(r.room_id),
+            Ok(Some(r)) if r.opener == opener && r.expires_at > clock::now() => Some(r.room_id),
             _ => None,
         }
     }
@@ -1393,7 +1397,7 @@ impl BlobHost {
             if let Ok(mut rec) = serde_json::from_slice::<UploadRecord>(&raw)
                 && let Some(d) = rec.direct.as_mut()
             {
-                d.expires_at = Utc::now() - Duration::seconds(1);
+                d.expires_at = clock::sub(clock::now(), Duration::from_secs(1));
                 self.blobs.insert(key, &rec).await?;
             }
         }
@@ -1595,7 +1599,7 @@ impl BlobHost {
     /// How many direct uploads `opener` holds open, for the per-party cap proxied
     /// uploads take from their slots.
     async fn open_direct_uploads(&self, opener: &str) -> Result<usize, AppError> {
-        let now = Utc::now();
+        let now = clock::now();
         let mut n = 0;
         for (_, raw) in self.blobs.prefix_iter_raw(b"upload:".to_vec()).await? {
             if let Ok(rec) = serde_json::from_slice::<UploadRecord>(&raw)
@@ -1756,7 +1760,7 @@ impl BlobHost {
                 // A direct upload resumes while its slot is open and the producer
                 // still takes direct transfer: fresh targets for the parts storage
                 // does not yet hold, and the slot extended.
-                if d.expires_at > Utc::now() && matches!(mode, Ok(TransferMode::Direct)) {
+                if d.expires_at > clock::now() && matches!(mode, Ok(TransferMode::Direct)) {
                     let config = rec.config_id.clone().unwrap_or_default();
                     let store = self.stores.store_for(&config, &rec.room_id).await?;
                     let held = store
@@ -1769,10 +1773,9 @@ impl BlobHost {
                     let missing: Vec<u64> = (0..d.part_digests.len() as u64)
                         .filter(|i| !held.contains(&(*i as u32 + 1)))
                         .collect();
-                    let ceiling = DateTime::from_timestamp(rec.created_at as i64, 0)
-                        .unwrap_or_else(Utc::now)
-                        + DIRECT_LIFETIME;
-                    let expires_at = (Utc::now() + DIRECT_IDLE).min(ceiling);
+                    let ceiling =
+                        clock::add(clock::from_unix_secs(rec.created_at), DIRECT_LIFETIME);
+                    let expires_at = clock::add(clock::now(), DIRECT_IDLE).min(ceiling);
                     if let Some(state) = rec.direct.as_mut() {
                         state.expires_at = expires_at;
                     }
@@ -1816,7 +1819,7 @@ impl BlobHost {
                 return Ok(Begun {
                     upload_id: id,
                     missing,
-                    expires_at: chrono::DateTime::<chrono::Utc>::from(slot.expires_at),
+                    expires_at: slot.expires_at,
                     already_committed: false,
                     mode,
                     targets: Vec::new(),
@@ -1896,7 +1899,7 @@ impl BlobHost {
             let upload_id = Uuid::new_v4();
             let object_key = BlobKey::for_upload(&room.room_id, &manifest.blob_ref, &upload_id)?;
             let storage_upload_id = store.direct_begin(&object_key, plan.part_count > 1).await?;
-            let expires_at = Utc::now() + DIRECT_IDLE;
+            let expires_at = clock::add(clock::now(), DIRECT_IDLE);
             let mut rec = UploadRecord {
                 upload_id,
                 room_id: room.room_id.clone(),
@@ -2000,7 +2003,7 @@ impl BlobHost {
         Ok(Begun {
             upload_id: slot.bundle_id,
             missing: (0..slot.chunk_count).collect(),
-            expires_at: chrono::DateTime::<chrono::Utc>::from(slot.expires_at),
+            expires_at: slot.expires_at,
             already_committed: false,
             mode,
             targets: Vec::new(),
@@ -2055,7 +2058,7 @@ impl BlobHost {
             Ok(o) => Ok(ChunkStored {
                 stored: o.stored,
                 remaining_count: o.remaining_count,
-                expires_at: chrono::DateTime::<chrono::Utc>::from(o.expires_at),
+                expires_at: o.expires_at,
             }),
             Err(e) => Err(chunked_error(e)),
         }
@@ -2266,7 +2269,7 @@ impl BlobHost {
         d: DirectState,
     ) -> Result<Committed, BlobError> {
         let id = rec.upload_id;
-        if d.expires_at <= Utc::now() {
+        if d.expires_at <= clock::now() {
             return Err(BlobError::NotFound);
         }
         let config_id = rec.config_id.clone().unwrap_or_default();
@@ -2437,14 +2440,14 @@ impl BlobHost {
             .blob(room_id, blob_ref)
             .await?
             .ok_or(BlobError::NotFound)?;
-        let now = Utc::now();
+        let now = clock::now();
         let rec = DownloadRecord {
             download_id: Uuid::new_v4(),
             room_id: room_id.to_string(),
             opener: opener.to_string(),
             blob_ref: blob_ref.to_string(),
-            expires_at: now + Duration::seconds(DOWNLOAD_TTL_SECS),
-            ceiling: now + Duration::seconds(DOWNLOAD_LIFETIME_SECS),
+            expires_at: clock::add(now, Duration::from_secs(DOWNLOAD_TTL_SECS)),
+            ceiling: clock::add(now, Duration::from_secs(DOWNLOAD_LIFETIME_SECS)),
             member: member.map(str::to_string),
             presented: presented.cloned(),
         };
@@ -2545,7 +2548,7 @@ impl BlobHost {
         let Ok(id) = Uuid::parse_str(download_id) else {
             return Err(BlobError::NotFound);
         };
-        let now = Utc::now();
+        let now = clock::now();
         let mut rec = match self.blobs.get::<DownloadRecord>(download_key(&id)).await? {
             Some(r) if r.opener == opener && r.expires_at > now => r,
             _ => return Err(BlobError::NotFound),
@@ -2579,7 +2582,7 @@ impl BlobHost {
                 entry.blob_ref
             ))));
         }
-        rec.expires_at = (now + Duration::seconds(DOWNLOAD_TTL_SECS)).min(rec.ceiling);
+        rec.expires_at = clock::add(now, Duration::from_secs(DOWNLOAD_TTL_SECS)).min(rec.ceiling);
         self.blobs.insert(download_key(&id), &rec).await?;
         // Every chunk served counts, a repeated one included: egress is what
         // left the store, which is what a cloud bills.
@@ -2887,7 +2890,7 @@ impl BlobHost {
                     let lapsed = if rec.already_committed {
                         rec.created_at + ALREADY_COMMITTED_TTL_SECS <= now
                     } else if let Some(d) = &rec.direct {
-                        d.expires_at <= Utc::now()
+                        d.expires_at <= clock::now()
                     } else {
                         self.live_slot(&rec.upload_id).await?.is_none()
                     };
@@ -2931,7 +2934,7 @@ impl BlobHost {
             }
         }
 
-        let utc_now = Utc::now();
+        let utc_now = clock::now();
         for (key, raw) in self.blobs.prefix_iter_raw(b"download:".to_vec()).await? {
             if let Ok(rec) = serde_json::from_slice::<DownloadRecord>(&raw)
                 && rec.expires_at <= utc_now
@@ -3166,10 +3169,7 @@ impl BlobHost {
     async fn live_slot(&self, id: &Uuid) -> Result<Option<bundle_store::BundleRecord>, AppError> {
         Ok(bundle_store::get_bundle(&self.transfers, id)
             .await?
-            .filter(|b| {
-                !b.state.is_terminal()
-                    && chrono::DateTime::<chrono::Utc>::from(b.expires_at) > Utc::now()
-            }))
+            .filter(|b| !b.state.is_terminal() && b.expires_at > clock::now()))
     }
 
     /// Finish a committed upload's slot: its staged bytes go, and it is
@@ -3562,6 +3562,33 @@ fn chunked_error(e: ChunkedError) -> BlobError {
 #[cfg(test)]
 mod direct_tests {
     use super::*;
+
+    /// A direct upload's state and a download record, as the chrono-era host wrote them:
+    /// RFC 3339 in UTC with `Z` and as many fractional digits as the instant needed. Read
+    /// back and written again, they are the same bytes, and never `SystemTime`'s own
+    /// `{secs_since_epoch, …}` struct.
+    #[test]
+    fn stored_transfer_records_written_by_chrono_round_trip_byte_for_byte() {
+        for at in [
+            "2026-12-16T09:30:00Z",
+            "2026-12-16T09:30:00.250Z",
+            "2026-12-16T09:30:00.123456Z",
+            "2026-12-16T09:30:00.123456789Z",
+        ] {
+            let direct = format!(
+                r#"{{"objectKey":"rooms/ab/zKey","storageUploadId":"u-1","partSize":8388608,"partDigests":["uEiA"],"expiresAt":"{at}"}}"#
+            );
+            let d: DirectState = serde_json::from_str(&direct).unwrap();
+            assert_eq!(d.expires_at, clock::parse_rfc3339(at).unwrap());
+            assert_eq!(serde_json::to_string(&d).unwrap(), direct);
+
+            let download = format!(
+                r#"{{"downloadId":"6f1c1f9e-8a5e-4b8e-9a43-1d1c2f0e7a11","roomId":"did:key:zRoom","opener":"did:key:zMember","blobRef":"zBlob","expiresAt":"{at}","ceiling":"2026-12-17T09:30:00Z","member":"did:key:zMember"}}"#
+            );
+            let r: DownloadRecord = serde_json::from_str(&download).unwrap();
+            assert_eq!(serde_json::to_string(&r).unwrap(), download);
+        }
+    }
 
     /// A `private` room is proxied unless the host's policy explicitly says otherwise
     /// (`rooms/blobs/get/0.2` item 6, `upload/begin/0.2` item 16).

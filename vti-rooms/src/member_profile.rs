@@ -151,7 +151,7 @@ pub fn cleartext(name: &str) -> Result<Map<String, Value>, String> {
 /// When a version was stored and its `version`, the order rule 2 weighs versions in: the
 /// most recently stored, and of two stored at the same time the greater `version`. A
 /// version with no stored time sorts before every one with a time.
-type Weight = (Option<chrono::DateTime<chrono::Utc>>, Option<u64>);
+type Weight = (Option<std::time::SystemTime>, Option<u64>);
 
 /// The names a reader has learned in one room, from the `memberProfile` records it read
 /// (`MemberProfileRecord`, *Reading one*): per author, the name of the version the host
@@ -189,9 +189,7 @@ impl Names {
         if !is_member_profile(object) {
             return;
         }
-        let at = stored_at
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .map(|d| d.with_timezone(&chrono::Utc));
+        let at = stored_at.and_then(crate::clock::parse_rfc3339);
         let weight = (at, version);
         let name = name_of(object, open).map(str::to_string);
         match self.by_author.get(author) {

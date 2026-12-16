@@ -1687,11 +1687,8 @@ pub(super) async fn handle_remove_v0_4(
         let signed_at = chrono::Utc::now();
         let entry = vti_rooms::revocation::Entry::Subject {
             subject: member.clone(),
-            revoked_at: signed_at,
-            until: req
-                .until
-                .as_ref()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
+            revoked_at: signed_at.into(),
+            until: req.until.as_ref().map(|t| t.system_time()),
         };
         let signed = match revocation::sign_next(
             signing_context(state, auth),
@@ -5164,7 +5161,7 @@ mod tests {
             &o.room.did,
             None,
             &[vti_rooms::revocation::Entry::Room {
-                revoked_at: Utc::now(),
+                revoked_at: Utc::now().into(),
                 until: None,
             }],
             Utc::now(),

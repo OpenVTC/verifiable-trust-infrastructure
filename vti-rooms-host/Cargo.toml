@@ -29,7 +29,6 @@ trust-tasks-rs = { workspace = true }
 async-trait = { workspace = true }
 # `TrustTaskOutcome` carries an `axum::http::StatusCode`.
 axum = { workspace = true }
-chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }

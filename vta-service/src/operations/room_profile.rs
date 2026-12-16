@@ -310,7 +310,11 @@ pub async fn check_statement(
     // Item 3: the chain confers `curate` or `admin` on the author, rooted in the room, every
     // link valid at `issuedAt`.
     if vti_rooms_dtg::profile::verify_profile_authority(
-        &authority, at.room_id, author, issued_at, keys,
+        &authority,
+        at.room_id,
+        author,
+        issued_at.into(),
+        keys,
     )
     .await
     .is_err()
