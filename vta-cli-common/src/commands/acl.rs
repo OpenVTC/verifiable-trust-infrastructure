@@ -154,6 +154,86 @@ pub fn capabilities_from_flags(
     }
 }
 
+/// `--attestation-grant <did>` (repeatable) / `--clear-attestation-grants` as
+/// the grants to write on an update: `None` leaves them as stored,
+/// `Some(vec![])` removes every one, `Some(dids)` makes them exactly these.
+pub fn attestation_grants_from_flags(
+    grants: Option<Vec<String>>,
+    clear: bool,
+) -> Result<Option<Vec<String>>, Box<dyn std::error::Error>> {
+    match (grants, clear) {
+        (Some(_), true) => Err(
+            "name either --attestation-grant <did> or --clear-attestation-grants, not both".into(),
+        ),
+        (None, true) => Ok(Some(Vec::new())),
+        (grants, false) => Ok(grants),
+    }
+}
+
+/// An entry's DID-qualified `sign-attestation` grants, for display. Rendered
+/// even when there are none, so "no grant" reads as a fact about the entry.
+pub fn format_attestation_grants(role: &str, grants: &[String]) -> String {
+    if !grants.is_empty() {
+        grants.join(", ")
+    } else if role == "admin" {
+        "(none by name — an administrator signs as the identities its contexts reach)".to_string()
+    } else {
+        "(none)".to_string()
+    }
+}
+
+/// A refusal of a write that carried `sign-attestation` grants, with the
+/// command that does what the operator meant (Appendix C.2). Any other error,
+/// or a write that named no grant, is returned unchanged.
+///
+/// - `permissionDenied`: the writer may not confer the grant. For the VTA's
+///   own DID only a super-admin — an unrestricted administrator entry that
+///   itself holds `sign-attestation` — writes it (`may_confer_own_identity`);
+///   for any other identity, an administrator whose contexts reach it.
+/// - `capabilityOutsideCeiling`: only an `application` entry holds such a
+///   grant; an administrator holds the capability by its role.
+pub fn explain_attestation_grant_refusal(
+    err: vta_sdk::error::VtaError,
+    subject: &str,
+    role: Option<&str>,
+    grants: &[String],
+) -> Box<dyn std::error::Error> {
+    use vta_sdk::error::VtaError;
+    if grants.is_empty() {
+        return err.into();
+    }
+    let flags: String = grants
+        .iter()
+        .map(|d| format!(" --attestation-grant {d}"))
+        .collect();
+    let bin = crate::render::bin_name();
+    let code = err.rejection_code().unwrap_or_default();
+    let denied = matches!(err, VtaError::Forbidden(_)) || code == "permissionDenied";
+    if denied {
+        return format!(
+            "{err}
+
+             A sign-attestation grant is written only by an administrator who holds the              capability for that identity (Appendix C.2):
+               - for this VTA's own DID: a super-admin — an unrestricted administrator entry that              itself holds sign-attestation (restore it with `{bin} acl update <your-did>              --capabilities-all` if it was narrowed away);
+               - for another identity: an administrator whose contexts include that identity's              context.
+
+             Ask such an administrator to run:
+  {bin} acl update {subject}{flags}"
+        )
+        .into();
+    }
+    if code.ends_with("capabilityOutsideCeiling") || role.is_some_and(|r| r != "application") {
+        return format!(
+            "{err}
+
+             Only an `application` entry holds a sign-attestation grant for one identity              (Appendix C.2, VTI-ACL-035); an administrator holds the capability by its role for              the identities its contexts reach and needs no grant. Grant it to the service's              own application entry instead:
+               {bin} acl create --did <service-did> --role application --contexts <context>{flags}"
+        )
+        .into();
+    }
+    err.into()
+}
+
 pub fn validate_role(role: &str) -> Result<(), Box<dyn std::error::Error>> {
     match role {
         "admin" | "initiator" | "application" | "reader" => Ok(()),
@@ -275,6 +355,12 @@ pub async fn cmd_acl_list(
             if let Some(a) = approve {
                 fields.push(("Approve", a));
             }
+            if !entry.attestation_grants().is_empty() {
+                fields.push((
+                    "Attestation",
+                    format_attestation_grants(&entry.role, entry.attestation_grants()),
+                ));
+            }
             if let Some(rooms) = format_rooms(entry) {
                 fields.push(("Rooms", rooms));
             }
@@ -392,6 +478,10 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
         "Capabilities:     {}",
         format_capabilities(&entry.role, &entry.capabilities())
     );
+    println!(
+        "Attestation:      {}",
+        format_attestation_grants(&entry.role, entry.attestation_grants())
+    );
     println!("Purposes:         {}", format_purposes(entry.purposes()));
     if let Some(scope) =
         format_approve_scope(entry.approve_all_contexts(), entry.approve_contexts())
@@ -428,9 +518,24 @@ pub async fn cmd_acl_create(
     capabilities: Option<Vec<String>>,
     handoff: bool,
     purposes: Option<vta_sdk::acl::PurposeScope>,
+    attestation_grants: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     validate_role(&role)?;
-    let mut req = CreateAclRequest::new(did, role).contexts(contexts);
+    if !attestation_grants.is_empty() && role != "application" {
+        return Err(explain_attestation_grant_refusal(
+            vta_sdk::error::VtaError::Validation(format!(
+                "--attestation-grant on a `{role}` entry"
+            )),
+            &did,
+            Some(&role),
+            &attestation_grants,
+        ));
+    }
+    let subject = did.clone();
+    let grants_echo = attestation_grants.clone();
+    let mut req = CreateAclRequest::new(did, role)
+        .contexts(contexts)
+        .attestation_grants(attestation_grants);
     if let Some(p) = purposes {
         req = req.purposes(p);
     }
@@ -460,7 +565,9 @@ pub async fn cmd_acl_create(
     } else if !approve_contexts.is_empty() {
         req = req.approve_contexts(approve_contexts);
     }
-    let entry = client.create_acl(req).await?;
+    let entry = client.create_acl(req).await.map_err(|e| {
+        explain_attestation_grant_refusal(e, &subject, Some("application"), &grants_echo)
+    })?;
     println!("ACL entry created:");
     println!("  DID:        {}", entry.did);
     println!(
@@ -486,6 +593,12 @@ pub async fn cmd_acl_create(
         format_capabilities(&entry.role, &entry.capabilities())
     );
     println!("  Purposes:   {}", format_purposes(entry.purposes()));
+    if !grants_echo.is_empty() || !entry.attestation_grants().is_empty() {
+        println!(
+            "  Attestation: {}",
+            format_attestation_grants(&entry.role, entry.attestation_grants())
+        );
+    }
     if let Some(scope) =
         format_approve_scope(entry.approve_all_contexts(), entry.approve_contexts())
     {
@@ -573,6 +686,7 @@ pub async fn cmd_acl_update(
     allowed_keys: Option<Option<Vec<String>>>,
     capabilities: Option<Vec<String>>,
     purposes: Option<vta_sdk::acl::PurposeScope>,
+    attestation_grants: Option<Vec<String>>,
     reason: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Role transitions moved to `acl change-role`, which carries the
@@ -606,8 +720,13 @@ pub async fn cmd_acl_update(
         allowed_keys,
         capabilities: capabilities.clone(),
         purposes: purposes.clone(),
+        attestation_grants: attestation_grants.clone(),
     };
-    let entry = client.update_acl_with_reason(did, req, reason).await?;
+    let grants_asked = attestation_grants.clone().unwrap_or_default();
+    let entry = client
+        .update_acl_with_reason(did, req, reason)
+        .await
+        .map_err(|e| explain_attestation_grant_refusal(e, did, None, &grants_asked))?;
     println!("ACL entry updated:");
     println!("  DID:      {}", entry.did);
     println!(
@@ -670,6 +789,13 @@ pub async fn cmd_acl_update(
     }
     if purposes.is_some() {
         println!("  Purposes: {}", format_purposes(entry.purposes()));
+    }
+    // Read back from the entry the VTA returned, like the capabilities.
+    if attestation_grants.is_some() {
+        println!(
+            "  Attestation: {}",
+            format_attestation_grants(&entry.role, entry.attestation_grants())
+        );
     }
     Ok(())
 }

@@ -154,6 +154,10 @@ pub mod did_scid;
 pub mod did_secrets;
 #[cfg(feature = "specs-vta")]
 pub mod did_templates;
+/// The caller's half of `vta/dids/attest/0.1`: the request, and the rules
+/// the VTA's answer is held to before an attested artefact is published.
+#[cfg(feature = "specs-vta")]
+pub mod dids_attest;
 /// Compact-JWS verification over a resolved key — EdDSA, ES256, ES256K.
 #[cfg(feature = "proof-verify")]
 pub mod jws;

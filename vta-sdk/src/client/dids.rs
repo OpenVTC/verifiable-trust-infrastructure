@@ -106,9 +106,13 @@ impl VtaClient {
         kind: dids::attest::v0_1::ArtefactKind,
         document: serde_json::Map<String, Value>,
     ) -> Result<dids::attest::v0_1::Response, VtaError> {
-        let payload = json!({ "did": did, "kind": kind, "document": document });
-        self.dids_call(trust_tasks::TASK_VTA_DIDS_ATTEST_0_1, payload)
-            .await
+        let payload = crate::dids_attest::attest_payload(did, kind, document)
+            .map_err(|e| VtaError::Validation(e.to_string()))?;
+        self.dids_call(
+            trust_tasks::TASK_VTA_DIDS_ATTEST_0_1,
+            serde_json::to_value(payload)?,
+        )
+        .await
     }
 
     /// `vta/dids/list/0.1`, one page. A page carrying `nextCursor` is not the

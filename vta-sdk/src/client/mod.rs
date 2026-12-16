@@ -4305,6 +4305,7 @@ mod tests {
             capabilities: Vec::new(),
             handoff: false,
             purposes: Default::default(),
+            attestation_grants: Vec::new(),
         };
         let json = serde_json::to_value(&req).unwrap();
         // The builder API is unchanged; only what it serialises moved. The wire
@@ -4363,6 +4364,74 @@ mod tests {
         );
     }
 
+    /// Appendix C.2, VTI-ACL-035: an attestation grant is a `sign-attestation`
+    /// grant qualified by one identity's DID, sent beside the role's ceiling
+    /// enumerated (a qualified grant narrows nothing) or beside the narrowing.
+    #[test]
+    fn test_create_acl_request_carries_attestation_grants() {
+        let whole = serde_json::to_value(
+            CreateAclRequest::new("did:key:zSvc", "application")
+                .attestation_grants(vec!["did:webvh:QmScid:vtc.example".into()]),
+        )
+        .unwrap();
+        let grants = whole["entry"]["capabilities"]["grants"]
+            .as_array()
+            .expect("listed")
+            .clone();
+        assert_eq!(whole["entry"]["capabilities"]["scope"], "listed");
+        assert_eq!(
+            grants.last(),
+            Some(&serde_json::json!({
+                "capability": "sign-attestation",
+                "resource": "did:webvh:QmScid:vtc.example",
+            }))
+        );
+        let ceiling = crate::acl::role_capability_ceiling("application").unwrap();
+        assert_eq!(grants.len(), ceiling.len() + 1, "{grants:?}");
+
+        let narrowed = serde_json::to_value(
+            CreateAclRequest::new("did:key:zSvc", "application")
+                .capabilities(vec!["sign".into()])
+                .attestation_grants(vec!["did:webvh:QmScid:vtc.example".into()]),
+        )
+        .unwrap();
+        assert_eq!(
+            narrowed["entry"]["capabilities"],
+            serde_json::json!({"scope": "listed", "grants": [
+                {"capability": "sign"},
+                {"capability": "sign-attestation", "resource": "did:webvh:QmScid:vtc.example"},
+            ]})
+        );
+    }
+
+    /// A qualified grant is read as an attestation grant, never as a name in
+    /// the narrowing — where it would read as the unqualified capability, and
+    /// be sent back as one by the next update.
+    #[test]
+    fn test_acl_entry_reads_attestation_grants_apart_from_the_narrowing() {
+        let entry: AclEntryResponse = serde_json::from_value(serde_json::json!({
+            "subject": "did:key:zSvc",
+            "role": "application",
+            "act": {"scope": "contexts", "contexts": ["ctx1"]},
+            "keys": {"scope": "all"},
+            "capabilities": {"scope": "listed", "grants": [
+                {"capability": "sign"},
+                {"capability": "sign-attestation", "resource": "did:webvh:QmScid:vtc.example"},
+            ]},
+        }))
+        .expect("an AclEntry 0.3");
+        assert_eq!(entry.capabilities(), vec!["sign".to_string()]);
+        assert_eq!(
+            entry.attestation_grants(),
+            ["did:webvh:QmScid:vtc.example".to_string()]
+        );
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(
+            json["attestationGrants"],
+            serde_json::json!(["did:webvh:QmScid:vtc.example"])
+        );
+    }
+
     #[test]
     fn test_update_acl_request_all_none() {
         let req = UpdateAclRequest {
@@ -4374,6 +4443,7 @@ mod tests {
             allowed_keys: None,
             capabilities: None,
             purposes: None,
+            attestation_grants: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         let obj = json.as_object().unwrap();
@@ -4394,6 +4464,7 @@ mod tests {
             allowed_keys: None,
             capabilities: None,
             purposes: None,
+            attestation_grants: None,
         };
 
         let set = UpdateAclRequest {

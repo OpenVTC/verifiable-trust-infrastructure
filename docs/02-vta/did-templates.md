@@ -627,12 +627,23 @@ The caller needs `sign-attestation` for the identity (Appendix C.2):
   reaches — for the VTA's own identity only with unrestricted act scope;
 - an `application` entry holds it only by a grant qualified by one
   identity's DID, written with `acl/grant/0.3` or `acl/update/0.3`
-  (`pnm acl create ... --role application --capabilities
-  sign,sign-attestation@did:webvh:...`). An unqualified grant is refused, and
+  (`pnm acl create ... --role application --attestation-grant
+  did:webvh:...`, repeatable; `pnm acl update <did> --attestation-grant ...`
+  makes the entry's grants exactly those, `--clear-attestation-grants` removes
+  them, and `pnm acl show` lists them). An unqualified grant is refused, and
   a grant does not make the identity reachable: the entry's act scope must
   still reach it. A grant for the VTA's own identity is written only by an
   administrator with unrestricted act scope, and counts only while that
   writer still is one.
+
+A caller that reaches its VTA over a signed Trust Task link of its own
+rather than a `VtaClient` session (a VTC's service process) builds the request
+with `vta_sdk::dids_attest::attest_payload` and holds the answer to
+`vta_sdk::dids_attest::verify_attest_reply` before publishing it: the kind and
+identity echoed, the document unchanged but for `proof`, every proof made by a
+method the identity's DID document lists under `assertionMethod`, and the set
+verified whole (VTI-KEY-222). Only the `VerifiedAttestation` it returns is
+published.
 
 At level 2 or 3, `vta/credentials/issue` and provisioning sign the VTA's
 own credentials through this door too (`provision-integration.md`,
