@@ -65,8 +65,8 @@ use std::sync::Arc;
 use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions, crypto_suites::CryptoSuite};
 use affinidi_status_list::{BitstringStatusList, StatusPurpose};
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
+use std::time::{Duration, SystemTime};
 use vta_sdk::trust_task_proof::{ProofPurpose, PurposeVmResolver};
 
 use crate::ctx::{HcpCtx, Vid};
@@ -104,7 +104,7 @@ pub const MAX_STATUS_LIST_BITS: usize = 1 << 22;
 pub const MAX_ENCODED_LIST_CHARS: usize = 1 << 22;
 
 /// How far in the future a `validFrom` may sit and still be accepted.
-const VALID_FROM_SKEW: Duration = Duration::minutes(5);
+const VALID_FROM_SKEW: Duration = Duration::from_secs(5 * 60);
 
 /// `assertion.declarationType` for a credential's issuer (HCP 4.4).
 pub const ISSUER_ATTESTED: &str = "issuer-attested";
@@ -197,7 +197,7 @@ struct CachedList {
     issuer: String,
     purpose: String,
     bits: Arc<BitstringStatusList>,
-    fetched_at: DateTime<Utc>,
+    fetched_at: SystemTime,
 }
 
 /// The status lists the provider holds (HCP 14.7): each fetched whole, its
@@ -499,7 +499,7 @@ pub struct VerifiedCredential {
     /// `credentialSubject.id`, where the credential names one.
     pub subject_id: Option<String>,
     /// `validUntil`, where the credential has one.
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<SystemTime>,
 }
 
 /// The issuer of `credential`: `issuer` as a string, or its `id`.
@@ -511,20 +511,20 @@ pub fn credential_issuer(credential: &Value) -> Option<&str> {
         .or_else(|| issuer.get("id").and_then(Value::as_str))
 }
 
-fn instant(credential: &Value, member: &str) -> Result<Option<DateTime<Utc>>, Failure> {
+fn instant(credential: &Value, member: &str) -> Result<Option<SystemTime>, Failure> {
     match credential.get(member) {
         None => Ok(None),
         Some(v) => v
             .as_str()
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| Some(t.with_timezone(&Utc)))
+            .and_then(crate::clock::parse)
+            .map(Some)
             .ok_or(Failure::Validity),
     }
 }
 
 /// `credential`'s `validUntil`, where it has a readable one.
 #[must_use]
-pub fn credential_valid_until(credential: &Value) -> Option<DateTime<Utc>> {
+pub fn credential_valid_until(credential: &Value) -> Option<SystemTime> {
     instant(credential, "validUntil").ok().flatten()
 }
 
@@ -539,7 +539,7 @@ fn strings(v: &Value) -> Option<Vec<&str>> {
 /// The form checks, no I/O: an object within bounds, pinned contexts with
 /// VC Data Model 2.0 first, a `VerifiableCredential` type, a DID issuer, one
 /// `credentialSubject` object, and a validity period that holds at `now`.
-fn check_form(credential: &Value, now: DateTime<Utc>) -> Result<String, Failure> {
+fn check_form(credential: &Value, now: SystemTime) -> Result<String, Failure> {
     let obj = credential.as_object().ok_or(Failure::Form)?;
     let size = serde_json::to_vec(credential).map_or(usize::MAX, |b| b.len());
     if size > MAX_CREDENTIAL_BYTES {
@@ -580,7 +580,7 @@ fn check_form(credential: &Value, now: DateTime<Utc>) -> Result<String, Failure>
     {
         return Err(Failure::Validity);
     }
-    if valid_from.is_some_and(|from| from > now + VALID_FROM_SKEW)
+    if valid_from.is_some_and(|from| from > crate::clock::add(now, VALID_FROM_SKEW))
         || valid_until.is_some_and(|until| until <= now)
     {
         return Err(Failure::Validity);
@@ -598,7 +598,7 @@ pub async fn verify_proof(
     credential: &Value,
     issuer: &str,
     vm: &dyn PurposeVmResolver,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), Failure> {
     verify_proof_within(credential, issuer, vm, now, &mut Budget::new()).await
 }
@@ -607,7 +607,7 @@ async fn verify_proof_within(
     credential: &Value,
     issuer: &str,
     vm: &dyn PurposeVmResolver,
-    now: DateTime<Utc>,
+    now: SystemTime,
     budget: &mut Budget,
 ) -> Result<(), Failure> {
     let obj = credential.as_object().ok_or(Failure::Form)?;
@@ -669,7 +669,7 @@ async fn verify_proof_within(
             &key.public_key_bytes,
             VerifyOptions::new()
                 .with_allowed_suites(vec![CryptoSuite::EddsaRdfc2022])
-                .with_verification_time(now.into()),
+                .with_verification_time(now),
         )
         .map_err(|e| {
             tracing::debug!(error = %e, "credential proof did not verify");
@@ -734,7 +734,7 @@ async fn check_status(
     credential: &Value,
     issuer: &str,
     sources: &CredentialSources,
-    now: DateTime<Utc>,
+    now: SystemTime,
     budget: &mut Budget,
 ) -> Result<(), Failure> {
     match credential_state_within(
@@ -758,7 +758,7 @@ async fn fetch_list(
     url: &str,
     issuer: &str,
     sources: &CredentialSources,
-    now: DateTime<Utc>,
+    now: SystemTime,
     budget: &mut Budget,
 ) -> Result<CachedList, Failure> {
     let status = sources.status.as_deref().ok_or(Failure::Status)?;
@@ -822,7 +822,7 @@ pub async fn credential_state(
     issuer: &str,
     sources: &CredentialSources,
     fresh_within: Option<Duration>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<CredentialState, Failure> {
     credential_state_within(
         credential,
@@ -837,7 +837,7 @@ pub async fn credential_state(
 
 /// How long a cached list is reused at ingest rather than fetched again, so
 /// that a burst of writes naming one list fetches it once.
-pub const INGEST_LIST_REUSE: Duration = Duration::minutes(5);
+pub const INGEST_LIST_REUSE: Duration = Duration::from_secs(5 * 60);
 
 /// [`credential_state`], spending from `budget`.
 async fn credential_state_within(
@@ -845,7 +845,7 @@ async fn credential_state_within(
     issuer: &str,
     sources: &CredentialSources,
     fresh_within: Option<Duration>,
-    now: DateTime<Utc>,
+    now: SystemTime,
     budget: &mut Budget,
 ) -> Result<CredentialState, Failure> {
     let Some(value) = credential.get("credentialStatus") else {
@@ -857,7 +857,7 @@ async fn credential_state_within(
             sources
                 .cache()
                 .and_then(|c| c.get(entry.url))
-                .filter(|l| now - l.fetched_at <= max_age && l.issuer == issuer)
+                .filter(|l| crate::clock::since(now, l.fetched_at) <= max_age && l.issuer == issuer)
         });
         let list = match cached {
             Some(l) => l,
@@ -878,7 +878,7 @@ pub fn status_established(
     write: &Value,
     cache: Option<&StatusCache>,
     interval: Duration,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> bool {
     let Some(credential) = content_credential(write) else {
         return true;
@@ -895,7 +895,7 @@ pub fn status_established(
     entries.iter().all(|entry| {
         cache
             .get(entry.url)
-            .filter(|l| now - l.fetched_at <= interval)
+            .filter(|l| crate::clock::since(now, l.fetched_at) <= interval)
             .is_some_and(|l| read_bit(entry, issuer, &l) == Ok(false))
     })
 }
@@ -908,7 +908,7 @@ pub fn status_established(
 pub async fn verify_credential(
     credential: &Value,
     sources: Option<&CredentialSources>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<VerifiedCredential, Failure> {
     verify_credential_within(credential, sources, now, &mut Budget::new()).await
 }
@@ -918,7 +918,7 @@ pub async fn verify_credential(
 pub async fn verify_credential_within(
     credential: &Value,
     sources: Option<&CredentialSources>,
-    now: DateTime<Utc>,
+    now: SystemTime,
     budget: &mut Budget,
 ) -> Result<VerifiedCredential, Failure> {
     let issuer = check_form(credential, now)?;
@@ -1247,8 +1247,8 @@ pub(crate) async fn verify_evidence(
         let asserted_until = write
             .pointer("/assertion/validUntil")
             .and_then(Value::as_str)
-            .map(|s| DateTime::parse_from_rfc3339(s).map(|t| t.with_timezone(&Utc)));
-        if let (Some(Ok(asserted)), Some(cred_until)) = (asserted_until, verified.valid_until)
+            .map(crate::clock::parse);
+        if let (Some(Some(asserted)), Some(cred_until)) = (asserted_until, verified.valid_until)
             && asserted > cred_until
         {
             return Err(HcpError::Malformed(

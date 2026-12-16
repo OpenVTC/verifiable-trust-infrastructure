@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, OnceCell};
@@ -28,7 +28,7 @@ const ERROR: &str = vta_sdk::inbound::TRUST_TASK_ERROR_PREFIX;
 const DEFAULT_RETRY_AFTER_SECS: u64 = 30;
 /// A persistent grant's token is renewed when it has less than this left, so a
 /// query never leaves with a token about to lapse.
-const RENEW_MARGIN: chrono::TimeDelta = chrono::TimeDelta::seconds(60);
+const RENEW_MARGIN: Duration = Duration::from_secs(60);
 /// How long the notice listener waits for one push before checking whether it
 /// should stop.
 const LISTEN_SECS: u64 = 20;
@@ -214,7 +214,7 @@ enum Slot {
         payload: Value,
         request_id: String,
         expires_at: i64,
-        handed_over: Option<chrono::DateTime<chrono::Utc>>,
+        handed_over: Option<SystemTime>,
     },
     /// Approved: the grant as the VTA described it and its token.
     Granted {
@@ -414,7 +414,7 @@ impl HcpClient {
             "type": type_uri,
             "issuer": self.did,
             "recipient": self.vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": crate::one_scan::rfc3339_secs(affinidi_time::now()),
             "payload": payload,
         });
         if let Some(thread) = thread {
@@ -1260,21 +1260,17 @@ impl HcpClient {
     /// Anything else is ignored. The client's own listener calls this; a host
     /// reading the inbox itself may too.
     pub async fn handle_inbound(self: &Arc<Self>, doc: Value) {
-        self.handle_inbound_at(doc, chrono::Utc::now()).await;
+        self.handle_inbound_at(doc, affinidi_time::now()).await;
     }
 
     /// [`handle_inbound`](Self::handle_inbound) as if read at `now`, for the
     /// freshness checks of a one-scan fetch and push.
     #[cfg(any(test, feature = "test-support"))]
-    pub async fn handle_inbound_as_of(
-        self: &Arc<Self>,
-        doc: Value,
-        now: chrono::DateTime<chrono::Utc>,
-    ) {
+    pub async fn handle_inbound_as_of(self: &Arc<Self>, doc: Value, now: SystemTime) {
         self.handle_inbound_at(doc, now).await;
     }
 
-    async fn handle_inbound_at(self: &Arc<Self>, doc: Value, now: chrono::DateTime<chrono::Utc>) {
+    async fn handle_inbound_at(self: &Arc<Self>, doc: Value, now: SystemTime) {
         self.prune_offers(now).await;
         match doc.get("type").and_then(Value::as_str) {
             Some(REVOKED) => self.on_revoked(doc).await,
@@ -1521,7 +1517,7 @@ fn refuses_the_token(code: &str) -> bool {
 /// (empty, because the response left it out, or malformed) counts as passed:
 /// an expiry check fails closed.
 fn instant_passed(at: &str) -> bool {
-    chrono::DateTime::parse_from_rfc3339(at).map_or(true, |t| t <= chrono::Utc::now())
+    affinidi_time::parse_rfc3339(at).map_or(true, |t| t <= affinidi_time::now())
 }
 
 /// Whether a grant's `expiresAt` has passed. It is required; `null` means
@@ -1539,8 +1535,12 @@ fn grant_expired(expires_at: Option<&Value>, persistent: bool) -> bool {
 /// Whether a token expiring at `expires_at` has less than [`RENEW_MARGIN`] left.
 /// An instant that does not parse counts as run out.
 fn runs_out_soon(expires_at: &str) -> bool {
-    chrono::DateTime::parse_from_rfc3339(expires_at)
-        .map_or(true, |t| t <= chrono::Utc::now() + RENEW_MARGIN)
+    // A margin past the clock's range reads as run out, failing closed.
+    affinidi_time::parse_rfc3339(expires_at).map_or(true, |t| {
+        affinidi_time::now()
+            .checked_add(RENEW_MARGIN)
+            .is_none_or(|soon| t <= soon)
+    })
 }
 
 mod fetch;

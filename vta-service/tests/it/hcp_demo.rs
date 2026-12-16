@@ -423,7 +423,7 @@ impl Demo {
                     default_category: "general_preferences".into(),
                 }],
                 set_by: keyring.clone(),
-                set_at: chrono::Utc::now(),
+                set_at: std::time::SystemTime::now(),
                 request: None,
             })
             .await
@@ -1065,7 +1065,7 @@ async fn hcp_demo_v0_end_to_end_over_tsp() {
     };
     let stores = &demo.state().hcp.stores;
     let mut hold = stores.hold(&key).await.unwrap().unwrap();
-    hold.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    hold.expires_at = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
     stores.put_hold(&hold).await.unwrap();
     demo.transcript
         .note("the hold's 300 seconds pass with no decision");

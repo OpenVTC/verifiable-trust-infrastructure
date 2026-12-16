@@ -9368,7 +9368,7 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
         "record": { "provenance": { "source": "person-input" } },
     });
     let cats = vec!["preferences".to_string()];
-    let until = fixtures::use_until(now, None);
+    let until = fixtures::use_until(std::time::SystemTime::from(now), None);
     let grant = json!({
         "grantId": fixtures::GRANT_ID,
         "subject": { "id": "urn:vti:hcp:subject:00" },
@@ -9667,7 +9667,15 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 validates::<hcp::entries::query::v0_1::Payload>,
             ),
             (
-                to_v(fixtures::query_response("ref-1", &cats, until, now).expect("query fixture")),
+                to_v(
+                    fixtures::query_response(
+                        "ref-1",
+                        &cats,
+                        until,
+                        std::time::SystemTime::from(now),
+                    )
+                    .expect("query fixture"),
+                ),
                 parses::<hcp::entries::query::v0_1::Response>,
             ),
         ),
@@ -9718,7 +9726,10 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 validates::<hcp::audit::read::v0_1::Payload>,
             ),
             (
-                to_v(fixtures::audit_response(&policy, now).expect("audit fixture")),
+                to_v(
+                    fixtures::audit_response(&policy, std::time::SystemTime::from(now))
+                        .expect("audit fixture"),
+                ),
                 parses::<hcp::audit::read::v0_1::Response>,
             ),
         ),
@@ -9730,7 +9741,10 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 validates::<hcp::disclosures::summary::v0_1::Payload>,
             ),
             (
-                to_v(fixtures::summary_response(&policy, now).expect("summary fixture")),
+                to_v(
+                    fixtures::summary_response(&policy, std::time::SystemTime::from(now))
+                        .expect("summary fixture"),
+                ),
                 parses::<hcp::disclosures::summary::v0_1::Response>,
             ),
         ),
@@ -9743,8 +9757,10 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
             (
                 {
-                    let mut v =
-                        to_v(fixtures::summary_response(&policy, now).expect("summary fixture"));
+                    let mut v = to_v(
+                        fixtures::summary_response(&policy, std::time::SystemTime::from(now))
+                            .expect("summary fixture"),
+                    );
                     v["clients"][0]["grants"][0] = json!({
                         "grantId": v["clients"][0]["grants"][0]["grantId"].clone(),
                         "status": "revoked",

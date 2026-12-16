@@ -35,9 +35,9 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 
 use crate::ctx::Vid;
 use crate::error::HcpError;
@@ -117,7 +117,8 @@ pub struct ContextSourcesRecord {
     /// The Management Client DID that set them.
     pub set_by: String,
     /// When.
-    pub set_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub set_at: SystemTime,
     /// The request document that set them, as received (with its proof).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<Value>,
@@ -360,7 +361,7 @@ pub enum Provenance {
 #[must_use]
 pub fn provenance(
     writer: Option<&str>,
-    written_at: Option<DateTime<Utc>>,
+    written_at: Option<SystemTime>,
     history: &[KeyPeriod],
     unstored: Option<&str>,
 ) -> Provenance {
@@ -368,7 +369,7 @@ pub fn provenance(
         return Provenance::ModelInferred;
     };
     let key = Vid::new(writer);
-    let sound = |at: DateTime<Utc>| !management_client::compromised_at(history, &key, at);
+    let sound = |at: SystemTime| !management_client::compromised_at(history, &key, at);
     let listed = written_at
         .is_some_and(|at| history.iter().any(|p| p.did == key && p.covers(at)) && sound(at));
     let in_effect = unstored == Some(writer) && written_at.is_none_or(sound);
@@ -601,7 +602,11 @@ mod tests {
     /// or before it was added, it is not.
     #[test]
     fn the_key_history_decides_who_wrote_for_the_person() {
-        let t = |h: u32| chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 12, 1, h, 0, 0).unwrap();
+        // 2026-12-01T00:00:00Z, plus `h` hours.
+        let t = |h: u32| {
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(1_796_083_200 + u64::from(h) * 3600)
+        };
         let mut phone = KeyPeriod::open(Vid::new("did:key:phone"), t(2), Vid::new("did:key:mc"));
         phone.until = Some(t(8));
         let laptop = KeyPeriod::open(Vid::new("did:key:mc"), t(1), Vid::new("did:key:mc"));

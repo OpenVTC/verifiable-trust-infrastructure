@@ -8,9 +8,9 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::time::{Duration, SystemTime};
 use trust_tasks_rs::{StandardCode, TrustTaskCode};
 use vta_audit::SharedAuditSink;
 use vti_common::error::AppError;
@@ -105,7 +105,7 @@ impl Harness {
         }
     }
 
-    pub(crate) fn ctx<'a>(&'a self, origin: &'a RequestOrigin, now: DateTime<Utc>) -> HcpCtx<'a> {
+    pub(crate) fn ctx<'a>(&'a self, origin: &'a RequestOrigin, now: SystemTime) -> HcpCtx<'a> {
         HcpCtx::new(
             &self.stores,
             &self.audit,
@@ -154,7 +154,7 @@ pub(crate) fn request_payload() -> grants_request::Payload {
 }
 
 /// Ask the stub for a grant on `thread`, as the agent.
-pub(crate) async fn issue(h: &Harness, thread: &str, now: DateTime<Utc>) -> IssuedGrant {
+pub(crate) async fn issue(h: &Harness, thread: &str, now: SystemTime) -> IssuedGrant {
     let origin = agent_origin(thread);
     let payload = request_payload();
     let out = StubHcp
@@ -189,7 +189,7 @@ async fn check_as(
     origin: &RequestOrigin,
     token: &AccessToken,
     demand: &Demand,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<crate::VerifiedGrant, Refused> {
     let ctx = h.ctx(origin, now);
     match verify_grant(&ctx, token, demand).await {
@@ -258,17 +258,17 @@ fn hcp_4_2_a_token_is_256_bits_and_its_debug_is_redacted() {
                 name: "a".into(),
                 operator: fixtures::operator(&HcpPolicy::default()).unwrap(),
                 notice_vid: Vid::new(AGENT),
-                registered_at: Utc::now(),
+                registered_at: crate::clock::now(),
             },
             "urn:x:s",
             &request_payload().access,
             &HcpPolicy::default(),
-            Utc::now(),
-            Utc::now(),
+            crate::clock::now(),
+            crate::clock::now(),
         )
         .unwrap(),
         token: t,
-        token_expires_at: Utc::now(),
+        token_expires_at: crate::clock::now(),
         election: None,
     };
     let shown = format!("{issued:?}");
@@ -280,7 +280,7 @@ fn hcp_4_2_a_token_is_256_bits_and_its_debug_is_redacted() {
 #[tokio::test]
 async fn hcp_6_2_2_an_unknown_token_is_invalid_token() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let Refused { err, row: err_row } = check_as(
         &h,
         &agent_origin("t"),
@@ -301,7 +301,7 @@ async fn hcp_6_2_2_an_unknown_token_is_invalid_token() {
 #[tokio::test]
 async fn hcp_6_2_2_a_revoked_grants_tokens_are_invalid_token() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-rev", now).await;
     let grant_id = issued.grant.grant_id.to_string();
     let origin = agent_origin("t-rev");
@@ -351,9 +351,9 @@ async fn hcp_6_2_2_a_revoked_grants_tokens_are_invalid_token() {
 #[tokio::test]
 async fn hcp_6_1_3_an_expired_grants_token_is_invalid_token() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-exp", now).await;
-    let later = issued.token_expires_at + Duration::seconds(1);
+    let later = issued.token_expires_at + Duration::from_secs(1);
     let Refused { err, row: err_row } = check_as(
         &h,
         &agent_origin("t-exp"),
@@ -374,7 +374,7 @@ async fn hcp_6_1_3_an_expired_grants_token_is_invalid_token() {
 #[tokio::test]
 async fn hcp_5_5_outside_the_grant_is_permission_denied_with_one_message() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-scope", now).await;
     let origin = agent_origin("t-scope");
 
@@ -427,7 +427,7 @@ async fn hcp_5_5_outside_the_grant_is_permission_denied_with_one_message() {
 #[tokio::test]
 async fn hcp_question_49_a_wrong_vid_token_is_permission_denied_and_a_security_alert() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-vid", now).await;
 
     for origin in [
@@ -478,7 +478,7 @@ async fn hcp_question_49_a_wrong_vid_token_is_permission_denied_and_a_security_a
 #[tokio::test]
 async fn hcp_question_53_a_token_without_a_proof_is_refused() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-proof", now).await;
     let unsigned = RequestOrigin::new(
         Vid::new(AGENT),
@@ -504,22 +504,24 @@ async fn hcp_question_53_a_token_without_a_proof_is_refused() {
 #[tokio::test]
 async fn hcp_decision_21_token_expires_at_equals_the_grants_expires_at() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-life", now).await;
-    let expires = chrono::DateTime::<chrono::Utc>::from(
-        (issued.grant.expires_at.clone().expect("temporary")).system_time(),
-    );
+    let expires = issued
+        .grant
+        .expires_at
+        .clone()
+        .expect("temporary")
+        .system_time();
     assert_eq!(issued.token_expires_at, expires);
     assert_eq!(
-        expires - chrono::DateTime::<chrono::Utc>::from(issued.grant.issued_at.0.system_time()),
-        Duration::hours(4)
+        expires
+            .duration_since(issued.grant.issued_at.0.system_time())
+            .unwrap(),
+        Duration::from_hours(4)
     );
     let token = issued.token.expose().to_owned();
     let response = issued.into_response().unwrap();
-    assert_eq!(
-        chrono::DateTime::<chrono::Utc>::from(response.token_expires_at.0.system_time()),
-        expires
-    );
+    assert_eq!(response.token_expires_at.0.system_time(), expires);
     assert_eq!(response.access_token.as_str(), token);
     // The stored grant keeps no token.
     let rows = h.stores.grants().await.unwrap();
@@ -529,9 +531,9 @@ async fn hcp_decision_21_token_expires_at_equals_the_grants_expires_at() {
 #[tokio::test]
 async fn hcp_5_2_a_resubmissions_second_token_works_and_both_die_on_revoke() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let first = issue(&h, "t-two", now).await;
-    let second = issue(&h, "t-two", now + Duration::minutes(10)).await;
+    let second = issue(&h, "t-two", now + Duration::from_mins(10)).await;
     assert_eq!(first.grant.grant_id, second.grant.grant_id, "same grantId");
     assert_ne!(first.token.hash(), second.token.hash(), "a new token");
     let issued_rows = h
@@ -543,7 +545,7 @@ async fn hcp_5_2_a_resubmissions_second_token_works_and_both_die_on_revoke() {
     assert_eq!(issued_rows, 1, "no second grant.issued");
 
     let origin = agent_origin("t-two");
-    let at = now + Duration::minutes(11);
+    let at = now + Duration::from_mins(11);
     for t in [&first.token, &second.token] {
         assert!(
             check_as(&h, &origin, t, &read_preferences(), at)
@@ -600,7 +602,7 @@ async fn vti_aud_003_a_grant_is_not_issued_when_its_audit_row_cannot_be_written(
     let payload = request_payload();
     let err = StubHcp
         .request_grant(
-            &h.ctx(&origin, Utc::now()),
+            &h.ctx(&origin, crate::clock::now()),
             GrantRequest {
                 payload: &payload,
                 payload_digest: "d",
@@ -621,14 +623,14 @@ async fn vti_aud_003_a_grant_is_not_issued_when_its_audit_row_cannot_be_written(
 #[tokio::test]
 async fn hcp_6_2_1_a_revoke_is_never_refused_for_want_of_an_audit_row() {
     let mut h = Harness::new();
-    let issued = issue(&h, "t-dead-revoke", Utc::now()).await;
+    let issued = issue(&h, "t-dead-revoke", crate::clock::now()).await;
     h.audit = Arc::new(DeadSink);
     let admin = admin_origin();
     let by = ManagementAuthority::from_enrolled_admin(&admin, &Vid::new(ADMIN)).unwrap();
     let revoke: grants_revoke::Payload =
         serde_json::from_value(json!({ "grantId": issued.grant.grant_id.to_string() })).unwrap();
     let out = StubHcp
-        .revoke_grant(&h.ctx(&admin, Utc::now()), &by, &revoke)
+        .revoke_grant(&h.ctx(&admin, crate::clock::now()), &by, &revoke)
         .await
         .unwrap();
     assert!(out.revoked_now);
@@ -664,7 +666,7 @@ async fn hcp_grants_revoke_an_unknown_grant_or_a_token_is_permission_denied() {
     ] {
         let p: grants_revoke::Payload = serde_json::from_value(body).unwrap();
         let err = StubHcp
-            .revoke_grant(&h.ctx(&admin, Utc::now()), &by, &p)
+            .revoke_grant(&h.ctx(&admin, crate::clock::now()), &by, &p)
             .await
             .unwrap_err();
         assert!(matches!(err, HcpError::NotPermitted(_)));
@@ -771,7 +773,7 @@ fn assert_valid<R: serde::Serialize + trust_tasks_rs::Payload>(value: &R) {
 #[tokio::test]
 async fn stub_fixtures_validate_against_their_pinned_schemas() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-fix", now).await;
     let origin = agent_origin("t-fix");
     let ctx = h.ctx(&origin, now);
@@ -843,7 +845,7 @@ fn hcp_8_1_every_event_is_an_hcp_dotted_action() {
 #[tokio::test]
 async fn hcp_7_the_index_is_rebuilt_from_the_chain() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-idx", now).await;
     let _ = check_as(
         &h,
@@ -883,7 +885,7 @@ async fn hcp_7_the_index_is_rebuilt_from_the_chain() {
 #[tokio::test]
 async fn hcp_question_49_a_dead_token_from_another_vid_is_permission_denied_too() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let other = RequestOrigin::new(
         Vid::new(OTHER),
         Some(Vid::new(OTHER)),
@@ -894,7 +896,7 @@ async fn hcp_question_49_a_dead_token_from_another_vid_is_permission_denied_too(
 
     // Expired: from another VID, permissionDenied; from the owner, invalidToken.
     let expiring = issue(&h, "t-dead-exp", now).await;
-    let later = expiring.token_expires_at + Duration::seconds(1);
+    let later = expiring.token_expires_at + Duration::from_secs(1);
     let Refused { err, .. } = check_as(&h, &other, &expiring.token, &read_preferences(), later)
         .await
         .unwrap_err();

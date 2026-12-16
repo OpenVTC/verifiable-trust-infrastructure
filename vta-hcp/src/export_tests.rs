@@ -3,8 +3,8 @@
 
 #![allow(deprecated)] // the superseded versions are still served and still tested.
 
-use chrono::Utc;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use crate::VtaHcp;
 use crate::ctx::{ManagementAuthority, RequestOrigin, Transport, Vid};
@@ -42,7 +42,7 @@ fn exported_rows(h_index: &[crate::events::IndexRow]) -> Vec<&crate::events::Ind
 }
 
 /// A person with two entries, one revised and one withdrawn, and a directive.
-async fn seeded(h: &Harness, now: chrono::DateTime<Utc>) -> (String, String) {
+async fn seeded(h: &Harness, now: SystemTime) -> (String, String) {
     let kept = person_creates(h, "Prefers a window seat", &["preferences"], now).await;
     let gone = person_creates(h, "Allergic to peanuts", &["health_context"], now).await;
     let origin = admin_origin();
@@ -79,7 +79,7 @@ async fn seeded(h: &Harness, now: chrono::DateTime<Utc>) -> (String, String) {
 #[tokio::test]
 async fn hcp_5_4_1_the_export_holds_every_entry_in_every_state_with_its_id() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (kept, gone) = seeded(&h, now).await;
     let origin = admin_origin();
     let r = VtaHcp
@@ -120,7 +120,7 @@ async fn hcp_5_4_1_the_export_holds_every_entry_in_every_state_with_its_id() {
 #[tokio::test]
 async fn hcp_5_4_1_exclude_deleted_versions_and_audit_are_honoured() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (kept, _) = seeded(&h, now).await;
     let origin = admin_origin();
     let r = VtaHcp
@@ -167,7 +167,7 @@ async fn hcp_5_4_1_exclude_deleted_versions_and_audit_are_honoured() {
 #[tokio::test]
 async fn hcp_5_4_1_versions_asked_for_and_none_is_an_empty_array() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let origin = admin_origin();
     let r = VtaHcp
         .export(
@@ -187,7 +187,7 @@ async fn hcp_5_4_1_versions_asked_for_and_none_is_an_empty_array() {
 #[tokio::test]
 async fn hcp_6_1_9_a_context_clients_token_never_exports() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let origin = admin_origin();
     // A DID-proven Management Client presenting a token that is not a
     // management token: the spine refuses it first; the provider refuses too.
@@ -215,7 +215,7 @@ async fn hcp_6_1_9_a_context_clients_token_never_exports() {
 #[tokio::test]
 async fn export_size_a_too_large_export_is_refused_whole_and_records_nothing() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     let origin = admin_origin();
     let err = export_within(&h.ctx(&origin, now), &by(&origin), &body(json!({})), 256)
@@ -233,7 +233,7 @@ async fn export_size_a_too_large_export_is_refused_whole_and_records_nothing() {
 #[tokio::test]
 async fn hcp_5_4_1_an_export_carries_no_token_or_token_hash() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     let grant = crate::tests::issue(&h, "t-export", now).await;
     disclose(&h, &grant, "seat", now).await;

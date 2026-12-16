@@ -476,10 +476,10 @@ fn hidden(entry: &EntryRecord) -> bool {
     matches!(entry.author, EntryAuthorRecord::Memory { .. })
 }
 
-fn parse_at(s: &str) -> Option<DateTime<Utc>> {
+fn parse_at(s: &str) -> Option<std::time::SystemTime> {
     DateTime::parse_from_rfc3339(s)
         .ok()
-        .map(|t| t.with_timezone(&Utc))
+        .map(std::time::SystemTime::from)
 }
 
 /// Who wrote a `vta/memory` write into a source, as the caller judged it from
@@ -897,7 +897,7 @@ impl OneStore {
         {
             return Err(AppStateError::PermissionDenied(CREDENTIAL_ITEM.into()));
         }
-        let now = Utc::now();
+        let now = std::time::SystemTime::now();
         let mut batch = Batch::new();
         let text = Value::String(value.to_owned());
         let out = app_state::stage_put_one(
@@ -1745,7 +1745,7 @@ impl OneStore {
                         .as_deref()
                         .and_then(parse_at)
                         .or(written)
-                        .unwrap_or_else(Utc::now);
+                        .unwrap_or_else(std::time::SystemTime::now);
                     let write = memory_write(&[category.to_owned()], text, person, subject_id)?;
                     let mut entry = EntryRecord::new(EntryId::mint(), write, author, created);
                     // Provenance is judged at this version's write time.
@@ -2250,7 +2250,7 @@ mod tests {
                     default_category: "general_preferences".into(),
                 }],
                 set_by: PERSON.into(),
-                set_at: Utc::now(),
+                set_at: std::time::SystemTime::now(),
                 request: None,
             })
             .await
@@ -2273,7 +2273,7 @@ mod tests {
             EntryAuthorRecord::Person {
                 admin: Vid::new(PERSON),
             },
-            Utc::now(),
+            std::time::SystemTime::now(),
         )
     }
 
@@ -2291,7 +2291,7 @@ mod tests {
                 client: Vid::new(client),
                 grant_id: vta_hcp::model::GrantId::mint(),
             },
-            Utc::now(),
+            std::time::SystemTime::now(),
         )
     }
 
@@ -2337,7 +2337,7 @@ mod tests {
                     default_category: "general_preferences".into(),
                 }],
                 set_by: PERSON.into(),
-                set_at: Utc::now(),
+                set_at: std::time::SystemTime::now(),
                 request: None,
             })
             .await
@@ -2407,7 +2407,7 @@ mod tests {
             EntryAuthorRecord::Person {
                 admin: Vid::new(PERSON),
             },
-            Utc::now(),
+            std::time::SystemTime::now(),
         );
         assert!(stores.revise_entry(&read, &next).await.unwrap());
         assert_eq!(one.live_count("general", AGENT).await.unwrap(), 3);
@@ -2769,7 +2769,7 @@ mod tests {
         let next = read.record.next_version(
             memory_write(&["preferences".into()], "Aisle", true, "urn:x:s").unwrap(),
             rec.author.clone(),
-            Utc::now(),
+            std::time::SystemTime::now(),
         );
         assert!(stores.revise_entry(&read, &next).await.unwrap());
         assert!(!stores.revise_entry(&read, &next).await.unwrap(), "stale");
@@ -2942,7 +2942,7 @@ mod tests {
             .put_context_sources(&ContextSourcesRecord {
                 sources: vec![],
                 set_by: PERSON.into(),
-                set_at: Utc::now(),
+                set_at: std::time::SystemTime::now(),
                 request: None,
             })
             .await
@@ -3196,7 +3196,7 @@ mod tests {
         let v2 = read.record.next_version(
             memory_write(&["preferences".into()], "Aisle", true, "urn:x:s").unwrap(),
             active.author.clone(),
-            Utc::now(),
+            std::time::SystemTime::now(),
         );
         assert!(legacy.revise_entry(&read, &v2).await.unwrap());
         let mut gone = person_entry("preferences", "Withdrawn");
@@ -3303,7 +3303,7 @@ mod tests {
                             memory_write(&["preferences".into()], "revised", true, "urn:x:s")
                                 .unwrap(),
                             r.record.author.clone(),
-                            Utc::now(),
+                            std::time::SystemTime::now(),
                         );
                         out.push(stores.revise_entry(r, &next).await.unwrap());
                     }
@@ -3460,7 +3460,7 @@ mod tests {
         let next = read.record.next_version(
             entry_with(&cred2, "urn:x:s", true).write,
             rec.author.clone(),
-            now,
+            std::time::SystemTime::from(now),
         );
         assert!(stores.revise_entry(&read, &next).await.unwrap());
         let got = stores.entry(&rec.id).await.unwrap().unwrap();
@@ -3517,9 +3517,11 @@ mod tests {
         let (rec, _) = vc_entry("Member").await;
         assert!(stores.insert_entry(&rec).await.unwrap());
         let read = stores.entry_for_update(&rec.id).await.unwrap().unwrap();
-        let next = read
-            .record
-            .next_version(unverified.write.clone(), rec.author.clone(), now);
+        let next = read.record.next_version(
+            unverified.write.clone(),
+            rec.author.clone(),
+            std::time::SystemTime::from(now),
+        );
         assert!(matches!(
             stores.revise_entry(&read, &next).await,
             Err(HcpError::Internal(_))
@@ -3693,7 +3695,7 @@ mod tests {
         assert!(stores.insert_entry(&rec).await.unwrap());
         let got = stores.entry(&rec.id).await.unwrap().unwrap();
         let w = serde_json::to_value(&got.write).unwrap();
-        let interval = chrono::Duration::hours(1);
+        let interval = std::time::Duration::from_secs(3600);
         for (revoked, disclosed) in [(None, true), (Some(7), false)] {
             let cache = std::sync::Arc::new(vc_evidence::StatusCache::new());
             let sources = vc_evidence::CredentialSources::new(
@@ -3705,11 +3707,22 @@ mod tests {
             )
             .with_cache(cache.clone());
             let stored = vc_evidence::content_credential(&w).unwrap();
-            vc_evidence::credential_state(stored, &issuer_did(), &sources, None, now)
-                .await
-                .unwrap();
+            vc_evidence::credential_state(
+                stored,
+                &issuer_did(),
+                &sources,
+                None,
+                std::time::SystemTime::from(now),
+            )
+            .await
+            .unwrap();
             assert_eq!(
-                vc_evidence::status_established(&w, Some(&cache), interval, now),
+                vc_evidence::status_established(
+                    &w,
+                    Some(&cache),
+                    interval,
+                    std::time::SystemTime::from(now)
+                ),
                 disclosed
             );
         }
@@ -3848,7 +3861,7 @@ pub(crate) mod vc_fixtures {
             std::sync::Arc::new(vti_common::auth::TrustTaskVmResolver::default()),
             None,
         );
-        vc_evidence::verify_credential(cred, Some(&sources), Utc::now())
+        vc_evidence::verify_credential(cred, Some(&sources), std::time::SystemTime::now())
             .await
             .is_ok()
     }
@@ -3887,7 +3900,7 @@ pub(crate) mod vc_fixtures {
                 client: Vid::new(&issuer),
                 grant_id: GrantId::new("urn:uuid:00000000-0000-4000-8000-000000000001".to_owned()),
             },
-            Utc::now(),
+            std::time::SystemTime::now(),
         )
     }
 

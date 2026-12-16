@@ -7,8 +7,8 @@
 
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 use trust_tasks_rs::StandardCode;
 
 use crate::check::{Demand, verify_grant};
@@ -69,7 +69,7 @@ async fn person_creates(
     h: &Harness,
     origin: &RequestOrigin,
     body: Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<entries_create::Response, HcpError> {
     let by = ManagementAuthority::from_enrolled_admin(origin, &Vid::new(ADMIN)).unwrap();
     VtaHcp
@@ -77,7 +77,7 @@ async fn person_creates(
         .await
 }
 
-async fn create(h: &Harness, value: &str, categories: &[&str], now: DateTime<Utc>) -> Value {
+async fn create(h: &Harness, value: &str, categories: &[&str], now: SystemTime) -> Value {
     let r = person_creates(h, &admin_doc(), write(value, categories), now)
         .await
         .unwrap();
@@ -99,7 +99,7 @@ async fn query(
     issued: &IssuedGrant,
     text: &str,
     max: Option<u64>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, HcpError> {
     let origin = agent_origin(thread);
     let ctx = h.ctx(&origin, now);
@@ -148,7 +148,7 @@ async fn assert_create_refused(h: &Harness, err: &HcpError, code: StandardCode, 
 #[tokio::test]
 async fn hcp_5_2_3_a_person_declared_entry_appears_in_the_next_query() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let created = create(&h, "Prefers a window seat", &["preferences"], now).await;
     // The Management Client gets the whole entry (HCP 5.2.3).
     let entry = &created["entry"];
@@ -194,11 +194,7 @@ async fn hcp_5_2_3_a_person_declared_entry_appears_in_the_next_query() {
         ev.use_until,
         Some(use_until(
             now,
-            issued
-                .grant
-                .expires_at
-                .as_ref()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
+            issued.grant.expires_at.as_ref().map(|t| t.system_time())
         ))
     );
     assert_eq!(ev.retrieval_id.as_deref(), r["retrievalId"].as_str());
@@ -210,7 +206,7 @@ async fn hcp_15_1_a_model_inferred_create_is_refused_malformed_request() {
     let h = Harness::new();
     let mut body = write("Prefers a window table", &["preferences"]);
     body["assertion"] = json!({ "declarationType": "model-inferred", "confidence": "medium" });
-    let err = person_creates(&h, &admin_doc(), body, Utc::now())
+    let err = person_creates(&h, &admin_doc(), body, crate::clock::now())
         .await
         .unwrap_err();
     assert!(matches!(err, HcpError::Malformed(m) if m == MODEL_INFERRED_REFUSED));
@@ -244,7 +240,7 @@ async fn hcp_5_2_3_a_write_breaking_a_create_rule_is_malformed_request() {
     for (assertion, why) in cases {
         let mut body = write("x", &["preferences"]);
         body["assertion"] = assertion;
-        let err = person_creates(&h, &admin_doc(), body, Utc::now())
+        let err = person_creates(&h, &admin_doc(), body, crate::clock::now())
             .await
             .unwrap_err();
         assert!(
@@ -259,7 +255,7 @@ async fn hcp_5_2_3_a_write_breaking_a_create_rule_is_malformed_request() {
 #[tokio::test]
 async fn hcp_5_2_3_a_client_writes_under_its_grant_and_gets_a_disclosure() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-w", now).await;
     let origin = agent_origin("t-w");
     let ctx = h.ctx(&origin, now);
@@ -296,7 +292,7 @@ async fn hcp_5_2_3_a_client_writes_under_its_grant_and_gets_a_disclosure() {
 #[tokio::test]
 async fn hcp_5_2_3_a_client_write_about_another_subject_is_permission_denied() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-s", now).await;
     let origin = agent_origin("t-s");
     let ctx = h.ctx(&origin, now);
@@ -323,7 +319,7 @@ async fn hcp_5_2_3_a_client_write_about_another_subject_is_permission_denied() {
 #[tokio::test]
 async fn hcp_9_6_a_redelivered_create_gets_the_original_answer_and_no_second_event() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let origin = admin_doc();
     let first = person_creates(&h, &origin, write("Vegetarian", &["preferences"]), now)
         .await
@@ -332,7 +328,7 @@ async fn hcp_9_6_a_redelivered_create_gets_the_original_answer_and_no_second_eve
         &h,
         &origin,
         write("Vegetarian", &["preferences"]),
-        now + Duration::seconds(30),
+        now + Duration::from_secs(30),
     )
     .await
     .unwrap();
@@ -376,7 +372,7 @@ async fn person_id() -> String {
 #[tokio::test]
 async fn hcp_3_4_the_persons_create_is_stored_under_the_persons_own_id() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let person = person_id().await;
 
     let mut junk = write("Vegetarian", &["preferences"]);
@@ -436,7 +432,7 @@ async fn hcp_3_4_the_persons_create_is_stored_under_the_persons_own_id() {
 #[tokio::test]
 async fn hcp_3_4_the_persons_id_is_no_clients_and_a_client_is_still_checked() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let person = person_id().await;
     let issued = issue(&h, "t-p", now).await;
     assert_ne!(person, issued.grant.subject.id.as_str());
@@ -505,7 +501,7 @@ async fn hcp_3_4_the_persons_id_is_no_clients_and_a_client_is_still_checked() {
 #[tokio::test]
 async fn hcp_5_2_3_the_answered_entry_is_the_providers_json_whole() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let origin = admin_doc();
     let r = person_creates(&h, &origin, write("Vegetarian", &["preferences"]), now)
         .await
@@ -520,7 +516,7 @@ async fn hcp_5_2_3_the_answered_entry_is_the_providers_json_whole() {
 #[tokio::test]
 async fn vti_aud_003_a_create_or_query_is_refused_when_its_audit_row_cannot_be_written() {
     let mut h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-dead", now).await;
     create(&h, "Prefers a window seat", &["preferences"], now).await;
     h.audit = Arc::new(DeadSink);
@@ -548,7 +544,7 @@ async fn vti_aud_003_a_create_or_query_is_refused_when_its_audit_row_cannot_be_w
 #[tokio::test]
 async fn hcp_7_2_a_query_returns_at_most_the_lesser_of_max_entries_and_20_never_padded() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let issued = issue(&h, "t-cap", now).await;
     let r = query(&h, "t-cap", &issued, "seat", Some(10), now)
         .await
@@ -579,23 +575,23 @@ async fn hcp_7_2_a_query_returns_at_most_the_lesser_of_max_entries_and_20_never_
 #[tokio::test]
 async fn hcp_7_3_lexical_relevance_orders_with_recency_breaking_ties_and_never_filters() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     create(&h, "Window seat on long flights", &["preferences"], t0).await;
     create(
         &h,
         "Vegetarian meals",
         &["preferences"],
-        t0 + Duration::seconds(1),
+        t0 + Duration::from_secs(1),
     )
     .await;
     create(
         &h,
         "Aisle seating on a short flight",
         &["preferences"],
-        t0 + Duration::seconds(2),
+        t0 + Duration::from_secs(2),
     )
     .await;
-    let now = t0 + Duration::seconds(3);
+    let now = t0 + Duration::from_secs(3);
     let issued = issue(&h, "t-rel", now).await;
     let r = query(&h, "t-rel", &issued, "a seat on a flight", None, now)
         .await
@@ -619,7 +615,7 @@ async fn hcp_7_3_lexical_relevance_orders_with_recency_breaking_ties_and_never_f
 #[tokio::test]
 async fn hcp_5_2_1_a_query_reads_only_the_grants_categories_and_purpose() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     create(&h, "Peanut allergy", &["health_context"], now).await;
     let mut limited = write("Only for personalisation", &["preferences"]);
     limited["assertion"]["permittedPurposes"] =
@@ -643,7 +639,7 @@ async fn hcp_5_2_1_a_query_reads_only_the_grants_categories_and_purpose() {
 #[tokio::test]
 async fn hcp_7_4_a_ref_differs_per_grant_and_is_stable_within_one() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     create(&h, "Window seat", &["preferences"], now).await;
     let a = issue(&h, "t-a", now).await;
     let b = issue(&h, "t-b", now).await;
@@ -658,28 +654,20 @@ async fn hcp_7_4_a_ref_differs_per_grant_and_is_stable_within_one() {
 #[tokio::test]
 async fn hcp_7_6_use_until_is_at_most_an_hour_and_never_past_the_grant() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     create(&h, "Window seat", &["preferences"], now).await;
     let issued = issue(&h, "t-u", now).await;
-    let expires = chrono::DateTime::<chrono::Utc>::from(
-        (issued.grant.expires_at.clone().unwrap()).system_time(),
-    );
+    let expires = issued.grant.expires_at.clone().unwrap().system_time();
 
     let r = query(&h, "t-u", &issued, "seat", None, now).await.unwrap();
-    let got: DateTime<Utc> = r["entries"][0]["useUntil"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!(got <= now + Duration::hours(1));
-    assert!(got > now + Duration::minutes(59));
+    let got: SystemTime =
+        crate::clock::parse(r["entries"][0]["useUntil"].as_str().unwrap()).unwrap();
+    assert!(got <= now + Duration::from_hours(1));
+    assert!(got > now + Duration::from_mins(59));
 
-    let late = expires - Duration::minutes(10);
+    let late = expires - Duration::from_mins(10);
     let r = query(&h, "t-u", &issued, "seat", None, late).await.unwrap();
-    let got: DateTime<Utc> = r["entries"][0]["useUntil"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+    let got: SystemTime =
+        crate::clock::parse(r["entries"][0]["useUntil"].as_str().unwrap()).unwrap();
     assert_eq!(got, expires, "never past the grant's expiresAt");
 }

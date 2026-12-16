@@ -32,8 +32,8 @@
 use std::fmt;
 use std::num::NonZeroU64;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 use crate::ctx::Vid;
 use crate::wire::{directives_set, entries_create, grants_request, rules_set};
@@ -133,7 +133,8 @@ pub struct ConsentEvidence {
     /// biometric or passcode gate on the decision).
     pub acr: Option<String>,
     /// When the decision was accepted.
-    pub decided_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub decided_at: SystemTime,
 }
 
 /// A grant as the VTA keeps it, in `hcp_grants` under `grant:<grantId>`.
@@ -158,7 +159,8 @@ pub struct GrantRecord {
     /// When the first response for the grant was sent; a resubmission is
     /// answered with a new token for the same grant until an hour after it.
     /// For a grant issued by an election, when the election issued it.
-    pub first_response_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub first_response_at: SystemTime,
     /// The person's election, for a grant whose request asked for
     /// persistence; `None` for one that did not ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,11 +176,8 @@ impl GrantRecord {
 
     /// The grant's `expiresAt`, or `None` for a persistent grant.
     #[must_use]
-    pub fn expires_at(&self) -> Option<DateTime<Utc>> {
-        self.grant
-            .expires_at
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
+    pub fn expires_at(&self) -> Option<SystemTime> {
+        self.grant.expires_at.as_ref().map(|t| t.system_time())
     }
 
     /// The grant as the wire carries it: the grant as issued, naming the
@@ -217,7 +216,8 @@ pub struct ClientRegistration {
     /// `issuer` VID in V0.
     pub notice_vid: Vid,
     /// When the person approved.
-    pub registered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub registered_at: SystemTime,
 }
 
 /// One live token, in `hcp_tokens` under `token:<sha256 hex>`. The key is the
@@ -228,7 +228,8 @@ pub struct TokenRecord {
     /// The grant the token was minted under.
     pub grant_id: GrantId,
     /// When it was minted. It expires with its grant (hcp.md §11 decision 21).
-    pub minted_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub minted_at: SystemTime,
 }
 
 /// One live Management Client token, in `hcp_tokens` under
@@ -245,10 +246,12 @@ pub struct ManagementTokenRecord {
     /// it.
     pub management_client: Vid,
     /// When it was minted.
-    pub minted_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub minted_at: SystemTime,
     /// When it stops being honoured
     /// ([`crate::policy::MANAGEMENT_TOKEN_LIFETIME`] after minting).
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
 }
 
 /// A revoked grant, in `hcp_tombstones` under `tomb:<grantId>`. Written before
@@ -259,7 +262,8 @@ pub struct Tombstone {
     /// The grant.
     pub grant_id: GrantId,
     /// When it was revoked.
-    pub revoked_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub revoked_at: SystemTime,
     /// Who revoked it: the Management Client's admin DID in V0.
     pub revoked_by: Vid,
 }
@@ -332,9 +336,11 @@ pub struct HoldRecord {
     /// The held request's payload, to issue the grant from on approval.
     pub payload: grants_request::Payload,
     /// When it was first received.
-    pub received_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub received_at: SystemTime,
     /// When it times out undecided.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
     /// Where it stands.
     pub state: HoldState,
     /// For a request that asked for persistence, the instant until which the
@@ -342,7 +348,8 @@ pub struct HoldRecord {
     /// rule 7): fixed when the request is put to the person, after the latest
     /// approval. `None` for a request that did not ask.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub elect_by: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub elect_by: Option<SystemTime>,
 }
 
 impl HoldRecord {
@@ -376,7 +383,8 @@ pub struct FetchedRequest {
     /// The Management Client that asked for the fetch.
     pub asked_by: Vid,
     /// When the provider held it.
-    pub fetched_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub fetched_at: SystemTime,
     /// How the grant's push stands.
     pub delivery: FetchedDelivery,
 }
@@ -388,7 +396,7 @@ impl FetchedRequest {
         key: HoldKey,
         request_type: impl Into<String>,
         asked_by: Vid,
-        fetched_at: DateTime<Utc>,
+        fetched_at: SystemTime,
     ) -> Self {
         Self {
             key,
@@ -436,7 +444,8 @@ pub enum FetchedDelivery {
         grant_id: GrantId,
         /// When the first attempt was queued: the hour of retries runs from
         /// here.
-        first_at: DateTime<Utc>,
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        first_at: SystemTime,
     },
     /// The site acknowledged the grant.
     Acknowledged {
@@ -445,7 +454,8 @@ pub enum FetchedDelivery {
         /// The grant acknowledged.
         grant_id: GrantId,
         /// When.
-        at: DateTime<Utc>,
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        at: SystemTime,
     },
     /// The site refused the push for good (`hcp/grants/issued:unknownRequest`
     /// or another non-retryable error): no further attempt.
@@ -453,7 +463,8 @@ pub enum FetchedDelivery {
         /// The push's `threadId`.
         thread: String,
         /// When.
-        at: DateTime<Utc>,
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        at: SystemTime,
     },
     /// Nothing more will be pushed: the request was declined, its hold
     /// expired, or the hour after approval passed.
@@ -616,7 +627,8 @@ pub struct ConfirmationRecord {
     /// sees it (HCP 3.4), never the admin DID.
     pub confirmed_by: String,
     /// When.
-    pub confirmed_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub confirmed_at: SystemTime,
     /// The Management Client key that confirmed (question 82): a
     /// confirmation settles a write withheld by a compromise mark only where
     /// this key was not itself compromised then. `None` on a record made
@@ -645,11 +657,13 @@ pub struct EntryRecord {
     /// Who wrote this version.
     pub author: EntryAuthorRecord,
     /// When the entry was created (version 1).
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     /// When this version was recorded; `None` for version 1, recorded at
     /// [`created_at`](Self::created_at).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_recorded_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub version_recorded_at: Option<SystemTime>,
     /// The entry's status (HCP 5.2.5).
     #[serde(default)]
     pub status: EntryStatus,
@@ -675,7 +689,7 @@ impl EntryRecord {
         id: EntryId,
         mut write: entries_create::Payload,
         author: EntryAuthorRecord,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Self {
         write.access_token = None;
         Self {
@@ -701,7 +715,7 @@ impl EntryRecord {
         &self,
         write: entries_create::Payload,
         author: EntryAuthorRecord,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Self {
         Self {
             id: self.id.clone(),
@@ -745,7 +759,7 @@ impl EntryRecord {
 
     /// When this version was recorded.
     #[must_use]
-    pub fn recorded_at(&self) -> DateTime<Utc> {
+    pub fn recorded_at(&self) -> SystemTime {
         self.version_recorded_at.unwrap_or(self.created_at)
     }
 
@@ -793,12 +807,14 @@ pub enum NoticeState {
     /// The client acknowledged it (the empty `#response`), from any attempt.
     Delivered {
         /// When.
-        at: DateTime<Utc>,
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        at: SystemTime,
     },
     /// A non-retryable error, or 24 hours without an acknowledgement.
     Abandoned {
         /// When.
-        at: DateTime<Utc>,
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        at: SystemTime,
     },
 }
 
@@ -816,9 +832,11 @@ pub struct NoticeRecord {
     /// The VID it is told at (its registration's).
     pub notice_vid: Vid,
     /// When the grant was revoked (the notice's `revokedAt`).
-    pub revoked_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub revoked_at: SystemTime,
     /// When the first attempt went out; nothing is sent 24 hours after it.
-    pub first_attempt_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub first_attempt_at: SystemTime,
     /// Where it stands.
     pub state: NoticeState,
     /// How its delivery has gone so far, for `hcp/disclosures/summary` 0.2's
@@ -841,7 +859,8 @@ pub struct NoticeDelivery {
     pub attempts: u32,
     /// When the latest attempt was signed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_attempt_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub last_attempt_at: Option<SystemTime>,
     /// What the push engine learnt of the latest attempt once it settled;
     /// `None` while it has not.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -920,7 +939,8 @@ pub struct ManagementClientRecord {
     /// The issuer of the last change.
     pub changed_by: Vid,
     /// When.
-    pub changed_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub changed_at: SystemTime,
     /// The signed request behind the last change, kept as the record of who
     /// changed the list (the task's retention). It carries no token.
     pub request: serde_json::Value,
@@ -942,14 +962,17 @@ pub struct PendingRemovalRecord {
     /// it falls due.
     pub requested_by: Vid,
     /// When the provider received the request.
-    pub requested_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub requested_at: SystemTime,
     /// `requested_at` plus the removal delay.
-    pub effective_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub effective_at: SystemTime,
     /// Whether it marks the key compromised when it takes effect.
     pub compromised: bool,
     /// From when, where given; absent, from the period's `from`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compromised_since: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub compromised_since: Option<SystemTime>,
     /// When the sweep first held it because `[hcp] management_client` named
     /// the Management Client (no pending removal takes effect then); `None`
     /// while it runs. Once the configuration no longer names one, the sweep
@@ -957,7 +980,8 @@ pub struct PendingRemovalRecord {
     /// this. Absent from rows stored before it existed, which read as not
     /// held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub held_since: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub held_since: Option<SystemTime>,
 }
 
 /// The delivery of one `hcp/management-client/removal-notice` to one
@@ -978,9 +1002,11 @@ pub struct RemovalNoticeDelivery {
     /// The key told.
     pub recipient: Vid,
     /// When the first attempt was signed.
-    pub first_attempt_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub first_attempt_at: SystemTime,
     /// No attempt is made at or after it (24 hours after the first).
-    pub gives_up_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub gives_up_at: SystemTime,
     /// Where it stands.
     pub state: RemovalNoticeState,
     /// The notice's payload, the same on every attempt, so an attempt that
@@ -998,8 +1024,8 @@ impl RemovalNoticeDelivery {
         notice_id: String,
         thread_id: String,
         recipient: Vid,
-        at: DateTime<Utc>,
-        gives_up_at: DateTime<Utc>,
+        at: SystemTime,
+        gives_up_at: SystemTime,
         payload: serde_json::Value,
     ) -> Self {
         Self {
@@ -1035,7 +1061,8 @@ pub struct ManagementClientKeyRecord {
     /// The key's DID.
     pub did: Vid,
     /// When it joined the list.
-    pub added_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub added_at: SystemTime,
     /// The issuer that put it there.
     pub added_by: Vid,
 }
@@ -1048,10 +1075,12 @@ pub struct KeyPeriod {
     /// The key's DID.
     pub did: Vid,
     /// When it joined.
-    pub from: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub from: SystemTime,
     /// When it left; `None` while it is on the list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub until: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub until: Option<SystemTime>,
     /// Who added it.
     pub added_by: Vid,
     /// The key that removed it; `None` while listed, or where the provider
@@ -1062,13 +1091,14 @@ pub struct KeyPeriod {
     /// the list marked it compromised. Never earlier than `from`; never
     /// cleared, only moved earlier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compromised_since: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub compromised_since: Option<SystemTime>,
 }
 
 impl KeyPeriod {
     /// An open period for `did`, from `from`, added by `added_by`.
     #[must_use]
-    pub fn open(did: Vid, from: DateTime<Utc>, added_by: Vid) -> Self {
+    pub fn open(did: Vid, from: SystemTime, added_by: Vid) -> Self {
         Self {
             did,
             from,
@@ -1081,13 +1111,13 @@ impl KeyPeriod {
 
     /// Whether the period covers `at`: `from` ≤ `at` < `until`.
     #[must_use]
-    pub fn covers(&self, at: DateTime<Utc>) -> bool {
+    pub fn covers(&self, at: SystemTime) -> bool {
         self.from <= at && self.until.is_none_or(|u| at < u)
     }
 
     /// Mark the key compromised from `since` (raised to `from`); a later mark
     /// moves it earlier, never later.
-    pub fn mark_compromised(&mut self, since: Option<DateTime<Utc>>) {
+    pub fn mark_compromised(&mut self, since: Option<SystemTime>) {
         let since = since.map_or(self.from, |s| s.max(self.from));
         self.compromised_since = Some(match self.compromised_since {
             Some(existing) => existing.min(since),
@@ -1099,7 +1129,7 @@ impl KeyPeriod {
 impl ManagementClientRecord {
     /// A first list `[did]`, set by `set_by` at `at` through `request`.
     #[must_use]
-    pub fn first(did: Vid, set_by: Vid, at: DateTime<Utc>, request: serde_json::Value) -> Self {
+    pub fn first(did: Vid, set_by: Vid, at: SystemTime, request: serde_json::Value) -> Self {
         Self {
             keys: vec![ManagementClientKeyRecord {
                 did: did.clone(),
@@ -1144,7 +1174,8 @@ struct ManagementClientRecordWire {
     #[serde(default)]
     changed_by: Option<Vid>,
     #[serde(default)]
-    changed_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    changed_at: Option<SystemTime>,
     #[serde(default)]
     request: serde_json::Value,
     #[serde(default)]
@@ -1155,7 +1186,8 @@ struct ManagementClientRecordWire {
     #[serde(default)]
     set_by: Option<Vid>,
     #[serde(default)]
-    set_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    set_at: Option<SystemTime>,
 }
 
 impl TryFrom<ManagementClientRecordWire> for ManagementClientRecord {
@@ -1214,8 +1246,8 @@ impl DirectiveRecord {
 
     /// When it was set.
     #[must_use]
-    pub fn created_at(&self) -> DateTime<Utc> {
-        chrono::DateTime::<chrono::Utc>::from(self.directive.created_at.0.system_time())
+    pub fn created_at(&self) -> SystemTime {
+        self.directive.created_at.0.system_time()
     }
 }
 
@@ -1242,7 +1274,7 @@ impl RuleRecord {
 
     /// When it was set.
     #[must_use]
-    pub fn created_at(&self) -> DateTime<Utc> {
-        chrono::DateTime::<chrono::Utc>::from(self.rule.created_at.0.system_time())
+    pub fn created_at(&self) -> SystemTime {
+        self.rule.created_at.0.system_time()
     }
 }

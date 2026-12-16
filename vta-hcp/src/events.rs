@@ -49,9 +49,9 @@
 //! landed chain row is logged and does not fail the operation: the evidence
 //! is the chain.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 
 use crate::ctx::{HcpCtx, Vid};
 use crate::error::HcpError;
@@ -228,7 +228,8 @@ pub struct HcpEvent {
     /// a rebuild from the chain lands every row where it was.
     pub event_id: String,
     /// When the act happened (the request's `now`). Set by [`record`].
-    pub at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    pub at: Option<SystemTime>,
     /// The kind.
     pub kind: HcpEventKind,
     /// The outcome.
@@ -256,7 +257,8 @@ pub struct HcpEvent {
     pub refs: Vec<String>,
     /// The latest `useUntil` of what was disclosed (`context.read`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub use_until: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub use_until: Option<SystemTime>,
     /// The entry concerned, by its stable id (`context.created`): the
     /// person's log names entries by `id`, never by a client's `ref`
     /// (HCP 8.2).
@@ -457,7 +459,7 @@ impl HcpEvent {
 
     /// With the latest `useUntil`.
     #[must_use]
-    pub fn with_use_until(mut self, at: DateTime<Utc>) -> Self {
+    pub fn with_use_until(mut self, at: SystemTime) -> Self {
         self.use_until = Some(at);
         self
     }
@@ -676,7 +678,8 @@ pub struct DisclosedEntry {
     /// The version disclosed.
     pub version: u64,
     /// The `useUntil` the disclosure was given (HCP 7.6).
-    pub use_until: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub use_until: SystemTime,
     /// The categories it was disclosed under: its own, within those the
     /// retrieval searched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -689,7 +692,7 @@ impl DisclosedEntry {
     pub fn new(
         entry_id: EntryId,
         version: u64,
-        use_until: DateTime<Utc>,
+        use_until: SystemTime,
         categories: Vec<String>,
     ) -> Self {
         Self {
@@ -792,7 +795,8 @@ pub struct ShareFacts {
     /// The recipient's name, as the client reported it for the person.
     pub name: String,
     /// When the client says it shared.
-    pub shared_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub shared_at: SystemTime,
     /// Whether the grant allowed the share (HCP 5.2.8).
     pub permitted: bool,
     /// The entries the report named that this grant disclosed to the client,
@@ -807,7 +811,7 @@ impl ShareFacts {
     pub fn new(
         domain: impl Into<String>,
         name: impl Into<String>,
-        shared_at: DateTime<Utc>,
+        shared_at: SystemTime,
         permitted: bool,
     ) -> Self {
         Self {
@@ -892,7 +896,7 @@ pub struct IndexRow {
 
 /// The index key of an event: time-ordered, then by id.
 fn index_key(event: &HcpEvent) -> String {
-    let micros = event.at.map_or(0, |t| t.timestamp_micros().max(0));
+    let micros = event.at.map_or(0, |t| crate::clock::unix_micros(t).max(0));
     format!("ev:{micros:020}:{}", event.event_id)
 }
 

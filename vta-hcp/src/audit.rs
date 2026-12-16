@@ -27,12 +27,8 @@
 //! - HCP 8.1: reading the log appends no HCP event. (The spine records the
 //!   read as an ordinary VTA operation, VTI-AUD-006.)
 
-use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
-/// A document instant as this crate's chrono clock reads it.
-fn to_chrono(t: &affinidi_time::Rfc3339Timestamp) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::<chrono::Utc>::from(t.system_time())
-}
+use std::time::SystemTime;
 
 use crate::ctx::{HcpCtx, ManagementAuthority};
 use crate::cursor::{self, Pager};
@@ -54,8 +50,8 @@ fn filters(payload: &audit_read::Payload) -> String {
         "client": payload.client.as_ref().map(|c| c.as_str()),
         "category": payload.category.as_ref().map(|c| c.as_str()),
         "eventType": payload.event_type.as_ref().map(|e| e.as_str()),
-        "from": payload.from.as_ref().map(|t| to_chrono(&t.0).timestamp_micros()),
-        "to": payload.to.as_ref().map(|t| to_chrono(&t.0).timestamp_micros()),
+        "from": payload.from.as_ref().map(|t| crate::clock::unix_micros(t.0.system_time())),
+        "to": payload.to.as_ref().map(|t| crate::clock::unix_micros(t.0.system_time())),
     })
     .to_string()
 }
@@ -83,8 +79,11 @@ fn matches(row: &IndexRow, payload: &audit_read::Payload) -> bool {
     {
         return false;
     }
-    !(payload.from.as_ref().is_some_and(|f| at < to_chrono(&f.0))
-        || payload.to.as_ref().is_some_and(|t| at > to_chrono(&t.0)))
+    !(payload
+        .from
+        .as_ref()
+        .is_some_and(|f| at < f.0.system_time())
+        || payload.to.as_ref().is_some_and(|t| at > t.0.system_time()))
 }
 
 /// The `initiator.id` of an event whose actor a redaction erased.
@@ -219,7 +218,7 @@ pub(crate) async fn event_json(
     let mut ev = json!({
         "eventId": format!("urn:uuid:{}", e.event_id),
         "eventType": e.kind.hcp_name(),
-        "timestamp": at(e.at.unwrap_or_default()),
+        "timestamp": at(e.at.unwrap_or(std::time::UNIX_EPOCH)),
         "participants": participants,
         "entryId": e.entry_id.as_ref().map(|i| i.as_str()),
         "relatedEntryId": null,
@@ -469,6 +468,6 @@ pub async fn read(
 }
 
 /// The latest of two optional instants.
-pub(crate) fn latest(a: Option<DateTime<Utc>>, b: DateTime<Utc>) -> DateTime<Utc> {
+pub(crate) fn latest(a: Option<SystemTime>, b: SystemTime) -> SystemTime {
     a.map_or(b, |a| a.max(b))
 }

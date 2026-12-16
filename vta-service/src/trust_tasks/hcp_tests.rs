@@ -109,7 +109,7 @@ fn default_sources() -> vta_hcp::context_sources::ContextSourcesRecord {
             default_category: "general_preferences".into(),
         }],
         set_by: did(ADMIN),
-        set_at: chrono::Utc::now(),
+        set_at: std::time::SystemTime::now(),
         request: None,
     }
 }
@@ -1077,7 +1077,7 @@ async fn hcp_10_the_sweep_forgets_an_unreachable_hold_with_its_consent_row() {
     };
     // Age the first hold past everything a resubmission could reach.
     let mut hold = stores.hold(&key).await.unwrap().unwrap();
-    hold.expires_at = chrono::Utc::now() - chrono::Duration::hours(2);
+    hold.expires_at = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
     stores.put_hold(&hold).await.unwrap();
 
     crate::operations::hcp::sweep_holds(&vta.state).await;
@@ -2139,7 +2139,7 @@ async fn hcp_decision_18_a_timed_out_hold_is_permission_denied_like_a_decline() 
         issuer: vta_hcp::Vid::new(did(AGENT)),
     };
     let mut hold = vta.state.hcp.stores.hold(&key).await.unwrap().unwrap();
-    hold.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+    hold.expires_at = std::time::SystemTime::now() - std::time::Duration::from_secs(1);
     vta.state.hcp.stores.put_hold(&hold).await.unwrap();
     for _ in 0..2 {
         let reply = request_grant(&vta, thread).await;
@@ -2968,7 +2968,7 @@ async fn hcp_6_2_4_a_clients_non_retryable_error_abandons_the_notice() {
 async fn first_attempt_ago(vta: &Vta, notice: &Value, by: chrono::Duration) {
     let stores = &vta.state.hcp.stores;
     let mut record = stores.notice(&notice_id(notice)).await.unwrap().unwrap();
-    record.first_attempt_at -= by;
+    record.first_attempt_at -= by.to_std().unwrap();
     stores.put_notice(&record).await.unwrap();
 }
 
@@ -7249,7 +7249,7 @@ async fn hcp_management_client_removal_notice_not_queued_is_queued_again_and_ack
 
     // Both deliveries' first attempts were five minutes ago.
     for mut row in vta.state.hcp.stores.removal_notices().await.unwrap() {
-        row.first_attempt_at -= chrono::Duration::minutes(5);
+        row.first_attempt_at -= std::time::Duration::from_secs(5 * 60);
         vta.state.hcp.stores.put_removal_notice(&row).await.unwrap();
     }
     crate::operations::hcp::requeue_removal_notices(&vta.state).await;

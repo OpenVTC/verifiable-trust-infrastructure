@@ -322,7 +322,7 @@ pub async fn sweep_holds(state: &crate::server::AppState) {
     match vta_hcp::request::sweep_ended_holds(
         &state.hcp.stores,
         &state.hcp.policy,
-        chrono::Utc::now(),
+        std::time::SystemTime::now(),
     )
     .await
     {
@@ -334,14 +334,18 @@ pub async fn sweep_holds(state: &crate::server::AppState) {
         ),
         Err(e) => tracing::warn!(error = %e, "hcp hold sweep failed; retrying next pass"),
     }
-    match vta_hcp::check::sweep_ended_tokens(&state.hcp.stores, chrono::Utc::now()).await {
+    match vta_hcp::check::sweep_ended_tokens(&state.hcp.stores, std::time::SystemTime::now()).await
+    {
         Ok(0) => {}
         Ok(n) => tracing::debug!(tokens = n, "forgot the token hashes of ended hcp grants"),
         Err(e) => tracing::warn!(error = %e, "hcp token sweep failed; retrying next pass"),
     }
     apply_due_removals(state, chrono::Utc::now()).await;
-    match vta_hcp::management_client::sweep_removal_notices(&state.hcp.stores, chrono::Utc::now())
-        .await
+    match vta_hcp::management_client::sweep_removal_notices(
+        &state.hcp.stores,
+        std::time::SystemTime::now(),
+    )
+    .await
     {
         Ok(0) => {}
         Ok(n) => tracing::debug!(deliveries = n, "forgot ended hcp removal notice deliveries"),
@@ -380,7 +384,7 @@ pub(crate) async fn apply_due_removals(
         configured.as_deref(),
         &candidates,
         &state.hcp.policy,
-        now,
+        std::time::SystemTime::from(now),
     )
     .await
     {
@@ -484,10 +488,10 @@ async fn send_removal_notice(
     thread_id: &str,
     payload: &serde_json::Value,
 ) -> Result<String, String> {
-    let now = chrono::Utc::now();
+    let now = std::time::SystemTime::now();
     let gives_up_at = now
-        + chrono::Duration::from_std(vta_hcp::management_client::REMOVAL_NOTICE_DELIVER_FOR)
-            .map_err(|e| format!("delivery window: {e}"))?;
+        .checked_add(vta_hcp::management_client::REMOVAL_NOTICE_DELIVER_FOR)
+        .ok_or("delivery window out of range")?;
     let notice_id = payload
         .get("noticeId")
         .and_then(serde_json::Value::as_str)
@@ -537,8 +541,9 @@ async fn queue_removal_notice(
         return Err("no VTA DID".into());
     };
     let now = chrono::Utc::now();
-    let deliver_by = (delivery.gives_up_at - now)
-        .to_std()
+    let deliver_by = delivery
+        .gives_up_at
+        .duration_since(std::time::SystemTime::from(now))
         .map_err(|_| "past its 24 hours".to_string())?;
     let mut doc = serde_json::json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
@@ -582,7 +587,7 @@ pub(crate) async fn requeue_removal_notices(state: &crate::server::AppState) {
     };
     let unsent = match vta_hcp::management_client::unsent_removal_notices(
         &state.hcp.stores,
-        chrono::Utc::now(),
+        std::time::SystemTime::now(),
         |thread| in_flight.contains(thread),
     )
     .await
@@ -636,7 +641,7 @@ pub(crate) async fn removal_notice_still_owed(
         match vta_hcp::management_client::removal_notice_owed(
             &state.hcp.stores,
             thread,
-            chrono::Utc::now(),
+            std::time::SystemTime::now(),
         )
         .await
         {
@@ -810,7 +815,7 @@ where
     F: Fn(&str) -> Result<KeyspaceHandle, AppError>,
 {
     let stores = HcpStores::open_with(open).map_err(hcp_to_app)?;
-    let ended = vta_hcp::revoke::end_restored_grants(&stores, chrono::Utc::now())
+    let ended = vta_hcp::revoke::end_restored_grants(&stores, std::time::SystemTime::now())
         .await
         .map_err(hcp_to_app)?;
     if ended > 0 {
@@ -1033,7 +1038,7 @@ pub async fn context_items(
                     classify(&setting.sources, &source.context_id, &r.key).map(|c| {
                         let at = chrono::DateTime::parse_from_rfc3339(&r.updated_at)
                             .ok()
-                            .map(|t| t.with_timezone(&chrono::Utc));
+                            .map(std::time::SystemTime::from);
                         (r.key.as_str(), r.version, c.to_owned(), at)
                     })
                 })

@@ -4,7 +4,6 @@
 //! wire answer and the audit row; every response is validated against its
 //! pinned schema.
 
-use chrono::Utc;
 use serde_json::{Value, json};
 
 use crate::VtaHcp;
@@ -42,7 +41,7 @@ async fn hard_delete(h: &Harness, id: &EntryId) -> Result<entries_hard_delete::R
     let o = admin_origin();
     VtaHcp
         .hard_delete_entry(
-            &h.ctx(&o, Utc::now()),
+            &h.ctx(&o, crate::clock::now()),
             &by(&o),
             &body(json!({ "entryId": id.as_str() })),
         )
@@ -58,7 +57,7 @@ async fn confirm(
     let o = admin_origin();
     VtaHcp
         .confirm_entry(
-            &h.ctx(&o, Utc::now()),
+            &h.ctx(&o, crate::clock::now()),
             &by(&o),
             &body(json!({
                 "entryId": id.as_str(), "disposition": disposition, "expectedVersion": expected,
@@ -76,7 +75,7 @@ async fn set_categories(
     let o = admin_origin();
     VtaHcp
         .set_entry_categories(
-            &h.ctx(&o, Utc::now()),
+            &h.ctx(&o, crate::clock::now()),
             &by(&o),
             &body(json!({
                 "entryId": id.as_str(), "categories": categories, "expectedVersion": expected,
@@ -94,7 +93,7 @@ async fn restrict(
     let o = admin_origin();
     VtaHcp
         .restrict_entry_purposes(
-            &h.ctx(&o, Utc::now()),
+            &h.ctx(&o, crate::clock::now()),
             &by(&o),
             &body(json!({
                 "entryId": id.as_str(), "permittedPurposes": purposes, "expectedVersion": expected,
@@ -107,7 +106,7 @@ async fn managed_get(h: &Harness, id: &EntryId) -> Result<entries_get_0_3::Respo
     let o = admin_origin();
     VtaHcp
         .get_entry_managed(
-            &h.ctx(&o, Utc::now()),
+            &h.ctx(&o, crate::clock::now()),
             &by(&o),
             &body(json!({ "entryId": id.as_str() })),
         )
@@ -118,7 +117,7 @@ async fn export_all(h: &Harness) -> Value {
     let o = admin_origin();
     let r = VtaHcp
         .export(
-            &h.ctx(&o, Utc::now()),
+            &h.ctx(&o, crate::clock::now()),
             &by(&o),
             &body::<export::Payload>(json!({ "includeVersions": true })),
         )
@@ -152,12 +151,12 @@ fn version_conflict(err: &HcpError) {
 #[tokio::test]
 async fn hcp_5_4_2_a_hard_delete_erases_the_entry_and_every_version() {
     let h = Harness::new();
-    let id = person_creates(&h, "Vegetarian", &["preferences"], Utc::now()).await;
+    let id = person_creates(&h, "Vegetarian", &["preferences"], crate::clock::now()).await;
     // A second version, so there is a superseded one to erase too.
     let o = admin_origin();
     VtaHcp
         .revise_entry_managed(
-            &h.ctx(&o, Utc::now()),
+            &h.ctx(&o, crate::clock::now()),
             &by(&o),
             &body(json!({
                 "entryId": id.as_str(), "expectedVersion": 1, "reason": "Pescatarian now.",
@@ -194,11 +193,11 @@ async fn hcp_5_4_2_a_hard_delete_erases_the_entry_and_every_version() {
 #[tokio::test]
 async fn hcp_5_4_2_a_withdrawn_entry_may_be_hard_deleted() {
     let h = Harness::new();
-    let id = person_creates(&h, "Old address", &["preferences"], Utc::now()).await;
+    let id = person_creates(&h, "Old address", &["preferences"], crate::clock::now()).await;
     let o = admin_origin();
     VtaHcp
         .withdraw_entry_managed(
-            &h.ctx(&o, Utc::now()),
+            &h.ctx(&o, crate::clock::now()),
             &by(&o),
             &body(json!({ "entryId": id.as_str(), "reason": "Moved." })),
         )
@@ -211,7 +210,7 @@ async fn hcp_5_4_2_a_withdrawn_entry_may_be_hard_deleted() {
 #[tokio::test]
 async fn hcp_5_5_a_second_hard_delete_is_permission_denied_like_an_unknown_entry() {
     let h = Harness::new();
-    let id = person_creates(&h, "Vegetarian", &["preferences"], Utc::now()).await;
+    let id = person_creates(&h, "Vegetarian", &["preferences"], crate::clock::now()).await;
     hard_delete(&h, &id).await.unwrap();
     let again = hard_delete(&h, &id).await.unwrap_err();
     assert!(matches!(
@@ -249,12 +248,12 @@ async fn hcp_5_5_a_second_hard_delete_is_permission_denied_like_an_unknown_entry
 #[tokio::test]
 async fn hcp_6_1_9_a_context_client_token_never_governs() {
     let h = Harness::new();
-    let id = person_creates(&h, "Vegetarian", &["preferences"], Utc::now()).await;
+    let id = person_creates(&h, "Vegetarian", &["preferences"], crate::clock::now()).await;
     let o = admin_origin();
     // A token presented on the proof-only path is not a management token.
     let err = VtaHcp
         .hard_delete_entry(
-            &h.ctx(&o, Utc::now()),
+            &h.ctx(&o, crate::clock::now()),
             &by(&o),
             &body(json!({ "entryId": id.as_str(), "accessToken": "u6Lq0n9yR3bN8h1sQ2pV4wX7zA5cD0eF3gH6jK9mP2s" })),
         )
@@ -276,7 +275,7 @@ async fn hcp_6_1_9_a_context_client_token_never_governs() {
 #[tokio::test]
 async fn hcp_3_8_a_confirmation_is_recorded_on_the_version_and_sets_standing() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let id = person_creates(&h, "Vegetarian", &["preferences"], now).await;
     let r = confirm(&h, &id, "confirmed", 1).await.unwrap();
     assert_valid(&r);
@@ -303,7 +302,7 @@ async fn hcp_3_8_a_confirmation_is_recorded_on_the_version_and_sets_standing() {
 #[tokio::test]
 async fn hcp_4_7_3_a_rejection_sets_the_entry_deleted() {
     let h = Harness::new();
-    let id = person_creates(&h, "Vegetarian", &["preferences"], Utc::now()).await;
+    let id = person_creates(&h, "Vegetarian", &["preferences"], crate::clock::now()).await;
     let r = confirm(&h, &id, "rejected", 1).await.unwrap();
     assert_valid(&r);
     let stored = h.stores.entry(&id).await.unwrap().unwrap();
@@ -314,12 +313,12 @@ async fn hcp_4_7_3_a_rejection_sets_the_entry_deleted() {
 #[tokio::test]
 async fn hcp_3_8_a_revision_starts_with_no_confirmations_and_keeps_the_old_ones() {
     let h = Harness::new();
-    let id = person_creates(&h, "Vegetarian", &["preferences"], Utc::now()).await;
+    let id = person_creates(&h, "Vegetarian", &["preferences"], crate::clock::now()).await;
     confirm(&h, &id, "confirmed", 1).await.unwrap();
     let o = admin_origin();
     VtaHcp
         .revise_entry_managed(
-            &h.ctx(&o, Utc::now()),
+            &h.ctx(&o, crate::clock::now()),
             &by(&o),
             &body(json!({
                 "entryId": id.as_str(), "expectedVersion": 1, "reason": "Changed.",
@@ -337,7 +336,7 @@ async fn hcp_3_8_a_revision_starts_with_no_confirmations_and_keeps_the_old_ones(
 #[tokio::test]
 async fn hcp_5_4_a_stale_expected_version_is_a_version_conflict_and_changes_nothing() {
     let h = Harness::new();
-    let id = person_creates(&h, "Vegetarian", &["preferences"], Utc::now()).await;
+    let id = person_creates(&h, "Vegetarian", &["preferences"], crate::clock::now()).await;
     version_conflict(&confirm(&h, &id, "confirmed", 2).await.unwrap_err());
     version_conflict(&set_categories(&h, &id, &["health"], 2).await.unwrap_err());
     version_conflict(&restrict(&h, &id, json!([PURPOSE]), 2).await.unwrap_err());
@@ -367,7 +366,7 @@ async fn hcp_5_5_an_unknown_entry_is_permission_denied_before_its_version_is_rea
 #[tokio::test]
 async fn hcp_4_2_1_new_categories_decide_which_grants_reach_the_entry() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let id = person_creates(&h, "Vegetarian", &["preferences"], now).await;
     let issued = issue(&h, "t-cats", now).await;
     assert_eq!(disclose(&h, &issued, "Vegetarian", now).await.len(), 1);
@@ -394,7 +393,7 @@ async fn hcp_4_2_1_new_categories_decide_which_grants_reach_the_entry() {
 #[tokio::test]
 async fn hcp_4_2_6_a_narrowing_withholds_the_entry_and_null_removes_it() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let id = person_creates(&h, "Vegetarian", &["preferences"], now).await;
     let issued = issue(&h, "t-purposes", now).await;
 
@@ -436,12 +435,12 @@ async fn hcp_4_2_6_a_narrowing_withholds_the_entry_and_null_removes_it() {
 #[tokio::test]
 async fn hcp_4_2_1_a_revision_keeps_the_persons_narrowing() {
     let h = Harness::new();
-    let id = person_creates(&h, "Vegetarian", &["preferences"], Utc::now()).await;
+    let id = person_creates(&h, "Vegetarian", &["preferences"], crate::clock::now()).await;
     restrict(&h, &id, json!([]), 1).await.unwrap();
     let o = admin_origin();
     VtaHcp
         .revise_entry_managed(
-            &h.ctx(&o, Utc::now()),
+            &h.ctx(&o, crate::clock::now()),
             &by(&o),
             &body(json!({
                 "entryId": id.as_str(), "expectedVersion": 1, "reason": "Changed.",
@@ -460,7 +459,7 @@ async fn hcp_4_2_1_a_revision_keeps_the_persons_narrowing() {
 #[tokio::test]
 async fn hcp_5_4_2_a_restore_cannot_bring_a_hard_deleted_entry_back() {
     let h = Harness::new();
-    let id = person_creates(&h, "Vegetarian", &["preferences"], Utc::now()).await;
+    let id = person_creates(&h, "Vegetarian", &["preferences"], crate::clock::now()).await;
     // What a backup taken before the delete would hold.
     let backed_up = h.stores.entry(&id).await.unwrap().unwrap();
 
@@ -494,7 +493,7 @@ async fn hcp_5_4_2_a_carried_id_erases_an_entry_whose_marker_the_backup_lacks() 
     // A backup older than the delete holds the entry and no marker: the id
     // reaches the restore only by the carry, and that is enough.
     let h = Harness::new();
-    let id = person_creates(&h, "Vegetarian", &["preferences"], Utc::now()).await;
+    let id = person_creates(&h, "Vegetarian", &["preferences"], crate::clock::now()).await;
     assert!(h.stores.erased_ids().await.unwrap().is_empty());
     assert_eq!(
         h.stores

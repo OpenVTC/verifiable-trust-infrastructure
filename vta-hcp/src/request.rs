@@ -48,7 +48,9 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
-use chrono::{DateTime, Duration, Timelike, Utc};
+use std::time::SystemTime;
+
+use crate::clock;
 use serde_json::{Map, Value, json};
 
 use crate::check::Denial;
@@ -97,16 +99,12 @@ pub const EFFECT_KINDS: [&str; 6] = [
 /// The schema's bound on an effect's `summary`.
 const SUMMARY_MAX: usize = 500;
 
-fn std_to_chrono(d: std::time::Duration) -> Duration {
-    Duration::from_std(d).unwrap_or(Duration::MAX)
+pub(crate) fn whole_seconds(t: SystemTime) -> SystemTime {
+    clock::whole_seconds(t)
 }
 
-pub(crate) fn whole_seconds(t: DateTime<Utc>) -> DateTime<Utc> {
-    t.with_nanosecond(0).unwrap_or(t)
-}
-
-fn at(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn at(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 fn summary(text: String) -> String {
@@ -197,7 +195,7 @@ fn lifetime(policy: &HcpPolicy, payload: &grants_request::Payload) -> std::time:
 /// The latest a hold's grant can be issued: its expiry, or for a request that
 /// asked for persistence, its `electBy` (a grant waits on the election until
 /// then).
-fn latest_issue(hold: &HoldRecord) -> DateTime<Utc> {
+fn latest_issue(hold: &HoldRecord) -> SystemTime {
     hold.elect_by
         .map_or(hold.expires_at, |e| e.max(hold.expires_at))
 }
@@ -205,8 +203,11 @@ fn latest_issue(hold: &HoldRecord) -> DateTime<Utc> {
 /// The latest the grant a hold produces can expire, if issued temporary: a
 /// grant issued at the last moment, plus its lifetime. The person is shown it,
 /// and an issued temporary grant never outlasts it.
-fn latest_expiry(policy: &HcpPolicy, hold: &HoldRecord) -> DateTime<Utc> {
-    whole_seconds(latest_issue(hold) + std_to_chrono(lifetime(policy, &hold.payload)))
+fn latest_expiry(policy: &HcpPolicy, hold: &HoldRecord) -> SystemTime {
+    whole_seconds(clock::add(
+        latest_issue(hold),
+        lifetime(policy, &hold.payload),
+    ))
 }
 
 /// The checks the suite makes before the person is asked (HCP 6.1.5,
@@ -416,8 +417,8 @@ fn build_grant(
     registration: &ClientRegistration,
     subject_id: &str,
     hold: &HoldRecord,
-    issued_at: DateTime<Utc>,
-    expires_at: Option<DateTime<Utc>>,
+    issued_at: SystemTime,
+    expires_at: Option<SystemTime>,
 ) -> Result<grants_request::Grant, HcpError> {
     let mut details = Vec::with_capacity(hold.payload.access.len());
     for a in &hold.payload.access {
@@ -564,7 +565,7 @@ fn held(policy: &HcpPolicy, ask: Option<ConsentAsk>) -> GrantRequestOutcome {
 fn held_until(
     policy: &HcpPolicy,
     ask: Option<ConsentAsk>,
-    elect_by: Option<DateTime<Utc>>,
+    elect_by: Option<SystemTime>,
 ) -> GrantRequestOutcome {
     let retry_after =
         NonZeroU32::new(policy.hold_retry_after_secs.clamp(1, 3600)).unwrap_or(NonZeroU32::MIN);
@@ -702,7 +703,7 @@ async fn first_submission(
         return Ok(Step::Answer(refuse(ctx, issuer, e).await));
     }
     let now = ctx.now();
-    let expires_at = whole_seconds(now + std_to_chrono(policy.hold_lifetime));
+    let expires_at = whole_seconds(clock::add(now, policy.hold_lifetime));
     let mut hold = HoldRecord {
         key: key.clone(),
         payload_digest: request.payload_digest.to_owned(),
@@ -715,9 +716,10 @@ async fn first_submission(
     // The suite's `hcp/grants/elect`, "The election", rule 2: fixed now, after
     // the latest approval, with a few minutes to decide.
     if hold.asks_persistence() {
-        hold.elect_by = Some(whole_seconds(
-            expires_at + std_to_chrono(policy.election_window),
-        ));
+        hold.elect_by = Some(whole_seconds(clock::add(
+            expires_at,
+            policy.election_window,
+        )));
     }
     let registration = stores.client(issuer).await?;
     let ask = ask_for(ctx, &hold, registration.as_ref()).await?;
@@ -812,7 +814,7 @@ async fn resubmission(
                 return boxed(|| end(ctx, read, HoldEnd::Closed, NotPermittedCause::ThreadEnded))
                     .await;
             };
-            let window_end = record.first_response_at + std_to_chrono(policy.resubmit_window);
+            let window_end = clock::add(record.first_response_at, policy.resubmit_window);
             // A persistent grant has no `expiresAt`, and is not ended by it.
             let ended = stores.tombstone(&grant_id).await?.is_some()
                 || ctx.now() >= window_end
@@ -853,10 +855,11 @@ async fn resubmission(
 /// whatever the hold's state, so its record may go: a request on the thread
 /// after that is a new request, and is put to the person again.
 #[must_use]
-pub fn remembered_until(policy: &HcpPolicy, hold: &HoldRecord) -> DateTime<Utc> {
-    latest_issue(hold)
-        + std_to_chrono(APPROVAL_COLLECT_WINDOW)
-        + std_to_chrono(policy.resubmit_window)
+pub fn remembered_until(policy: &HcpPolicy, hold: &HoldRecord) -> SystemTime {
+    clock::add(
+        clock::add(latest_issue(hold), APPROVAL_COLLECT_WINDOW),
+        policy.resubmit_window,
+    )
 }
 
 /// What one [`sweep_ended_holds`] pass removed.
@@ -876,7 +879,7 @@ pub struct SweptHolds {
 pub async fn sweep_ended_holds(
     stores: &HcpStores,
     policy: &HcpPolicy,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<SweptHolds, HcpError> {
     let mut swept = SweptHolds::default();
     for hold in stores.holds().await? {
@@ -977,7 +980,7 @@ async fn issue_grant(
         .as_ref()
         .is_some_and(|e| e.outcome == ElectionOutcome::Persistent);
     let expires_at = (!persistent).then(|| {
-        whole_seconds(now + std_to_chrono(lifetime(policy, &hold.payload)))
+        whole_seconds(clock::add(now, lifetime(policy, &hold.payload)))
             .min(latest_expiry(policy, hold))
     });
     let subject_id = ctx.keys().pairwise_subject_id(&issuer).await?;
@@ -1080,7 +1083,7 @@ async fn register(
     ctx: &HcpCtx<'_>,
     hold: &HoldKey,
     name: &str,
-    at: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<ClientRegistration, HcpError> {
     let reg = ClientRegistration {
         client: hold.issuer.clone(),

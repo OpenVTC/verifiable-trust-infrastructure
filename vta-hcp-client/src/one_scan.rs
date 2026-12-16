@@ -35,10 +35,9 @@
 //! the VTA, to a request this client handed over, and not older than the
 //! hand-over.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
 use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 
@@ -100,7 +99,7 @@ impl FetchCode {
     pub fn new(
         site_did: &str,
         label: &str,
-        now: DateTime<Utc>,
+        now: SystemTime,
         lifetime: Duration,
     ) -> Result<Self, HcpError> {
         let mut bytes = [0u8; REQUEST_ID_BYTES];
@@ -115,7 +114,7 @@ impl FetchCode {
         site_did: &str,
         request_id: &str,
         label: &str,
-        now: DateTime<Utc>,
+        now: SystemTime,
         lifetime: Duration,
     ) -> Result<Self, HcpError> {
         if !site_did.starts_with("did:peer:") {
@@ -128,7 +127,8 @@ impl FetchCode {
         Ok(Self {
             site_did: site_did.to_string(),
             request_id: request_id.to_string(),
-            expires_at: now.timestamp() + secs as i64,
+            expires_at: affinidi_time::unix_seconds(now)
+                .saturating_add(i64::try_from(secs).unwrap_or(i64::MAX)),
             label: clean_label(label),
             from_site: false,
         })
@@ -142,15 +142,13 @@ impl FetchCode {
     }
 
     /// When the code stops working.
-    pub fn expiry(&self) -> DateTime<Utc> {
-        Utc.timestamp_opt(self.expires_at, 0)
-            .single()
-            .unwrap_or_default()
+    pub fn expiry(&self) -> SystemTime {
+        affinidi_time::from_unix_seconds(self.expires_at).unwrap_or(UNIX_EPOCH)
     }
 
     /// Whether the code has stopped working at `now`.
-    pub fn expired_at(&self, now: DateTime<Utc>) -> bool {
-        now.timestamp() >= self.expires_at
+    pub fn expired_at(&self, now: SystemTime) -> bool {
+        affinidi_time::unix_seconds(now) >= self.expires_at
     }
 
     /// The link, which is also what a QR code draws. Refused when longer than
@@ -355,15 +353,26 @@ pub(crate) enum Push {
     Carries(Value),
 }
 
-fn issued_at(doc: &Value) -> Option<DateTime<Utc>> {
+fn issued_at(doc: &Value) -> Option<SystemTime> {
     doc.get("issuedAt")
         .and_then(Value::as_str)
-        .and_then(|t| DateTime::parse_from_rfc3339(t).ok())
-        .map(|t| t.with_timezone(&Utc))
+        .and_then(|t| affinidi_time::parse_rfc3339(t).ok())
 }
 
-fn delta(d: Duration) -> chrono::TimeDelta {
-    chrono::TimeDelta::from_std(d).unwrap_or(chrono::TimeDelta::MAX)
+/// `t` in RFC 3339, whole seconds with `Z` (an `issuedAt` as this client
+/// writes it); an instant RFC 3339 cannot write is written empty.
+pub(crate) fn rfc3339_secs(t: SystemTime) -> String {
+    affinidi_time::format_rfc3339_secs(t).unwrap_or_default()
+}
+
+/// `t + d`, or `None` past the clock's range.
+fn plus(t: SystemTime, d: Duration) -> Option<SystemTime> {
+    t.checked_add(d)
+}
+
+/// `t - d`, or `None` before the clock's range.
+fn minus(t: SystemTime, d: Duration) -> Option<SystemTime> {
+    t.checked_sub(d)
 }
 
 /// Whether `doc` carries an `authentication` proof that verifies as `signer`.
@@ -382,7 +391,7 @@ pub(crate) async fn read_leg_b(
     doc: &Value,
     site: &str,
     vta: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
     resolver: &TrustTaskVmResolver,
 ) -> LegB {
     if doc.get("type").and_then(Value::as_str) != Some(crate::uris::FETCH_REQUEST) {
@@ -400,8 +409,11 @@ pub(crate) async fn read_leg_b(
     let Some(issued) = issued_at(doc) else {
         return LegB::Ignore("no issuedAt");
     };
-    let skew = delta(CLOCK_SKEW);
-    if issued > now + skew || issued < now - delta(LEG_B_MAX_AGE) - skew {
+    // The window `[now - LEG_B_MAX_AGE - skew, now + skew]`; a bound past the
+    // clock's range cannot be passed, so that side is open.
+    let latest = plus(now, CLOCK_SKEW);
+    let earliest = minus(now, LEG_B_MAX_AGE).and_then(|t| minus(t, CLOCK_SKEW));
+    if latest.is_some_and(|l| issued > l) || earliest.is_some_and(|e| issued < e) {
         return LegB::Ignore("issued outside the window");
     }
     match doc
@@ -423,7 +435,7 @@ pub(crate) async fn read_push(
     doc: &mut Value,
     site: &str,
     vta: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
     resolver: &TrustTaskVmResolver,
 ) -> Push {
     if doc.get("recipient").and_then(Value::as_str) != Some(site) {
@@ -436,7 +448,7 @@ pub(crate) async fn read_push(
         return Push::Ignore("the proof does not verify as the VTA's");
     }
     match issued_at(doc) {
-        Some(t) if t <= now + delta(CLOCK_SKEW) => {}
+        Some(t) if plus(now, CLOCK_SKEW).is_none_or(|l| t <= l) => {}
         _ => return Push::Ignore("no issuedAt, or one in the future"),
     }
     match doc
@@ -460,17 +472,18 @@ pub(crate) async fn carried_response_holds(
     thread: &str,
     site: &str,
     vta: &str,
-    handed_over: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
+    handed_over: Option<SystemTime>,
+    now: SystemTime,
     resolver: &TrustTaskVmResolver,
 ) -> bool {
-    let skew = delta(CLOCK_SKEW);
     response.get("type").and_then(Value::as_str) == Some(response_type)
         && response.get("threadId").and_then(Value::as_str) == Some(thread)
         && response.get("issuer").and_then(Value::as_str) == Some(vta)
         && response.get("recipient").and_then(Value::as_str) == Some(site)
-        && issued_at(response)
-            .is_some_and(|t| t <= now + skew && handed_over.is_none_or(|h| t >= h - skew))
+        && issued_at(response).is_some_and(|t| {
+            plus(now, CLOCK_SKEW).is_none_or(|l| t <= l)
+                && handed_over.is_none_or(|h| minus(h, CLOCK_SKEW).is_none_or(|e| t >= e))
+        })
         && proven_by(response, vta, resolver).await
 }
 
