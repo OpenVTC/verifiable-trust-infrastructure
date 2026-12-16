@@ -83,9 +83,7 @@ fn grant_json(
 fn position(record: &GrantRecord) -> String {
     format!(
         "{}\u{0}{}",
-        chrono::DateTime::<chrono::Utc>::from(record.grant.issued_at.0.system_time())
-            .timestamp_nanos_opt()
-            .unwrap_or(i64::MAX),
+        crate::clock::unix_nanos(record.grant.issued_at.0.system_time()).unwrap_or(i64::MAX),
         record.grant_id().as_str()
     )
 }
@@ -98,9 +96,7 @@ fn after_position(record: &GrantRecord, after: &str) -> bool {
     let Ok(at) = at.parse::<i64>() else {
         return false;
     };
-    let mine = chrono::DateTime::<chrono::Utc>::from(record.grant.issued_at.0.system_time())
-        .timestamp_nanos_opt()
-        .unwrap_or(i64::MAX);
+    let mine = crate::clock::unix_nanos(record.grant.issued_at.0.system_time()).unwrap_or(i64::MAX);
     // Newest first: a later grant sorts earlier.
     mine < at || (mine == at && record.grant_id().as_str() > id)
 }

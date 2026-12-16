@@ -382,13 +382,12 @@ async fn hcp_10_a_round_trip_keeps_tombstones_and_drops_token_hashes() {
     let hcp = HcpStores::open_with(|n| source_target.keyspace(n)).unwrap();
     let grant = GrantId::mint();
     let token = AccessToken::mint();
-    // `.into()`: the instant in whatever time type `vta-hcp`'s records use.
     let now = affinidi_time::now();
     hcp.insert_token(
         &token.hash(),
         &TokenRecord {
             grant_id: grant.clone(),
-            minted_at: now.into(),
+            minted_at: now,
         },
     )
     .await
@@ -396,7 +395,7 @@ async fn hcp_10_a_round_trip_keeps_tombstones_and_drops_token_hashes() {
     assert!(
         hcp.insert_tombstone(&Tombstone {
             grant_id: grant.clone(),
-            revoked_at: now.into(),
+            revoked_at: now,
             revoked_by: Vid::new("did:key:z6MkAdmin"),
         })
         .await

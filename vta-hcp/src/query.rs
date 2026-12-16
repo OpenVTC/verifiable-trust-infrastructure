@@ -119,7 +119,7 @@ fn candidate(
     entry: &EntryRecord,
     searched: &[String],
     purpose: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Option<Vec<String>> {
     let within: Vec<String> = entry
         .write
@@ -191,7 +191,7 @@ pub async fn query(
     let mut entries = Vec::with_capacity(ranked.len());
     let mut refs = Vec::with_capacity(ranked.len());
     let mut disclosed = Vec::with_capacity(ranked.len());
-    let mut latest_use: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut latest_use: Option<std::time::SystemTime> = None;
     for (_, entry, within) in &ranked {
         // Each entry's own `useUntil`: its `validUntil` applies first
         // (HCP 7.6 item 1).

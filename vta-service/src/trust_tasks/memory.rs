@@ -2622,7 +2622,7 @@ mod tests {
                     default_category: "general_preferences".into(),
                 }],
                 set_by: "did:key:z6MkPerson".into(),
-                set_at: chrono::Utc::now(),
+                set_at: std::time::SystemTime::now(),
                 request: None,
             })
             .await

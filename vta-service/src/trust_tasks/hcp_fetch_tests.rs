@@ -547,7 +547,7 @@ async fn first_push_ago(vta: &Vta, by: chrono::Duration) {
     let read = stores.fetched_for_update(&row.key).await.unwrap().unwrap();
     let mut moved = read.record.clone();
     if let vta_hcp::model::FetchedDelivery::Pushing { first_at, .. } = &mut moved.delivery {
-        *first_at -= by;
+        *first_at -= by.to_std().unwrap();
     }
     assert!(stores.replace_fetched(&read, &moved).await.unwrap());
 }

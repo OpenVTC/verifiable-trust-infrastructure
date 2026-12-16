@@ -11831,7 +11831,6 @@ dependencies = [
  "affinidi-time",
  "async-trait",
  "base64 0.23.1",
- "chrono",
  "hex",
  "metrics",
  "metrics-util",
@@ -11859,9 +11858,9 @@ name = "vta-hcp-client"
 version = "0.7.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
+ "affinidi-time",
  "async-trait",
  "base64 0.23.1",
- "chrono",
  "getrandom 0.4.3",
  "serde_json",
  "thiserror 2.0.21",

@@ -4164,7 +4164,7 @@ mod tests {
                         default_category: "general_preferences".into(),
                     }],
                     set_by: PERSON.into(),
-                    set_at: Utc::now(),
+                    set_at: std::time::SystemTime::now(),
                     request: None,
                 })
                 .await
@@ -4309,7 +4309,7 @@ mod tests {
                 .put_context_sources(&ContextSourcesRecord {
                     sources: vec![],
                     set_by: PERSON.into(),
-                    set_at: Utc::now(),
+                    set_at: std::time::SystemTime::now(),
                     request: None,
                 })
                 .await

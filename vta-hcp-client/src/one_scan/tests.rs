@@ -15,11 +15,11 @@ const SITE: &str = "did:peer:2.Vz6Mksite.Ez6LSsite.SeyJ0IjoidHNwIiwicyI6ImRpZDp3
 const REQUEST_ID: &str = "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3e";
 const VECTOR: &str = include_str!("../../tests/fixtures/hcp-fetch.json");
 
-fn at(secs: i64) -> DateTime<Utc> {
-    Utc.timestamp_opt(secs, 0).unwrap()
+fn at(secs: i64) -> SystemTime {
+    affinidi_time::from_unix_seconds(secs).unwrap()
 }
 
-fn t(secs: i64) -> DateTime<Utc> {
+fn t(secs: i64) -> SystemTime {
     at(1_800_000_000 + secs)
 }
 
@@ -60,7 +60,7 @@ fn a_new_code_has_a_fresh_request_id_of_256_bits_and_a_capped_lifetime() {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     );
     assert_ne!(a.request_id, b.request_id);
-    assert_eq!(a.expires_at, t(600).timestamp());
+    assert_eq!(a.expires_at, affinidi_time::unix_seconds(t(600)));
     assert!(!a.link().unwrap().contains("_label"));
     assert!(FetchCode::new("did:key:z6Mkx", "", t(0), Duration::from_secs(600)).is_err());
     assert!(a.expired_at(t(600)) && !a.expired_at(t(599)));
@@ -115,13 +115,13 @@ async fn sign(doc: Value, key: &HolderKey) -> Value {
 }
 
 /// A fetch for `REQUEST_ID` from `vta` to `to`, issued at `issued`, unsigned.
-fn leg_b(vta: &str, to: &str, issued: DateTime<Utc>) -> Value {
+fn leg_b(vta: &str, to: &str, issued: SystemTime) -> Value {
     json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": crate::uris::FETCH_REQUEST,
         "issuer": vta,
         "recipient": to,
-        "issuedAt": issued.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(issued).unwrap(),
         "payload": { "requestId": REQUEST_ID },
     })
 }
@@ -245,7 +245,7 @@ async fn the_fixture_is_read_and_checked_as_it_says() {
         LegB::Ignore(_)
     ));
     // An hour later it is stale.
-    let later = read_at + chrono::TimeDelta::hours(1);
+    let later = read_at + Duration::from_hours(1);
     assert!(matches!(
         read_leg_b(&f["legB"], site, vta, later, &resolver).await,
         LegB::Ignore(_)
@@ -281,7 +281,7 @@ async fn the_fixture_is_read_and_checked_as_it_says() {
     assert_eq!(read["payload"]["response"], Value::Null);
     let response_type = format!("{request_type}#response");
     let thread = request["threadId"].as_str().unwrap();
-    let holds = |thread: &'static str, handed_over: DateTime<Utc>| {
+    let holds = |thread: &'static str, handed_over: SystemTime| {
         let (response, response_type, resolver) = (&response, &response_type, &resolver);
         async move {
             carried_response_holds(
@@ -291,7 +291,7 @@ async fn the_fixture_is_read_and_checked_as_it_says() {
                 site,
                 vta,
                 Some(handed_over),
-                handed_over + chrono::TimeDelta::seconds(5),
+                handed_over + Duration::from_secs(5),
                 resolver,
             )
             .await

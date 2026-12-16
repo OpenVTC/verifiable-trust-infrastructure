@@ -182,8 +182,7 @@ async fn run(over_tsp: bool) {
                 default_category: "general_preferences".into(),
             }],
             set_by: keyring.clone(),
-            // `.into()`: the instant in whatever time type `vta-hcp` uses.
-            set_at: affinidi_time::now().into(),
+            set_at: affinidi_time::now(),
             request: None,
         })
         .await

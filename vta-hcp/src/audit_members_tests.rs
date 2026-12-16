@@ -7,8 +7,8 @@
 
 #![allow(deprecated)] // create 0.1 is still served and is what the harness writes with.
 
-use chrono::{DateTime, Duration, Timelike, Utc};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 
 use crate::VtaHcp;
 use crate::audit::REDACTED_INITIATOR;
@@ -37,8 +37,8 @@ fn by(origin: &RequestOrigin) -> ManagementAuthority {
 }
 
 /// `t` in whole seconds, as every `useUntil` is.
-fn secs(t: DateTime<Utc>) -> DateTime<Utc> {
-    t.with_nanosecond(0).unwrap()
+fn secs(t: SystemTime) -> SystemTime {
+    crate::clock::whole_seconds(t)
 }
 
 fn entry_write(value: &str, assertion: Value) -> Value {
@@ -53,7 +53,7 @@ fn entry_write(value: &str, assertion: Value) -> Value {
 }
 
 /// The person writes `value` in `preferences`, with `assertion`.
-async fn person_writes(h: &Harness, value: &str, assertion: Value, now: DateTime<Utc>) {
+async fn person_writes(h: &Harness, value: &str, assertion: Value, now: SystemTime) {
     let o = admin();
     let p: entries_create::Payload = serde_json::from_value(entry_write(value, assertion)).unwrap();
     VtaHcp
@@ -63,7 +63,7 @@ async fn person_writes(h: &Harness, value: &str, assertion: Value, now: DateTime
 }
 
 /// The agent writes `value` under `issued`.
-async fn agent_writes(h: &Harness, issued: &IssuedGrant, value: &str, now: DateTime<Utc>) {
+async fn agent_writes(h: &Harness, issued: &IssuedGrant, value: &str, now: SystemTime) {
     let origin = agent_origin("t-write");
     let ctx = h.ctx(&origin, now);
     let mut body = entry_write(value, json!({ "declarationType": "person-declared" }));
@@ -83,7 +83,7 @@ async fn agent_writes(h: &Harness, issued: &IssuedGrant, value: &str, now: DateT
 }
 
 /// The agent queries under `issued`; the response.
-async fn query(h: &Harness, issued: &IssuedGrant, max: Option<u64>, now: DateTime<Utc>) -> Value {
+async fn query(h: &Harness, issued: &IssuedGrant, max: Option<u64>, now: SystemTime) -> Value {
     let origin = agent_origin("t-q");
     let ctx = h.ctx(&origin, now);
     let grant = verify_grant(&ctx, &issued.token, &Demand::read(None, PURPOSE))
@@ -98,7 +98,7 @@ async fn query(h: &Harness, issued: &IssuedGrant, max: Option<u64>, now: DateTim
     serde_json::to_value(VtaHcp.query_entries(&ctx, &grant, &q).await.unwrap()).unwrap()
 }
 
-async fn revoke(h: &Harness, issued: &IssuedGrant, now: DateTime<Utc>) -> NoticeId {
+async fn revoke(h: &Harness, issued: &IssuedGrant, now: SystemTime) -> NoticeId {
     let o = admin();
     let p: grants_revoke::Payload =
         serde_json::from_value(json!({ "grantId": issued.grant.grant_id.to_string() })).unwrap();
@@ -111,14 +111,14 @@ async fn revoke(h: &Harness, issued: &IssuedGrant, now: DateTime<Utc>) -> Notice
         .notice_id
 }
 
-async fn answer(h: &Harness, notice: &NoticeId, answer: NoticeAnswer, now: DateTime<Utc>) {
+async fn answer(h: &Harness, notice: &NoticeId, answer: NoticeAnswer, now: SystemTime) {
     VtaHcp
         .notice_answered(&h.ctx(&agent_origin("n"), now), notice, answer)
         .await
         .unwrap();
 }
 
-async fn summary(h: &Harness, now: DateTime<Utc>) -> Value {
+async fn summary(h: &Harness, now: SystemTime) -> Value {
     let o = admin();
     let p: disclosures_summary::Payload = serde_json::from_value(json!({})).unwrap();
     let r = VtaHcp
@@ -128,7 +128,7 @@ async fn summary(h: &Harness, now: DateTime<Utc>) -> Value {
     serde_json::to_value(r).unwrap()
 }
 
-async fn audit(h: &Harness, now: DateTime<Utc>) -> Vec<Value> {
+async fn audit(h: &Harness, now: SystemTime) -> Vec<Value> {
     let o = admin();
     let p: audit_read::Payload = serde_json::from_value(json!({})).unwrap();
     let r = VtaHcp
@@ -153,7 +153,7 @@ fn of_type<'a>(events: &'a [Value], kind: &str) -> Vec<&'a Value> {
 #[tokio::test]
 async fn hcp_8_6_a_delivered_notice_does_not_cut_another_grants_copies() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     person_writes(
         &h,
         "Window seat",
@@ -164,28 +164,25 @@ async fn hcp_8_6_a_delivered_notice_does_not_cut_another_grants_copies() {
     let g1 = issue(&h, "t-g1", t0).await;
     let g2 = issue(&h, "t-g2", t0).await;
     query(&h, &g1, None, t0).await;
-    let notice = revoke(&h, &g1, t0 + Duration::minutes(1)).await;
+    let notice = revoke(&h, &g1, t0 + Duration::from_mins(1)).await;
     answer(
         &h,
         &notice,
         NoticeAnswer::Acknowledged,
-        t0 + Duration::minutes(2),
+        t0 + Duration::from_mins(2),
     )
     .await;
-    let read_at = t0 + Duration::minutes(3);
+    let read_at = t0 + Duration::from_mins(3);
     query(&h, &g2, None, read_at).await;
 
-    let s = summary(&h, t0 + Duration::minutes(4)).await;
+    let s = summary(&h, t0 + Duration::from_mins(4)).await;
     let mine = &s["clients"][0];
     assert_eq!(mine["notification"], "delivered");
     assert_eq!(
         mine["usableUntil"],
         at(use_until(
             read_at,
-            g2.grant
-                .expires_at
-                .as_ref()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
+            g2.grant.expires_at.as_ref().map(|t| t.system_time())
         )),
         "G2's copies stay usable until their own useUntil"
     );
@@ -196,7 +193,7 @@ async fn hcp_8_6_a_delivered_notice_does_not_cut_another_grants_copies() {
 #[tokio::test]
 async fn hcp_8_6_an_abandoned_notice_does_not_revive_delivered_copies() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     person_writes(
         &h,
         "Window seat",
@@ -207,23 +204,17 @@ async fn hcp_8_6_an_abandoned_notice_does_not_revive_delivered_copies() {
     let g1 = issue(&h, "t-g1", t0).await;
     let g2 = issue(&h, "t-g2", t0).await;
     query(&h, &g2, None, t0).await;
-    query(&h, &g1, None, t0 + Duration::minutes(50)).await;
-    let n1 = revoke(&h, &g1, t0 + Duration::minutes(51)).await;
-    let delivered = t0 + Duration::minutes(52);
+    query(&h, &g1, None, t0 + Duration::from_mins(50)).await;
+    let n1 = revoke(&h, &g1, t0 + Duration::from_mins(51)).await;
+    let delivered = t0 + Duration::from_mins(52);
     answer(&h, &n1, NoticeAnswer::Acknowledged, delivered).await;
-    let n2 = revoke(&h, &g2, t0 + Duration::minutes(53)).await;
-    answer(&h, &n2, NoticeAnswer::Refused, t0 + Duration::minutes(54)).await;
+    let n2 = revoke(&h, &g2, t0 + Duration::from_mins(53)).await;
+    answer(&h, &n2, NoticeAnswer::Refused, t0 + Duration::from_mins(54)).await;
 
-    let s = summary(&h, t0 + Duration::minutes(55)).await;
+    let s = summary(&h, t0 + Duration::from_mins(55)).await;
     let mine = &s["clients"][0];
     assert_eq!(mine["notification"], "abandoned");
-    let g2_until = use_until(
-        t0,
-        g2.grant
-            .expires_at
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
-    );
+    let g2_until = use_until(t0, g2.grant.expires_at.as_ref().map(|t| t.system_time()));
     assert!(g2_until > secs(delivered));
     assert_eq!(
         mine["usableUntil"],
@@ -239,7 +230,7 @@ async fn hcp_8_6_an_abandoned_notice_does_not_revive_delivered_copies() {
 #[tokio::test]
 async fn hcp_3_7_a_clients_person_declared_write_is_unverified() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     let writer = issue(&h, "t-w", t0).await;
     agent_writes(&h, &writer, "Aisle seat, the agent says", t0).await;
     person_writes(
@@ -251,7 +242,7 @@ async fn hcp_3_7_a_clients_person_declared_write_is_unverified() {
     .await;
 
     let reader = issue(&h, "t-r", t0).await;
-    let r = query(&h, &reader, None, t0 + Duration::seconds(1)).await;
+    let r = query(&h, &reader, None, t0 + Duration::from_secs(1)).await;
     let standing = |value: &str| {
         r["entries"]
             .as_array()
@@ -287,7 +278,7 @@ async fn hcp_3_7_a_clients_person_declared_write_is_unverified() {
 #[tokio::test]
 async fn hcp_3_9_a_redacted_initiator_keeps_its_role() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     let grant = GrantId::new("urn:uuid:00000000-0000-4000-8000-000000000001");
     let client = Vid::new(AGENT);
     let cases = [
@@ -317,10 +308,10 @@ async fn hcp_3_9_a_redacted_initiator_keeps_its_role() {
     ];
     for (i, (event, _)) in cases.iter().enumerate() {
         let mut event = event.clone();
-        event.at = Some(t0 + Duration::seconds(i64::try_from(i).unwrap()));
+        event.at = Some(t0 + Duration::from_secs(u64::try_from(i).unwrap()));
         let key = format!(
             "ev:{:020}:{}",
-            event.at.unwrap().timestamp_micros(),
+            crate::clock::unix_micros(event.at.unwrap()),
             event.event_id
         );
         h.stores
@@ -336,7 +327,7 @@ async fn hcp_3_9_a_redacted_initiator_keeps_its_role() {
             .await
             .unwrap();
     }
-    let events = audit(&h, t0 + Duration::minutes(1)).await;
+    let events = audit(&h, t0 + Duration::from_mins(1)).await;
     assert_eq!(events.len(), cases.len());
     for (ev, (_, role)) in events.iter().zip(cases.iter()) {
         let initiator = &ev["participants"]["initiator"];
@@ -353,7 +344,7 @@ async fn hcp_3_9_a_redacted_initiator_keeps_its_role() {
 #[tokio::test]
 async fn hcp_8_2_participants_and_data_members_per_event_type() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     person_writes(
         &h,
         "Window seat",
@@ -362,10 +353,10 @@ async fn hcp_8_2_participants_and_data_members_per_event_type() {
     )
     .await;
     let g = issue(&h, "t-1", t0).await;
-    agent_writes(&h, &g, "Aisle seat", t0 + Duration::seconds(1)).await;
-    query(&h, &g, Some(3), t0 + Duration::seconds(2)).await;
-    revoke(&h, &g, t0 + Duration::seconds(3)).await;
-    let events = audit(&h, t0 + Duration::seconds(4)).await;
+    agent_writes(&h, &g, "Aisle seat", t0 + Duration::from_secs(1)).await;
+    query(&h, &g, Some(3), t0 + Duration::from_secs(2)).await;
+    revoke(&h, &g, t0 + Duration::from_secs(3)).await;
+    let events = audit(&h, t0 + Duration::from_secs(4)).await;
     let grant = serde_json::to_value(&g.grant).unwrap();
     let principal = grant["authorizingPrincipal"]["id"].clone();
     // No requesting party was bound: it is the Context Subject (HCP 3.4).
@@ -415,7 +406,7 @@ async fn hcp_8_2_participants_and_data_members_per_event_type() {
 #[tokio::test]
 async fn hcp_6_2_4_a_clients_create_records_its_copys_use_until() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     let g = issue(&h, "t-1", t0).await;
     agent_writes(&h, &g, "Aisle seat", t0).await;
     let row = h
@@ -428,10 +419,7 @@ async fn hcp_6_2_4_a_clients_create_records_its_copys_use_until() {
         row.event.use_until,
         Some(use_until(
             t0,
-            g.grant
-                .expires_at
-                .as_ref()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
+            g.grant.expires_at.as_ref().map(|t| t.system_time())
         ))
     );
     assert_eq!(row.event.version, Some(1));
@@ -454,8 +442,8 @@ async fn hcp_6_2_4_a_clients_create_records_its_copys_use_until() {
 #[tokio::test]
 async fn hcp_7_6_an_entrys_valid_until_applies_first() {
     let h = Harness::new();
-    let t0 = secs(Utc::now());
-    let valid = t0 + Duration::minutes(10);
+    let t0 = secs(crate::clock::now());
+    let valid = t0 + Duration::from_mins(10);
     person_writes(
         &h,
         "Window seat until the trip",
@@ -481,13 +469,7 @@ async fn hcp_7_6_an_entrys_valid_until_applies_first() {
             .unwrap()["useUntil"]
             .clone()
     };
-    let hour = use_until(
-        t0,
-        g.grant
-            .expires_at
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
-    );
+    let hour = use_until(t0, g.grant.expires_at.as_ref().map(|t| t.system_time()));
     assert_eq!(until_of("Window seat until the trip"), at(valid));
     assert_eq!(until_of("Window seat"), at(hour));
 
@@ -514,11 +496,11 @@ async fn hcp_7_6_an_entrys_valid_until_applies_first() {
 #[tokio::test]
 async fn hcp_8_6_an_empty_retrieval_counts_for_nothing() {
     let h = Harness::new();
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     let g = issue(&h, "t-1", t0).await;
     let r = query(&h, &g, None, t0).await;
     assert!(r["entries"].as_array().unwrap().is_empty());
-    let t1 = t0 + Duration::seconds(10);
+    let t1 = t0 + Duration::from_secs(10);
     person_writes(
         &h,
         "Window seat",
@@ -526,10 +508,10 @@ async fn hcp_8_6_an_empty_retrieval_counts_for_nothing() {
         t1,
     )
     .await;
-    let t2 = t0 + Duration::seconds(20);
+    let t2 = t0 + Duration::from_secs(20);
     query(&h, &g, None, t2).await;
 
-    let s = summary(&h, t2 + Duration::seconds(1)).await;
+    let s = summary(&h, t2 + Duration::from_secs(1)).await;
     let mine = &s["clients"][0];
     assert_eq!(mine["retrievals"], 1);
     assert_eq!(mine["firstAt"], at(t2));

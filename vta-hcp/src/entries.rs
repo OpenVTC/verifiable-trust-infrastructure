@@ -61,8 +61,8 @@
 
 #![allow(deprecated)] // create 0.1 is superseded by 0.2 and still served; 0.2 runs through it.
 
-use chrono::{DateTime, Duration, Timelike, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority, Vid};
@@ -110,9 +110,9 @@ const UNCONFIGURED_PROVIDER: &str = crate::stub::fixtures::PROVIDER_ID;
 /// of an hour after `now` (the cap for a client with no notification
 /// endpoint, HCP 6.2.3) and the grant's `expiresAt`, in whole seconds.
 #[must_use]
-pub fn use_until(now: DateTime<Utc>, grant_expires: Option<DateTime<Utc>>) -> DateTime<Utc> {
-    let cap = now + Duration::from_std(NO_ENDPOINT_USE_UNTIL).unwrap_or(Duration::hours(1));
-    let cap = cap.with_nanosecond(0).unwrap_or(cap);
+pub fn use_until(now: SystemTime, grant_expires: Option<SystemTime>) -> SystemTime {
+    let cap = crate::clock::add(now, NO_ENDPOINT_USE_UNTIL);
+    let cap = crate::clock::whole_seconds(cap);
     grant_expires.map_or(cap, |e| e.min(cap))
 }
 
@@ -123,13 +123,13 @@ pub fn use_until(now: DateTime<Utc>, grant_expires: Option<DateTime<Utc>>) -> Da
 /// longer holds is not usable for an hour. Whole seconds, rounded down.
 #[must_use]
 pub fn disclosure_use_until(
-    now: DateTime<Utc>,
-    grant_expires: Option<DateTime<Utc>>,
+    now: SystemTime,
+    grant_expires: Option<SystemTime>,
     entry: &EntryRecord,
-) -> DateTime<Utc> {
+) -> SystemTime {
     let until = use_until(now, grant_expires);
     match effective_valid_until(entry) {
-        Some(valid) => until.min(valid.with_nanosecond(0).unwrap_or(valid)),
+        Some(valid) => until.min(crate::clock::whole_seconds(valid)),
         None => until,
     }
 }
@@ -138,9 +138,9 @@ pub fn disclosure_use_until(
 /// and its content credential's `validUntil` (HCP 14.2, 14.6: an entry whose
 /// credential has expired is not disclosed to a Context Client).
 #[must_use]
-pub fn effective_valid_until(entry: &EntryRecord) -> Option<DateTime<Utc>> {
+pub fn effective_valid_until(entry: &EntryRecord) -> Option<SystemTime> {
     let asserted = match &entry.write.assertion.valid_until {
-        Some(Some(valid)) => Some(chrono::DateTime::<chrono::Utc>::from(valid.system_time())),
+        Some(Some(valid)) => Some(valid.system_time()),
         _ => None,
     };
     let credential = serde_json::to_value(&entry.write).ok().and_then(|w| {
@@ -194,8 +194,8 @@ pub const ASSURANCE_CRYPTOGRAPHICALLY_VERIFIED: &str = "cryptographically-verifi
 pub const ASSURANCE_UNVERIFIED: &str = "unverified";
 
 /// `t` in RFC 3339, whole seconds.
-pub(crate) fn at(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+pub(crate) fn at(t: SystemTime) -> String {
+    crate::clock::secs(t)
 }
 
 /// The provider's identifier (HCP 8.2): the VTA's DID.
@@ -279,7 +279,7 @@ pub(crate) fn disclosure_json(
     entry: &EntryRecord,
     r#ref: &str,
     categories: Option<&[String]>,
-    use_until: DateTime<Utc>,
+    use_until: SystemTime,
 ) -> Result<Value, HcpError> {
     let write = serde_json::to_value(&entry.write)
         .map_err(|e| HcpError::Internal(format!("stored entry: {e}")))?;
@@ -472,7 +472,7 @@ pub(crate) async fn entry_json(ctx: &HcpCtx<'_>, entry: &EntryRecord) -> Result<
 /// The status shown for `entry` at `now`: its own, except that an `active`
 /// entry whose content credential is past its `validUntil` is `expired`
 /// (HCP 14.6, 4.2.4); kept, as the person may still read it.
-fn shown_status(now: DateTime<Utc>, entry: &EntryRecord, write: &Value) -> &'static str {
+fn shown_status(now: SystemTime, entry: &EntryRecord, write: &Value) -> &'static str {
     let lapsed = crate::vc_evidence::content_credential(write)
         .and_then(crate::vc_evidence::credential_valid_until)
         .is_some_and(|v| v <= now);
@@ -485,7 +485,7 @@ fn shown_status(now: DateTime<Utc>, entry: &EntryRecord, write: &Value) -> &'sta
 
 /// The HCP `Entry` for `entry`, its write, subject and provenance.
 fn entry_doc(
-    now: DateTime<Utc>,
+    now: SystemTime,
     entry: &EntryRecord,
     write: &Value,
     subject: Value,
@@ -676,7 +676,7 @@ pub(crate) async fn withheld(
     grant: &VerifiedGrant,
     categories: &[String],
     redelivered: bool,
-    until: DateTime<Utc>,
+    until: SystemTime,
 ) -> Result<bool, HcpError> {
     let now = ctx.now();
     if redelivered && now >= until {

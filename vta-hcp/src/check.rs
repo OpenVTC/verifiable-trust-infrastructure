@@ -38,7 +38,7 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 
 use crate::ctx::{HcpCtx, Vid};
 use crate::error::{HcpError, InvalidTokenCause, OutsideGrantCause};
@@ -234,7 +234,7 @@ impl Denial {
 ///         categories: Vec::new(),
 ///         purpose: None,
 ///         denial: vta_hcp::check::Denial::none(),
-///         checked_at: chrono::Utc::now(),
+///         checked_at: std::time::SystemTime::now(),
 ///     }
 /// }
 /// ```
@@ -245,7 +245,7 @@ pub struct VerifiedGrant {
     categories: Vec<String>,
     purpose: Option<String>,
     denial: Denial,
-    checked_at: DateTime<Utc>,
+    checked_at: SystemTime,
 }
 
 impl VerifiedGrant {
@@ -283,7 +283,7 @@ impl VerifiedGrant {
 
     /// The grant's `expiresAt` (a disclosure's `useUntil` never passes it).
     #[must_use]
-    pub fn expires_at(&self) -> Option<DateTime<Utc>> {
+    pub fn expires_at(&self) -> Option<SystemTime> {
         self.record.expires_at()
     }
 
@@ -296,7 +296,7 @@ impl VerifiedGrant {
 
     /// The instant the check ran at (the request's `now`).
     #[must_use]
-    pub fn checked_at(&self) -> DateTime<Utc> {
+    pub fn checked_at(&self) -> SystemTime {
         self.checked_at
     }
 }
@@ -415,11 +415,9 @@ async fn revoked(stores: &crate::HcpStores, record: &GrantRecord) -> Result<bool
 /// `expiresAt` (decision 21). A persistent grant has no `expiresAt`; its token
 /// ends [`PERSISTENT_TOKEN_LIFETIME`] after minting (HCP 13.4), and the client
 /// renews it (`hcp/grants/renew`).
-pub(crate) fn token_ends_at(record: &GrantRecord, row: &TokenRecord) -> DateTime<Utc> {
+pub(crate) fn token_ends_at(record: &GrantRecord, row: &TokenRecord) -> SystemTime {
     record.expires_at().unwrap_or_else(|| {
-        row.minted_at
-            + chrono::Duration::from_std(crate::policy::PERSISTENT_TOKEN_LIFETIME)
-                .unwrap_or(chrono::Duration::MAX)
+        crate::clock::add(row.minted_at, crate::policy::PERSISTENT_TOKEN_LIFETIME)
     })
 }
 
@@ -433,7 +431,7 @@ pub(crate) fn token_ends_at(record: &GrantRecord, row: &TokenRecord) -> DateTime
 /// removal.
 pub async fn sweep_ended_tokens(
     stores: &crate::HcpStores,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<usize, HcpError> {
     let mut removed = 0;
     for (key, row) in stores.token_rows().await? {

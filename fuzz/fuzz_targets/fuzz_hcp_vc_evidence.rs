@@ -42,9 +42,9 @@ fuzz_target!(|data: &[u8]| {
     let Ok(credential) = serde_json::from_slice::<Value>(data) else {
         return;
     };
-    let now = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let now = std::time::SystemTime::from(
+        chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap(),
+    );
     let sources = CredentialSources::new(Arc::new(TrustTaskVmResolver::default()), None);
     let _ = block_on(verify_credential(&credential, Some(&sources), now));
     let issuer = credential

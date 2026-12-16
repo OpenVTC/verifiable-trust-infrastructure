@@ -18,14 +18,14 @@
 //! forgets every cursor, and a client starts again from the first page.
 //! Lapsed rows are swept whenever a cursor is issued.
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, SystemTime};
 
 use crate::ctx::{HcpCtx, ManagementAuthority, Vid};
 use crate::error::HcpError;
 
 /// How long an issued cursor stays valid (HCP 9.5: at least 300 seconds).
-pub const CURSOR_LIFETIME: Duration = Duration::minutes(15);
+pub const CURSOR_LIFETIME: Duration = Duration::from_secs(15 * 60);
 
 /// The `message` refusing a cursor that cannot be honoured, whatever the
 /// reason (HCP 9.5; `hcp/audit/read` "Errors").
@@ -52,7 +52,8 @@ struct CursorRow {
     filters: String,
     after: String,
     issued_to: Vid,
-    expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    expires_at: SystemTime,
 }
 
 /// The position `cursor` continues from, if it was issued by this provider
@@ -115,9 +116,22 @@ pub(crate) async fn issue(
                 filters: filters.to_owned(),
                 after,
                 issued_to: by.admin().clone(),
-                expires_at: ctx.now() + CURSOR_LIFETIME,
+                expires_at: crate::clock::add(ctx.now(), CURSOR_LIFETIME),
             },
         )
         .await?;
     Ok(token)
+}
+
+#[cfg(test)]
+mod stored_form_tests {
+    use super::CursorRow;
+
+    /// A `cur:` row as chrono's serde wrote it reads and is written the same.
+    #[test]
+    fn a_cursor_row_reads_and_writes_as_chrono_wrote_it() {
+        let json = r#"{"pager":"audit","filters":"{}","after":"ev:1","issuedTo":"did:key:z6MkAdmin","expiresAt":"2026-12-16T09:45:15.123456789Z"}"#;
+        let row: CursorRow = serde_json::from_str(json).unwrap();
+        assert_eq!(serde_json::to_string(&row).unwrap(), json);
+    }
 }
