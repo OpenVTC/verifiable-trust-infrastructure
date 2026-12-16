@@ -502,7 +502,7 @@ async fn check_own_entry(
         }
     };
     let listing = answer["entry"]["listing"].clone();
-    let vsc = verify_signed_by(&listing, network, resolver, Utc::now())
+    let vsc = verify_signed_by(&listing, network, resolver, std::time::SystemTime::now())
         .await
         .map_err(|e| {
             EntryCheck::Unconfirmed(InvalidListing, format!("the listing does not verify: {e}"))
@@ -599,7 +599,8 @@ async fn register_with(
         .await
         .map_err(refused)?;
     let acceptance = accepted["group"]["acceptance"].clone();
-    let vsc = verify_signed_by(&acceptance, network, resolver, Utc::now()).await?;
+    let vsc =
+        verify_signed_by(&acceptance, network, resolver, std::time::SystemTime::now()).await?;
     if vsc.predicate() != Some(GROUP_REGISTERED_V1) || vsc.subject() != group.group_did {
         return Err(NetError::Refused(
             "the network's acceptance does not name the group".into(),
@@ -729,7 +730,13 @@ pub async fn join(
             "the network's offer is not a membership of this community".into(),
         ));
     }
-    let ack = member::acknowledge_as(&offer, &community, signing_time(), None).await?;
+    let ack = member::acknowledge_as(
+        &offer,
+        &community,
+        std::time::SystemTime::from(signing_time()),
+        None,
+    )
+    .await?;
     let answer = ask::<acknowledge::Payload>(
         &client,
         &community,
@@ -738,7 +745,8 @@ pub async fn join(
     )
     .await?;
     let grant = answer["entry"]["grant"].clone();
-    let grant_vc = verify_signed_by(&grant, network, &resolver, Utc::now()).await?;
+    let grant_vc =
+        verify_signed_by(&grant, network, &resolver, std::time::SystemTime::now()).await?;
     let mut claims = ack.clone();
     if let Some(o) = claims.as_object_mut() {
         o.remove("proof");
@@ -792,7 +800,12 @@ pub async fn repudiate(
     let url = url.trim_end_matches('/');
     let (client, profile) = session(state, url, network).await?;
     let listing = own_listing(&client, network, &community, &resolver(state)).await?;
-    let repudiation = member::repudiate_as(&listing, &community, signing_time()).await?;
+    let repudiation = member::repudiate_as(
+        &listing,
+        &community,
+        std::time::SystemTime::from(signing_time()),
+    )
+    .await?;
     ask::<repudiate_task::Payload>(
         &client,
         &community,
@@ -833,7 +846,12 @@ pub async fn leave(
         .filter(|m| m.state == State::Acknowledged)
         .ok_or(NetError::NotMember)?;
     let grant = membership.grant.clone().ok_or(NetError::NotMember)?;
-    let repudiation = member::repudiate_as(&grant, &community, signing_time()).await?;
+    let repudiation = member::repudiate_as(
+        &grant,
+        &community,
+        std::time::SystemTime::from(signing_time()),
+    )
+    .await?;
     ask::<repudiate_task::Payload>(
         &client(state, &membership.url)?,
         &community,
@@ -917,7 +935,7 @@ pub async fn deliver(
     let verified = relay::verify(
         &envelope,
         &resolver(state),
-        Utc::now(),
+        std::time::SystemTime::now(),
         relay::DEFAULT_MAX_HOPS,
     )
     .await

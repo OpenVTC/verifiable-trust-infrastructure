@@ -15,7 +15,7 @@
 //!   itself, with `didcomm_service_post_quantum` as the template's
 //!   `SERVICE_DIDCOMM`.
 //!
-//!   **The one exception, on request:** `vta/webvh/dids/update/1.3` with
+//!   **The one exception, on request:** `vta/webvh/dids/update/1.4` with
 //!   `pqHybridDidcomm: true` on a DID that is not the VTA's own. The caller
 //!   vouches that whoever receives that DID's DIDComm can open the envelope —
 //!   the case it exists for is a mediator whose DID this VTA manages, which
@@ -84,7 +84,7 @@ pub(crate) async fn manage_own(
 /// `[crypto] pq_hybrid_didcomm` (`enabled`), the ML-KEM-1024 key-agreement keys
 /// its next document lists (`keys`), the fragment of one this entry adds and
 /// installs when it applies (`adding`), and the resolver its secrets are read
-/// from. Shared by [`manage_own`] and `vta/webvh/dids/update/1.3`.
+/// from. Shared by [`manage_own`] and `vta/webvh/dids/update/1.4`.
 pub(crate) async fn own_profile_on(
     enabled: bool,
     keys: &[crate::self_keys::SelfKey],

@@ -1,7 +1,6 @@
 //! The role model and the document: the registry, the renderer and the
 //! key-role-identity check, named by the requirement each holds.
 
-use chrono::{TimeZone, Utc};
 use serde_json::{Value, json};
 use vta_sdk::key_assurance::{
     Cap, History, KeyAssuranceLevel, RecoveryCommitment, VersionFacts, WitnessFact,
@@ -267,7 +266,7 @@ fn vti_key_071_a_key_reused_across_roles_is_refused() {
     let revoked = RevokedKey {
         key_type: k.key_type,
         public_key: k.public_key.clone(),
-        compromised_since: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+        compromised_since: affinidi_time::parse_rfc3339("2026-12-01T00:00:00Z").unwrap(),
     };
     assert_eq!(
         render(&base(), &[k], &[revoked], &Assurance::RoleSeparated),
@@ -435,7 +434,7 @@ fn vti_key_126_127_a_revoked_key_keeps_its_method_with_revoked() {
     let revoked = RevokedKey {
         key_type: KeyType::Ed25519,
         public_key: vec![8; 32],
-        compromised_since: Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap(),
+        compromised_since: affinidi_time::parse_rfc3339("2026-12-01T12:00:00Z").unwrap(),
     };
     let doc = render(&base(), &layout(), &[revoked], &Assurance::RoleSeparated).unwrap();
     let vms = doc["verificationMethod"].as_array().unwrap();

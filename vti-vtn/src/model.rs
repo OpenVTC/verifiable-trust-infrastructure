@@ -2,9 +2,9 @@
 
 use std::fmt;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 
 /// What kind of party an entry lists (VTI-VTN-031): a community whose members are
 /// subjects, or a network whose members are further entries.
@@ -125,7 +125,8 @@ pub struct Issued {
 /// A state change, kept for audit and shown in the entry's history.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct StateChange {
-    pub at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub at: SystemTime,
     pub from: Option<EntryState>,
     pub to: EntryState,
     pub reason: Option<String>,
@@ -169,8 +170,10 @@ pub struct Entry {
     #[serde(default)]
     pub profile: EntryProfile,
     pub state: EntryState,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 
     /// The listing VSC (network → party). Always present.
     pub listing: Issued,
@@ -204,5 +207,47 @@ impl Entry {
             .as_ref()
             .and_then(|g| g.credential.get("id"))
             .and_then(Value::as_str)
+    }
+}
+
+#[cfg(test)]
+mod stored_time_forms {
+    use super::*;
+    use crate::groups::RegisteredGroup;
+
+    /// A `StateChange` as releases with chrono in the API stored it reads back
+    /// to the same instant and re-serializes byte for byte (RFC 3339, `Z`, as
+    /// many fractional digits as needed).
+    #[test]
+    fn a_state_change_written_with_chrono_round_trips() {
+        for at in [
+            "2026-06-01T12:00:00Z",
+            "2026-06-01T12:00:00.123Z",
+            "2026-06-01T12:00:00.123456Z",
+            "2026-06-01T12:00:00.123456789Z",
+        ] {
+            let chrono_at: chrono::DateTime<chrono::Utc> = at.parse().unwrap();
+            let stored = format!(
+                r#"{{"at":{},"from":"listed","to":"acknowledged","reason":null}}"#,
+                serde_json::to_string(&chrono_at).unwrap()
+            );
+            let change: StateChange = serde_json::from_str(&stored).unwrap();
+            assert_eq!(change.at, SystemTime::from(chrono_at));
+            assert_eq!(serde_json::to_string(&change).unwrap(), stored);
+        }
+    }
+
+    #[test]
+    fn a_registered_group_written_with_chrono_round_trips() {
+        let stored = r#"{"member":"did:key:zM","role":"admins","group":"did:key:zG","endpoint":"https://m.example/","registration":{},"acceptance":{"credential":{},"status_index":3},"registeredAt":"2026-12-13T05:00:00.500Z"}"#;
+        let group: RegisteredGroup = serde_json::from_str(stored).unwrap();
+        assert_eq!(serde_json::to_string(&group).unwrap(), stored);
+    }
+
+    #[test]
+    fn a_network_index_written_with_chrono_round_trips() {
+        let stored = r#"{"type":"VtnIndex","network":"did:key:zN","name":"n","owner":"did:key:zO","framework":{"iri":"https://f.example/","version":"1"},"determinedAt":"2026-12-13T05:00:00.000001Z","entries":[]}"#;
+        let index: crate::index::NetworkIndex = serde_json::from_str(stored).unwrap();
+        assert_eq!(serde_json::to_string(&index).unwrap(), stored);
     }
 }

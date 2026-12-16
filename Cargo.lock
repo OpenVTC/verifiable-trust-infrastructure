@@ -9065,7 +9065,6 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.23.1",
- "chrono",
  "clap",
  "dtg-credentials",
  "ed25519-dalek 3.0.0",
@@ -11714,7 +11713,6 @@ dependencies = [
  "argon2 0.6.0",
  "async-trait",
  "base64 0.23.1",
- "chrono",
  "hex",
  "rand 0.10.2",
  "serde",
@@ -11804,9 +11802,9 @@ dependencies = [
 name = "vta-external"
 version = "0.49.0"
 dependencies = [
+ "affinidi-time",
  "async-trait",
  "base64 0.23.1",
- "chrono",
  "hex",
  "hmac 0.13.0",
  "rand 0.10.2",
@@ -11879,7 +11877,7 @@ dependencies = [
 name = "vta-key-roles"
 version = "0.5.0"
 dependencies = [
- "chrono",
+ "affinidi-time",
  "hex",
  "jsonschema 0.64.1",
  "multibase",
@@ -11901,9 +11899,9 @@ dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-crypto",
  "affinidi-tdk",
+ "affinidi-time",
  "base64 0.23.1",
  "bip39",
- "chrono",
  "ed25519-dalek 3.0.0",
  "hex",
  "hkdf 0.13.0",
@@ -11943,7 +11941,6 @@ dependencies = [
  "affinidi-tdk",
  "affinidi-time",
  "anyhow",
- "chrono",
  "clap",
  "ed25519-dalek 3.0.0",
  "multibase",
@@ -12004,8 +12001,8 @@ dependencies = [
 name = "vta-persona"
 version = "0.66.0"
 dependencies = [
+ "affinidi-time",
  "async-trait",
- "chrono",
  "hmac 0.13.0",
  "serde",
  "serde_json",
@@ -12159,6 +12156,7 @@ dependencies = [
  "hex",
  "hkdf 0.13.0",
  "hmac 0.13.0",
+ "hpke",
  "http-body-util",
  "ipnetwork",
  "keyring-core",
@@ -12256,8 +12254,8 @@ name = "vta-support"
 version = "0.63.0"
 dependencies = [
  "aes-gcm 0.11.1",
+ "affinidi-time",
  "base64 0.23.1",
- "chrono",
  "ed25519-dalek 3.0.0",
  "hex",
  "hkdf 0.13.0",
@@ -12280,13 +12278,14 @@ dependencies = [
 name = "vta-sweepers"
 version = "0.61.0"
 dependencies = [
- "chrono",
+ "affinidi-time",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "vta-audit",
  "vta-keyspaces",
+ "vta-sdk",
  "vta-vault",
  "vti-common",
 ]
@@ -12297,6 +12296,7 @@ version = "0.65.0"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
+ "affinidi-time",
  "aws-config",
  "aws-lc-rs",
  "aws-sdk-dynamodb",
@@ -12305,7 +12305,6 @@ dependencies = [
  "base64 0.23.1",
  "bip39",
  "cbc 0.2.1",
- "chrono",
  "ciborium",
  "didwebvh-rs",
  "hex",
@@ -12372,10 +12371,10 @@ dependencies = [
  "affinidi-sd-jwt",
  "affinidi-secrets-resolver",
  "affinidi-status-list",
+ "affinidi-time",
  "affinidi-vc",
  "async-trait",
  "base64 0.23.1",
- "chrono",
  "coset 0.4.2",
  "ed25519-dalek 3.0.0",
  "multibase",
@@ -12412,7 +12411,7 @@ dependencies = [
 name = "vtc-audit"
 version = "0.22.0"
 dependencies = [
- "chrono",
+ "affinidi-time",
  "hex",
  "hmac 0.13.0",
  "serde",
@@ -12696,8 +12695,8 @@ dependencies = [
 name = "vti-mcp-common"
 version = "0.1.0"
 dependencies = [
+ "affinidi-time",
  "axum",
- "chrono",
  "getrandom 0.4.3",
  "reqwest",
  "rmcp",
@@ -12770,7 +12769,6 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "chacha20poly1305 0.11.0",
- "chrono",
  "getrandom 0.2.17",
  "getrandom 0.4.3",
  "hkdf 0.13.0",
@@ -12785,6 +12783,7 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
+ "time",
  "tls_codec",
  "tokio",
  "tracing",
@@ -12804,7 +12803,6 @@ dependencies = [
  "affinidi-tdk",
  "async-trait",
  "base64 0.23.1",
- "chrono",
  "dtg-credentials",
  "ed25519-dalek 3.0.0",
  "getrandom 0.4.3",
@@ -12824,7 +12822,6 @@ version = "0.24.0"
 dependencies = [
  "async-trait",
  "axum",
- "chrono",
  "serde",
  "serde_json",
  "tracing",
@@ -12847,7 +12844,6 @@ dependencies = [
  "affinidi-secrets-resolver",
  "affinidi-tdk",
  "base64 0.23.1",
- "chrono",
  "dtg-credentials",
  "ed25519-dalek 3.0.0",
  "futures-lite",
@@ -12985,8 +12981,8 @@ dependencies = [
 name = "vti-vetting-pcs"
 version = "0.46.0"
 dependencies = [
+ "affinidi-time",
  "ark-serialize",
- "chrono",
  "group 0.14.0",
  "hex",
  "predicate-credential-system",
@@ -13006,9 +13002,9 @@ dependencies = [
 name = "vti-voting"
 version = "0.42.0"
 dependencies = [
+ "affinidi-time",
  "ark-serialize",
  "chacha20poly1305 0.11.0",
- "chrono",
  "curve25519-dalek 5.1.0",
  "multibase",
  "predicate-credential-system",
@@ -13031,10 +13027,10 @@ version = "0.1.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-rate-limit",
+ "affinidi-time",
  "anyhow",
  "async-trait",
  "axum",
- "chrono",
  "clap",
  "ed25519-dalek 3.0.0",
  "http-body-util",
@@ -13067,6 +13063,7 @@ dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-resolver-cache-sdk",
  "affinidi-secrets-resolver",
+ "affinidi-time",
  "base64 0.23.1",
  "chrono",
  "dtg-credentials",
@@ -13120,6 +13117,7 @@ dependencies = [
  "affinidi-messaging-sdk",
  "affinidi-secrets-resolver",
  "affinidi-tdk",
+ "affinidi-time",
  "anyhow",
  "async-trait",
  "axum",

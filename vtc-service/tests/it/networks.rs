@@ -95,7 +95,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
             iri: format!("{url}/gf"),
             version: "1.0".into(),
         },
-        at,
+        std::time::SystemTime::from(at),
         credential_status(&url, 0),
     )
     .unwrap();
@@ -103,8 +103,8 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
     let offer = membership_offer(
         identity.did(),
         community,
-        at,
-        Some(at + Duration::days(30)),
+        std::time::SystemTime::from(at),
+        Some(std::time::SystemTime::from(at + Duration::days(30))),
         json!([]),
     );
     let did = identity.did().to_string();
@@ -236,7 +236,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                     &issuer,
                     &me,
                     &LocalDidKeyResolver,
-                    Utc::now(),
+                    std::time::SystemTime::from(Utc::now()),
                 )
                 .await
                 else {
@@ -246,7 +246,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                     &me,
                     &reg.group,
                     &doc,
-                    Utc::now() - Duration::seconds(30),
+                    std::time::SystemTime::from(Utc::now() - Duration::seconds(30)),
                     json!([]),
                 )
                 .unwrap();
@@ -267,7 +267,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                     &n.offer,
                     &issuer,
                     &LocalDidKeyResolver,
-                    Utc::now(),
+                    std::time::SystemTime::from(Utc::now()),
                 )
                 .await
                 .is_err()
@@ -290,7 +290,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                     &n.listing,
                     n.grant.as_ref(),
                     &LocalDidKeyResolver,
-                    Utc::now(),
+                    std::time::SystemTime::from(Utc::now()),
                 )
                 .await
                 .is_err()
@@ -570,8 +570,8 @@ async fn envelope(origin: &Identity, hop: &Identity, group: &str) -> Value {
             body: "09:00 UTC".into(),
             reply_to: None,
         },
-        Duration::hours(1),
-        Utc::now(),
+        (Duration::hours(1)).to_std().unwrap(),
+        std::time::SystemTime::from(Utc::now()),
     )
     .await
     .unwrap();

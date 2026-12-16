@@ -26,6 +26,7 @@
 //! clears what is still bound — finishes the job.
 
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
 use vti_common::error::AppError;
 
@@ -156,10 +157,7 @@ impl PersonaStore {
     ///
     /// Reads already treat a lapsed binding as cleared; this is what stops the
     /// row claiming otherwise and what retires the face.
-    pub async fn expire_bindings(
-        &self,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Vec<Lapsed>, AppError> {
+    pub async fn expire_bindings(&self, now: SystemTime) -> Result<Vec<Lapsed>, AppError> {
         let mut lapsed = Vec::new();
         {
             let _guard = self.write_lock.lock().await;
@@ -356,7 +354,7 @@ mod tests {
     }
 
     fn soon() -> String {
-        (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339()
+        crate::time_fmt::rfc3339_offset(crate::time_fmt::shift(SystemTime::now(), 3600))
     }
 
     #[tokio::test]
@@ -444,7 +442,7 @@ mod tests {
 
         // Past `until`, as seen from later: the sweep clears it and retires
         // the face, which is worn nowhere else.
-        let later = chrono::Utc::now() + chrono::Duration::hours(2);
+        let later = crate::time_fmt::shift(SystemTime::now(), 7200);
         let lapsed = s.expire_bindings(later).await.unwrap();
         assert_eq!(lapsed.len(), 1);
         assert!(lapsed[0].retired);
@@ -484,7 +482,10 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-        row.binding.until = Some((chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339());
+        row.binding.until = Some(crate::time_fmt::rfc3339_offset(crate::time_fmt::shift(
+            SystemTime::now(),
+            -60,
+        )));
         s.ks.insert(key, &row).await.unwrap();
 
         assert!(
@@ -518,7 +519,7 @@ mod tests {
         .await
         .unwrap();
         let lapsed = s
-            .expire_bindings(chrono::Utc::now() + chrono::Duration::hours(2))
+            .expire_bindings(crate::time_fmt::shift(SystemTime::now(), 7200))
             .await
             .unwrap();
         assert_eq!(lapsed.len(), 1);
@@ -543,7 +544,8 @@ mod tests {
     async fn a_binding_refuses_an_until_in_the_past_or_without_a_face() {
         let (_d, s) = fresh().await;
         let face = worn_pool_face(&s, "conf", "did:key:z6MkA").await;
-        let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+        let past =
+            crate::time_fmt::rfc3339_offset(crate::time_fmt::shift(SystemTime::now(), -3600));
         assert!(
             s.set_binding(
                 "conf",

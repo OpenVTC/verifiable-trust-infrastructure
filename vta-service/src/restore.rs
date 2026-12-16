@@ -156,7 +156,7 @@ pub async fn audit_restore_once(state: &AppState) -> Result<(), AppError> {
         p.source_environment
             .map_or_else(|| "unknown".to_string(), |e| e.to_string()),
         p.target_environment,
-        p.staged_at.to_rfc3339(),
+        chrono::DateTime::<chrono::Utc>::from(p.staged_at).to_rfc3339(),
         if p.internal_keys_lost.is_empty() {
             String::new()
         } else {
@@ -791,15 +791,15 @@ mod tests {
             public_material: None,
             secret: secret.then(|| vta_external::model::SecretInfo {
                 fingerprint: "zQmBeforeTheBackup".into(),
-                set_at: now,
+                set_at: now.into(),
                 seed_id: 0,
             }),
             bindings: Vec::new(),
             // As after a probe that cleared it: the restore must set it again.
             provider_setup_required: false,
             last_probe: None,
-            created_at: now,
-            updated_at: now,
+            created_at: now.into(),
+            updated_at: now.into(),
         }
     }
 

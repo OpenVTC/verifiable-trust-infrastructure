@@ -109,7 +109,7 @@ pub async fn delete(
     accounts
         .insert_raw(
             retired_key(context, id),
-            chrono::Utc::now().to_rfc3339().into_bytes(),
+            vta_sdk::tt_time::now_rfc3339_offset().into_bytes(),
         )
         .await?;
     vta_keys::imported::delete_secret(secrets, &secret_key_id(context, id)).await?;
@@ -184,7 +184,7 @@ pub async fn forget_secrets_after_restore(
         }
         rec.secret = None;
         rec.provider_setup_required = true;
-        rec.updated_at = chrono::Utc::now();
+        rec.updated_at = affinidi_time::now();
         put(accounts, &rec).await?;
         changed += 1;
     }

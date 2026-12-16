@@ -236,7 +236,7 @@ fn the_store_loaders_refuse_the_material_refused() {
 /// The VTA's own ML-KEM-1024 secrets load from one place
 /// (`server::load_own_ml_kem_secrets`, through key custody's record door):
 /// at boot, when a `keys/add` applies, and when the own-DID completion
-/// promotes a key — the one `vta/webvh/dids/update/1.3` minted, or a
+/// promotes a key — the one `vta/webvh/dids/update/1.4` minted, or a
 /// rotation's successor. Nothing else derives one, and the update path never
 /// puts one into a resolver itself.
 #[test]

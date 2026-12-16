@@ -21,12 +21,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use chrono::{DateTime, NaiveTime, Utc};
 use predicate_credential_system::{
     pcreds::{Backend, CredentialRequest, IssuanceStatement},
     sigma::FSProof,
 };
 use serde::Serialize;
+use std::time::{Duration, SystemTime};
 use vta_sdk::{
     protocols::vetting::{VettingMethod, VettingRelationship, VettingRequirements},
     vetting::requirements::{Evaluation, StatementFacts, evaluate as count},
@@ -243,7 +243,7 @@ impl Verifier {
     /// [`ProtoError::DuplicateTag`] for a malformed submission;
     /// [`ProtoError::AttestationRejected`] if the identifier binding does not match;
     /// [`ProtoError::ProofRejected`] if `id_Q` or `π_iss` does not verify.
-    pub fn submit(&mut self, sub: &Submission, now: DateTime<Utc>) -> Result<Decision, ProtoError> {
+    pub fn submit(&mut self, sub: &Submission, now: SystemTime) -> Result<Decision, ProtoError> {
         let attestations = &sub.request.attestations;
         if attestations.len() > MAX_ATTESTATIONS {
             return Err(ProtoError::TooManyAttestations {
@@ -307,7 +307,11 @@ impl Verifier {
             if meta.requirements_digest != self.params.requirements_digest {
                 failures.push("requirements-digest-mismatch".to_string());
             }
-            if now.date_naive() > meta.valid_until {
+            // Past the UTC day `validUntil` names: at or after the next midnight.
+            if now
+                .duration_since(meta.valid_until.start_of_day_utc())
+                .is_ok_and(|into| into >= Duration::from_secs(86_400))
+            {
                 failures.push("expired".to_string());
             }
             let mut eligible = verified && failures.is_empty();
@@ -336,11 +340,7 @@ impl Verifier {
                 document_classes: Vec::new(),
                 declared_relationship: meta.declared_relationship,
                 identity_commitment: meta.identity_commitment.clone(),
-                valid_from: DateTime::<Utc>::from_naive_utc_and_offset(
-                    meta.valid_from.and_time(NaiveTime::MIN),
-                    Utc,
-                )
-                .into(),
+                valid_from: meta.valid_from.start_of_day_utc(),
                 community_matches: meta.community == self.params.community,
                 eligible,
                 revoked: false,
@@ -364,7 +364,7 @@ impl Verifier {
     }
 
     /// Count an application as it stands now (withdrawals included).
-    pub fn evaluate(&self, id_text: &str, now: DateTime<Utc>) -> Decision {
+    pub fn evaluate(&self, id_text: &str, now: SystemTime) -> Decision {
         let kept: Vec<Kept> = self
             .applications
             .get(id_text)
@@ -380,7 +380,7 @@ impl Verifier {
                 f
             })
             .collect();
-        let evaluation = count(&self.params.requirements, &facts, now.into());
+        let evaluation = count(&self.params.requirements, &facts, now);
         let statements = kept
             .iter()
             .zip(&facts)

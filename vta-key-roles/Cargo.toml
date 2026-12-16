@@ -28,7 +28,7 @@ multibase = { workspace = true }
 serde = { workspace = true }
 uuid = { workspace = true }
 sha2 = { workspace = true }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 # Validates `methodParameters` against the method profile's own schema

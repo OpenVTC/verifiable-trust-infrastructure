@@ -1453,7 +1453,7 @@ pub(super) fn provenance_line(obj: &serde_json::Map<String, Value>) -> String {
         line.push_str(&format!("\nFor use: {purposes}{note}"));
     }
     if let Some(until) = obj.get("validUntil").and_then(Value::as_str) {
-        if vti_rooms::provenance::is_expired(obj, chrono::Utc::now()) {
+        if vti_rooms::provenance::is_expired(obj, vti_rooms::clock::now()) {
             line.push_str(&format!(
                 "\nEXPIRED: its author stopped standing behind it at {}.",
                 inert(until)

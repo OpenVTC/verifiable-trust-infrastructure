@@ -4,9 +4,9 @@
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use chrono::{DateTime, Utc};
 use rand::{SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_specs::voting::{
     election::register::v0_4::Manifest,
     trustees::{
@@ -37,8 +37,8 @@ const TRUSTEES: [&str; 3] = [
     "did:webvh:QmT3:t3.example",
 ];
 
-fn t(s: &str) -> DateTime<Utc> {
-    s.parse().unwrap()
+fn t(s: &str) -> SystemTime {
+    affinidi_time::parse_rfc3339(s).unwrap()
 }
 
 /// A trustee's request as the ballot box receives it. The box's host verifies the proof before

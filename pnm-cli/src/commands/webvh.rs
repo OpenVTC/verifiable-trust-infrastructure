@@ -128,14 +128,13 @@ pub(crate) async fn run(
         }
         WebvhCommands::XwingKeyDid {
             did,
-            list,
             remove,
             label,
             no_confirm,
         } => {
-            // clap's `xwing` group makes exactly one of the two present.
-            debug_assert!(list != remove);
-            webvh::cmd_webvh_did_xwing_key(client, &did, list, label, no_confirm).await
+            // `--remove` is required: this VTA lists no X-Wing key.
+            debug_assert!(remove);
+            webvh::cmd_webvh_did_xwing_key_remove(client, &did, label, no_confirm).await
         }
         WebvhCommands::PostureDid {
             did,

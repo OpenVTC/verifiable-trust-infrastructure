@@ -1648,15 +1648,9 @@ digest = "sha256:8b128cbc9fe9b93e677c78d4e96b5ce7cec3e831c7c37e81ddc7077ffb69849
 
 [[task]]
 slug = "vta/webvh/dids/update"
-version = "1.2"
-type_uri = "https://trusttasks.org/spec/vta/webvh/dids/update/1.2"
-digest = "sha256:b0396cb295e62d99ba4727ca2a7c1b103c7d92618b10435ea2182807ee84e6cc"
-
-[[task]]
-slug = "vta/webvh/dids/update"
-version = "1.3"
-type_uri = "https://trusttasks.org/spec/vta/webvh/dids/update/1.3"
-digest = "sha256:1b4d334f75d051343c8bbb76f256e7aed23b9f4b75acee611b79fe375ef61370"
+version = "1.4"
+type_uri = "https://trusttasks.org/spec/vta/webvh/dids/update/1.4"
+digest = "sha256:54a16ca81cce7269b47d6c47aff7eb2f2bc0e8cf5ef4297a71b094c51cd7a9ec"
 
 [[task]]
 slug = "vta/webvh/servers/domains"

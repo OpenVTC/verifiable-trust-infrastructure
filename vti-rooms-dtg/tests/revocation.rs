@@ -7,12 +7,13 @@
 use std::time::Duration as StdDuration;
 
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
-use chrono::{Duration, Utc};
 use dtg_credentials::{DTGCredential, IssuerScope};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 use vti_common::error::AppError;
 use vti_rooms::authz::{self, Action};
 use vti_rooms::blob_tasks::Refusal;
+use vti_rooms::clock;
 use vti_rooms::revocation::test_keyspace;
 use vti_rooms::revocation_tasks;
 use vti_rooms::wire::AuthorityPresentation;
@@ -45,11 +46,11 @@ fn verifier() -> DtgChainVerifier {
 }
 
 fn now() -> u64 {
-    Utc::now().timestamp() as u64
+    clock::unix_secs(clock::now())
 }
 
-fn rfc(t: chrono::DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc(t: SystemTime) -> String {
+    clock::rfc3339_secs(t)
 }
 
 /// A list signed by `signer` (the room, unless a test says otherwise).
@@ -57,7 +58,7 @@ async fn signed_list(room: &Room, signer: &Party, sequence: u64, entries: Vec<Va
     let mut doc = json!({
         "roomId": room.room_id,
         "sequence": sequence,
-        "issuedAt": rfc(Utc::now()),
+        "issuedAt": rfc(clock::now()),
         "entries": entries,
     });
     let proof = DataIntegrityProof::sign(&doc, &signer.secret, SignOptions::new())
@@ -67,7 +68,7 @@ async fn signed_list(room: &Room, signer: &Party, sequence: u64, entries: Vec<Va
     doc
 }
 
-fn withdraw(subject: &str, at: chrono::DateTime<Utc>) -> Value {
+fn withdraw(subject: &str, at: SystemTime) -> Value {
     json!({ "kind": "subject", "subject": subject, "revokedAt": rfc(at) })
 }
 
@@ -110,7 +111,7 @@ async fn read_as(f: &RoomFixture, p: &AuthorityPresentation, who: &str) -> Resul
 async fn fresh_credentials(
     f: &RoomFixture,
     member: &Party,
-    from: chrono::DateTime<Utc>,
+    from: SystemTime,
 ) -> AuthorityPresentation {
     let mut vac = DTGCredential::new_vac(
         f.room_key.did.clone(),
@@ -118,8 +119,8 @@ async fn fresh_credentials(
         member.did.clone(),
         f.room_key.did.clone(),
         vec!["read".into()],
-        from,
-        Utc::now() + Duration::days(1),
+        from.into(),
+        (clock::now() + Duration::from_secs(86_400)).into(),
     )
     .expect("VAC")
     .with_id(format!("urn:uuid:{}", uuid_ish()));
@@ -128,8 +129,8 @@ async fn fresh_credentials(
         f.room_key.did.clone(),
         dtg_credentials::IssuerScope::Public,
         member.did.clone(),
-        from,
-        Some(Utc::now() + Duration::days(1)),
+        from.into(),
+        Some((clock::now() + Duration::from_secs(86_400)).into()),
         false,
     );
     vmc.sign(&f.room_key.secret, None).await.expect("sign");
@@ -163,7 +164,7 @@ async fn a_withdrawn_member_and_their_agent_are_refused_at_once() {
         &f.room,
         &f.room_key,
         1,
-        vec![withdraw(&f.owner.did, Utc::now())],
+        vec![withdraw(&f.owner.did, clock::now())],
     )
     .await;
     let body = deliver(&f, &f.room, &f.as_owner(), &f.owner.did, list)
@@ -191,7 +192,7 @@ async fn a_withdrawn_member_and_their_agent_are_refused_at_once() {
 #[tokio::test]
 async fn re_admission_after_a_subject_withdrawal_works() {
     let f = RoomFixture::new(Visibility::Attributed).await;
-    let at = Utc::now() - Duration::seconds(30);
+    let at = clock::now() - Duration::from_secs(30);
     let list = signed_list(
         &f.room,
         &f.room_key,
@@ -206,7 +207,7 @@ async fn re_admission_after_a_subject_withdrawal_works() {
     read_as(&f, &f.as_successor(), &f.successor.did)
         .await
         .expect_err("the credentials issued before the withdrawal");
-    let fresh = fresh_credentials(&f, &f.successor, at + Duration::seconds(5)).await;
+    let fresh = fresh_credentials(&f, &f.successor, at + Duration::from_secs(5)).await;
     read_as(&f, &fresh, &f.successor.did)
         .await
         .expect("credentials issued after it verify");
@@ -221,7 +222,7 @@ async fn a_list_signed_by_anyone_but_the_room_is_invalid() {
         &f.room,
         &f.owner,
         1,
-        vec![withdraw(&f.successor.did, Utc::now())],
+        vec![withdraw(&f.successor.did, clock::now())],
     )
     .await;
     let err = deliver(&f, &f.room, &f.as_owner(), &f.owner.did, forged)
@@ -252,7 +253,7 @@ async fn only_an_administrator_delivers() {
 #[tokio::test]
 async fn the_sequence_and_append_only_rules_hold() {
     let f = RoomFixture::new(Visibility::Open).await;
-    let a = withdraw("did:key:z6MkA", Utc::now());
+    let a = withdraw("did:key:z6MkA", clock::now());
     let first = signed_list(&f.room, &f.room_key, 2, vec![a.clone()]).await;
     let accepted = deliver(&f, &f.room, &f.as_owner(), &f.owner.did, first.clone())
         .await
@@ -287,7 +288,7 @@ async fn the_sequence_and_append_only_rules_hold() {
         &f.room,
         &f.room_key,
         3,
-        vec![a, withdraw("did:key:z6MkB", Utc::now())],
+        vec![a, withdraw("did:key:z6MkB", clock::now())],
     )
     .await;
     let body = deliver(&f, &f.room, &f.as_owner(), &f.owner.did, next)
@@ -333,7 +334,7 @@ async fn acceptance_waits_for_what_was_authorized_before_it() {
         &f.room,
         &f.room_key,
         1,
-        vec![withdraw(&f.successor.did, Utc::now())],
+        vec![withdraw(&f.successor.did, clock::now())],
     )
     .await;
     let room = f.room.clone();
@@ -378,7 +379,7 @@ async fn a_mirror_accepts_the_list() {
         &mirror,
         &f.room_key,
         1,
-        vec![withdraw(&f.successor.did, Utc::now())],
+        vec![withdraw(&f.successor.did, clock::now())],
     )
     .await;
     deliver(&f, &mirror, &f.as_owner(), &f.owner.did, list)
@@ -399,7 +400,7 @@ async fn a_withdrawn_nomination_is_refused() {
         &f.room,
         &f.room_key,
         1,
-        vec![json!({ "kind": "credential", "credentialId": "urn:uuid:vac-nomination", "revokedAt": rfc(Utc::now()) })],
+        vec![json!({ "kind": "credential", "credentialId": "urn:uuid:vac-nomination", "revokedAt": rfc(clock::now()) })],
     )
     .await;
     deliver(&f, &f.room, &f.as_owner(), &f.owner.did, list)

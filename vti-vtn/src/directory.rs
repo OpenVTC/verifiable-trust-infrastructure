@@ -212,8 +212,8 @@ pub fn summary<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> DirectorySum
 mod tests {
     use super::*;
     use crate::model::{EntryProfile, Issued};
-    use chrono::Utc;
     use serde_json::json;
+    use std::time::SystemTime;
 
     fn entry(did: &str, label: &str, kind: EntryKind, state: EntryState, tags: &[&str]) -> Entry {
         Entry {
@@ -226,8 +226,8 @@ mod tests {
                 tags: tags.iter().map(|t| t.to_string()).collect(),
             },
             state,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: SystemTime::now(),
+            updated_at: SystemTime::now(),
             listing: Issued {
                 credential: json!({ "id": format!("urn:uuid:{did}") }),
                 status_index: 0,

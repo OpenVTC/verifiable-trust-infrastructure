@@ -209,7 +209,7 @@ impl StatusListResolver for HttpStatusListResolver {
         // issuer to the credential's issuer when known.
         verify_status_list_signature(&self.vm_resolver, &body, expected_issuer, url).await?;
         // A list outside its own validity period is not the issuer's word now.
-        check_list_validity(&body, chrono::Utc::now(), url)?;
+        check_list_validity(&body, std::time::SystemTime::now(), url)?;
 
         let subject = body.get("credentialSubject").ok_or_else(|| {
             AppError::Validation(format!("status list `{url}` has no credentialSubject"))
@@ -258,7 +258,7 @@ impl StatusListResolver for HttpStatusListResolver {
             reference,
             issuer,
             &self.vm_resolver,
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(std::time::SystemTime::now()),
         )
         .await
         .map_err(|e| AppError::Validation(e.to_string()))
@@ -319,7 +319,7 @@ async fn verify_status_list_signature(
 }
 
 /// How far ahead of this clock a list's `validFrom` may be (clock skew).
-const LIST_VALID_FROM_SKEW: chrono::Duration = chrono::Duration::minutes(5);
+const LIST_VALID_FROM_SKEW: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// Refuse a status-list credential outside its own validity period at `now`:
 /// `validFrom` (VCDM 2.0) later than `now` plus [`LIST_VALID_FROM_SKEW`], or
@@ -330,16 +330,16 @@ const LIST_VALID_FROM_SKEW: chrono::Duration = chrono::Duration::minutes(5);
 #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 fn check_list_validity(
     list_credential: &serde_json::Value,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
     url: &str,
 ) -> Result<(), AppError> {
-    let instant = |member: &str| -> Result<Option<chrono::DateTime<chrono::Utc>>, AppError> {
+    let instant = |member: &str| -> Result<Option<std::time::SystemTime>, AppError> {
         match list_credential.get(member) {
             None | Some(serde_json::Value::Null) => Ok(None),
             Some(v) => v
                 .as_str()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| Some(t.with_timezone(&chrono::Utc)))
+                .and_then(|s| crate::time_fmt::parse_rfc3339(s).ok())
+                .map(Some)
                 .ok_or_else(|| {
                     AppError::Validation(format!(
                         "status list `{url}` has an unreadable `{member}`"
@@ -348,7 +348,9 @@ fn check_list_validity(
         }
     };
     if let Some(from) = instant("validFrom")?
-        && from > now + LIST_VALID_FROM_SKEW
+        && from
+            .duration_since(now)
+            .is_ok_and(|ahead| ahead > LIST_VALID_FROM_SKEW)
     {
         return Err(AppError::Validation(format!(
             "status list `{url}` is not valid yet"
@@ -1689,9 +1691,7 @@ mod tests {
 
     #[test]
     fn a_status_list_outside_its_validity_period_is_refused() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = crate::time_fmt::parse_rfc3339("2026-06-01T00:00:00Z").unwrap();
         let url = "https://issuer.example/status/1";
         let ok = |v: serde_json::Value| check_list_validity(&v, now, url).is_ok();
         assert!(ok(serde_json::json!({})));

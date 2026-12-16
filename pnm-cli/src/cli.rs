@@ -4123,30 +4123,21 @@ pub(crate) enum WebvhCommands {
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
     },
-    /// List or remove the X-Wing key-agreement key of an existing DID
-    /// (`vta/webvh/dids/update/1.2`).
+    /// Remove the X-Wing key-agreement key of an existing DID
+    /// (`vta/webvh/dids/update/1.4`, `xwingKeyAgreement: false`).
     ///
-    /// The key is not a new one: the VTA derives it from the DID's X25519
-    /// key-agreement secret (keys/_shared/0.2 CONVENTIONS §7), so whoever holds
-    /// that secret opens what is sealed to it, and lists it after the X25519
-    /// key. A party publishing it receives the post-quantum sealed transfer
-    /// (version 2) — and refuses a version 1 answer where a task says so. Like
-    /// any document change this publishes an entry and ROTATES the DID's update
-    /// key.
-    #[command(group(
-        clap::ArgGroup::new("xwing")
-            .required(true)
-            .args(["list", "remove"])
-    ))]
+    /// Versions 1.2 and 1.3 derived it from the DID's X25519 key-agreement
+    /// secret, so it protects nothing against a quantum adversary; this VTA
+    /// lists none, and refuses an update whose entry would still carry one
+    /// (`derivedXWingKey`) until it is removed. Like any document change this
+    /// publishes an entry and ROTATES the DID's update key.
     XwingKeyDid {
         /// The DID (its did:webvh or did:scid form).
         #[arg(long)]
         did: String,
-        /// List the derived X-Wing key under `keyAgreement`.
-        #[arg(long, visible_alias = "on")]
-        list: bool,
-        /// Remove every X-Wing key-agreement method.
-        #[arg(long, visible_alias = "off")]
+        /// Remove every X-Wing key-agreement method (required: this VTA lists
+        /// no X-Wing key).
+        #[arg(long, visible_alias = "off", required = true)]
         remove: bool,
         /// Audit label for this update.
         #[arg(long)]
@@ -4185,7 +4176,7 @@ pub(crate) enum WebvhCommands {
     },
     /// List or remove the ML-KEM-1024 key-agreement key of an existing DID, and
     /// advertise or withdraw the hybrid post-quantum DIDComm profile
-    /// (`vta/webvh/dids/update/1.3`).
+    /// (`vta/webvh/dids/update/1.4`).
     ///
     /// The VTA mints the key from its seed under the DID's context and keeps
     /// it (keys/_shared/0.4 CONVENTIONS §8); the caller never sends one. It is
@@ -4215,7 +4206,9 @@ pub(crate) enum WebvhCommands {
         /// the hybrid profile.
         #[arg(long, visible_alias = "off")]
         remove: bool,
-        /// Advertise the hybrid post-quantum DIDComm profile.
+        /// Advertise the hybrid post-quantum DIDComm profile. Without
+        /// `--remove` it also lists the key, as `--list` does: the profile
+        /// needs one the VTA holds.
         #[arg(long, conflicts_with = "no_pq_hybrid")]
         pq_hybrid: bool,
         /// Withdraw the hybrid post-quantum DIDComm profile.
@@ -4650,30 +4643,21 @@ pub(crate) enum DidMgmtDidCommands {
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
     },
-    /// List or remove the X-Wing key-agreement key of an existing DID
-    /// (`vta/webvh/dids/update/1.2`).
+    /// Remove the X-Wing key-agreement key of an existing DID
+    /// (`vta/webvh/dids/update/1.4`, `xwingKeyAgreement: false`).
     ///
-    /// The key is not a new one: the VTA derives it from the DID's X25519
-    /// key-agreement secret (keys/_shared/0.2 CONVENTIONS §7), so whoever holds
-    /// that secret opens what is sealed to it, and lists it after the X25519
-    /// key. A party publishing it receives the post-quantum sealed transfer
-    /// (version 2) — and refuses a version 1 answer where a task says so. Like
-    /// any document change this publishes an entry and ROTATES the DID's update
-    /// key.
-    #[command(group(
-        clap::ArgGroup::new("xwing")
-            .required(true)
-            .args(["list", "remove"])
-    ))]
+    /// Versions 1.2 and 1.3 derived it from the DID's X25519 key-agreement
+    /// secret, so it protects nothing against a quantum adversary; this VTA
+    /// lists none, and refuses an update whose entry would still carry one
+    /// (`derivedXWingKey`) until it is removed. Like any document change this
+    /// publishes an entry and ROTATES the DID's update key.
     XwingKey {
         /// The DID (its did:webvh or did:scid form).
         #[arg(long)]
         did: String,
-        /// List the derived X-Wing key under `keyAgreement`.
-        #[arg(long, visible_alias = "on")]
-        list: bool,
-        /// Remove every X-Wing key-agreement method.
-        #[arg(long, visible_alias = "off")]
+        /// Remove every X-Wing key-agreement method (required: this VTA lists
+        /// no X-Wing key).
+        #[arg(long, visible_alias = "off", required = true)]
         remove: bool,
         /// Audit label for this update.
         #[arg(long)]
@@ -4712,7 +4696,7 @@ pub(crate) enum DidMgmtDidCommands {
     },
     /// List or remove the ML-KEM-1024 key-agreement key of an existing DID, and
     /// advertise or withdraw the hybrid post-quantum DIDComm profile
-    /// (`vta/webvh/dids/update/1.3`).
+    /// (`vta/webvh/dids/update/1.4`).
     ///
     /// The VTA mints the key from its seed under the DID's context and keeps
     /// it (keys/_shared/0.4 CONVENTIONS §8); the caller never sends one. It is
@@ -4742,7 +4726,9 @@ pub(crate) enum DidMgmtDidCommands {
         /// the hybrid profile.
         #[arg(long, visible_alias = "off")]
         remove: bool,
-        /// Advertise the hybrid post-quantum DIDComm profile.
+        /// Advertise the hybrid post-quantum DIDComm profile. Without
+        /// `--remove` it also lists the key, as `--list` does: the profile
+        /// needs one the VTA holds.
         #[arg(long, conflicts_with = "no_pq_hybrid")]
         pq_hybrid: bool,
         /// Withdraw the hybrid post-quantum DIDComm profile.
@@ -4973,13 +4959,11 @@ impl From<DidMgmtCommands> for WebvhCommands {
                 },
                 DidMgmtDidCommands::XwingKey {
                     did,
-                    list,
                     remove,
                     label,
                     no_confirm,
                 } => WebvhCommands::XwingKeyDid {
                     did,
-                    list,
                     remove,
                     label,
                     no_confirm,

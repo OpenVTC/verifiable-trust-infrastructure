@@ -184,6 +184,11 @@ mod room_profile;
 mod room_read;
 mod room_read_marker;
 mod seeds;
+// The source censuses' lexer (production text = the file less its test
+// modules), one implementation shared by path with the `tests/it` censuses.
+#[cfg(test)]
+#[path = "../../tests/it/source_scan.rs"]
+mod source_scan;
 #[cfg(test)]
 mod spec_pin_census;
 mod strict_unspecced;
@@ -322,8 +327,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_DELETE_1_0,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
-    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2,
-    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3,
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
     // did:webs DIDs — requires `webs`.
     vta_sdk::trust_tasks::TASK_VTA_WEBS_DIDS_CREATE_0_1,
@@ -3537,6 +3541,8 @@ dispatch_table! {
         [ Mutating Secret true ],
     vta_sdk::trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4 => external::handle_issue
         [ Mutating Secret true ],
+    vta_sdk::trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_5 => external::handle_issue
+        [ Mutating Secret true ],
     // ─── Hidden-vetting PCS engine (`vta/pcs/*`) ───────────────────
     // Classes match each specification's own declarations. `actsAsSubject` is
     // true wherever the engine exercises the member's PCS key.
@@ -4583,17 +4589,15 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1 => webvh::handle_dids_update
         [ Destructive None false ],
-    // 1.2 extends 1.1 (`xwingKeyAgreement`), the same handler, class and —
-    // down the `gated_as` chain — approval rules. Listing or removing the
-    // X-Wing key is a document change and rotates the update key.
+    // 1.4 (`mlKem1024KeyAgreement`, `pqHybridDidcomm`, and
+    // `xwingKeyAgreement`, whose `true` this VTA refuses): the same
+    // handler, class and — down the `gated_as` chain, through the 1.2 and 1.3
+    // it replaces — approval rules. Each member is a document change and
+    // rotates the update key. 1.2 and 1.3 are not served: their X-Wing key is
+    // derived from the DID's X25519 secret, which protects nothing against a
+    // quantum adversary.
     #[cfg(feature = "webvh")]
-    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2 => webvh::handle_dids_update
-        [ Destructive None false ],
-    // 1.3 extends 1.2 (`mlKem1024KeyAgreement`, `pqHybridDidcomm`), the same
-    // handler, class and — down the `gated_as` chain — approval rules. Each is
-    // a document change and rotates the update key.
-    #[cfg(feature = "webvh")]
-    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3 => webvh::handle_dids_update
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4 => webvh::handle_dids_update
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0 => webvh::handle_dids_rotate_keys
@@ -5098,9 +5102,11 @@ mod tests {
                 .replace('\\', "/");
             let src = std::fs::read_to_string(file).expect("read a transport source");
             // Test code is exempt: a test constructing a document to feed the
-            // spine is the spine being tested, not a second one.
-            let production = src.split("#[cfg(test)]").next().unwrap_or(&src);
-            for (n, line) in production.lines().enumerate() {
+            // spine is the spine being tested, not a second one. Only test
+            // modules are exempt — not everything below the first
+            // `#[cfg(test)]`, which may sit on a function (#3344 review).
+            for (n, line) in super::source_scan::production_lines(&src) {
+                let line = line.trim_end_matches('\n');
                 let parses = line.contains("TrustTask<")
                     && (line.contains("from_slice")
                         || line.contains("from_str")
@@ -5114,7 +5120,7 @@ mod tests {
                     }
                     continue;
                 }
-                offenders.push(format!("{rel}:{}  {}", n + 1, line.trim()));
+                offenders.push(format!("{rel}:{n}  {}", line.trim()));
             }
         }
 

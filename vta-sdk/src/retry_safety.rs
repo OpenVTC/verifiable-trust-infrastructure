@@ -497,8 +497,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // Each update appends a log entry; two updates append two.
     (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0, Keyed),
     (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1, Keyed),
-    (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2, Keyed),
-    (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3, Keyed),
+    (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4, Keyed),
     (trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0, Keyed),
     // ── did:webs DIDs ───────────────────────────────────────────────────
     // Every create incepts a new AID: a retried one is a second DID.
@@ -966,6 +965,9 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3, RetrySafe),
     // 0.4: 0.3's request and response, sealed v2 to a published X-Wing key.
     (trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4, RetrySafe),
+    // 0.5: 0.4's request plus `sealingKey`, sealed v3 to that key alone. A
+    // retry resends the same document, so the same key.
+    (trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_5, RetrySafe),
     // The room oracle mints a presentation and **stores nothing** — the spec's
     // own `sideEffects: none`. A second execution leaves this VTA's state
     // byte-identical, which is what `RetrySafe` means; it does not mean the

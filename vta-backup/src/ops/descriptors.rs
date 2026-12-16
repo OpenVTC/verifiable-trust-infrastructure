@@ -19,7 +19,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use chrono::Utc;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -144,13 +143,13 @@ pub async fn initiate_export(
     #[cfg(unix)]
     set_file_mode_600(&blob_path).await?;
 
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let record = BundleRecord {
         bundle_id,
         kind: BundleKind::Export,
         state: BundleState::ExportReady,
-        created_at: std::time::SystemTime::from(now),
-        expires_at: std::time::SystemTime::from(now + bundle_ttl()),
+        created_at: now,
+        expires_at: now + bundle_ttl(),
         created_by: auth.did.clone(),
         algorithm: body.algorithm,
         expected_sha256: sha256_hex.clone(),
@@ -287,13 +286,13 @@ pub async fn initiate_import(
 
     let bundle_id = Uuid::new_v4();
     let (token, token_hash) = mint_token()?;
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let record = BundleRecord {
         bundle_id,
         kind: BundleKind::Import,
         state: BundleState::ImportPending,
-        created_at: std::time::SystemTime::from(now),
-        expires_at: std::time::SystemTime::from(now + bundle_ttl()),
+        created_at: now,
+        expires_at: now + bundle_ttl(),
         created_by: auth.did.clone(),
         algorithm: body.algorithm,
         expected_sha256: body.expected_sha256,
@@ -557,8 +556,8 @@ mod tests {
 
     use super::*;
     use crate::backup_bundle_store::{BundleKind, BundleRecord, BundleState};
-    use chrono::Duration;
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::sync::RwLock;
     use vti_common::acl::Role;
     use vti_common::config::StoreConfig as VtiStoreConfig;
@@ -620,13 +619,13 @@ mod tests {
     }
 
     fn seed_export_ready(bundle_id: Uuid, owner: &str, token_hash: [u8; 32]) -> BundleRecord {
-        let now = Utc::now();
+        let now = affinidi_time::now();
         BundleRecord {
             bundle_id,
             kind: BundleKind::Export,
             state: BundleState::ExportReady,
-            created_at: std::time::SystemTime::from(now),
-            expires_at: std::time::SystemTime::from(now + Duration::minutes(5)),
+            created_at: now,
+            expires_at: now + Duration::from_secs(5 * 60),
             created_by: owner.into(),
             algorithm: "stream".into(),
             expected_sha256: "deadbeef".into(),
@@ -799,13 +798,13 @@ mod tests {
             .unwrap();
         let (token, token_hash) = mint_token().unwrap();
         let id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = affinidi_time::now();
         let record = BundleRecord {
             bundle_id: id,
             kind: BundleKind::Import,
             state: BundleState::ImportPending,
-            created_at: std::time::SystemTime::from(now),
-            expires_at: std::time::SystemTime::from(now + Duration::minutes(5)),
+            created_at: now,
+            expires_at: now + Duration::from_secs(5 * 60),
             created_by: auth.did.clone(),
             algorithm: "stream".into(),
             expected_sha256: "a".repeat(64),

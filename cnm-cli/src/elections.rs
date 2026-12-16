@@ -210,7 +210,8 @@ pub fn check_manifest_offline(
 ) -> Result<String, String> {
     create::Payload::validate_value(&json!({ "manifest": manifest }))
         .map_err(|e| format!("out of schema (vtc/elections/create/0.5): {e}"))?;
-    let m = vti_voting::rules::check_new_manifest(manifest, now).map_err(|e| e.to_string())?;
+    let m = vti_voting::rules::check_new_manifest(manifest, std::time::SystemTime::from(now))
+        .map_err(|e| e.to_string())?;
     if m.community.as_str() != community {
         return Err(format!(
             "community is {}, not this community ({community}): a community creates only its own \

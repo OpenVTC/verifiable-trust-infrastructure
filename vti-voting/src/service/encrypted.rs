@@ -133,8 +133,8 @@ impl ElectionRecord {
         let at = self
             .closing
             .as_ref()
-            .and_then(|(_, at)| at.parse::<DateTime<Utc>>().ok())
-            .unwrap_or_else(Utc::now);
+            .and_then(|(_, at)| affinidi_time::parse_rfc3339(at).ok())
+            .unwrap_or_else(SystemTime::now);
         if self.ceremony.is_some() {
             return self.finish_if_decrypted(at);
         }
@@ -214,7 +214,7 @@ impl ElectionRecord {
     }
 
     /// Once `t` trustees have decrypted every target: open or read, append, tally.
-    pub(super) fn finish_if_decrypted(&mut self, now: DateTime<Utc>) -> Result<(), Failure> {
+    pub(super) fn finish_if_decrypted(&mut self, now: SystemTime) -> Result<(), Failure> {
         let Some(d) = &self.decryption else {
             return Ok(());
         };
@@ -304,12 +304,7 @@ impl ElectionRecord {
         self.publish(n, questions, now)
     }
 
-    fn publish(
-        &mut self,
-        counted: u64,
-        questions: Value,
-        now: DateTime<Utc>,
-    ) -> Result<(), Failure> {
+    fn publish(&mut self, counted: u64, questions: Value, now: SystemTime) -> Result<(), Failure> {
         let result = json!({
             "electionId": self.id(),
             "manifestDigest": digest_multibase(&self.digest),
@@ -639,7 +634,7 @@ impl BallotBox {
         signer: &str,
         payload: &Value,
         index_field: &str,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<(&mut ElectionRecord, u32), Failure> {
         let community = payload["community"]
             .as_str()
@@ -655,7 +650,7 @@ impl BallotBox {
         Ok((e, index))
     }
 
-    fn trustee_answer(e: &ElectionRecord, now: DateTime<Utc>) -> Value {
+    fn trustee_answer(e: &ElectionRecord, now: SystemTime) -> Value {
         json!({ "election": e.summary(now), "phase": e.trustee_phase() })
     }
 
@@ -668,7 +663,7 @@ impl BallotBox {
         &mut self,
         signer: &str,
         request: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let payload = &request["payload"];
         let _: enrol::Payload = parse_payload(payload)?;
@@ -690,7 +685,7 @@ impl BallotBox {
         &mut self,
         signer: &str,
         request: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let payload = &request["payload"];
         let _: deal::Payload = parse_payload(payload)?;
@@ -711,7 +706,7 @@ impl BallotBox {
         &mut self,
         signer: &str,
         request: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let payload = &request["payload"];
         let _: confirm::Payload = parse_payload(payload)?;
@@ -736,7 +731,7 @@ impl BallotBox {
         &mut self,
         signer: &str,
         request: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let payload = &request["payload"];
         let _: justify::Payload = parse_payload(payload)?;
@@ -762,7 +757,7 @@ impl BallotBox {
         &mut self,
         signer: &str,
         request: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let payload = &request["payload"];
         let _: decrypt::Payload = parse_payload(payload)?;
@@ -811,7 +806,7 @@ impl BallotBox {
         &mut self,
         caller: Caller<'_>,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let p: status::Payload = parse_payload(payload)?;
         let e = self.election(p.community.as_str(), p.election_id.as_str(), now)?;
@@ -875,7 +870,7 @@ impl BallotBox {
         &mut self,
         signer: &str,
         request: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let payload = &request["payload"];
         let p: authorize::Payload = parse_payload(payload)?;
@@ -938,11 +933,7 @@ impl BallotBox {
     ///
     /// # Errors
     /// `electionUnknown`, `wrongLevel`, `notOpen`, `ballotInvalid`, `alreadyVoted`, `castInvalid`.
-    pub fn cast_encrypted(
-        &mut self,
-        payload: &Value,
-        now: DateTime<Utc>,
-    ) -> Result<Value, Failure> {
+    pub fn cast_encrypted(&mut self, payload: &Value, now: SystemTime) -> Result<Value, Failure> {
         self.cast_encrypted_with(payload, None, now)
     }
 
@@ -955,7 +946,7 @@ impl BallotBox {
     pub fn cast_encrypted_check(
         &mut self,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Option<CastCheck>, Failure> {
         let p: cast_encrypted::Payload = parse_payload(payload)?;
         let e = self.election(p.community.as_str(), p.election_id.as_str(), now)?;
@@ -973,7 +964,7 @@ impl BallotBox {
         &mut self,
         payload: &Value,
         verified: &VerifiedCast,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         self.cast_encrypted_with(payload, Some(verified), now)
     }
@@ -982,7 +973,7 @@ impl BallotBox {
         &mut self,
         payload: &Value,
         verified: Option<&VerifiedCast>,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let p: cast_encrypted::Payload = parse_payload(payload)?;
         let e = self.election(p.community.as_str(), p.election_id.as_str(), now)?;
@@ -1056,7 +1047,7 @@ fn encrypted_receipt(
     e: &ElectionRecord,
     a: &Admitted,
     outcome: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, Failure> {
     respond::<cast_encrypted::Response>(json!({
         "electionId": e.id(),

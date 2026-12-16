@@ -953,7 +953,7 @@ mod tests {
     /// presigned requests answers [`BlobStore::read_target`] with.
     struct Presigning {
         inner: vti_common::blob_store::local::LocalDirStore,
-        lifetime: chrono::Duration,
+        lifetime: std::time::Duration,
     }
 
     #[async_trait::async_trait]
@@ -998,12 +998,12 @@ mod tests {
                     at.key.as_str()
                 ),
                 headers: Default::default(),
-                expires_at: std::time::SystemTime::from(chrono::Utc::now() + self.lifetime),
+                expires_at: vti_rooms::clock::add(vti_rooms::clock::now(), self.lifetime),
             }))
         }
     }
 
-    fn presigning_host(lifetime: chrono::Duration) -> Host {
+    fn presigning_host(lifetime: std::time::Duration) -> Host {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(Presigning {
             inner: vti_common::blob_store::local::LocalDirStore::new(dir.path().join("b")),
@@ -1049,7 +1049,7 @@ mod tests {
     /// issued, at the blob's size, since its bytes never pass through the host.
     #[tokio::test]
     async fn get_v2_is_direct_where_storage_presigns_and_counts_the_download() {
-        let h = presigning_host(chrono::Duration::minutes(5));
+        let h = presigning_host(std::time::Duration::from_secs(5 * 60));
         let f = room(&h).await;
         let b = blob(CHUNK + 7, 5);
         let blob_ref = upload(&h, &f, &b).await;
@@ -1066,12 +1066,17 @@ mod tests {
                 .unwrap()
                 .starts_with("https://")
         );
-        let expires: chrono::DateTime<chrono::Utc> =
-            serde_json::from_value(out["expiresAt"].clone()).unwrap();
-        assert!(expires <= chrono::Utc::now() + chrono::Duration::seconds(301));
+        let expires = vti_rooms::clock::parse_rfc3339(out["expiresAt"].as_str().unwrap()).unwrap();
+        assert!(
+            expires
+                <= vti_rooms::clock::add(
+                    vti_rooms::clock::now(),
+                    std::time::Duration::from_secs(301)
+                )
+        );
         assert_eq!(out["expiresAt"], out["target"]["expiresAt"]);
 
-        let today = chrono::Utc::now().date_naive();
+        let today = vti_rooms::clock::Day::today();
         let a = h
             .state
             .files
@@ -1091,7 +1096,7 @@ mod tests {
     /// through itself instead.
     #[tokio::test]
     async fn a_long_lived_read_target_is_never_issued() {
-        let h = presigning_host(chrono::Duration::hours(1));
+        let h = presigning_host(std::time::Duration::from_secs(3600));
         let f = room(&h).await;
         let b = blob(CHUNK, 6);
         let blob_ref = upload(&h, &f, &b).await;
@@ -1287,9 +1292,13 @@ mod tests {
             assert!(t["url"].as_str().unwrap().starts_with("https://"));
             assert!(t["headers"]["x-amz-checksum-sha256"].is_string());
             assert!(t["headers"]["Content-Length"].is_string());
-            let exp: chrono::DateTime<chrono::Utc> =
-                serde_json::from_value(t["expiresAt"].clone()).unwrap();
-            assert!(exp <= chrono::Utc::now() + chrono::Duration::seconds(301));
+            let exp = vti_rooms::clock::parse_rfc3339(t["expiresAt"].as_str().unwrap()).unwrap();
+            assert!(
+                exp <= vti_rooms::clock::add(
+                    vti_rooms::clock::now(),
+                    std::time::Duration::from_secs(301)
+                )
+            );
         }
         let id = begun["uploadId"].as_str().unwrap().to_string();
         // Storage refuses bytes other than the part's.

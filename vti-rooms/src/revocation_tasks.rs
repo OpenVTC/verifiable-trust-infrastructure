@@ -19,7 +19,7 @@
 //!
 //! A refusal at any step changes nothing.
 
-use chrono::Utc;
+use crate::clock;
 use serde_json::{Value, json};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -102,12 +102,12 @@ pub async fn put(
         .map_err(Refusal::App)?;
 
     // 2. `admin`, against the list already held.
-    let now = Utc::now();
+    let now = clock::now();
     let authorized = authz::authorize_list_admin(
         room,
         &presentation,
         presenter,
-        now.timestamp().max(0) as u64,
+        clock::unix_secs(now),
         verifier,
         held.clone(),
         Gate::Exclusive(exclusive),
@@ -191,7 +191,7 @@ pub async fn get(
         room,
         &presentation,
         presenter,
-        Utc::now().timestamp().max(0) as u64,
+        clock::unix_secs(clock::now()),
         verifier,
         held,
         Gate::Shared(shared),
@@ -223,7 +223,7 @@ pub async fn transfer_step(
     let shared = gate::read(&room.room_id).await;
     if let Some(list) = authz::held_list(revocations, &room.room_id).await? {
         let withdrawn = match presented {
-            Some(p) => list.withdraws(room.visibility, p, Utc::now()),
+            Some(p) => list.withdraws(room.visibility, p, clock::now()),
             None => !list.entries().is_empty(),
         };
         if withdrawn {

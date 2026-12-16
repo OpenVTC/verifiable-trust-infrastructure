@@ -1180,15 +1180,29 @@ interleaved because D4 pulls them forward.
    the bindings its attestation key was signable through
    `keys/sign-document`.) Its `messaging` key, which signs nothing, is not
    bound yet.
-   *Slice 6, as built (decisions B and D: opt-in, default level 1):* a new
-   install can mint its own did:webvh (and its did:scid:vh alias) at level 2
-   (VTI-KEY-196, VTI-KEY-197, VTI-KEY-223, VTI-KEY-224, VTI-VTA-008), chosen by
-   `key_assurance_level = 2` on `[vta_did] kind = "create_webvh"` in a
-   `vta setup --from` file or the wizard's simple-mode "Key assurance level"
-   choice; the default stays 1 until the proof-set SDK (#3328) ships in a
-   named release, so changing it is one line (`default_key_assurance_level`).
-   Both the setting's documentation and the wizard warn that consumers need
-   that SDK and that level-2 provisioning needs a super-admin. Setup mints
+   *Slice 6, as built (decision B; the default is now level 2, by the
+   user's decision of 2026-12-16):* a new install mints its own did:webvh
+   (and its did:scid:vh alias) at level 2 (VTI-KEY-196, VTI-KEY-197,
+   VTI-KEY-223, VTI-KEY-224, VTI-VTA-008) unless it opts out with
+   `key_assurance_level = 1` on `[vta_did] kind = "create_webvh"` in a
+   `vta setup --from` file or Level 1 at the wizard's simple-mode "Key
+   assurance level" choice (whose default is Level 2). #3344 shipped it opt-in
+   behind decision D's default of 1; the user then decided that new VTAs and
+   services default to level 2, superseding D for new installs once vta-sdk
+   0.112.0, which carries the proof-set verifier (#3328), was released.
+   `default_key_assurance_level` is 2. A `--from` file that leaves the level
+   out but sets an advanced mode keeps level 1 (read off the raw TOML in
+   `parse_setup_inputs`), since those modes cannot be level 2; an explicit 2
+   beside one is refused. `portable = true` or a `pre_rotation_count` other
+   than 1 at an unset or explicit level 2 is refused, naming both fixes
+   (`key_assurance_level = 1`, or remove the setting) — refuse rather than
+   fall back, the coordinator's decision on the #3349 review (S1). The
+   setting's documentation, the example file, the wizard and setup's own
+   output warn, without refusing, that the VTA's credentials and
+   attestations carry an ML-DSA-44 + Ed25519 proof set which peers — the
+   mediator included — verify only with vta-sdk 0.112.0 or later, that
+   `key_assurance_level = 1` keeps the single-key layout, and that level-2
+   provisioning needs a super-admin. Setup mints
    through the key-role creation path itself
    (`did_webvh::key_roles::create_own_identity`): the `vta-key-roles` layout
    with the ML-KEM-1024 key in `messaging` when DIDComm is on, setup's
@@ -1205,7 +1219,7 @@ interleaved because D4 pulls them forward.
    (operational authenticates, messaging agrees keys, ML-KEM-1024 through
    `load_own_ml_kem_secrets`), and an unreadable document refuses the start.
    The advanced modes (existing keys, imported document or log) stay level 1
-   and are refused with level 2, as are `portable = true` and a
+   and are refused with an explicit level 2, as are `portable = true` and a
    `pre_rotation_count` other than 1, which it would ignore; a `did:key` dev
    VTA stays level 1, and `parse_setup_inputs` refuses a `key_assurance_level`
    (or any field) on `create_did_key`, which serde would ignore on that unit

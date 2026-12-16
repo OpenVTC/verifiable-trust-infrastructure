@@ -64,9 +64,12 @@ impl BallotBoxChannel for InProcessBox {
         let signer = payload["community"].as_str().unwrap_or_default();
         let mut bb = self.bb.lock().unwrap();
         let out = match slug {
-            "voting/election/register" => {
-                bb.register_at(ElectionVersion::V0_4, signer, payload, Utc::now())
-            }
+            "voting/election/register" => bb.register_at(
+                ElectionVersion::V0_4,
+                signer,
+                payload,
+                std::time::SystemTime::from(Utc::now()),
+            ),
             other => panic!("the community sent {other}"),
         };
         Ok(match out {

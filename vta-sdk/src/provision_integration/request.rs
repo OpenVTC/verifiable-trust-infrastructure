@@ -701,7 +701,6 @@ impl VerifiedBootstrapRequest {
 ///
 /// ```no_run
 /// # async fn example() -> Result<(), Box<dyn std::error::Error>> {
-/// use chrono::Duration;
 /// use vta_sdk::provision_integration::ProvisionRequestBuilder;
 ///
 /// let signed = ProvisionRequestBuilder::new("didcomm-mediator")

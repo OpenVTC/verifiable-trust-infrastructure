@@ -322,7 +322,7 @@ pub async fn search(
     let (anchor_field, anchor_value) = &constraints[0];
     let candidates = super::storage::find_by_index(vault, *anchor_field, anchor_value).await?;
 
-    let now = chrono::Utc::now();
+    let now = std::time::SystemTime::now();
     let mut out = Vec::new();
     for cred in &candidates {
         // Archival lifecycle gate, applied here (after the indexed match): an
@@ -770,7 +770,7 @@ mod tests {
 
     #[test]
     fn effective_status_reads_the_window_as_of_now() {
-        let now: chrono::DateTime<chrono::Utc> = "2026-06-01T00:00:00Z".parse().unwrap();
+        let now = crate::time_fmt::parse_rfc3339("2026-06-01T00:00:00Z").unwrap();
         let mut c = sample("c");
         c.status = CredentialStatus::Valid;
         c.valid_until = Some("2026-06-01T00:00:01Z".into());

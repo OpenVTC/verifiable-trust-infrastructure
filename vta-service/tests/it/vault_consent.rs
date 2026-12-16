@@ -63,7 +63,7 @@ async fn consent_lifecycle_end_to_end() {
         verifier_did: verifier,
         purpose: "join the Acme community",
         claims: vec!["givenName".into(), "memberSince".into()],
-        valid_until,
+        valid_until: std::time::SystemTime::from(valid_until),
     };
     let rec: ConsentRecord = consent::create(&vault, &grant, &key).await.unwrap();
 
@@ -93,19 +93,25 @@ async fn consent_lifecycle_end_to_end() {
         "cred-1",
         verifier,
         &["givenName".into()],
-        now
+        std::time::SystemTime::from(now)
     ));
     assert!(authorizes(
         &got,
         "cred-1",
         verifier,
         &["givenName".into(), "memberSince".into()],
-        now
+        std::time::SystemTime::from(now)
     ));
     // NEGATIVE: a different credential, a different verifier, or a claim
     // outside the reveal set.
     assert!(
-        !authorizes(&got, "cred-OTHER", verifier, &["givenName".into()], now),
+        !authorizes(
+            &got,
+            "cred-OTHER",
+            verifier,
+            &["givenName".into()],
+            std::time::SystemTime::from(now)
+        ),
         "consent for cred-1 must not authorize a different credential"
     );
     assert!(!authorizes(
@@ -113,14 +119,14 @@ async fn consent_lifecycle_end_to_end() {
         "cred-1",
         "did:web:evil.example",
         &["givenName".into()],
-        now
+        std::time::SystemTime::from(now)
     ));
     assert!(!authorizes(
         &got,
         "cred-1",
         verifier,
         &["dateOfBirth".into()],
-        now
+        std::time::SystemTime::from(now)
     ));
 
     // withdraw — appends a re-signed ConsentWithdrawn event; authority gone.
@@ -135,7 +141,13 @@ async fn consent_lifecycle_end_to_end() {
     );
     withdrawn.verify_proof().expect("re-signed proof valid");
     assert!(
-        !authorizes(&withdrawn, "cred-1", verifier, &["givenName".into()], now),
+        !authorizes(
+            &withdrawn,
+            "cred-1",
+            verifier,
+            &["givenName".into()],
+            std::time::SystemTime::from(now)
+        ),
         "withdrawn record authorizes nothing"
     );
 
@@ -166,14 +178,20 @@ async fn expired_consent_authorizes_nothing_end_to_end() {
         verifier_did: verifier,
         purpose: "join",
         claims: vec!["givenName".into()],
-        valid_until,
+        valid_until: std::time::SystemTime::from(valid_until),
     };
     let rec = consent::create(&vault, &grant, &key).await.unwrap();
 
     // Even with the right credential, verifier and an in-scope claim, expiry
     // denies.
     assert!(
-        !authorizes(&rec, "cred-1", verifier, &["givenName".into()], Utc::now()),
+        !authorizes(
+            &rec,
+            "cred-1",
+            verifier,
+            &["givenName".into()],
+            std::time::SystemTime::from(Utc::now())
+        ),
         "an expired consent record must authorize nothing"
     );
 }

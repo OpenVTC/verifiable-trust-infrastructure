@@ -161,20 +161,34 @@ async fn task_subject(
 /// the dry-run.
 /// A chain is followed: 1.3 extends 1.2, which extends 1.1, which extends 1.0,
 /// so a rule naming any of them gates 1.3.
+///
+/// **One exception, failing closed:** `vta/webvh/dids/update/1.4` does not
+/// `extend` 1.3 (it withdraws 1.3's derived X-Wing key), but every request of
+/// an earlier version means the same as a 1.4 request carrying the same
+/// members, and 1.2 and 1.3 are no longer served. A rule written for any of
+/// them must keep gating the update a caller now sends as 1.4 — dropping it
+/// would let a stored approval rule lapse unseen — so 1.4 is chained through
+/// 1.3 and 1.2, named by their URIs since nothing serves them.
 pub(crate) const GATED_AS: &[(&str, &str)] = &[
     (
         vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
         vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0,
     ),
     (
-        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2,
+        WEBVH_DIDS_UPDATE_1_2,
         vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
     ),
+    (WEBVH_DIDS_UPDATE_1_3, WEBVH_DIDS_UPDATE_1_2),
     (
-        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3,
-        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2,
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4,
+        WEBVH_DIDS_UPDATE_1_3,
     ),
 ];
+
+/// `vta/webvh/dids/update/1.2` and `1.3`, no longer served: named only so a
+/// rule written for either still gates 1.4 ([`GATED_AS`]).
+const WEBVH_DIDS_UPDATE_1_2: &str = "https://trusttasks.org/spec/vta/webvh/dids/update/1.2";
+const WEBVH_DIDS_UPDATE_1_3: &str = "https://trusttasks.org/spec/vta/webvh/dids/update/1.3";
 
 /// The version `type_uri` extends and is gated as, if any (see [`GATED_AS`]).
 pub(crate) fn gated_as(type_uri: &str) -> Option<&'static str> {
@@ -2106,13 +2120,10 @@ mod tests {
             gated_as(&format!("{UPDATE_1_1}#response")),
             Some(UPDATE_1_0)
         );
+        assert_eq!(gated_as(WEBVH_DIDS_UPDATE_1_2), Some(UPDATE_1_1));
         assert_eq!(
-            gated_as(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2),
-            Some(UPDATE_1_1)
-        );
-        assert_eq!(
-            gated_as(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3),
-            Some(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2)
+            gated_as(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4),
+            Some(WEBVH_DIDS_UPDATE_1_3)
         );
         assert_eq!(gated_as(UPDATE_1_0), None);
         assert_eq!(gated_as(UNGATED_URI), None);
@@ -2123,11 +2134,43 @@ mod tests {
     /// consequences (the key rotation) for both.
     #[test]
     fn extended_versions_share_handler_class_and_plan() {
-        for (served, extended) in GATED_AS {
-            let a = super::super::class_for(served).expect("served version is dispatched");
+        for (served, _) in GATED_AS {
+            // A retired version (1.2, 1.3) is in the chain only to carry its
+            // rules on; compare a served one with the nearest served ancestor.
+            let Some(a) = super::super::class_for(served) else {
+                continue;
+            };
+            let mut extended = gated_as(served);
+            while let Some(e) = extended
+                && super::super::class_for(e).is_none()
+            {
+                extended = gated_as(e);
+            }
+            let extended = extended.expect("a served ancestor");
             let b = super::super::class_for(extended).expect("extended version is dispatched");
             assert_eq!(a, b, "{served} must be classed as {extended}");
             assert_eq!(a.side_effects, crate::policy::SideEffectLevel::Destructive);
+        }
+    }
+
+    /// `vta/webvh/dids/update/1.4` replaces 1.2 and 1.3, which are no longer
+    /// served: a rule written for 1.0, or for the retired 1.3, still holds a
+    /// 1.4 request — a stored approval rule never lapses because callers moved
+    /// to the new version.
+    #[tokio::test]
+    async fn a_rule_for_an_earlier_version_holds_1_4() {
+        const UPDATE_1_4: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4;
+        for named in [UPDATE_1_0, WEBVH_DIDS_UPDATE_1_3] {
+            let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+            gate_with_rules(&state, &[vta_sdk::approvals::ApprovalRule::reauth(named)]).await;
+            let mut auth = crate::test_support::super_admin_claims();
+            auth.acr = "aal1".into();
+            assert!(
+                policy_gate(&state, &auth, UPDATE_1_4, &doc(UPDATE_1_4), &mut Vec::new())
+                    .await
+                    .is_some(),
+                "1.4 must not slip past a reauth rule naming {named}"
+            );
         }
     }
 

@@ -20,9 +20,9 @@ use std::pin::Pin;
 
 use affinidi_data_integrity::{DataIntegrityProof, ResolvedKey};
 use affinidi_secrets_resolver::secrets::KeyType;
-use chrono::{DateTime, Utc};
 use dtg_credentials::{DTGCredential, DTGCredentialType, digests_match};
 use serde_json::Value;
+use std::time::SystemTime;
 use vta_sdk::data_integrity_suites;
 use vta_sdk::trust_task_proof::proof_set::{proof_set, require_published_algorithms};
 
@@ -248,7 +248,7 @@ pub async fn verify_signed_by(
     json: &Value,
     expected_issuer: &str,
     resolver: &dyn KeyResolver,
-    at: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<DTGCredential> {
     let (unsigned, proofs) = split_proofs(json)?;
     let credential: DTGCredential = serde_json::from_value(unsigned.clone())
@@ -270,10 +270,13 @@ pub async fn verify_signed_by(
     )
     .await?;
 
-    if credential.valid_from() > at {
+    if crate::time::from_dtg(credential.valid_from()) > at {
         return Err(VtnError::Rejected("credential is not yet valid".into()));
     }
-    if credential.valid_until().is_some_and(|until| until <= at) {
+    if credential
+        .valid_until()
+        .is_some_and(|until| crate::time::from_dtg(until) <= at)
+    {
         return Err(VtnError::Rejected("credential has expired".into()));
     }
     Ok(credential)
@@ -285,7 +288,7 @@ pub async fn verify_acknowledgement(
     offer: &DTGCredential,
     member: &str,
     resolver: &dyn KeyResolver,
-    at: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<DTGCredential> {
     let ack_credential = verify_signed_by(ack, member, resolver, at).await?;
     if ack_credential.subject() != offer.issuer() {
@@ -316,7 +319,7 @@ pub async fn verify_repudiation(
     listing: &Value,
     grant: Option<&Value>,
     resolver: &dyn KeyResolver,
-    at: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<Repudiated> {
     let vsc = verify_signed_by(repudiation, member, resolver, at).await?;
     if !matches!(vsc.type_(), DTGCredentialType::Statement)

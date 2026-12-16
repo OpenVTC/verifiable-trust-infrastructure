@@ -1,9 +1,9 @@
 //! The auditor over a real board: an election run through the ballot box, then its board
 //! re-verified from the published key alone — and every kind of tampering caught.
 
-use chrono::{DateTime, Utc};
 use rand::{SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_voting::{
     audit::{AuditFailure, Evidence, HeadRef, audit},
     election::{Election, ElectionId},
@@ -16,8 +16,8 @@ use vti_voting::{
 const COMMUNITY: &str = "did:webvh:QmCommunity:vtc.example.org";
 const BOX: &str = "did:webvh:QmVote:vote.example.net";
 
-fn t(s: &str) -> DateTime<Utc> {
-    s.parse().unwrap()
+fn t(s: &str) -> SystemTime {
+    affinidi_time::parse_rfc3339(s).unwrap()
 }
 
 fn manifest(revote: &str) -> Value {

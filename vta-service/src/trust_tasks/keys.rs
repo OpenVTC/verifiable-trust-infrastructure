@@ -1401,7 +1401,7 @@ pub(super) async fn handle_import_wrapping_key(
     let mut body = serde_json::json!({
         "wrappingKey": key.public_did,
         "keyId": key.kid,
-        "expiresAt": key.expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "expiresAt": vta_sdk::tt_time::stamp_secs(key.expires_at),
     });
     // The X-Wing key generated with the wrapping key: a 0.2 producer seals the
     // post-quantum v2 to it. 0.1's response is closed, so it is left out there

@@ -48,8 +48,8 @@ pub async fn list_seeds(
             } else {
                 "active".into()
             },
-            created_at: std::time::SystemTime::from(r.created_at),
-            retired_at: r.retired_at.map(std::time::SystemTime::from),
+            created_at: r.created_at,
+            retired_at: r.retired_at,
         })
         .collect();
 
@@ -257,7 +257,7 @@ mod tests {
                     id: 0,
                     seed_hex: None,
                     seed_enc: None,
-                    created_at: now,
+                    created_at: now.into(),
                     retired_at: None,
                 },
             )
@@ -411,7 +411,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: chrono::Utc::now(),
+                created_at: chrono::Utc::now().into(),
                 retired_at: None,
             },
         )

@@ -54,7 +54,7 @@ serde_json = { workspace = true }
 base64 = { workspace = true }
 multibase = { workspace = true }
 ed25519-dalek = { workspace = true }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 uuid = { workspace = true }
 tracing = { workspace = true }
 reqwest = { workspace = true, optional = true }

@@ -23,7 +23,7 @@ vta-sdk = { path = "../vta-sdk", version = "0.112", features = ["client"] }
 vti-specs = { path = "../vti-specs", version = "0.32" }
 async-trait = { workspace = true }
 base64 = { workspace = true }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
 rand = { workspace = true }

@@ -525,6 +525,7 @@ impl RoomMember {
 mod tests {
     use super::*;
     use crate::invitation::verify;
+    use std::time::{Duration, SystemTime};
     /// A room with a real `did:key` identity, and the secret it signs invitations with.
     ///
     /// `did:key` because the whole invitation check has to be lexical here: a browser
@@ -581,14 +582,14 @@ mod tests {
         subject: &str,
         id: &str,
     ) -> String {
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
         an_invitation_valid(
             room,
             secret,
             subject,
             id,
-            now - chrono::Duration::minutes(1),
-            Some(now + chrono::Duration::hours(1)),
+            now - Duration::from_secs(60),
+            Some(now + Duration::from_secs(3600)),
         )
     }
 
@@ -601,15 +602,15 @@ mod tests {
         secret: &affinidi_secrets_resolver::secrets::Secret,
         subject: &str,
         id: &str,
-        from: chrono::DateTime<chrono::Utc>,
-        until: Option<chrono::DateTime<chrono::Utc>>,
+        from: SystemTime,
+        until: Option<SystemTime>,
     ) -> String {
         let mut vic = dtg_credentials::DTGCredential::new_vic(
             room.to_string(),
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
-            from,
-            until,
+            from.into(),
+            until.map(Into::into),
         )
         .with_id(id);
         futures_lite::future::block_on(vic.sign(secret, None)).expect("sign the invitation");
@@ -699,7 +700,7 @@ mod tests {
 
         let (room, room_secret) = a_room(0x31);
         let me = crate::identity::MemberIdentity::mint().unwrap();
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
 
         // The room grants this member `read` and `curate` at its own scope.
         let mut vac = dtg_credentials::DTGCredential::new_vac(
@@ -708,8 +709,8 @@ mod tests {
             me.did().to_string(),
             room.clone(),
             vec!["read".into(), "curate".into()],
-            now - chrono::Duration::minutes(1),
-            now + chrono::Duration::days(30),
+            (now - Duration::from_secs(60)).into(),
+            (now + Duration::from_secs(86_400 * 30)).into(),
         )
         .expect("mint the room's authority credential")
         .with_id("urn:uuid:vac-1");
@@ -748,13 +749,28 @@ mod tests {
             "membership travels as a string too"
         );
 
-        verify_chain(&chain, &room, &room, "read", me.did(), chrono::Utc::now())
-            .expect("the host's own verifier must accept what the browser minted");
+        verify_chain(
+            &chain,
+            &room,
+            &room,
+            "read",
+            me.did(),
+            vti_rooms::clock::now().into(),
+        )
+        .expect("the host's own verifier must accept what the browser minted");
 
         // The narrowing is real: `curate` is held at the root but was not asked for, so the
         // leaf does not carry it. A presentation is for one action.
         assert!(
-            verify_chain(&chain, &room, &room, "curate", me.did(), chrono::Utc::now()).is_err(),
+            verify_chain(
+                &chain,
+                &room,
+                &room,
+                "curate",
+                me.did(),
+                vti_rooms::clock::now().into()
+            )
+            .is_err(),
             "a presentation minted for `read` must not authorise `curate`"
         );
     }
@@ -775,7 +791,7 @@ mod tests {
         let (room, room_secret) = a_room(0x33);
         let me = crate::identity::MemberIdentity::mint().unwrap();
         let thief = crate::identity::MemberIdentity::mint().unwrap();
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
 
         let mut vac = dtg_credentials::DTGCredential::new_vac(
             room.clone(),
@@ -783,8 +799,8 @@ mod tests {
             me.did().to_string(),
             room.clone(),
             vec!["read".into()],
-            now - chrono::Duration::minutes(1),
-            now + chrono::Duration::days(30),
+            (now - Duration::from_secs(60)).into(),
+            (now + Duration::from_secs(86_400 * 30)).into(),
         )
         .unwrap()
         .with_id("urn:uuid:vac-3");
@@ -808,7 +824,15 @@ mod tests {
             .collect();
 
         // The rightful member: accepted.
-        verify_chain(&chain, &room, &room, "read", me.did(), chrono::Utc::now()).unwrap();
+        verify_chain(
+            &chain,
+            &room,
+            &room,
+            "read",
+            me.did(),
+            vti_rooms::clock::now().into(),
+        )
+        .unwrap();
 
         // Whoever lifted it off the wire: refused, and refused for the right reason — the
         // chain is perfectly valid, it is just not theirs.
@@ -823,7 +847,7 @@ mod tests {
             &room,
             "read",
             thief.did(),
-            chrono::Utc::now(),
+            vti_rooms::clock::now().into(),
         )
         .unwrap_err();
         assert!(
@@ -844,7 +868,7 @@ mod tests {
     fn a_member_cannot_ask_for_more_than_the_room_gave_them() {
         let (room, room_secret) = a_room(0x32);
         let me = crate::identity::MemberIdentity::mint().unwrap();
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
 
         let mut vac = dtg_credentials::DTGCredential::new_vac(
             room.clone(),
@@ -852,8 +876,8 @@ mod tests {
             me.did().to_string(),
             room.clone(),
             vec!["read".into()],
-            now - chrono::Duration::minutes(1),
-            now + chrono::Duration::days(30),
+            (now - Duration::from_secs(60)).into(),
+            (now + Duration::from_secs(86_400 * 30)).into(),
         )
         .unwrap()
         .with_id("urn:uuid:vac-2");
@@ -897,13 +921,13 @@ mod tests {
     fn an_invitation_valid_from_this_instant_verifies() {
         let (room, secret) = a_room(0x51);
         let me = "did:key:zMe";
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
         let mut vic = dtg_credentials::DTGCredential::new_vic(
             room.clone(),
             dtg_credentials::IssuerScope::Public,
             me.to_string(),
-            now,
-            Some(now + chrono::Duration::hours(1)),
+            now.into(),
+            Some((now + Duration::from_secs(3600)).into()),
         )
         .with_id("urn:uuid:now-1");
         futures_lite::future::block_on(vic.sign(&secret, None)).unwrap();
@@ -942,13 +966,13 @@ mod tests {
             .clone();
 
         let me = "did:key:zMember";
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
         let mut vic = dtg_credentials::DTGCredential::new_vic(
             room.clone(),
             dtg_credentials::IssuerScope::Public,
             me.to_string(),
-            now - chrono::Duration::minutes(1),
-            Some(now + chrono::Duration::hours(1)),
+            (now - Duration::from_secs(60)).into(),
+            Some((now + Duration::from_secs(3600)).into()),
         )
         .with_id("urn:uuid:peer-invite");
         futures_lite::future::block_on(vic.sign(&signing, None)).expect("sign as the room");
@@ -980,15 +1004,15 @@ mod tests {
         );
 
         // 1. Not an invitation at all.
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
         let mut vrc = dtg_credentials::DTGCredential::new_vac(
             room.clone(),
             dtg_credentials::IssuerScope::Public,
             me.to_string(),
             "room".into(),
             vec!["read".into()],
-            now,
-            now + chrono::Duration::hours(1),
+            now.into(),
+            (now + Duration::from_secs(3600)).into(),
         )
         .expect("build an authority credential")
         .with_id("urn:uuid:i-2");
@@ -1083,13 +1107,13 @@ mod tests {
         let secret = a_secret_for(&format!("{room}#key-0"), 0x31);
         let key = secret.get_public_bytes().to_vec();
 
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
         let mut vic = dtg_credentials::DTGCredential::new_vic(
             room.to_string(),
             dtg_credentials::IssuerScope::Public,
             me.to_string(),
-            now - chrono::Duration::minutes(1),
-            Some(now + chrono::Duration::hours(1)),
+            (now - Duration::from_secs(60)).into(),
+            Some((now + Duration::from_secs(3600)).into()),
         )
         .with_id("urn:uuid:webvh-1");
         futures_lite::future::block_on(vic.sign(&secret, None)).unwrap();
@@ -1132,15 +1156,15 @@ mod tests {
     fn an_invitation_outside_its_window_is_refused() {
         let (room, secret) = a_room(0x24);
         let me = "did:key:zMe";
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
 
         let expired = an_invitation_valid(
             &room,
             &secret,
             me,
             "urn:uuid:w-1",
-            now - chrono::Duration::hours(2),
-            Some(now - chrono::Duration::hours(1)),
+            now - Duration::from_secs(3600 * 2),
+            Some(now - Duration::from_secs(3600)),
         );
         assert!(
             verify(&expired, &room, me, &[], None)
@@ -1154,8 +1178,8 @@ mod tests {
             &secret,
             me,
             "urn:uuid:w-2",
-            now + chrono::Duration::hours(1),
-            Some(now + chrono::Duration::hours(2)),
+            now + Duration::from_secs(3600),
+            Some(now + Duration::from_secs(3600 * 2)),
         );
         assert!(
             verify(&premature, &room, me, &[], None)
@@ -1173,7 +1197,7 @@ mod tests {
             &secret,
             me,
             "urn:uuid:w-3",
-            now - chrono::Duration::minutes(1),
+            now - Duration::from_secs(60),
             None,
         );
         assert!(

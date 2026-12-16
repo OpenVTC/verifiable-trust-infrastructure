@@ -26,7 +26,6 @@
 //!   An attacker cannot read or modify it without the storage key, which exists
 //!   only inside the enclave. This makes the seal cryptographically enforced.
 
-use chrono::Utc;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use tracing::info;
@@ -40,20 +39,14 @@ use vti_common::store::{KeyspaceHandle, Store};
 
 const SEAL_KEY: &str = "vta:sealed";
 
-/// Format a UTC `DateTime` as a readable local-timezone string with ISO offset.
-fn format_local_datetime(dt: chrono::DateTime<Utc>) -> String {
-    dt.with_timezone(&chrono::Local)
-        .format("%Y-%m-%d %H:%M:%S %:z")
-        .to_string()
-}
-
 /// Marker written to fjall when the VTA is sealed.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SealRecord {
     /// DID of the admin who sealed the VTA.
     pub sealed_by: String,
-    /// When the VTA was sealed.
-    pub sealed_at: chrono::DateTime<Utc>,
+    /// When the VTA was sealed. Stored as chrono's serde form (RFC 3339, `Z`).
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub sealed_at: std::time::SystemTime,
     /// Human-readable reason.
     pub reason: String,
 }
@@ -77,7 +70,7 @@ pub async fn require_unsealed(acl_ks: &KeyspaceHandle) -> Result<(), AppError> {
              \n\
              To unseal (requires super admin key): vta unseal",
             seal.sealed_by,
-            format_local_datetime(seal.sealed_at),
+            vta_sdk::tt_time::display_utc(seal.sealed_at),
         )));
     }
     Ok(())
@@ -90,13 +83,13 @@ pub async fn seal(acl_ks: &KeyspaceHandle, admin_did: &str) -> Result<SealRecord
         return Err(AppError::Conflict(format!(
             "VTA is already sealed (by {} on {})",
             existing.sealed_by,
-            format_local_datetime(existing.sealed_at),
+            vta_sdk::tt_time::display_utc(existing.sealed_at),
         )));
     }
 
     let record = SealRecord {
         sealed_by: admin_did.to_string(),
-        sealed_at: Utc::now(),
+        sealed_at: affinidi_time::now(),
         reason: "bootstrap-admin completed".to_string(),
     };
 
@@ -202,7 +195,10 @@ pub async fn run_unseal_challenge(
     eprintln!("=== VTA Unseal Challenge ===");
     eprintln!();
     eprintln!("  Sealed by: {}", seal.sealed_by);
-    eprintln!("  Sealed at: {}", format_local_datetime(seal.sealed_at));
+    eprintln!(
+        "  Sealed at: {}",
+        vta_sdk::tt_time::display_utc(seal.sealed_at)
+    );
     eprintln!();
     eprintln!("  Authorized super admin DIDs:");
     for admin in &super_admins {
@@ -354,6 +350,19 @@ fn verify_challenge_signature(
 mod tests {
     use super::*;
     use vti_common::acl::AclEntry;
+
+    /// A seal marker as chrono's serde stored it (JSON in the ACL keyspace,
+    /// RFC 3339 with `Z`) reads back and writes back byte for byte.
+    #[test]
+    fn seal_records_keep_the_form_chrono_stored() {
+        for row in [
+            r#"{"sealed_by":"did:key:z6Mk","sealed_at":"2026-05-12T00:00:00.123456789Z","reason":"bootstrap-admin completed"}"#,
+            r#"{"sealed_by":"did:key:z6Mk","sealed_at":"2026-05-12T00:00:00Z","reason":"bootstrap-admin completed"}"#,
+        ] {
+            let record: SealRecord = serde_json::from_str(row).expect(row);
+            assert_eq!(serde_json::to_string(&record).unwrap(), row);
+        }
+    }
 
     /// Seal a fresh store under `data_dir` with a single super-admin
     /// ACL entry. The store is opened, populated, and dropped — the

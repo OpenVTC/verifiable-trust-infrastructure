@@ -3140,28 +3140,22 @@ pub const TASK_WEBVH_DIDS_UPDATE_1_0: &str =
 pub const TASK_WEBVH_DIDS_UPDATE_1_1: &str =
     "https://trusttasks.org/spec/vta/webvh/dids/update/1.1";
 
-/// `spec/vta/webvh/dids/update/1.2` — `update/1.1` plus `xwingKeyAgreement`:
-/// list (`true`) or remove (`false`) the `XWingKeyAgreementKey2026` method
-/// derived from the DID's X25519 key-agreement secret (`keys/_shared/0.2`
-/// CONVENTIONS §7), the VTA deriving the key. The response reports
-/// `xwingKeyAgreement`. 1.2 extends 1.1 and is served by the same handler,
-/// gated alike. Payload:
+/// `spec/vta/webvh/dids/update/1.4` — `update/1.1` plus the post-quantum
+/// members, every key minted by the VTA and none derived:
+/// `mlKem1024KeyAgreement` (the DIDComm ML-KEM-1024 key, `keys/_shared/0.4`
+/// CONVENTIONS §8) and
+/// `pqHybridDidcomm` (advertise `didcomm/v2;env=pq-hybrid`), and
+/// `xwingKeyAgreement`, whose `false` removes an X-Wing key 1.2 or 1.3 derived
+/// from the DID's X25519 secret and whose `true` this VTA refuses
+/// (`xwingKeyNotOffered`). Supersedes 1.2 and 1.3, which this VTA no longer
+/// serves: their derived X-Wing key protects nothing against a quantum
+/// adversary, who recovers the X25519 secret from its public key. 1.4 does not
+/// extend 1.3, but every 1.1 request is a 1.4 request with the same meaning,
+/// so one handler serves both. Payload:
 /// [`crate::protocols::did_management::update::UpdateDidWebvhBody`]. Auth:
 /// Admin role on the DID's context.
-pub const TASK_WEBVH_DIDS_UPDATE_1_2: &str =
-    "https://trusttasks.org/spec/vta/webvh/dids/update/1.2";
-
-/// `spec/vta/webvh/dids/update/1.3` — `update/1.2` plus
-/// `mlKem1024KeyAgreement` (list an ML-KEM-1024 key-agreement key the VTA
-/// mints and holds, `keys/_shared/0.4` CONVENTIONS §8, or remove every one)
-/// and `pqHybridDidcomm` (advertise `didcomm/v2;env=pq-hybrid`), in a new
-/// entry of the same log. The response reports `mlKem1024KeyAgreement`,
-/// `mlKem1024VerificationMethod` and `pqHybridDidcomm`. 1.3 extends 1.2 and is
-/// served by the same handler, gated alike. Payload:
-/// [`crate::protocols::did_management::update::UpdateDidWebvhBody`]. Auth:
-/// Admin role on the DID's context.
-pub const TASK_WEBVH_DIDS_UPDATE_1_3: &str =
-    "https://trusttasks.org/spec/vta/webvh/dids/update/1.3";
+pub const TASK_WEBVH_DIDS_UPDATE_1_4: &str =
+    "https://trusttasks.org/spec/vta/webvh/dids/update/1.4";
 
 /// `spec/vta/webvh/dids/rotate-keys/1.0` — rotate every
 /// verificationMethod's key bytes on a DID and apply the
@@ -3905,10 +3899,18 @@ pub const TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3: &str = spec_uri!(
 );
 
 /// `external/credentials/issue/0.4` — 0.3's request and response, sealed with the post-quantum sealed transfer v2 to the caller's `XWingKeyAgreementKey2026` key-agreement method when its DID document publishes one (keys/_shared/0.2 CONVENTIONS §7), else v1 to its X25519 key; a caller that publishes one refuses a v1 answer.
+#[allow(deprecated)] // superseded by 0.5, still served
 pub const TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4: &str = spec_uri!(
     core,
     vti_specs::external::credentials::issue::v0_4::Payload,
     "https://trusttasks.org/spec/external/credentials/issue/0.4"
+);
+
+/// `external/credentials/issue/0.5` — 0.4's request plus a required `sealingKey`, a fresh ML-KEM-1024 encapsulation key the caller makes for this request alone; the answer is sealed with the post-quantum sealed transfer v3 to that key and to nothing else, never to a key of the caller's DID document. The custodian refuses a key that is not a valid ML-KEM-1024 encapsulation key (`sealingKeyInvalid`) before anything else.
+pub const TASK_EXTERNAL_CREDENTIALS_ISSUE_0_5: &str = spec_uri!(
+    core,
+    vti_specs::external::credentials::issue::v0_5::Payload,
+    "https://trusttasks.org/spec/external/credentials/issue/0.5"
 );
 
 // ─── Hidden-vetting PCS engine (`vta/pcs/*`, trust-tasks-tf #756) ──────────
@@ -5746,8 +5748,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_WEBVH_DIDS_DELETE_1_0,
     TASK_WEBVH_DIDS_UPDATE_1_0,
     TASK_WEBVH_DIDS_UPDATE_1_1,
-    TASK_WEBVH_DIDS_UPDATE_1_2,
-    TASK_WEBVH_DIDS_UPDATE_1_3,
+    TASK_WEBVH_DIDS_UPDATE_1_4,
     TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
     TASK_VTA_WEBS_DIDS_CREATE_0_1,
     TASK_VTA_WEBS_DIDS_CREATE_0_2,
@@ -5916,6 +5917,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_EXTERNAL_ACCOUNTS_DELETE_0_1,
     TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3,
     TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4,
+    TASK_EXTERNAL_CREDENTIALS_ISSUE_0_5,
     // Hidden-vetting PCS engine (`vta/pcs/*`)
     TASK_VTA_PCS_APPLICATIONS_CREATE_0_1,
     TASK_VTA_PCS_APPLICATIONS_SHOW_0_1,

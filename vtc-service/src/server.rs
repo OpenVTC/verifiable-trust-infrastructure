@@ -1016,9 +1016,6 @@ pub async fn run(
         if let Some(ka_id) = ka_id {
             storage = storage.with_key_agreement_id(ka_id);
         }
-        if let Some(resolver) = did_resolver.clone() {
-            storage = storage.with_did_resolver(resolver);
-        }
         room_storage.set_vta_storage(Arc::new(storage)).await?;
     }
 
@@ -1889,7 +1886,7 @@ pub async fn run(
         let mut shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(e) = watches.sweep(chrono::Utc::now()).await {
+                if let Err(e) = watches.sweep(vti_rooms::clock::now()).await {
                     warn!(error = %e, "room watch sweep failed");
                 }
                 tokio::select! {
@@ -3095,7 +3092,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                                 vtc_audit::AuditEvent::EmergencyBootstrapInvoked(
                                     vtc_audit::EmergencyBootstrapData {
                                         operator_hostname: pending.operator_hostname.clone(),
-                                        invoked_at: pending.invoked_at,
+                                        invoked_at: pending.invoked_at.into(),
                                     },
                                 ),
                             )
@@ -3163,7 +3160,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                                     role: w.role.clone(),
                                     contexts: w.contexts.clone(),
                                     operator_hostname: w.operator_hostname.clone(),
-                                    invoked_at: w.invoked_at,
+                                    invoked_at: w.invoked_at.into(),
                                 },
                             ),
                         )

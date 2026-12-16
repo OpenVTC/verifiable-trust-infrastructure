@@ -24,7 +24,10 @@ vti-common = { path = "../vti-common", version = "0.88" }
 vta-audit = { path = "../vta-audit", version = "0.60" }
 vta-vault = { path = "../vta-vault", version = "0.64" }
 tracing = { workspace = true }
-chrono = { workspace = true }
+# `tt_time`: the clock in the form the vault layer's grace stamps were written
+# in (chrono's `to_rfc3339()`), which the sweep compares against lexically.
+vta-sdk = { path = "../vta-sdk", version = "0.112", default-features = false }
+affinidi-time = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]

@@ -409,7 +409,7 @@ mod tests {
     #[cfg(feature = "sealed-transfer")]
     #[test]
     fn issue_0_4_seals_v2_to_a_published_xwing_method() {
-        let (_, k) = crate::sealed_transfer::derive_xwing_keypair_for_key_agreement(&[3u8; 32]);
+        let (_, k) = crate::sealed_transfer::generate_xwing_keypair();
         let doc = xwing_doc(&crate::sealed_transfer::xwing_vm::encode_public_key_multibase(&k));
         match sealing_key_from_document(&doc).unwrap() {
             SealingKey::XWing { kid, key } => {

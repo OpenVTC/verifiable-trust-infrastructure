@@ -229,7 +229,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
             .unwrap_or_else(|e| panic!("round {round}, {did}: {e}"));
         }
         assert_eq!(
-            status_now(Utc::now())["phase"],
+            status_now(std::time::SystemTime::from(Utc::now()))["phase"],
             *want,
             "after round {round}"
         );
@@ -243,7 +243,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         .board_read(
             Caller::Did(&community.did),
             &json!({ "community": community.did, "electionId": ELECTION, "from": 0, "limit": 100 }),
-            Utc::now(),
+            std::time::SystemTime::from(Utc::now()),
         )
         .unwrap()["entries"]
         .as_array()
@@ -264,7 +264,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         .unwrap();
     let ticket = voter.accept_ticket(&params, &election, &pre, st).unwrap();
     let ek = wire::election_key(
-        &status_now(Utc::now())["electionKey"],
+        &status_now(std::time::SystemTime::from(Utc::now()))["electionKey"],
         Threshold::new(2, 3).unwrap(),
     )
     .unwrap();
@@ -293,7 +293,10 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
     let close = signed("election/close", &box_did, &community, sel.clone()).await;
     let (status, answer) = post(&url, &close).await;
     assert_eq!(status, 200, "{answer}");
-    assert_eq!(status_now(Utc::now())["phase"], "decrypting");
+    assert_eq!(
+        status_now(std::time::SystemTime::from(Utc::now()))["phase"],
+        "decrypting"
+    );
     // Until the community authorizes the decryption, a trustee's step decrypts nothing.
     cmd_step(
         &client,
@@ -303,7 +306,10 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
     )
     .await
     .unwrap();
-    assert_eq!(status_now(Utc::now())["decrypted"], json!([]));
+    assert_eq!(
+        status_now(std::time::SystemTime::from(Utc::now()))["decrypted"],
+        json!([])
+    );
     // The community reads the closed board, computes the targets itself and authorizes them
     // (CONVENTIONS §9.7).
     let entries: Vec<Value> = box_state
@@ -314,7 +320,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         .board_read(
             Caller::Did(&community.did),
             &json!({ "community": community.did, "electionId": ELECTION, "from": 0, "limit": 1000 }),
-            Utc::now(),
+            std::time::SystemTime::from(Utc::now()),
         )
         .unwrap()["entries"]
         .as_array()
@@ -371,7 +377,11 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         .for_task(&community.did, ELECTION)
         .lock()
         .unwrap()
-        .result(Caller::Did(&community.did), &sel, Utc::now())
+        .result(
+            Caller::Did(&community.did),
+            &sel,
+            std::time::SystemTime::from(Utc::now()),
+        )
         .unwrap();
     assert_eq!(result["result"]["ballotsCounted"], 1);
     assert_eq!(

@@ -621,7 +621,7 @@ fn external_record() -> vta_external::model::AccountRecord {
         public_material: None,
         secret: Some(SecretInfo {
             fingerprint: vta_external::fingerprint::of(&[7; 32], b"secret"),
-            set_at: dt(),
+            set_at: dt().into(),
             seed_id: 0,
         }),
         bindings: vec![Binding {
@@ -634,12 +634,12 @@ fn external_record() -> vta_external::model::AccountRecord {
             max_ttl_seconds: 900,
             rate_per_minute: 60,
             source_cidrs: vec![],
-            granted_at: Some(dt()),
+            granted_at: Some(dt().into()),
         }],
         provider_setup_required: false,
         last_probe: None,
-        created_at: dt(),
-        updated_at: dt(),
+        created_at: dt().into(),
+        updated_at: dt().into(),
     }
 }
 
@@ -3267,6 +3267,15 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::external::credentials::issue::v0_4::Payload,
                 specs::external::credentials::issue::v0_4::Response,
                 json!({ "context": "community", "account": "r2-main", "presign": { "prefix": "rooms/3f9a/", "objectKey": "blob", "requests": [{ "operation": "create-multipart" }] }, "ttlSeconds": 300 }),
+                json!({ "sealedCredential": SEALED_ARMOR, "expiresAt": TS, "presign": { "prefix": "rooms/3f9a/", "objectKey": "blob", "requests": [{ "operation": "create-multipart" }] } })
+            ),
+        ),
+        (
+            uris::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_5,
+            checked!(
+                specs::external::credentials::issue::v0_5::Payload,
+                specs::external::credentials::issue::v0_5::Response,
+                json!({ "context": "community", "account": "r2-main", "presign": { "prefix": "rooms/3f9a/", "objectKey": "blob", "requests": [{ "operation": "create-multipart" }] }, "ttlSeconds": 300, "sealingKey": vta_sdk::sealed_transfer::generate_mlkem1024_keypair().1.to_multibase() }),
                 json!({ "sealedCredential": SEALED_ARMOR, "expiresAt": TS, "presign": { "prefix": "rooms/3f9a/", "objectKey": "blob", "requests": [{ "operation": "create-multipart" }] } })
             ),
         ),
@@ -9231,6 +9240,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     scid_also_known_as: None,
                     scid_did_url: None,
                     xwing_key_agreement: None,
+                    xwing_verification_method: None,
                     ml_kem_1024_key_agreement: None,
                     ml_kem_1024_verification_method: None,
                     pq_hybrid_didcomm: None,
@@ -9264,55 +9274,25 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     scid_also_known_as: Some(true),
                     scid_did_url: Some("did:scid:vh:1:scid?src=vta.example".into()),
                     xwing_key_agreement: None,
+                    xwing_verification_method: None,
                     ml_kem_1024_key_agreement: None,
                     ml_kem_1024_verification_method: None,
                     pq_hybrid_didcomm: None,
                 })
             ),
         ));
-        // 1.2: the X-Wing key asked for by name, and the member a 1.2 response
-        // always reports beside 1.1's.
+        // 1.4: every post-quantum member asked for by name — X-Wing removed,
+        // the ML-KEM key listed, the hybrid profile — and
+        // the members a 1.4 response always reports beside 1.1's.
         t.push((
-            uris::TASK_WEBVH_DIDS_UPDATE_1_2,
+            uris::TASK_WEBVH_DIDS_UPDATE_1_4,
             checked!(
-                specs::vta::webvh::dids::update::v1_2::Payload,
-                specs::vta::webvh::dids::update::v1_2::Response,
+                specs::vta::webvh::dids::update::v1_4::Payload,
+                specs::vta::webvh::dids::update::v1_4::Response,
                 vta_sdk::client::flatten_with_did(
                     "did:webvh:scid:vta.example",
                     &UpdateDidWebvhBody {
-                        xwing_key_agreement: Some(true),
-                        expected_version_id: Some("1-zPrior".into()),
-                        ..Default::default()
-                    },
-                )
-                .expect("the producer's own shaping succeeds"),
-                to_v(UpdateDidWebvhResultBody {
-                    did: "did:webvh:scid:vta.example".into(),
-                    new_version_id: "2-zVer".into(),
-                    new_scid: "scid".into(),
-                    new_log_entry: "{}".into(),
-                    update_keys_count: 1,
-                    pre_rotation_key_count: 2,
-                    serverless: false,
-                    scid_also_known_as: Some(true),
-                    scid_did_url: Some("did:scid:vh:1:scid?src=vta.example".into()),
-                    xwing_key_agreement: Some(true),
-                    ml_kem_1024_key_agreement: None,
-                    ml_kem_1024_verification_method: None,
-                    pq_hybrid_didcomm: None,
-                })
-            ),
-        ));
-        // 1.3: the ML-KEM-1024 key and the hybrid profile asked for by name, and
-        // the members a 1.3 response always reports beside 1.2's.
-        t.push((
-            uris::TASK_WEBVH_DIDS_UPDATE_1_3,
-            checked!(
-                specs::vta::webvh::dids::update::v1_3::Payload,
-                specs::vta::webvh::dids::update::v1_3::Response,
-                vta_sdk::client::flatten_with_did(
-                    "did:webvh:scid:vta.example",
-                    &UpdateDidWebvhBody {
+                        xwing_key_agreement: Some(false),
                         ml_kem_1024_key_agreement: Some(true),
                         pq_hybrid_didcomm: Some(true),
                         expected_version_id: Some("1-zPrior".into()),
@@ -9331,6 +9311,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     scid_also_known_as: Some(true),
                     scid_did_url: Some("did:scid:vh:1:scid?src=vta.example".into()),
                     xwing_key_agreement: Some(false),
+                    xwing_verification_method: None,
                     ml_kem_1024_key_agreement: Some(true),
                     ml_kem_1024_verification_method: Some(
                         "did:webvh:scid:vta.example#mlkem1024-0".into()

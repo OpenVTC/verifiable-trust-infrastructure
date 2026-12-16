@@ -22,6 +22,8 @@
 //!   current state. The holder was shown one thing; re-deriving could disclose
 //!   another.
 
+use std::time::SystemTime;
+
 use serde::{Deserialize, Serialize};
 use vti_common::error::AppError;
 
@@ -252,8 +254,10 @@ impl PersonaStore {
                 vec!["provenance".to_string()]
             },
             purpose: purpose.map(str::to_string),
-            expires_at: (chrono::Utc::now() + chrono::Duration::seconds(PREVIEW_TTL_SECONDS))
-                .to_rfc3339(),
+            expires_at: crate::time_fmt::rfc3339_offset(crate::time_fmt::shift(
+                SystemTime::now(),
+                PREVIEW_TTL_SECONDS,
+            )),
             step_up_required: Self::any_claim_requires_step_up(&included),
             approved_at: None,
         };
@@ -366,8 +370,8 @@ impl PersonaStore {
         };
         self.ks.remove(key).await?;
 
-        let expired = chrono::DateTime::parse_from_rfc3339(&preview.expires_at)
-            .is_ok_and(|t| t < chrono::Utc::now());
+        let expired = crate::time_fmt::parse_rfc3339(&preview.expires_at)
+            .is_some_and(|t| t < SystemTime::now());
         if expired {
             // Refused rather than re-derived from current state: the holder was
             // shown one thing, and re-deriving could disclose another.
@@ -1071,7 +1075,8 @@ mod tests {
             .unwrap();
 
         // Age it past its TTL.
-        pv.expires_at = (chrono::Utc::now() - chrono::Duration::seconds(1)).to_rfc3339();
+        pv.expires_at =
+            crate::time_fmt::rfc3339_offset(crate::time_fmt::shift(SystemTime::now(), -1));
         s.ks.insert(preview_key(&pv.preview_id), &pv).await.unwrap();
 
         let err = s.present(&pv.preview_id, None, false).await.unwrap_err();

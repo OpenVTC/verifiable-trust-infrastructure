@@ -75,7 +75,7 @@ pub struct GeneratedWrappingKey {
     /// counterpart.
     pub public_did: String,
     /// The instant after which the cache no longer opens anything sealed to it.
-    pub expires_at: chrono::DateTime<chrono::Utc>,
+    pub expires_at: std::time::SystemTime,
     /// The X-Wing encapsulation key generated with this wrapping key, as
     /// `keys/import-wrapping-key/0.2` carries it (base64url without padding).
     /// A producer sealing under the post-quantum sealed transfer v2 seals to
@@ -172,8 +172,7 @@ impl WrappingKeyCache {
         GeneratedWrappingKey {
             kid,
             public_did: did_key,
-            expires_at: chrono::Utc::now()
-                + chrono::TimeDelta::from_std(TTL).unwrap_or(chrono::TimeDelta::seconds(60)),
+            expires_at: affinidi_time::now() + TTL,
             kem_key,
             ml_kem_1024_key,
         }
@@ -433,8 +432,11 @@ mod tests {
         assert!(a.public_did.starts_with("did:key:z6Mk"), "{}", a.public_did);
         assert_ne!(a.public_did, b.public_did);
         assert_ne!(a.kid, b.kid);
-        let ttl = a.expires_at - chrono::Utc::now();
-        assert!(ttl > chrono::TimeDelta::seconds(50) && ttl <= chrono::TimeDelta::seconds(60));
+        let ttl = a
+            .expires_at
+            .duration_since(affinidi_time::now())
+            .expect("expires in the future");
+        assert!(ttl > Duration::from_secs(50) && ttl <= Duration::from_secs(60));
     }
 
     /// Client-side wrapping helper for tests.

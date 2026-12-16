@@ -240,8 +240,9 @@ pub async fn pull_once(state: &HostState, mirror: &MirroredRoom) -> anyhow::Resu
         let at = |name: &str| {
             full.get(name)
                 .and_then(serde_json::Value::as_str)
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .and_then(|t| u64::try_from(t.timestamp()).ok())
+                .and_then(vti_rooms::clock::parse_rfc3339)
+                .filter(|t| *t >= std::time::UNIX_EPOCH)
+                .map(vti_rooms::clock::unix_secs)
         };
         record.created_at = at("createdAt");
         record.body_stored_at = at("bodyStoredAt");

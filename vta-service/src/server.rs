@@ -2686,7 +2686,7 @@ fn run_storage_thread(
                         // retire each face that leaves worn nowhere. Reads already
                         // treat a lapsed binding as cleared; this makes it durable
                         // and does the retiring (persona/binding/set, `until`).
-                        match persona.expire_bindings(chrono::Utc::now()).await {
+                        match persona.expire_bindings(std::time::SystemTime::now()).await {
                             Ok(lapsed) if !lapsed.is_empty() => {
                                 for l in &lapsed {
                                     let detail = format!(
@@ -4282,7 +4282,7 @@ pub(crate) const VTA_IDENTITY_ACTOR: &str = "internal:vta-identity";
 ///
 /// The one place an own ML-KEM-1024 secret is loaded: at boot, when a
 /// `keys/add` applies, and when the completion of an own-DID entry promotes
-/// one (`vta/webvh/dids/update/1.3`'s minted key, or a rotation's successor —
+/// one (`vta/webvh/dids/update/1.4`'s minted key, or a rotation's successor —
 /// `rotate::try_complete_own_rotation`). `channel` names the caller in the
 /// custody audit row.
 pub(crate) async fn load_own_ml_kem_secrets(

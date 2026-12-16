@@ -490,19 +490,19 @@ pub async fn cmd_webvh_did_scid_alias(
     Ok(())
 }
 
-/// List (`list == true`) or remove the X-Wing key-agreement key of an existing
-/// did:webvh DID (`vta/webvh/dids/update/1.2`, `xwingKeyAgreement`).
+/// Remove every X-Wing key-agreement method of an existing did:webvh DID
+/// (`vta/webvh/dids/update/1.4`, `xwingKeyAgreement: false`).
 ///
-/// The VTA derives the key from the DID's X25519 key-agreement secret
-/// (keys/_shared/0.2 CONVENTIONS §7), so the operator never computes or sends
-/// it. Pinned to the version read here (`expectedVersionId`). Like any
-/// document change it publishes an entry and **rotates the DID's update key**,
-/// and listing it changes what the identity accepts — the confirmation says
-/// both before anything is sent (update 1.2, consent wording).
-pub async fn cmd_webvh_did_xwing_key(
+/// An X-Wing key that 1.2 or 1.3 derived from the DID's X25519 key-agreement
+/// secret protects nothing against a quantum adversary, who recovers that
+/// secret from the published X25519 key and the X-Wing one with it; this VTA
+/// lists none, and refuses an update whose entry would still carry one
+/// (`derivedXWingKey`). Pinned to the version read here (`expectedVersionId`).
+/// Like any document change it publishes an entry and **rotates the DID's
+/// update key** — the confirmation says so before anything is sent.
+pub async fn cmd_webvh_did_xwing_key_remove(
     client: &VtaClient,
     did: &str,
-    list: bool,
     label: Option<String>,
     no_confirm: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -512,24 +512,12 @@ pub async fn cmd_webvh_did_xwing_key(
     })?;
     let expected_version_id = super::webvh_edit::extract_latest_version_id(&log_str).ok();
 
-    let verb = if list { "List" } else { "Remove" };
-    eprintln!("{verb} the X-Wing key-agreement key of {did}.");
+    eprintln!("Remove every X-Wing key-agreement key of {did}.");
     eprintln!(
         "  This publishes a new log entry and ROTATES the DID's update key: the current \
          update key stops being able to authorize further changes."
     );
-    if list {
-        eprintln!(
-            "  Senders that find the key seal to it post-quantum (sealed transfer version 2), \
-             and a holder publishing it refuses a version 1 answer where a task says so \
-             (external/credentials/issue/0.4): counterparts that cannot yet seal version 2 \
-             stop reaching it."
-        );
-    } else {
-        eprintln!(
-            "  Without it, senders seal to the X25519 key alone (sealed transfer version 1)."
-        );
-    }
+    eprintln!("  Without it, senders seal to the X25519 key alone (sealed transfer version 1).");
     if !no_confirm {
         let go = dialoguer::Confirm::new()
             .with_prompt("Publish?")
@@ -542,15 +530,9 @@ pub async fn cmd_webvh_did_xwing_key(
     }
 
     let body = vta_sdk::protocols::did_management::update::UpdateDidWebvhBody {
-        xwing_key_agreement: Some(list),
+        xwing_key_agreement: Some(false),
         expected_version_id,
-        label: Some(label.unwrap_or_else(|| {
-            if list {
-                "list the X-Wing key-agreement key".into()
-            } else {
-                "remove the X-Wing key-agreement key".into()
-            }
-        })),
+        label: Some(label.unwrap_or_else(|| "remove the X-Wing key-agreement key".into())),
         ..Default::default()
     };
     // The same payload on every attempt, so a consent grant (bound to its
@@ -574,14 +556,7 @@ pub async fn cmd_webvh_did_xwing_key(
             return Ok(());
         }
     };
-    println!(
-        "X-Wing key-agreement key {}.",
-        match result.xwing_key_agreement {
-            Some(true) => "listed",
-            Some(false) => "removed",
-            None => "updated",
-        }
-    );
+    println!("X-Wing key-agreement keys removed.");
     println!("  DID:             {}", result.did);
     println!("  New version ID:  {}", result.new_version_id);
     println!(
@@ -726,9 +701,32 @@ pub async fn cmd_did_posture(
     }
 }
 
+/// An `ml-kem-key` refusal with the command that fixes it: the VTA's message
+/// names wire members (`mlKem1024KeyAgreement`), not this command's flags.
+fn ml_kem_refusal_hint(e: vta_sdk::error::VtaError, did: &str) -> Box<dyn std::error::Error> {
+    let vta_sdk::error::VtaError::Rejected { code, .. } = &e else {
+        return e.into();
+    };
+    let fix = match code.rsplit(':').next() {
+        Some("pqHybridKeyUnavailable") => format!(
+            "the hybrid profile needs an ML-KEM-1024 key-agreement key this VTA holds, listed \
+             on a DIDComm service that accepts didcomm/v2. List the key with it:\n  \
+             pnm did-mgmt dids ml-kem-key --did {did} --list --pq-hybrid"
+        ),
+        Some("mlKemKeyNotHeld") => format!(
+            "the document lists an ML-KEM-1024 key-agreement key this VTA did not mint. Remove \
+             it, then list one the VTA mints:\n  \
+             pnm did-mgmt dids ml-kem-key --did {did} --remove\n  \
+             pnm did-mgmt dids ml-kem-key --did {did} --list"
+        ),
+        _ => return e.into(),
+    };
+    format!("{e}\n\nFix: {fix}").into()
+}
+
 /// List or remove the ML-KEM-1024 key-agreement key of an existing did:webvh
 /// DID, and add or remove the hybrid post-quantum DIDComm profile
-/// (`vta/webvh/dids/update/1.3`, `mlKem1024KeyAgreement`, `pqHybridDidcomm`).
+/// (`vta/webvh/dids/update/1.4`, `mlKem1024KeyAgreement`, `pqHybridDidcomm`).
 ///
 /// The VTA mints the key from its seed under the DID's context and keeps it
 /// (keys/_shared/0.4 CONVENTIONS §8): the operator never sends a key. Whoever
@@ -750,6 +748,13 @@ pub async fn cmd_webvh_did_ml_kem_key(
             "nothing to change: pass --list, --remove, --pq-hybrid or --no-pq-hybrid".into(),
         );
     }
+    // The profile needs a listed key the VTA holds, so advertising it lists one
+    // too. Asking for the key when a held one is already listed changes
+    // nothing, so this can never mint a second key.
+    let key = match (key, pq_hybrid) {
+        (None, Some(true)) => Some(true),
+        (key, _) => key,
+    };
     let log = client.get_did_webvh_log(did).await?;
     let log_str = log.log.ok_or_else(|| -> Box<dyn std::error::Error> {
         "DID has no published log on the VTA — nothing to update".into()
@@ -820,7 +825,8 @@ pub async fn cmd_webvh_did_ml_kem_key(
         let body = body.clone();
         async move { client.update_did_webvh_by_did(did, body).await }
     })
-    .await?
+    .await
+    .map_err(|e| ml_kem_refusal_hint(e, did))?
     {
         Ok(result) => result,
         Err(crate::consent::ConsentOutcome::Resolved) => {
@@ -1182,5 +1188,38 @@ mod tests {
         assert!(text.contains("No action is needed"), "{text}");
         assert!(!text.contains("will NOT resolve"), "{text}");
         assert!(!text.to_lowercase().contains("self-host"), "{text}");
+    }
+
+    /// The two `ml-kem-key` refusals name wire members; the CLI turns each into
+    /// the command that fixes it, and leaves every other error as it was.
+    #[test]
+    fn ml_kem_refusals_suggest_the_command() {
+        let rejected = |code: &str| vta_sdk::error::VtaError::Rejected {
+            code: code.into(),
+            message: "send mlKem1024KeyAgreement: true".into(),
+            details: None,
+        };
+        let did = "did:webvh:abc:example.com";
+        let text = super::ml_kem_refusal_hint(
+            rejected("vta/webvh/dids/update:pqHybridKeyUnavailable"),
+            did,
+        )
+        .to_string();
+        assert!(
+            text.contains(&format!(
+                "pnm did-mgmt dids ml-kem-key --did {did} --list --pq-hybrid"
+            )),
+            "{text}"
+        );
+        let text =
+            super::ml_kem_refusal_hint(rejected("vta/webvh/dids/update:mlKemKeyNotHeld"), did)
+                .to_string();
+        assert!(
+            text.contains("--remove") && text.contains("--list"),
+            "{text}"
+        );
+        let text =
+            super::ml_kem_refusal_hint(rejected("vta/webvh/dids/update:noChange"), did).to_string();
+        assert!(!text.contains("Fix:"), "{text}");
     }
 }

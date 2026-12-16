@@ -276,15 +276,20 @@ url       = "https://mediator.example.com"
 # path       = "nodes"          # optional; under the host's self-registration prefixes
 
 [vta_did]
-kind               = "create_webvh"
-url                = "https://trust.example.com/dids/vta"
-portable           = true   # default true — DID can move to a different domain later
-pre_rotation_count = 2      # default 1; recommended 1–3
-# key_assurance_level = 2   # default 1. Level 2: role-separated keys with an
-#                           # ML-DSA-44 attestation key (remove portable and
-#                           # pre_rotation_count: level 2 refuses them). Consumers
-#                           # need the proof-set SDK, and provisioning needs a
-#                           # super-admin; see non-interactive-setup.md.
+kind = "create_webvh"
+url  = "https://trust.example.com/dids/vta"
+# Key assurance level 2 is the default: role-separated keys (attestation
+# Ed25519 + ML-DSA-44, operational, messaging, pre-rotated update key).
+# WARNING: its credentials and attestations carry an ML-DSA-44 + Ed25519 proof
+# set, which peers verify only with vta-sdk 0.112.0 or later (#3328); the
+# mediator must run such an SDK too. Provisioning an integration needs a
+# super-admin. See non-interactive-setup.md.
+#
+# key_assurance_level = 1   # opt out: the single-key layout every SDK verifies.
+#                           # These two need key_assurance_level = 1; left
+#                           # in without it, setup refuses the file:
+# portable           = true # default true — DID can move to a different domain later
+# pre_rotation_count = 2    # default 1; recommended 1–3
 
 # ---------------------------------------------------------------------------
 # Hardened non-TEE mode (always on; `enabled = false` is refused)
