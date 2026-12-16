@@ -421,6 +421,15 @@ pub(crate) enum Commands {
         command: ExternalCommands,
     },
 
+    /// Agent payments: cards, their limits, what an agent may spend, and
+    /// payments. Needs a VTA built with the `payments` feature. No command
+    /// takes a card number: a card is entered at the payment provider.
+    #[command(name = "payments")]
+    Payments {
+        #[command(subcommand)]
+        command: PaymentsCommands,
+    },
+
     /// Act in a data room — a shared space governed by credentials the room
     /// itself issued, not by this VTA's ACL.
     ///
@@ -1277,6 +1286,218 @@ pub(crate) enum RoomCommands {
 /// A room's visibility: what `rooms create` / `rooms owner register` accept,
 /// so a typo is refused here rather than by the host (#2590).
 const ROOM_VISIBILITY: [&str; 3] = ["open", "attributed", "private"];
+
+/// Agent payments (`payments/*/0.1`).
+#[derive(Subcommand)]
+pub(crate) enum PaymentsCommands {
+    /// The payment providers this VTA can use and whether each is ready.
+    /// Run this first after setting a provider up.
+    Providers,
+    /// Cards: enrol, limits, where a card may be used, freezing.
+    Cards {
+        #[command(subcommand)]
+        command: PaymentCardCommands,
+    },
+    /// What an agent may spend from a card without asking each time.
+    Mandates {
+        #[command(subcommand)]
+        command: PaymentMandateCommands,
+    },
+    /// Pay a seller, as the agent. Run it again with the same `--reference`
+    /// to carry the same payment forward; it never pays twice.
+    Pay {
+        /// The card.
+        card: String,
+        /// Your name for this purchase. One purchase, one reference.
+        #[arg(long)]
+        reference: String,
+        /// The context the payment is made in.
+        #[arg(long = "context", value_name = "PATH")]
+        context: String,
+        /// The seller's URL that asks for payment.
+        #[arg(long, value_name = "URL")]
+        target: String,
+    },
+    /// Where a payment stands.
+    Status { card: String, reference: String },
+    /// Cancel a payment before a payment token has been issued for it.
+    Cancel { card: String, reference: String },
+    /// A card's payments: list, export, receipts, your own note and flag.
+    History {
+        #[command(subcommand)]
+        command: PaymentHistoryCommands,
+    },
+    /// Payments with a payment token that may still be usable, and stopping one.
+    Credentials {
+        #[command(subcommand)]
+        command: PaymentCredentialCommands,
+    },
+}
+
+/// `pnm payments cards …`.
+#[derive(Subcommand)]
+pub(crate) enum PaymentCardCommands {
+    /// The cards you can see (only those usable in `--context`, if given).
+    List {
+        #[arg(long = "context", value_name = "PATH")]
+        context: Option<String>,
+    },
+    /// One card: label, brand, last four digits, limits. Never its number.
+    Show { card: String },
+    /// Enrol a card. The answer carries the provider's page where the card
+    /// itself is entered, when the provider needs one.
+    Enrol {
+        #[arg(long)]
+        label: String,
+        /// The provider rail, as `pnm payments providers` names it.
+        #[arg(long, value_name = "ID")]
+        rail: String,
+        /// Where it may be used: `vta`, `context:<path>` or `tree:<path>`.
+        #[arg(long)]
+        scope: String,
+        /// Limits by currency, as JSON or `@file`. Amounts are in minor
+        /// units (cents). A currency with no line cannot be spent. Example:
+        /// '{"lines":[{"currency":"USD","perPayment":5000,
+        /// "day":{"amount":10000,"count":10},"week":{"amount":50000,"count":40},
+        /// "month":{"amount":100000,"count":120}}]}'
+        #[arg(long, value_name = "JSON|@FILE")]
+        limits: String,
+        /// When your approval must prove it was you on your device, as JSON
+        /// or `@file`. Left out, every approval needs that proof.
+        #[arg(long, value_name = "JSON|@FILE")]
+        approval: Option<String>,
+        /// Where the provider's page sends you back to afterwards.
+        #[arg(long, value_name = "URL")]
+        return_url: Option<String>,
+    },
+    /// Replace a card's limits (and, with `--approval`, its approval rules).
+    Limits {
+        card: String,
+        #[arg(long, value_name = "JSON|@FILE")]
+        limits: String,
+        #[arg(long, value_name = "JSON|@FILE")]
+        approval: Option<String>,
+    },
+    /// Change where a card may be used: `vta`, `context:<path>` or `tree:<path>`.
+    Move {
+        card: String,
+        #[arg(long)]
+        scope: String,
+    },
+    /// What has been spent and held against a card's limits in one currency.
+    Usage {
+        card: String,
+        #[arg(long, value_name = "CODE")]
+        currency: String,
+    },
+    /// Stop a card at once. Anyone who may use or administer the card can;
+    /// only its owner can unfreeze it.
+    Freeze {
+        card: String,
+        /// Why, for the record. Never put card details here.
+        #[arg(long)]
+        reason: Option<String>,
+        /// The context you are acting in, if you act in more than one.
+        #[arg(long = "context", value_name = "PATH")]
+        context: Option<String>,
+    },
+    /// Let a frozen card pay again. Owner only.
+    Unfreeze { card: String },
+    /// Pause a card (owner).
+    Suspend { card: String },
+    /// Resume a paused card (owner).
+    Resume { card: String },
+    /// Remove a card. Refused while a payment is still outstanding.
+    Delete { card: String },
+    /// How long sellers' receipts are kept. With no flag, shows the setting.
+    Retention {
+        card: String,
+        /// Remove a receipt's document this many days after its payment
+        /// last changed. The payment itself is always kept.
+        #[arg(long, value_name = "DAYS", conflicts_with = "keep")]
+        receipt_days: Option<u16>,
+        /// Keep receipts for as long as the card is.
+        #[arg(long)]
+        keep: bool,
+    },
+}
+
+/// `pnm payments mandates …`.
+#[derive(Subcommand)]
+pub(crate) enum PaymentMandateCommands {
+    /// Give an agent a mandate on a card (owner).
+    Create {
+        card: String,
+        /// The agent's DID.
+        #[arg(long, value_name = "DID")]
+        agent: String,
+        /// The terms, as JSON or `@file`. An open mandate is a budget:
+        /// '{"kind":"open","notAfter":"2027-01-31T00:00:00Z",
+        /// "policy":{"lines":[…]},"sellers":{"kind":"anyVerified"}}'
+        #[arg(long, value_name = "JSON|@FILE")]
+        terms: String,
+    },
+    /// A card's mandates.
+    List { card: String },
+    /// Withdraw a mandate.
+    Revoke { card: String, mandate: String },
+}
+
+/// `pnm payments history …`.
+#[derive(Subcommand)]
+pub(crate) enum PaymentHistoryCommands {
+    /// A card's payments, newest first.
+    List {
+        card: String,
+        /// Only payments in this state (e.g. `captured`, `unknown`).
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+        /// `nextCursor` from the page before.
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// Export a card's payments with their receipts. Needs the
+    /// `payment-history-export` capability; every export is audited.
+    Export {
+        card: String,
+        /// From this instant (RFC 3339), inclusive.
+        #[arg(long, value_name = "TIME")]
+        from: Option<String>,
+        /// Up to this instant (RFC 3339), exclusive.
+        #[arg(long, value_name = "TIME")]
+        to: Option<String>,
+        #[arg(long)]
+        limit: Option<u32>,
+        #[arg(long)]
+        cursor: Option<String>,
+    },
+    /// The seller's receipt for one payment.
+    Receipt { card: String, reference: String },
+    /// Keep a note of your own on a payment (owner). An empty note removes it.
+    Note {
+        card: String,
+        reference: String,
+        note: String,
+    },
+    /// Flag a payment for yourself (owner); `none` removes the flag.
+    Flag {
+        card: String,
+        reference: String,
+        flag: String,
+    },
+}
+
+/// `pnm payments credentials …`.
+#[derive(Subcommand)]
+pub(crate) enum PaymentCredentialCommands {
+    /// A card's payments whose payment token may still be usable (owner).
+    List { card: String },
+    /// Revoke one payment's token (owner). If the seller already charged
+    /// it, nothing is revoked and the answer says `settled: false`.
+    Revoke { card: String, reference: String },
+}
 
 /// External accounts (`external/*/0.1`).
 #[derive(Subcommand)]

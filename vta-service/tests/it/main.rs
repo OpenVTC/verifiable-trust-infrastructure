@@ -43,6 +43,7 @@ mod operation_budget;
 mod own_keys_refused_sdk;
 mod own_secret_census;
 mod payload_type_census;
+mod payments_client;
 mod pending_presentation_trust_task;
 mod persona_trust_task;
 mod producer_payload_conformance;

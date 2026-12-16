@@ -233,6 +233,62 @@ The owner can also decide without a device prompt, with
 - **An owner's access removed**: their cards pay nothing new until the owner
   holds an entry again.
 
+## From the command line
+
+`pnm payments` sends every task above. Answers print as JSON. No command
+takes a card number: the card itself is entered in the provider's page.
+
+```sh
+# Is the provider set up?
+pnm payments providers
+
+# Enrol a card usable in `home` and everything beneath it. Amounts are in
+# minor units (cents); a currency with no line cannot be spent.
+pnm payments cards enrol --label "Everyday card" --rail <rail id from providers> \
+  --scope tree:home --limits @limits.json
+pnm payments cards list
+pnm payments cards show <card>
+
+# Let an agent spend from it without asking each time.
+pnm payments mandates create <card> --agent <agent DID> --terms @mandate.json
+
+# As the agent: pay, then ask again with the same reference until it is done.
+pnm payments pay <card> --reference order-1 --context home --target https://seller.example/item
+pnm payments status <card> order-1
+
+# As the owner: see what was spent, stop a card, stop a payment in flight.
+pnm payments cards usage <card> --currency USD
+pnm payments history list <card>
+pnm payments cards freeze <card> --reason "lost phone"
+pnm payments credentials list <card>
+pnm payments credentials revoke <card> order-1
+```
+
+`limits.json`:
+
+```json
+{"lines": [{"currency": "USD", "perPayment": 5000,
+  "day": {"amount": 10000, "count": 10},
+  "week": {"amount": 50000, "count": 40},
+  "month": {"amount": 100000, "count": 120}}]}
+```
+
+`mandate.json` (an open mandate: a budget for one agent until a date):
+
+```json
+{"kind": "open", "notAfter": "2027-01-31T00:00:00Z",
+ "policy": {"lines": [{"currency": "USD", "perPayment": 2000,
+   "day": {"amount": 3000, "count": 5},
+   "week": {"amount": 10000, "count": 20},
+   "month": {"amount": 20000, "count": 60}}]},
+ "sellers": {"kind": "anyVerified"}}
+```
+
+Also: `cards limits`, `cards move`, `cards unfreeze`, `cards suspend`,
+`cards resume`, `cards delete`, `cards retention`, `mandates list`,
+`mandates revoke`, `cancel`, `history export`, `history receipt`,
+`history note` and `history flag`. Each has `--help`.
+
 ## For an assistant
 
 `vta-mcp` has `payments_instruments`, `payments_budget`, `payments_pay`,
@@ -242,5 +298,6 @@ bridge refuses `payments_pay`.
 
 ## Not built yet
 
-A wallet that sends the proof (the VTA side is built; no wallet app sends one yet), Link, card-network and stablecoin rails, a community's shared
-instruments in the VTC, receipts and export, and reading a provider's events.
+A wallet that sends the proof (the VTA side is built; no wallet app sends one
+yet), Link, card-network and stablecoin rails, a community's shared
+instruments in the VTC, and reading a provider's events.

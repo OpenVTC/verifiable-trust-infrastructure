@@ -404,6 +404,7 @@ async fn main() {
         Commands::Notifications { command } => commands::notifications::run(&client, command).await,
         Commands::Collection { command } => commands::collection::run(&client, command).await,
         Commands::External { command } => commands::external::run(&client, command).await,
+        Commands::Payments { command } => commands::payments::run(&client, command).await,
         Commands::Rooms { command } => commands::rooms::run(&client, &keyring_key, command).await,
         Commands::Boards { command } => commands::boards::run(&client, command).await,
         Commands::Elections { command } => commands::elections::run(&client, command).await,

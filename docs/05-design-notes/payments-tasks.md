@@ -164,6 +164,16 @@ growing an allowlist.
   `vta_payments::store::PaymentStores`, whose `commit` writes a step only if
   the ledger is unchanged since it was read.
   - Verify: `cargo test -p vta-payments store`, `cargo test -p vta-keyspaces`.
+- [x] **C1 — SDK client and `pnm payments`.** `vta_sdk::client::payments`
+  (one method per pinned task, generated payload in and generated response
+  out) and `pnm payments {providers,cards,mandates,pay,status,cancel,history,
+  credentials}` over it (`vta_cli_common::commands::payments`). Requests are
+  built as the generated payload types, so a flag the schema refuses is
+  refused before sending.
+  - Verify: `cargo test -p vta-cli-common payments`; the client against the
+    real router, `cargo nextest run -p vta-service --features payments --test
+    it -E 'test(payments_client)'`. `pnm payments` itself has not been run
+    against a live VTA.
 - [ ] **W7 — What deletions do.** Decided at the payment, not at the
   deletion, so a deletion by any path (a task, the offline CLI, a restore)
   binds the next payment with no hook to forget.

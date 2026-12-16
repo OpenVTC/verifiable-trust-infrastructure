@@ -456,6 +456,8 @@ mod hcp_transfer;
 pub mod loopback;
 mod memory;
 mod notifications;
+#[cfg(feature = "specs-payments")]
+mod payments;
 mod pcs;
 mod persona;
 mod policy;

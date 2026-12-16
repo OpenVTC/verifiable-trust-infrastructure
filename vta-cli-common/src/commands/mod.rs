@@ -32,6 +32,7 @@ pub mod keys;
 pub mod memory;
 pub mod memory_history;
 pub mod notifications;
+pub mod payments;
 /// Raw Rego policy management over the canonical `policy/*` family.
 pub mod persona;
 pub mod policy;
