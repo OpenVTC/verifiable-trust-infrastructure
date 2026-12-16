@@ -93,11 +93,20 @@ connect holds from copying the secrets to installing its session
 its inbound loop (`DIDCommBridge::end_session`). The supervisor tears it down as
 above — the old socket is stopped before any new one opens — and reconnects with
 the keys held then: the successors for the legacy `webvh/dids/rotate-keys` of
-the VTA's own `did:webvh`, which installs them under the same ids. A `did:webs`
-rotation loads no successor until the restart, so the connect refuses to start
-without the key (`own_identity::session_secrets`) and keeps retrying at the
-capped backoff until the restart, with a `security_alert` on every attempt.
-Frames sent to the new key meanwhile wait at the mediator — unless
+the VTA's own `did:webvh`, which installs them under the same ids. A rotation
+that changes the ids — a `did:webs` role rotation, or an own-DID entry that
+moves the authentication or key-agreement key to a new id — switches the
+running VTA to the new keys once the host serves them
+(`own_key_switch::switch_to_own_document` → `own_identity::switch_own_keys`):
+the live ids (`AppState::own_keys`) are swapped whole under the same lock, the
+replaced keys leave every holder and their material is refused for good, and
+the session is ended. The connect that follows reads the new ids from one
+snapshot and reconnects on the one socket the DID is allowed, with the new keys
+— no restart. Where the switch cannot load the new keys, the replaced ones are
+still taken out, so the connect refuses to start without a key
+(`own_identity::session_secrets`) and keeps retrying at the capped backoff
+until a restart loads them, with a `security_alert` on every attempt. Frames
+sent to the new key meanwhile wait at the mediator — unless
 `drain_inbox_on_start` (or `--flush-queues`) is set, in which case the restart
 that loads the key deletes them first.
 

@@ -395,22 +395,21 @@ pub struct AppState {
     /// status (the pre-live behaviour).
     pub status_list_resolver: Option<Arc<dyn crate::vault::status::StatusListResolver>>,
     pub secrets_resolver: Option<Arc<ThreadedSecretsResolver>>,
-    /// Verification-method id for the VTA's signing key (e.g.
-    /// `{did}#key-0`). Populated by `init_auth`. Needed by the
-    /// live mediator-handshake prover to fetch the corresponding
-    /// secret out of [`Self::secrets_resolver`].
+    /// The method ids the VTA signs, authenticates and decrypts as itself
+    /// under — its authentication key (e.g. `{did}#key-0`, or a key-role
+    /// identity's `operational` key) and its key-agreement key — read from
+    /// [`Self::secrets_resolver`]. Populated by `init_auth`, and shared by
+    /// every clone of this state and by the bridge, so a switch to changed
+    /// ids (`own_identity::switch_own_keys`: a raise, a role rotation;
+    /// VTI-KEY-147, VTI-KEY-150) reaches every reader at once, with no
+    /// restart. Read one snapshot per operation.
     ///
-    /// **Not feature-gated**, unlike its key-agreement sibling below, because
-    /// the Trust-Task spine signs every success response with it and
-    /// conformance must not depend on which transports were compiled in. A
-    /// `--no-default-features --features rest` build answers the same
-    /// specifications as a full one, and those specifications require a proof
-    /// on the response (SPEC §7.3 item 7).
-    pub signing_vm_id: Option<String>,
-    /// Verification-method id for the VTA's key-agreement key
-    /// (e.g. `{did}#key-1`). Populated by `init_auth`.
-    #[cfg(any(feature = "didcomm", feature = "tsp"))]
-    pub ka_vm_id: Option<String>,
+    /// **Not feature-gated**: the Trust-Task spine signs every success
+    /// response with the signing key, and conformance must not depend on which
+    /// transports were compiled in. A `--no-default-features --features rest`
+    /// build answers the same specifications as a full one, and those
+    /// specifications require a proof on the response (SPEC §7.3 item 7).
+    pub own_keys: crate::operations::own_identity::LiveOwnKeys,
     /// Outbound seam over the mediator socket. Present for either transport —
     /// the service it holds multiplexes DIDComm and TSP.
     #[cfg(any(feature = "didcomm", feature = "tsp"))]
@@ -994,9 +993,13 @@ pub async fn build_app_state(
         did_resolver: auth.did_resolver.clone(),
         status_list_resolver: crate::vault::status::default_status_resolver(auth.did_resolver),
         secrets_resolver: auth.secrets_resolver,
-        signing_vm_id: auth.signing_vm_id,
-        #[cfg(any(feature = "didcomm", feature = "tsp"))]
-        ka_vm_id: auth.ka_vm_id,
+        own_keys: crate::operations::own_identity::LiveOwnKeys::new(
+            crate::operations::own_identity::OwnKeyIds::new(
+                auth.signing_vm_id,
+                auth.ka_vm_id,
+                auth.held_ids,
+            ),
+        ),
         #[cfg(any(feature = "didcomm", feature = "tsp"))]
         didcomm_bridge: parts
             .didcomm_bridge
@@ -1030,11 +1033,15 @@ pub async fn build_app_state(
         #[cfg(feature = "rest")]
         metrics_handle: parts.metrics_handle,
     };
+    // The bridge signs under the live ids, so a switch to changed ids
+    // reaches its document signer with everything else.
     #[cfg(any(feature = "didcomm", feature = "tsp"))]
-    if let (Some(resolver), Some(vm_id)) = (&state.secrets_resolver, &state.signing_vm_id) {
+    if let Some(resolver) = &state.secrets_resolver
+        && state.own_keys.signing_vm_id().is_some()
+    {
         state
             .didcomm_bridge
-            .set_document_signer(resolver.clone(), vm_id.clone());
+            .set_live_document_signer(resolver.clone(), state.own_keys.clone());
     }
     Ok(state)
 }
@@ -3316,13 +3323,11 @@ struct AuthInit {
     jwt_keys: Option<Arc<JwtKeys>>,
     atm: Option<ATM>,
     /// Signing verification method ID (e.g. `{did}#key-0` or `{did}#{ed_pub_mb}`).
-    /// Consumed only by the DIDComm secret-collection path; cfg-gated to
-    /// keep non-didcomm builds warning-free.
-    #[cfg_attr(not(feature = "didcomm"), allow(dead_code))]
     signing_vm_id: Option<String>,
     /// Key-agreement verification method ID (e.g. `{did}#key-1` or `{did}#{x_pub_mb}`).
-    #[cfg_attr(not(feature = "didcomm"), allow(dead_code))]
     ka_vm_id: Option<String>,
+    /// Every id an own secret was inserted under (`OwnKeyIds::held`).
+    held_ids: Vec<String>,
 }
 
 impl AuthInit {
@@ -3334,6 +3339,7 @@ impl AuthInit {
             atm: None,
             signing_vm_id: None,
             ka_vm_id: None,
+            held_ids: Vec::new(),
         }
     }
 }
@@ -3558,6 +3564,9 @@ async fn init_auth(
     // Track verification-method IDs so DIDComm consumers use the right fragment.
     let mut signing_vm_id: Option<String> = None;
     let mut ka_vm_id: Option<String> = None;
+    // Every id an own secret is inserted under, for the live ids a switch
+    // later retires (`own_identity::OwnKeyIds::held`).
+    let mut held_ids: Vec<String> = Vec::new();
 
     if vta_did.starts_with("did:key:") {
         // did:key uses fragment IDs like {did}#{ed_pub_mb} and {did}#{x_pub_mb},
@@ -3655,6 +3664,7 @@ async fn init_auth(
                     signing_key.fragment(),
                 ) {
                     let mut secret = signing_secret.clone();
+                    held_ids.push(id.clone());
                     secret.id = id;
                     secrets_resolver.insert(secret).await;
                 }
@@ -3689,6 +3699,7 @@ async fn init_auth(
                     crate::operations::own_identity::self_secret_ids(&vta_did, ka_key.fragment())
                 {
                     let mut secret = ka_secret.clone();
+                    held_ids.push(id.clone());
                     secret.id = id;
                     secrets_resolver.insert(secret).await;
                 }
@@ -3713,6 +3724,7 @@ async fn init_auth(
         )
         .await
         {
+            held_ids.push(secret.id.clone());
             secrets_resolver.insert(secret).await;
         }
     }
@@ -3744,6 +3756,7 @@ async fn init_auth(
                     secrets_resolver: Some(Arc::new(secrets_resolver)),
                     signing_vm_id,
                     ka_vm_id,
+                    held_ids,
                     ..AuthInit::empty()
                 };
             }
@@ -3757,6 +3770,7 @@ async fn init_auth(
                 secrets_resolver: Some(Arc::new(secrets_resolver)),
                 signing_vm_id,
                 ka_vm_id,
+                held_ids,
                 ..AuthInit::empty()
             };
         }
@@ -3829,6 +3843,7 @@ async fn init_auth(
         atm,
         signing_vm_id,
         ka_vm_id,
+        held_ids,
     }
 }
 
@@ -4047,7 +4062,7 @@ async fn publish_own_webs_identity(state: &AppState) {
 ///
 /// Returns `(signing_path, ka_path, seed_id)` where `ka_path` is `None` for
 /// `did:key` and `seed_id` comes from the signing key record.
-async fn find_vta_key_records(
+pub(crate) async fn find_vta_key_records(
     self_keys: &crate::self_keys::SelfKeys,
     keys_ks: &KeyspaceHandle,
 ) -> Result<(KeyRecord, Option<KeyRecord>), AppError> {
@@ -4173,7 +4188,7 @@ fn spawn_own_rotation_retry(state: AppState, mut stop: watch::Receiver<bool>) {
 const OWN_ROTATION_GATE_RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Who a custody refusal of the VTA's own identity keys is audited against.
-const VTA_IDENTITY_ACTOR: &str = "internal:vta-identity";
+pub(crate) const VTA_IDENTITY_ACTOR: &str = "internal:vta-identity";
 
 /// The secrets of this VTA's own ML-KEM-1024 key-agreement keys (`keys`, from
 /// `self_keys::ml_kem_keys`), each derived through key custody's record door
@@ -4435,7 +4450,7 @@ impl MessagingConnect {
                     self.run_startup_recovery().await;
                 }
                 match self.connect_once().await {
-                    Ok((messaging, end)) => {
+                    Ok((messaging, end, copied_ids)) => {
                         info!("DIDComm messaging started");
                         let session_started = tokio::time::Instant::now();
 
@@ -4475,13 +4490,15 @@ impl MessagingConnect {
                         // also stops its authentication and empties its copy
                         // of this VTA's keys, so no holder of it acts as this
                         // VTA again (S2b, L7).
-                        let own_key_ids: Vec<&str> = [
-                            self.app_state.signing_vm_id.as_deref(),
-                            self.app_state.ka_vm_id.as_deref(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        .collect();
+                        // The ids the session copied at its connect, and the
+                        // ids held now: after a switch to changed ids the two
+                        // differ, and the session's copy holds the old ones.
+                        let mut own_key_ids: Vec<String> = copied_ids;
+                        own_key_ids.extend(self.app_state.own_keys.snapshot().held.iter().cloned());
+                        own_key_ids.sort();
+                        own_key_ids.dedup();
+                        let own_key_ids: Vec<&str> =
+                            own_key_ids.iter().map(String::as_str).collect();
                         // Its outbox loops first, so none spends a queued
                         // send's attempts on the dead session or races the
                         // next one's (third review, S4); the entries stay
@@ -4645,6 +4662,8 @@ impl MessagingConnect {
         (
             Arc<crate::messaging::service::VtaMessaging>,
             tokio_util::sync::CancellationToken,
+            // The own key ids the session copied, for its teardown.
+            Vec<String>,
         ),
         String,
     > {
@@ -4666,15 +4685,17 @@ impl MessagingConnect {
             .lock()
             .await;
 
-        // Collect secrets using the VM IDs from init_auth (correct for both
-        // did:key and did:webvh — avoids hardcoding #key-0/#key-1 fragments).
-        // One named but no longer held was retired by a rotation of this
-        // VTA's own keys with no successor loaded: no session until the
-        // restart loads it (key-roles step 10d).
+        // Collect secrets under the live ids, one snapshot taken under the
+        // lock a switch to changed ids holds (`own_identity::switch_own_keys`):
+        // the session is built with the ids before a switch or after it, and a
+        // switch that follows ends it. One named but no longer held was
+        // retired by a rotation of this VTA's own keys with no successor
+        // loaded: no session until the restart loads it (key-roles step 10d).
+        let own_ids = app_state.own_keys.snapshot();
         let mut secrets = crate::operations::own_identity::session_secrets(
             &**sr,
-            app_state.signing_vm_id.as_deref(),
-            app_state.ka_vm_id.as_deref(),
+            own_ids.signing.as_deref(),
+            own_ids.key_agreement.as_deref(),
         )
         .await?;
         // The ML-KEM-1024 key-agreement keys that open a hybrid post-quantum
@@ -4726,13 +4747,10 @@ impl MessagingConnect {
         {
             use affinidi_tdk::secrets_resolver::SecretsResolver as _;
             let session = messaging.atm.get_tdk().secrets_resolver();
-            for id in [
-                app_state.signing_vm_id.as_deref(),
-                app_state.ka_vm_id.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .chain(ml_kem_ids.iter().map(String::as_str))
+            for id in [own_ids.signing.as_deref(), own_ids.key_agreement.as_deref()]
+                .into_iter()
+                .flatten()
+                .chain(ml_kem_ids.iter().map(String::as_str))
             {
                 if sr.get_secret(id).await.is_none() && session.get_secret(id).await.is_some() {
                     session.remove_secret(id).await;
@@ -4758,7 +4776,12 @@ impl MessagingConnect {
             })
             .await;
 
-        Ok((messaging, end))
+        let mut copied: Vec<String> = [own_ids.signing.clone(), own_ids.key_agreement.clone()]
+            .into_iter()
+            .flatten()
+            .collect();
+        copied.extend(ml_kem_ids);
+        Ok((messaging, end, copied))
     }
 }
 

@@ -1814,6 +1814,25 @@ async fn try_complete_own_rotation(
     );
     crate::operations::own_identity::replace_own_secrets(holders, &retired, &secrets, end_session)
         .await;
+    // The entry is confirmed published: if it moved the VTA's authentication
+    // or key-agreement key to a new id (a raise binding its roles to new
+    // keys, VTI-KEY-147, VTI-KEY-150), the running VTA switches to the keys
+    // it lists now, in process (`own_key_switch`). An entry keeping the ids
+    // switches nothing: the swap above replaced them in place.
+    crate::operations::own_key_switch::switch_to_own_document_logged(
+        vta_did,
+        &crate::operations::own_key_switch::OwnKeyStores {
+            keys_ks: deps.keys_ks,
+            contexts_ks: deps.contexts_ks,
+            webvh_ks: Some(deps.webvh_ks),
+            webs_ks: deps.webs_ks,
+            engine: deps.key_engine,
+            audit: deps.audit,
+        },
+        holders,
+        "own-rotation",
+    )
+    .await;
     set_own_rotation_pending(vta_did, false);
     tracing::warn!(
         did = %vta_did,

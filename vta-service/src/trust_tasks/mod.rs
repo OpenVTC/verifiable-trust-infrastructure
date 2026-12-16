@@ -1127,19 +1127,19 @@ pub(crate) async fn sign_response(state: &AppState, outcome: TrustTaskOutcome) -
     let is_success = outcome.status.is_success();
     let (Some(resolver), Some(vm_id)) = (
         state.secrets_resolver.as_ref(),
-        state.signing_vm_id.as_ref(),
+        state.own_keys.signing_vm_id(),
     ) else {
         return outcome;
     };
     // A retired own key signs no reply, and no refusal of one either (#3284
     // fifth review, L18): the caller is told why, unsigned, as it is when the
     // key is not resident.
-    let secret = match crate::operations::own_identity::own_secret(&**resolver, vm_id).await {
+    let secret = match crate::operations::own_identity::own_secret(&**resolver, &vm_id).await {
         Ok(Some(secret)) => secret,
         Ok(None) => {
             tracing::error!(%vm_id, "no resident secret for the signing key");
             return if is_success {
-                cannot_sign(vm_id, "its signing key is not resident")
+                cannot_sign(&vm_id, "its signing key is not resident")
             } else {
                 outcome
             };
@@ -1148,7 +1148,7 @@ pub(crate) async fn sign_response(state: &AppState, outcome: TrustTaskOutcome) -
             tracing::error!(%vm_id, "{refused}");
             return if is_success {
                 cannot_sign(
-                    vm_id,
+                    &vm_id,
                     "its key is retired: a rotation of its DID is published and not yet completed",
                 )
             } else {
@@ -1165,7 +1165,7 @@ pub(crate) async fn sign_response(state: &AppState, outcome: TrustTaskOutcome) -
         },
         None if is_success => {
             tracing::error!(%vm_id, "the signature would not attach");
-            let refusal = cannot_sign(vm_id, "its signature would not attach");
+            let refusal = cannot_sign(&vm_id, "its signature would not attach");
             // The refusal itself is signed where it can be.
             match attach_proof(&secret, &refusal.body).await {
                 Some(body) => TrustTaskOutcome {
@@ -1262,12 +1262,12 @@ pub(crate) async fn attach_proof_in_place(
 pub(crate) async fn sign_outbound_request(state: &AppState, doc: &mut serde_json::Value) -> bool {
     let (Some(resolver), Some(vm_id)) = (
         state.secrets_resolver.as_ref(),
-        state.signing_vm_id.as_ref(),
+        state.own_keys.signing_vm_id(),
     ) else {
         tracing::warn!("no signing key configured; an outbound request cannot be signed");
         return false;
     };
-    let secret = match crate::operations::own_identity::own_secret(&**resolver, vm_id).await {
+    let secret = match crate::operations::own_identity::own_secret(&**resolver, &vm_id).await {
         Ok(Some(secret)) => secret,
         Ok(None) => {
             tracing::error!(%vm_id, "no resident secret for the signing key");
@@ -1289,12 +1289,12 @@ pub(crate) async fn sign_outbound_request(state: &AppState, doc: &mut serde_json
 pub(crate) async fn sign_outbound_response(state: &AppState, doc: &mut serde_json::Value) -> bool {
     let (Some(resolver), Some(vm_id)) = (
         state.secrets_resolver.as_ref(),
-        state.signing_vm_id.as_ref(),
+        state.own_keys.signing_vm_id(),
     ) else {
         tracing::warn!("no signing key configured; an outbound response cannot be signed");
         return false;
     };
-    let secret = match crate::operations::own_identity::own_secret(&**resolver, vm_id).await {
+    let secret = match crate::operations::own_identity::own_secret(&**resolver, &vm_id).await {
         Ok(Some(secret)) => secret,
         Ok(None) => {
             tracing::error!(%vm_id, "no resident secret for the signing key");
@@ -1330,8 +1330,8 @@ pub(crate) async fn load_operational_secret(
     }
     if let (Some(resolver), Some(vm_id)) = (
         state.secrets_resolver.as_ref(),
-        state.signing_vm_id.as_ref(),
-    ) && let Some(secret) = crate::operations::own_identity::own_secret(&**resolver, vm_id)
+        state.own_keys.signing_vm_id(),
+    ) && let Some(secret) = crate::operations::own_identity::own_secret(&**resolver, &vm_id)
         .await
         .map_err(refused)?
     {
@@ -1363,6 +1363,18 @@ pub(crate) async fn sign_as_authentication(
             ?role,
             "{}",
             crate::operations::own_identity::own_key_refused_message(signer_did)
+        );
+        return false;
+    }
+    // A copy of a key a switch to changed ids retired, taken by a request in
+    // flight across the switch, signs nothing: the request fails cleanly
+    // rather than sign with a refused key (VTI-KEY-125).
+    if crate::operations::own_identity::own_secret_retired(secret) {
+        tracing::error!(
+            did = %signer_did,
+            ?role,
+            "{}",
+            crate::operations::own_identity::own_key_retired_message(&secret.id)
         );
         return false;
     }
@@ -5157,7 +5169,7 @@ mod tests {
         // explicitly — this fixture ships one, which is worth knowing rather
         // than relying on.
         state.secrets_resolver = None;
-        state.signing_vm_id = None;
+        state.own_keys = Default::default();
         let unsigned = super::sign_response(&state, outcome()).await;
         let doc: Value = serde_json::from_slice(&unsigned.body).expect("parses");
         assert!(doc.get("proof").is_none());
@@ -5172,7 +5184,9 @@ mod tests {
         let (resolver, _task) = ThreadedSecretsResolver::new(None).await;
         resolver.insert(secret).await;
         state.secrets_resolver = Some(std::sync::Arc::new(resolver));
-        state.signing_vm_id = Some(vm_id.clone());
+        state.own_keys = crate::operations::own_identity::LiveOwnKeys::new(
+            crate::operations::own_identity::OwnKeyIds::new(Some(vm_id.clone()), None, []),
+        );
 
         let signed = super::sign_response(&state, outcome()).await;
         let doc: Value = serde_json::from_slice(&signed.body).expect("parses");

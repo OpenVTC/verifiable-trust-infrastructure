@@ -1329,7 +1329,7 @@ async fn consent_family_response_shapes() {
 /// Used only by [`services_write_paths_against_a_hosted_vta_did`], and only
 /// after it repoints `vta_did`. That test hands the agent a `did:webvh` at
 /// runtime, and the agent's *response-signing* identity does not follow:
-/// `signing_vm_id` is fixed at boot (`server.rs` computes `{vta_did}#key-0`
+/// its live own key ids (`AppState::own_keys`) are set at boot (`server.rs` computes `{vta_did}#key-0`
 /// there, and `config_registry_round_trips_and_identity_stays_read_only`
 /// records that identity is read-only through config, so no live VTA reaches
 /// this state). The mock therefore answers signed as its `did:key` while

@@ -807,9 +807,10 @@ pub struct RotateRoleKeysResult {
     pub sequence_number: u64,
     pub version_id: String,
     /// The DID is this VTA's own identity: the keys it authenticates,
-    /// attests and decrypts with have changed ids, and only a restart loads
-    /// them into every component that holds them (the bridge's signer, the
-    /// DIDComm profile, TSP). The caller restarts the VTA.
+    /// attests and decrypts with have changed ids. A running VTA switches
+    /// every component that holds them (the bridge's signer, the DIDComm
+    /// profile, TSP, audit checkpoints) to the new ids in process
+    /// (`own_key_switch`); a caller with no running VTA (offline) restarts it.
     pub own_identity: bool,
 }
 
@@ -1102,10 +1103,34 @@ pub async fn rotate_did_webs_role_keys<H: WebsHost>(
             return Err(e);
         }
     }
+    // Published: the replaced keys leave every holder at once. The running VTA
+    // then switches to the keys the committed record lists, under their new
+    // ids, in process (`own_key_switch`; VTI-KEY-125, VTI-KEY-150): never a
+    // moment when a replaced key is live after the publish, and no restart.
+    let switch_follows = own_identity
+        && deps
+            .identity_secrets
+            .is_some_and(|h| h.live_keys().is_some());
     if own_identity && !out_of_use.is_empty() {
-        drop_own_live_keys(deps, &record.did, &out_of_use, session_keys).await;
+        drop_own_live_keys_then(deps, &record.did, &out_of_use, session_keys, switch_follows).await;
     }
     let record = commit_staged_roles(deps.keys_ks, deps.webs_ks, record).await?;
+    if switch_follows && let Some(holders) = deps.identity_secrets {
+        crate::operations::own_key_switch::switch_to_own_document_logged(
+            &record.did,
+            &crate::operations::own_key_switch::OwnKeyStores {
+                keys_ks: deps.keys_ks,
+                contexts_ks: deps.contexts_ks,
+                webvh_ks: Some(deps.webvh_ks),
+                webs_ks: Some(deps.webs_ks),
+                engine: deps.key_engine,
+                audit: deps.audit,
+            },
+            holders,
+            channel,
+        )
+        .await;
+    }
 
     vta_audit::record_best_effort(
         deps.audit,
@@ -1149,6 +1174,37 @@ async fn drop_own_live_keys(
     out_of_use: &[String],
     session_keys: bool,
 ) {
+    drop_own_live_keys_then(deps, did, out_of_use, session_keys, false).await
+}
+
+/// [`drop_own_live_keys`]; `switch_follows` when the rotation is published
+/// and the running VTA switches to the new keys in process once it is
+/// committed (`own_key_switch`), so no restart is asked for.
+async fn drop_own_live_keys_then(
+    deps: &WebsDeps<'_>,
+    did: &str,
+    out_of_use: &[String],
+    session_keys: bool,
+    switch_follows: bool,
+) {
+    if switch_follows && let Some(holders) = deps.identity_secrets {
+        let ended = crate::operations::own_identity::replace_own_secrets(
+            holders,
+            out_of_use,
+            &[],
+            session_keys,
+        )
+        .await;
+        tracing::warn!(
+            security_alert = true,
+            did = %did,
+            retired = ?out_of_use,
+            session_ended = ended,
+            "this VTA's own role keys were rotated and published; the replaced keys were taken \
+             out of its live secrets, and it switches to the new keys once the rotation commits"
+        );
+        return;
+    }
     let swapped = match deps.identity_secrets {
         // Under the lock a connect holds from its copy of the secrets to
         // installing its session (`own_identity::OWN_SECRETS_LOCK`): a connect

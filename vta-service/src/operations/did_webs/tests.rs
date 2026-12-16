@@ -727,6 +727,252 @@ async fn rotating_this_vtas_own_role_keys_asks_for_a_restart() {
     }
 }
 
+/// A running VTA's holders: the shared resolver and its messaging session's
+/// copy, its live ids, and a count of the sessions ended.
+struct LiveHolders {
+    resolvers: Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>,
+    live: crate::operations::own_identity::LiveOwnKeys,
+    ended: std::sync::atomic::AtomicUsize,
+}
+
+impl crate::operations::own_identity::OwnSecretHolders for LiveHolders {
+    fn holders(&self) -> Vec<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver> {
+        self.resolvers.clone()
+    }
+
+    fn end_sessions(&self) -> crate::operations::own_identity::EndSessions<'_> {
+        self.ended.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async { true })
+    }
+
+    fn live_keys(&self) -> Option<crate::operations::own_identity::LiveOwnKeys> {
+        Some(self.live.clone())
+    }
+}
+
+impl Fixture {
+    fn own_stores(&self) -> crate::operations::own_key_switch::OwnKeyStores<'_> {
+        crate::operations::own_key_switch::OwnKeyStores {
+            keys_ks: &self.ts.keys_ks,
+            contexts_ks: &self.ts.contexts_ks,
+            webvh_ks: Some(&self.ts.webvh_ks),
+            webs_ks: Some(&self.ts.webs_ks),
+            engine: &self.key_engine,
+            audit: &self.audit,
+        }
+    }
+
+    /// The live keys of this VTA's own identity, loaded as boot loads them,
+    /// in a shared resolver and a session's copy.
+    async fn boot_live_holders(&self, did: &str) -> LiveHolders {
+        use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+        let boot =
+            crate::operations::own_key_switch::load_own_live_keys(did, &self.own_stores(), "boot")
+                .await
+                .expect("boot loads the keys its document lists");
+        let mut resolvers = Vec::new();
+        for _ in 0..2 {
+            let (r, _t) = affinidi_tdk::secrets_resolver::ThreadedSecretsResolver::new(None).await;
+            for s in &boot.secrets {
+                r.insert(s.clone()).await;
+            }
+            resolvers.push(r);
+        }
+        LiveHolders {
+            resolvers,
+            live: crate::operations::own_identity::LiveOwnKeys::new(boot.ids),
+            ended: Default::default(),
+        }
+    }
+}
+
+/// VTI-KEY-125, VTI-KEY-147, VTI-KEY-150: a role rotation of this VTA's own
+/// did:webs changes the ids of its authentication and key-agreement keys,
+/// and the running VTA switches to them in process, once the event is
+/// published (remote first): every holder holds the new keys and none of the
+/// old, the live ids name the new keys, a document signed with them verifies
+/// against what the host serves, the replaced keys are refused (a copy a
+/// request in flight took included), and the session the old keys
+/// authenticated is ended rather than a second one opened.
+#[tokio::test]
+async fn rotating_this_vtas_own_role_keys_switches_to_the_new_ids_in_process() {
+    use affinidi_did_webs::key_roles::KeyRole;
+    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+    let mut f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    f.config.vta_did = Some(created.did.clone());
+    let holders = f.boot_live_holders(&created.did).await;
+    let before = holders.live.snapshot();
+    let old_signing = before.signing.clone().unwrap();
+    let old_ka = before.key_agreement.clone().unwrap();
+    let in_flight = holders.resolvers[0]
+        .get_secret(&old_signing)
+        .await
+        .expect("held");
+
+    let mut deps = f.deps();
+    deps.identity_secrets = Some(&holders);
+    let rotated = rotate_did_webs_role_keys(
+        &deps,
+        &crate::test_support::super_admin_claims(),
+        &created.did,
+        &[KeyRole::Operational, KeyRole::Messaging],
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect("rotated");
+    assert!(rotated.own_identity);
+
+    let now = holders.live.snapshot();
+    assert_eq!(
+        now.signing.as_deref(),
+        Some(rotated.operational_key_id.as_str())
+    );
+    assert_eq!(
+        now.key_agreement.as_deref(),
+        Some(rotated.key_agreement_key_id.as_str())
+    );
+    assert_ne!(now.signing, before.signing);
+    for live in &holders.resolvers {
+        for id in [&old_signing, &old_ka] {
+            assert!(live.get_secret(id).await.is_none(), "{id} still held");
+        }
+        for id in &now.held {
+            assert!(live.get_secret(id).await.is_some(), "{id} not held");
+        }
+    }
+    assert!(
+        holders.ended.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "the session the replaced keys authenticated is ended"
+    );
+
+    // Signed with the live key, a document verifies against the document
+    // the host now serves.
+    let published = host.published.lock().unwrap().clone();
+    let served = document(&created.did, &published.last().unwrap().1);
+    let signer = crate::operations::own_identity::own_secret(
+        &holders.resolvers[0],
+        now.signing.as_deref().unwrap(),
+    )
+    .await
+    .unwrap()
+    .expect("held");
+    let listed = served["verificationMethod"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|vm| vm["id"].as_str() == Some(signer.id.as_str()))
+        .unwrap_or_else(|| panic!("{} is not in the served document: {served}", signer.id));
+    // A did:webs document gives the key as a JWK.
+    use base64::Engine as _;
+    assert_eq!(
+        listed["publicKeyJwk"]["x"].as_str(),
+        Some(
+            base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(signer.get_public_bytes())
+                .as_str()
+        ),
+        "{listed}"
+    );
+    let mut doc = json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": "https://example.org/t/0.1#request",
+        "issuer": created.did,
+        "recipient": "did:example:peer",
+        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "payload": {},
+    });
+    assert!(
+        crate::trust_tasks::sign_as_authentication(
+            &signer,
+            &mut doc,
+            vti_common::trust_task::envelope::EnvelopeRole::Request
+        )
+        .await
+    );
+    let proof: affinidi_data_integrity::DataIntegrityProof =
+        serde_json::from_value(doc.as_object_mut().unwrap().remove("proof").unwrap()).unwrap();
+    proof
+        .verify_with_public_key(
+            &doc,
+            signer.get_public_bytes(),
+            affinidi_data_integrity::VerifyOptions::new(),
+        )
+        .expect("verifies against the served document's key");
+
+    // The replaced key signs nothing, from a copy taken before the switch too.
+    assert!(crate::operations::own_identity::own_secret_retired(
+        &in_flight
+    ));
+    let mut doc = json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": "https://example.org/t/0.1#request",
+        "issuer": created.did,
+        "recipient": "did:example:peer",
+        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "payload": {},
+    });
+    assert!(
+        !crate::trust_tasks::sign_as_authentication(
+            &in_flight,
+            &mut doc,
+            vti_common::trust_task::envelope::EnvelopeRole::Request
+        )
+        .await
+    );
+}
+
+/// A crash between the publish and the switch: the rotation committed with
+/// no running VTA to switch, and the next boot loads exactly the keys the
+/// document lists now — the new ids — and none of the replaced ones, whose
+/// records are revoked (VTI-KEY-125).
+#[tokio::test]
+async fn a_boot_after_an_own_rotation_loads_the_new_ids_and_not_the_old() {
+    use affinidi_did_webs::key_roles::KeyRole;
+    let mut f = Fixture::new().await;
+    let host = RecordingHost::default();
+    let created = key_role(&f, &host).await;
+    f.config.vta_did = Some(created.did.clone());
+    let before = f.boot_live_holders(&created.did).await.live.snapshot();
+    let rotated = rotate_did_webs_role_keys(
+        &f.deps(),
+        &crate::test_support::super_admin_claims(),
+        &created.did,
+        &[KeyRole::Operational, KeyRole::Messaging],
+        None,
+        &host,
+        "test",
+    )
+    .await
+    .expect("rotated");
+    let boot = crate::operations::own_key_switch::load_own_live_keys(
+        &created.did,
+        &f.own_stores(),
+        "boot",
+    )
+    .await
+    .expect("boot");
+    assert_eq!(
+        boot.ids.signing.as_deref(),
+        Some(rotated.operational_key_id.as_str())
+    );
+    assert_eq!(
+        boot.ids.key_agreement.as_deref(),
+        Some(rotated.key_agreement_key_id.as_str())
+    );
+    for id in &before.held {
+        assert!(!boot.ids.held.contains(id), "{id} resurrected");
+        assert!(boot.secrets.iter().all(|s| &s.id != id));
+    }
+    assert_eq!(
+        key(&f, before.signing.as_deref().unwrap()).await.status,
+        vta_sdk::keys::KeyStatus::Revoked
+    );
+}
+
 /// A did:webs without key roles has no role keys to rotate.
 #[tokio::test]
 async fn a_did_webs_without_key_roles_has_no_role_keys_to_rotate() {
@@ -1928,6 +2174,10 @@ impl crate::operations::own_identity::OwnSecretHolders for InstalledHolders {
 
     fn end_sessions(&self) -> crate::operations::own_identity::EndSessions<'_> {
         Box::pin(self.1.end_session())
+    }
+
+    fn live_keys(&self) -> Option<crate::operations::own_identity::LiveOwnKeys> {
+        None
     }
 }
 

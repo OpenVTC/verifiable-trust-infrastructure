@@ -121,18 +121,16 @@ pub struct VtaState {
     /// DIDComm bridge for outbound WebVH server communication.
     pub didcomm_bridge: Arc<DIDCommBridge>,
     /// Secrets resolver — present iff DIDComm is configured. Used
-    /// (alongside `signing_vm_id` / `ka_vm_id`) by service-management
+    /// (alongside `own_keys`) by service-management
     /// rollback over DIDComm transport to assemble a live
     /// `ListenerProver` for re-promotion handshakes.
     #[cfg(feature = "didcomm")]
     pub secrets_resolver: Option<Arc<affinidi_tdk::secrets_resolver::ThreadedSecretsResolver>>,
-    /// VM id of the VTA's signing key. Threaded through to the live
-    /// prover for service-management ops dispatched over DIDComm.
+    /// The VTA's live own key ids (`AppState::own_keys`): its signing and
+    /// key-agreement keys, threaded through to the live prover for
+    /// service-management ops dispatched over DIDComm. Read once per use.
     #[cfg(feature = "didcomm")]
-    pub signing_vm_id: Option<String>,
-    /// VM id of the VTA's key-agreement key.
-    #[cfg(feature = "didcomm")]
-    pub ka_vm_id: Option<String>,
+    pub own_keys: crate::operations::own_identity::LiveOwnKeys,
     #[cfg(feature = "tee")]
     pub tee_state: Option<crate::tee::TeeState>,
     /// Mirrored from `AppState` for backup and restore, which read every
@@ -229,9 +227,7 @@ impl From<&AppState> for VtaState {
             #[cfg(feature = "didcomm")]
             secrets_resolver: state.secrets_resolver.clone(),
             #[cfg(feature = "didcomm")]
-            signing_vm_id: state.signing_vm_id.clone(),
-            #[cfg(feature = "didcomm")]
-            ka_vm_id: state.ka_vm_id.clone(),
+            own_keys: state.own_keys.clone(),
             #[cfg(feature = "tee")]
             tee_state: state.tee.as_ref().map(|tc| tc.state.clone()),
             store: state.store.clone(),

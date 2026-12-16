@@ -31,7 +31,9 @@ pub struct CheckpointDeps {
     audit_ks: KeyspaceHandle,
     audit_checkpoint_ks: KeyspaceHandle,
     secrets_resolver: Option<Arc<ThreadedSecretsResolver>>,
-    signing_vm_id: Option<String>,
+    /// The live own key ids, read at each checkpoint: a switch to changed ids
+    /// (`own_identity::switch_own_keys`) reaches the next one.
+    own_keys: crate::operations::own_identity::LiveOwnKeys,
     interval_secs: u64,
 }
 
@@ -42,7 +44,7 @@ impl CheckpointDeps {
             audit_ks: state.audit_ks.clone(),
             audit_checkpoint_ks: state.audit_checkpoint_ks.clone(),
             secrets_resolver: state.secrets_resolver.clone(),
-            signing_vm_id: state.signing_vm_id.clone(),
+            own_keys: state.own_keys.clone(),
             interval_secs: state.config.read().await.audit.checkpoint_interval_secs,
         }
     }
@@ -54,7 +56,7 @@ impl CheckpointDeps {
 /// signed by a retired key would verify against nothing current, and a
 /// retired key signs nothing; the interval's checkpoint is skipped.
 async fn signer(deps: &CheckpointDeps) -> Option<(SigningKey, String)> {
-    let vm = deps.signing_vm_id.clone()?;
+    let vm = deps.own_keys.signing_vm_id()?;
     let resolver = deps.secrets_resolver.as_ref()?;
     let secret = match crate::operations::own_identity::own_secret(&**resolver, &vm).await {
         Ok(held) => held?,
@@ -86,12 +88,25 @@ pub async fn checkpoint_loop(deps: CheckpointDeps) {
     );
     loop {
         tokio::time::sleep(interval).await;
-        let Some((key, vm)) = signer(&deps).await else {
-            continue;
-        };
-        vta_audit::checkpoint::emit_and_log(&deps.audit_ks, &deps.audit_checkpoint_ks, &key, &vm)
-            .await;
+        emit(&deps).await;
     }
+}
+
+/// Emit one checkpoint signed by the resident authentication key, read
+/// under the live ids now; `false` when there is none, or it was retired.
+pub(crate) async fn emit(deps: &CheckpointDeps) -> bool {
+    let Some((key, vm)) = signer(deps).await else {
+        return false;
+    };
+    // A switch to changed ids between the read and the signature retires the
+    // key read (VTI-KEY-125): checked again at the moment it signs, and the
+    // checkpoint is skipped rather than signed by a retired key.
+    if crate::operations::own_identity::own_signing_key_retired(&vm, &key) {
+        warn!(vm = %vm, "audit checkpoint skipped: its key was retired by a switch");
+        return false;
+    }
+    vta_audit::checkpoint::emit_and_log(&deps.audit_ks, &deps.audit_checkpoint_ks, &key, &vm).await;
+    true
 }
 
 /// Verify the checkpoints and measure the live log against the newest, for

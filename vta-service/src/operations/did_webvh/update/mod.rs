@@ -5121,6 +5121,10 @@ mod pre_rotation_e2e_tests {
             self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async { true })
         }
+
+        fn live_keys(&self) -> Option<crate::operations::own_identity::LiveOwnKeys> {
+            None
+        }
     }
 
     /// #3284 third review, M2 and S3; fourth review, S5: when the rotation's
@@ -5290,6 +5294,10 @@ mod pre_rotation_e2e_tests {
 
         fn end_sessions(&self) -> crate::operations::own_identity::EndSessions<'_> {
             Box::pin(self.1.end_session())
+        }
+
+        fn live_keys(&self) -> Option<crate::operations::own_identity::LiveOwnKeys> {
+            None
         }
     }
 
