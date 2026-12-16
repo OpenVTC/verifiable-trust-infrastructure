@@ -1443,7 +1443,8 @@ async fn commit(
 pub const OWN_IDENTITY_CONTEXT: &str = "vta";
 
 /// Who the audit trail and the plan name as minting the VTA's own identity at
-/// setup: a sentinel in no ACL, never a caller's DID.
+/// setup: a sentinel in no ACL, never a caller's DID. A TEE first boot names
+/// `tee:first-boot` (`first_boot::FirstBootAuthority::actor`).
 pub const FIRST_BOOT_ACTOR: &str = "cli:setup";
 
 /// What the VTA's own key-role `did:webvh` is minted from at setup.
@@ -1492,14 +1493,58 @@ pub struct OwnKeyRoleCreated {
     pub preview_id: String,
 }
 
+/// The services a level-2 VTA's own document advertises: exactly a level-1
+/// VTA's (`#tsp` and `#vta-rest` from
+/// [`vta_additional_services`](crate::operations::protocol::document::vta_additional_services),
+/// `#vta-didcomm` at the mediator when this VTA speaks DIDComm), in the
+/// canonical order (TSP > DIDComm > REST), with the hybrid post-quantum
+/// DIDComm profile accepted when `pq_hybrid` (the VTA holds the ML-KEM-1024
+/// key it is minted with, loaded at boot; `did_webvh::pq_accept`). Shared by
+/// `vta setup` and the TEE first boot, so both mint the same document.
+#[cfg(any(feature = "setup", all(feature = "tee", feature = "webvh")))]
+pub(crate) fn own_level2_services(
+    services: &crate::config::ServicesConfig,
+    public_url: Option<&str>,
+    mediator_did: Option<&str>,
+    didcomm: bool,
+    pq_hybrid: bool,
+) -> Vec<Value> {
+    let mut list = crate::operations::protocol::document::vta_additional_services(
+        services,
+        public_url,
+        mediator_did,
+    )
+    .unwrap_or_default();
+    if didcomm && let Some(mediator) = mediator_did {
+        list.push(json!({
+            "id": "{DID}#vta-didcomm",
+            "type": "DIDCommMessaging",
+            "serviceEndpoint": [{
+                "accept": ["didcomm/v2"],
+                "uri": mediator,
+            }],
+        }));
+    }
+    let mut doc = json!({ "service": list });
+    crate::operations::protocol::document::sort_services_canonical(&mut doc);
+    if pq_hybrid {
+        vta_sdk::did_templates::set_pq_hybrid_accept(&mut doc, true);
+    }
+    match doc["service"].take() {
+        Value::Array(list) => list,
+        _ => Vec::new(),
+    }
+}
+
 /// The built-in `vta-key-roles` template as this VTA's own identity is
 /// minted from it: its layout (plus an ML-KEM-1024 `messaging` key when
 /// `ml_kem`), its level floor and `@context`, with `services` in place of its
 /// service slots.
-#[cfg(feature = "setup")]
+#[cfg(any(feature = "setup", all(feature = "tee", feature = "webvh")))]
 pub(crate) fn own_identity_template(
     services: &[Value],
     ml_kem: bool,
+    actor: &str,
 ) -> Result<vta_sdk::did_templates::DidTemplateRecord, KeyRoleCreateError> {
     use super::key_roles_upgrade::OWN_IDENTITY_TEMPLATE;
     let internal = |e: String| KeyRoleCreateError::App(AppError::Internal(e));
@@ -1545,13 +1590,14 @@ pub(crate) fn own_identity_template(
         scope: vta_sdk::did_templates::Scope::Builtin,
         created_at: 0,
         updated_at: 0,
-        created_by: FIRST_BOOT_ACTOR.into(),
+        created_by: actor.into(),
     })
 }
 
 /// Mint this VTA's own `did:webvh` at key assurance level 2 from the built-in
-/// `vta-key-roles` template, at first-boot setup (VTI-KEY-196; opt-in until
-/// the proof-set SDK ships in a named release).
+/// `vta-key-roles` template, at first boot (VTI-KEY-196; the default for a new
+/// VTA since 2026-12-16): `vta setup`'s, or a TEE first boot's
+/// (the level-2 mint in `tee_webvh`).
 ///
 /// The same creation `vta/dids/create/1.4` performs: the template's layout
 /// minted fresh through key custody (`attestation` Ed25519 + ML-DSA-44,
@@ -1563,8 +1609,8 @@ pub(crate) fn own_identity_template(
 /// `activate_and_complete`. Two differences make it the first boot's:
 ///
 /// - **No step-up.** There is no principal yet to approve it. That is why it
-///   takes a [`crate::setup::FirstBootAuthority`], which only setup can
-///   construct, and why it refuses once this VTA has an identity
+///   takes a [`crate::first_boot::FirstBootAuthority`], which only setup and
+///   the TEE first boot construct, and why it refuses once this VTA has an identity
 ///   (`vta_did` configured, or the `vta` context holding a DID). No route,
 ///   Trust Task, DIDComm or TSP handler reaches it (VTI-VTA-008;
 ///   `first_boot_minter_census`).
@@ -1574,19 +1620,20 @@ pub(crate) fn own_identity_template(
 ///   refuses the start (`own_raise::refuse_boot_if_unreadable`) and no
 ///   level-1 convention ever stands in for it (#3342).
 ///
-/// The log is serverless (`selfPublish`): setup is offline. The DID is
+/// The log is serverless (`selfPublish`): setup is offline, and an enclave
+/// serves its own log. The DID is
 /// presented as `[dids]` says, its did:scid alias listed when it is
 /// (VTI-KEY-166).
 ///
 /// # Errors
 /// `Conflict` once this VTA has an identity; otherwise what a creation
 /// refuses.
-#[cfg(feature = "setup")]
+#[cfg(any(feature = "setup", all(feature = "tee", feature = "webvh")))]
 #[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 pub async fn create_own_identity(
     deps: &CreateDidWebvhDeps<'_>,
     plans_ks: &KeyspaceHandle,
-    _authority: &crate::setup::FirstBootAuthority,
+    authority: &crate::first_boot::FirstBootAuthority,
     spec: OwnKeyRoleIdentity,
 ) -> Result<OwnKeyRoleCreated, KeyRoleCreateError> {
     // The guard against minting a second identity is the store's, not the
@@ -1614,17 +1661,17 @@ pub async fn create_own_identity(
 
     // The node itself, scoped to its own context: never a super-admin.
     let auth = AuthClaims {
-        did: FIRST_BOOT_ACTOR.into(),
+        did: authority.actor().into(),
         role: crate::acl::Role::Admin,
         allowed_contexts: vec![OWN_IDENTITY_CONTEXT.into()],
-        session_id: FIRST_BOOT_ACTOR.into(),
+        session_id: authority.actor().into(),
         access_expires_at: 0,
         issued_at: 0,
-        amr: vec!["setup".into()],
+        amr: vec![authority.method().into()],
         acr: String::new(),
     };
     let level = KeyAssuranceLevel::RoleSeparated;
-    let template = own_identity_template(&spec.services, spec.ml_kem)?;
+    let template = own_identity_template(&spec.services, spec.ml_kem, authority.actor())?;
     let applied = super::presentation::decide(
         None,
         None,

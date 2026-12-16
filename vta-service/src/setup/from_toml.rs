@@ -2874,41 +2874,9 @@ async fn create_simple_webvh_did(
     Ok(final_did)
 }
 
-/// The services a level-2 VTA's own document advertises: exactly a level-1
-/// VTA's (`#tsp` and `#vta-rest` from [`super::build_vta_additional_services`],
-/// `#vta-didcomm` at the mediator when this VTA speaks DIDComm), in the
-/// canonical order (TSP > DIDComm > REST), with the hybrid post-quantum
-/// DIDComm profile accepted when `pq_hybrid` (the VTA holds the ML-KEM-1024
-/// key it is minted with, loaded at boot; `did_webvh::pq_accept`).
-pub(crate) fn own_level2_services(
-    services: &crate::config::ServicesConfig,
-    public_url: Option<&str>,
-    mediator_did: Option<&str>,
-    didcomm: bool,
-    pq_hybrid: bool,
-) -> Vec<serde_json::Value> {
-    let mut list = super::build_vta_additional_services(services, public_url, mediator_did)
-        .unwrap_or_default();
-    if didcomm && let Some(mediator) = mediator_did {
-        list.push(json!({
-            "id": "{DID}#vta-didcomm",
-            "type": "DIDCommMessaging",
-            "serviceEndpoint": [{
-                "accept": ["didcomm/v2"],
-                "uri": mediator,
-            }],
-        }));
-    }
-    let mut doc = json!({ "service": list });
-    crate::operations::protocol::document::sort_services_canonical(&mut doc);
-    if pq_hybrid {
-        vta_sdk::did_templates::set_pq_hybrid_accept(&mut doc, true);
-    }
-    match doc["service"].take() {
-        serde_json::Value::Array(list) => list,
-        _ => Vec::new(),
-    }
-}
+/// The services a level-2 VTA's own document advertises, shared with the TEE
+/// first boot so both mint the same document.
+pub(crate) use crate::operations::did_webvh::key_roles::own_level2_services;
 
 /// What setup tells the operator about a level-2 VTA's peers: shown, never
 /// a refusal (the default is level 2 by the user's decision of 2026-12-16).
@@ -2963,7 +2931,7 @@ async fn create_vta_did_webvh_level2(
         #[cfg(feature = "tsp")]
         tsp: None,
     };
-    let authority = super::FirstBootAuthority::setup();
+    let authority = crate::first_boot::FirstBootAuthority::setup();
     let created = create_own_identity(
         &deps,
         plans_ks,

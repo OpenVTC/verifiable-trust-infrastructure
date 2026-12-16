@@ -126,12 +126,39 @@ When adding a flow, add it here and a line to the root index.
   path (`did_webvh::key_roles::create_own_identity`, the `vta-key-roles`
   layout, ML-KEM-1024 in `messaging` when DIDComm is on, pre-rotation on),
   marks it raised before the commit, and skips the network path's step-up on
-  a `setup::FirstBootAuthority` — constructible only inside setup;
-  `tests/it/first_boot_minter_census.rs` fails on any other reach (VTI-VTA-008).
-  Never let a route, Trust Task or messaging handler reach the minter, and
-  never make the token's constructor public. Boot loads it by role like a
-  raised VTA (and refuses an unreadable document). The TEE first boot
-  (`vta_tee::did_autogen`) still mints level 1.
+  a `first_boot::FirstBootAuthority` — its fields private to `first_boot`,
+  each constructor with one caller: `setup()` in `setup::from_toml`,
+  `tee_first_boot()` in `tee_webvh`; `tests/it/first_boot_minter_census.rs`
+  fails on any other reach, and on a call of the TEE mint from anywhere but
+  `vta-enclave`'s `main` (VTI-VTA-008). Never let a route, Trust Task or
+  messaging handler reach the minter, never add a constructor, and never make
+  one public. Boot loads it by role like a raised VTA (and refuses an
+  unreadable document).
+- **A level-2 TEE VTA** (`[tee.kms] vta_did_template`, `key_assurance_level`
+  2 by default, 1 opts out, anything else refuses the boot; baked only, never
+  in the fleet tenant overlay — a parent must not lower it):
+  `vta_tee::did_autogen` keeps the store-wins, baked-DID and both-configured
+  checks and mints level 1 only; at level 2 it returns and
+  `tee_webvh::maybe_generate_key_role_vta_did` (after `tee_webs`) mints
+  through the same `create_own_identity` setup calls, its
+  `CreateDidWebvhDeps` built by hand before `AppState` exists, with setup's
+  services (`key_roles::own_level2_services`, shared) and the raise marker. It
+  writes `tee:vta_did` and `tee:did_log` (KEYS and BOOTSTRAP) as level 1 does,
+  logs the vta-sdk 0.112.0 peer warning, and adopts an identity an interrupted
+  first boot committed (only one carrying the marker). The webvh backfill
+  leaves a raised identity alone — copying `tee:did_log` (the first entry)
+  over a lost log would hand boot a document whose keys may be retired; the
+  strict boot read refuses instead. A backup restore carries the marker as an
+  ordinary `webvh` row beside the two TEE rows (`vta-backup` enclave test).
+  The marker is not in the anti-rollback manifest, so a missing marker is
+  never "level 1" beside a key-role document (#3364 review, S1): the backfill
+  refuses a key-role (or unreadable) `tee:did_log` with `Forbidden`, which
+  `vta-enclave` stops the boot on whatever the platform; and a key-role own
+  did:webvh document without the marker refuses the boot
+  (`refuse_boot_if_unreadable`), the strict read and `self_keys`
+  (`self_keys::unmarked_key_role_document`). Never weaken either into a
+  fallback. An adopted identity whose host the current template no longer
+  names is kept and logged (store wins, as `did_autogen`).
 - **A did:webs VTA** (`vta_did` kind `create_webs`, alpha): setup mints a
   key-role identity (`CreateDidWebsParams { key_roles, defer_publish }`) and
   records it unpublished — setup is offline and the VTA has no standing at the

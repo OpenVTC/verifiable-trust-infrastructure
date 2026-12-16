@@ -1546,6 +1546,22 @@ pub struct TeeKmsConfig {
     /// Ignored if `vta_did` is already set in config or the store.
     #[serde(default)]
     pub vta_did_template: Option<String>,
+    /// The key assurance level of the `did:webvh` minted from
+    /// [`vta_did_template`](Self::vta_did_template) on first boot
+    /// (VTI-KEY-196). **Default: 2**, by the decision of 2026-12-16 that new
+    /// VTAs are level 2: the `vta-key-roles` layout (attestation Ed25519 +
+    /// ML-DSA-44, operational Ed25519, messaging X25519 plus ML-KEM-1024 when
+    /// DIDComm is on, a level-2 update key with pre-rotation), minted by
+    /// `vta_service::tee_webvh::maybe_generate_key_role_vta_did`. `1` keeps the
+    /// single-key layout `vta_tee::did_autogen` mints, which peers before
+    /// vta-sdk 0.112.0 verify; no other value is accepted.
+    ///
+    /// Read only on the boot that mints the identity; a stored identity keeps
+    /// its level (raise a level-1 one with `vta/dids/upgrade/1.3`). Not
+    /// overlay-settable: an untrusted parent must not be able to lower the
+    /// level a fleet enclave mints (`tenant-config-allowlist.md` §3.3).
+    #[serde(default = "default_tee_key_assurance_level")]
+    pub key_assurance_level: u8,
     /// Mint a key-role `did:webs` as this VTA's identity on first boot instead
     /// of a `did:webvh` (alpha; VTI-KEY-001, design note did-webs-in-the-vta
     /// §4, S8). The enclave derives the identity from its bootstrapped seed —
@@ -1662,6 +1678,13 @@ pub struct TeeKmsConfig {
     /// is no channel for the parent to set it.
     #[serde(default)]
     pub allow_unanchored: bool,
+}
+
+/// [`TeeKmsConfig::key_assurance_level`]'s default: a new enclave VTA is
+/// key assurance level 2.
+#[cfg(feature = "tee")]
+fn default_tee_key_assurance_level() -> u8 {
+    2
 }
 
 /// The `did:webs` a TEE VTA mints as its identity on first boot

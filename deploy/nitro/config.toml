@@ -105,6 +105,12 @@ key_arn = "REPLACE_WITH_KMS_KEY_ARN"
 # Ignored if vta_did is set (either in this file or in the encrypted store).
 # vta_did_template = "did:webvh:{SCID}:example.com:vta"
 
+# Key assurance level of the identity minted from the template: 2 (the
+# default; role-separated keys, ML-DSA-44 + Ed25519 proof sets that peers
+# verify only with vta-sdk 0.112.0 or later) or 1 (one key signs and updates).
+# Read only on first boot. Baked only — not in the tenant overlay.
+# key_assurance_level = 2
+
 # Alpha alternative to the template: a key-role did:webs as the VTA's identity
 # (did:webs:{domain}[:{path}]:{AID}). Needs an image built with the `webs`
 # feature (VTA_ENABLE_WEBS=true for build-vta.sh) and [dids] webs_enabled = true;

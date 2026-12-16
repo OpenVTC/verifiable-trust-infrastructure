@@ -1212,9 +1212,9 @@ interleaved because D4 pulls them forward.
    raise marker (`webvh_store::mark_own_raised`) written before the commit so
    the identity is read strictly from its first boot. It skips the step-up a
    network creation at level 2 is held for — there is no principal yet — on
-   the authority of a `setup::FirstBootAuthority`, whose constructor is
-   private to setup: `tests/it/first_boot_minter_census.rs` fails on any
-   other reach, and a test shows a network `vta/dids/create/1.4` at level 2
+   the authority of a `setup::FirstBootAuthority` (since the TEE follow-up,
+   `first_boot::FirstBootAuthority`, below), whose constructor was private to
+   setup: `tests/it/first_boot_minter_census.rs` fails on any other reach, and a test shows a network `vta/dids/create/1.4` at level 2
    still held. Boot needs nothing new: `self_keys` and `init_auth` map by role
    (operational authenticates, messaging agrees keys, ML-KEM-1024 through
    `load_own_ml_kem_secrets`), and an unreadable document refuses the start.
@@ -1224,9 +1224,31 @@ interleaved because D4 pulls them forward.
    VTA stays level 1, and `parse_setup_inputs` refuses a `key_assurance_level`
    (or any field) on `create_did_key`, which serde would ignore on that unit
    variant of an internally tagged enum. A failure after the minter begins
-   writing names the `data_dir_exists = "delete"` re-run. Not covered: the TEE first boot
-   (`vta_tee::did_autogen`, below `vta-service`, mints level 1; a level-2
-   enclave identity is a follow-up, raisable meanwhile by slice 7).
+   writing names the `data_dir_exists = "delete"` re-run. *The TEE first
+   boot, as built (the follow-up):* an enclave's `[tee.kms]
+   vta_did_template` mints at level 2 by default too; `[tee.kms]
+   key_assurance_level = 1` opts out, any other value refuses the boot, and
+   the setting is baked only, never in the fleet tenant overlay, which an
+   untrusted parent could otherwise use to lower the level. `vta_tee::did_autogen`,
+   below `vta-service`, keeps its store-wins, baked-DID and both-configured
+   checks and mints level 1 only; at level 2 it returns, and
+   `vta_service::tee_webvh::maybe_generate_key_role_vta_did`, called from
+   `vta-enclave`'s `main` after the did:webs step, mints through the same
+   `create_own_identity` (its `CreateDidWebvhDeps` built by hand before any
+   `AppState`, setup's services from the shared
+   `key_roles::own_level2_services`, ML-KEM-1024 when DIDComm is on, the raise
+   marker), writes `tee:vta_did` and `tee:did_log` to the `KEYS` and
+   `BOOTSTRAP` keyspaces as level 1 does, logs the vta-sdk 0.112.0 peer
+   warning, and adopts what an interrupted first boot committed (only an
+   identity carrying the marker). The token became
+   `first_boot::FirstBootAuthority`, with fields private to that module and
+   two constructors, `setup()` and `tee_first_boot()`, each with one caller;
+   the census pins both callers, and the TEE mint to `vta-enclave`'s `main`.
+   The webvh backfill leaves a key-role identity alone: copying the
+   first-entry `tee:did_log` over a lost log would hand the strict boot read a
+   document whose keys a rotation may have retired, so boot refuses instead. A
+   backup restore carries the marker as an ordinary `webvh` row beside the
+   two TEE rows.
    *Slice 7, as built (decisions B and C: opt-in, no restart, no new DID):*
    `vta/dids/upgrade/1.3` raises the VTA's own did:webvh or did:scid identity
    in place (VTI-KEY-147); 1.1 and 1.2 still refuse it, naming 1.3, the only
