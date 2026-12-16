@@ -2,6 +2,241 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.112.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.111.0...vta-sdk-v0.112.0) — 2026-12-16
+
+
+### Added
+
+- **vta**: Keys/sign-http-message — RFC 9421 HTTP message signatures from a VTA-held key ([#3341](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3341))
+
+Serves keys/sign-http-message/0.1 (trustoverip/dtgwg-trust-tasks-tf#1574,
+  pinned from its branch until it merges): an RFC 9421 HTTP message signature
+  over a request or response, from an Ed25519 (`ed25519`) or P-256
+  (`ecdsa-p256-sha256`) key that never leaves the VTA. These are the only two
+  key types this VTA holds that the HTTP Signature Algorithms registry names.
+  There is no P-384 key type, and ML-DSA has no registered algorithm, so any
+  other key is refused as keyTypeUnsupported.
+
+  The task is constrained, not opaque (VTI-VTA-004/005/007). The producer sends
+  each covered component's identifier and its canonicalised value. The VTA:
+
+  - checks each component: its name, the message type, its parameters,
+    duplicates and the form of its value;
+  - requires `@authority` or `@target-uri` to be covered, otherwise
+    originNotCovered;
+  - writes `created` from its own clock, and writes `expires`, `alg` and
+    `keyid` itself (by default `keyid` is the key's DID URL);
+  - builds the signature base itself, and signs it as ProtocolDefined through
+    the audited chokepoint.
+
+  Content is covered only through `content-digest` (RFC 9530). The audit row
+  names the algorithm, origin, component names, tag, `created` and the SHA-256
+  of the base, and never a component's value (VTI-VTA-006).
+
+  - vta-signing: `http_sig` (prepare / finish / sign / verify). It reproduces
+    RFC 9421 B.2.6 and the specification's example byte for byte, and verifies
+    B.2.4. FormatRefusal gains ComponentInvalid { index, reason } and
+    OriginNotCovered. FormatRefusal is exhaustive on purpose, so this is
+    breaking.
+  - vti-common / vta-sdk: new Capability::SignHttpMessage (`sign-http-message`,
+    upstream `signHttpMessage`). Every role that derives `sign` derives it, and
+    it is a persona-signing capability. `sign` is not accepted in its place,
+    as with sign-jws.
+  - vta-sdk: TASK_KEYS_SIGN_HTTP_MESSAGE_0_1 (classified ReadOnly),
+    protocols::key_management::sign_http_message, and
+    VtaClient::sign_http_message / sign_http_message_with.
+  - vta-service: the operation, the handler with its declared refusal codes
+    (componentInvalid carries `details.index`), dispatch, key-name and
+    vocabulary lists, and conformance.
+  - vti-mcp-common: keys/sign-http-message is Sensitive.
+  - vti-specs-core: pins keys/sign-http-message/0.1 and re-pins device/list/0.3
+    and device/register/0.2, whose shared Capability enum now registers
+    signHttpMessage (appended), so a device listing publishes it rather than
+    carrying it under ext. The re-pin also brings in trust-tasks-tf #1571's
+    signAttestation, which is now published instead of being carried under
+    ext.
+
+- Serve vta/dids/attest/0.1 and route attestation signing through it (VTI-VTA-009) ([#3337](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3337))
+
+Serve vta/dids/attest/0.1 (tf#1568) and route every attestation signature
+  the VTA makes through it (VTI-VTA-009, VTI-VTA-006, VTI-KEY-080, VTI-KEY-103):
+  parse the artefact, sign with every active attestation key as one proof set,
+  record and audit before answering. Register sign-attestation (vti-spec#189
+  Appendix C.2). At key assurance level 2 or 3, credentials/issue and
+  provisioning sign as their caller, so provisioning needs unrestricted act
+  authority or a DID-qualified grant written by one. The internal key loaders
+  refuse attestation and update keys.
+
+- **vta**: Serve vta/webvh/dids/update/1.3 — ML-KEM-1024 key and hybrid DIDComm profile on an existing did:webvh ([#3336](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3336))
+
+* build(vti-specs-vta): pin vta/webvh/dids/update/1.3
+
+  Pins vta/webvh/dids/update/1.3 (trust-tasks-tf #1570: mlKem1024KeyAgreement,
+  pqHybridDidcomm, mlKemKeyNotHeld, pqHybridKeyUnavailable) beside 1.0 - 1.2,
+  vendored with the trust-tasks CLI from trusttasks.org. 1.0 - 1.2 are
+  re-vendored because their bundles now state they are superseded by 1.3;
+  nothing else in them changed.
+
+- **vta**: Serve vta/webvh/dids/update/1.2 — list or remove the derived X-Wing key-agreement key ([#3333](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3333))
+
+A community minted before vtc-host carried an X-Wing key publishes none, so
+  a VTA at sealed-transfer floor 2 refuses it. `update/1.2`
+  (trustoverip/dtgwg-trust-tasks-tf#1569) adds `xwingKeyAgreement`. It lists
+  or removes the `XWingKeyAgreementKey2026` method whose key the VTA derives
+  from the DID's X25519 key-agreement secret (keys/_shared/0.2 CONVENTIONS §7).
+  The caller never computes or sends the key.
+
+  - `true`: the document must list exactly one X25519 key-agreement method
+    whose secret this VTA holds (else `xwingKeyUnavailable`). Any X-Wing
+    method publishing another key is replaced. The derived key is listed
+    under `keyAgreement` after every other entry, so a stack taking the first
+    entry that decodes as X25519 never takes it, and the term is defined in
+    `@context`.
+  - `false`: every X-Wing method, its references and the term are removed.
+  - Asking for what the document already has is `noChange`. A change rotates
+    the update key, as `document` does. The response reports
+    `xwingKeyAgreement` as published.
+  - Without the flag, a supplied document (any version) must list an X-Wing
+    method after the X25519 key, as well as publish the derived key
+    (item 4).
+  - 1.2 extends 1.1 and is served by the same handler. `gated_as` now follows
+    a chain, so an approval rule naming 1.0, 1.1 or 1.2 gates 1.2.
+
+- **vta-sdk**: Verify a VtaAuthorizationCredential's proof set by the VTA's DID document (VTI-KEY-100 - VTI-KEY-102, VTI-KEY-222) ([#3328](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3328))
+
+* feat(vta-sdk): verify a VtaAuthorizationCredential's proof set by the VTA's DID document (VTI-KEY-100 - VTI-KEY-102, VTI-KEY-222)
+
+  A VTA at key assurance level 2 signs with every attestation key as a
+  proof set (VTI-KEY-103). verify_vta_authorization_credential reads
+  `proof` as one object and verifies it against one Ed25519 key, so it
+  refuses every such credential, and it cannot tell which role the key
+  holds. Consumers pin vta-sdk, so the release that accepts sets must ship
+  one named release before any VTA emits them (PQC step 9, decision D).
+
+  - New provision_integration::credential::
+    verify_vta_authorization_credential_against(vc, vta_did, vta_document,
+    clock_skew). It takes the pinned VTA DID and its current document, and
+    checks:
+    - issuer and document id are the pinned DID;
+    - the proof block is one proof or a set; a proof under an unaccepted
+      suite is not evaluated, and at least one is (VTI-KEY-102);
+    - every evaluated proof is assertionMethod and by the issuer
+      (VTI-KEY-103), names a method listed under assertionMethod
+      (VTI-KEY-100), names a method bound to attestation where the document
+      binds key roles (VTI-KEY-101), and verifies under the key the document
+      publishes for it. One failure refuses the credential (VTI-KEY-102);
+    - where attestation keys of more than one algorithm are bound, a proof
+      under each accepted algorithm is required (VTI-KEY-222);
+    - a document declaring level 2 or 3 without an attestation binding is
+      refused.
+    A level-1 single proof verifies as before.
+  - verify_vta_authorization_credential is deprecated in favour of it.
+  - template_verify::verify_template_bootstrap judges the bundle's VC by
+    vta_trust.vta_did_document through the new function. It no longer
+    pulls one Ed25519 key out of the document by fragment, which did not
+    check that the method was the pinned VTA's or that it was listed under
+    assertionMethod. pnm bootstrap and vta-service's bootstrap_cli move
+    with it.
+
+- **did-templates**: Vtc-host publishes an X-Wing key-agreement key ([#3331](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3331))
+
+* feat(did-templates): vtc-host publishes an X-Wing key-agreement key
+
+  A community minted from the built-in `vtc-host` now publishes an
+  `XWingKeyAgreementKey2026` method (`pq-ka`, `#key-3`), derived from its
+  X25519 key-agreement secret (keys/_shared/0.2 CONVENTIONS §7), so a VTA seals
+  its short-lived storage credentials under sealed transfer v2
+  (external/credentials/issue/0.4). Before this, no default community
+  published one, and a VTA with `[crypto] min_sealed_transfer_version = 2`
+  refused every community.
+
+  - The X-Wing method is listed after the X25519 one under `keyAgreement`.
+    TDK's TSP resolver takes the first method that decodes as an X25519
+    multikey, and an X-Wing key has no multicodec prefix. The document defines
+    the type in `@context`.
+  - `vtc-host-classical` (did:webs) also drops `pq-ka` and the term: a did:webs
+    key state cannot carry a derived key.
+  - New: a `vta-service` test mints `vtc-host` through `create_did_webvh` and
+    runs TDK's real TSP resolver (`affinidi-tsp`, a dev-dependency already in
+    the tree) and DIDComm key negotiation on the published document. Both still
+    find the X25519 key.
+
+  Upgrade note: a community that publishes an X-Wing key refuses a v1 answer,
+  so mint from `vtc-host` only at a VTA serving external/credentials/issue/0.4
+  (Fig pins 0.3). Existing communities are unchanged until their DID gains the
+  key; that update is a follow-up (`vta/webvh/dids/update/1.2`, spec first).
+
+- **sealed-transfer**: Trust Tasks carry the v3 ML-KEM-1024 recipient key ([#3327](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3327))
+
+The follow-ups to sealed transfer v3 (#3270, trust-tasks-tf #1558): every
+  Trust Task that names a sealed-transfer recipient now carries an ML-KEM-1024
+  key at its new version, so v3 is reachable end to end.
+
+  - provision/integration/0.5: the holder's VP carries `mlKem1024Key` under its
+    proof; the VTA seals v3 to it, and the holder refuses any other version. A
+    VP naming both `kemKey` and `mlKem1024Key` is refused.
+  - vta/attestation/mnemonic-export/1.3: a request may carry `mlKem1024Key`
+    (at most one KEM key); the seed is sealed v3 to it.
+  - keys/import-wrapping-key/0.3: the wrapping key publishes `mlKem1024Key`
+    beside `kemKey`; the custodian opens v1, v2 and v3. Producers seal v3 when
+    it is present (`Recipient::for_published_key`), and the DidSigned v3
+    assertion binds the wrapping key's ML-KEM key.
+  - vtc/storage/credentials/recipient/0.4: the community publishes an
+    ML-KEM-1024 key derived from its signing seed and opens v3 blocks; `cnm`
+    asks 0.4, then 0.3, then 0.2.
+  - `RequestedSuite::V3`, and v3 in `open_bundle_by_version`.
+  - `--suite v1|v2|v3` on `vta`/`pnm bootstrap provision-request` and
+    `bootstrap request` (`cnm` too); `ProvisionRequestBuilder::sealed_transfer_v3`.
+    Requests stay v2 by default: v3 is opt-in.
+  - `[crypto] min_sealed_transfer_version = 3` is accepted, with a boot warning
+    naming what it refuses (every external credential among them: no DID
+    publishes an ML-KEM-1024 key to seal to).
+  - Docs: the floor (security model, post-quantum design note), the suite
+    choice in provision-integration, and the VTC note on storage credentials:
+    the floor that matters for a `vta` config is the community's VTA's, which
+    at 2 refuses a community whose DID publishes no X-Wing key.
+
+- **vta-signing**: Data Integrity proof sets, one assertionMethod proof per attestation key (VTI-KEY-103) ([#3326](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3326))
+
+* feat(vta-signing): Data Integrity proof sets, one assertionMethod proof per attestation key (VTI-KEY-103)
+
+  A node may sign an attestation artefact with every attestation key, an
+  Ed25519 key and its ML-DSA-44 sibling alike, as a proof set
+  (VTI-KEY-103). vta-signing made single proofs only.
+
+  - di::prepare_proof_set builds one proof configuration and its hash data
+    per ProofSetMember (suite, verification method). Every proof is
+    assertionMethod (PROOF_SET_PURPOSE) and carries one created. Each is
+    made over the document without proof and has no previousProof, so it
+    is exactly the proof prepare_document makes for its key alone, and it
+    keeps its suite's proofValue base.
+  - It refuses, signing nothing: a document that already carries a proof
+    (ProofPresent: a set is made whole, never added to), an empty set, a
+    verification method named twice, and a document RFC 8785 cannot
+    canonicalise.
+  - di::finish_proof_set writes proof as an array, one signature per
+    member. di::sign_proof_set does all three in one call, each suite
+    decided by its key.
+
+  The code is pure and uses only the four suites the crate already
+  implements. FormatRefusal is unchanged. Nothing in the VTA emits a set
+  yet: its attestation signing waits for the upstream Trust Task
+  (VTI-VTA-009).
+
+  vta-sdk's proof-set verifier is tested against these sets. Both suites
+  verify under VTI-KEY-222, either proof stripped is refused, and the set
+  verifies in either order.
+
+
+
+### Fixed
+
+- **vta-sdk**: Require vta-signing 0.3.1 ([#3334](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3334))
+
+vta-sdk 0.111.0 calls vta_signing::did_key_vm, which vta-signing 0.3.1 added ([#3315](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3315)), but required vta-signing 0.3, so a consumer whose lockfile already held vta-signing 0.3.0 failed to compile vta-sdk (seen in affinidi-messaging-mediator #423). Raise the floor to the release that has the function.
+
+
+
 ## [0.111.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.110.0...vta-sdk-v0.111.0) — 2026-12-15
 
 

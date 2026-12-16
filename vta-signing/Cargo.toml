@@ -2,7 +2,7 @@
 name = "vta-signing"
 description = "VTA signing core — Ed25519, P-256 and ML-DSA signatures, JWS and eddsa-jcs-2022 Data Integrity bytes, built in one place for the VTA and for anything that signs as it"
 readme = "README.md"
-version = "0.3.1"
+version = "0.4.0"
 edition.workspace = true
 # Published, because `vta-service` is and depends on it, and because a service
 # that signs with its own keys (the agent gateway) depends on it directly. See
