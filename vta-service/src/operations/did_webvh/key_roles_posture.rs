@@ -279,10 +279,19 @@ pub async fn set_posture(
     outcome
 }
 
+// Turning the switch on means replacing the refusal below with the proof check.
+const _: () = assert!(
+    !vti_common::config::PQ_POSTURE_AVAILABLE,
+    "PQ_POSTURE_AVAILABLE is on: replace refuse_unless_pq_protected (and create 1.5's \
+     pqRequired) with the verifying ML-DSA proof check"
+);
+
 /// `vta/dids:pqRequired` (CONVENTIONS §21.5): under `[crypto] posture =
-/// "pq"` a request must carry a verifying ML-DSA proof, and this build
-/// verifies none on a Trust Task yet (VTI-KEY-223), so every request is
-/// refused rather than served on a classical proof alone.
+/// "pq"` a request must carry a verifying ML-DSA proof. Defence in depth only:
+/// such a config is refused at load while
+/// [`vti_common::config::PQ_POSTURE_AVAILABLE`] is off, and this build
+/// verifies no ML-DSA proof on a Trust Task, so a `pq` setting that reached
+/// here anyway refuses rather than serving on a classical proof alone.
 pub(crate) fn refuse_unless_pq_protected(
     config: &crate::config::AppConfig,
 ) -> Result<(), KeyRolePostureError> {

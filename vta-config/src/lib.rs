@@ -2153,6 +2153,9 @@ impl AppConfig {
             // Non-KMS mode: apply all env var overrides (existing behavior)
             Self::apply_env_overrides(&mut config)?;
         }
+        // Fail fast: a posture this build cannot serve is an operator error
+        // here, not a VTA that boots and refuses its own operator.
+        config.crypto.check_posture()?;
 
         Ok(config)
     }
@@ -3038,6 +3041,22 @@ mod validate_tests {
         std::fs::write(&path, contents).expect("write config");
         let config = AppConfig::load(Some(path)).expect("load config");
         (config, dir)
+    }
+
+    /// `[crypto] posture = "pq"` is refused when the file is loaded while
+    /// `PQ_POSTURE_AVAILABLE` is off, naming `hybrid`.
+    #[test]
+    fn a_pq_posture_is_refused_at_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[crypto]\nposture = \"pq\"\n").expect("write config");
+        let loaded = AppConfig::load(Some(path));
+        if vti_common::config::PQ_POSTURE_AVAILABLE {
+            assert!(loaded.is_ok());
+        } else {
+            let err = loaded.err().expect("refused").to_string();
+            assert!(err.contains("posture = \"hybrid\""), "{err}");
+        }
     }
 
     /// The hardened / KMS boot writes the JWT signing key into memory only

@@ -643,12 +643,39 @@ impl Default for CryptoPolicyConfig {
     }
 }
 
+/// Whether `[crypto] posture = "pq"` may be configured: the one switch that
+/// turns it on. A `pq` VTA accepts only requests carrying a verifying ML-DSA
+/// proof (CONVENTIONS §21.5), and nothing verifies one on a Trust Task until
+/// Trust Task proof sets land (trust-tasks framework #57, then the libraries
+/// and vta-sdk). Until then `pq` is refused at load, so a config value cannot
+/// lock an operator out of their own VTA.
+pub const PQ_POSTURE_AVAILABLE: bool = false;
+
+/// Why `posture = "pq"` is refused while [`PQ_POSTURE_AVAILABLE`] is off.
+const PQ_POSTURE_UNAVAILABLE: &str = "[crypto] posture = \"pq\" is not available yet: a pq VTA \
+     accepts only requests proven with ML-DSA, which needs Trust Task proof sets (trust-tasks \
+     framework #57, then the libraries and vta-sdk). Use posture = \"hybrid\" meanwhile: it \
+     publishes the same post-quantum keys and keeps classical clients working";
+
 impl CryptoPolicyConfig {
+    /// Refuse a posture this build cannot serve (`pq` while
+    /// [`PQ_POSTURE_AVAILABLE`] is off). Checked when the config is loaded
+    /// and again by [`Self::apply`], before anything is served.
+    pub fn check_posture(&self) -> Result<(), crate::error::AppError> {
+        if self.posture == Some(CryptoPostureSetting::Pq) && !PQ_POSTURE_AVAILABLE {
+            return Err(crate::error::AppError::Config(
+                PQ_POSTURE_UNAVAILABLE.into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Apply the policy to this process
     /// ([`vta_sdk::data_integrity_suites::retire`]). Called once at boot,
     /// before anything verifies; an invalid list is `AppError::Config`, so a
     /// node never starts accepting a suite its operator tried to retire.
     pub fn apply(&self) -> Result<(), crate::error::AppError> {
+        self.check_posture()?;
         let floor = self.sealed_transfer_floor()?;
         for warning in self.posture_warnings() {
             tracing::warn!("{warning}");
@@ -1104,6 +1131,27 @@ mod tests {
             c("posture = \"pq\"").new_identity_posture(),
             CryptoPostureSetting::Pq
         );
+    }
+
+    /// `pq` needs Trust Task proof sets; until [`PQ_POSTURE_AVAILABLE`] it is
+    /// refused at load, naming `hybrid`, rather than served and then refusing
+    /// every request.
+    #[test]
+    fn pq_is_refused_at_load_until_proof_sets_land() {
+        let c: CryptoPolicyConfig = toml::from_str("posture = \"pq\"").unwrap();
+        if PQ_POSTURE_AVAILABLE {
+            assert!(c.check_posture().is_ok());
+        } else {
+            let err = c.check_posture().unwrap_err().to_string();
+            assert!(err.contains("proof sets"), "{err}");
+            assert!(err.contains("posture = \"hybrid\""), "{err}");
+            // Boot refuses it too, before anything is applied.
+            assert_eq!(c.apply().unwrap_err().to_string(), err);
+        }
+        for ok in ["", "posture = \"classical\"", "posture = \"hybrid\""] {
+            let c: CryptoPolicyConfig = toml::from_str(ok).unwrap();
+            assert!(c.check_posture().is_ok(), "{ok}");
+        }
     }
 
     /// `AuthConfig`'s Debug impl MUST NOT print the JWT signing key —

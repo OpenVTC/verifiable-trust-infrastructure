@@ -865,15 +865,20 @@ When adding a flow, add it here and a line to the root index.
   `own_raise::apply_own_role_change`); did:webs, a TSP service under
   hybrid/pq (no mlkem768x25519 key type), level 3 and a level-1 raise are
   `postureUnsupported`; `pq` while the own identity does not reach the hybrid
-  envelope is `ownIdentityClassical`; under `[crypto] posture = "pq"` every
-  request is `pqRequired` until Trust Task ML-DSA proofs verify. The
+  envelope is `ownIdentityClassical`. `[crypto] posture = "pq"` is refused at
+  config load (and by `apply` at boot) while
+  `vti_common::config::PQ_POSTURE_AVAILABLE` is off — it needs Trust Task
+  proof sets (framework #57); the per-request `pqRequired` is defence in depth,
+  and a compile-time assertion makes turning the switch on replace it with the
+  ML-DSA proof check. Never let a config value boot a VTA that then refuses
+  its own operator. The
   operational ML-DSA-65 key is behind `PLAN_OPERATIONAL_ML_DSA` (off until
   the reply proof set, VTI-KEY-223), so hybrid/pq publish keys and accept
   lists but declare nothing. Never change an existing attestation key's
   algorithm; a new one is mldsa44 unless `attestationKeyType` names a draft.
   `[crypto] posture` absent keeps today's behaviour (`pq_hybrid_didcomm`);
-  `pq` derives `min_sealed_transfer_version = 3`, which an explicit value may
-  only raise.
+  `pq`, once available, derives `min_sealed_transfer_version = 3`, which an
+  explicit value may only raise.
 - **Code**: `vta-key-roles/src/posture.rs`,
   `vta-service/src/operations/did_webvh/key_roles_posture.rs`,
   `vta-service/src/trust_tasks/dids_posture.rs`,

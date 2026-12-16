@@ -272,6 +272,9 @@ pub async fn create_key_role_identity(
         type_uri: type_uri.to_string(),
         posture,
     };
+    // Defence in depth: `pq` is refused at config load while
+    // `PQ_POSTURE_AVAILABLE` is off (`key_roles_posture`'s assertion holds
+    // this to the switch).
     if request.type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_5
         && deps.config.crypto.posture == Some(vti_common::config::CryptoPostureSetting::Pq)
     {
