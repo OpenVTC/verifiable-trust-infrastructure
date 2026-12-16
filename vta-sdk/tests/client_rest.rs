@@ -2407,7 +2407,7 @@ async fn shutdown_is_noop_for_rest() {
 /// `vta_external::batch::check_batch` does, Conformance item 4), and
 /// `responseTooLarge` one of more than `fits` operations — naming `fits` as
 /// `maxOperations` when mounted with `names_max`. Every request's size and whether it
-/// carried `uploadId` is recorded.
+/// carried `uploadId` is recorded, and its `sealingKey` in `keys`.
 struct PresignVta {
     fits: usize,
     ok: Value,
@@ -2416,6 +2416,7 @@ struct PresignVta {
     /// The signed `responseTooLarge` refusal (naming `fits` when mounted with `names_max`).
     too_large: Value,
     asked: std::sync::Arc<std::sync::Mutex<Vec<(usize, bool)>>>,
+    keys: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl wiremock::Respond for PresignVta {
@@ -2425,6 +2426,9 @@ impl wiremock::Respond for PresignVta {
         let ops = presign["requests"].as_array().unwrap();
         let has_upload_id = presign.get("uploadId").is_some();
         self.asked.lock().unwrap().push((ops.len(), has_upload_id));
+        if let Some(k) = body["payload"]["sealingKey"].as_str() {
+            self.keys.lock().unwrap().push(k.to_string());
+        }
         let refuse = |doc: &Value| ResponseTemplate::new(422).set_body_json(doc.clone());
         let needs = ops.iter().any(|op| {
             matches!(
@@ -2443,11 +2447,15 @@ impl wiremock::Respond for PresignVta {
 }
 
 /// Mount a [`PresignVta`] and return what it records.
+#[allow(clippy::type_complexity)]
 async fn mount_presign_vta(
     server: &MockServer,
     fits: usize,
     names_max: bool,
-) -> std::sync::Arc<std::sync::Mutex<Vec<(usize, bool)>>> {
+) -> (
+    std::sync::Arc<std::sync::Mutex<Vec<(usize, bool)>>>,
+    std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+) {
     let ok = signed_response(json!({
         "expiresAt": "2030-01-01T00:00:00Z",
         "sealedCredential": format!(
@@ -2473,6 +2481,7 @@ async fn mount_presign_vta(
     )
     .await;
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keys = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     Mock::given(method("POST"))
         .and(path("/trust-tasks"))
         .and(auth_match())
@@ -2482,24 +2491,27 @@ async fn mount_presign_vta(
             fits,
             ok,
             asked: asked.clone(),
+            keys: keys.clone(),
         })
         .mount(server)
         .await;
-    asked
+    (asked, keys)
 }
 
 fn presign_request(
     upload_id: Option<&str>,
     ops: Vec<Value>,
-) -> vti_specs::external::credentials::issue::v0_4::Payload {
+) -> vti_specs::external::credentials::issue::v0_5::Payload {
     let mut presign = json!({ "prefix": "rooms/x/", "objectKey": "o", "requests": ops });
     if let Some(id) = upload_id {
         presign["uploadId"] = json!(id);
     }
+    let key = vta_sdk::client::IssueSealingKey::generate();
     serde_json::from_value(json!({
         "account": "a", "context": "c", "ttlSeconds": 300, "presign": presign,
+        "sealingKey": key.sealing_key(),
     }))
-    .expect("a valid issue/0.4 presign payload")
+    .expect("a valid issue/0.5 presign payload")
 }
 
 /// `issue/0.3` consumer items 4 and 5: the checks-and-completion batch of a
@@ -2508,7 +2520,7 @@ fn presign_request(
 #[tokio::test]
 async fn a_split_part_with_no_multipart_operation_omits_the_upload_id() {
     let server = MockServer::start().await;
-    let asked = mount_presign_vta(&server, 2, true).await;
+    let (asked, keys) = mount_presign_vta(&server, 2, true).await;
     let c = client(&server).await;
     let req = presign_request(
         Some("U"),
@@ -2525,6 +2537,22 @@ async fn a_split_part_with_no_multipart_operation_omits_the_upload_id() {
         [(3, true), (2, true), (1, false)],
         "refused whole, then the multipart part with uploadId, then head without"
     );
+    // `issue/0.5`: every request, each part included, carried a fresh key of
+    // its own — never the one in `req` — and each part keeps the key its
+    // answer opens with.
+    let keys = keys.lock().unwrap().clone();
+    assert_eq!(keys.len(), 3);
+    let distinct: std::collections::BTreeSet<_> = keys.iter().collect();
+    assert_eq!(distinct.len(), 3, "{keys:?}");
+    let req_key = serde_json::to_value(&req).unwrap()["sealingKey"].clone();
+    assert!(keys.iter().all(|k| *k != req_key), "{keys:?}");
+    for part in &answers {
+        assert!(keys.contains(&part.key.sealing_key().to_string()));
+        assert_eq!(
+            part.answer.sealed_to,
+            vta_sdk::client::IssueSeal::RequestKey
+        );
+    }
 }
 
 /// `issue/0.3` consumer item 5: `maxOperations` holds for the first part only.
@@ -2534,7 +2562,7 @@ async fn a_split_part_with_no_multipart_operation_omits_the_upload_id() {
 async fn a_part_refused_again_is_split_again() {
     let server = MockServer::start().await;
     // Fits 3, but the first refusal names none: 8 → 4 (refused) → 2, 2, 2, 2.
-    let asked = mount_presign_vta(&server, 3, false).await;
+    let (asked, _) = mount_presign_vta(&server, 3, false).await;
     let c = client(&server).await;
     let parts = (1..=8)
         .map(|n| {
@@ -2559,7 +2587,7 @@ async fn a_part_refused_again_is_split_again() {
 #[tokio::test]
 async fn a_single_operation_too_large_is_not_asked_again() {
     let server = MockServer::start().await;
-    let asked = mount_presign_vta(&server, 0, false).await;
+    let (asked, _) = mount_presign_vta(&server, 0, false).await;
     let c = client(&server).await;
     let err = c
         .external_credentials_issue_presign(&presign_request(
@@ -2576,14 +2604,21 @@ async fn a_single_operation_too_large_is_not_asked_again() {
     assert_eq!(*asked.lock().unwrap(), [(1, false)]);
 }
 
-// ── external/credentials/issue 0.4, falling back to 0.3 ─────────────────
+// ── external/credentials/issue 0.5, falling back to 0.4, then 0.3 ───────
 
-/// `external/credentials/issue/0.4`: a VTA that does not serve 0.4 refuses it
-/// `unsupportedType` before doing anything, and is asked the same request at
-/// 0.3, whose request and response are 0.4's.
+/// `external/credentials/issue/0.5`: a VTA that serves neither 0.5 nor 0.4
+/// refuses each `unsupportedType` before doing anything, and is asked the same
+/// request at 0.3 without `sealingKey`, which 0.3 does not define; its answer
+/// is sealed to the caller's DID.
 #[tokio::test]
 async fn external_credentials_issue_falls_back_to_0_3_at_a_vta_without_0_4() {
     let server = MockServer::start().await;
+    let _v5 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/external/credentials/issue/0.5",
+        1,
+    )
+    .await;
     let _v4 = mount_unsupported(
         &server,
         "https://trusttasks.org/spec/external/credentials/issue/0.4",
@@ -2622,10 +2657,12 @@ async fn external_credentials_issue_falls_back_to_0_3_at_a_vta_without_0_4() {
         .await;
     let c = client(&server).await;
     let req = presign_request(None, vec![json!({ "operation": "head" })]);
-    c.external_credentials_issue(&req).await.unwrap();
+    let answer = c.external_credentials_issue(&req).await.unwrap();
+    assert_eq!(answer.sealed_to, vta_sdk::client::IssueSeal::CallerDid);
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0]["presign"]["objectKey"], "o");
+    assert!(asked[0].get("sealingKey").is_none(), "{}", asked[0]);
 }
 
 // ── rooms/keys/act 0.2, falling back to 0.1 ─────────────────────────

@@ -325,8 +325,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_DELETE_1_0,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
-    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2,
-    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3,
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
     // did:webs DIDs — requires `webs`.
     vta_sdk::trust_tasks::TASK_VTA_WEBS_DIDS_CREATE_0_1,
@@ -3540,6 +3539,8 @@ dispatch_table! {
         [ Mutating Secret true ],
     vta_sdk::trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4 => external::handle_issue
         [ Mutating Secret true ],
+    vta_sdk::trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_5 => external::handle_issue
+        [ Mutating Secret true ],
     // ─── Hidden-vetting PCS engine (`vta/pcs/*`) ───────────────────
     // Classes match each specification's own declarations. `actsAsSubject` is
     // true wherever the engine exercises the member's PCS key.
@@ -4576,17 +4577,15 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1 => webvh::handle_dids_update
         [ Destructive None false ],
-    // 1.2 extends 1.1 (`xwingKeyAgreement`), the same handler, class and —
-    // down the `gated_as` chain — approval rules. Listing or removing the
-    // X-Wing key is a document change and rotates the update key.
+    // 1.4 (`mlKem1024KeyAgreement`, `pqHybridDidcomm`, and
+    // `xwingKeyAgreement`, whose `true` this VTA refuses): the same
+    // handler, class and — down the `gated_as` chain, through the 1.2 and 1.3
+    // it replaces — approval rules. Each member is a document change and
+    // rotates the update key. 1.2 and 1.3 are not served: their X-Wing key is
+    // derived from the DID's X25519 secret, which protects nothing against a
+    // quantum adversary.
     #[cfg(feature = "webvh")]
-    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2 => webvh::handle_dids_update
-        [ Destructive None false ],
-    // 1.3 extends 1.2 (`mlKem1024KeyAgreement`, `pqHybridDidcomm`), the same
-    // handler, class and — down the `gated_as` chain — approval rules. Each is
-    // a document change and rotates the update key.
-    #[cfg(feature = "webvh")]
-    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3 => webvh::handle_dids_update
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4 => webvh::handle_dids_update
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0 => webvh::handle_dids_rotate_keys

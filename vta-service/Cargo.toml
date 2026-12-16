@@ -452,6 +452,10 @@ hmac = { workspace = true }
 # check that a `vtc-host` document listing an X-Wing key still resolves to its
 # X25519 key for a TSP peer.
 affinidi-tsp = "0.7"
+# The X-Wing KEM, for a test that rebuilds the key update/1.2 and 1.3 derived
+# from an X25519 secret (the SDK only recognises it), to drive update/1.4 into
+# `derivedXWingKey`. Already a workspace dependency, through `vta-sdk`.
+hpke = { workspace = true }
 # `rp::ceremony::MemoryStore`, for tests finishing a ceremony whose state
 # they hold.
 vti-webauthn = { path = "../vti-webauthn", version = "0.6", features = ["test-store"] }

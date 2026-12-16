@@ -47,14 +47,13 @@ TSP, DIDComm or HTTPS (`POST /trust-tasks`):
 - `https://trusttasks.org/spec/vta/webvh/dids/update/1.1` — 1.0 plus
   `scidAlsoKnownAs` (see *The did:scid alias* below). It extends 1.0, so the
   same handler serves both and an approval rule naming either holds both.
-- `https://trusttasks.org/spec/vta/webvh/dids/update/1.2` — 1.1 plus
-  `xwingKeyAgreement` (see *The X-Wing key-agreement key* below). It extends
-  1.1, the same handler serves it, and an approval rule naming 1.0, 1.1 or 1.2
-  holds it.
-- `https://trusttasks.org/spec/vta/webvh/dids/update/1.3` — 1.2 plus
-  `mlKem1024KeyAgreement` and `pqHybridDidcomm` (see *The ML-KEM-1024
-  key-agreement key* below). It extends 1.2, the same handler serves it, and an
-  approval rule naming any of 1.0 – 1.3 holds it.
+- `https://trusttasks.org/spec/vta/webvh/dids/update/1.4` — 1.1 plus
+  `xwingKeyAgreement` (only to remove X-Wing methods),
+  `mlKem1024KeyAgreement` and `pqHybridDidcomm` (see *No X-Wing key* and
+  *The ML-KEM-1024 key-agreement key* below). It
+  extends 1.1, the same handler serves it, and an approval rule naming any of
+  1.0 – 1.4 holds it. 1.2 and 1.3 are not served: this VTA publishes no X-Wing
+  key (below), and a caller asks 1.4.
 - `https://trusttasks.org/spec/vta/webvh/dids/rotate-keys/1.0`
 - `https://trusttasks.org/spec/vta/webvh/dids/realign-keys/1.0` — the repair
   that renames a DID's key records onto the verification-method ids its
@@ -119,53 +118,39 @@ CLI: `pnm did-mgmt dids scid-alias --did <did> --list|--remove [--yes]` (`--no-c
 `VtaClient::update_did_webvh_by_did` sends 1.1 only when
 `UpdateDidWebvhBody::scid_also_known_as` is set, and 1.0 otherwise.
 
-### The X-Wing key-agreement key (`update/1.2`)
+### No X-Wing key, and no sealing key (`update/1.4`)
 
-A party receives the post-quantum sealed transfer (version 2) by publishing an
-`XWingKeyAgreementKey2026` method (keys/_shared/0.2 CONVENTIONS §7);
-`external/credentials/issue/0.4` seals to it when it finds one. `update/1.2`
-lists or removes it on a log that already exists — a `vtc-host` community
-minted before its template carried the key gets it this way:
+Earlier versions listed an X-Wing (sealed transfer version 2) key derived from
+the DID's X25519 key-agreement secret. A key derived from a classical secret
+gives no post-quantum protection — breaking the X25519 key yields it — so this
+VTA no longer offers one, and `update/1.2` and `1.3` are not served:
 
-```json
-{ "did": "did:webvh:Q...:host:slug", "xwingKeyAgreement": true, "expectedVersionId": "3-Qm..." }
-```
+- `xwingKeyAgreement: true` is refused `vta/webvh/dids/update:xwingKeyNotOffered`.
+- `false` removes every X-Wing method, its references and its `@context` term;
+  so does every rotation (`rotate-keys`, or a `document` update).
+- A supplied `document` listing an X-Wing method without `xwingKeyAgreement` is
+  refused `derivedXWingKey` when it is the key the DID's X25519 secret derives,
+  else `sealingKeyNotHeld`. A DID still carrying a derived key must remove it
+  (`xwingKeyAgreement: false`) before any other update publishes.
+- The response reports `xwingKeyAgreement` as the published entry has it
+  (always `false` from this VTA).
 
-- The key is **derived from the DID's X25519 key-agreement secret**
-  (`vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement`; the
-  derivation and its test vector are in the specification), so every holder of
-  that secret opens what is sealed to it and no new secret is stored or
-  delivered. The caller never computes or sends it.
-- `true` needs exactly one X25519 key-agreement method in the document whose
-  secret this VTA holds, else `vta/webvh/dids/update:xwingKeyUnavailable`. It
-  removes any X-Wing method publishing another key, adds one with the derived
-  key unless it is listed, places it under `keyAgreement` **after every other
-  entry**, and defines the term in `@context`. `false` removes every X-Wing
-  method, its references and the term.
-- After the X25519 key because the X-Wing key has no multicodec prefix: a
-  DIDComm or TSP stack taking the first `keyAgreement` entry that decodes as
-  X25519 could otherwise take it.
-- Without `xwingKeyAgreement`, a supplied `document` (any version) carrying an
-  X-Wing method is refused unless the method publishes the derived key and
-  comes after the X25519 key — a caller never chooses the key a sender seals
-  to. A rotation of the X25519 key re-derives the X-Wing key in the same entry.
-- `noChange`, the update-key rotation and the response follow the alias: the
-  response adds `xwingKeyAgreement` as published.
-- Listing it changes what the identity accepts: a recipient publishing an
-  X-Wing key refuses a version 1 answer where a task says so
-  (`external/credentials/issue/0.4` consumer item 6). A community's VTA must
-  serve `issue/0.4` first.
+No DID this VTA manages publishes a sealing key either. A party that wants a
+sealed-transfer version 3 answer (ML-KEM-1024, HKDF-SHA384, AES-256-GCM) names a
+fresh ML-KEM-1024 key in the request that asks for it —
+`external/credentials/issue/0.5`'s `sealingKey` — and the producer seals to that
+key alone.
 
-CLI: `pnm did-mgmt dids xwing-key --did <did> --list|--remove [--yes]`.
-`VtaClient::update_did_webvh_by_did` sends 1.2 when
-`UpdateDidWebvhBody::xwing_key_agreement` is set.
+CLI: `pnm did-mgmt dids xwing-key --did <did> --remove [--yes]` (also
+`pnm webvh xwing-key-did`). `VtaClient::update_did_webvh_by_did` sends 1.4
+when any post-quantum member is set.
 
-### The ML-KEM-1024 key-agreement key and the hybrid DIDComm profile (`update/1.3`)
+### The ML-KEM-1024 key-agreement key and the hybrid DIDComm profile (`update/1.4`)
 
 A sender packs the hybrid post-quantum DIDComm envelope
 (`ECDH-ES/1PU+MLKEM1024+A256KW`) to a DID only when its document lists an
 ML-KEM-1024 key under `keyAgreement` **and** its `DIDCommMessaging` service
-accepts `didcomm/v2;env=pq-hybrid`. `update/1.3` adds both to a log that
+accepts `didcomm/v2;env=pq-hybrid`. `update/1.4` adds both to a log that
 already exists — the same DID, in a new entry; no new DID is minted:
 
 ```json
@@ -179,7 +164,7 @@ already exists — the same DID, in a new entry; no new DID is minted:
   paths the entry's update and pre-rotation keys take — so a plan peeks the
   path the execution allocates. It is listed as `#mlkem1024-0` (or the first
   unused `#mlkem1024-N`), `Multikey`, controller the DID, under
-  `keyAgreement` only, after every X25519 method and before any X-Wing one.
+  `keyAgreement` only, after every X25519 method.
   Its record is kept under the method id with its derivation path; a document
   already listing one the VTA holds is left as it is. The caller never sends a
   key, and a supplied `document` (any version) with an ML-KEM-1024 method the
@@ -198,7 +183,7 @@ already exists — the same DID, in a new entry; no new DID is minted:
   `[{ "uri", "accept" }]`); it needs an ML-KEM-1024 key the
   VTA holds (or mints in the same request) and a `DIDCommMessaging` service, else
   `pqHybridKeyUnavailable`. `false` removes it.
-- `noChange`, the update-key rotation and the response follow the X-Wing key:
+- `noChange`, the update-key rotation and the response follow the alias:
   the response adds `mlKem1024KeyAgreement`, `mlKem1024VerificationMethod` and
   `pqHybridDidcomm` as published.
 - `vta/webvh/dids/rotate-keys` rotates the ML-KEM-1024 key with every other
@@ -237,8 +222,10 @@ send hybrid traffic after that. Resolvers that cached the previous document
 keep packing classical DIDComm until their cache expires.
 
 CLI: `pnm did-mgmt dids ml-kem-key --did <did> [--list|--remove]
-[--pq-hybrid|--no-pq-hybrid] [--yes]` (also `pnm webvh ml-kem-key-did`).
-`VtaClient::update_did_webvh_by_did` sends 1.3 when
+[--pq-hybrid|--no-pq-hybrid] [--yes]` (also `pnm webvh ml-kem-key-did`). `--pq-hybrid` without
+`--remove` also lists the key, as `--list` does, so the profile always has one the VTA
+holds; a refusal prints the command that fixes it.
+`VtaClient::update_did_webvh_by_did` sends 1.4 when
 `UpdateDidWebvhBody::ml_kem_1024_key_agreement` or `pq_hybrid_didcomm` is set.
 
 ### Rotate-keys payload

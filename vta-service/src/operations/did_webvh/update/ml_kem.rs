@@ -1,6 +1,6 @@
 //! The ML-KEM-1024 key-agreement key of a level-1 did:webvh, and the hybrid
 //! post-quantum DIDComm profile that sends senders to it
-//! (`vta/webvh/dids/update/1.3`; `keys/_shared/0.4` CONVENTIONS §8).
+//! (`vta/webvh/dids/update/1.4`; `keys/_shared/0.4` CONVENTIONS §8).
 //!
 //! Unlike the X-Wing key ([`super::xwing`]), an ML-KEM-1024 key is **not**
 //! derived from another key of the document: it is a key of its own, which
@@ -437,7 +437,7 @@ pub(super) async fn apply_pq_hybrid(
             if asked == Some(true) {
                 return Err(UpdateDidWebvhError::InvalidParameter(format!(
                     "pqHybridDidcomm: true is decided only where this VTA can tell its own DID \
-                     from {did}; send it as vta/webvh/dids/update/1.3"
+                     from {did}; send it as vta/webvh/dids/update/1.4"
                 )));
             }
             Ok(())

@@ -159,13 +159,13 @@ fn same_did(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sealed_transfer::derive_xwing_keypair_for_key_agreement;
+    use crate::sealed_transfer::generate_xwing_keypair;
     use serde_json::json;
 
     const DID: &str = "did:webvh:QmExample:example.com";
 
     fn key() -> XWingPublicKey {
-        derive_xwing_keypair_for_key_agreement(&[4u8; 32]).1
+        generate_xwing_keypair().1
     }
 
     fn method(mb: &str) -> Value {

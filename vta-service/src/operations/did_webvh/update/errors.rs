@@ -107,19 +107,32 @@ pub enum UpdateDidWebvhError {
     #[error("noChange: {0}")]
     NoChange(String),
 
-    /// `xwingKeyAgreement: true`, but the document does not list exactly one
-    /// X25519 key-agreement method whose secret this VTA holds, so there is no
-    /// key to derive the X-Wing key from. Nothing is published.
-    /// `vta/webvh/dids/update/1.2` answers with its declared
-    /// `xwingKeyUnavailable`.
-    #[error("xwingKeyUnavailable: {0}")]
-    XwingKeyUnavailable(String),
+    /// `xwingKeyAgreement: true`: this VTA offers the sealed transfer version
+    /// 3 alone and lists no X-Wing key (`vta/webvh/dids/update/1.4`, "An agent
+    /// may offer version 3 alone"). Nothing is published. 1.4 answers with its
+    /// declared `xwingKeyNotOffered`.
+    #[error("xwingKeyNotOffered: {0}")]
+    XwingKeyNotOffered(String),
+
+    /// The resulting document would list an X-Wing key-agreement method whose
+    /// key its X25519 key-agreement secret derives — the derivation of 1.2 and
+    /// 1.3, which a quantum adversary undoes from the published X25519 key.
+    /// Nothing is published. 1.4 answers with its declared `derivedXWingKey`.
+    #[error("derivedXWingKey: {0}")]
+    DerivedXWingKey(String),
+
+    /// The resulting document would list an X-Wing key-agreement method whose
+    /// key this VTA did not mint for the DID. A caller never chooses the key a
+    /// sender seals to. Nothing is published.
+    /// 1.4 answers with its declared `sealingKeyNotHeld`.
+    #[error("sealingKeyNotHeld: {0}")]
+    SealingKeyNotHeld(String),
 
     /// The resulting document would list an ML-KEM-1024 key-agreement method
     /// whose decapsulation key this VTA does not hold — supplied in
     /// `document`, or already listed when `mlKem1024KeyAgreement` is `true`.
     /// A caller never chooses the key a sender encapsulates to. Nothing is
-    /// published. `vta/webvh/dids/update/1.3` answers with its declared
+    /// published. `vta/webvh/dids/update/1.4` answers with its declared
     /// `mlKemKeyNotHeld`.
     #[error("mlKemKeyNotHeld: {0}")]
     MlKemKeyNotHeld(String),
@@ -127,7 +140,7 @@ pub enum UpdateDidWebvhError {
     /// `pqHybridDidcomm: true`, but the resulting document lists no ML-KEM
     /// key-agreement method whose decapsulation key this VTA holds, or no
     /// `DIDCommMessaging` service whose `accept` list names `didcomm/v2`.
-    /// Nothing is published. `vta/webvh/dids/update/1.3` answers with its
+    /// Nothing is published. `vta/webvh/dids/update/1.4` answers with its
     /// declared `pqHybridKeyUnavailable`.
     #[error("pqHybridKeyUnavailable: {0}")]
     PqHybridKeyUnavailable(String),
@@ -209,7 +222,9 @@ impl From<UpdateDidWebvhError> for AppError {
             // request, a consent dry-run) still reads which refusal it was.
             e @ (UpdateDidWebvhError::ScidAliasRequired(_)
             | UpdateDidWebvhError::NoChange(_)
-            | UpdateDidWebvhError::XwingKeyUnavailable(_)
+            | UpdateDidWebvhError::XwingKeyNotOffered(_)
+            | UpdateDidWebvhError::DerivedXWingKey(_)
+            | UpdateDidWebvhError::SealingKeyNotHeld(_)
             | UpdateDidWebvhError::MlKemKeyNotHeld(_)
             | UpdateDidWebvhError::PqHybridKeyUnavailable(_)) => {
                 AppError::Validation(e.to_string())

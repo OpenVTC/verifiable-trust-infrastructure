@@ -801,20 +801,31 @@ When adding a flow, add it here and a line to the root index.
   envelope to a local recipient),
   the document lists an ML-KEM-1024 key-agreement key and the VTA holds every
   such key (loaded at boot, `server::load_own_ml_kem_secrets`; installed when
-  a `keys/add` applies; on a `vta/webvh/dids/update/1.3` entry or a rotation,
+  a `keys/add` applies; on a `vta/webvh/dids/update/1.4` entry or a rotation,
   when the own completion promotes the key — the same loader, never a second
   one, never a direct TDK insert). Never add it of the VTA's own accord to a
   DID whose DIDComm someone else receives, and never republish to add it
   (post-quantum design note §9.1.1). **The one exception**:
-  `vta/webvh/dids/update/1.3` with an explicit `pqHybridDidcomm: true` on a
+  `vta/webvh/dids/update/1.4` with an explicit `pqHybridDidcomm: true` on a
   DID that is not the VTA's own — a VTA-managed mediator, which receives with
   the ML-KEM-1024 key it fetches from the VTA (`vta/contexts/secrets`). Only
   the explicit flag, only with a held ML-KEM key and a `DIDCommMessaging` service,
   and audited as the caller vouching for the receivers
   (`did.webvh.pq_hybrid_vouched`); a mediator before 0.64 refuses
-  `ECDH-1PU+MLKEM1024` forwards. On the own DID 1.3 does not override the
-  rule: `true` while the setting is off is refused naming it. A key 1.3 mints
+  `ECDH-1PU+MLKEM1024` forwards. On the own DID 1.4 does not override the
+  rule: `true` while the setting is off is refused naming it. A key 1.4 mints
   is staged inert and promoted only once its entry is published.
+- **No published sealing key**: no DID this VTA manages publishes a key that
+  sealed transfers are made to. `external/credentials/issue/0.5` seals v3 to a
+  fresh ML-KEM-1024 key its request names (`sealingKey`), checked first
+  (length and the FIPS 203 modulus check, `sealingKeyInvalid`) — never add a
+  DID method, template slot or `update/1.4` member for one. **VTI publishes
+  no X-Wing key**: one derived from the X25519 key-agreement secret gave no
+  post-quantum protection, so update/1.2 and 1.3 are no longer served (their
+  URIs are kept only in `policy_gate` so stored approval rules still gate
+  1.4), 1.4 refuses `xwingKeyAgreement: true` (`xwingKeyNotOffered`), `false`
+  and every rotation remove X-Wing methods, and a listed one is
+  `derivedXWingKey` or `sealingKeyNotHeld`.
   A retirement or revocation that removes its last ML-KEM key drops that
   `accept` entry in the same entry (`vta_key_roles::render::drop_pq_hybrid_accept`,
   CONVENTIONS 0.4 §14 item 8).
@@ -926,11 +937,15 @@ When adding a flow, add it here and a line to the root index.
   downscoped credential, sealed to it. Served model: `s3-static-presign`
   (presigned URLs; the secret never leaves the VTA).
 - **Invariants to preserve**: management needs `external-accounts-manage` in the
-  account's context (act scope); issuance checks, in the spec's order, the
-  binding first (the authenticated caller, never a payload DID — an unbound
+  account's context (act scope); issuance checks, in the spec's order, at
+  0.5 the request's `sealingKey` first (item 0, `sealingKeyInvalid`, before
+  the binding) and an ML-DSA signer where the caller's document lists one under
+  `authentication` (`permissionDenied`; resolution failure refuses), then the
+  binding (the authenticated caller, never a payload DID — an unbound
   caller and an unknown account get the same `notFound`) → `external-auth-use`
-  → account state → scope ⊆ ceiling → TTL → rate → a key-agreement key to seal
-  to, before the provider is contacted.
+  → account state → scope ⊆ ceiling → TTL → rate → (0.3 / 0.4) a key-agreement
+  key to seal to, before the provider is contacted. 0.5 seals v3 to
+  `sealingKey` alone.
   Scope values are validated identifiers, never interpolated caller strings.
   A credential leaves only inside `SealedPayloadV1::ExternalCredential`, and is
   never logged or audited. Secrets live wrapped in `external_secrets`

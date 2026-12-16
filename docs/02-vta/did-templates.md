@@ -151,45 +151,16 @@ non-portable. Mint it serverless at the identifier-registry slot URL swiyu's
 API assigned, then upload the log to that slot; swiyu wallets do not accept a
 self-hosted log. See `docs/05-design-notes/oid4vp-wallet-verifier.md`.
 
-### An X-Wing key-agreement key
+### No sealed-transfer key
 
-A template may publish a post-quantum key-agreement key beside its X25519 one:
-a `keyAgreement` slot whose `algorithms` is exactly `["xwing"]`, rendered into
-an `XWingKeyAgreementKey2026` method under `keyAgreement` (`keys/_shared/0.2`
-CONVENTIONS §7: `publicKeyMultibase` is `z` + base58btc of the raw 1216-byte
-key, no multicodec prefix, no JWK form). Senders that understand it — today
-`external/credentials/issue/0.4` — seal sealed-transfer v2 to it; it is never a
-DIDComm or TSP key.
-
-```json
-"keys": {
-  "signing": { "purpose": "signing",      "algorithms": ["ed25519"] },
-  "ka":      { "purpose": "keyAgreement", "algorithms": ["x25519"] },
-  "pq-ka":   { "purpose": "keyAgreement", "algorithms": ["xwing"] }
-},
-"document": { "verificationMethod": [ …,
-  { "id": "{DID}#key-2", "type": "XWingKeyAgreementKey2026",
-    "controller": "{DID}", "publicKeyMultibase": "{PQ_KA_KEY_MB}" } ],
-  "keyAgreement": ["{DID}#key-1", "{DID}#key-2"] }
-```
-
-List the X25519 method **first** under `keyAgreement`. DIDComm stacks skip a
-method they cannot read, but TDK's TSP resolver takes the first method whose
-multibase decodes as an X25519 multikey, and an X-Wing key, having no multicodec
-prefix, could be read as one if it came first. A document that lists the type
-also defines it in `@context`, as `vtc-host` does:
-`{ "XWingKeyAgreementKey2026": "https://w3id.org/vti#XWingKeyAgreementKey2026" }`.
-
-Nothing is minted for the slot: its key is derived from the `ka` slot's X25519
-secret (`vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement`), so
-whoever holds that secret holds the X-Wing one too and no new secret is stored
-or delivered. Validation therefore requires an `x25519` slot named `ka`, refuses
-`xwing` beside another algorithm, on the `ka` slot itself or under any purpose
-but `keyAgreement`, and allows one such slot. It is opt-in, per template; of
-the built-ins **only `vtc-host` declares one** (`pq-ka`, `#key-3`), because a
-community is what a VTA seals short-lived storage credentials to. TDK's DIDComm
-key negotiation and TSP resolver were checked against that document
-(`a_vtc_host_community_publishes_xwing_and_peers_still_find_its_x25519_key`).
+A template publishes no key that sealed transfers are made to. A party that
+wants an answer sealed post-quantum names a fresh ML-KEM-1024 key in the request
+that asks for it — `external/credentials/issue/0.5`'s `sealingKey` — and the
+producer seals sealed transfer v3 (ML-KEM-1024, HKDF-SHA384, AES-256-GCM) to
+that key alone, so nothing about it is published, delivered or kept. A
+`keyAgreement` slot whose `algorithms` is `["mlkem1024"]` is an ML-KEM-1024
+key-agreement key for DIDComm (a `Multikey`), never a sealing key. An `xwing`
+slot is refused: VTI publishes no X-Wing key.
 
 ### Caller-supplied
 
@@ -397,7 +368,7 @@ template without explicit scope is **context → global → builtin**:
     holds it; the group's DID issues its members' membership credentials under
     an authorization credential the community issues it.
   - `vtc-host-classical` — `vtc-host` without its post-quantum `pq-signing`
-    and `pq-ka` slots (and the X-Wing term in `@context`): one Ed25519 signing
+    slot: one Ed25519 signing
     key and one X25519 key agreement key, with every
     `vtc-host` variable and service. Derived from `vtc-host` when it is loaded,
     not a second file, so the two cannot drift. It is what `vtc setup` names for
@@ -406,12 +377,11 @@ template without explicit scope is **context → global → builtin**:
     letting the VTA drop it ([did:webs DIDs](did-webs.md#a-vtc-as-a-didwebs)).
   - `vtc-host` — Verifiable Trust Community (VTC) service identity. Mints
     the did:webvh under which a `vtc-service` binary operates, with an
-    ML-DSA-44 second signing key and an X-Wing key-agreement key (`pq-ka`,
-    derived from the X25519 secret; see above) that a VTA seals the community's
-    storage credentials to under sealed transfer v2. **Mint it only at a VTA
-    that serves `external/credentials/issue/0.4`**: a community whose DID
-    publishes an X-Wing key refuses a v1 answer, which is all an older VTA
-    (Fig) gives. It advertises
+    ML-DSA-44 second signing key. Its VTA seals the community's storage
+    credentials under sealed transfer v3 to a fresh ML-KEM-1024 key the VTC
+    names in each `external/credentials/issue/0.5` request, so the document
+    publishes no sealing key ([No sealed-transfer key](#no-sealed-transfer-key)).
+    It advertises
     its REST endpoint plus a placeholder URL for the BitstringStatusList
     credentials (populated in Phase 2 of the VTC MVP). Messaging
     transports (`SERVICE_TSP`, `SERVICE_DIDCOMM`) are advertised only when
