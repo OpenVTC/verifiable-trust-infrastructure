@@ -1163,7 +1163,9 @@ affinidi-messaging-didcomm = "0.17.3"
 # 0.60 is the first release on the TDK 0.53 generation.
 # 0.62 is the first on the TDK 0.55 generation (trust-tasks-rs 0.46), with
 # metrics 0.25.
-affinidi-messaging-test-mediator = { version = "0.62", features = ["tsp"] }
+# 0.66 is the first on didwebvh-rs 0.11, the workspace's own line, so the graph
+# holds one didwebvh-rs again.
+affinidi-messaging-test-mediator = { version = "0.66", features = ["tsp"] }
 openmls_rust_crypto = "0.6"
 # Hidden vetting and community voting (`vti-vetting-pcs`, `vti-voting`, and
 # their hosts).
