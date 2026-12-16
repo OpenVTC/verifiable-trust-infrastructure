@@ -2,6 +2,28 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.24.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.23.0...vta-test-support-v0.24.0) — 2026-12-16
+
+
+### Added
+
+- **vta-service**: Switch the VTA to changed own key ids in process (VTI-KEY-125, VTI-KEY-147, VTI-KEY-150) ([#3340](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3340))
+
+A running VTA switches to its own identity's changed verification-method ids
+  in process, without a restart (VTI-KEY-125, VTI-KEY-147, VTI-KEY-150). The
+  live ids sit in one swapped snapshot (AppState::own_keys) that every signer
+  reads once per operation. The switch installs the new secrets beside the old,
+  swaps the ids, retires the old material for the life of the process and
+  removes it from every holder, then ends the mediator session once on its one
+  socket. Retired material is refused by own_secret, the gated SDK resolver,
+  sign_as_authentication and the checkpoint signer. It runs after a confirmed
+  publish of an own did:webvh/did:scid rotation and after a did:webs own role
+  rotation commits. A document that cannot be read strictly fails closed: every
+  key it does not provably list is retired, the switch is owed, /readyz answers
+  503 until a backed-off retry succeeds, and the own-rotation retry waits.
+
+
+
 ## [0.23.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.22.0...vta-test-support-v0.23.0) — 2026-12-15
 
 

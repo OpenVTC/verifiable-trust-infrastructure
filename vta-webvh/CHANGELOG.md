@@ -2,6 +2,32 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.61.0...vta-webvh-v0.62.0) — 2026-12-16
+
+
+### Added
+
+- **vta-service**: Raise the VTA's own identity to key assurance level 2 in place (VTI-KEY-147, VTI-KEY-125, VTI-KEY-150, VTI-KEY-196) ([#3342](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3342))
+
+vta/dids/upgrade/1.3 raises the VTA's own did:webvh or did:scid to key
+  assurance level 2 in place, opt-in and without a restart (VTI-KEY-147,
+  VTI-KEY-125, VTI-KEY-150). Before the publish a permanent raise marker is set
+  and the level-1 keys (#key-0, #key-1, #sealed-transfer-0) are marked out of
+  force; while the raise is in flight the own keys are refused and only the
+  publish and an unsigned public-log read-back reach the host. The activation
+  batch revokes the level-1 records and writes the role records and bindings,
+  then the in-process switch moves every signer to the new ids. The own
+  ML-KEM-1024 key is carried into the messaging role. A raise the host took but
+  never confirmed is held and settled from the public log, republished with
+  backoff, never withdrawn automatically; plans discard withdraws it only on a
+  recorded read of the pre-raise log at least 600 s after the last publish, and
+  a late landing is switched in. Once raised, boot refuses an unreadable own
+  document. A failed switch withdraws keys (refused at every door, including
+  the key store) and retires only material a successful read proves dropped.
+  keys/add refuses the own identity except an ML-KEM-1024 key.
+
+
+
 ## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-webvh-v0.60.0...vta-webvh-v0.61.0) — 2026-12-15
 
 

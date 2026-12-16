@@ -69,6 +69,7 @@ const OWNER_AWARE: &[&str] = &[
     vta_sdk::trust_tasks::TASK_KEYS_SHOW_0_4,
     vta_sdk::trust_tasks::TASK_KEYS_SET_EXPORTABILITY_0_4,
     vta_sdk::trust_tasks::TASK_KEYS_EXPORT_SECRET_0_4,
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_HTTP_MESSAGE_0_1,
 ];
 
 /// The `keys/*` versions over `keys/_shared/0.3`, whose `KeyType` lists
@@ -86,6 +87,7 @@ const KEYS_SHARED_0_3: &[&str] = &[
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5,
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_HTTP_MESSAGE_0_1,
 ];
 
 /// The `keys/*` versions over `keys/_shared/0.4`, whose `KeyType` lists

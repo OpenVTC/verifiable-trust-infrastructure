@@ -260,13 +260,17 @@ enum Conformance {
     ///
     /// **There are currently none, and that is the goal state rather than
     /// evidence the variant is surplus.** It is constructed only while a defect
-    /// is outstanding — the last entry was `persona/attribute/list`, whose
-    /// schema contradiction is fixed in trust-tasks-rs 0.17.10 — and the point
+    /// is outstanding — the last entry was `provision/integration/0.5`, whose
+    /// `not.required` pair trust-tasks-build 0.4.1 no longer drops — and the point
     /// of keeping it is that recording drift stays as easy as papering over it.
     /// A table with nowhere to say "this one does not round-trip, here is why"
     /// invites a fixture edited until it passes, which reports a
     /// non-conformant route as conformant and is the exact failure this whole
     /// module exists to catch.
+    #[expect(
+        dead_code,
+        reason = "no drift outstanding; kept so the next one can be recorded rather than hidden"
+    )]
     KnownDrift(&'static str),
 }
 
@@ -1668,6 +1672,37 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     "keyId": "eudi-access-p256",
                     "csr": "-----BEGIN CERTIFICATE REQUEST-----\nMIIBAA==\n-----END CERTIFICATE REQUEST-----\n",
                     "publicKey": "zDnaeTZCJom8WYgWfqp7ubMUwHK9ayrv31SSBJACRDDFiazq7"
+                })
+            ),
+        ),
+        // The specification's worked example (RFC 9421 B.2.6's key and message).
+        (
+            uris::TASK_KEYS_SIGN_HTTP_MESSAGE_0_1,
+            checked!(
+                specs::keys::sign_http_message::v0_1::Payload,
+                specs::keys::sign_http_message::v0_1::Response,
+                serde_json::json!({
+                    "keyId": "agent-http",
+                    "keyOwner": OWNER_DID,
+                    "messageType": "request",
+                    "components": [
+                        { "component": "@method", "value": "POST" },
+                        { "component": "@authority", "value": "example.com" },
+                        { "component": "@path", "value": "/foo" },
+                        { "component": "content-digest", "value": "sha-512=:WZDPaVn/7XgHaAy8pmojAkGWoRx2UFChF41A2svX+TaPm+AbwAgBWnrIiYllu7BNNyealdVLvRwEmTHWXvJwew==:" }
+                    ],
+                    "lifetime": 300,
+                    "tag": "web-bot-auth"
+                }),
+                serde_json::json!({
+                    "keyId": "agent-http",
+                    "algorithm": "ed25519",
+                    "label": "sig1",
+                    "signatureInput": "sig1=(\"@method\" \"@authority\" \"@path\" \"content-digest\");created=1618884473;expires=1618884773;alg=\"ed25519\";keyid=\"test-key\";tag=\"web-bot-auth\"",
+                    "signature": "sig1=:98p0K1J7WYdawr7CsBD16MKb+QgPGpGBDzxDT79IVoBBVp6H22E2d8pBwXQkwFBuz2wU+4ml8ZiNxfBB7n8TAA==:",
+                    "signatureBase": "\"@method\": POST\n\"@signature-params\": ()",
+                    "createdAt": "2021-04-20T02:07:53Z",
+                    "expiresAt": "2021-04-20T02:12:53Z"
                 })
             ),
         ),
@@ -8880,14 +8915,11 @@ fn table() -> Vec<(&'static str, Conformance)> {
             .expect("a 0.5 request satisfies its schema");
         t.push((
             uris::TASK_PROVISION_INTEGRATION_0_5,
-            Conformance::KnownDrift(
-                "the generated v0_5 BootstrapRequest has neither kemKey nor mlKem1024Key: \
-                 trust-tasks-build drops both properties named in the schema's \
-                 `not: {required: [kemKey, mlKem1024Key]}`, so the generated type refuses \
-                 every 0.4/0.5 request that carries a key. Nothing here parses 0.5 into \
-                 the generated type (the spine validates against the schema, the handler \
-                 reads vta_sdk's BootstrapRequest); fix in trust-tasks-build, then restore \
-                 checked!",
+            checked!(
+                specs::provision::integration::v0_5::Payload,
+                specs::provision::integration::v0_5::Response,
+                request_0_5,
+                response.clone()
             ),
         ));
         t.push((

@@ -268,8 +268,47 @@ in its place. Each proof is audited as `keys.sign-document` (signer, method,
 purpose, the document's `id` and `type`, and the SHA-256 of the hash data —
 never the document).
 
+An agent or client that authenticates its HTTP requests (or a server its
+responses) with a key that stays in the VTA uses `keys/sign-http-message/0.1`:
+an RFC 9421 HTTP message signature from an Ed25519 key (`ed25519`) or a P-256
+key (`ecdsa-p256-sha256`). The request names each covered component with its
+canonicalised value (RFC 9421 §2.1, §2.2) and a `lifetime` of up to a day; the
+VTA checks every component (its name, the message type, its parameters, no
+duplicates, the value's form), requires `@authority` or `@target-uri` among
+them (`originNotCovered`), writes `created` from its own clock, `expires`,
+`alg` and `keyid` — the key's DID URL unless the request names one — and builds
+the signature base itself. The content is signed only through its
+`content-digest` (RFC 9530), so the body never reaches the VTA. Add the
+answer's `signatureInput` and `signature` to the message as they are, as
+`Signature-Input` and `Signature` dictionary members; `signatureBase` is what
+was signed, for verifying before sending. A refused component is
+`componentInvalid` with its `index`. Gated on `sign-http-message`, and `sign`
+is not accepted in its place. Each signature is audited as
+`keys.sign-http-message` (algorithm, origin, component names, tag, `created`
+and the SHA-256 of the base — never a component's value, which may be a
+credential).
+
+```rust
+use vta_sdk::protocols::key_management::sign_http_message::{Component, MessageType};
+let signed = client
+    .sign_http_message(
+        "agent-http",
+        MessageType::Request,
+        &[
+            Component::new("@method", "POST"),
+            Component::new("@authority", "api.example.com"),
+            Component::new("@path", "/orders"),
+            Component::new("content-digest", content_digest),
+        ],
+        300,
+    )
+    .await?;
+// signed.signature_input → Signature-Input, signed.signature → Signature
+```
+
 **No row, no signature.** Every signing door (`keys/sign`, `sign-sshsig`,
-`sign-jws`, `sign-csr`, `sign-document`, `derive-and-sign*`) writes its audit
+`sign-jws`, `sign-csr`, `sign-document`, `sign-http-message`,
+`derive-and-sign*`) writes its audit
 row before it returns the signature, and returns no signature if it cannot
 write the row (VTI-VTA-006: a VTA records what it signed, for which caller,
 under which authority). The caller gets a `503` over REST, or `internalError`
