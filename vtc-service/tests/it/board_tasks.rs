@@ -180,14 +180,31 @@ impl BallotBoxChannel for InProcessBox {
         let now = Utc::now() + Duration::seconds(self.ahead.load(Ordering::SeqCst));
         let mut bb = self.bb.lock().unwrap();
         let out = match slug {
-            "voting/election/register" => {
-                bb.register_at(ElectionVersion::V0_4, signer, payload, now)
+            "voting/election/register" => bb.register_at(
+                ElectionVersion::V0_4,
+                signer,
+                payload,
+                std::time::SystemTime::from(now),
+            ),
+            "voting/election/close" => bb.close(signer, payload, std::time::SystemTime::from(now)),
+            "voting/election/cancel" => {
+                bb.cancel(signer, payload, std::time::SystemTime::from(now))
             }
-            "voting/election/close" => bb.close(signer, payload, now),
-            "voting/election/cancel" => bb.cancel(signer, payload, now),
-            "voting/board/head" => bb.board_head(Caller::Did(signer), payload, now),
-            "voting/board/read" => bb.board_read(Caller::Did(signer), payload, now),
-            "voting/result/show" => bb.result(Caller::Did(signer), payload, now),
+            "voting/board/head" => bb.board_head(
+                Caller::Did(signer),
+                payload,
+                std::time::SystemTime::from(now),
+            ),
+            "voting/board/read" => bb.board_read(
+                Caller::Did(signer),
+                payload,
+                std::time::SystemTime::from(now),
+            ),
+            "voting/result/show" => bb.result(
+                Caller::Did(signer),
+                payload,
+                std::time::SystemTime::from(now),
+            ),
             other => panic!("the community sent {other}"),
         };
         Ok(match out {

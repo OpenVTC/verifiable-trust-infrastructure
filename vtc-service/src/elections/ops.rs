@@ -282,11 +282,14 @@ pub async fn check_create(
     now: DateTime<Utc>,
 ) -> Result<CheckedManifest, CreateError> {
     // What needs only the manifest and the clock; `cnm elections manifest check` runs the same.
-    let m = rules::check_new_manifest(manifest, now).map_err(|e| match e {
-        RuleError::UnsupportedSecrecy(_) => CreateError::UnsupportedSecrecy,
-        RuleError::InvalidManifest(why) => CreateError::InvalidManifest(why),
-        other => CreateError::InvalidManifest(other.to_string()),
-    })?;
+    let m =
+        rules::check_new_manifest(manifest, std::time::SystemTime::from(now)).map_err(
+            |e| match e {
+                RuleError::UnsupportedSecrecy(_) => CreateError::UnsupportedSecrecy,
+                RuleError::InvalidManifest(why) => CreateError::InvalidManifest(why),
+                other => CreateError::InvalidManifest(other.to_string()),
+            },
+        )?;
     if m.community.as_str() != community_did(state).await {
         return Err(CreateError::CommunityMismatch);
     }

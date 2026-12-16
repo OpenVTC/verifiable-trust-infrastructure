@@ -183,7 +183,7 @@ impl InProcessBox {
             .unwrap()
             .cast(
                 &json!({ "community": TEST_VTC_DID, "electionId": election, "cast": cast }),
-                now,
+                std::time::SystemTime::from(now),
             )
             .expect("the ballot box admits the cast");
     }
@@ -197,7 +197,7 @@ impl InProcessBox {
             .board_read(
                 Caller::Did(sel["community"].as_str().unwrap_or_default()),
                 &read,
-                now,
+                std::time::SystemTime::from(now),
             )
             .unwrap();
         let mut entries: Vec<Value> = all["entries"]
@@ -303,15 +303,23 @@ impl BallotBoxChannel for InProcessBox {
                 },
                 signer,
                 payload,
-                now,
+                std::time::SystemTime::from(now),
             ),
-            "voting/trustees/authorize" => {
-                bb.trustees_authorize(signer, authorization.as_ref().unwrap(), now)
+            "voting/trustees/authorize" => bb.trustees_authorize(
+                signer,
+                authorization.as_ref().unwrap(),
+                std::time::SystemTime::from(now),
+            ),
+            "voting/election/close" => bb.close(signer, payload, std::time::SystemTime::from(now)),
+            "voting/election/cancel" => {
+                bb.cancel(signer, payload, std::time::SystemTime::from(now))
             }
-            "voting/election/close" => bb.close(signer, payload, now),
-            "voting/election/cancel" => bb.cancel(signer, payload, now),
             "voting/board/head" => bb
-                .board_head(Caller::Did(signer), payload, now)
+                .board_head(
+                    Caller::Did(signer),
+                    payload,
+                    std::time::SystemTime::from(now),
+                )
                 .map(|mut h| {
                     if tamper == Tamper::ForgeCast {
                         h["head"]["rootHash"] =
@@ -320,7 +328,11 @@ impl BallotBoxChannel for InProcessBox {
                     h
                 }),
             "voting/board/read" => bb
-                .board_read(Caller::Did(signer), payload, now)
+                .board_read(
+                    Caller::Did(signer),
+                    payload,
+                    std::time::SystemTime::from(now),
+                )
                 .map(|mut r| {
                     let entries = self.entries(&mut bb, payload, now);
                     for page_entry in r["entries"].as_array_mut().unwrap() {
@@ -329,12 +341,18 @@ impl BallotBoxChannel for InProcessBox {
                     }
                     r
                 }),
-            "voting/result/show" => bb.result(Caller::Did(signer), payload, now).map(|mut r| {
-                if tamper == Tamper::Result {
-                    r["result"]["questions"][0]["choice"]["alice"] = json!(99);
-                }
-                r
-            }),
+            "voting/result/show" => bb
+                .result(
+                    Caller::Did(signer),
+                    payload,
+                    std::time::SystemTime::from(now),
+                )
+                .map(|mut r| {
+                    if tamper == Tamper::Result {
+                        r["result"]["questions"][0]["choice"]["alice"] = json!(99);
+                    }
+                    r
+                }),
             other => panic!("the community sent {other}"),
         };
         Ok(match out {
@@ -1177,7 +1195,7 @@ async fn run_ceremony(
         bx.bb
             .lock()
             .unwrap()
-            .trustees_status(Caller::Did(did), &sel, now)
+            .trustees_status(Caller::Did(did), &sel, std::time::SystemTime::from(now))
             .unwrap()
     };
     let secrets: Vec<TransportSecret> = (1..=3)
@@ -1194,7 +1212,7 @@ async fn run_ceremony(
         bx.bb
             .lock()
             .unwrap()
-            .trustees_enrol(&p.did, &doc, now)
+            .trustees_enrol(&p.did, &doc, std::time::SystemTime::from(now))
             .unwrap();
     }
     let th = Threshold::new(2, 3).unwrap();
@@ -1230,7 +1248,7 @@ async fn run_ceremony(
         bx.bb
             .lock()
             .unwrap()
-            .trustees_deal(&p.did, &doc, now)
+            .trustees_deal(&p.did, &doc, std::time::SystemTime::from(now))
             .unwrap();
     }
     let dealings: Vec<_> = status(&parties[0].did)["dealings"]
@@ -1260,7 +1278,7 @@ async fn run_ceremony(
         bx.bb
             .lock()
             .unwrap()
-            .trustees_confirm(&p.did, &doc, now)
+            .trustees_confirm(&p.did, &doc, std::time::SystemTime::from(now))
             .unwrap();
     }
     let ek = vti_voting::wire::election_key(&status(&parties[0].did)["electionKey"], th).unwrap();
@@ -1322,7 +1340,11 @@ async fn a_sealed_election_is_created_decrypted_by_its_trustees_and_certified() 
         bx.bb
             .lock()
             .unwrap()
-            .trustees_status(Caller::Did(&alice.did), &sel, bx.now())
+            .trustees_status(
+                Caller::Did(&alice.did),
+                &sel,
+                std::time::SystemTime::from(bx.now())
+            )
             .is_err()
     );
     let (_, shown) = call(&tv, &alice, &uri("show"), json!({ "electionId": "sealed" })).await;
@@ -1378,7 +1400,7 @@ async fn a_sealed_election_is_created_decrypted_by_its_trustees_and_certified() 
             .unwrap()
             .cast_encrypted(
                 &json!({ "community": cdid, "electionId": "sealed", "cast": cast }),
-                now,
+                std::time::SystemTime::from(now),
             )
             .expect("the ballot box admits the sealed cast");
     }
@@ -1394,7 +1416,11 @@ async fn a_sealed_election_is_created_decrypted_by_its_trustees_and_certified() 
         bx.bb
             .lock()
             .unwrap()
-            .trustees_status(Caller::Did(&trustees.parties[0].did), &sel, bx.now())
+            .trustees_status(
+                Caller::Did(&trustees.parties[0].did),
+                &sel,
+                std::time::SystemTime::from(bx.now())
+            )
             .unwrap()
             .get("authorization")
             .is_none()
@@ -1406,7 +1432,11 @@ async fn a_sealed_election_is_created_decrypted_by_its_trustees_and_certified() 
         bx.bb
             .lock()
             .unwrap()
-            .trustees_status(Caller::Did(&trustees.parties[0].did), &sel, bx.now())
+            .trustees_status(
+                Caller::Did(&trustees.parties[0].did),
+                &sel,
+                std::time::SystemTime::from(bx.now())
+            )
             .unwrap()
             .get("authorization")
             .is_some(),
@@ -1419,7 +1449,7 @@ async fn a_sealed_election_is_created_decrypted_by_its_trustees_and_certified() 
             .bb
             .lock()
             .unwrap()
-            .trustees_status(Caller::Did(&did), &sel, now)
+            .trustees_status(Caller::Did(&did), &sel, std::time::SystemTime::from(now))
             .unwrap();
         let partials: Vec<Value> = status["targets"]
             .as_array()
@@ -1443,7 +1473,7 @@ async fn a_sealed_election_is_created_decrypted_by_its_trustees_and_certified() 
         bx.bb
             .lock()
             .unwrap()
-            .trustees_decrypt(&did, &doc, now)
+            .trustees_decrypt(&did, &doc, std::time::SystemTime::from(now))
             .unwrap();
     }
 
