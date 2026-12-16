@@ -286,8 +286,8 @@ url  = "https://trust.example.com/dids/vta"
 # super-admin. See non-interactive-setup.md.
 #
 # key_assurance_level = 1   # opt out: the single-key layout every SDK verifies.
-#                           # Level 1 only (each also keeps level 1 when
-#                           # key_assurance_level is left out):
+#                           # These two need key_assurance_level = 1; left
+#                           # in without it, setup refuses the file:
 # portable           = true # default true — DID can move to a different domain later
 # pre_rotation_count = 2    # default 1; recommended 1–3
 

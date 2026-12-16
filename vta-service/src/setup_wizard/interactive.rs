@@ -947,7 +947,7 @@ fn create_vta_did(p: &dyn Prompter) -> Result<VtaDidInput, DynErr> {
             // and fixed for a level-2 identity (not portable, one committed
             // update key: the `vta-key-roles` template).
             let (portable, pre_rotation_count) = if key_assurance_level == 2 {
-                (false, 1)
+                (None, 1)
             } else if did_log_file.is_none() {
                 let portable = p.confirm(
                     "Make this DID portable (can move to a different domain later)?",
@@ -971,9 +971,9 @@ fn create_vta_did(p: &dyn Prompter) -> Result<VtaDidInput, DynErr> {
                     )?
                     .parse()
                     .expect("validated above");
-                (portable, pre_rotation_count)
+                (Some(portable), pre_rotation_count)
             } else {
-                (true, 0)
+                (None, 0)
             };
 
             Ok(VtaDidInput::CreateWebvh {
@@ -2119,7 +2119,7 @@ mod tests {
                 // The advanced modes are level 1 only: not asked.
                 assert_eq!(key_assurance_level, 1);
                 assert_eq!(url, "https://t.example.com/dids/vta");
-                assert!(portable);
+                assert_eq!(portable, Some(true));
                 assert_eq!(pre_rotation_count, 2);
                 assert!(did_document_file.is_none());
                 assert!(did_log_file.is_none());
@@ -2183,13 +2183,12 @@ mod tests {
             panic!("expected CreateWebvh, got {:?}", gathered.vta_did);
         };
         assert_eq!(key_assurance_level, 2);
-        assert!(!portable);
+        assert_eq!(portable, None);
         assert_eq!(pre_rotation_count, 1);
         let from_file: VtaDidInput = toml::from_str(
             r#"
             kind = "create_webvh"
             url = "https://t.example.com/dids/vta"
-            portable = false
             "#,
         )
         .expect("the setup file parses");

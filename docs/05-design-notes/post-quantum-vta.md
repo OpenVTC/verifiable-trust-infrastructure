@@ -1191,10 +1191,12 @@ interleaved because D4 pulls them forward.
    services default to level 2, superseding D for new installs once vta-sdk
    0.112.0, which carries the proof-set verifier (#3328), was released.
    `default_key_assurance_level` is 2. A `--from` file that leaves the level
-   out but sets something only level 1 has — an advanced mode,
-   `portable = true`, a `pre_rotation_count` other than 1 — keeps level 1
-   (read off the raw TOML in `parse_setup_inputs`), so a file written before
-   the change sets up as it did; an explicit 2 beside one is refused. The
+   out but sets an advanced mode keeps level 1 (read off the raw TOML in
+   `parse_setup_inputs`), since those modes cannot be level 2; an explicit 2
+   beside one is refused. `portable = true` or a `pre_rotation_count` other
+   than 1 at an unset or explicit level 2 is refused, naming both fixes
+   (`key_assurance_level = 1`, or remove the setting) — refuse rather than
+   fall back, the coordinator's decision on the #3349 review (S1). The
    setting's documentation, the example file, the wizard and setup's own
    output warn, without refusing, that the VTA's credentials and
    attestations carry an ML-DSA-44 + Ed25519 proof set which peers — the

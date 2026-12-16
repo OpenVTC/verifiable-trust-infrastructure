@@ -276,13 +276,19 @@ DIDComm > REST). Setup warns, and does not refuse:
 `key_assurance_level = 1` is the opt-out: one key (`#key-0`) signs and
 updates the log and `#key-1` agrees keys, the layout every SDK verifies.
 Level 1 is also what a file gets that leaves `key_assurance_level` out but
-sets something only level 1 has: an advanced mode (`did_document_file`,
-`did_log_file`, `signing_key_id`, `ka_key_id`), `portable = true`, or a
-`pre_rotation_count` other than 1 — so a file written before level 2 became
-the default sets up as it did. Setup says which level it minted. An explicit
-`key_assurance_level = 2` beside any of those is refused (a level-2 identity
-is not portable, commits exactly one successor update key, and takes its keys
-and document from the template).
+sets an advanced mode (`did_document_file`, `did_log_file`, `signing_key_id`,
+`ka_key_id`), which cannot be level 2; setup says which level it minted and
+which setting chose it. An explicit `key_assurance_level = 2` beside an
+advanced mode is refused (a level-2 identity takes its keys and document from
+the template).
+
+`portable = true` and a `pre_rotation_count` other than 1 belong to level 1
+too (a level-2 identity is not portable and commits exactly one successor
+update key), but they do not choose it: beside an unset or explicit level 2
+setup refuses the file and names both fixes — add `key_assurance_level = 1`
+to keep a portable or multi-successor single-key identity, or remove the
+setting to get level 2. A file written before level 2 became the default
+therefore has to say which it wants; it never changes level silently.
 
 ```toml
 [vta_did]
