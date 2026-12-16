@@ -1980,12 +1980,12 @@ mod tests {
                 let body = serde_json::json!({
                     "type": "https://trusttasks.org/spec/vta/attestation/config-report/0.1#response",
                     "payload": {
-                        "configDigestSha384": "AAAA",
+                        "configDigestSha384": "A".repeat(64),
                         "configView": "e30=",
-                        "nonce": "00",
+                        "nonce": "0".repeat(64),
                         "teeType": "nitro",
                         "evidence": "AAAA",
-                        "generatedAt": 0
+                        "generatedAt": "2026-12-16T17:01:52Z"
                     }
                 })
                 .to_string();
