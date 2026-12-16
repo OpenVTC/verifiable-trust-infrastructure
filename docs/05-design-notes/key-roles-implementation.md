@@ -1308,8 +1308,11 @@ in `retry_safety`.
   the session ended (it reconnects on the one socket with the new keys). No
   restart (`rotating_this_vtas_own_role_keys_switches_to_the_new_ids_in_process`).
   The document is read with no fallback (`self_keys::self_keys_strict`): a
-  switch that cannot read it retires every key held and leaves the switch
-  owed — not ready, retried with bounded backoff — rather than keep the
+  switch that cannot read it takes every key held out of use — withdrawn,
+  not retired, so a retry whose read lists the material under a new id
+  installs it; material a successful read proves unlisted is retired for good
+  (#3342 review, S1) — and leaves the switch owed — not ready, retried with
+  bounded backoff — rather than keep the
   conventional `#key-0`/`#key-1`, which after a raise are the retired keys
   (`an_unreadable_own_document_after_a_rotation_leaves_the_old_keys_refused_everywhere`).
   A crash between the publish and the switch recovers at boot, which reads

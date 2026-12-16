@@ -22,13 +22,21 @@
 //! (`self_keys::self_keys_strict`): after a raise the did:webvh convention
 //! (`#key-0`, `#key-1`) names the retired level-1 keys, so a document that
 //! cannot be read lists nothing, never those. A switch that fails takes out
-//! every key held that the document does not provably list (all of them when
-//! it cannot be read), ends the session, and leaves the switch **owed**
+//! every key held whose id the document does not list (all of them when it
+//! cannot be read), ends the session, and leaves the switch **owed**
 //! ([`switch_owed`]): `GET /readyz` answers `503` while it is
 //! (`routes::health`), a pending own rotation stays pending, and
 //! [`retry_owed_switch`] tries again with capped backoff, a bounded number of
-//! times, from the document as it then reads. A retry never brings back a
-//! retired key: `own_identity::switch_own_keys` refuses retired material.
+//! times, from the document as it then reads.
+//!
+//! What a failure takes out is **withdrawn**, not retired
+//! (`own_identity::withdraw_own_secrets`): refused at every door, but
+//! installed again by a later switch whose strict read lists the material —
+//! a raise lists the ML-KEM-1024 key, and `#key-0` under `previousKeys:
+//! keep`, under new ids (#3342 review, S1). Material is retired for good only
+//! once a successful strict read proves the document no longer lists it
+//! (`own_identity::retire_withdrawn_unlisted`), and retired material is never
+//! installed again (`own_identity::switch_own_keys` refuses it).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex};
@@ -200,12 +208,12 @@ pub async fn load_own_live_keys(
     )
     .await
     {
-        if own_identity::own_secret_retired(&secret) {
+        if own_identity::own_secret_retired_for_good(&secret) {
             tracing::warn!(
                 security_alert = true,
                 key_id = %secret.id,
-                "an ML-KEM-1024 key this VTA's own document lists was retired by a failed switch; \
-                 it is not loaded again before a restart"
+                "an ML-KEM-1024 key this VTA's own document lists was retired; it is not loaded \
+                 again before a restart"
             );
             continue;
         }
@@ -227,12 +235,13 @@ pub async fn load_own_live_keys(
 /// serves that document (R2.1).
 ///
 /// The document is read with no fallback (`self_keys::self_keys_strict`). On
-/// an error it fails closed: every key held that the document does not
-/// provably list is retired and leaves every holder — every key held, when
-/// the document cannot be read or lists no usable key, since after a raise
-/// the conventional ids are the retired level-1 keys (VTI-KEY-125) — the
-/// session ends, and the switch is owed until one succeeds
-/// ([`retry_owed_switch`]).
+/// an error it fails closed: every key held under an id the document does not
+/// list leaves every holder — every key held, when the document cannot be
+/// read, since after a raise the conventional ids are the retired level-1
+/// keys (VTI-KEY-125) — withdrawn, not retired
+/// (`own_identity::withdraw_own_secrets`); the session ends, and the switch
+/// is owed until one succeeds ([`retry_owed_switch`]). Material is retired
+/// for good only where a successful strict read proves it unlisted.
 pub async fn switch_to_own_document(
     vta_did: &str,
     stores: &OwnKeyStores<'_>,
@@ -251,11 +260,12 @@ pub async fn switch_to_own_document(
         match crate::self_keys::self_keys_strict(vta_did, stores.webvh_ks, stores.webs_ks).await {
             Ok(listed) => listed,
             Err(e) => {
-                take_out_unlisted(holders, &live, &BTreeSet::new()).await;
+                withdraw_unlisted(holders, &live, &BTreeSet::new()).await;
                 mark_owed(vta_did);
                 return Err(e);
             }
         };
+    let listed_material = listed_material(&listed, &ml_kem, stores.keys_ks).await;
     // Only the authentication and key-agreement ids are compared. ML-KEM-1024
     // ids are left out on purpose: no signer, session or sender id is named
     // by them, and a change to them alone — a key `keys/add` or
@@ -276,6 +286,9 @@ pub async fn switch_to_own_document(
         Ok(next) => match own_identity::switch_own_keys(holders, next).await {
             Ok(switched) => {
                 clear_owed(vta_did);
+                if let Some(material) = &listed_material {
+                    own_identity::retire_withdrawn_unlisted(vta_did, material);
+                }
                 return Ok(Some(switched));
             }
             Err(e) => e.to_string(),
@@ -287,16 +300,45 @@ pub async fn switch_to_own_document(
         .chain(&ml_kem)
         .flat_map(|k| own_identity::self_secret_ids(vta_did, k.fragment()))
         .collect();
-    take_out_unlisted(holders, &live, &still_listed).await;
+    withdraw_unlisted(holders, &live, &still_listed).await;
+    // The read succeeded: what it proves unlisted is retired for good, and
+    // what it lists under another id stays withdrawn for the retry.
+    if let Some(material) = &listed_material {
+        own_identity::retire_withdrawn_unlisted(vta_did, material);
+    }
     mark_owed(vta_did);
     Err(refused)
 }
 
-/// Retire every key held under an id not in `listed` and take it out of
-/// every holder, then make sure the session is ended: a caller that took
-/// replaced keys out asking no end, because this switch was to end it, is
-/// owed that end whatever was left to take out.
-async fn take_out_unlisted(
+/// Every public key multibase the strictly read document lists, from the
+/// records its methods name; `None` when a record cannot be read, so nothing
+/// is proved unlisted and nothing is retired on its strength.
+async fn listed_material(
+    listed: &crate::self_keys::SelfKeys,
+    ml_kem: &[crate::self_keys::SelfKey],
+    keys_ks: &KeyspaceHandle,
+) -> Option<BTreeSet<String>> {
+    let mut material = BTreeSet::new();
+    for key in [&listed.signing, &listed.authentication]
+        .into_iter()
+        .chain(listed.key_agreement.as_ref())
+        .chain(ml_kem)
+    {
+        let record: crate::keys::KeyRecord = keys_ks
+            .get(crate::keys::store_key(&key.record_id))
+            .await
+            .ok()
+            .flatten()?;
+        material.insert(record.public_key);
+    }
+    Some(material)
+}
+
+/// Withdraw every key held under an id not in `listed` from every holder
+/// (`own_identity::withdraw_own_secrets`: refused, not retired), and end the
+/// session: a caller that took replaced keys out asking no end, because this
+/// switch was to end it, is owed that end whatever was left to take out.
+async fn withdraw_unlisted(
     holders: &dyn OwnSecretHolders,
     live: &own_identity::LiveOwnKeys,
     listed: &BTreeSet<String>,
@@ -308,9 +350,50 @@ async fn take_out_unlisted(
         .filter(|id| !listed.contains(*id))
         .cloned()
         .collect();
-    if !own_identity::replace_own_secrets(holders, &unlisted, &[], true).await {
-        own_identity::end_own_sessions(holders).await;
+    own_identity::withdraw_own_secrets(holders, &unlisted).await;
+}
+
+/// A periodic check that the running VTA holds the keys its own document
+/// lists (`did_webvh::own_raise`'s pass): it switches only when a switch is
+/// owed or a successful strict read lists other authentication or
+/// key-agreement ids than the live ones. A read that fails while nothing is
+/// owed changes nothing — a transient error on a healthy VTA must not take
+/// its keys out (#3342 review, S1) — and is only logged.
+pub async fn switch_if_listed_ids_changed(
+    vta_did: &str,
+    stores: &OwnKeyStores<'_>,
+    holders: &dyn OwnSecretHolders,
+    channel: &str,
+) -> Result<Option<SwitchedOwnKeys>, String> {
+    if vta_did.starts_with("did:key:") {
+        return Ok(None);
     }
+    let Some(live) = holders.live_keys() else {
+        return Ok(None);
+    };
+    if !switch_owed(vta_did) {
+        let listed =
+            crate::self_keys::self_keys_strict(vta_did, stores.webvh_ks, stores.webs_ks).await;
+        let (listed, _) = match listed {
+            Ok(listed) => listed,
+            Err(e) => {
+                tracing::warn!(
+                    did = %vta_did,
+                    error = %e,
+                    "this VTA's own document could not be read for the periodic key check; \
+                     the keys held are kept"
+                );
+                return Ok(None);
+            }
+        };
+        let now = live.snapshot();
+        if now.signing.as_deref() == Some(listed.authentication.vm_id.as_str())
+            && now.key_agreement == listed.key_agreement.as_ref().map(|k| k.vm_id.clone())
+        {
+            return Ok(None);
+        }
+    }
+    switch_to_own_document(vta_did, stores, holders, channel).await
 }
 
 /// [`switch_to_own_document`] after the caller took the keys a published
@@ -341,9 +424,9 @@ pub async fn switch_after_replace(
             did = %vta_did,
             error = %e,
             "this VTA's own key ids changed and it could not switch to the new keys in \
-             process; every key its document does not list was retired and taken out of its \
-             live secrets, its session was ended, and it is not ready until a retry of the \
-             switch succeeds (or a restart loads the new keys)"
+             process; every key held under an id its document does not list was taken out of \
+             its live secrets and is refused, its session was ended, and it is not ready until \
+             a retry of the switch succeeds (or a restart loads the new keys)"
         ),
     }
     outcome

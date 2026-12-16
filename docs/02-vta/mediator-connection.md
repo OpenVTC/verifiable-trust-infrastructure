@@ -103,12 +103,15 @@ replaced keys leave every holder and their material is refused for good, and
 the session is ended. The connect that follows reads the new ids from one
 snapshot and reconnects on the one socket the DID is allowed, with the new keys
 — no restart. The switch reads the stored document with no fallback: where it
-cannot be read, or the new keys cannot be loaded, every key the document does
-not provably list (every key held, for a document that cannot be read) is
-retired and taken out, the session is ended, and the switch is owed. `/readyz`
-answers `503` while it is, and the VTA retries the switch from the document as
-it then reads (5 s doubling to 5 minutes, twelve retries; a retry never
-reinstalls a retired key). Meanwhile the connect refuses to start without a
+cannot be read, or the new keys cannot be loaded, every key held under an id
+the document does not list (every key held, for a document that cannot be
+read) is taken out of use, the session is ended, and the switch is owed. What
+is taken out is retired for good only where a successful read proves the
+document no longer lists its material; a key the document lists under a new id
+(a raise carries its ML-KEM-1024 key so) is installed by the retry. `/readyz`
+answers `503` while the switch is owed, and the VTA retries it from the
+document as it then reads (5 s doubling to 5 minutes, twelve retries; a retry
+never reinstalls a retired key). Meanwhile the connect refuses to start without a
 key (`own_identity::session_secrets`) and keeps retrying at the capped backoff,
 with a `security_alert` on every attempt, until a retry switches or a restart
 loads the keys. Frames
@@ -279,8 +282,12 @@ at every door — the session's included, and the connect — until the VTA has
 switched to the level-2 keys, in process, once the host serves the raise.
 While the raise is in flight the VTA does not connect and `/readyz` answers
 503. A raise whose publish the host did not confirm, or that a restart
-interrupted, is settled in the background from what a resolver reads, and the
-VTA connects with its level-2 keys once it is. Once raised, a VTA whose own
+interrupted, is settled in the background from the log the host serves
+publicly, and the VTA connects with its level-2 keys once it is. One the host
+will never take is withdrawn only by `vta key-roles plans discard`, once the
+VTA has recorded the host serving the pre-raise log; the VTA then connects
+with its level-1 keys again. The raise is published over HTTPS, so a host that
+offers only TSP or DIDComm cannot take it. Once raised, a VTA whose own
 document cannot be read refuses to start rather than fall back to `#key-0` and
 `#key-1`, which the raise retired. Send the raise over REST: one sent over
 DIDComm or TSP is answered on the session it ends.

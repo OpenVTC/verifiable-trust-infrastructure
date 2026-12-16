@@ -2328,6 +2328,11 @@ mod own_identity {
 
     /// Preview, hold, approve and apply `payload` at 1.3; the last answer.
     async fn raise_own(h: &H, payload: Value) -> (Value, Value) {
+        raise_own_with(h, payload, || {}).await
+    }
+
+    /// [`raise_own`], running `before_apply` just before the approved apply.
+    async fn raise_own_with(h: &H, payload: Value, before_apply: impl FnOnce()) -> (Value, Value) {
         let sa = Caller::super_admin();
         let b = h.call(&sa, UPGRADE_1_3, payload.clone()).await;
         let preview = b["payload"]["expects"][0]["hint"].clone();
@@ -2336,6 +2341,7 @@ mod own_identity {
         apply["previewId"] = preview["preview"]["previewId"].clone();
         let held = h.call(&sa, UPGRADE_1_3, apply.clone()).await;
         h.approve(&sa, &held).await;
+        before_apply();
         (preview, h.call(&sa, UPGRADE_1_3, apply).await)
     }
 
@@ -2611,6 +2617,173 @@ mod own_identity {
         );
     }
 
+    /// #3342 review, S1: a transient failure to read the document of a
+    /// healthy raised VTA changes nothing — the periodic pass compares ids
+    /// only after a successful read — so the VTA keeps signing and is ready.
+    #[tokio::test]
+    async fn a_transient_read_failure_keeps_a_raised_vta_serving() {
+        use crate::operations::key_custody::test_hooks;
+        let h = H::new().await;
+        let did = own_level_one(&h, true, None).await;
+        let (_, b) = raise_own(
+            &h,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+        )
+        .await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+        let signer = reply_signer(&h).await;
+        assert!(signer.starts_with(&did) && !signer.ends_with("#key-0"));
+
+        test_hooks::fail("own-document", &did);
+        own_raise::pass(&h.state, "test").await;
+        assert!(
+            !test_hooks::should_fail("own-document", &did),
+            "the pass read the document"
+        );
+        assert_eq!(reply_signer(&h).await, signer, "still signing");
+        assert!(!crate::operations::own_key_switch::switch_owed(&did));
+        assert!(!own::own_keys_refused(&did));
+    }
+
+    /// #3342 review, S1: the first switch after a raise fails (its document
+    /// cannot be read). What it takes out is withdrawn, not retired, so the
+    /// retry installs the ML-KEM-1024 key the raise carried under its new id
+    /// — and retires for good the level-1 material the document drops.
+    #[tokio::test]
+    async fn a_failed_first_switch_after_a_raise_recovers_with_the_carried_key() {
+        use crate::operations::key_custody::test_hooks;
+        let h = H::new().await;
+        store_pq_ka_template(&h).await;
+        let did = own_level_one(&h, false, Some("pq-ka")).await;
+        let shared = (**h.state.secrets_resolver.as_ref().unwrap()).clone();
+        let old_signing = shared
+            .get_secret(&format!("{did}#key-0"))
+            .await
+            .expect("the level-1 signing key is held");
+        let old_ml_kem = shared
+            .get_secret(&format!("{did}#key-2"))
+            .await
+            .expect("the ML-KEM-1024 key is held");
+
+        raise_own_with(
+            &h,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+            || test_hooks::fail("own-document", &did),
+        )
+        .await;
+        let doc = h.document(&did).await;
+        assert!(
+            !vta_key_roles::is_single_key_identity(&doc),
+            "raised: {doc}"
+        );
+        assert!(crate::operations::own_key_switch::switch_owed(&did));
+        assert!(!own::own_raise_in_flight(&did));
+        // Out of use, not retired: the document lists its material.
+        assert!(own::own_secret_retired(&old_ml_kem));
+        assert!(!own::own_secret_retired_for_good(&old_ml_kem));
+        assert!(own::own_material_withdrawn(&did));
+
+        // The retry, as `retry_owed_switch` runs it.
+        crate::operations::own_key_switch::switch_to_own_document(
+            &did,
+            &crate::server::own_key_stores(&h.state),
+            &h.state,
+            "test",
+        )
+        .await
+        .expect("the retry switches");
+        assert!(!crate::operations::own_key_switch::switch_owed(&did));
+        assert_eq!(reply_signer(&h).await, auth_id(&did, &doc));
+        let carried = doc["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|vm| vm["publicKeyMultibase"] == old_ml_kem.get_public_keymultibase().unwrap())
+            .map(|vm| auth_id(&did, &json!({ "authentication": [vm["id"]] })))
+            .expect("the ML-KEM-1024 key is carried");
+        let held = shared
+            .get_secret(&carried)
+            .await
+            .expect("the carried key is held under its new id");
+        assert!(!own::own_secret_retired(&held), "the carried key is in use");
+        // What the document drops is retired for good.
+        assert!(own::own_secret_retired_for_good(&old_signing));
+        assert!(!own::own_material_withdrawn(&did));
+        refused_everywhere(&h, &[format!("{did}#key-0"), format!("{did}#key-2")]).await;
+    }
+
+    /// #3342 review, the `keys/add` follow-up: a raised own identity takes no
+    /// key through `vta/dids/keys/add` but an ML-KEM-1024 one; the refusal
+    /// names the raise and rotation instead, and nothing is added.
+    #[tokio::test]
+    async fn keys_add_on_the_own_identity_is_refused_but_ml_kem() {
+        let h = H::new().await;
+        let did = own_level_one(&h, true, None).await;
+        let (_, b) = raise_own(
+            &h,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+        )
+        .await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+        let before = h.document(&did).await;
+        let sa = Caller::super_admin();
+        for (role, key_type) in [("operational", "ed25519"), ("messaging", "x25519")] {
+            let b = body(
+                &super::super::super::dids_keys_add::handle_keys_add(
+                    &h.state,
+                    &sa.auth,
+                    doc_with(
+                        &sa.auth.did,
+                        ADD,
+                        json!({ "did": did, "role": role, "keyType": key_type }),
+                    ),
+                )
+                .await,
+            );
+            assert!(
+                b.to_string().contains("vta/dids/upgrade/1.3"),
+                "{role}: {b}"
+            );
+        }
+        assert_eq!(h.document(&did).await, before, "nothing is added");
+        let b = body(
+            &super::super::super::dids_keys_add::handle_keys_add(
+                &h.state,
+                &sa.auth,
+                doc_with(
+                    &sa.auth.did,
+                    ADD,
+                    json!({ "did": did, "role": "messaging", "keyType": "mlkem1024" }),
+                ),
+            )
+            .await,
+        );
+        assert!(!b.to_string().contains("vta/dids/upgrade/1.3"), "{b}");
+    }
+
+    /// #3342 review, L2: an own raise is not started while an own rotation is
+    /// pending or a switch is owed.
+    #[tokio::test]
+    async fn an_own_raise_is_not_started_while_the_own_keys_settle() {
+        let h = H::new().await;
+        let did = own_level_one(&h, true, None).await;
+        let payload = json!({ "did": did, "toLevel": 2, "previousKeys": "retire" });
+        let sa = Caller::super_admin();
+        crate::operations::did_webvh::set_own_rotation_pending(&did, true);
+        let b = h.call(&sa, UPGRADE_1_3, payload.clone()).await;
+        crate::operations::did_webvh::set_own_rotation_pending(&did, false);
+        assert!(b.to_string().contains("still settling"), "{b}");
+        crate::operations::own_key_switch::mark_owed(&did);
+        let b = h.call(&sa, UPGRADE_1_3, payload.clone()).await;
+        crate::operations::own_key_switch::clear_owed(&did);
+        assert!(b.to_string().contains("still settling"), "{b}");
+        let b = h.call(&sa, UPGRADE_1_3, payload).await;
+        assert_eq!(
+            b["payload"]["expects"][0]["hint"]["outcome"], "preview",
+            "{b}"
+        );
+    }
+
     /// request against the document it serves.
     #[cfg(any(feature = "didcomm", feature = "tsp"))]
     mod hosted {
@@ -2667,7 +2840,8 @@ mod own_identity {
             (h, host, did, record.mnemonic)
         }
 
-        /// What a resolver reads of `did`: the head the stub host serves.
+        /// What a resolver reads of `did`'s log URL: the log the stub host
+        /// serves at that moment.
         fn resolve_from_host(
             did: &str,
             host: &std::sync::Arc<vta_test_support::StubWebvhHost>,
@@ -2675,13 +2849,7 @@ mod own_identity {
         ) {
             let host = host.clone();
             let slot = slot.to_string();
-            crate::operations::did_webvh::published_hook::set_with(did, move || {
-                let served = host.served_log(&slot)?;
-                let head: Value =
-                    serde_json::from_str(served.lines().rev().find(|l| !l.trim().is_empty())?)
-                        .ok()?;
-                Some(head["state"].clone())
-            });
+            own_raise::public_log_hook::set_with(did, move || Ok(host.served_log(&slot)));
         }
 
         async fn retire_marks(h: &H) -> usize {
@@ -2787,6 +2955,115 @@ mod own_identity {
             let head = read_head(&h.state.webvh_ks, &did).await.unwrap().unwrap();
             assert_eq!(host.served_log(&slot).unwrap().trim(), head.log.trim());
             assert_eq!(reply_signer(&h).await, auth_id(&did, &head.document));
+        }
+
+        /// #3342 review, S2: a raise the host will not take is withdrawn by
+        /// `vta key-roles plans discard` only on a recorded read of the host
+        /// serving exactly the pre-raise log; then the level-1 keys are in
+        /// force again (after a boot, once a read shows the base). If the
+        /// raise lands after all, it is adopted through the switch, which
+        /// retires the level-1 keys.
+        #[tokio::test]
+        async fn a_withdrawn_own_raise_lifts_its_marks_on_evidence_and_is_adopted_if_it_lands() {
+            use crate::operations::did_webvh::key_role_reconcile::{
+                DISCARD_QUIESCENCE_SECS, DiscardRefusal, DiscardStores, Discarded, discard,
+            };
+            use crate::operations::dids::plans::PlanStore;
+            let (h, host, did, slot) = hosted().await;
+            let base = read_head(&h.state.webvh_ks, &did).await.unwrap().unwrap();
+            host.fail_next_publishes(1000);
+            let (preview, b) = raise_own(
+                &h,
+                json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+            )
+            .await;
+            assert!(b.to_string().contains("did not confirm"), "{b}");
+            let preview_id = preview["preview"]["previewId"]
+                .as_str()
+                .unwrap()
+                .to_string();
+            let stores = DiscardStores {
+                plans_ks: &h.state.dids_plans_ks,
+                webvh_ks: &h.state.webvh_ks,
+                keys_ks: &h.state.keys_ks,
+                audit: &h.state.audit_sink,
+            };
+            let later = chrono::Utc::now().timestamp() + 100_000;
+
+            // No read of the host yet: refused, the marks kept.
+            let refused = discard(&stores, &preview_id, "test", "test", later, false).await;
+            assert!(refused.is_err(), "{refused:?}");
+            assert!(retire_marks(&h).await > 0);
+
+            // A pass reads the host serving the base and records it.
+            resolve_from_host(&did, &host, &slot);
+            own_raise::pass(&h.state, "test").await;
+            assert!(own::own_raise_in_flight(&did));
+            let plans = PlanStore::new(&h.state.dids_plans_ks);
+            let mut obs = plans.observation(&preview_id).await.unwrap();
+            assert_eq!(
+                obs.host_version_id.as_deref(),
+                Some(base.version_id.as_str())
+            );
+            // The read long after the last attempt (the quiescence, compressed).
+            obs.last_publish_at = obs.host_read_at.map(|t| t - DISCARD_QUIESCENCE_SECS - 1);
+            plans.observe(&preview_id, &obs).await.unwrap();
+
+            // A read of anything else is not the evidence.
+            let mut other = obs.clone();
+            other.host_version_id = Some("2-elsewhere".into());
+            plans.observe(&preview_id, &other).await.unwrap();
+            assert!(matches!(
+                discard(&stores, &preview_id, "test", "test", later, false).await,
+                Err(
+                    crate::operations::did_webvh::key_role_reconcile::DiscardError::Refused(
+                        DiscardRefusal::OwnRaiseServed(_)
+                    )
+                )
+            ));
+            assert!(retire_marks(&h).await > 0, "the marks are kept");
+            plans.observe(&preview_id, &obs).await.unwrap();
+
+            let out = discard(&stores, &preview_id, "test", "test", later, false)
+                .await
+                .expect("withdrawn on the evidence");
+            assert!(matches!(out, Discarded::OwnRaiseWithdrawn(_)), "{out:?}");
+            assert_eq!(retire_marks(&h).await, 0, "the level-1 marks are lifted");
+
+            // A boot holds the keys refused until a read shows the base.
+            own::end_own_raise(&did);
+            own_raise::held_at_boot(&h.state.dids_plans_ks, &h.state.webvh_ks, &did).await;
+            assert!(own::own_raise_in_flight(&did));
+            own_raise::pass(&h.state, "test").await;
+            assert!(!own::own_raise_in_flight(&did));
+            assert_eq!(reply_signer(&h).await, format!("{did}#key-0"));
+
+            // The raise lands after all: adopted, and switched in.
+            let quarantined = plans.get_quarantined(&preview_id).await.unwrap().unwrap();
+            let entry: crate::operations::did_webvh::key_role_append::PreparedEntry =
+                serde_json::from_value(quarantined.prepared.unwrap()).unwrap();
+            let mut full = base.log.clone();
+            if !full.ends_with('\n') {
+                full.push('\n');
+            }
+            full.push_str(&entry.log_entry);
+            full.push('\n');
+            host.serve_log_late(&slot, &full);
+            own_raise::pass(&h.state, "test").await;
+            assert!(!own::own_raise_in_flight(&did));
+            let head = read_head(&h.state.webvh_ks, &did).await.unwrap().unwrap();
+            assert_eq!(head.version_id, entry.version_id);
+            assert_eq!(reply_signer(&h).await, auth_id(&did, &head.document));
+            for f in ["#key-0", "#key-1", "#sealed-transfer-0"] {
+                let id = format!("{did}{f}");
+                assert!(
+                    record(&h, &id)
+                        .await
+                        .is_none_or(|r| r.status != KeyStatus::Active),
+                    "{id} is in force"
+                );
+            }
+            refused_everywhere(&h, &[format!("{did}#key-0"), format!("{did}#key-1")]).await;
         }
     }
 

@@ -91,6 +91,13 @@ pub(crate) const OWN_IDENTITY_UPGRADE_REFUSAL: &str = "the VTA's own identity is
      raised document: send the same request as \
      https://trusttasks.org/spec/vta/dids/upgrade/1.3 (VTI-KEY-147)";
 
+/// What a refusal to start raising the VTA's own identity while another
+/// change of its keys is settling says (#3342 review, L2).
+pub(crate) const OWN_IDENTITY_KEYS_SETTLING: &str = "the VTA's own keys are still settling — a \
+     rotation of its own DID is pending, or its switch to the keys its document lists is owed \
+     — and its identity is not raised over that: wait until GET /readyz answers 200, then \
+     preview the raise again (VTI-KEY-147, VTI-KEY-125)";
+
 /// The built-in template whose key roles the VTA's own identity is raised to
 /// (VTI-KEY-196): the layout a new VTA is created with.
 pub(crate) const OWN_IDENTITY_TEMPLATE: &str = "vta-key-roles";
@@ -476,6 +483,20 @@ async fn upgrade(
     if own && request.type_uri != vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3 {
         return Err(KeyRoleUpgradeError::App(AppError::Conflict(
             OWN_IDENTITY_UPGRADE_REFUSAL.into(),
+        )));
+    }
+    // Never started over another change of the own keys still settling: an
+    // own rotation's completion would promote successors the raised document
+    // does not list, and an owed switch has not yet installed what the
+    // document lists (#3342 review, L2). A raise already in flight is resumed.
+    if own
+        && let Some(vta_did) = deps.config.vta_did.as_deref()
+        && !crate::operations::own_identity::own_raise_in_flight(vta_did)
+        && (super::update::own_rotation_pending(vta_did)
+            || crate::operations::own_key_switch::switch_owed(vta_did))
+    {
+        return Err(KeyRoleUpgradeError::App(AppError::Conflict(
+            OWN_IDENTITY_KEYS_SETTLING.into(),
         )));
     }
     let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {

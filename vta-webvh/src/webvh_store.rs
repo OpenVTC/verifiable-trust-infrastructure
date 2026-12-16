@@ -249,6 +249,14 @@ pub async fn own_raised(ks: &KeyspaceHandle, did: &str) -> Result<bool, AppError
     Ok(ks.get_raw(own_raised_key(did)).await?.is_some())
 }
 
+/// The plan [`mark_own_raised`] last recorded as raising `did`, if any.
+pub async fn own_raise_plan(ks: &KeyspaceHandle, did: &str) -> Result<Option<String>, AppError> {
+    Ok(ks
+        .get_raw(own_raised_key(did))
+        .await?
+        .map(|raw| String::from_utf8_lossy(&raw).into_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

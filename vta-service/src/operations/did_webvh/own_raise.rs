@@ -34,8 +34,11 @@
 //!    document lists and retires the level-1 material for good
 //!    (`own_key_switch::switch_to_own_document`, forced: [`switch_in`]). Only
 //!    then is the raise out of flight. A switch that fails leaves the switch
-//!    owed, with every key the document does not list retired, and its retry
-//!    owner (`retry_owed_switch`) installs the level-2 keys.
+//!    owed, with every key held under an id the document does not list taken
+//!    out — retired where the strict read proves its material unlisted,
+//!    withdrawn where the document lists it under a new id (the carried
+//!    ML-KEM-1024 key) — and its retry owner (`retry_owed_switch`) installs
+//!    the level-2 keys.
 //!
 //! # A raise the request did not see through
 //!
@@ -43,22 +46,37 @@
 //! commit, or a commit whose switch never ran: the raise stays in flight (a
 //! boot finding one held enters it again, [`held_at_boot`]) and
 //! [`spawn`]'s supervisor settles it — at once, then every
-//! [`PASS_EVERY`] — by what a resolver reads of the identity, never by the
-//! host's word for its head: the host answers `did/info` only to a request
-//! signed with a key its served document lists, which the level-1 key no
-//! longer is once the raise lands, and the level-2 key is not loaded until the
-//! switch. Served, the raise is completed and switched. Still the base, the
-//! held entry is published again (the same entry, never a second one). A
-//! held own raise is never withdrawn automatically: a publish the host did not
-//! acknowledge may land at any time (R1.1), and a withdrawn raise the host
-//! later serves would leave the VTA signing with keys its document does not
-//! list. Until it is served the VTA's keys stay refused and `/readyz`
-//! answers `503`; the operator escape (`vta key-roles plans discard`) is the
-//! way out of one the host will never take.
+//! [`PASS_EVERY`] — by the log the host serves publicly at the URL the DID
+//! names, read unsigned as a resolver reads it, never by the host's word for
+//! its head: the host answers `did/info` only to a request signed with a key
+//! its served document lists, which the level-1 key no longer is once the
+//! raise lands, and the level-2 key is not loaded until the switch (the
+//! apply's own read-back is the same unsigned read, #3342 review L1). Served,
+//! the raise is completed and switched. Still the base, each read is recorded
+//! beside the plan (the evidence a withdrawal needs) and the held entry is
+//! published again — the same entry, never a second one — with capped
+//! backoff, stopping on a declared refusal or after
+//! [`REPUBLISH_MAX_FAILURES`], with a `security_alert` naming the way out.
+//! A self-published raise held at a boot is committed and switched without
+//! knowing whether its operator published it: the VTA may then sign with keys
+//! its served document does not list yet, but never with a level-1 key.
 //!
-//! The generic reconciler leaves a held own raise alone
-//! (`key_role_reconcile::reconcile_stalled`): it would commit without the
-//! switch.
+//! A held own raise is never withdrawn automatically: a publish the host did
+//! not acknowledge may land at any time (R1.1). Until it is served the VTA's
+//! keys stay refused and `/readyz` answers `503`. The way out of one the host
+//! will never take is the operator's: `vta key-roles plans discard`, which
+//! for an own raise requires a recorded read of the host serving exactly the
+//! pre-raise log, [`DISCARD_QUIESCENCE_SECS`](super::key_role_reconcile::DISCARD_QUIESCENCE_SECS)
+//! after the last publish attempt, and only then lifts the level-1 records'
+//! retirement marks (#3342 review S2, after #3337's L-F rule). A withdrawn
+//! raise stays quarantined with its keys: a boot holds the keys refused until
+//! a read shows the base, and a raise that lands after all is taken back into
+//! flight, adopted and switched in, which retires the level-1 keys
+//! ([`settle_withdrawn`]).
+//!
+//! The generic reconciler leaves a held or withdrawn own raise alone
+//! (`key_role_reconcile::reconcile_stalled`, `settle_quarantined`): it would
+//! commit without the switch.
 
 use std::time::Duration;
 
@@ -140,8 +158,30 @@ async fn held_raise(
     Ok(None)
 }
 
+/// The withdrawn (quarantined) raise of this VTA's own identity that holds a
+/// signed entry, if any.
+async fn withdrawn_raise(
+    plans_ks: &KeyspaceHandle,
+    webvh_ks: &KeyspaceHandle,
+    vta_did: &str,
+) -> Result<Option<Plan>, AppError> {
+    for plan in PlanStore::new(plans_ks).quarantined().await? {
+        if plan.prepared.is_none() || !crate::operations::dids::role_keys::is_raise_plan(&plan) {
+            continue;
+        }
+        let PlanSubject::Identity { did } = &plan.subject else {
+            continue;
+        };
+        if is_own_log(webvh_ks, vta_did, did).await {
+            return Ok(Some(plan));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether `plan` raises this VTA's own identity and holds a signed entry:
-/// the reconciler leaves it to [`settle`].
+/// the reconciler leaves it to [`settle`] (held) or [`settle_withdrawn`]
+/// (quarantined).
 pub(crate) async fn is_held_own_raise(deps: &AppendDeps<'_>, plan: &Plan) -> bool {
     let Some(vta_did) = deps.config.vta_did.as_deref() else {
         return false;
@@ -156,9 +196,32 @@ pub(crate) async fn is_held_own_raise(deps: &AppendDeps<'_>, plan: &Plan) -> boo
 
 /// At boot, before the VTA loads its own keys: a raise of its own identity
 /// that holds a signed entry is in flight again — its keys refused at every
-/// door until the supervisor settles it. A plan store that cannot be read is
-/// taken as holding one (fail closed).
+/// door until the supervisor settles it — and so is a withdrawn one, until a
+/// read of the host's public log shows the base ([`settle_withdrawn`]). A
+/// plan store that cannot be read is taken as holding one (fail closed).
 pub async fn held_at_boot(plans_ks: &KeyspaceHandle, webvh_ks: &KeyspaceHandle, vta_did: &str) {
+    match withdrawn_raise(plans_ks, webvh_ks, vta_did).await {
+        Ok(None) => {}
+        Ok(Some(plan)) => {
+            warn!(
+                did = %vta_did,
+                preview_id = %plan.preview_id,
+                "a raise of this VTA's own identity was withdrawn; its keys are refused until a \
+                 read of the host shows it serves the pre-raise log"
+            );
+            own_identity::begin_own_raise(vta_did);
+        }
+        Err(e) => {
+            error!(
+                security_alert = true,
+                did = %vta_did,
+                error = %e,
+                "whether a raise of this VTA's own identity was withdrawn cannot be read; its \
+                 keys are refused until it is settled"
+            );
+            own_identity::begin_own_raise(vta_did);
+        }
+    }
     match held_raise(plans_ks, webvh_ks, vta_did).await {
         Ok(None) => {}
         Ok(Some(plan)) => {
@@ -228,6 +291,7 @@ pub(crate) async fn as_own_ask<F: std::future::Future>(vta_did: Option<&str>, as
 
 /// What [`settle`] came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Settled {
     /// No raise of the VTA's own identity holds a signed entry.
     NothingHeld,
@@ -237,26 +301,203 @@ pub enum Settled {
     Waiting(String),
 }
 
-/// Whether `served` lists every verification method of the document the
-/// raise publishes, with its key: the host serves the raise.
-fn serves_raise(served: &Value, raised: &Value) -> bool {
-    let keys = |doc: &Value| -> Vec<String> {
-        doc.get("verificationMethod")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|vm| vm.get("publicKeyMultibase").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect()
+/// What the identity's host serves publicly, against a raise: read from the
+/// log at the URL the DID names, unsigned, as a resolver reads it — never the
+/// host's word for its head, and never a request signed with a level-1 key
+/// the served document may no longer list (#3342 review, L1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HostLog {
+    /// Exactly the base log with the raise's entry after it.
+    ServesEntry,
+    /// Exactly the base log: the raise is not served.
+    ServesBase,
+    /// Something else: neither the base nor the raise.
+    ServesOther(String),
+    /// Nothing could be read.
+    Unread(String),
+}
+
+fn log_lines(log: &str) -> Vec<&str> {
+    log.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+/// Classify `served` against the base log and the base log with the entry
+/// (`full_log`): whole lines compared, so the entry's version id and its
+/// signed bytes both count. Pure.
+fn classify(served: Option<&str>, base_log: &str, full_log: &str) -> HostLog {
+    let Some(served) = served else {
+        return HostLog::Unread("nothing is served at the identity's log URL".into());
     };
-    let want = keys(raised);
-    let have = keys(served);
-    !want.is_empty() && want.iter().all(|k| have.contains(k))
+    let served = log_lines(served);
+    if served == log_lines(full_log) {
+        HostLog::ServesEntry
+    } else if served == log_lines(base_log) {
+        HostLog::ServesBase
+    } else {
+        HostLog::ServesOther(format!("a log of {} entries", served.len()))
+    }
+}
+
+/// Where the log of `did` (a did:webvh log DID) is served: the URL a
+/// resolver fetches.
+fn log_url(did: &str) -> Result<String, String> {
+    didwebvh_rs::url::WebVHURL::parse_did_url(did)
+        .and_then(|u| u.get_http_url(None))
+        .map(|u| u.to_string())
+        .map_err(|e| format!("{did} names no log URL: {e}"))
+}
+
+/// The log `did` serves publicly, read as a resolver reads it, unsigned.
+#[cfg(not(test))]
+async fn public_log(did: &str) -> Result<Option<String>, String> {
+    let url = log_url(did)?;
+    crate::webvh_host::fetch_public_log(&url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The log `did` serves publicly; in tests, what [`public_log_hook`] answers
+/// (nothing, when no answer is set).
+#[cfg(test)]
+async fn public_log(did: &str) -> Result<Option<String>, String> {
+    let _ = log_url(did);
+    public_log_hook::get(did).unwrap_or_else(|| Err("no public log is set in this test".into()))
+}
+
+/// What a test's host serves publicly for a DID.
+#[cfg(test)]
+pub(crate) mod public_log_hook {
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    type Source = Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
+
+    static LOGS: LazyLock<Mutex<HashMap<String, Source>>> = LazyLock::new(Default::default);
+
+    /// Answer whatever `source` returns when asked, e.g. the log a stub host
+    /// serves at that moment.
+    pub(crate) fn set_with(
+        did: &str,
+        source: impl Fn() -> Result<Option<String>, String> + Send + Sync + 'static,
+    ) {
+        LOGS.lock()
+            .unwrap()
+            .insert(did.to_string(), Arc::new(source));
+    }
+
+    pub(super) fn get(did: &str) -> Option<Result<Option<String>, String>> {
+        let source = LOGS.lock().unwrap().get(did).cloned()?;
+        Some(source())
+    }
+}
+
+async fn read_host_log(did: &str, base_log: &str, full_log: &str) -> HostLog {
+    match public_log(did).await {
+        Ok(served) => classify(served.as_deref(), base_log, full_log),
+        Err(e) => HostLog::Unread(e),
+    }
+}
+
+/// Whether the host serves `full_log` — the base log with the raise's entry —
+/// read from its public log, unsigned: the apply's read-back of a publish
+/// whose reply it did not get (#3342 review, L1).
+pub(super) async fn host_serves_log(did: &str, base_log: &str, full_log: &str) -> bool {
+    read_host_log(did, base_log, full_log).await == HostLog::ServesEntry
+}
+
+/// Record a read of the host, or forget the last one: the evidence a withdrawal
+/// of the raise needs (`key_role_reconcile::own_raise_withdrawable`) is a read
+/// of the host serving the base log, and a later read that shows anything
+/// else, or nothing, takes it away.
+async fn note_host_read(
+    plans: &PlanStore<'_>,
+    preview_id: &str,
+    served_base: Option<&str>,
+) -> Result<(), AppError> {
+    let mut obs = plans.observation(preview_id).await?;
+    match served_base {
+        Some(version) => {
+            obs.host_version_id = Some(version.to_string());
+            obs.host_read_at = Some(Utc::now().timestamp());
+        }
+        None => {
+            obs.host_version_id = None;
+            obs.host_read_at = None;
+        }
+    }
+    plans.observe(preview_id, &obs).await
+}
+
+/// The first wait before publishing a held raise again, in seconds; doubled
+/// after each failure up to [`REPUBLISH_CAP_SECS`].
+const REPUBLISH_FIRST_SECS: i64 = 30;
+/// The longest wait between republishes.
+const REPUBLISH_CAP_SECS: i64 = 1800;
+/// Failed republishes after which the supervisor stops publishing the held
+/// raise and tells the operator to discard it (#3342 review, L3).
+const REPUBLISH_MAX_FAILURES: u32 = 12;
+
+/// The supervisor's republishing of one held raise. Process state: a restart
+/// tries again from the first wait.
+#[derive(Debug, Clone, Copy, Default)]
+struct Republish {
+    failures: u32,
+    next_at: i64,
+    stopped: bool,
+}
+
+static REPUBLISH: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, Republish>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn republish_state(preview_id: &str) -> Republish {
+    REPUBLISH
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(preview_id)
+        .copied()
+        .unwrap_or_default()
+}
+
+fn set_republish_state(preview_id: &str, state: Option<Republish>) {
+    let mut map = REPUBLISH.lock().unwrap_or_else(|p| p.into_inner());
+    match state {
+        Some(s) => map.insert(preview_id.to_string(), s),
+        None => map.remove(preview_id),
+    };
+}
+
+/// Whether the host declared it refuses the publish (a request it answered
+/// and will refuse again), as opposed to failing to answer.
+fn declared_refusal(e: &AppError) -> bool {
+    matches!(
+        e,
+        AppError::Validation(_)
+            | AppError::Forbidden(_)
+            | AppError::Conflict(_)
+            | AppError::NotFound(_)
+    )
+}
+
+/// The operator's way out of a raise the host will not take.
+fn discard_hint(preview_id: &str) -> String {
+    format!(
+        "stop the VTA and run `vta key-roles plans discard {preview_id}` once this VTA has read \
+         the host serving the pre-raise log for {} seconds after the last publish attempt: the \
+         level-1 keys come back into force only on that evidence",
+        super::key_role_reconcile::DISCARD_QUIESCENCE_SECS
+    )
 }
 
 /// Settle the held raise of this VTA's own identity, if there is one: commit
-/// it once a resolver reads it served, publish the same entry again while the
-/// base is served. Never withdraws it (module docs).
+/// it once the host's public log serves it, record each read of the host
+/// serving the base (the evidence a withdrawal needs), and publish the same
+/// entry again while the base is served — with capped backoff, stopping on a
+/// declared refusal or after [`REPUBLISH_MAX_FAILURES`]. Never withdraws it
+/// (module docs).
 pub async fn settle(deps: &AppendDeps<'_>) -> Result<Settled, AppError> {
     let Some(vta_did) = deps.config.vta_did.clone() else {
         return Ok(Settled::NothingHeld);
@@ -290,6 +531,7 @@ pub async fn settle(deps: &AppendDeps<'_>) -> Result<Settled, AppError> {
         // Committed before the process stopped: finish the local half.
         let log = head.log.clone();
         super::key_role_reconcile::complete(deps, &plans, claimed, &head, &entry, &log).await?;
+        set_republish_state(&plan.preview_id, None);
         return Ok(completed(entry.version_id));
     }
     if head.version_id != entry.base_version_id {
@@ -308,28 +550,62 @@ pub async fn settle(deps: &AppendDeps<'_>) -> Result<Settled, AppError> {
     }
     let full_log = format!("{}{}\n", with_newline(&head.log), entry.log_entry);
     if head.record.server_id == "serverless" {
-        // Nothing left the VTA but in the reply to the request: commit it.
+        // Nothing left the VTA but in the reply to the request, and nothing
+        // tells this VTA whether its operator published that reply: it is
+        // committed and switched, and the VTA may sign with keys its served
+        // document does not list until the operator publishes the entry. The
+        // level-1 keys are retired either way.
         super::key_role_reconcile::complete(deps, &plans, claimed, &head, &entry, &full_log)
             .await?;
         return Ok(completed(entry.version_id));
     }
-    let raised = plan.preview.get("document").cloned().unwrap_or(Value::Null);
-    match super::published_own_document(deps.did_resolver, &head.record.did).await {
-        Ok(served) if serves_raise(&served, &raised) => {
+    match read_host_log(&head.record.did, &head.log, &full_log).await {
+        HostLog::ServesEntry => {
             super::key_role_reconcile::complete(deps, &plans, claimed, &head, &entry, &full_log)
                 .await?;
+            set_republish_state(&plan.preview_id, None);
             return Ok(completed(entry.version_id));
         }
-        Ok(_) => {}
-        Err(e) => {
+        HostLog::ServesBase => {
+            note_host_read(&plans, &plan.preview_id, Some(&head.version_id)).await?;
+        }
+        HostLog::ServesOther(what) => {
+            note_host_read(&plans, &plan.preview_id, None).await?;
+            error!(
+                security_alert = true,
+                did = %did,
+                served = %what,
+                "the host serves neither the base nor the raise of this VTA's own identity; its \
+                 keys stay refused until an operator settles it"
+            );
             return Ok(Settled::Waiting(format!(
-                "{} does not resolve: {e}",
+                "the host serves {what}, neither the base nor the raise"
+            )));
+        }
+        HostLog::Unread(e) => {
+            note_host_read(&plans, &plan.preview_id, None).await?;
+            return Ok(Settled::Waiting(format!(
+                "the host's log of {} could not be read: {e}",
                 head.record.did
             )));
         }
     }
     // The base is served: the same entry again, signed by the level-1 key the
-    // served document still lists.
+    // served document still lists — when due.
+    let now = Utc::now().timestamp();
+    let mut republish = republish_state(&plan.preview_id);
+    if republish.stopped {
+        return Ok(Settled::Waiting(format!(
+            "the raise is no longer published again; {}",
+            discard_hint(&plan.preview_id)
+        )));
+    }
+    if now < republish.next_at {
+        return Ok(Settled::Waiting(format!(
+            "the raise is published again in {}s",
+            republish.next_at - now
+        )));
+    }
     plans
         .record_publish_attempt(&plan.preview_id, Utc::now().timestamp())
         .await?;
@@ -337,19 +613,56 @@ pub async fn settle(deps: &AppendDeps<'_>) -> Result<Settled, AppError> {
         Ok(()) => {
             super::key_role_reconcile::complete(deps, &plans, claimed, &head, &entry, &full_log)
                 .await?;
+            set_republish_state(&plan.preview_id, None);
             Ok(completed(entry.version_id))
         }
-        Err(e) => Ok(Settled::Waiting(format!(
-            "the hosting service did not take the raise: {e}"
-        ))),
+        Err(e) if declared_refusal(&e) => {
+            republish.stopped = true;
+            set_republish_state(&plan.preview_id, Some(republish));
+            error!(
+                security_alert = true,
+                did = %did,
+                preview_id = %plan.preview_id,
+                error = %e,
+                "the host refused the raise of this VTA's own identity; it is not published \
+                 again, and the VTA's keys stay refused: {}",
+                discard_hint(&plan.preview_id)
+            );
+            Ok(Settled::Waiting(format!("the host refused the raise: {e}")))
+        }
+        Err(e) => {
+            republish.failures = republish.failures.saturating_add(1);
+            let wait = REPUBLISH_FIRST_SECS
+                .saturating_mul(1i64 << republish.failures.saturating_sub(1).min(16))
+                .min(REPUBLISH_CAP_SECS);
+            republish.next_at = now.saturating_add(wait);
+            if republish.failures >= REPUBLISH_MAX_FAILURES {
+                republish.stopped = true;
+                error!(
+                    security_alert = true,
+                    did = %did,
+                    preview_id = %plan.preview_id,
+                    error = %e,
+                    failures = republish.failures,
+                    "the raise of this VTA's own identity could not be published again and is \
+                     no longer retried; the VTA's keys stay refused: {}",
+                    discard_hint(&plan.preview_id)
+                );
+            }
+            set_republish_state(&plan.preview_id, Some(republish));
+            Ok(Settled::Waiting(format!(
+                "the hosting service did not take the raise: {e}"
+            )))
+        }
     }
 }
 
 /// Switch the running VTA to the keys its stored document lists, forced (the
 /// level-1 material is retired even where an id would read the same), and
 /// take the raise out of flight. Run only once the raise is committed: the
-/// stored document then lists the level-2 keys, so a switch that fails still
-/// retires every level-1 key and leaves the switch owed to its retry owner.
+/// stored document then lists the level-2 keys, so a switch that fails
+/// leaves the switch owed to its retry owner, with every key the document
+/// does not list taken out (and retired, where the read proves it unlisted).
 pub async fn switch_in(state: &crate::server::AppState, vta_did: &str, channel: &str) {
     crate::operations::own_key_switch::mark_owed(vta_did);
     match crate::operations::own_key_switch::switch_to_own_document(
@@ -369,7 +682,7 @@ pub async fn switch_in(state: &crate::server::AppState, vta_did: &str, channel: 
             did = %vta_did,
             error = %e,
             "this VTA's own identity was raised and it could not switch to the level-2 keys; \
-             the level-1 keys are retired, and it is not ready until a retry of the switch \
+             the level-1 keys are out of use, and it is not ready until a retry of the switch \
              succeeds"
         ),
     }
@@ -377,19 +690,138 @@ pub async fn switch_in(state: &crate::server::AppState, vta_did: &str, channel: 
     state.collection.kick();
 }
 
-/// One pass: settle a raise in flight and switch once it is committed; and,
-/// once the identity is raised, switch to whatever its stored document lists
-/// (a no-op while the ids are those held).
-pub async fn pass(state: &crate::server::AppState, channel: &str) {
-    let Some(resolver) = state.did_resolver.as_ref() else {
-        return;
+/// A withdrawn raise of this VTA's own identity (`vta key-roles plans
+/// discard`, quarantined with its keys), judged by the host's public log: a
+/// raise that landed late is taken back into flight, adopted and switched in
+/// (`switch_in` retires the level-1 keys); one whose host serves the base
+/// takes a boot's raise out of flight. `true` when it switched.
+async fn settle_withdrawn(
+    state: &crate::server::AppState,
+    deps: &AppendDeps<'_>,
+    vta_did: &str,
+    plan: &Plan,
+    channel: &str,
+) -> bool {
+    let PlanSubject::Identity { did } = &plan.subject else {
+        return false;
     };
+    let Some(entry) = plan
+        .prepared
+        .clone()
+        .and_then(|p| serde_json::from_value::<PreparedEntry>(p).ok())
+    else {
+        return false;
+    };
+    let Ok(Some(head)) = read_head(deps.webvh_ks, did).await else {
+        return false;
+    };
+    let in_flight = own_identity::own_raise_in_flight(vta_did);
+    let landed = if head.version_id == entry.version_id {
+        true
+    } else if head.version_id != entry.base_version_id || head.record.server_id == "serverless" {
+        // Moved on (the generic reconciler supersedes it), or nothing to land.
+        false
+    } else {
+        let full_log = format!("{}{}\n", with_newline(&head.log), entry.log_entry);
+        match read_host_log(&head.record.did, &head.log, &full_log).await {
+            HostLog::ServesEntry => true,
+            HostLog::ServesBase => false,
+            other => {
+                if in_flight {
+                    warn!(did = %vta_did, host = ?other, "this VTA's withdrawn raise cannot be judged yet; its keys stay refused");
+                }
+                return false;
+            }
+        }
+    };
+    if !landed {
+        if in_flight {
+            // A boot held it in flight until it was known not to land: the
+            // host serves the base, the identity moved on, or nothing was
+            // published. The keys the stored document lists are used again.
+            release_withdrawn(state, vta_did, channel).await;
+        }
+        return false;
+    }
+    error!(
+        security_alert = true,
+        did = %vta_did,
+        preview_id = %plan.preview_id,
+        "a withdrawn raise of this VTA's own identity is served after all; its keys are taken \
+         out of use, and it is adopted and switched in"
+    );
+    own_identity::begin_own_raise(vta_did);
+    own_identity::end_own_sessions(state).await;
+    match super::key_role_reconcile::unquarantine_own_raise(deps, plan).await {
+        Ok(true) => {}
+        other => {
+            warn!(did = %vta_did, outcome = ?other, "a withdrawn raise of this VTA's own identity, served after all, could not be taken back; its keys stay refused");
+            return false;
+        }
+    }
+    // Held again and in flight: settled as any held raise is, now and on
+    // every pass until it is.
+    match settle(deps).await {
+        Ok(Settled::Completed { .. }) => {
+            switch_in(state, vta_did, channel).await;
+            true
+        }
+        other => {
+            warn!(did = %vta_did, outcome = ?other, "a withdrawn raise of this VTA's own identity, served after all, is not committed yet; its keys stay refused");
+            false
+        }
+    }
+}
+
+/// Take a boot's withdrawn raise out of flight and load the keys the stored
+/// document lists (forced: the boot loaded none while it was in flight).
+async fn release_withdrawn(state: &crate::server::AppState, vta_did: &str, channel: &str) {
+    own_identity::end_own_raise(vta_did);
+    crate::operations::own_key_switch::mark_owed(vta_did);
+    if let Err(e) = crate::operations::own_key_switch::switch_to_own_document(
+        vta_did,
+        &crate::server::own_key_stores(state),
+        state,
+        channel,
+    )
+    .await
+    {
+        error!(security_alert = true, did = %vta_did, error = %e, "this VTA could not load the keys its document lists after its withdrawn raise was settled");
+    } else {
+        info!(did = %vta_did, "this VTA's withdrawn raise is not served; it uses the keys its document lists");
+    }
+}
+
+/// One pass: settle a raise in flight and switch once it is committed; judge
+/// a withdrawn raise by the host's public log; and, once the identity is
+/// raised, switch to whatever its stored document lists when its ids changed
+/// (`own_key_switch::switch_if_listed_ids_changed`: a read that fails while
+/// nothing is owed changes nothing).
+pub async fn pass(state: &crate::server::AppState, channel: &str) {
     let config = state.config.read().await.clone();
     let Some(vta_did) = config.vta_did.clone() else {
         return;
     };
+    let Some(resolver) = state.did_resolver.as_ref() else {
+        if own_identity::own_raise_in_flight(&vta_did) {
+            error!(
+                security_alert = true,
+                did = %vta_did,
+                "a raise of this VTA's own identity is in flight and this VTA has no DID \
+                 resolver: it cannot be settled, and the VTA's keys stay refused"
+            );
+        }
+        return;
+    };
+    let deps = AppendDeps::from_app_state(state, &config, resolver);
+    let withdrawn = match withdrawn_raise(deps.plans_ks, deps.webvh_ks, &vta_did).await {
+        Ok(plan) => plan,
+        Err(e) => {
+            warn!(did = %vta_did, error = %e, "whether a raise of this VTA's own identity was withdrawn cannot be read this pass");
+            None
+        }
+    };
     if own_identity::own_raise_in_flight(&vta_did) {
-        let deps = AppendDeps::from_app_state(state, &config, resolver);
         match settle(&deps).await {
             Ok(Settled::Completed { version_id }) => {
                 info!(did = %vta_did, version = %version_id, "the held raise of this VTA's own identity is committed");
@@ -406,12 +838,17 @@ pub async fn pass(state: &crate::server::AppState, channel: &str) {
                     Some(doc) if !vta_key_roles::is_single_key_identity(&doc) => {
                         switch_in(state, &vta_did, channel).await;
                     }
-                    _ => warn!(
-                        security_alert = true,
-                        did = %vta_did,
-                        "a raise of this VTA's own identity is in flight but holds no entry and \
-                         its document is not raised; its keys stay refused"
-                    ),
+                    _ => match &withdrawn {
+                        Some(plan) => {
+                            settle_withdrawn(state, &deps, &vta_did, plan, channel).await;
+                        }
+                        None => warn!(
+                            security_alert = true,
+                            did = %vta_did,
+                            "a raise of this VTA's own identity is in flight but holds no entry \
+                             and its document is not raised; its keys stay refused until a restart"
+                        ),
+                    },
                 }
             }
             Ok(Settled::Waiting(why)) => {
@@ -423,10 +860,15 @@ pub async fn pass(state: &crate::server::AppState, channel: &str) {
         }
         return;
     }
+    if let Some(plan) = &withdrawn
+        && settle_withdrawn(state, &deps, &vta_did, plan, channel).await
+    {
+        return;
+    }
     let key_record_did =
         crate::self_keys::key_record_did_for(&vta_did, Some(&state.webvh_ks)).await;
     if crate::self_keys::own_identity_raised(&key_record_did, Some(&state.webvh_ks)).await
-        && let Err(e) = crate::operations::own_key_switch::switch_to_own_document(
+        && let Err(e) = crate::operations::own_key_switch::switch_if_listed_ids_changed(
             &vta_did,
             &crate::server::own_key_stores(state),
             state,
@@ -467,15 +909,39 @@ pub fn spawn(
 mod tests {
     use super::*;
 
+    const BASE: &str = "{\"versionId\":\"1-a\"}\n";
+    const FULL: &str = "{\"versionId\":\"1-a\"}\n{\"versionId\":\"2-b\"}\n";
+
+    /// #3342 review, L1 and S2: the host's public log is compared whole, line
+    /// by line, with the base log and with the base log and the raise's entry.
     #[test]
-    fn a_raise_is_served_only_when_every_raised_key_is_listed() {
-        let raised = json!({"verificationMethod": [
-            {"id": "#a", "publicKeyMultibase": "zA"},
-            {"id": "#b", "publicKeyMultibase": "zB"},
-        ]});
-        let base = json!({"verificationMethod": [{"id": "#key-0", "publicKeyMultibase": "zK"}]});
-        assert!(!serves_raise(&base, &raised));
-        assert!(serves_raise(&raised, &raised));
-        assert!(!serves_raise(&raised, &json!({})));
+    fn the_host_log_is_judged_whole() {
+        assert_eq!(classify(Some(FULL), BASE, FULL), HostLog::ServesEntry);
+        assert_eq!(
+            classify(Some("{\"versionId\":\"1-a\"}\n\n"), BASE, FULL),
+            HostLog::ServesBase
+        );
+        assert!(matches!(
+            classify(Some("{\"versionId\":\"2-x\"}\n"), BASE, FULL),
+            HostLog::ServesOther(_)
+        ));
+        assert!(matches!(classify(None, BASE, FULL), HostLog::Unread(_)));
+    }
+
+    /// The URL the unsigned read fetches is the DID's own log URL.
+    #[test]
+    fn the_log_url_is_the_did_s_own() {
+        let url = log_url("did:webvh:QmScid:vta.example").expect("a log URL");
+        assert!(url.starts_with("https://vta.example/"), "{url}");
+        assert!(url.ends_with("did.jsonl"), "{url}");
+        assert!(log_url("did:key:z6Mk").is_err());
+    }
+
+    /// #3342 review, L3: a declared refusal is told from a failure to answer.
+    #[test]
+    fn a_declared_refusal_is_told_from_an_outage() {
+        assert!(declared_refusal(&AppError::Validation("invalidLog".into())));
+        assert!(declared_refusal(&AppError::Forbidden("notOwner".into())));
+        assert!(!declared_refusal(&AppError::Internal("timeout".into())));
     }
 }

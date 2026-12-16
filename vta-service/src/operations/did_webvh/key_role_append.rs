@@ -1409,10 +1409,21 @@ pub async fn apply_for(
                 // against every other change, and resumed by the same request
                 // with this same entry.
                 Err(e) => {
-                    match super::own_raise::as_own_ask(own_ask, host_head(deps, &head.record)).await
-                    {
-                        Ok(Some(v)) if v == entry.version_id => {}
-                        _ => return Err(AppendError::PublishUnconfirmed(e)),
+                    // The VTA's own raise is read back from the log the host
+                    // serves publicly, unsigned: a `did/info` would be signed
+                    // with the level-1 key, which a host serving the raise no
+                    // longer lists (#3342 review, L1).
+                    let confirmed = if own_ask.is_some() {
+                        super::own_raise::host_serves_log(&head.record.did, &head.log, &full_log)
+                            .await
+                    } else {
+                        matches!(
+                            host_head(deps, &head.record).await,
+                            Ok(Some(v)) if v == entry.version_id
+                        )
+                    };
+                    if !confirmed {
+                        return Err(AppendError::PublishUnconfirmed(e));
                     }
                 }
             }

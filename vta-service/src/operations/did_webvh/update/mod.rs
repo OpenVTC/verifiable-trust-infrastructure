@@ -54,11 +54,8 @@ pub use orchestrator::{
     plan_did_webvh_update, update_did_webvh, update_did_webvh_reporting_commit,
 };
 pub use plan::UpdatePlan;
-#[cfg(test)]
-pub(crate) use rotate::published_hook;
 pub(crate) use rotate::{
-    HeldKeys, OwnRotationRetry, complete_own_rotation_checked, published_own_document,
-    retry_pending_own_rotation,
+    HeldKeys, OwnRotationRetry, complete_own_rotation_checked, retry_pending_own_rotation,
 };
 pub use rotate::{
     StagedRotationRecovery, any_own_rotation_pending, own_recovery_failed, own_rotation_pending,

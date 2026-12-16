@@ -174,6 +174,36 @@ fn refused(code: &'static str, message: impl Into<String>) -> KeyRoleAddError {
     }
 }
 
+/// What a refusal to add a key to the VTA's own identity says, on the wire
+/// and in the audit row (#3342 review, the `keys/add` follow-up).
+pub(crate) const OWN_IDENTITY_ADD_REFUSAL: &str = "the VTA's own identity takes no key through \
+     vta/dids/keys/add except an ML-KEM-1024 messaging key: the VTA signs and decrypts as itself \
+     with the keys its document lists first in each role and holds no secret for a key added \
+     beside them. Raise the identity with vta/dids/upgrade/1.3, or rotate its keys, instead \
+     (VTI-KEY-122, VTI-KEY-125)";
+
+/// Refuse a key added to the VTA's own DID, under any of its forms, unless it
+/// is an ML-KEM-1024 key: that one the running VTA installs where the entry
+/// applies (`pq_accept::install_added`). Any other is appended behind the
+/// role's first key, which is the one the VTA signs with
+/// (`NodeKeyIds::from_document`), and an X25519 one would be published with no
+/// secret behind it. `taskFailed`, `conflict`, audited, for every caller, as
+/// `keys/rotate` refuses the own identity.
+async fn refuse_own_identity(
+    deps: &AppendDeps<'_>,
+    request: &Request<'_>,
+    log_did: &str,
+) -> Result<(), KeyRoleAddError> {
+    if request.key_type != KeyType::Mlkem1024
+        && super::key_roles_rotate::is_own_identity(deps, request.did, log_did).await?
+    {
+        return Err(KeyRoleAddError::App(AppError::Conflict(
+            OWN_IDENTITY_ADD_REFUSAL.into(),
+        )));
+    }
+    Ok(())
+}
+
 fn not_found(did: &str) -> KeyRoleAddError {
     refused(
         NOT_FOUND,
@@ -394,6 +424,7 @@ async fn add(
         vta_key_roles::check_key_role_identity(&head.document).map_err(KeyRoleRefusal::from)?;
     let level = identity.declared_level();
     refuse_unlisted_key_type(&request)?;
+    refuse_own_identity(deps, &request, &log_did).await?;
 
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
         // The plan binds this request to the version it was computed against

@@ -625,47 +625,7 @@ impl<'a> WebvhHostClient<'a> {
         let Some(url) = response.record.did_url else {
             return Ok(None);
         };
-        let policy = vta_sdk::http::EndpointPolicy::process_default();
-        vta_sdk::http::guard_peer_endpoint(&url, policy).map_err(|e| {
-            bad_gateway_error(format!(
-                "the hosting service names a log URL this VTA will not fetch: {e}"
-            ))
-        })?;
-        let mut answer = vta_sdk::http::foreign_fetch_client_for(policy)
-            .get(&url)
-            .timeout(SERVED_LOG_TIMEOUT)
-            .send()
-            .await
-            .map_err(|e| {
-                bad_gateway_error(format!(
-                    "the hosting service's log at {url} did not answer: {}",
-                    vta_sdk::http::describe_send_failure(&e)
-                ))
-            })?;
-        if answer.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if !answer.status().is_success() {
-            return Err(bad_gateway_error(format!(
-                "the hosting service's log at {url} answered {}",
-                answer.status()
-            )));
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = answer.chunk().await.map_err(|e| {
-            bad_gateway_error(format!("reading the hosting service's log at {url}: {e}"))
-        })? {
-            if bytes.len().saturating_add(chunk.len()) > SERVED_LOG_MAX_BYTES {
-                return Err(bad_gateway_error(format!(
-                    "the hosting service's log at {url} is larger than {SERVED_LOG_MAX_BYTES} \
-                     bytes"
-                )));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        String::from_utf8(bytes).map(Some).map_err(|_| {
-            bad_gateway_error(format!("the hosting service's log at {url} is not UTF-8"))
-        })
+        fetch_public_log(&url).await
     }
 
     /// Delete a slot (`did/delete/0.1`).
@@ -980,6 +940,55 @@ fn project_check_name(
         mnemonic: record.mnemonic,
         did_id: record.did_id,
     })
+}
+
+/// Fetch the log served at `url` (a did:webvh log's `did.jsonl`), as a
+/// resolver does: unsigned, through the hardened foreign-fetch client under
+/// the process's endpoint policy (no redirects, no proxy, finite timeouts),
+/// after [`vta_sdk::http::guard_peer_endpoint`], and read only up to
+/// [`SERVED_LOG_MAX_BYTES`]. `None` when nothing is served there (404).
+pub async fn fetch_public_log(url: &str) -> Result<Option<String>, AppError> {
+    let policy = vta_sdk::http::EndpointPolicy::process_default();
+    vta_sdk::http::guard_peer_endpoint(url, policy).map_err(|e| {
+        bad_gateway_error(format!(
+            "the hosting service names a log URL this VTA will not fetch: {e}"
+        ))
+    })?;
+    let mut answer = vta_sdk::http::foreign_fetch_client_for(policy)
+        .get(url)
+        .timeout(SERVED_LOG_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| {
+            bad_gateway_error(format!(
+                "the hosting service's log at {url} did not answer: {}",
+                vta_sdk::http::describe_send_failure(&e)
+            ))
+        })?;
+    if answer.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !answer.status().is_success() {
+        return Err(bad_gateway_error(format!(
+            "the hosting service's log at {url} answered {}",
+            answer.status()
+        )));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = answer.chunk().await.map_err(|e| {
+        bad_gateway_error(format!("reading the hosting service's log at {url}: {e}"))
+    })? {
+        if bytes.len().saturating_add(chunk.len()) > SERVED_LOG_MAX_BYTES {
+            return Err(bad_gateway_error(format!(
+                "the hosting service's log at {url} is larger than {SERVED_LOG_MAX_BYTES} \
+                 bytes"
+            )));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|_| bad_gateway_error(format!("the hosting service's log at {url} is not UTF-8")))
 }
 
 #[cfg(test)]

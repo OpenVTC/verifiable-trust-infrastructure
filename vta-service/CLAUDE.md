@@ -213,9 +213,10 @@ When adding a flow, add it here and a line to the root index.
   request in flight took fails cleanly), old ids out of every holder, session
   ended (once: the swap before it asks no end of its own, #3340 L2). The
   document is read with no fallback (`self_keys::self_keys_strict`) — after a
-  raise `#key-0`/`#key-1` are the retired keys — so a failed switch retires
-  and takes out every key the document does not provably list (all of them
-  when it cannot be read), ends the session, and leaves the switch owed
+  raise `#key-0`/`#key-1` are the retired keys — so a failed switch takes
+  out every key held under an id the document does not list (all of them
+  when it cannot be read; withdrawn, retired only where a successful strict
+  read proves the material unlisted), ends the session, and leaves the switch owed
   (`own_key_switch::switch_owed`): `/readyz` answers 503, a pending own
   rotation stays pending (`refuse_while_switch_owed`; its retry waits), and
   `retry_owed_switch` is the one retry owner, bounded. `switch_own_keys`
@@ -229,14 +230,28 @@ When adding a flow, add it here and a line to the root index.
   `self_keys` serves no key rather than `#key-0`/`#key-1`. From the publish
   the raise is in flight (`own_identity::begin_own_raise`, a set of its own,
   never cleared by an own rotation's completion): `own_keys_refused` is true,
-  the session is ended, `/readyz` is 503, and only the publish and its
-  read-back ask the host (`asking_the_host`). It leaves flight only through
-  `own_raise::switch_in` (forced switch after the commit) or never: a held
-  own raise is settled by `own_raise::spawn` from a resolver's read — never
-  `did/info`, which the host refuses once it serves the raise — published
-  again while the base is served, and never withdrawn automatically. The
-  generic reconciler skips it (`is_held_own_raise`); never let another path
-  commit an own raise without the switch.
+  the session is ended, `/readyz` is 503, and only the publish asks the host
+  (`asking_the_host`). Every read of the host for it — the read-back
+  included — is the public log at the DID's URL, unsigned, compared whole
+  (`own_raise::read_host_log`); never a `did/info` signed by a level-1 key.
+  It leaves flight through `own_raise::switch_in` (forced switch after the
+  commit), or, for a withdrawn raise at boot, once a read shows the base. A
+  held own raise is published again while the base is served, with capped
+  backoff and a stop on a declared refusal, and never withdrawn
+  automatically: only `vta key-roles plans discard`, on a recorded read of
+  the host serving exactly the pre-raise log, withdraws it and lifts the
+  level-1 marks (`key_role_reconcile::own_raise_withdrawable`); a withdrawn
+  raise that lands is taken back into flight and switched in
+  (`own_raise::settle_withdrawn`). The generic reconciler skips both
+  (`is_held_own_raise`); never let another path commit or adopt an own raise
+  without the switch. Not started while an own rotation is pending or a
+  switch is owed; `vta/dids/keys/add` refuses the own identity but ML-KEM.
+  A failed switch **withdraws** what it takes out
+  (`own_identity::withdraw_own_secrets`, refused like retired material but
+  installable again by a switch whose strict read lists it) and retires for
+  good only what a successful strict read proves unlisted; the periodic pass
+  (`own_key_switch::switch_if_listed_ids_changed`) changes nothing on a read
+  error while no switch is owed.
   The startup queue recovery runs inside `supervise`, past the own-rotation
   gate, and never while the keys are refused (`startup_recovery_may_run`);
   the first connect attempt claims it whether or not it ran

@@ -1198,24 +1198,42 @@ interleaved because D4 pulls them forward.
    for the identity is refused at every door `own_keys_refused` guards
    (`own_secret`, the messaging SDK's resolver — DIDComm unpack and pack,
    mediator authentication — and the connect), the live session is ended, and
-   `/readyz` answers 503. The publish and its read-back are the one ask the
-   refusal allows (`asking_the_host`). The commit's activation batch revokes
+   `/readyz` answers 503. The publish is the one ask the refusal allows
+   (`asking_the_host`); its read-back, and every later look at the host, is
+   the log the host serves publicly at the DID's URL, read unsigned as a
+   resolver reads it and compared whole with the base log and the base log
+   plus the entry — never a `did/info` signed by a level-1 key the served
+   document may no longer list. It is refused to start while an own rotation
+   is pending or a switch is owed. The commit's activation batch revokes
    the level-1 records with the level-2 keys' role bindings (attestation,
    operational, messaging, update). Then #3340's switch, forced
    (`own_raise::switch_in`): the running VTA signs Trust Task replies with the
    new operational key and issues with a proof set; the level-1 material is
-   retired for good. A raise left in flight — a publish the host did not
-   confirm, a crash between publish and commit, a switch that never ran — is
-   settled by `own_raise::spawn`'s supervisor from what a resolver reads (the
-   host refuses `did/info` signed by the level-1 key once it serves the raise,
-   and the level-2 key is not loaded before the switch): served, it is
-   committed and switched; the base still served, the same entry is published
-   again. It is never withdrawn automatically: a publish the host did not
-   acknowledge may land later (R1.1), and a withdrawn raise the host then
-   serves would leave the VTA signing with keys its document does not list;
-   the operator escape is the way out of one the host will never take. The
-   generic reconciler leaves a held own raise alone (it would commit without
-   the switch). At boot, once the marker is set, a document that cannot be
+   retired for good. A switch that fails takes what it held out of every
+   holder but **withdraws** rather than retires what it has not proved
+   unlisted (`own_identity::withdraw_own_secrets`): the carried ML-KEM-1024
+   key, and `#key-0` under `previousKeys: keep`, are listed under new ids, and
+   the retry installs them; material a successful strict read proves unlisted
+   is retired for good (`retire_withdrawn_unlisted`). The periodic pass
+   compares ids only after a successful read, so a transient read error on a
+   healthy raised VTA changes nothing. A raise left in flight — a publish the
+   host did not confirm, a crash between publish and commit, a switch that
+   never ran — is settled by `own_raise::spawn`'s supervisor from the host's
+   public log: served, it is committed and switched; the base still served,
+   the read is recorded beside the plan and the same entry is published
+   again, with capped backoff, stopping with a `security_alert` on a declared
+   refusal or after twelve failures. It is never withdrawn automatically
+   (R1.1). The operator's way out of one the host will never take is `vta
+   key-roles plans discard`, which for an own raise needs a recorded read of
+   the host serving exactly the pre-raise log, the discard quiescence after
+   the last attempt, and only then lifts the level-1 records' retirement marks
+   (#3337's L-F rule); the withdrawn raise stays quarantined, a boot holds the
+   keys refused until a read shows the base, and a raise that lands after all
+   is taken back into flight, committed and switched in, which retires the
+   level-1 keys (`own_raise::settle_withdrawn`). The generic reconciler leaves
+   a held or withdrawn own raise alone (it would commit without the
+   switch). `vta/dids/keys/add` refuses the own identity but an ML-KEM-1024
+   key (`OWN_IDENTITY_ADD_REFUSAL`). At boot, once the marker is set, a document that cannot be
    read strictly refuses the start whatever `allow_degraded` says
    (`own_raise::refuse_boot_if_unreadable`) and `self_keys` serves no key
    rather than the level-1 convention; a held own raise is in flight again
@@ -1225,9 +1243,11 @@ interleaved because D4 pulls them forward.
    verifies proof sets (#3328, decision D), level-2 provisioning needs
    `sign-attestation` (a super-admin), what changes in the document, and that
    the keys are refused from the publish to the switch. Not yet: a `pnm`
-   command for `vta/dids/upgrade` (no client surface for it exists), and a
-   guard keeping `vta/dids/update` / `keys/add` from changing the raised own
-   identity's keys outside the switch.
+   command for `vta/dids/upgrade` (no client surface for it exists). Known
+   limits: a raise held in flight at boot because the plan store could not be
+   read, found later with nothing held and a level-1 document, keeps the keys
+   refused until a restart; and a host advertising only TSP or DIDComm cannot
+   take the raise, whose publish goes over HTTPS with the session ended.
 10. TSP `pq` once the upstream resolver gap closes (§6.4).
 
 ## 11. Open questions

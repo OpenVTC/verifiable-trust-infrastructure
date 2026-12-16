@@ -32,12 +32,9 @@ pub mod sign_in_services;
 pub(crate) mod transport;
 mod update;
 pub(crate) use update::{
-    HeldKeys, OwnRotationRetry, complete_own_rotation_checked, published_own_document,
-    retry_pending_own_rotation,
+    HeldKeys, OwnRotationRetry, complete_own_rotation_checked, retry_pending_own_rotation,
 };
 pub(crate) mod webvh_keys;
-#[cfg(test)]
-pub(crate) use update::published_hook;
 
 pub(crate) use host::{
     agent_name_op_on_server, check_agent_name_on_server, delete_log_on_server, host_client,
