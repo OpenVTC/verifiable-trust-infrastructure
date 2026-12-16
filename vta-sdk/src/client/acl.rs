@@ -1,6 +1,8 @@
 //! ACL methods on [`VtaClient`].
 
-use super::types::{AclEntryEnvelope, AclListPage, AclShowResponse, act_for, capability_scope_for};
+use super::types::{
+    AclEntryEnvelope, AclListPage, AclShowResponse, act_for, capability_scope_with_grants,
+};
 use super::{
     AclEntryResponse, AclListResponse, ChangeAclRoleRequest, CreateAclRequest, SwapAclRequest,
     UpdateAclRequest, VtaClient,
@@ -176,7 +178,10 @@ impl VtaClient {
         let mut narrow_to: Option<AuthorityScope> = None;
         // Read the stored entry whenever the change depends on it: the act
         // comparison, and the role a capability narrowing is spelled against.
-        let current = if req.allowed_contexts.is_some() || req.capabilities.is_some() {
+        let current = if req.allowed_contexts.is_some()
+            || req.capabilities.is_some()
+            || req.attestation_grants.is_some()
+        {
             Some(self.get_acl(did).await?)
         } else {
             None
@@ -209,11 +214,33 @@ impl VtaClient {
         if let Some(label) = &req.label {
             put(&mut body, "label", serde_json::Value::String(label.clone()));
         }
-        if let (Some(names), Some(cur)) = (&req.capabilities, &current) {
+        // The narrowing and the DID-qualified `sign-attestation` grants travel
+        // in one member, which replaces both: each one not being changed is
+        // carried over from the stored entry, so changing one never drops the
+        // other (a grant the VTA keeps with its original writer).
+        if req.capabilities.is_some() || req.attestation_grants.is_some() {
+            let cur = current.as_ref().ok_or_else(|| {
+                VtaError::Protocol("the stored entry was not read before the update".into())
+            })?;
+            let names = req
+                .capabilities
+                .clone()
+                .unwrap_or_else(|| cur.capabilities());
+            // A `sign-attestation@<DID>` name in `capabilities` states the
+            // grants itself (the older spelling), so none is carried over then.
+            let names_state_grants = req
+                .capabilities
+                .as_ref()
+                .is_some_and(|n| n.iter().any(|n| n.contains('@')));
+            let grants = match &req.attestation_grants {
+                Some(grants) => grants.clone(),
+                None if names_state_grants => Vec::new(),
+                None => cur.attestation_grants().to_vec(),
+            };
             put(
                 &mut body,
                 "capabilities",
-                serde_json::to_value(capability_scope_for(&cur.role, names))?,
+                serde_json::to_value(capability_scope_with_grants(&cur.role, &names, &grants))?,
             );
         }
         if let Some(scope) = &req.approve_scope {

@@ -1131,6 +1131,7 @@ async fn update_acl_patches() {
         allowed_keys: None,
         capabilities: None,
         purposes: None,
+        attestation_grants: None,
     };
     let resp = c.update_acl("did:key:zAdmin", req).await.unwrap();
     assert_eq!(resp.did, "did:key:zAdmin");
@@ -1182,6 +1183,7 @@ async fn update_acl_moves_contexts_by_widening_then_narrowing() {
         allowed_keys: None,
         capabilities: None,
         purposes: None,
+        attestation_grants: None,
     };
     c.update_acl("did:key:zAdmin", req).await.unwrap();
 }

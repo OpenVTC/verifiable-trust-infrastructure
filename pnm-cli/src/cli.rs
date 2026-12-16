@@ -5655,6 +5655,15 @@ pub(crate) enum AclCommands {
         /// (VTI-VTA-044); every memory read it makes is then held to them.
         #[arg(long, value_delimiter = ',')]
         purposes: Option<Vec<String>>,
+        /// Let the entry sign attestation artefacts as this identity (a DID),
+        /// through `vta/dids/attest` only — a `sign-attestation` grant
+        /// qualified by that DID (Appendix C.2). Repeatable. Only an
+        /// `application` entry holds one: a community's or a network's own
+        /// service process, granted its own seal. A grant for this VTA's own
+        /// DID is written only by a super-admin; one for another identity, by
+        /// an administrator whose contexts reach it.
+        #[arg(long = "attestation-grant", value_name = "DID")]
+        attestation_grants: Vec<String>,
     },
     /// Change a subject's role, guarded by a compare-and-swap.
     ///
@@ -5769,6 +5778,19 @@ pub(crate) enum AclCommands {
         /// Set the purposes to `any` (never `modelTraining`).
         #[arg(long)]
         purposes_any: bool,
+        /// Make the entry's `sign-attestation` grants exactly these identities
+        /// (DIDs), as on `acl create`. Repeatable; a grant already held is kept
+        /// with its original writer, one not named is removed. Omit to leave
+        /// them unchanged — changing `--capabilities` keeps them too.
+        #[arg(
+            long = "attestation-grant",
+            value_name = "DID",
+            conflicts_with = "clear_attestation_grants"
+        )]
+        attestation_grants: Option<Vec<String>>,
+        /// Remove every `sign-attestation` grant from the entry.
+        #[arg(long)]
+        clear_attestation_grants: bool,
         /// Optional rationale, recorded in the audit log (`acl/update/0.3`
         /// `reason`).
         #[arg(long)]
