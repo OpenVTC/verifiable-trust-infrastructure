@@ -232,6 +232,9 @@ impl KeyEngine {
             KeyType::MlDsa65 => mb(root.derive_ml_dsa_65(path)?.get_public_keymultibase()),
             KeyType::MlDsa87 => mb(root.derive_ml_dsa_87(path)?.get_public_keymultibase()),
             KeyType::MlKem1024 => mb(root.derive_ml_kem_1024(path)?.get_public_keymultibase()),
+            KeyType::MlKem768X25519 => {
+                mb(root.derive_mlkem768_x25519(path)?.get_public_keymultibase())
+            }
             // `KeyType` is `#[non_exhaustive]`: refuse rather than mint a key
             // of some other algorithm wearing this label.
             other => Err(AppError::Validation(format!(

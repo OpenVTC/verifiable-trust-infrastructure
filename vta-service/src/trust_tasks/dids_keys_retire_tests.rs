@@ -9,7 +9,7 @@ use vta_key_roles::key_use::KeyUse;
 use super::*;
 use crate::error::AppError;
 use crate::operations::key_custody::key_out_of_force;
-use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
 
 const RETIRE: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.2";
 const RETIRE_1_1: &str = "https://trusttasks.org/spec/vta/dids/keys/retire/1.1";

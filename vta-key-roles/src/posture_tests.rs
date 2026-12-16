@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use vta_sdk::did_templates::PQ_HYBRID_ACCEPT;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use super::*;
 use crate::update::check_non_key_change;
@@ -17,6 +17,7 @@ fn key(role: IdentityKeyRole, key_type: KeyType, fill: u8) -> RoleKey {
         KeyType::Mldsa65 => 1952,
         KeyType::Mldsa87 => 2592,
         KeyType::Mlkem1024 => 1568,
+        KeyType::Mlkem768x25519 => 1216,
         _ => 32,
     };
     RoleKey {
@@ -221,18 +222,119 @@ fn no_didcomm_service_mints_no_ml_kem_key() {
     assert!(change.accept.is_empty());
 }
 
+fn tsp() -> Value {
+    json!([
+        { "id": "#didcomm", "type": "DIDCommMessaging", "serviceEndpoint": [{ "uri": "did:example:m", "accept": ["didcomm/v2"] }] },
+        { "id": "#tsp", "type": "TSPTransport", "serviceEndpoint": "did:example:m" }
+    ])
+}
+
+fn tsp_service(doc: &Value) -> &Value {
+    doc["service"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["type"] == "TSPTransport")
+        .unwrap()
+}
+
 #[test]
-fn a_tsp_service_is_refused_naming_the_key_this_build_cannot_mint() {
-    let svc = json!([{ "id": "#tsp", "type": "TSPTransport", "serviceEndpoint": "did:example:m" }]);
-    let doc = level_two(&classical_keys(), svc);
-    let err = plan(&doc, "1-a", CryptoPosture::Hybrid, &opts()).unwrap_err();
-    assert_eq!(err.code(), Some(POSTURE_UNSUPPORTED));
-    let PostureRefusal::Unsupported { missing, .. } = err else {
-        panic!()
-    };
-    assert_eq!(missing, ["mlkem768x25519"]);
-    // Classical is still reachable.
-    assert!(plan(&doc, "1-a", CryptoPosture::Classical, &opts()).is_ok());
+fn a_tsp_service_mints_the_mlkem768x25519_messaging_key_and_names_it() {
+    let doc = level_two(&classical_keys(), tsp());
+    let change = plan(&doc, "1-a", CryptoPosture::Hybrid, &opts()).unwrap();
+    assert_eq!(
+        types(&role(&change, IdentityKeyRole::Messaging).mint),
+        [KeyType::Mlkem1024, KeyType::Mlkem768x25519]
+    );
+    // The suite is whole with it, so hybrid is declared (§21.1 item 2).
+    assert_eq!(change.declaration.is_some(), PLAN_OPERATIONAL_ML_DSA);
+
+    let next = render_change(&doc, &change, &mint_all(&change, 20)).unwrap();
+    check_key_role_identity(&next).expect("still a key-role identity");
+    let id = tsp_key_id(&next).expect("a TSP key under keyAgreement");
+    assert_eq!(tsp_service(&next)[TSP_ENCRYPTION_KEY_MEMBER], json!(id));
+    let vm = next["verificationMethod"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|vm| vm["id"] == json!(id))
+        .unwrap();
+    assert_eq!(vm["type"], "Multikey");
+    assert!(
+        next["keyAgreement"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(id))
+    );
+    // Only under keyAgreement (keys/_shared/0.5 §10.1).
+    for rel in [
+        "authentication",
+        "assertionMethod",
+        "capabilityInvocation",
+        "capabilityDelegation",
+    ] {
+        assert!(
+            !next[rel].as_array().is_some_and(|a| a.contains(&json!(id))),
+            "the TSP key is listed under {rel}"
+        );
+    }
+    if PLAN_OPERATIONAL_ML_DSA {
+        assert_eq!(effective_posture(&next), CryptoPosture::Hybrid);
+    }
+    // Planning again on the result has nothing left to do.
+    let again = plan(&next, "2-b", CryptoPosture::Hybrid, &opts()).unwrap();
+    assert!(again.is_empty(), "{again:?}");
+}
+
+#[test]
+fn going_classical_retires_the_tsp_key_and_drops_its_encryption_key() {
+    let doc = level_two(&classical_keys(), tsp());
+    let up = plan(&doc, "1-a", CryptoPosture::Hybrid, &opts()).unwrap();
+    let hybrid = render_change(&doc, &up, &mint_all(&up, 20)).unwrap();
+
+    let down = plan(&hybrid, "2-b", CryptoPosture::Classical, &opts()).unwrap();
+    assert!(
+        types(&role(&down, IdentityKeyRole::Messaging).retire).contains(&KeyType::Mlkem768x25519)
+    );
+    let classical = render_change(&hybrid, &down, &mint_all(&down, 40)).unwrap();
+    assert!(tsp_key_id(&classical).is_none());
+    assert!(
+        tsp_service(&classical)
+            .get(TSP_ENCRYPTION_KEY_MEMBER)
+            .is_none()
+    );
+    assert_eq!(effective_posture(&classical), CryptoPosture::Classical);
+}
+
+#[test]
+fn a_classical_change_leaves_an_operator_named_x25519_encryption_key() {
+    let doc = level_two(&classical_keys(), tsp());
+    let x = doc["keyAgreement"][0].as_str().unwrap().to_string();
+    let mut doc = doc;
+    doc["service"][1][TSP_ENCRYPTION_KEY_MEMBER] = json!(x);
+    let mut finished = doc.clone();
+    let change = plan(&doc, "1-a", CryptoPosture::Classical, &opts()).unwrap();
+    finish_document(&mut finished, &change).unwrap();
+    assert_eq!(tsp_service(&finished)[TSP_ENCRYPTION_KEY_MEMBER], json!(x));
+}
+
+#[test]
+fn a_new_identity_with_a_tsp_service_mints_the_tsp_key() {
+    let mints = create_mints(
+        &tsp_payload_non_key(),
+        &[
+            (IdentityKeyRole::Operational, KeyType::Ed25519),
+            (IdentityKeyRole::Messaging, KeyType::X25519),
+        ],
+        CryptoPosture::Hybrid,
+        &opts(),
+    )
+    .unwrap();
+    assert!(mints.contains(&(IdentityKeyRole::Messaging, KeyType::Mlkem768x25519)));
+}
+
+fn tsp_payload_non_key() -> Value {
+    json!({ "service": tsp() })
 }
 
 #[test]

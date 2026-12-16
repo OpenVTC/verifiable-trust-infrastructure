@@ -158,6 +158,24 @@ pub async fn build_did_secrets_bundle(
             break;
         }
         for key in &page.keys {
+            // A key-role identity's `attestation` and `update` keys are never
+            // exported (CONVENTIONS §5.5 item 2; VTI-KEY-110): they are not
+            // operating secrets, so the bundle leaves them out rather than
+            // failing for the whole context. The export door below refuses
+            // them anyway; this only keeps them from sinking the bundle of a
+            // level-2 identity's operating keys (operational, messaging).
+            if crate::operations::dids::role_keys::binding(deps.keys_ks, &key.key_id)
+                .await?
+                .is_some_and(|b| b.export.never_exportable)
+            {
+                debug!(
+                    channel,
+                    %context_id,
+                    key_id = %key.key_id,
+                    "excluding a never-exportable role key from the did-secrets bundle"
+                );
+                continue;
+            }
             let secret = super::keys::get_key_secret(
                 deps.keys_ks,
                 deps.imported_ks,

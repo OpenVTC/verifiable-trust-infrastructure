@@ -384,6 +384,7 @@ pub(crate) fn declared_key_type(
         crate::keys::KeyType::MlDsa65,
         crate::keys::KeyType::MlDsa87,
         crate::keys::KeyType::MlKem1024,
+        crate::keys::KeyType::MlKem768X25519,
     ] {
         if bytes.starts_with(candidate.multicodec_public()) {
             return Ok(match candidate {
@@ -395,6 +396,8 @@ pub(crate) fn declared_key_type(
                 crate::keys::KeyType::MlDsa87 => KeyType::MlDsa87,
                 // Classified so the verifier refuses it as a key that cannot sign.
                 crate::keys::KeyType::MlKem1024 => KeyType::MlKem1024,
+                // Likewise: a TSP KEM key encapsulates and never signs.
+                crate::keys::KeyType::MlKem768X25519 => KeyType::MlKem768X25519,
                 // No wildcard: `#[non_exhaustive]` binds other crates, not the
                 // one that defines the type, and this module is inside it. So
                 // adding a `KeyType` variant breaks this match on purpose —

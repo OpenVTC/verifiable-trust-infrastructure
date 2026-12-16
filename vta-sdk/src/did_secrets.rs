@@ -48,9 +48,46 @@ pub struct SecretEntry {
     /// - X25519 private: `0x1302` — 32-byte X25519 scalar (from `get_key_secret`)
     ///   or Ed25519 seed for conversion (from provisioning)
     /// - P256 private: `0x1306` — 32-byte P-256 scalar
+    /// - ML-DSA-44/65/87 private seed: `0x131a` / `0x131b` / `0x131c`
+    /// - ML-KEM-1024 private: `0x1315`
     ///
-    /// Compatible with `Secret::from_multibase()` for direct use in DIDComm.
+    /// **Except `mlkem768x25519`**, which has no private multicodec
+    /// (`keys/_shared/0.5` §10.4): the bare 32-byte seed under base64url
+    /// (`u` prefix). Select it by [`Self::key_type`] and load it with
+    /// `Secret::from_mlkem768_x25519_seed`, never by prefix.
+    ///
+    /// Compatible with `Secret::from_multibase()` for direct use in DIDComm,
+    /// for every key type but `mlkem768x25519` ([`Self::mlkem768_x25519_seed`]).
     pub private_key_multibase: String,
+}
+
+impl SecretEntry {
+    /// The 32-byte seed of an `mlkem768x25519` TSP key (`keys/_shared/0.5`
+    /// §10.4; `vta/contexts/secrets/1.0`): `Ok(None)` for any other key type,
+    /// an error for an entry of this type that is not base64url (`u`) over
+    /// exactly 32 bytes. Load it with `Secret::from_mlkem768_x25519_seed`.
+    ///
+    /// Chosen by [`Self::key_type`], never by the multibase prefix: the seed
+    /// carries no multicodec.
+    pub fn mlkem768_x25519_seed(&self) -> Result<Option<[u8; 32]>, String> {
+        if self.key_type != KeyType::MlKem768X25519 {
+            return Ok(None);
+        }
+        let (base, mut raw) = multibase::decode(&self.private_key_multibase)
+            .map_err(|_| format!("{}: the TSP key's seed is not multibase", self.key_id))?;
+        let seed = if base == multibase::Base::Base64Url && raw.len() == 32 {
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&raw);
+            Ok(Some(seed))
+        } else {
+            Err(format!(
+                "{}: the TSP key's seed must be base64url over exactly 32 bytes",
+                self.key_id
+            ))
+        };
+        raw.iter_mut().for_each(|b| *b = 0);
+        seed
+    }
 }
 
 /// Written by hand so the private key never reaches a log: a derived `Debug` would print it.
@@ -217,6 +254,34 @@ pub fn select_secret_kid(did: &str, record_key_id: &str, label: Option<&str>) ->
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_mlkem768_x25519_entry_yields_its_seed_and_no_other_does() {
+        let seed = [7u8; 32];
+        let entry = SecretEntry {
+            key_id: "did:example:a#tsp".into(),
+            key_type: KeyType::MlKem768X25519,
+            private_key_multibase: multibase::encode(multibase::Base::Base64Url, seed),
+        };
+        assert_eq!(entry.mlkem768_x25519_seed().unwrap(), Some(seed));
+
+        let wrong_base = SecretEntry {
+            private_key_multibase: multibase::encode(multibase::Base::Base58Btc, seed),
+            ..entry.clone()
+        };
+        assert!(wrong_base.mlkem768_x25519_seed().is_err());
+        let short = SecretEntry {
+            private_key_multibase: multibase::encode(multibase::Base::Base64Url, [7u8; 31]),
+            ..entry.clone()
+        };
+        assert!(short.mlkem768_x25519_seed().is_err());
+        let ed = SecretEntry {
+            key_type: KeyType::Ed25519,
+            ..entry
+        };
+        assert_eq!(ed.mlkem768_x25519_seed().unwrap(), None);
+    }
+
     use super::*;
 
     #[test]

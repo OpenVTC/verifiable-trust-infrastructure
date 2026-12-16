@@ -45,7 +45,7 @@ use vta_key_roles::plan::{
 };
 use vta_key_roles::update::check_non_key_change;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
 
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,

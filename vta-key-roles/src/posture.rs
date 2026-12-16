@@ -19,18 +19,19 @@
 //! attestation proofs. With it, a `hybrid` change publishes the whole suite
 //! and declares `cryptoPosture`.
 //!
-//! One part of suite `2026` (§21.2) is not planned by this build:
-//!
-//! - **The `mlkem768x25519` TSP key**: this build's key types cannot name or
-//!   mint it, so a `hybrid` or `pq` change to a document with a `TSPTransport`
-//!   service is refused with `vta/dids:postureUnsupported`, `missing`
-//!   naming it.
+//! **The `mlkem768x25519` TSP key** (`keys/_shared/0.5` §10; §21.3, §21.6):
+//! a `hybrid` or `pq` change to a document with a `TSPTransport` service mints
+//! one `messaging` key of this type, and the rendered document names it in
+//! every TSP service's `encryptionKey` ([`TSP_ENCRYPTION_KEY_MEMBER`]), so a
+//! sender finds one TSP key beside the X25519 key DIDComm needs. Going down to
+//! `classical` retires it with the other post-quantum keys, and the member is
+//! removed.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vta_sdk::did_templates::PQ_HYBRID_ACCEPT;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use crate::add::{AddKeyError, held_keys};
 use crate::identity::{check_key_role_identity, is_single_key_identity};
@@ -64,6 +65,9 @@ pub const DIDCOMM_V2: &str = "didcomm/v2";
 pub const TSP_SERVICE_TYPE: &str = "TSPTransport";
 /// The DIDComm messaging service type.
 pub const DIDCOMM_SERVICE_TYPE: &str = "DIDCommMessaging";
+/// The member of a TSP service naming the key TSP encrypts to
+/// (`vta/dids/_shared/0.5` §21.6 item 2).
+pub const TSP_ENCRYPTION_KEY_MEMBER: &str = "encryptionKey";
 
 /// A cryptographic posture (§21; `CryptoPosture`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -322,7 +326,11 @@ fn is_ml_dsa(t: KeyType) -> bool {
 
 /// Whether `t` is a post-quantum key (§21.7 item 3 retires these going down).
 pub fn is_post_quantum_key(t: KeyType) -> bool {
-    is_ml_dsa(t) || matches!(t, KeyType::Mlkem768 | KeyType::Mlkem1024)
+    is_ml_dsa(t)
+        || matches!(
+            t,
+            KeyType::Mlkem768 | KeyType::Mlkem1024 | KeyType::Mlkem768x25519
+        )
 }
 
 fn has_type(service: &Value, wanted: &str) -> bool {
@@ -430,6 +438,7 @@ fn suite_for_role(
     held: &[KeyType],
     to: CryptoPosture,
     has_didcomm: bool,
+    has_tsp: bool,
     attestation: KeyType,
 ) -> (Vec<KeyType>, Vec<KeyType>) {
     let classical = match role {
@@ -458,8 +467,13 @@ fn suite_for_role(
         IdentityKeyRole::Attestation if !held.iter().any(|t| is_ml_dsa(*t)) => {
             mint.push(attestation);
         }
-        IdentityKeyRole::Messaging if has_didcomm && !holds(KeyType::Mlkem1024) => {
-            mint.push(KeyType::Mlkem1024);
+        IdentityKeyRole::Messaging => {
+            if has_didcomm && !holds(KeyType::Mlkem1024) {
+                mint.push(KeyType::Mlkem1024);
+            }
+            if has_tsp && !holds(KeyType::Mlkem768x25519) {
+                mint.push(KeyType::Mlkem768x25519);
+            }
         }
         _ => {}
     }
@@ -480,14 +494,15 @@ fn holds_full_suite(
     let has = |role, t: &dyn Fn(KeyType) -> bool| held.iter().any(|(r, k)| *r == role && t(*k));
     let attestation_ok = !held.iter().any(|(r, _)| *r == IdentityKeyRole::Attestation)
         || has(IdentityKeyRole::Attestation, &is_ml_dsa);
-    // The TSP key cannot be held by this build: a document with a TSP
-    // service is never the full suite here.
     has(IdentityKeyRole::Operational, &|t| t == KeyType::Ed25519)
         && has(IdentityKeyRole::Operational, &|t| t == KeyType::Mldsa65)
         && attestation_ok
         && has(IdentityKeyRole::Messaging, &|t| t == KeyType::X25519)
         && (!has_didcomm || has(IdentityKeyRole::Messaging, &|t| t == KeyType::Mlkem1024))
-        && !has_tsp
+        && (!has_tsp
+            || has(IdentityKeyRole::Messaging, &|t| {
+                t == KeyType::Mlkem768x25519
+            }))
 }
 
 /// The posture a reader takes from `document`: the declaration, capped at the
@@ -606,17 +621,6 @@ pub fn plan(
         .to_string();
     let has_didcomm = has_service(document, DIDCOMM_SERVICE_TYPE);
     let has_tsp = has_service(document, TSP_SERVICE_TYPE);
-    if to.is_post_quantum() && has_tsp {
-        return Err(PostureRefusal::Unsupported {
-            missing: vec!["mlkem768x25519".into()],
-            reason: format!(
-                "{did} has a {TSP_SERVICE_TYPE} service, and `{to}` needs an mlkem768x25519 \
-                 `messaging` key for it (CONVENTIONS §21.3), which this VTA cannot yet mint. \
-                 Remove the TSP service with vta/dids/update first, or keep the identity \
-                 `classical` until this VTA can mint the key"
-            ),
-        });
-    }
     let declared_before = declared_posture(document);
     let from = effective_posture(document);
 
@@ -680,7 +684,8 @@ pub fn plan(
             continue;
         }
         let types: Vec<KeyType> = in_role.iter().map(|k| k.key_type).collect();
-        let (mint, retire_types) = suite_for_role(role, &types, to, has_didcomm, attestation);
+        let (mint, retire_types) =
+            suite_for_role(role, &types, to, has_didcomm, has_tsp, attestation);
         let mut retire = Vec::new();
         let mut carry = Vec::new();
         for k in in_role {
@@ -764,16 +769,7 @@ pub fn create_mints(
         Some(t) if is_ml_dsa(t) => t,
         Some(t) => return Err(PostureRefusal::AttestationKeyType(t)),
     };
-    if has_service(non_key, TSP_SERVICE_TYPE) {
-        return Err(PostureRefusal::Unsupported {
-            missing: vec!["mlkem768x25519".into()],
-            reason: format!(
-                "the template gives the identity a {TSP_SERVICE_TYPE} service, and `{to}` needs \
-                 an mlkem768x25519 `messaging` key for it (CONVENTIONS §21.3), which this VTA \
-                 cannot yet mint; create it `classical`, or from a template without TSP"
-            ),
-        });
-    }
+    let has_tsp = has_service(non_key, TSP_SERVICE_TYPE);
     let has_didcomm = has_service(non_key, DIDCOMM_SERVICE_TYPE);
     let mut out = Vec::new();
     for role in ROLES {
@@ -790,7 +786,7 @@ pub fn create_mints(
         if !touched {
             continue;
         }
-        let (mint, _) = suite_for_role(role, &held, to, has_didcomm, attestation);
+        let (mint, _) = suite_for_role(role, &held, to, has_didcomm, has_tsp, attestation);
         out.extend(mint.into_iter().map(|t| (role, t)));
     }
     Ok(out)
@@ -818,7 +814,10 @@ fn level_one_keys(
         .filter_map(|(k, authenticates)| {
             let role = if authenticates {
                 IdentityKeyRole::Operational
-            } else if matches!(k.key_type, KeyType::X25519 | KeyType::Mlkem1024) {
+            } else if matches!(
+                k.key_type,
+                KeyType::X25519 | KeyType::Mlkem1024 | KeyType::Mlkem768x25519
+            ) {
                 IdentityKeyRole::Messaging
             } else {
                 return None;
@@ -832,7 +831,11 @@ fn level_one_unkept(document: &Value, did: &str) -> Result<Vec<PlannedKey>, Post
     Ok(level_one_methods(document, did)?
         .into_iter()
         .filter(|(k, authenticates)| {
-            !authenticates && !matches!(k.key_type, KeyType::X25519 | KeyType::Mlkem1024)
+            !authenticates
+                && !matches!(
+                    k.key_type,
+                    KeyType::X25519 | KeyType::Mlkem1024 | KeyType::Mlkem768x25519
+                )
         })
         .map(|(k, _)| k)
         .collect())
@@ -912,6 +915,7 @@ pub fn render_change(
     set_declaration(&mut next, change.declaration);
     let mut next = render(&next, &keys, &revoked, &Assurance::RoleSeparated)?;
     set_accept(&mut next, change.to, &change.accept);
+    set_tsp_encryption_key(&mut next);
     Ok(next)
 }
 
@@ -922,7 +926,89 @@ pub fn finish_document(document: &mut Value, change: &RoleKeyChange) -> Result<(
     let (keys, revoked) = held_keys(document)?;
     *document = render(document, &keys, &revoked, &Assurance::RoleSeparated)?;
     set_accept(document, change.to, &change.accept);
+    set_tsp_encryption_key(document);
     Ok(())
+}
+
+/// The absolute id of the first live `mlkem768x25519` key `document` lists
+/// under `keyAgreement`, in document order; `None` when it lists none.
+pub fn tsp_key_id(document: &Value) -> Option<String> {
+    let did = document.get("id").and_then(Value::as_str)?;
+    let tsp_methods: Vec<String> = document
+        .get("verificationMethod")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|vm| vm.get("revoked").is_none())
+        .filter(|vm| {
+            vm.get("publicKeyMultibase")
+                .and_then(Value::as_str)
+                .and_then(key_type_of_multikey)
+                == Some(KeyType::Mlkem768x25519)
+        })
+        .filter_map(|vm| vm.get("id").and_then(Value::as_str))
+        .map(|id| absolute(did, id))
+        .collect();
+    document
+        .get("keyAgreement")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str().or_else(|| e.get("id").and_then(Value::as_str)))
+        .map(|r| absolute(did, r))
+        .find(|r| tsp_methods.contains(r))
+}
+
+/// Name the TSP key in every TSP service's `encryptionKey` (§21.6 item 2):
+/// the document's live `mlkem768x25519` key where it lists one, so a sender
+/// finds one TSP encryption key beside the X25519 key DIDComm needs. Without
+/// one, a member naming a key the document no longer lists under
+/// `keyAgreement` (the retired TSP key) is removed, and any other is left as
+/// the operator set it.
+fn set_tsp_encryption_key(document: &mut Value) {
+    let key = tsp_key_id(document);
+    let did = document
+        .get("id")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let live: Vec<String> = document
+        .get("keyAgreement")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.as_str().or_else(|| e.get("id").and_then(Value::as_str)))
+        .map(|r| absolute(&did, r))
+        .collect();
+    let Some(services) = document.get_mut("service") else {
+        return;
+    };
+    let mut set = |service: &mut Value| {
+        if !has_type(service, TSP_SERVICE_TYPE) {
+            return;
+        }
+        if let Some(o) = service.as_object_mut() {
+            match &key {
+                Some(id) => {
+                    o.insert(TSP_ENCRYPTION_KEY_MEMBER.into(), json!(id));
+                }
+                None => {
+                    let dangling = o
+                        .get(TSP_ENCRYPTION_KEY_MEMBER)
+                        .and_then(Value::as_str)
+                        .is_some_and(|named| !live.contains(&absolute(&did, named)));
+                    if dangling {
+                        o.remove(TSP_ENCRYPTION_KEY_MEMBER);
+                    }
+                }
+            }
+        }
+    };
+    match services {
+        Value::Array(a) => a.iter_mut().for_each(&mut set),
+        v @ Value::Object(_) => set(v),
+        _ => {}
+    }
 }
 
 fn set_declaration(document: &mut Value, declaration: Option<CryptoPosture>) {

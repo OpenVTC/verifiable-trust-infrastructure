@@ -400,10 +400,14 @@ async fn pq_is_refused_while_the_own_identity_is_classical() {
     assert_eq!(code(&b), "vta/dids:ownIdentityClassical", "{b}");
 }
 
-/// Conformance item 1: a TSP service needs an mlkem768x25519 key this build
-/// cannot mint, so `hybrid` is `vta/dids:postureUnsupported` naming it.
+/// CONVENTIONS §21.3, §21.6; keys/_shared/0.5 §10: `hybrid` on an identity
+/// with a TSP service mints its `mlkem768x25519` `messaging` key, publishes it
+/// as a `Multikey` under `keyAgreement` and names it in the service's
+/// `encryptionKey`; the context's secrets carry its seed, typed and unprefixed,
+/// with the operational ML-DSA-65 key beside it; `classical` retires it and
+/// drops the member.
 #[tokio::test]
-async fn a_tsp_service_is_posture_unsupported_naming_the_key() {
+async fn a_tsp_service_gets_the_mlkem768x25519_key_and_its_secret_is_provisioned() {
     let h = H::new().await;
     let sa = Caller::super_admin();
     let (did, _) = h.create(&sa).await;
@@ -415,6 +419,148 @@ async fn a_tsp_service_is_posture_unsupported_naming_the_key() {
     }]);
     let b = h.update(&sa, &did, doc).await;
     assert_eq!(b["outcome"], "applied", "{b}");
+
+    h.set(&sa, json!({ "did": did, "posture": "hybrid" })).await;
+    let doc = h.document(&did).await;
+    let tsp_key = vta_key_roles::posture::tsp_key_id(&doc).expect("a TSP key");
+    assert_eq!(doc["service"][0]["encryptionKey"], json!(tsp_key), "{doc}");
+    let vm = doc["verificationMethod"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|vm| vm["id"] == json!(tsp_key))
+        .unwrap()
+        .clone();
+    assert_eq!(vm["type"], "Multikey");
+    let published = vm["publicKeyMultibase"].as_str().unwrap().to_string();
+    assert_eq!(
+        vta_sdk::keys::KeyType::from_public_multibase(&published),
+        Some(vta_sdk::keys::KeyType::MlKem768X25519)
+    );
+    if vta_key_roles::posture::PLAN_OPERATIONAL_ML_DSA {
+        assert_eq!(doc["cryptoPosture"], "hybrid", "{doc}");
+    }
+
+    // The secrets a service operating the context fetches
+    // (vta/contexts/secrets/1.0): the TSP seed under its own key type.
+    let mut ctx = crate::contexts::get_context(&h.state.contexts_ks, CONTEXT)
+        .await
+        .unwrap()
+        .unwrap();
+    ctx.did = Some(did.clone());
+    crate::contexts::store_context(&h.state.contexts_ks, &ctx)
+        .await
+        .unwrap();
+    let deps = crate::operations::export::ExportDeps {
+        keys_ks: &h.state.keys_ks,
+        contexts_ks: &h.state.contexts_ks,
+        imported_ks: &h.state.imported_ks,
+        audit: &h.state.audit_sink,
+        acl_ks: &h.state.acl_ks,
+        #[cfg(feature = "webvh")]
+        webvh_ks: &h.state.webvh_ks,
+        webs_ks: &h.state.webs_ks,
+        engine: &h.state.key_engine,
+    };
+    let bundle = crate::operations::export::build_did_secrets_bundle(
+        &deps,
+        &sa.auth,
+        CONTEXT,
+        crate::operations::keys::ExportChannel::EndToEnd("didcomm"),
+    )
+    .await
+    .unwrap();
+    let entry = bundle
+        .secrets
+        .iter()
+        .find(|e| e.key_id == tsp_key)
+        .expect("the TSP key's secret");
+    assert_eq!(entry.key_type, vta_sdk::keys::KeyType::MlKem768X25519);
+    assert!(entry.private_key_multibase.starts_with('u'));
+    let (_, seed) = multibase::decode(&entry.private_key_multibase).unwrap();
+    assert_eq!(seed.len(), 32);
+    let secret =
+        affinidi_tdk::secrets_resolver::secrets::Secret::from_mlkem768_x25519_seed(None, &seed)
+            .unwrap();
+    assert_eq!(secret.get_public_keymultibase().unwrap(), published);
+    if vta_key_roles::posture::PLAN_OPERATIONAL_ML_DSA {
+        assert!(
+            bundle
+                .secrets
+                .iter()
+                .any(|e| e.key_type == vta_sdk::keys::KeyType::MlDsa65),
+            "the operational ML-DSA-65 key is provisioned for TSP signing"
+        );
+    }
+    let wire = serde_json::to_value(
+        vta_sdk::protocols::context_management::secrets::ContextSecretsResultBody::from(bundle),
+    )
+    .unwrap();
+    assert!(
+        wire["secrets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["keyType"] == "mlkem768x25519"),
+        "{wire}"
+    );
+
+    // Down: retired for good, and the member that named it goes.
+    h.set(&sa, json!({ "did": did, "posture": "classical" }))
+        .await;
+    let doc = h.document(&did).await;
+    assert!(vta_key_roles::posture::tsp_key_id(&doc).is_none(), "{doc}");
+    assert!(doc["service"][0].get("encryptionKey").is_none(), "{doc}");
+}
+
+/// Conformance item 3: a single-key (level-1) identity asked for `hybrid` is
+/// `vta/dids:postureUnsupported`, naming the raise to run first; nothing is
+/// minted.
+#[tokio::test]
+async fn a_level_one_identity_is_posture_unsupported_naming_the_raise() {
+    use crate::operations::did_webvh::{
+        CreateDidWebvhDeps, CreateDidWebvhParams, create_did_webvh,
+    };
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = {
+        let config = h.state.config.read().await;
+        let resolver = h.state.did_resolver.as_ref().unwrap();
+        let deps = CreateDidWebvhDeps::from_app_state(&h.state, &config, resolver);
+        create_did_webvh(
+            &deps,
+            &sa.auth,
+            CreateDidWebvhParams {
+                context_id: CONTEXT.into(),
+                server_id: None,
+                url: Some("https://legacy.example/".into()),
+                path_mode: Default::default(),
+                domain: None,
+                label: Some("legacy".into()),
+                portable: false,
+                add_mediator_service: false,
+                add_tsp_service: Some(false),
+                additional_services: None,
+                pre_rotation_count: 1,
+                did_document: None,
+                did_log: None,
+                set_primary: false,
+                pre_derived: None,
+                signing_key_id: None,
+                ka_key_id: None,
+                template: None,
+                template_context: None,
+                template_vars: std::collections::HashMap::new(),
+                is_vta_identity: false,
+                did_method: None,
+                scid_also_known_as: Some(false),
+            },
+            "test",
+        )
+        .await
+        .expect("a level-1 identity")
+        .did
+    };
     let b = h
         .call(
             &sa,
@@ -422,9 +568,10 @@ async fn a_tsp_service_is_posture_unsupported_naming_the_key() {
         )
         .await;
     assert_eq!(code(&b), "vta/dids:postureUnsupported", "{b}");
-    assert_eq!(
-        b["payload"]["details"]["missing"],
-        json!(["mlkem768x25519"]),
+    assert!(
+        b["payload"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("dids upgrade")),
         "{b}"
     );
 }

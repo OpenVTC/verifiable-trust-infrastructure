@@ -134,7 +134,7 @@ use vta_key_roles::plan::{Plan, PlanSubject, StaleReason};
 use vta_key_roles::role_keys::{KeySlot, PendingKey, RoleKeyRequest};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::{KeyRecord, KeyStatus, KeyType as SdkKeyType};
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 use vta_sdk::webvh::WebvhDidRecord;
 
 use super::concurrency::DID_UPDATE_LOCKS;

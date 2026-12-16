@@ -35,7 +35,7 @@ use serde_json::Value;
 use tracing::{error, info};
 use vta_key_roles::role_keys::{ExportPolicy, KeySlot, RoleBinding};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
