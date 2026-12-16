@@ -8,9 +8,9 @@ use std::sync::Arc;
 
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::{DateTime, TimeDelta, Utc};
 use dtg_credentials::{DTGCredential, IssuerScope, WITNESSED_V1};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 use trust_tasks_rs::TrustTask;
 use trust_tasks_rs::validate::ValidatedPayload;
 use vta_sdk::provision_client::EphemeralSetupKey;
@@ -108,7 +108,7 @@ impl Harness {
         self.identity.witnessing().store()
     }
 
-    async fn send_at(&self, sender: &str, doc: &Value, now: DateTime<Utc>) -> Value {
+    async fn send_at(&self, sender: &str, doc: &Value, now: SystemTime) -> Value {
         match answer(
             &self.identity,
             sender,
@@ -133,7 +133,7 @@ impl Harness {
     }
 
     async fn send(&self, sender: &str, doc: &Value) -> Value {
-        self.send_at(sender, doc, Utc::now()).await
+        self.send_at(sender, doc, SystemTime::now()).await
     }
 
     /// Every raw value in every keyspace of the store, as text.
@@ -175,7 +175,7 @@ fn session_doc(opener: &str, witness: &str, parties: [&str; 2]) -> Value {
         "type": WITNESS_SESSION_V0_2,
         "issuer": opener,
         "recipient": witness,
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": rfc3339_offset(SystemTime::now()),
         "payload": { "parties": parties },
     })
 }
@@ -213,7 +213,7 @@ async fn submit_doc_with(by: &Key, witness: &str, thread: &str, payload: Value) 
         "type": WITNESS_SESSION_SUBMIT_V0_2,
         "issuer": by.did,
         "recipient": witness,
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": rfc3339_offset(SystemTime::now()),
         "payload": payload,
     }))
     .unwrap();
@@ -235,7 +235,8 @@ async fn vrc(issuer: &Key, subject: &str) -> Value {
         issuer.did.clone(),
         IssuerScope::Pairwise,
         subject.to_string(),
-        Utc::now() - TimeDelta::minutes(5),
+        // dtg-credentials takes chrono's `DateTime<Utc>`.
+        chrono::DateTime::<chrono::Utc>::from(SystemTime::now() - Duration::from_secs(5 * 60)),
         None,
     )
     .with_id(urn());
@@ -243,13 +244,14 @@ async fn vrc(issuer: &Key, subject: &str) -> Value {
 }
 
 /// `community`'s membership credential for `member`.
-async fn vmc(community: &Key, member: &str, valid_until: Option<DateTime<Utc>>) -> Value {
+async fn vmc(community: &Key, member: &str, valid_until: Option<SystemTime>) -> Value {
     let vc = DTGCredential::new_vmc(
         community.did.clone(),
         dtg_credentials::IssuerScope::Public,
         member.to_string(),
-        Utc::now() - TimeDelta::days(1),
-        valid_until,
+        // dtg-credentials takes chrono's `DateTime<Utc>`.
+        chrono::DateTime::<chrono::Utc>::from(SystemTime::now() - Duration::from_secs(86_400)),
+        valid_until.map(chrono::DateTime::<chrono::Utc>::from),
         false,
     )
     .with_id(urn());
@@ -388,7 +390,7 @@ async fn a_session_opens_with_a_fresh_challenge_and_is_stored_as_received() {
         serde_json::to_vec(&doc).unwrap(),
         "byte for byte"
     );
-    assert!(stored.expires_at > Utc::now() + TimeDelta::minutes(9));
+    assert!(stored.expires_at > SystemTime::now() + Duration::from_secs(9 * 60));
 
     // Bob's own session for the same exchange gets a different challenge.
     let doc2 = session_doc(&w.bob.did, w.witness_did(), [&w.alice.did, &w.bob.did]);
@@ -585,7 +587,8 @@ async fn at_capacity_an_open_identity_spares_a_partys_only_recent_session() {
     assert!(still_open(&carols).await, "Carol's only session survives");
 
     // A minute on, the oldest of them makes way.
-    let later = Utc::now() + TimeDelta::seconds(vti_witness::witness::EVICTION_MIN_AGE_SECS + 5);
+    let later = SystemTime::now()
+        + Duration::from_secs(vti_witness::witness::EVICTION_MIN_AGE_SECS as u64 + 5);
     let reply = w.h.send_at(&frank.did, &open_as(&frank), later).await;
     assert!(reply["payload"]["challenge"].is_string(), "{reply:#}");
     assert!(
@@ -634,7 +637,7 @@ async fn expired_sessions_do_not_count_and_are_swept() {
         }
     });
     let (doc, _) = w.open().await;
-    let later = Utc::now() + TimeDelta::seconds(5);
+    let later = SystemTime::now() + Duration::from_secs(5);
     let again = session_doc(&w.alice.did, w.witness_did(), [&w.alice.did, &w.bob.did]);
     let reply = w.h.send_at(&w.alice.did, &again, later).await;
     assert!(
@@ -674,7 +677,7 @@ async fn a_replayed_session_is_answered_once_and_a_reused_id_conflicts() {
     assert_eq!(again, first, "the first reply, verbatim");
     assert_eq!(
         w.h.store()
-            .open_sessions(w.witness_did(), Utc::now())
+            .open_sessions(w.witness_did(), SystemTime::now())
             .await
             .unwrap()
             .len(),
@@ -759,8 +762,12 @@ async fn a_submit_on_an_expired_or_unknown_session_is_a_challenge_mismatch() {
 
     let sub = submit_doc(&w.alice, w.witness_did(), id(&doc), p.clone()).await;
     let out =
-        w.h.send_at(&w.alice.did, &sub, Utc::now() + TimeDelta::seconds(5))
-            .await;
+        w.h.send_at(
+            &w.alice.did,
+            &sub,
+            SystemTime::now() + Duration::from_secs(5),
+        )
+        .await;
     assert_eq!(
         error_code(&out),
         "witness/session/submit:challengeMismatch",
@@ -1032,7 +1039,7 @@ async fn verification_resolves_only_the_issuers_that_can_count() {
         },
         w.h.identity.witnessing().policy(),
         &resolver,
-        Utc::now(),
+        SystemTime::now(),
     )
     .await
     .expect("the presentation verifies");
@@ -1145,7 +1152,7 @@ async fn presentation_failures_are_presentation_invalid() {
                     vmc(
                         &w.community,
                         &w.alice.did,
-                        Some(Utc::now() - TimeDelta::hours(1)),
+                        Some(SystemTime::now() - Duration::from_secs(3600)),
                     )
                     .await,
                 ];
@@ -1605,4 +1612,11 @@ async fn end_to_end_the_vwc_verifies_as_the_vtc_verifies_it() {
         !w.h.everything_stored().await.contains(&vp_proof),
         "the presentation is never stored"
     );
+}
+
+/// The text chrono's `to_rfc3339()` wrote (`+00:00`), as these documents
+/// always carried.
+fn rfc3339_offset(t: SystemTime) -> String {
+    let z = affinidi_time::format_rfc3339(t).unwrap();
+    format!("{}+00:00", z.strip_suffix('Z').unwrap())
 }

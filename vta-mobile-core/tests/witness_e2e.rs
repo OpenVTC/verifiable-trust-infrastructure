@@ -107,7 +107,7 @@ impl Witness {
             sender,
             document.as_bytes(),
             &TrustTaskVmResolver::did_key_only(),
-            Utc::now(),
+            std::time::SystemTime::from(Utc::now()),
         )
         .await
         {

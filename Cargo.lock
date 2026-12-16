@@ -13122,6 +13122,7 @@ dependencies = [
  "affinidi-messaging-sdk",
  "affinidi-secrets-resolver",
  "affinidi-tdk",
+ "affinidi-time",
  "anyhow",
  "async-trait",
  "axum",

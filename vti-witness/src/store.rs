@@ -26,8 +26,8 @@
 
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use vti_common::config::StoreConfig;
 use vti_common::store::{KeyspaceHandle, Store};
 
@@ -69,9 +69,11 @@ pub struct SessionRecord {
     /// The session document, verbatim.
     pub document: String,
     /// When it was opened.
-    pub opened_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub opened_at: SystemTime,
     /// When it stops being submittable.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
     /// Submissions on it whose presentation did not verify. The session is
     /// closed when this reaches `witness::MAX_FAILED_SUBMITS`. Absent on a row
     /// written before it was counted, which reads as none.
@@ -92,14 +94,17 @@ impl std::fmt::Debug for SessionRecord {
         f.debug_struct("SessionRecord")
             .field("identity_did", &self.identity_did)
             .field("session_id", &self.session_id)
-            .field("expires_at", &self.expires_at)
+            .field(
+                "expires_at",
+                &affinidi_time::format_rfc3339(self.expires_at).unwrap_or_default(),
+            )
             .finish_non_exhaustive()
     }
 }
 
 impl SessionRecord {
     /// Whether the session can no longer be submitted at `now`.
-    pub fn is_expired_at(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_expired_at(&self, now: SystemTime) -> bool {
         self.expires_at <= now
     }
 }
@@ -120,7 +125,8 @@ pub struct AttestationRecord {
     /// The witness identity that issued it.
     pub identity_did: String,
     /// When it was issued.
-    pub issued_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub issued_at: SystemTime,
 }
 
 /// The witness's store: one fjall database, three keyspaces.
@@ -178,7 +184,7 @@ impl WitnessStore {
     pub async fn open_sessions(
         &self,
         identity_did: &str,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> anyhow::Result<Vec<SessionRecord>> {
         let rows = self
             .sessions
@@ -273,7 +279,7 @@ impl WitnessStore {
     ///
     /// A session is removed with `take_raw` and re-checked, so a sweep racing a
     /// submit can only ever remove a session that was already expired.
-    pub async fn sweep(&self, now: DateTime<Utc>) -> anyhow::Result<usize> {
+    pub async fn sweep(&self, now: SystemTime) -> anyhow::Result<usize> {
         let mut removed = 0;
         let rows = self
             .sessions
@@ -293,12 +299,9 @@ impl WitnessStore {
                 removed += 1;
             }
         }
-        removed += vti_trust_task_server::accepted_store::sweep_expired(
-            &self.accepted,
-            std::time::SystemTime::from(now),
-        )
-        .await
-        .map_err(|e| anyhow::anyhow!("sweep the accepted-id record: {e}"))?;
+        removed += vti_trust_task_server::accepted_store::sweep_expired(&self.accepted, now)
+            .await
+            .map_err(|e| anyhow::anyhow!("sweep the accepted-id record: {e}"))?;
         removed += self.sweep_legacy_accepted(now).await?;
         Ok(removed)
     }
@@ -311,11 +314,12 @@ impl WitnessStore {
     ///
     /// Remove this once every deployment has run a release with it for longer
     /// than the thirty-day horizon (VTI-OPS-028).
-    async fn sweep_legacy_accepted(&self, now: DateTime<Utc>) -> anyhow::Result<usize> {
+    async fn sweep_legacy_accepted(&self, now: SystemTime) -> anyhow::Result<usize> {
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Legacy {
-            retain_until: DateTime<Utc>,
+            #[serde(with = "affinidi_time::serde_rfc3339")]
+            retain_until: SystemTime,
         }
         let rows = self
             .accepted
@@ -377,13 +381,40 @@ mod tests {
             challenge: "CHALLENGE-VALUE".into(),
             domain: "did:example:w".into(),
             document: "{\"secret-ish\":true}".into(),
-            opened_at: Utc::now(),
-            expires_at: Utc::now(),
+            opened_at: SystemTime::now(),
+            expires_at: SystemTime::now(),
             failed_submits: 0,
             inconclusive_submits: 0,
         };
         let shown = format!("{s:?}");
         assert!(!shown.contains("CHALLENGE-VALUE"), "{shown}");
         assert!(!shown.contains("secret-ish"), "{shown}");
+    }
+
+    /// Rows written while these fields were chrono's `DateTime<Utc>` (its
+    /// serde form: RFC 3339, `Z`, as many fractional digits as needed) read
+    /// back to the same instants and re-serialize byte for byte.
+    #[test]
+    fn rows_written_with_chrono_round_trip() {
+        let opened: chrono::DateTime<chrono::Utc> = "2026-12-13T05:00:00.123456Z".parse().unwrap();
+        let expires: chrono::DateTime<chrono::Utc> = "2026-12-13T05:10:00Z".parse().unwrap();
+        let session = format!(
+            r#"{{"identityDid":"did:example:w","sessionId":"urn:uuid:1","openerDid":"did:example:a","parties":["did:example:a","did:example:b"],"challenge":"c","domain":"did:example:w","document":"{{}}","openedAt":{},"expiresAt":{},"failedSubmits":0,"inconclusiveSubmits":1}}"#,
+            serde_json::to_string(&opened).unwrap(),
+            serde_json::to_string(&expires).unwrap(),
+        );
+        let row: SessionRecord = serde_json::from_str(&session).unwrap();
+        assert_eq!(row.opened_at, std::time::SystemTime::from(opened));
+        assert_eq!(row.expires_at, std::time::SystemTime::from(expires));
+        assert_eq!(serde_json::to_string(&row).unwrap(), session);
+
+        let issued: chrono::DateTime<chrono::Utc> = "2026-12-13T05:00:01.5Z".parse().unwrap();
+        let attestation = format!(
+            r#"{{"vwcId":"urn:uuid:2","vwcDigestMultibase":"z","submitterDid":"did:example:a","sessionId":"urn:uuid:1","identityDid":"did:example:w","issuedAt":{}}}"#,
+            serde_json::to_string(&issued).unwrap(),
+        );
+        let row: AttestationRecord = serde_json::from_str(&attestation).unwrap();
+        assert_eq!(row.issued_at, std::time::SystemTime::from(issued));
+        assert_eq!(serde_json::to_string(&row).unwrap(), attestation);
     }
 }
