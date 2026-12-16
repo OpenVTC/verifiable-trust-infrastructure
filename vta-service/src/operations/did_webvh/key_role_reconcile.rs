@@ -612,6 +612,12 @@ pub async fn reconcile_stalled(
         }
     }
     for plan in plans.stalled(clock(), APPLY_LEASE_SECS).await? {
+        // A held raise of this VTA's own identity is settled by `own_raise`,
+        // which switches the running VTA to its keys as it commits: a commit
+        // here would leave it signing with the retired level-1 keys.
+        if super::own_raise::is_held_own_raise(deps, &plan).await {
+            continue;
+        }
         match reconcile_one(deps, &plan.preview_id, clock).await {
             Ok(Some(r)) => out.push((plan.preview_id, r)),
             Ok(None) => {}
@@ -896,7 +902,7 @@ async fn settle(
 }
 
 /// Commit the entry locally, activate the plan's keys and spend it.
-async fn complete(
+pub(super) async fn complete(
     deps: &AppendDeps<'_>,
     plans: &PlanStore<'_>,
     claimed: ClaimedPlan,

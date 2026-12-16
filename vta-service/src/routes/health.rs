@@ -73,13 +73,16 @@ impl IntoResponse for VtaReadyResponse {
 
 /// `GET /readyz` — `200` while this VTA can serve requests; `503` while its
 /// store is unavailable, or while a switch to its changed own key ids is owed
-/// (#3340 review, L1). Read live each time, so it turns back to `200` once a
-/// retry switches (R6.2: no latched status). See `vti_common::health` for the
+/// (#3340 review, L1), or while a raise of its own identity is in flight
+/// (`did_webvh::own_raise`, VTI-KEY-147). Read live each time, so it turns
+/// back to `200` once a retry switches or the raise settles (R6.2: no latched
+/// status). See `vti_common::health` for the
 /// store check and why the mediator connection is not one of them.
 pub async fn readyz(State(state): State<AppState>) -> VtaReadyResponse {
     VtaReadyResponse::of(
         state.readiness.check().await,
-        crate::operations::own_key_switch::any_switch_owed(),
+        crate::operations::own_key_switch::any_switch_owed()
+            || crate::operations::own_identity::any_own_raise_in_flight(),
     )
 }
 

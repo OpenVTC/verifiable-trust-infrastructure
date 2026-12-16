@@ -271,6 +271,20 @@ sent over DIDComm or TSP is answered on the session the rotation ends, so its
 reply is lost and the caller sees a timeout although the rotation committed.
 Both tasks are keyed, so sending it again is safe.
 
+Raising the VTA's own identity to key assurance level 2
+(`vta/dids/upgrade/1.3`, VTI-KEY-147) ends the session too, earlier: from the
+moment the raise is published the host may serve a document that no longer
+lists the level-1 keys, so every key the VTA holds for its identity is refused
+at every door — the session's included, and the connect — until the VTA has
+switched to the level-2 keys, in process, once the host serves the raise.
+While the raise is in flight the VTA does not connect and `/readyz` answers
+503. A raise whose publish the host did not confirm, or that a restart
+interrupted, is settled in the background from what a resolver reads, and the
+VTA connects with its level-2 keys once it is. Once raised, a VTA whose own
+document cannot be read refuses to start rather than fall back to `#key-0` and
+`#key-1`, which the raise retired. Send the raise over REST: one sent over
+DIDComm or TSP is answered on the session it ends.
+
 A session must stay up for at least 60s to count as healthy and reset the
 backoff. A connect that succeeds and instantly drops is treated as a failed
 attempt, so a flapping mediator escalates the backoff instead of being retried at

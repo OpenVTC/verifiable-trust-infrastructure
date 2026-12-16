@@ -1323,9 +1323,10 @@ in `retry_safety`.
   must reload its secrets at a switch and at a retirement — which
   `own_key_switch::switch_to_own_document` now does, hooked into the own
   completion of a webvh / did:scid entry (`rotate::try_complete_own_rotation`)
-  and the did:webs role rotation; the raise and the retire/revoke doors keep
-  their refusals (`OWN_IDENTITY_UPGRADE_REFUSAL`, `OWN_IDENTITY_REFUSAL`) until
-  they call it. A restart loads only keys in force, because boot derives them
+  and the did:webs role rotation, and the raise of the VTA's own identity at
+  `vta/dids/upgrade/1.3` (`own_raise::switch_in`; 1.1 and 1.2 keep
+  `OWN_IDENTITY_UPGRADE_REFUSAL`); the retire/revoke doors keep their refusal
+  (`OWN_IDENTITY_REFUSAL`) until they call it. A restart loads only keys in force, because boot derives them
   through `derive_record_key`.
 - **Recorded, not changed:**
   - *No upper bound on `activatesAt` / `overlapUntil`, and no abort before

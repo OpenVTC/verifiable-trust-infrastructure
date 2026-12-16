@@ -150,9 +150,57 @@ fn refusals() -> std::sync::MutexGuard<'static, std::collections::HashMap<String
 }
 
 /// Whether the keys this VTA holds for `did` are refused
-/// ([`OWN_KEYS_REFUSED`]): they sign nothing.
+/// ([`OWN_KEYS_REFUSED`], or a raise of the identity in flight:
+/// [`own_raise_in_flight`]): they sign nothing.
 pub fn own_keys_refused(did: &str) -> bool {
-    refusals().contains_key(&own_identity_key(did))
+    refusals().contains_key(&own_identity_key(did)) || own_raise_in_flight(did)
+}
+
+/// The identities of this VTA whose raise to key assurance level 2
+/// (`vta/dids/upgrade`, VTI-KEY-147) is past its publish and not yet switched
+/// in process: the host may serve the level-2 document, which no longer lists
+/// the level-1 keys the VTA holds, and the level-2 keys are not installed yet
+/// (`did_webvh::own_raise`). While an identity is here every key held for it
+/// is refused at every door [`own_keys_refused`] guards — [`own_secret`], the
+/// messaging SDK's resolver, the connect — so a retired level-1 key signs,
+/// decrypts and authenticates nothing (VTI-KEY-125, the retired-key rule).
+/// Entered once the host is known (or not known not) to serve the raise, and
+/// left only once the switch installed the level-2 keys or the raise was
+/// withdrawn because the host serves the level-1 document. Never cleared by an
+/// own rotation's completion ([`clear_own_keys_refused`]), which is a
+/// different change. Process state: a boot finding a raise held enters it
+/// again (`own_raise::held_at_boot`).
+static OWN_RAISES_IN_FLIGHT: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<String>>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn raises_in_flight() -> std::sync::MutexGuard<'static, std::collections::HashSet<String>> {
+    OWN_RAISES_IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+}
+
+/// Whether a raise of `did`, this VTA's own identity, is in flight
+/// ([`OWN_RAISES_IN_FLIGHT`]).
+pub fn own_raise_in_flight(did: &str) -> bool {
+    raises_in_flight().contains(&own_identity_key(did))
+}
+
+/// Whether any raise of this VTA's own identity is in flight: `GET /readyz`
+/// answers `503` while one is, and turns back once it is settled (R6.2).
+pub fn any_own_raise_in_flight() -> bool {
+    !raises_in_flight().is_empty()
+}
+
+/// A raise of `did` is past its publish: every key held for it is refused
+/// until [`end_own_raise`].
+pub fn begin_own_raise(did: &str) {
+    raises_in_flight().insert(own_identity_key(did));
+}
+
+/// The raise of `did` is settled: switched to the level-2 keys, or withdrawn.
+pub fn end_own_raise(did: &str) {
+    raises_in_flight().remove(&own_identity_key(did));
 }
 
 /// Whether `public_key` (a `KeyRecord::public_key`) is material refused for

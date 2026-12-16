@@ -513,6 +513,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/did_webs/mod.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
+            "vta-service/src/operations/did_webvh/own_raise.rs",
             "vta-service/src/operations/dids/mod.rs",
             "vta-service/src/operations/notifications.rs",
             "vta-service/src/operations/passkey_requirement.rs",

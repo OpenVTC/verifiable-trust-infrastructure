@@ -993,6 +993,20 @@ pub async fn apply_for(
         return Err(AppError::NotFound(format!("{did} is no longer held here")).into());
     };
     let compromise = purpose == ChangePurpose::CompromiseRevocation;
+    // A raise of this VTA's own identity (VTI-KEY-147, `own_raise`): marked
+    // before anything is held or published, and never unmarked, so neither a
+    // boot nor a read of its own keys falls back to the level-1 convention
+    // once the raise may be served.
+    let own_vta = match deps.config.vta_did.clone() {
+        Some(vta_did)
+            if crate::operations::dids::role_keys::is_raise_plan(&plan)
+                && super::key_roles_rotate::is_own_identity(deps, did, did).await? =>
+        {
+            webvh_store::mark_own_raised(deps.webvh_ks, did, &plan.preview_id).await?;
+            Some(vta_did)
+        }
+        _ => None,
+    };
 
     let prepared: Option<PreparedEntry> = match plan.prepared.clone() {
         None => None,
@@ -1363,6 +1377,15 @@ pub async fn apply_for(
         format!("{}{}\n", with_newline(&head.log), entry.log_entry)
     };
     let hosted = head.record.server_id != "serverless";
+    if let Some(vta_did) = &own_vta {
+        // From the publish the host may serve the level-2 document, which
+        // lists no level-1 key: every key held for the identity is refused at
+        // every door, and the session a level-1 key authenticated is ended,
+        // until the switch (VTI-KEY-125, the retired-key rule). The publish
+        // and its read-back are the one ask the refusal allows.
+        crate::operations::own_identity::begin_own_raise(vta_did);
+        crate::operations::own_identity::end_own_sessions(&**deps.didcomm_bridge).await;
+    }
     if hosted {
         let published = webvh_store::get_published_version(deps.webvh_ks, did).await?;
         if published.as_deref() != Some(entry.version_id.as_str()) {
@@ -1372,7 +1395,10 @@ pub async fn apply_for(
             plans
                 .record_publish_attempt(&plan.preview_id, Utc::now().timestamp())
                 .await?;
-            match publish(deps, &head.record, &full_log).await {
+            let own_ask = own_vta.as_deref();
+            match super::own_raise::as_own_ask(own_ask, publish(deps, &head.record, &full_log))
+                .await
+            {
                 Ok(()) => {}
                 // A failed or timed-out send is no proof the publish was
                 // dropped (R1.1): it may land after any read-back. So the
@@ -1382,10 +1408,13 @@ pub async fn apply_for(
                 // claimed: never released, never reaped, holding the identity
                 // against every other change, and resumed by the same request
                 // with this same entry.
-                Err(e) => match host_head(deps, &head.record).await {
-                    Ok(Some(v)) if v == entry.version_id => {}
-                    _ => return Err(AppendError::PublishUnconfirmed(e)),
-                },
+                Err(e) => {
+                    match super::own_raise::as_own_ask(own_ask, host_head(deps, &head.record)).await
+                    {
+                        Ok(Some(v)) if v == entry.version_id => {}
+                        _ => return Err(AppendError::PublishUnconfirmed(e)),
+                    }
+                }
             }
         }
     }

@@ -1180,6 +1180,54 @@ interleaved because D4 pulls them forward.
    the bindings its attestation key was signable through
    `keys/sign-document`.) Its `messaging` key, which signs nothing, is not
    bound yet.
+   *Slice 7, as built (decisions B and C: opt-in, no restart, no new DID):*
+   `vta/dids/upgrade/1.3` raises the VTA's own did:webvh or did:scid identity
+   in place (VTI-KEY-147); 1.1 and 1.2 still refuse it, naming 1.3, the only
+   version whose `_shared/0.4` names the ML-KEM-1024 key the raise carries.
+   The layout is the `vta-key-roles` template's (VTI-KEY-196: attestation
+   Ed25519 + ML-DSA-44, operational Ed25519, messaging X25519, a level-2
+   update key); a caller's other `layout` is refused. Every ML-KEM-1024 key
+   the document lists is carried into `messaging` with its recorded
+   derivation path, under a key-derived id (VTI-KEY-150), its level-1 id
+   retired. The append (`key_role_append::apply_for`) adds, for the own
+   identity only: the raise marker (`webvh_store::mark_own_raised`, row
+   `own_raised:<log DID>`, never removed) before anything is held; then, with
+   the `retire_pending` marks of `#key-0` (unless kept), `#key-1` and
+   `#sealed-transfer-0` written before the entry is held, the raise **in
+   flight** from the publish (`own_identity::begin_own_raise`): every key held
+   for the identity is refused at every door `own_keys_refused` guards
+   (`own_secret`, the messaging SDK's resolver — DIDComm unpack and pack,
+   mediator authentication — and the connect), the live session is ended, and
+   `/readyz` answers 503. The publish and its read-back are the one ask the
+   refusal allows (`asking_the_host`). The commit's activation batch revokes
+   the level-1 records with the level-2 keys' role bindings (attestation,
+   operational, messaging, update). Then #3340's switch, forced
+   (`own_raise::switch_in`): the running VTA signs Trust Task replies with the
+   new operational key and issues with a proof set; the level-1 material is
+   retired for good. A raise left in flight — a publish the host did not
+   confirm, a crash between publish and commit, a switch that never ran — is
+   settled by `own_raise::spawn`'s supervisor from what a resolver reads (the
+   host refuses `did/info` signed by the level-1 key once it serves the raise,
+   and the level-2 key is not loaded before the switch): served, it is
+   committed and switched; the base still served, the same entry is published
+   again. It is never withdrawn automatically: a publish the host did not
+   acknowledge may land later (R1.1), and a withdrawn raise the host then
+   serves would leave the VTA signing with keys its document does not list;
+   the operator escape is the way out of one the host will never take. The
+   generic reconciler leaves a held own raise alone (it would commit without
+   the switch). At boot, once the marker is set, a document that cannot be
+   read strictly refuses the start whatever `allow_degraded` says
+   (`own_raise::refuse_boot_if_unreadable`) and `self_keys` serves no key
+   rather than the level-1 convention; a held own raise is in flight again
+   (`own_raise::held_at_boot`) before the own keys load. The preview carries
+   what the spec's `PreviewWarning` cannot name under
+   `ext["org.openvtc.own-identity-raise"]`: consumers need the SDK that
+   verifies proof sets (#3328, decision D), level-2 provisioning needs
+   `sign-attestation` (a super-admin), what changes in the document, and that
+   the keys are refused from the publish to the switch. Not yet: a `pnm`
+   command for `vta/dids/upgrade` (no client surface for it exists), and a
+   guard keeping `vta/dids/update` / `keys/add` from changing the raised own
+   identity's keys outside the switch.
 10. TSP `pq` once the upstream resolver gap closes (§6.4).
 
 ## 11. Open questions

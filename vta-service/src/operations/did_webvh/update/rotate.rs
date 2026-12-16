@@ -2060,7 +2060,7 @@ async fn rotation_staged(
 /// What a resolver reads for this VTA's own DID now, as a JSON document:
 /// fetched afresh, never the copy this VTA seeded into its cache from its
 /// local log at the commit.
-async fn published_own_document(
+pub(crate) async fn published_own_document(
     resolver: &affinidi_did_resolver_cache_sdk::DIDCacheClient,
     did: &str,
 ) -> Result<Value, String> {

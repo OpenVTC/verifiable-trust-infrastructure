@@ -221,6 +221,22 @@ When adding a flow, add it here and a line to the root index.
   `retry_owed_switch` is the one retry owner, bounded. `switch_own_keys`
   refuses retired material, so no retry brings an old key back. Never clear
   `RETIRED_OWN_SECRETS`.
+  **Raising the VTA's own identity** (`vta/dids/upgrade/1.3` only,
+  VTI-KEY-147; `did_webvh::own_raise`): the raise marker
+  (`webvh_store::mark_own_raised`) is written before anything is held and
+  never removed — once set, boot refuses to start on an own document it
+  cannot read strictly (`own_raise::refuse_boot_if_unreadable`) and
+  `self_keys` serves no key rather than `#key-0`/`#key-1`. From the publish
+  the raise is in flight (`own_identity::begin_own_raise`, a set of its own,
+  never cleared by an own rotation's completion): `own_keys_refused` is true,
+  the session is ended, `/readyz` is 503, and only the publish and its
+  read-back ask the host (`asking_the_host`). It leaves flight only through
+  `own_raise::switch_in` (forced switch after the commit) or never: a held
+  own raise is settled by `own_raise::spawn` from a resolver's read — never
+  `did/info`, which the host refuses once it serves the raise — published
+  again while the base is served, and never withdrawn automatically. The
+  generic reconciler skips it (`is_held_own_raise`); never let another path
+  commit an own raise without the switch.
   The startup queue recovery runs inside `supervise`, past the own-rotation
   gate, and never while the keys are refused (`startup_recovery_may_run`);
   the first connect attempt claims it whether or not it ran
