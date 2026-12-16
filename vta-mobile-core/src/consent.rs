@@ -36,7 +36,6 @@
 //! device MUST NOT prompt (the spec's `untrusted_issuer` rule). See
 //! [`crate::proof::verify_signed_request`].
 
-use chrono::DateTime;
 use trust_tasks_rs::TrustTask;
 use vti_specs::task_consent::decision::v0_2 as decision;
 
@@ -281,11 +280,10 @@ fn assemble_decision(
     d: decision::Decision,
     reason: Option<String>,
 ) -> Result<TrustTask<decision::Payload>, FfiError> {
-    let issued_at = DateTime::parse_from_rfc3339(&draft.issued_at)
-        .map_err(|e| FfiError::InvalidInput {
+    let issued_at =
+        affinidi_time::parse_rfc3339(&draft.issued_at).map_err(|e| FfiError::InvalidInput {
             reason: format!("issued_at is not an RFC 3339 timestamp: {e}"),
-        })?
-        .with_timezone(&chrono::Utc);
+        })?;
 
     let payload: decision::Payload = decision::Payload::builder()
         .challenge(decision::PayloadChallenge::try_from(draft.challenge.clone()).map_err(conv)?)

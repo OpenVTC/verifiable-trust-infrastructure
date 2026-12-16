@@ -35,9 +35,9 @@ trust-tasks-rs = { workspace = true }
 # The generated Trust Task wire types, at the versions VTI pins (CLAUDE.md,
 # "Pinning a task version").
 vti-specs = { path = "../vti-specs", version = "0.32" }
-# Parsing the caller-supplied `issuedAt` (RFC 3339) into the DateTime<Utc> the
+# Parsing the caller-supplied `issuedAt` (RFC 3339) into the instant the
 # TrustTask envelope carries.
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 # Data Integrity proof construction for the DID-signed step-up gate.
 # `prepare_sign_input` does the eddsa-jcs-2022 canonicalization/hashing; the
 # native Signer signs the result (key never enters Rust); we assemble the proof.

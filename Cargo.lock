@@ -2779,8 +2779,8 @@ name = "cnm-cli"
 version = "0.79.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
+ "affinidi-time",
  "base64 0.23.1",
- "chrono",
  "clap",
  "clap_complete",
  "dialoguer",
@@ -11971,8 +11971,8 @@ dependencies = [
  "affinidi-messaging-didcomm",
  "affinidi-secrets-resolver",
  "affinidi-tdk",
+ "affinidi-time",
  "base64 0.23.1",
- "chrono",
  "dtg-credentials",
  "ed25519-dalek 3.0.0",
  "multibase",
@@ -12426,7 +12426,6 @@ version = "0.67.0"
 dependencies = [
  "affinidi-time",
  "base64 0.23.1",
- "chrono",
  "ed25519-dalek 3.0.0",
  "multibase",
  "reqwest",

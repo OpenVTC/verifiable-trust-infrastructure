@@ -167,11 +167,10 @@ fn signed<P: Payload + Serialize + DeserializeOwned + ValidatedPayload>(
         reason: format!("the payload does not match the task's schema: {e}"),
     })?;
     let payload: P = serde_json::from_value(value).map_err(invalid)?;
-    let issued_at = chrono::DateTime::parse_from_rfc3339(&env.issued_at)
-        .map_err(|e| FfiError::InvalidInput {
+    let issued_at =
+        affinidi_time::parse_rfc3339(&env.issued_at).map_err(|e| FfiError::InvalidInput {
             reason: format!("issued_at is not an RFC 3339 timestamp: {e}"),
-        })?
-        .with_timezone(&chrono::Utc);
+        })?;
     let mut doc = TrustTask::for_payload(env.id.clone(), payload);
     doc.issuer = Some(env.holder_did.clone());
     doc.recipient = Some(env.vta_did.clone());

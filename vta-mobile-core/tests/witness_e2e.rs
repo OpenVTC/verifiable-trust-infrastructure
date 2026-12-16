@@ -9,7 +9,6 @@
 //! The relationship DID is a `did:peer:2` over a key the VTA holds (the shape openvtc mints);
 //! the witness, the community and the wallet are `did:key`s held by the test. No network.
 
-use chrono::{TimeDelta, Utc};
 use dtg_credentials::{DTGCredential, IssuerScope};
 use ed25519_dalek::{Signer as _, SigningKey};
 use serde_json::{Value, json};
@@ -107,7 +106,7 @@ impl Witness {
             sender,
             document.as_bytes(),
             &TrustTaskVmResolver::did_key_only(),
-            std::time::SystemTime::from(Utc::now()),
+            affinidi_time::now(),
         )
         .await
         {
@@ -211,7 +210,7 @@ impl World {
             self.relationship.clone(),
             IssuerScope::Pairwise,
             self.counterparty.clone(),
-            Utc::now() - TimeDelta::minutes(5),
+            (affinidi_time::now() - std::time::Duration::from_secs(5 * 60)).into(),
             None,
         )
         .with_id(urn());
@@ -247,7 +246,7 @@ impl World {
             community.did.clone(),
             dtg_credentials::IssuerScope::Public,
             self.relationship.clone(),
-            Utc::now() - TimeDelta::days(1),
+            (affinidi_time::now() - std::time::Duration::from_secs(86_400)).into(),
             None,
             false,
         )
@@ -275,7 +274,7 @@ impl World {
                 status: CredentialStatus::Valid,
                 valid_from: None,
                 valid_until: None,
-                received_at: Utc::now().to_rfc3339(),
+                received_at: vta_sdk::tt_time::now_rfc3339_offset(),
                 source: None,
                 tags: Default::default(),
                 body: serde_json::to_vec(&vc).unwrap(),
@@ -302,7 +301,7 @@ impl World {
             vta_did: self.vta.vta_did().to_string(),
             // Whole seconds, `Z`: the proof's `created` is this string, and a verifier
             // re-serialises it; a fractional `+00:00` form signs bytes the VTA never sees.
-            issued_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            issued_at: vta_sdk::tt_time::now_rfc3339_secs(),
         };
         let request = build_witness_task(
             env,

@@ -62,8 +62,8 @@ pub fn link(community_did: &str, handoff: &Value, now: i64) -> Option<StepUpLink
         })?;
     let handoff_exp = handoff["expiresAt"]
         .as_str()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.timestamp())?;
+        .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
+        .map(affinidi_time::unix_seconds)?;
     let expires_at = handoff_exp.min(now + MAX_LINK_LIFE_SECS);
     if expires_at <= now {
         return None;

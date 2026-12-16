@@ -234,11 +234,13 @@ mod tests {
             crate::session::AuthEnvelope {
                 id: format!(
                     "urn:uuid:test-tsp-ping-{seed_byte}-{}",
-                    chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_nanos())
                 ),
                 holder_did: holder_did.clone(),
                 vta_did: vta_did.clone(),
-                issued_at: chrono::Utc::now().to_rfc3339(),
+                issued_at: vta_sdk::tt_time::now_rfc3339_offset(),
             },
             Box::new(Stub {
                 sk: sk.clone(),
@@ -266,13 +268,15 @@ mod tests {
         // pass once and then be rejected as a replay on every rerun.
         let request_id = format!(
             "urn:uuid:test-tsp-whoami-{seed_byte}-{}",
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
         );
         let env = crate::session::AuthEnvelope {
             id: request_id.clone(),
             holder_did: holder_did.clone(),
             vta_did: vta_did.clone(),
-            issued_at: chrono::Utc::now().to_rfc3339(),
+            issued_at: vta_sdk::tt_time::now_rfc3339_offset(),
         };
         let doc = crate::session::build_whoami(
             env,
