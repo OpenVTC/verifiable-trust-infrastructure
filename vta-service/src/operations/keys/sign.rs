@@ -205,12 +205,6 @@ pub(super) async fn sign_payload_bytes(
     let stored_id = record.key_id.clone();
     let key_id = stored_id.as_str();
 
-    if record.status != KeyStatus::Active {
-        return Err(AppError::Validation(
-            "cannot sign with a revoked key".into(),
-        ));
-    }
-
     // A key bound to a role of an identity is held to its role (VTI-KEY-110,
     // VTI-KEY-113, VTI-VTA-009). `key_use` is what the operation that built
     // the bytes says they are: every `keys/sign*` door and a room's
@@ -220,6 +214,13 @@ pub(super) async fn sign_payload_bytes(
     // which an `update` key of that one identity alone may serve. After the
     // scope check, so a caller learns this only of a key it could already
     // reach.
+    //
+    // This is also the one refusal of a key that is not `Active` (VTI-KEY-125):
+    // `require_key_use` holds every key, bound or not, to its record's status,
+    // audited and alerted, and the `keys/sign*` doors answer it as their
+    // declared `failedPrecondition` ("the named key exists but its `status` is
+    // not `active`"). Never refuse it here first as a validation error, which
+    // reaches the wire as `malformedRequest` and is not audited.
     crate::operations::key_custody::require_key_use(
         keys_ks, audit, &auth.did, key_id, key_use, channel,
     )
