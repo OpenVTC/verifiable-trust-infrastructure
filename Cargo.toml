@@ -884,7 +884,10 @@ trust-tasks-capability-client = "0.46"
 # SealedCredentialCleartext, which the console and `vta_sdk::openapi` read.
 # 0.3.1: an anyOf of objects reads each branch from its own copy of the value
 # (trust-tasks-tf #1421) — the hcp/entries/* Disclosure-or-Entry members.
-trust-tasks-build = "0.4"
+# 0.4.1: a `not` naming two or more members ("not all at once") no longer drops
+# them (trust-tasks-tf #1572) — provision/integration 0.4/0.5's kemKey and
+# mlKem1024Key.
+trust-tasks-build = "0.4.1"
 trust-tasks-https = { version = "0.47", default-features = false, features = ["server", "client", "jwt"] }
 # The DIDComm binding. Carries `ENVELOPE_TYPE` — the one `type` every
 # Trust-Task DIDComm message must use, with the `TrustTask<P>` as its body —
