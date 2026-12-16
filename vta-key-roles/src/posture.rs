@@ -11,14 +11,16 @@
 //! plan from the document it holds and never takes a serialised one from a
 //! request), then [`render_change`] writes the next document.
 //!
-//! Two parts of suite `2026` (§21.2) are not planned by this build:
+//! **The operational ML-DSA-65 key** ([`PLAN_OPERATIONAL_ML_DSA`], on) is
+//! minted under `authentication` for TSP signing (VTI-KEY-223). Trust Task
+//! requests and replies stay single Ed25519: nothing requires or emits an
+//! ML-DSA proof on a Trust Task document until the framework defines proof
+//! sets for them, and the published-algorithm rule (VTI-KEY-222) binds only
+//! attestation proofs. With it, a `hybrid` change publishes the whole suite
+//! and declares `cryptoPosture`.
 //!
-//! - **The operational ML-DSA-65 key** ([`PLAN_OPERATIONAL_ML_DSA`], off): a
-//!   Trust Task reply carries one proof, so a document publishing an
-//!   operational ML-DSA key would promise proofs replies cannot carry until the
-//!   framework defines a reply proof set (VTI-KEY-223). Until then a `hybrid`
-//!   or `pq` change mints the rest of the suite and does **not** declare
-//!   `cryptoPosture` (§21.1 item 2: only the full suite declares).
+//! One part of suite `2026` (§21.2) is not planned by this build:
+//!
 //! - **The `mlkem768x25519` TSP key**: this build's key types cannot name or
 //!   mint it, so a `hybrid` or `pq` change to a document with a `TSPTransport`
 //!   service is refused with `vta/dids:postureUnsupported`, `missing`
@@ -39,9 +41,10 @@ use crate::render::{
 };
 
 /// Whether a `hybrid` or `pq` plan mints the operational ML-DSA-65 key of
-/// suite `2026` (§21.2 item 1). Off until Trust Task replies can carry a proof
-/// set (VTI-KEY-223); turning it on is this one line.
-pub const PLAN_OPERATIONAL_ML_DSA: bool = false;
+/// suite `2026` (§21.2 item 1), under `authentication` (VTI-KEY-223). It signs
+/// TSP only: Trust Task documents keep their single Ed25519 proof. Turning it
+/// off again is this one line, and leaves `hybrid` undeclared.
+pub const PLAN_OPERATIONAL_ML_DSA: bool = true;
 
 /// `vta/dids:postureUnsupported` (CONVENTIONS §17, §21).
 pub const POSTURE_UNSUPPORTED: &str = "vta/dids:postureUnsupported";

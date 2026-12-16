@@ -678,14 +678,17 @@ pub async fn cmd_did_posture(
                 let version = applied.new_version_id.as_deref().unwrap_or("(unchanged)");
                 let now = applied.posture.to_string();
                 if now == posture {
-                    println!("{GREEN}{did} is {now}{RESET} at {version}.");
+                    println!(
+                        "{GREEN}{did} is {now}{RESET} at {version}: the document declares it."
+                    );
                 } else {
-                    // Published, but not the whole suite: nothing declared, so
-                    // readers take what the document publishes (CONVENTIONS §21.1).
+                    // Published, but the suite is not whole (nothing declared,
+                    // so readers take what the document publishes,
+                    // CONVENTIONS §21.1).
                     println!(
                         "{GREEN}Published{RESET} at {version}. {did} reads as {now}: the \
-                         {posture} suite is not complete on this VTA yet, so the document does \
-                         not declare {posture}."
+                         {posture} suite is not complete on this VTA, so the document does not \
+                         declare {posture}."
                     );
                 }
                 return Ok(());

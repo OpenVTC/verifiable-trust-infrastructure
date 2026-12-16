@@ -872,9 +872,13 @@ When adding a flow, add it here and a line to the root index.
   and a compile-time assertion makes turning the switch on replace it with the
   ML-DSA proof check. Never let a config value boot a VTA that then refuses
   its own operator. The
-  operational ML-DSA-65 key is behind `PLAN_OPERATIONAL_ML_DSA` (off until
-  the reply proof set, VTI-KEY-223), so hybrid/pq publish keys and accept
-  lists but declare nothing. Never change an existing attestation key's
+  operational ML-DSA-65 key (`PLAN_OPERATIONAL_ML_DSA`, on) is minted under
+  `authentication` for **TSP signing only** (VTI-KEY-223), so `hybrid`
+  publishes the whole suite and declares `cryptoPosture`. Trust Task requests
+  and replies stay single Ed25519: never require or emit an ML-DSA proof on a
+  Trust Task document, and never apply the published-algorithm rule
+  (VTI-KEY-222, attestation only) to authentication proofs, until proof sets
+  land in vta-sdk (`dids_posture_tests` holds this). Never change an existing attestation key's
   algorithm; a new one is mldsa44 unless `attestationKeyType` names a draft.
   `[crypto] posture` absent keeps today's behaviour (`pq_hybrid_didcomm`);
   `pq`, once available, derives `min_sealed_transfer_version = 3`, which an

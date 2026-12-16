@@ -197,6 +197,17 @@ impl H {
         )
     }
 
+    /// The VTA's reply to `payload`, signed as the spine signs every reply.
+    async fn signed_reply(&self, caller: &Caller, payload: Value) -> Value {
+        let out = handle_posture_set(
+            &self.state,
+            &caller.auth,
+            doc_with(&caller.auth.did, POSTURE, payload),
+        )
+        .await;
+        body(&crate::trust_tasks::sign_response(&self.state, out).await)
+    }
+
     /// Preview, hold, approve and apply `payload`; the applied response.
     async fn set(&self, caller: &Caller, payload: Value) -> Value {
         let b = self.call(caller, payload.clone()).await;
@@ -516,12 +527,151 @@ async fn a_dry_runs_plan_is_applied_by_its_preview_id() {
     }
     let b = h.call(&sa, apply).await;
     assert_eq!(b["payload"]["outcome"], "applied", "{b}");
-    // The keys and accept lists are published, but the suite is not whole
-    // until the operational ML-DSA-65 key is planned (`PLAN_OPERATIONAL_ML_DSA`),
-    // so nothing is declared and the effective posture reads `classical`
-    // (CONVENTIONS §21.1).
-    assert_eq!(b["payload"]["posture"], "classical", "{b}");
+    // The whole suite is published (the operational ML-DSA-65 key with it),
+    // so the document declares the posture (CONVENTIONS §21.1).
+    assert_eq!(b["payload"]["posture"], "hybrid", "{b}");
     let doc = h.document(&did).await;
-    assert!(doc.get("cryptoPosture").is_none(), "{doc}");
+    assert_eq!(doc["cryptoPosture"], "hybrid", "{doc}");
     assert!(vta_key_roles::posture::reaches_pq_hybrid(&doc), "{doc}");
+}
+
+/// The method `doc` lists under `authentication` whose key's multibase
+/// starts with `multibase_prefix`.
+fn authentication_vm(doc: &Value, multibase_prefix: &str) -> String {
+    let ids: Vec<&str> = doc["authentication"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    doc["verificationMethod"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|vm| {
+            ids.contains(&vm["id"].as_str().unwrap())
+                && vm["publicKeyMultibase"]
+                    .as_str()
+                    .is_some_and(|m| m.starts_with(multibase_prefix))
+        })
+        .unwrap_or_else(|| panic!("no {multibase_prefix} authentication key: {doc}"))["id"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// VTI-KEY-223 scope: the operational ML-DSA-65 key signs TSP only. A
+/// `hybrid` DID publishing it under `authentication` still has its single
+/// Ed25519-signed Trust Task requests accepted — the published-algorithm rule
+/// (VTI-KEY-222) is not applied to authentication proofs — and the VTA's
+/// replies keep their single Ed25519 proof.
+#[tokio::test]
+async fn a_hybrid_dids_ed25519_trust_task_requests_are_accepted_and_replies_unchanged() {
+    use affinidi_data_integrity::DataIntegrityProof;
+    use affinidi_data_integrity::SignOptions;
+
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.with_didcomm(&sa).await;
+    let before = h
+        .signed_reply(
+            &sa,
+            json!({ "did": did, "posture": "classical", "dryRun": true }),
+        )
+        .await;
+    h.set(&sa, json!({ "did": did, "posture": "hybrid" })).await;
+    let doc = h.document(&did).await;
+    assert_eq!(doc["cryptoPosture"], "hybrid", "{doc}");
+    let ed_vm = authentication_vm(&doc, "z6Mk");
+    // An ML-DSA-65 key published beside it, for TSP.
+    let pq_vm = doc["authentication"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|id| *id != ed_vm)
+        .unwrap_or_else(|| panic!("no ML-DSA-65 authentication key: {doc}"));
+    let pq = doc["verificationMethod"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|vm| vm["id"] == *pq_vm)
+        .unwrap();
+    assert!(
+        matches!(
+            vta_sdk::keys::KeyType::from_public_multibase(
+                pq["publicKeyMultibase"].as_str().unwrap()
+            ),
+            Some(vta_sdk::keys::KeyType::MlDsa65)
+        ),
+        "{pq}"
+    );
+
+    // The DID's Ed25519 operational key signs a Trust Task request alone.
+    let record: vta_sdk::keys::KeyRecord = h
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&ed_vm))
+        .await
+        .unwrap()
+        .unwrap();
+    let key = crate::operations::key_custody::derive_record_key(
+        &h.state.contexts_ks,
+        &h.state.keys_ks,
+        &h.state.key_engine,
+        &h.state.audit_sink,
+        "test",
+        &record,
+        "test",
+    )
+    .await
+    .unwrap();
+    let seed: [u8; 32] = *key.ed25519_signing_key_bytes().unwrap();
+    let secret = affinidi_tdk::secrets_resolver::secrets::Secret::generate_ed25519(
+        Some(&ed_vm),
+        Some(&seed),
+    );
+    let mut request = serde_json::to_value(doc_with(
+        &did,
+        "https://trusttasks.org/spec/vta/dids/keys/list/1.2",
+        json!({ "did": did }),
+    ))
+    .unwrap();
+    let proof = DataIntegrityProof::sign(
+        &request,
+        &secret,
+        SignOptions::new().with_proof_purpose("authentication"),
+    )
+    .await
+    .unwrap();
+    request["proof"] = serde_json::to_value(&proof).unwrap();
+
+    let mut cache = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+        .await
+        .unwrap();
+    cache
+        .add_did_document(&did, serde_json::from_value(doc.clone()).unwrap())
+        .await;
+    let resolver = vti_common::auth::TrustTaskVmResolver::new(cache);
+    let signer = vti_common::auth::verify_trust_task_proof_value(&request, &resolver)
+        .await
+        .expect("a single Ed25519 proof from a hybrid DID is accepted");
+    assert_eq!(signer, did);
+
+    // The VTA's replies: one Ed25519 proof, as before the change.
+    let after = h
+        .signed_reply(
+            &sa,
+            json!({ "did": did, "posture": "hybrid", "dryRun": true }),
+        )
+        .await;
+    for reply in [&before, &after] {
+        let proof = &reply["proof"];
+        assert!(proof.is_object(), "one proof, not a set: {reply}");
+        assert_eq!(proof["cryptosuite"], "eddsa-jcs-2022", "{reply}");
+    }
+    assert_eq!(
+        before["proof"]["verificationMethod"], after["proof"]["verificationMethod"],
+        "the same signing key"
+    );
 }
