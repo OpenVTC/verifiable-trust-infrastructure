@@ -11,7 +11,10 @@ local/dev VTA builds it behind the `tee` feature.
 - **`anchor`** — the DynamoDB-backed anti-rollback anchor MAC.
 - **`admin_bootstrap`** — Mode-B first-boot admin provisioning + the single-use
   carve-out.
-- **`did_autogen`** — first-boot DID autogeneration.
+- **`did_autogen`** — first-boot identity reconciliation (store wins, a baked
+  `vta_did` is persisted, template and did:webs together are refused) and the
+  level-1 did:webvh mint (`[tee.kms] key_assurance_level = 1`). Level 2, the
+  default, is minted above this crate, by `vta_service::tee_webvh`.
 - **`mnemonic_guard`** — the one-shot, timed, zeroized mnemonic export window.
 
 Depends only on the extracted leaf/foundation crates (`vti-common`,

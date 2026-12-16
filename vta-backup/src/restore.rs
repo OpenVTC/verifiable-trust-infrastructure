@@ -509,7 +509,12 @@ async fn write_deployment_rows(
             if let Some(did) = &restored.vta_did {
                 // The enclave's identity lives in the store (config is
                 // parent-delivered each boot, and a stored identity wins over
-                // it — `did_autogen`), so this is what makes it stick.
+                // it — `did_autogen`), so this is what makes it stick. A
+                // key-role identity's raise marker (`webvh ▸ own_raised:`,
+                // which makes boot read its document strictly) is not written
+                // here: it is a backed-up row like the log, carried by the
+                // restore itself, never environment-bound. The enclave test
+                // in `restore_tests` holds the three together.
                 keys.insert_raw(TEE_VTA_DID_KEY, did.as_bytes().to_vec())
                     .await?;
                 if let Some(log) = target

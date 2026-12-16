@@ -5526,7 +5526,7 @@ mod tests {
             create_own_identity(
                 &deps,
                 &state.dids_plans_ks,
-                &crate::setup::FirstBootAuthority::for_tests(),
+                &crate::first_boot::FirstBootAuthority::for_tests(),
                 OwnKeyRoleIdentity::new("https://vta.example/", Vec::new(), false),
             )
             .await

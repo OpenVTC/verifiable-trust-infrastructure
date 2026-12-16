@@ -6,6 +6,13 @@
 //! to disk for the operator to upload to their WebVH server.
 //!
 //! On subsequent boots, the DID is restored from the store.
+//!
+//! Only a level-1 identity (`[tee.kms] key_assurance_level = 1`) is minted
+//! here. At level 2, the default since 2026-12-16 (VTI-KEY-196), this module
+//! still settles the store-wins, baked-DID and both-configured checks, then
+//! returns without minting: `vta_service::tee_webvh::
+//! maybe_generate_key_role_vta_did` mints the key-role identity, through the
+//! creation `vta setup` runs.
 
 use std::sync::Arc;
 
@@ -142,6 +149,29 @@ pub async fn maybe_generate_vta_did(
         _ => return Ok(()),
     };
     let template = kms_config.vta_did_template.as_ref().unwrap();
+
+    // VTI-KEY-196: a new VTA is key assurance level 2 by default (the
+    // decision of 2026-12-16). Level 2 is minted by
+    // `vta_service::tee_webvh::maybe_generate_key_role_vta_did`, which runs
+    // next: the key-role creation lives in the service's `did:webvh`
+    // operations, above this crate. Only level 1 is minted here.
+    match kms_config.key_assurance_level {
+        1 => {}
+        2 => {
+            info!(
+                template = %template,
+                "the VTA's did:webvh is minted at key assurance level 2 by the service's \
+                 first boot"
+            );
+            return Ok(());
+        }
+        other => {
+            return Err(AppError::Config(format!(
+                "[tee.kms] key_assurance_level = {other}: a VTA's own did:webvh is level 2 \
+                 (the default) or 1"
+            )));
+        }
+    }
 
     // First boot: generate the DID
     info!(template = %template, "auto-generating VTA did:webvh identity from template");
@@ -423,7 +453,10 @@ fn build_vta_did_document(
 ///
 /// `did:webvh:{SCID}:example.com:vta` → `https://example.com/vta`
 /// `did:webvh:{SCID}:example.com%3A8080:vta` → `https://example.com:8080/vta`
-fn template_to_url(template: &str) -> Result<String, AppError> {
+///
+/// Public for the level-2 first boot (`vta_service::tee_webvh`), which mints
+/// from the same template.
+pub fn template_to_url(template: &str) -> Result<String, AppError> {
     // Strip "did:webvh:{SCID}:" prefix
     let rest = template.strip_prefix("did:webvh:{SCID}:").ok_or_else(|| {
         AppError::Config(format!(

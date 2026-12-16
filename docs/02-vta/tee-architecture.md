@@ -484,6 +484,9 @@ region = "us-east-1"
 key_arn = "arn:aws:kms:us-east-1:123456789012:key/abc-def-123"
 # Optional: auto-generate a did:webvh identity on first boot
 vta_did_template = "did:webvh:{SCID}:example.com:vta"
+# Its key assurance level: 2 (the default) or 1 (single-key, for peers
+# before vta-sdk 0.112.0). Baked only; see "Key assurance level" below.
+# key_assurance_level = 2
 ```
 
 ### Component 5: Startup Sequence (TEE Mode)
@@ -541,17 +544,27 @@ init_auth()
   ├─ Use bootstrapped JWT key (not config file)
   └─ Derive VTA identity keys → secrets_resolver
   ↓
-maybe_generate_vta_did()        [only if vta_did_template is set]
-  ├─ First boot: derive a did:webvh from the enclave seed and build did.jsonl
-  ├─ Persist the DID + log under the KEYS keyspace (key-material side)
-  └─ Backfill the DID *record* + *log* into the WEBVH keyspace
-        └─ idempotent; makes the self-DID resolvable by GET /services,
-           the resolver preload, and GET /.well-known/did.jsonl
+maybe_generate_vta_did()        [restores a stored identity; mints only at level 1]
+  ├─ A stored identity wins; a baked vta_did is persisted
+  ├─ First boot at key_assurance_level = 1: derive a single-key did:webvh
+  │   from the enclave seed and build did.jsonl
+  └─ Persist the DID + log under the KEYS keyspace (key-material side)
   ↓
 maybe_generate_webs_vta_did()   [only if vta_did_webs is set; `webs` feature]
   ├─ First boot: mint a key-role did:webs from the enclave seed (the create
   │   `vta setup` runs), recorded unpublished in the WEBS keyspace
   └─ Persist the DID under the KEYS keyspace (`tee:vta_did`)
+  ↓
+maybe_generate_key_role_vta_did()  [vta_did_template at level 2, the default]
+  ├─ First boot: mint a key-role did:webvh (the create `vta setup` runs for a
+  │   level-2 VTA), its record, log and raise marker in the WEBVH keyspace
+  └─ Persist the DID + log under KEYS and BOOTSTRAP (`tee:vta_did`, `tee:did_log`)
+  ↓
+backfill_serverless_webvh_identity()
+  └─ Level 1: backfill the DID *record* + *log* into the WEBVH keyspace
+        └─ idempotent; makes the self-DID resolvable by GET /services,
+           the resolver preload, and GET /.well-known/did.jsonl. A key-role
+           identity is left alone (its log is never restored from the copy)
   ↓
 Start REST/DIDComm/Storage threads (normal flow)
   └─ A did:webs not yet published is registered at its host, on its own
@@ -634,6 +647,44 @@ and both are load-bearing for a fresh enclave to accept traffic:
   self-DID into the resolver cache immediately before running, rather than assuming
   it is still cached from preload.
 
+### Key assurance level
+
+A new enclave VTA mints its `did:webvh` at **key assurance level 2**
+(VTI-KEY-196), the default for every new VTA since 2026-12-16. Its keys are
+separated by role: two attestation keys (Ed25519 and ML-DSA-44) that sign
+credentials, an operational key that authenticates, a messaging key (X25519,
+plus ML-KEM-1024 when DIDComm is on), and an update key with a committed
+successor (pre-rotation). The document states `keyAssurance: {level: 2}`, and
+a verifier establishes level 2 from the log. The mint is the one `vta setup`
+runs for a level-2 VTA (`did_webvh::key_roles::create_own_identity`), so both
+produce the same document and services (TSP > DIDComm > REST, with the hybrid
+post-quantum DIDComm profile when `[crypto] pq_hybrid_didcomm` is on). It runs
+on a first-boot authority that only `tee_webvh` constructs and only
+`vta-enclave`'s `main` calls, before any transport is up. No network path
+reaches it (VTI-VTA-008, `first_boot_minter_census`).
+
+The identity is marked raised from its first boot. Boot reads its document
+strictly and refuses to start on a log it cannot read. In particular, the
+`webvh` backfill never puts the `tee:did_log` copy, which holds only the first
+entry, in place of a lost log. A backup restore carries the marker with the
+identity.
+
+Peers verify the VTA's credentials and attestations, which carry an
+ML-DSA-44 + Ed25519 proof set, only with vta-sdk 0.112.0 or later, and its
+mediator needs such an SDK too. First boot logs this as a warning. To keep the
+single-key layout that older peers verify, bake:
+
+```toml
+[tee.kms]
+key_assurance_level = 1
+```
+
+Only 1 and 2 are accepted; any other value refuses the boot. The setting is
+read only on the boot that mints the identity: a stored identity keeps its
+level, and a level-1 identity can be raised later with
+`vta/dids/upgrade/1.3`. The setting is **not** in the fleet tenant overlay. A
+parent outside the trust boundary must not be able to lower the level a fleet
+enclave mints, so the default of 2 applies unless the image bakes 1.
 
 ### A did:webs identity (alpha)
 

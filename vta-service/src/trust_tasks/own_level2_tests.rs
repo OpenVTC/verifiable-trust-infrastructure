@@ -18,12 +18,12 @@ use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuil
 use serde_json::{Value, json};
 
 use super::*;
+use crate::first_boot::FirstBootAuthority;
 use crate::operations::did_webvh::key_roles::{
     KeyRoleCreate, OwnKeyRoleIdentity, create_key_role_identity, create_own_identity,
 };
 use crate::operations::did_webvh::own_raise;
 use crate::operations::own_identity as own;
-use crate::setup::FirstBootAuthority;
 
 const MEDIATOR: &str = "did:webvh:QmMediator:mediator.example";
 const VTA_URL: &str = "https://vta.example/";

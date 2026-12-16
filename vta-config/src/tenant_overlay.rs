@@ -533,6 +533,9 @@ mod tests {
             r#"{"tee_kms":{"key_arn":"arn:x","allow_anchor_init":true}}"#,
             r#"{"tee_kms":{"key_arn":"arn:x","admin_did":"did:key:zEvil"}}"#,
             r#"{"tee_kms":{"key_arn":"arn:x","admin_context_id":"root"}}"#,
+            // The level a first boot mints is baked: a parent choosing it
+            // could lower a fleet enclave to level 1.
+            r#"{"tee_kms":{"key_arn":"arn:x","key_assurance_level":1}}"#,
             r#"{"admin_did":"did:key:zEvil"}"#,
             r#"{"mode":"optional"}"#,
             r#"{"tee":{"mode":"optional"}}"#,

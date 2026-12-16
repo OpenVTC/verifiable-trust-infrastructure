@@ -446,6 +446,33 @@ async fn main() {
         tracing::warn!("VTA did:webs identity could not be minted (non-Nitro — continuing): {e}");
     }
 
+    // ── Mint the did:webvh at key assurance level 2 on first boot ──
+    // The default for `[tee.kms] vta_did_template` (VTI-KEY-196;
+    // `key_assurance_level = 1` leaves the mint to `did_autogen` above). After
+    // the reconciliation, which restores an established identity; through the
+    // creation `vta setup` runs, on the first-boot authority only this call
+    // site holds. Fail-closed like the steps above.
+    if let Err(e) = vta_service::tee_webvh::maybe_generate_key_role_vta_did(
+        &mut config,
+        &seed_store,
+        &store,
+        storage_encryption_key,
+    )
+    .await
+    {
+        if on_nitro {
+            tracing::error!(
+                "FATAL: VTA did:webvh identity could not be minted at key assurance level 2: \
+                 {e}. Refusing to boot."
+            );
+            std::process::exit(1);
+        }
+        tracing::warn!(
+            "VTA did:webvh identity could not be minted at key assurance level 2 (non-Nitro — \
+             continuing): {e}"
+        );
+    }
+
     // ── Backfill the serverless did:webvh identity into the webvh keyspace ──
     // Auto-gen persists the DID + did.jsonl only under the KEYS/BOOTSTRAP
     // keyspaces; `list_services`, the self-DID resolver preload, and
