@@ -127,6 +127,16 @@ impl From<AppError> for KeyRoleCreateError {
     }
 }
 
+impl std::fmt::Display for KeyRoleCreateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused { code, message, .. } => write!(f, "{code}: {message}"),
+            Self::Denied(m) => write!(f, "permissionDenied: {m}"),
+            Self::App(e) => write!(f, "{e}"),
+        }
+    }
+}
+
 fn refused(code: &'static str, message: impl Into<String>) -> KeyRoleCreateError {
     KeyRoleCreateError::Refused {
         code,
@@ -266,6 +276,7 @@ pub async fn create_key_role_identity(
         None => {
             let response = preview(
                 deps, plans_ks, auth, &request, &ctx, level, &template, &requests, &params, now,
+                false,
             )
             .await?;
             Ok(KeyRoleCreate::Previewed {
@@ -569,6 +580,11 @@ async fn preview(
     requests: &[RoleKeyRequest],
     params: &WebvhCreateParameters,
     now: i64,
+    // Whether the first entry lists its did:scid DID URL (VTI-KEY-166). Only
+    // the VTA's own identity, minted at first boot as `[dids]` says it is
+    // presented ([`create_own_identity`]); a network creation refuses
+    // `scidAlsoKnownAs` (`WebvhCreateParameters::read`).
+    also_known_as_scid: bool,
 ) -> Result<Value, KeyRoleCreateError> {
     // The document's non-key members, before any key is minted, so a
     // template-variable mistake costs nothing.
@@ -665,7 +681,7 @@ async fn preview(
         .authorization_key(secret)
         .did_document(document)
         .parameters(parameters)
-        .also_known_as_scid(false)
+        .also_known_as_scid(also_known_as_scid)
         .version_time(next_version_time(None).await)
         .build()
         .map_err(|e| AppError::Internal(format!("build the first log entry: {e}")))?;
@@ -1285,4 +1301,300 @@ async fn commit(
         "newVersionId": prepared.version_id,
         "publication": publication,
     })))
+}
+
+// ---------------------------------------------------------------------------
+// The VTA's own identity at key assurance level 2, minted at first-boot setup
+// (PQC step 9, slice 6; VTI-KEY-196, VTI-KEY-197, VTI-KEY-223, VTI-KEY-224,
+// VTI-VTA-008).
+// ---------------------------------------------------------------------------
+
+/// The context a VTA's own identity and its keys belong to.
+pub const OWN_IDENTITY_CONTEXT: &str = "vta";
+
+/// Who the audit trail and the plan name as minting the VTA's own identity at
+/// setup: a sentinel in no ACL, never a caller's DID.
+pub const FIRST_BOOT_ACTOR: &str = "cli:setup";
+
+/// What the VTA's own key-role `did:webvh` is minted from at setup.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct OwnKeyRoleIdentity {
+    /// Where the log is served. The VTA serves it itself (serverless); setup
+    /// may register it with a hosting service afterwards.
+    pub url: String,
+    /// The document's services, exactly as a level-1 VTA's are written
+    /// (`#tsp`, `#vta-didcomm`, `#vta-rest`, with `{DID}` placeholders), in
+    /// the canonical order (TSP > DIDComm > REST). They replace the
+    /// template's service slots, so a level-2 VTA advertises what a level-1
+    /// one would.
+    pub services: Vec<Value>,
+    /// Bind an ML-KEM-1024 key to `messaging` beside the X25519 key
+    /// (VTI-KEY-223). Only where a transport the VTA advertises defines a
+    /// post-quantum key encapsulation: today DIDComm's hybrid envelope.
+    pub ml_kem: bool,
+}
+
+impl OwnKeyRoleIdentity {
+    /// The identity served at `url`, advertising `services`.
+    pub fn new(url: impl Into<String>, services: Vec<Value>, ml_kem: bool) -> Self {
+        Self {
+            url: url.into(),
+            services,
+            ml_kem,
+        }
+    }
+}
+
+/// What [`create_own_identity`] minted.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct OwnKeyRoleCreated {
+    /// The DID the VTA presents: the did:webvh DID, or its did:scid DID URL
+    /// with `src` when `[dids]` presents it so (VTI-KEY-163).
+    pub did: String,
+    /// The log's did:webvh DID, which the records are named under.
+    pub webvh_did: String,
+    /// The first (and only) log entry, for the operator's copy.
+    pub log_entry: String,
+    /// The plan the identity was created under, which the raise marker
+    /// names.
+    pub preview_id: String,
+}
+
+/// The built-in `vta-key-roles` template as this VTA's own identity is
+/// minted from it: its layout (plus an ML-KEM-1024 `messaging` key when
+/// `ml_kem`), its level floor and `@context`, with `services` in place of its
+/// service slots.
+#[cfg(feature = "setup")]
+pub(crate) fn own_identity_template(
+    services: &[Value],
+    ml_kem: bool,
+) -> Result<vta_sdk::did_templates::DidTemplateRecord, KeyRoleCreateError> {
+    use super::key_roles_upgrade::OWN_IDENTITY_TEMPLATE;
+    let internal = |e: String| KeyRoleCreateError::App(AppError::Internal(e));
+    let template = vta_sdk::did_templates::load_embedded(OWN_IDENTITY_TEMPLATE)
+        .map_err(|e| internal(format!("{OWN_IDENTITY_TEMPLATE}: {e}")))?;
+    let mut v = serde_json::to_value(&template)
+        .map_err(|e| internal(format!("{OWN_IDENTITY_TEMPLATE}: {e}")))?;
+    if ml_kem {
+        let messaging = v["keyRoles"]
+            .as_array_mut()
+            .and_then(|roles| roles.iter_mut().find(|r| r["role"] == "messaging"))
+            .and_then(|r| r["algorithms"].as_array_mut())
+            .ok_or_else(|| internal(format!("{OWN_IDENTITY_TEMPLATE} has no messaging role")))?;
+        messaging.push(json!("mlkem1024"));
+    }
+    // The services are setup's, already built: nothing is left for a
+    // variable to fill.
+    v["requiredVars"] = json!([]);
+    if let Some(obj) = v.as_object_mut() {
+        obj.remove("optionalVars");
+    }
+    match v["document"].as_object_mut() {
+        Some(document) if services.is_empty() => {
+            document.remove("service");
+        }
+        Some(document) => {
+            document.insert("service".into(), Value::Array(services.to_vec()));
+        }
+        None => return Err(internal(format!("{OWN_IDENTITY_TEMPLATE} has no document"))),
+    }
+    let template: vta_sdk::did_templates::DidTemplate = serde_json::from_value(v).map_err(|e| {
+        internal(format!(
+            "{OWN_IDENTITY_TEMPLATE} with this VTA's services: {e}"
+        ))
+    })?;
+    template.validate().map_err(|e| {
+        internal(format!(
+            "{OWN_IDENTITY_TEMPLATE} with this VTA's services: {e}"
+        ))
+    })?;
+    Ok(vta_sdk::did_templates::DidTemplateRecord {
+        template,
+        scope: vta_sdk::did_templates::Scope::Builtin,
+        created_at: 0,
+        updated_at: 0,
+        created_by: FIRST_BOOT_ACTOR.into(),
+    })
+}
+
+/// Mint this VTA's own `did:webvh` at key assurance level 2 from the built-in
+/// `vta-key-roles` template, at first-boot setup (VTI-KEY-196; opt-in until
+/// the proof-set SDK ships in a named release).
+///
+/// The same creation `vta/dids/create/1.4` performs: the template's layout
+/// minted fresh through key custody (`attestation` Ed25519 + ML-DSA-44,
+/// `operational` Ed25519, `messaging` X25519 and, when asked, ML-KEM-1024
+/// (VTI-KEY-223), `update` Ed25519 with a committed successor, so
+/// pre-rotation is on (VTI-KEY-224)), the document rendered with
+/// `keyAssurance: {level: 2}` (VTI-KEY-197), the first entry signed by the
+/// new `update` key, and the role records and bindings written by
+/// `activate_and_complete`. Two differences make it the first boot's:
+///
+/// - **No step-up.** There is no principal yet to approve it. That is why it
+///   takes a [`crate::setup::FirstBootAuthority`], which only setup can
+///   construct, and why it refuses once this VTA has an identity
+///   (`vta_did` configured, or the `vta` context holding a DID). No route,
+///   Trust Task, DIDComm or TSP handler reaches it (VTI-VTA-008;
+///   `first_boot_minter_census`).
+/// - **The raise marker is written** (`webvh_store::mark_own_raised`) before
+///   anything is committed, naming this creation's plan, so from the first
+///   boot the VTA reads its own document strictly: an unreadable document
+///   refuses the start (`own_raise::refuse_boot_if_unreadable`) and no
+///   level-1 convention ever stands in for it (#3342).
+///
+/// The log is serverless (`selfPublish`): setup is offline. The DID is
+/// presented as `[dids]` says, its did:scid alias listed when it is
+/// (VTI-KEY-166).
+///
+/// # Errors
+/// `Conflict` once this VTA has an identity; otherwise what a creation
+/// refuses.
+#[cfg(feature = "setup")]
+pub async fn create_own_identity(
+    deps: &CreateDidWebvhDeps<'_>,
+    plans_ks: &KeyspaceHandle,
+    _authority: &crate::setup::FirstBootAuthority,
+    spec: OwnKeyRoleIdentity,
+) -> Result<OwnKeyRoleCreated, KeyRoleCreateError> {
+    // The guard against minting a second identity is the store's, not the
+    // configuration's: setup builds the configuration as it goes and writes it
+    // only after this returns, so `config.vta_did` is always unset here. The
+    // `vta` context holding a DID is what says this store already has one
+    // (setup also refuses a store that already holds a seed, #3344 review L2).
+    let mut ctx = match crate::contexts::get_context(deps.contexts_ks, OWN_IDENTITY_CONTEXT).await?
+    {
+        Some(ctx) => ctx,
+        None => crate::contexts::create_context(
+            deps.contexts_ks,
+            OWN_IDENTITY_CONTEXT,
+            "Verifiable Trust Agent",
+        )
+        .await
+        .map_err(|e| AppError::Internal(format!("create the vta context: {e}")))?,
+    };
+    if let Some(did) = ctx.did.as_deref() {
+        return Err(AppError::Conflict(format!(
+            "the vta context already holds this VTA's identity ({did})"
+        ))
+        .into());
+    }
+
+    // The node itself, scoped to its own context: never a super-admin.
+    let auth = AuthClaims {
+        did: FIRST_BOOT_ACTOR.into(),
+        role: crate::acl::Role::Admin,
+        allowed_contexts: vec![OWN_IDENTITY_CONTEXT.into()],
+        session_id: FIRST_BOOT_ACTOR.into(),
+        access_expires_at: 0,
+        issued_at: 0,
+        amr: vec!["setup".into()],
+        acr: String::new(),
+    };
+    let level = KeyAssuranceLevel::RoleSeparated;
+    let template = own_identity_template(&spec.services, spec.ml_kem)?;
+    let applied = super::presentation::decide(
+        None,
+        None,
+        super::presentation::template_forbids_alias(&template.template.defaults),
+        &deps.config.dids,
+    )?;
+    let type_uri = vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_4;
+    let raw = json!({
+        "contextId": OWN_IDENTITY_CONTEXT,
+        "method": "webvh",
+        "template": template.template.name,
+        "assuranceLevel": level.number(),
+        "methodParameters": { "url": spec.url },
+    });
+    let payload: spec::Payload = serde_json::from_value(raw.clone())
+        .map_err(|e| AppError::Internal(format!("the own identity's creation: {e}")))?;
+    let request = Request {
+        raw: raw.clone(),
+        payload,
+        type_uri: type_uri.to_string(),
+    };
+    let params = WebvhCreateParameters::read(raw.get("methodParameters"))?;
+    check_level_floor(&template.template, level)?;
+    let requests = layout_requests(&template.template)?;
+    refuse_unlisted_key_types(type_uri, &requests)?;
+
+    let now = Utc::now().timestamp();
+    let response = preview(
+        deps,
+        plans_ks,
+        &auth,
+        &request,
+        &ctx,
+        level,
+        &template,
+        &requests,
+        &params,
+        now,
+        applied.alias,
+    )
+    .await?;
+    let preview_id = response["preview"]["previewId"]
+        .as_str()
+        .ok_or_else(|| AppError::Internal("the creation preview names no plan".into()))?
+        .to_string();
+
+    let plans = PlanStore::new(plans_ks);
+    let digest = digest(&request)?;
+    let claimed = plans
+        .claim(
+            &preview_id,
+            &ApplyRequest {
+                type_uri,
+                caller: &auth.did,
+                request_digest: &digest,
+                current_version_id: None,
+            },
+            now,
+        )
+        .await
+        .map_err(|e| match e {
+            ClaimError::Refused(r) => apply_refusal(r),
+            ClaimError::Store(e) => e.into(),
+        })?;
+    let prepared: Prepared = match claimed.plan().prepared.clone().map(serde_json::from_value) {
+        Some(Ok(p)) => p,
+        _ => {
+            plans.release(claimed).await?;
+            return Err(AppError::Internal("the creation plan holds no entry".into()).into());
+        }
+    };
+
+    // Strict from the first boot (#3342): the marker before anything is
+    // committed, so no state of this store reads the own document leniently.
+    webvh_store::mark_own_raised(deps.webvh_ks, &prepared.did, &preview_id).await?;
+
+    // Self-published: setup writes the log; the running VTA serves it. From
+    // the marker on, a failure leaves this store with a half-made identity
+    // (and no configuration, which setup writes only after this returns): it
+    // never boots, and the way out is a fresh store.
+    let finish = async {
+        commit(deps, plans_ks, &auth, claimed, &prepared, level).await?;
+        super::record_scid_identity(deps.webvh_ks, &prepared.did, applied).await?;
+        let identity = super::presented_identity(&prepared.did, applied);
+        let context_did = identity.context_did();
+        ctx.did = Some(context_did.clone());
+        ctx.updated_at = std::time::SystemTime::now();
+        crate::contexts::store_context(deps.contexts_ks, &ctx).await?;
+        Ok::<_, KeyRoleCreateError>(context_did)
+    };
+    let context_did = finish.await.map_err(|e| {
+        KeyRoleCreateError::App(AppError::Internal(format!(
+            "minting the VTA's level-2 identity failed after it began writing ({e}); this data \
+             directory now holds an unfinished identity and will not boot. Re-run setup with \
+             `data_dir_exists = \"delete\"` to start from a fresh store"
+        )))
+    })?;
+    Ok(OwnKeyRoleCreated {
+        did: context_did,
+        webvh_did: prepared.did.clone(),
+        log_entry: prepared.log_entry.clone(),
+        preview_id,
+    })
 }

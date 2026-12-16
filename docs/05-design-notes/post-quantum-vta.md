@@ -1180,6 +1180,39 @@ interleaved because D4 pulls them forward.
    the bindings its attestation key was signable through
    `keys/sign-document`.) Its `messaging` key, which signs nothing, is not
    bound yet.
+   *Slice 6, as built (decisions B and D: opt-in, default level 1):* a new
+   install can mint its own did:webvh (and its did:scid:vh alias) at level 2
+   (VTI-KEY-196, VTI-KEY-197, VTI-KEY-223, VTI-KEY-224, VTI-VTA-008), chosen by
+   `key_assurance_level = 2` on `[vta_did] kind = "create_webvh"` in a
+   `vta setup --from` file or the wizard's simple-mode "Key assurance level"
+   choice; the default stays 1 until the proof-set SDK (#3328) ships in a
+   named release, so changing it is one line (`default_key_assurance_level`).
+   Both the setting's documentation and the wizard warn that consumers need
+   that SDK and that level-2 provisioning needs a super-admin. Setup mints
+   through the key-role creation path itself
+   (`did_webvh::key_roles::create_own_identity`): the `vta-key-roles` layout
+   with the ML-KEM-1024 key in `messaging` when DIDComm is on, setup's
+   services (TSP > DIDComm > REST, the hybrid profile on DIDComm when
+   enabled), pre-rotation on, the creation's own preview, plan, claim and
+   commit (role records, custodian bindings, the `did.create` audit), the
+   raise marker (`webvh_store::mark_own_raised`) written before the commit so
+   the identity is read strictly from its first boot. It skips the step-up a
+   network creation at level 2 is held for — there is no principal yet — on
+   the authority of a `setup::FirstBootAuthority`, whose constructor is
+   private to setup: `tests/it/first_boot_minter_census.rs` fails on any
+   other reach, and a test shows a network `vta/dids/create/1.4` at level 2
+   still held. Boot needs nothing new: `self_keys` and `init_auth` map by role
+   (operational authenticates, messaging agrees keys, ML-KEM-1024 through
+   `load_own_ml_kem_secrets`), and an unreadable document refuses the start.
+   The advanced modes (existing keys, imported document or log) stay level 1
+   and are refused with level 2, as are `portable = true` and a
+   `pre_rotation_count` other than 1, which it would ignore; a `did:key` dev
+   VTA stays level 1, and `parse_setup_inputs` refuses a `key_assurance_level`
+   (or any field) on `create_did_key`, which serde would ignore on that unit
+   variant of an internally tagged enum. A failure after the minter begins
+   writing names the `data_dir_exists = "delete"` re-run. Not covered: the TEE first boot
+   (`vta_tee::did_autogen`, below `vta-service`, mints level 1; a level-2
+   enclave identity is a follow-up, raisable meanwhile by slice 7).
    *Slice 7, as built (decisions B and C: opt-in, no restart, no new DID):*
    `vta/dids/upgrade/1.3` raises the VTA's own did:webvh or did:scid identity
    in place (VTI-KEY-147); 1.1 and 1.2 still refuse it, naming 1.3, the only

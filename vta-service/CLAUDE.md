@@ -113,6 +113,18 @@ When adding a flow, add it here and a line to the root index.
 - **Seed**: 24-word BIP-39 mnemonic, stored via `affinidi-secrets-resolver`
   backend (OS keyring by default; AWS/GCP/Azure via feature flags).
 - **Docs**: `docs/02-vta/cold-start.md`, `docs/02-vta/non-interactive-setup.md`.
+- **A level-2 did:webvh VTA** (`create_webvh` with `key_assurance_level = 2`,
+  or the wizard's simple-mode choice; default 1 until the proof-set SDK ships,
+  PQC decision D): setup mints the own identity through the key-role creation
+  path (`did_webvh::key_roles::create_own_identity`, the `vta-key-roles`
+  layout, ML-KEM-1024 in `messaging` when DIDComm is on, pre-rotation on),
+  marks it raised before the commit, and skips the network path's step-up on
+  a `setup::FirstBootAuthority` — constructible only inside setup;
+  `tests/it/first_boot_minter_census.rs` fails on any other reach (VTI-VTA-008).
+  Never let a route, Trust Task or messaging handler reach the minter, and
+  never make the token's constructor public. Boot loads it by role like a
+  raised VTA (and refuses an unreadable document). The TEE first boot
+  (`vta_tee::did_autogen`) still mints level 1.
 - **A did:webs VTA** (`vta_did` kind `create_webs`, alpha): setup mints a
   key-role identity (`CreateDidWebsParams { key_roles, defer_publish }`) and
   records it unpublished — setup is offline and the VTA has no standing at the

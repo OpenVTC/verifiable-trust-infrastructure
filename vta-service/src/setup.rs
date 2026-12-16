@@ -86,6 +86,34 @@ pub use from_toml::{
     apply_inputs, run_setup_from_file,
 };
 
+/// The authority this VTA's own identity is minted on at first-boot setup,
+/// before any principal exists to authorize it (VTI-VTA-008, VTI-KEY-196).
+///
+/// Its constructor is private to this module, so only setup's own code
+/// ([`from_toml`]) can hold one: the first-boot minter that takes it
+/// (`operations::did_webvh::key_roles::create_own_identity`) skips the
+/// step-up a network creation of a level-2 identity is held for, and is
+/// reachable from no route, Trust Task, DIDComm or TSP handler. The
+/// `first_boot_minter_census` test pins that.
+#[derive(Debug)]
+pub struct FirstBootAuthority {
+    _private: (),
+}
+
+impl FirstBootAuthority {
+    /// Setup's authority. Private: nothing outside setup mints the VTA's
+    /// own identity without a step-up.
+    fn setup() -> Self {
+        Self { _private: () }
+    }
+
+    /// A test's authority, standing in for setup's.
+    #[cfg(test)]
+    pub(crate) fn for_tests() -> Self {
+        Self::setup()
+    }
+}
+
 /// Create a seed application context and store it. Shared by both the
 /// interactive wizard and the non-interactive `--from <file>` path.
 pub async fn create_seed_context(

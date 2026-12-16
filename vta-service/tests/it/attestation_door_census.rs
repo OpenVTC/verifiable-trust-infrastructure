@@ -20,6 +20,7 @@
 //! bound to `attestation`, and every key-role identity's attestation keys are
 //! bound (`did:webvh` by its plan, `did:webs` by `did_webs::bindings`).
 
+use super::source_scan::production_part;
 use std::path::Path;
 
 /// Each pattern that names a role key, per file outside tests, and how many
@@ -62,24 +63,6 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
 
 const PATTERNS: &[&str] = &[".signing.", "keys.attestation"];
 
-/// The non-test text of a source file: everything before its first
-/// top-level `#[cfg(test)]` module.
-fn production(text: &str) -> &str {
-    let mut at = 0;
-    while let Some(i) = text[at..].find("\n#[cfg(") {
-        let start = at + i + 1;
-        let line_end = text[start..].find('\n').map_or(text.len(), |e| start + e);
-        let attribute = &text[start..line_end];
-        let after = text[line_end..].trim_start_matches('\n');
-        if attribute.contains("test") && (after.starts_with("mod ") || after.starts_with("#[path"))
-        {
-            return &text[..start];
-        }
-        at = line_end;
-    }
-    text
-}
-
 fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -119,7 +102,8 @@ fn vti_vta_009_only_the_attestation_door_signs_with_an_attestation_key() {
             continue;
         }
         let text = std::fs::read_to_string(&file).unwrap();
-        let text = production(&text);
+        let text = production_part(&text);
+        let text = text.as_str();
         for pattern in PATTERNS {
             // Only a `SelfKeys` value: `secrets.signing` is the boot-time own
             // secret set, and `vm_ids.signing`, `plan.signing` and `ids.signing`

@@ -29,6 +29,7 @@
 //! - **A count went down:** thank you. Lower the entry so it cannot silently
 //!   grow back.
 
+use super::source_scan::production_part;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -254,43 +255,6 @@ fn function_body<'a>(text: &'a str, signature: &str) -> Option<&'a str> {
         }
     }
     None
-}
-
-/// Source with `#[cfg(test)]` modules removed. Test code builds roots from
-/// fixed seeds all the time, and none of it ships.
-fn production_part(text: &str) -> String {
-    let mut out = String::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.trim() == "#[cfg(test)]"
-            && lines
-                .peek()
-                .is_some_and(|next| next.trim_start().starts_with("mod "))
-        {
-            // Skip the module: track braces from its opening line.
-            let mut depth = 0i32;
-            let mut opened = false;
-            for inner in lines.by_ref() {
-                for c in inner.chars() {
-                    match c {
-                        '{' => {
-                            depth += 1;
-                            opened = true;
-                        }
-                        '}' => depth -= 1,
-                        _ => {}
-                    }
-                }
-                if opened && depth <= 0 {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
 }
 
 /// Occurrences of `pattern` outside `//` comments.

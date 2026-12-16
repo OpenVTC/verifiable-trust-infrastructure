@@ -618,6 +618,11 @@ is a floor a creation may not go under (`assuranceLevelBelowTemplate`).
 Only `vta/did-templates/*/3.2` stores or returns one; 3.1 callers never see it.
 Built-ins: `vtc-key-roles`, `vtn-key-roles`, `vta-key-roles` and
 `persona-key-roles` (`vta_sdk::did_templates::KEY_ROLE_BUILTIN_NAMES`).
+`vta-key-roles` is also the layout of a VTA's own identity: setup mints it
+there when asked for level 2 (`key_assurance_level = 2`, see
+[non-interactive setup](non-interactive-setup.md)), adding the ML-KEM-1024
+`messaging` key and the VTA's services, and `vta/dids/upgrade/1.3` raises a
+level-1 VTA to it.
 
 Each built-in with an `attestation` role (all but `persona-key-roles`) lists
 `ed25519` then `mldsa44` for it, so the identity publishes an ML-DSA-44

@@ -242,7 +242,7 @@ secret_key  = "seed"       # optional; default "seed"
 |---|---|---|
 | `"skip"` | — | No VTA DID — the VTA has no signing identity. **The daemon refuses to boot in this state** (see note below). |
 | `"existing"` | `did` | You already have a VTA DID. |
-| `"create_webvh"` | `url`, `portable` (default `true`), `pre_rotation_count` (default `1`) | Mint a new did:webvh in "simple mode". |
+| `"create_webvh"` | `url`, `portable` (default `true`), `pre_rotation_count` (default `1`), `key_assurance_level` (default `1`) | Mint a new did:webvh in "simple mode". |
 | `"create_webs"` | `server_did`, `domain`, `path` (optional), `server_id` (default `vta-host`) | Mint a new **did:webs** (alpha): a key-role identity on a did-hosting server, published at first boot. Needs `[dids] webs_enabled = true`. |
 
 `create_webs` mints the VTA's did:webs offline and registers the hosting
@@ -255,6 +255,42 @@ peer; see [did:webs DIDs](did-webs.md).
 
 `create_webvh` writes the DID's `did.jsonl` to
 `<data_dir>/did-logs/<label>-did.jsonl` for re-publishing or audit.
+
+`key_assurance_level = 2` mints the VTA's own identity at key assurance
+level 2 (VTI-KEY-196) instead of level 1: the `vta-key-roles` layout
+(attestation Ed25519 + ML-DSA-44, operational Ed25519, messaging X25519 —
+plus ML-KEM-1024 when DIDComm is enabled — and a pre-rotated update key),
+`keyAssurance` declared in the document, the did:scid:vh alias, and the
+services this file enables (TSP > DIDComm > REST). `portable = true` and a
+`pre_rotation_count` other than 1 are refused with it (a level-2 identity is
+not portable and commits exactly one successor update key), and level 2
+cannot be combined with the advanced modes. The default stays `1`. Before
+choosing `2`:
+
+- **Consumers need the proof-set SDK** (#3328). The VTA's credentials and
+  provisioning bundles carry a proof set (`eddsa-jcs-2022` +
+  `mldsa44-jcs-2024`); an older SDK refuses them.
+- **Provisioning needs a super-admin.** The authorization credential in a
+  provisioning bundle is signed through the VTA's attestation door
+  (`vta/dids/attest`), which needs `sign-attestation` for the VTA's own
+  identity.
+
+```toml
+[vta_did]
+kind                = "create_webvh"
+url                 = "https://trust.example.com/dids/vta"
+key_assurance_level = 2
+```
+
+A `did:key` VTA (`create_did_key`) is always level 1: setup refuses
+`key_assurance_level`, or any other field, beside `kind = "create_did_key"`
+rather than ignore it.
+
+If setup fails after it has minted the VTA's identity (registering it with a
+hosting service, or writing the configuration), re-run it with
+`data_dir_exists = "delete"`. The fresh run mints a new identifier, and the
+path the failed run reserved or registered at the hosting service stays there
+until you remove it — the same as for a level-1 identity.
 Operators who need advanced DID options (template-from-file, pre-signed
 log import, user-specified key IDs) should use interactive setup.
 

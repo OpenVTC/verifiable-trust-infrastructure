@@ -292,6 +292,11 @@ document cannot be read refuses to start rather than fall back to `#key-0` and
 `#key-1`, which the raise retired. Send the raise over REST: one sent over
 DIDComm or TSP is answered on the session it ends.
 
+A VTA set up at level 2 (`key_assurance_level = 2`) starts that way: it
+connects with its `operational` key and receives on its `messaging` key from
+its first boot, and, like a raised VTA, refuses to start if its own document
+cannot be read.
+
 A session must stay up for at least 60s to count as healthy and reset the
 backoff. A connect that succeeds and instantly drops is treated as a failed
 attempt, so a flapping mediator escalates the backoff instead of being retried at

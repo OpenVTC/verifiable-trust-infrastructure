@@ -136,6 +136,19 @@ VTA DID:
 Point it at wherever you plan to host the `did.jsonl` (a DID-hosting server,
 static host, or a `did:web`-style URL). Choose **Simple** mode.
 
+Simple mode then asks for the identity's **key assurance level**. Level 1
+(the default) is one key that signs and updates the DID; every SDK verifies
+what it signs. Level 2 mints role-separated keys from the `vta-key-roles`
+template — an Ed25519 and an ML-DSA-44 `attestation` key, an `operational`
+key, a `messaging` key (X25519, plus ML-KEM-1024 when DIDComm is on) and a
+pre-rotated `update` key — and declares level 2 in the document
+(VTI-KEY-196). Choose it only if every consumer of this VTA verifies proof
+sets (the proof-set SDK, #3328): its credentials and provisioning bundles
+carry two proofs. Provisioning an integration from a level-2 VTA also needs a
+super-admin, since the authorization credential is signed through the
+VTA's attestation door. An existing level-1 VTA can be raised later with
+`vta/dids/upgrade/1.3`.
+
 If you skip this, the VTA will use `did:key` as its identity; clients
 still resolve it fine, but there's no stable DID log.
 
