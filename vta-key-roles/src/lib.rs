@@ -65,6 +65,7 @@ mod identity;
 pub mod key_use;
 pub mod listing;
 pub mod plan;
+pub mod posture;
 pub mod registry;
 mod render;
 pub mod retire;
