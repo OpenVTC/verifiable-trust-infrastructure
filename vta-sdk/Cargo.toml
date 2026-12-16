@@ -57,6 +57,8 @@ test-loopback = []
 # what a real agent is — cannot be verified without resolving its document.
 proof-verify = [
   "dep:async-trait",
+  # `dids_attest::verify_attest_reply` warns when its resolver cannot refresh.
+  "dep:tracing",
   "dep:affinidi-data-integrity",
   "dep:affinidi-did-resolver-cache-sdk",
   # `resolver::shared_did_resolver` keys its per-process resolver on the tokio

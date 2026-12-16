@@ -179,9 +179,17 @@ impl TrustTaskVmResolver {
     /// whether it evicted.
     ///
     /// Rate-limited per DID as every forced refresh is
-    /// ([`crate::did_refresh::FRESH_RESOLVE_MIN_INTERVAL`]): within that
-    /// window the cached copy was itself fetched fresh, so it is at most that
-    /// old.
+    /// ([`crate::did_refresh::FRESH_RESOLVE_MIN_INTERVAL`], 5 s), and the limit
+    /// is one per process, shared with the failure-triggered retries
+    /// (VTI-KEY-134). A refresh asked for within that window of the last one
+    /// is refused, returns `false`, and the caller proceeds on the cached
+    /// copy, which that last refresh fetched anew: so it is at most about 5 s
+    /// old (plus its fetch time).
+    ///
+    /// The eviction is of this process's cache. With a remote resolver
+    /// (`resolver_url`, the cache's network mode) the remote resolver keeps
+    /// answering from its own cache until that entry expires, so the next
+    /// resolution is fresh only as far as the remote copy is.
     pub async fn refresh_now(&self, did: &str) -> bool {
         let Some(resolver) = self.resolver.as_ref() else {
             return false;
@@ -500,6 +508,10 @@ impl PurposeVmResolver for TrustTaskVmResolver {
 
     async fn refresh_document(&self, did: &str) -> bool {
         self.refresh_now(did).await
+    }
+
+    fn can_refresh(&self) -> bool {
+        self.resolves_over_the_network()
     }
 
     async fn published_key_types(
@@ -1084,6 +1096,8 @@ mod tests {
         cache.add_did_document(&did, doc).await;
 
         let resolver = super::TrustTaskVmResolver::new(cache.clone());
+        assert!(resolver.can_refresh(), "a network resolver can refresh");
+        assert!(!super::TrustTaskVmResolver::did_key_only().can_refresh());
         assert!(
             resolver.refresh_document(&did).await,
             "a cached document is evicted"

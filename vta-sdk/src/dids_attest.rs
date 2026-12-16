@@ -191,7 +191,23 @@ impl VerifiedAttestation {
 /// ([`PurposeVmResolver::refresh_document`]), so a stale cached copy cannot
 /// let a retired attestation key, or a set missing an algorithm the identity
 /// now publishes, through. A resolver that caches documents must implement
-/// that method (the default refreshes nothing), and a wrapper must forward it.
+/// that method (the default refreshes nothing), and a wrapper must forward it
+/// and [`PurposeVmResolver::can_refresh`]. A resolver reporting it cannot
+/// refresh is logged as a warning and not refused: a fixed-key resolver holds
+/// nothing stale.
+///
+/// How fresh "fresh" is:
+///
+/// - **Within the rate limit.** Forced refreshes are limited to one per DID
+///   per [`FRESH_RESOLVE_MIN_INTERVAL`](crate::did_refresh::FRESH_RESOLVE_MIN_INTERVAL)
+///   (5 s) across the process, shared with the failure-triggered retries. A
+///   refresh refused inside that window proceeds, without error, on the
+///   cached copy the last refresh fetched: at most about 5 s old. A key change
+///   in those seconds is not seen.
+/// - **With a remote resolver** (`resolver_url`, the DID cache's network
+///   mode), the eviction clears only this process's cache; the remote resolver
+///   answers from its own until that entry expires. The guarantee is then only
+///   as fresh as the remote copy. A caller that needs it must resolve locally.
 #[cfg(feature = "proof-verify")]
 pub async fn verify_attest_reply(
     submitted: &Payload,
@@ -255,6 +271,16 @@ pub async fn verify_attest_reply(
         {
             to_refresh.push(base);
         }
+    }
+    if !resolver.can_refresh() {
+        // Not refused: a fixed-key resolver is a legitimate caller. A caching
+        // resolver that forgot to implement (or forward) the refresh is the
+        // case this names.
+        tracing::warn!(
+            did = %bare_did,
+            "verify_attest_reply: the resolver cannot refresh DID documents, so the attestation \
+             methods are judged against whatever copy it holds"
+        );
     }
     for d in to_refresh {
         resolver.refresh_document(d).await;

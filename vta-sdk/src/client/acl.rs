@@ -172,7 +172,9 @@ impl VtaClient {
     /// sent and its answer names no grant's writer, so the returned entry is
     /// the same whether or not the race happened. The cure is a version
     /// precondition on `acl/update`, which the specification does not yet
-    /// define. Until then, keep the read-to-write window short (this method
+    /// define: `acl/update/0.5`'s `expectedVersion`, proposed in
+    /// [trustoverip/dtgwg-trust-tasks-tf#1596](https://github.com/trustoverip/dtgwg-trust-tasks-tf/pull/1596).
+    /// Until then, keep the read-to-write window short (this method
     /// reads immediately before writing), and re-read the entry after a change
     /// made during an incident.
     pub async fn update_acl_with_reason(
