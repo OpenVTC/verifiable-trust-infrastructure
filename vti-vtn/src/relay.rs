@@ -14,9 +14,9 @@
 //! not flatten" (VTI-VTN-032/033): a recipient sees
 //! *WHN → Health-AU → Health-NSW → St Vincent's admins*, not one global claim.
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 
 use crate::error::{Result, VtnError};
 use crate::groups::network_of_group;
@@ -28,9 +28,9 @@ pub const HOP_TYPE: &str = "VtnRelayHop";
 /// Default limit on hops, matching the DTG attenuation depth.
 pub const DEFAULT_MAX_HOPS: usize = 8;
 /// The longest a broadcast may stay deliverable after `sentAt` (A20).
-pub const MAX_TTL: Duration = Duration::days(7);
+pub const MAX_TTL: Duration = Duration::from_secs(7 * 86_400);
 /// A broadcast's lifetime when the sender sets none.
-pub const DEFAULT_TTL: Duration = Duration::hours(24);
+pub const DEFAULT_TTL: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Envelope {
@@ -73,12 +73,12 @@ pub async fn new_message(
     origin: &Identity,
     outgoing: &Outgoing,
     ttl: Duration,
-    sent_at: DateTime<Utc>,
+    sent_at: SystemTime,
 ) -> Result<Value> {
-    if ttl <= Duration::zero() || ttl > MAX_TTL {
+    if ttl.is_zero() || ttl > MAX_TTL {
         return Err(VtnError::Rejected(format!(
             "a broadcast lasts more than zero and at most {} days",
-            MAX_TTL.num_days()
+            MAX_TTL.as_secs() / 86_400
         )));
     }
     let mut message = json!({
@@ -89,8 +89,8 @@ pub async fn new_message(
         "class": outgoing.class,
         "subject": outgoing.subject,
         "body": outgoing.body,
-        "sentAt": sent_at,
-        "expiresAt": sent_at + ttl,
+        "sentAt": crate::time::rfc3339(sent_at)?,
+        "expiresAt": crate::time::rfc3339(crate::time::add(sent_at, ttl)?)?,
     });
     if let Some(reply_to) = &outgoing.reply_to {
         message["replyTo"] = json!(reply_to);
@@ -114,7 +114,7 @@ pub async fn new_hop(
             "from": relayer.did(),
             "to": group,
             "role": role,
-            "at": Utc::now(),
+            "at": crate::time::rfc3339(SystemTime::now())?,
         }))
         .await
 }
@@ -130,7 +130,7 @@ fn field<'a>(doc: &'a Value, name: &str) -> Result<&'a str> {
 pub async fn verify(
     envelope: &Envelope,
     resolver: &dyn KeyResolver,
-    now: DateTime<Utc>,
+    now: SystemTime,
     max_hops: usize,
 ) -> Result<Verified> {
     let message = &envelope.message;
@@ -140,19 +140,21 @@ pub async fn verify(
     let id = field(message, "id")?.to_string();
     let origin = field(message, "origin")?.to_string();
     verify_document(message, &origin, ASSERTION_METHOD, resolver).await?;
-    let expires: DateTime<Utc> = field(message, "expiresAt")?
-        .parse()
+    let expires = affinidi_time::parse_rfc3339(field(message, "expiresAt")?)
         .map_err(|_| VtnError::Rejected("unreadable expiresAt".into()))?;
     if expires <= now {
         return Err(VtnError::Rejected("the message has expired".into()));
     }
-    let sent: DateTime<Utc> = field(message, "sentAt")?
-        .parse()
+    let sent = affinidi_time::parse_rfc3339(field(message, "sentAt")?)
         .map_err(|_| VtnError::Rejected("unreadable sentAt".into()))?;
-    if expires - sent > MAX_TTL {
+    // A message expiring before it was sent claims no lifetime at all.
+    if expires
+        .duration_since(sent)
+        .is_ok_and(|lasts| lasts > MAX_TTL)
+    {
         return Err(VtnError::Rejected(format!(
             "the message claims to last more than {} days",
-            MAX_TTL.num_days()
+            MAX_TTL.as_secs() / 86_400
         )));
     }
     if envelope.hops.is_empty() {
@@ -264,16 +266,21 @@ mod tests {
     async fn a_three_level_chain_verifies() {
         let whn = Identity::generate();
         let au = Identity::generate();
-        let message = new_message(&whn, &outgoing(), Duration::hours(1), Utc::now())
-            .await
-            .unwrap();
+        let message = new_message(
+            &whn,
+            &outgoing(),
+            Duration::from_secs(3600),
+            SystemTime::now(),
+        )
+        .await
+        .unwrap();
         let id = message["id"].as_str().unwrap().to_string();
         let au_group = network_group_id(au.did(), "admins");
         let mut env = Envelope {
             message,
             hops: vec![new_hop(&whn, &id, &au_group, "admins", 0).await.unwrap()],
         };
-        let v = verify(&env, &LocalDidKeyResolver, Utc::now(), 8)
+        let v = verify(&env, &LocalDidKeyResolver, SystemTime::now(), 8)
             .await
             .unwrap();
         assert_eq!(
@@ -286,14 +293,14 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let v = verify(&env, &LocalDidKeyResolver, Utc::now(), 8)
+        let v = verify(&env, &LocalDidKeyResolver, SystemTime::now(), 8)
             .await
             .unwrap();
         assert_eq!(v.origin, whn.did());
         assert_eq!(v.from, au.did());
         assert_eq!(v.hops, 2);
         assert!(
-            verify(&env, &LocalDidKeyResolver, Utc::now(), 1)
+            verify(&env, &LocalDidKeyResolver, SystemTime::now(), 1)
                 .await
                 .is_err(),
             "hop limit"
@@ -305,9 +312,14 @@ mod tests {
         let whn = Identity::generate();
         let au = Identity::generate();
         let interloper = Identity::generate();
-        let message = new_message(&whn, &outgoing(), Duration::hours(1), Utc::now())
-            .await
-            .unwrap();
+        let message = new_message(
+            &whn,
+            &outgoing(),
+            Duration::from_secs(3600),
+            SystemTime::now(),
+        )
+        .await
+        .unwrap();
         let id = message["id"].as_str().unwrap().to_string();
         let env = Envelope {
             message,
@@ -327,7 +339,7 @@ mod tests {
             ],
         };
         assert!(
-            verify(&env, &LocalDidKeyResolver, Utc::now(), 8)
+            verify(&env, &LocalDidKeyResolver, SystemTime::now(), 8)
                 .await
                 .is_err()
         );
@@ -336,9 +348,14 @@ mod tests {
     #[tokio::test]
     async fn tampering_and_expiry_are_refused() {
         let whn = Identity::generate();
-        let message = new_message(&whn, &outgoing(), Duration::hours(1), Utc::now())
-            .await
-            .unwrap();
+        let message = new_message(
+            &whn,
+            &outgoing(),
+            Duration::from_secs(3600),
+            SystemTime::now(),
+        )
+        .await
+        .unwrap();
         let id = message["id"].as_str().unwrap().to_string();
         let hop = new_hop(&whn, &id, "did:web:g", "admins", 0).await.unwrap();
         let mut tampered = Envelope {
@@ -347,7 +364,7 @@ mod tests {
         };
         tampered.message["body"] = json!("Evacuate now");
         assert!(
-            verify(&tampered, &LocalDidKeyResolver, Utc::now(), 8)
+            verify(&tampered, &LocalDidKeyResolver, SystemTime::now(), 8)
                 .await
                 .is_err()
         );
@@ -359,7 +376,7 @@ mod tests {
             verify(
                 &env,
                 &LocalDidKeyResolver,
-                Utc::now() + Duration::hours(2),
+                SystemTime::now() + Duration::from_secs(2 * 3600),
                 8
             )
             .await
@@ -374,23 +391,23 @@ mod tests {
             new_message(
                 &whn,
                 &outgoing(),
-                MAX_TTL + Duration::seconds(1),
-                Utc::now()
+                MAX_TTL + Duration::from_secs(1),
+                SystemTime::now()
             )
             .await
             .is_err()
         );
         assert!(
-            new_message(&whn, &outgoing(), Duration::zero(), Utc::now())
+            new_message(&whn, &outgoing(), Duration::ZERO, SystemTime::now())
                 .await
                 .is_err()
         );
-        new_message(&whn, &outgoing(), MAX_TTL, Utc::now())
+        new_message(&whn, &outgoing(), MAX_TTL, SystemTime::now())
             .await
             .unwrap();
 
         // A message signed claiming longer is refused on receipt.
-        let sent = Utc::now();
+        let sent = SystemTime::now();
         let long = whn
             .sign_document(json!({
                 "type": MESSAGE_TYPE,
@@ -400,8 +417,8 @@ mod tests {
                 "class": "notice",
                 "subject": "s",
                 "body": "b",
-                "sentAt": sent,
-                "expiresAt": sent + Duration::days(30),
+                "sentAt": crate::time::rfc3339(sent).unwrap(),
+                "expiresAt": crate::time::rfc3339(sent + Duration::from_secs(30 * 86_400)).unwrap(),
             }))
             .await
             .unwrap();
@@ -415,7 +432,7 @@ mod tests {
         let err = verify(
             &envelope,
             &LocalDidKeyResolver,
-            Utc::now(),
+            SystemTime::now(),
             DEFAULT_MAX_HOPS,
         )
         .await

@@ -13068,6 +13068,7 @@ dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-resolver-cache-sdk",
  "affinidi-secrets-resolver",
+ "affinidi-time",
  "base64 0.23.1",
  "chrono",
  "dtg-credentials",

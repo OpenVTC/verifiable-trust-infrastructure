@@ -32,6 +32,7 @@ pub mod relay;
 pub mod request;
 pub mod rooms;
 pub mod status;
+mod time;
 pub mod verify;
 pub mod vocab;
 

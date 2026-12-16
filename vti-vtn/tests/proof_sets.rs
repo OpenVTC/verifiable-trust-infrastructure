@@ -6,8 +6,8 @@ use std::collections::HashMap;
 use affinidi_data_integrity::signer::Signer;
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_secrets_resolver::secrets::{KeyType, Secret};
-use chrono::{Duration, Utc};
 use dtg_credentials::DTGCredential;
+use std::time::{Duration, SystemTime};
 use vti_vtn::VtnError;
 use vti_vtn::verify::{KeyFuture, KeyResolver, PublishedKeysFuture, verify_signed_by};
 
@@ -63,7 +63,8 @@ async fn signed_with(secrets: &[&Secret], purpose: &str) -> serde_json::Value {
         DID.into(),
         dtg_credentials::IssuerScope::Public,
         "did:example:member".into(),
-        Utc::now() - Duration::seconds(5),
+        // dtg-credentials takes chrono's `DateTime<Utc>`.
+        chrono::DateTime::<chrono::Utc>::from(SystemTime::now() - Duration::from_secs(5)),
         None,
         false,
     )
@@ -89,7 +90,7 @@ async fn a_proof_set_verifies_and_every_proof_counts() {
 
     let both = signed_with(&[&ed, &pq], "assertionMethod").await;
     assert!(both["proof"].is_array());
-    verify_signed_by(&both, DID, &keys, Utc::now())
+    verify_signed_by(&both, DID, &keys, SystemTime::now())
         .await
         .unwrap();
 
@@ -97,7 +98,7 @@ async fn a_proof_set_verifies_and_every_proof_counts() {
     let stranger = Secret::generate_ed25519(Some("did:example:stranger#key-0"), Some(&[3; 32]));
     let mixed = signed_with(&[&ed, &stranger], "assertionMethod").await;
     assert!(
-        verify_signed_by(&mixed, DID, &keys, Utc::now())
+        verify_signed_by(&mixed, DID, &keys, SystemTime::now())
             .await
             .is_err()
     );
@@ -105,7 +106,7 @@ async fn a_proof_set_verifies_and_every_proof_counts() {
     // Signed for the wrong purpose.
     let auth = signed_with(&[&ed, &pq], "authentication").await;
     assert!(
-        verify_signed_by(&auth, DID, &keys, Utc::now())
+        verify_signed_by(&auth, DID, &keys, SystemTime::now())
             .await
             .is_err()
     );
@@ -218,12 +219,14 @@ async fn mldsa65_and_mldsa87_proofs_verify_and_the_key_fixes_the_suite() {
     assert_eq!(all["proof"][2]["cryptosuite"], "mldsa87-jcs-2024");
     let resolvers: [&dyn KeyResolver; 2] = [&typed_keys, &byte_keys];
     for keys in resolvers {
-        verify_signed_by(&all, DID, keys, Utc::now()).await.unwrap();
+        verify_signed_by(&all, DID, keys, SystemTime::now())
+            .await
+            .unwrap();
 
         let mut tampered = all.clone();
         tampered["credentialSubject"]["id"] = serde_json::json!("did:example:mallory");
         assert!(
-            verify_signed_by(&tampered, DID, keys, Utc::now())
+            verify_signed_by(&tampered, DID, keys, SystemTime::now())
                 .await
                 .is_err()
         );
@@ -238,7 +241,7 @@ async fn mldsa65_and_mldsa87_proofs_verify_and_the_key_fixes_the_suite() {
             let mut renamed = all.clone();
             renamed["proof"][index]["cryptosuite"] = serde_json::json!(other);
             assert!(
-                verify_signed_by(&renamed, DID, keys, Utc::now())
+                verify_signed_by(&renamed, DID, keys, SystemTime::now())
                     .await
                     .is_err(),
                 "proof {index} renamed {other}"
@@ -249,7 +252,7 @@ async fn mldsa65_and_mldsa87_proofs_verify_and_the_key_fixes_the_suite() {
     // With the algorithm known, the mismatch is refused by name.
     let mut renamed = all.clone();
     renamed["proof"][1]["cryptosuite"] = serde_json::json!("mldsa87-jcs-2024");
-    let err = verify_signed_by(&renamed, DID, &typed_keys, Utc::now())
+    let err = verify_signed_by(&renamed, DID, &typed_keys, SystemTime::now())
         .await
         .unwrap_err();
     assert!(err.to_string().contains("does not sign"), "{err}");
@@ -268,13 +271,13 @@ async fn vti_key_222_a_proof_stripped_from_a_hybrid_set_is_refused() {
 
     let resolvers: [&dyn KeyResolver; 2] = [&typed_keys, &byte_keys];
     for keys in resolvers {
-        verify_signed_by(&both, DID, keys, Utc::now())
+        verify_signed_by(&both, DID, keys, SystemTime::now())
             .await
             .unwrap();
         for kept in [0, 1] {
             let mut stripped = both.clone();
             stripped["proof"] = both["proof"][kept].clone();
-            let err = verify_signed_by(&stripped, DID, keys, Utc::now())
+            let err = verify_signed_by(&stripped, DID, keys, SystemTime::now())
                 .await
                 .unwrap_err();
             assert!(
@@ -286,7 +289,7 @@ async fn vti_key_222_a_proof_stripped_from_a_hybrid_set_is_refused() {
 
     // An issuer publishing only its Ed25519 key: one proof is the whole set.
     let ed_only = signed_with(&[&ed], "assertionMethod").await;
-    verify_signed_by(&ed_only, DID, &Keys::of(&[&ed]), Utc::now())
+    verify_signed_by(&ed_only, DID, &Keys::of(&[&ed]), SystemTime::now())
         .await
         .unwrap();
 }

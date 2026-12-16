@@ -16,10 +16,10 @@
 //! The network then issues a short-lived **room pass**: an authority credential (VAC) for
 //! `room:enter`, scoped to the room.
 
-use chrono::{DateTime, Duration, Utc};
 use dtg_credentials::{DTGCredential, DTGCredentialType, IssuerScope, digests_match};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::{Duration, SystemTime};
 
 use crate::credentials::new_credential_id;
 use crate::error::{Result, VtnError};
@@ -32,9 +32,9 @@ pub const ROOM_ENTER: &str = "room:enter";
 /// The longest chain followed.
 pub const MAX_CHAIN: usize = 8;
 /// The longest a room pass may last (A20): it authorizes without being revocable.
-pub const MAX_PASS_LIFETIME: Duration = Duration::hours(24);
+pub const MAX_PASS_LIFETIME: Duration = Duration::from_secs(24 * 3600);
 /// A room's pass lifetime when its definition sets none.
-pub const DEFAULT_PASS_LIFETIME: Duration = Duration::minutes(60);
+pub const DEFAULT_PASS_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
 /// One step up the chain: a group's registration with a network, and that network's
 /// acceptance.
@@ -62,7 +62,7 @@ pub fn room_scope(network: &str, room: &str) -> String {
 pub async fn verify_link(
     link: &ChainLink,
     resolver: &dyn KeyResolver,
-    at: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<VerifiedLink> {
     let network = link
         .acceptance
@@ -110,7 +110,7 @@ pub async fn verify_group_membership(
     vmc: &Value,
     holder: &str,
     resolver: &dyn KeyResolver,
-    at: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<String> {
     let group = vmc
         .get("issuer")
@@ -139,13 +139,13 @@ pub fn room_pass(
     network: &str,
     holder: &str,
     room: &str,
-    valid_from: DateTime<Utc>,
+    valid_from: SystemTime,
     lifetime: Duration,
 ) -> Result<DTGCredential> {
-    if lifetime <= Duration::zero() || lifetime > MAX_PASS_LIFETIME {
+    if lifetime.is_zero() || lifetime > MAX_PASS_LIFETIME {
         return Err(VtnError::Rejected(format!(
             "a room pass lasts more than zero and at most {} hours",
-            MAX_PASS_LIFETIME.num_hours()
+            MAX_PASS_LIFETIME.as_secs() / 3600
         )));
     }
     Ok(DTGCredential::new_vac(
@@ -154,8 +154,8 @@ pub fn room_pass(
         holder.to_string(),
         room_scope(network, room),
         vec![ROOM_ENTER.to_string()],
-        valid_from,
-        valid_from + lifetime,
+        crate::time::to_dtg(valid_from),
+        crate::time::to_dtg(crate::time::add(valid_from, lifetime)?),
     )?
     .with_id(new_credential_id()))
 }
@@ -166,7 +166,7 @@ mod tests {
 
     #[test]
     fn a_room_pass_lasts_at_most_a_day() {
-        let at = Utc::now();
+        let at = SystemTime::now();
         assert!(room_pass("did:key:zN", "did:key:zP", "r", at, MAX_PASS_LIFETIME).is_ok());
         assert!(
             room_pass(
@@ -174,10 +174,10 @@ mod tests {
                 "did:key:zP",
                 "r",
                 at,
-                MAX_PASS_LIFETIME + Duration::seconds(1)
+                MAX_PASS_LIFETIME + Duration::from_secs(1)
             )
             .is_err()
         );
-        assert!(room_pass("did:key:zN", "did:key:zP", "r", at, Duration::zero()).is_err());
+        assert!(room_pass("did:key:zN", "did:key:zP", "r", at, Duration::ZERO).is_err());
     }
 }
