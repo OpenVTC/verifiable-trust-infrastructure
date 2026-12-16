@@ -20,7 +20,8 @@
 //!
 //! Nothing is fetched: a link the statement does not carry is not looked for.
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
+
 use dtg_credentials::authority::verify_chain;
 use vti_common::error::AppError;
 
@@ -49,7 +50,7 @@ pub async fn verify_profile_authority(
     authority: &[String],
     room_id: &str,
     author: &str,
-    issued_at: DateTime<Utc>,
+    issued_at: SystemTime,
     keys: &dyn VerificationKeys,
 ) -> Result<ProfileAuthority, AppError> {
     if authority.is_empty() {
@@ -78,7 +79,7 @@ pub async fn verify_profile_authority(
 
     let mut refusals = Vec::new();
     for action in NAMING_ACTIONS {
-        match verify_chain(&chain, room_id, room_id, action, author, issued_at) {
+        match verify_chain(&chain, room_id, room_id, action, author, issued_at.into()) {
             Ok(_) => {
                 return Ok(ProfileAuthority {
                     action,
@@ -93,7 +94,8 @@ pub async fn verify_profile_authority(
     }
     Err(AppError::Forbidden(format!(
         "the statement's authority chain does not confer `curate` or `admin` on `{author}` in \
-         room `{room_id}` at {issued_at}: {}",
+         room `{room_id}` at {}: {}",
+        vti_rooms::clock::rfc3339(issued_at),
         refusals.join("; ")
     )))
 }
@@ -102,10 +104,11 @@ pub async fn verify_profile_authority(
 mod tests {
     use super::*;
     use crate::test_support::{Party, RoomFixture};
-    use chrono::Duration;
     use dtg_credentials::{DTGCredential, IssuerScope};
+    use std::time::{Duration, SystemTime};
     use vti_common::auth::ProofPurpose;
     use vti_rooms::Visibility;
+    use vti_rooms::clock;
 
     /// `did:key` resolution: a key is its own document.
     struct DidKeys;
@@ -127,8 +130,8 @@ mod tests {
         room: &Party,
         subject: &str,
         actions: &[&str],
-        from: DateTime<Utc>,
-        until: DateTime<Utc>,
+        from: SystemTime,
+        until: SystemTime,
     ) -> String {
         let mut vac = DTGCredential::new_vac(
             room.did.clone(),
@@ -136,14 +139,14 @@ mod tests {
             subject.into(),
             room.did.clone(),
             actions.iter().map(|a| a.to_string()).collect(),
-            from,
-            until,
+            from.into(),
+            until.into(),
         )
         .expect("a VAC")
         .with_id(format!(
             "urn:example:vac:{}:{}",
             actions.join("-"),
-            from.timestamp()
+            clock::unix_secs(from)
         ));
         vac.sign(&room.secret, None).await.expect("sign");
         serde_json::to_string(&vac).unwrap()
@@ -157,7 +160,7 @@ mod tests {
             &f.owner_chain,
             &f.room.room_id,
             &f.owner.did,
-            Utc::now(),
+            clock::now(),
             &DidKeys,
         )
         .await
@@ -169,15 +172,15 @@ mod tests {
             &f.room_key,
             &f.successor.did,
             &["read", "write", "admin"],
-            Utc::now() - Duration::hours(1),
-            Utc::now() + Duration::hours(1),
+            clock::now() - Duration::from_secs(3600),
+            clock::now() + Duration::from_secs(3600),
         )
         .await;
         let got = verify_profile_authority(
             &[admin_only],
             &f.room.room_id,
             &f.successor.did,
-            Utc::now(),
+            clock::now(),
             &DidKeys,
         )
         .await
@@ -194,15 +197,15 @@ mod tests {
             &f.room_key,
             &f.successor.did,
             &["read", "write"],
-            Utc::now() - Duration::hours(1),
-            Utc::now() + Duration::hours(1),
+            clock::now() - Duration::from_secs(3600),
+            clock::now() + Duration::from_secs(3600),
         )
         .await;
         let err = verify_profile_authority(
             &[writer],
             &f.room.room_id,
             &f.successor.did,
-            Utc::now(),
+            clock::now(),
             &DidKeys,
         )
         .await
@@ -219,7 +222,7 @@ mod tests {
             &f.owner_chain,
             &f.room.room_id,
             &f.successor.did,
-            Utc::now(),
+            clock::now(),
             &DidKeys,
         )
         .await
@@ -231,20 +234,20 @@ mod tests {
     #[tokio::test]
     async fn validity_is_judged_at_issued_at_not_now() {
         let f = RoomFixture::new(Visibility::Attributed).await;
-        let now = Utc::now();
+        let now = clock::now();
         let lapsed = grant(
             &f.room_key,
             &f.successor.did,
             &["read", "write", "curate"],
-            now - Duration::days(10),
-            now - Duration::days(5),
+            now - Duration::from_secs(86_400 * 10),
+            now - Duration::from_secs(86_400 * 5),
         )
         .await;
         verify_profile_authority(
             std::slice::from_ref(&lapsed),
             &f.room.room_id,
             &f.successor.did,
-            now - Duration::days(7),
+            now - Duration::from_secs(86_400 * 7),
             &DidKeys,
         )
         .await
@@ -263,15 +266,15 @@ mod tests {
             &mallory,
             &mallory.did,
             &["curate", "admin"],
-            Utc::now() - Duration::hours(1),
-            Utc::now() + Duration::hours(1),
+            clock::now() - Duration::from_secs(3600),
+            clock::now() + Duration::from_secs(3600),
         )
         .await;
         verify_profile_authority(
             &[forged],
             &f.room.room_id,
             &mallory.did,
-            Utc::now(),
+            clock::now(),
             &DidKeys,
         )
         .await
@@ -281,12 +284,12 @@ mod tests {
     #[tokio::test]
     async fn an_empty_or_overlong_chain_is_refused() {
         let f = RoomFixture::new(Visibility::Attributed).await;
-        verify_profile_authority(&[], &f.room.room_id, &f.owner.did, Utc::now(), &DidKeys)
+        verify_profile_authority(&[], &f.room.room_id, &f.owner.did, clock::now(), &DidKeys)
             .await
             .expect_err("empty");
         let nine = vec![f.owner_chain[0].clone(); 9];
         let err =
-            verify_profile_authority(&nine, &f.room.room_id, &f.owner.did, Utc::now(), &DidKeys)
+            verify_profile_authority(&nine, &f.room.room_id, &f.owner.did, clock::now(), &DidKeys)
                 .await
                 .expect_err("nine links");
         assert!(err.to_string().contains("9 links"), "{err}");

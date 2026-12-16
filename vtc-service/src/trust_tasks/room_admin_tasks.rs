@@ -18,7 +18,7 @@
 use super::routing::{Routes, on};
 use std::collections::BTreeMap;
 
-use chrono::{Days, NaiveDate, Utc};
+use chrono::{Datelike, Days, NaiveDate, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use trust_tasks_rs::TrustTask;
@@ -27,6 +27,7 @@ use vti_common::error::AppError;
 use vti_rooms::blobs::{
     Activity, EffectiveLimits, LimitSource, LimitTarget, OverrideError, ScopeLimits, Usage,
 };
+use vti_rooms::clock::Day;
 use vti_rooms::{Room, Visibility};
 use vti_specs::vtc::rooms::get::v0_3 as get;
 use vti_specs::vtc::rooms::limits::set::v0_1 as set;
@@ -474,7 +475,7 @@ async fn handle_usage(
     // it, so a community with a short history still gets its default report.
     let today = Utc::now().date_naive();
     let oldest = match files.oldest_retained_day().await {
-        Ok(o) => o,
+        Ok(o) => o.map(from_day),
         Err(e) => return fail(e),
     };
     let to = filter
@@ -619,6 +620,19 @@ async fn handle_usage(
     respond::<usage::Response>(&doc, body)
 }
 
+/// A report bound as `vti_rooms` takes it. A `NaiveDate` past year ±9999 — which no
+/// `full-date` on the wire names — is clamped to the epoch day rather than refused.
+fn to_day(d: NaiveDate) -> Day {
+    Day::from_ymd(d.year(), d.month() as u8, d.day() as u8)
+        .unwrap_or_else(|| Day::of(std::time::UNIX_EPOCH))
+}
+
+/// A day of the usage history as this report keys it.
+fn from_day(d: Day) -> NaiveDate {
+    let (y, m, day) = d.ymd();
+    NaiveDate::from_ymd_opt(y, m.into(), day.into()).unwrap_or(NaiveDate::MIN)
+}
+
 async fn build_rows(
     state: &AppState,
     group_by: usage::PayloadGroupBy,
@@ -630,6 +644,7 @@ async fn build_rows(
     to: NaiveDate,
 ) -> Result<Vec<Row>, AppError> {
     let files = &state.room_files;
+    let (from, to) = (to_day(from), to_day(to));
     let mut out = Vec::new();
     match group_by {
         usage::PayloadGroupBy::Room => {
@@ -715,8 +730,9 @@ async fn build_rows(
                     None => files.room_days(&room.room_id, from, to).await?,
                 };
                 for d in days {
-                    let row = by.entry(d.date).or_insert_with(|| Row {
-                        date: Some(d.date),
+                    let date = from_day(d.date);
+                    let row = by.entry(date).or_insert_with(|| Row {
+                        date: Some(date),
                         ..Row::default()
                     });
                     row.files += d.files;

@@ -356,7 +356,7 @@ pub async fn sign_next(
     added: &[Entry],
     now: DateTime<Utc>,
 ) -> Result<RevocationList, AppError> {
-    let mut document = next_unsigned(room_id, held, added, now);
+    let mut document = next_unsigned(room_id, held, added, now.into());
     let signer = RoomKeySigner::new(ctx, signing_key_id, room_id);
     let proof = DataIntegrityProof::sign(
         &document,

@@ -755,7 +755,7 @@ async fn watch_at<P>(
         Err(o) => return o,
     };
     let watches = ctx.host.watches();
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     let result = if v2 {
         watches.watch_v2(&room, authorized, &payload, now).await
     } else {
