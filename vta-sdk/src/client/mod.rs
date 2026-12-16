@@ -437,11 +437,11 @@ pub use keys::KEYS_LIST_MAX_LIMIT;
 // census lives downstream rather than in this crate's own tests.
 mod app_state;
 mod external;
-pub use external::presign_split_at;
+pub use external::{IssueAnswer, IssueSeal, presign_split_at};
 #[cfg(feature = "sealed-transfer")]
 pub use external::{
-    open_external_credential, open_external_credential_either, open_external_credential_pq,
-    seal_external_secret,
+    IssueSealingKey, IssuedPart, open_external_credential, open_external_credential_either,
+    open_external_credential_pq, open_external_credential_v3, seal_external_secret,
 };
 mod calendar;
 mod collection;

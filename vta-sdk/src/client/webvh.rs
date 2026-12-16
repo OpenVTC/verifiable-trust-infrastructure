@@ -289,8 +289,8 @@ impl VtaClient {
     ///
     /// Sends canonical `webvh/dids/update/1.0` on **every** transport, `1.1`
     /// when `body.scid_also_known_as` is set — the one member 1.0 does not
-    /// have — `1.2` when `body.xwing_key_agreement` is, or `1.3` when
-    /// `body.ml_kem_1024_key_agreement` or `body.pq_hybrid_didcomm` is. An
+    /// have — or `1.4` when any post-quantum member is
+    /// ([`update_task_for`]). An
     /// unset member keeps the request a 1.0 request, so it still
     /// reaches a VTA that serves only 1.0 (the same rule as
     /// [`create_did_webvh_presented`](Self::create_did_webvh_presented) and
@@ -556,17 +556,23 @@ pub fn flatten_with_did<T: serde::Serialize>(
     Ok(serde_json::Value::Object(map))
 }
 
-/// The `vta/webvh/dids/update` version a body needs: `1.3` when it sets
-/// `mlKem1024KeyAgreement` or `pqHybridDidcomm`, `1.2` when it sets
-/// `xwingKeyAgreement`, `1.1` when it sets `scidAlsoKnownAs` (the one member
-/// 1.0 does not define), and `1.0` otherwise — the oldest that carries it.
+/// The `vta/webvh/dids/update` version a body needs: `1.4` when it sets any
+/// post-quantum member (`xwingKeyAgreement`, `mlKem1024KeyAgreement`,
+/// `pqHybridDidcomm`), `1.1` when it sets
+/// `scidAlsoKnownAs` (the one member 1.0 does not define), and `1.0`
+/// otherwise — the oldest that carries it.
+///
+/// Never 1.2 or 1.3: their X-Wing key is derived from the DID's X25519
+/// key-agreement secret, which a quantum adversary recovers from the published
+/// X25519 key, and 1.4 withdraws that derivation.
 pub fn update_task_for(
     body: &crate::protocols::did_management::update::UpdateDidWebvhBody,
 ) -> &'static str {
-    if body.ml_kem_1024_key_agreement.is_some() || body.pq_hybrid_didcomm.is_some() {
-        crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3
-    } else if body.xwing_key_agreement.is_some() {
-        crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2
+    if body.xwing_key_agreement.is_some()
+        || body.ml_kem_1024_key_agreement.is_some()
+        || body.pq_hybrid_didcomm.is_some()
+    {
+        crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4
     } else if body.scid_also_known_as.is_some() {
         crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1
     } else {
@@ -603,38 +609,29 @@ mod update_version_tests {
         }
     }
 
-    /// The X-Wing key is a 1.2 member, alone or beside the alias.
+    /// Every post-quantum member is a 1.4 member, alone or beside the alias;
+    /// nothing selects 1.2 or 1.3.
     #[test]
-    fn the_xwing_key_selects_1_2() {
-        for (on, alias) in [(true, None), (false, Some(true))] {
+    fn every_post_quantum_member_selects_1_4() {
+        let bodies = [
+            UpdateDidWebvhBody {
+                xwing_key_agreement: Some(false),
+                ..Default::default()
+            },
+            UpdateDidWebvhBody {
+                ml_kem_1024_key_agreement: Some(true),
+                scid_also_known_as: Some(true),
+                ..Default::default()
+            },
+            UpdateDidWebvhBody {
+                pq_hybrid_didcomm: Some(false),
+                ..Default::default()
+            },
+        ];
+        for body in bodies {
             assert_eq!(
-                update_task_for(&UpdateDidWebvhBody {
-                    xwing_key_agreement: Some(on),
-                    scid_also_known_as: alias,
-                    ..Default::default()
-                }),
-                crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2
-            );
-        }
-    }
-
-    /// The ML-KEM-1024 key and the hybrid DIDComm profile are 1.3 members,
-    /// alone or beside an earlier version's.
-    #[test]
-    fn the_ml_kem_key_or_the_pq_hybrid_profile_selects_1_3() {
-        for (ml_kem, pq, xwing) in [
-            (Some(true), None, None),
-            (None, Some(false), None),
-            (Some(false), Some(false), Some(true)),
-        ] {
-            assert_eq!(
-                update_task_for(&UpdateDidWebvhBody {
-                    ml_kem_1024_key_agreement: ml_kem,
-                    pq_hybrid_didcomm: pq,
-                    xwing_key_agreement: xwing,
-                    ..Default::default()
-                }),
-                crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3
+                update_task_for(&body),
+                crate::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4
             );
         }
     }

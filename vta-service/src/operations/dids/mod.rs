@@ -522,7 +522,7 @@ impl DidEngine for WebvhEngine {
         let operations = vec![
             t::TASK_WEBVH_DIDS_CREATE_1_2,
             t::TASK_WEBVH_DIDS_GET_1_0,
-            t::TASK_WEBVH_DIDS_UPDATE_1_3,
+            t::TASK_WEBVH_DIDS_UPDATE_1_4,
             t::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
             t::TASK_WEBVH_DIDS_REALIGN_KEYS_1_0,
             t::TASK_WEBVH_DIDS_REGISTER_WITH_SERVER_1_0,

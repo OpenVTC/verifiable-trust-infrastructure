@@ -86,22 +86,21 @@ pub struct UpdateDidWebvhBody {
     /// sends 1.1 only when this is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scid_also_known_as: Option<bool>,
-    /// `vta/webvh/dids/update/1.2`: list (`Some(true)`) or remove
-    /// (`Some(false)`) the `XWingKeyAgreementKey2026` method whose key the VTA
-    /// derives from the DID's X25519 key-agreement secret (`keys/_shared/0.2`
-    /// CONVENTIONS §7). The caller never computes or sends the key. Applied to
-    /// `document` when one is supplied, otherwise to the current document.
-    /// Changing it publishes an entry and so **rotates the update key**.
+    /// `vta/webvh/dids/update/1.4`: list (`Some(true)`) an X-Wing
+    /// key-agreement key (`keys/_shared/0.4` CONVENTIONS §7) the VTA mints, or
+    /// remove (`Some(false)`) every `XWingKeyAgreementKey2026` method — the
+    /// ones versions 1.2 and 1.3 derived from the DID's X25519 secret included,
+    /// which a quantum adversary recovers from the published X25519 key.
     ///
-    /// Listing it changes what the identity accepts: a recipient publishing an
-    /// X-Wing key refuses a sealed-transfer version 1 answer where a task says
-    /// so (`external/credentials/issue/0.4` consumer item 6).
-    ///
-    /// `None` leaves X-Wing methods alone; the SDK sends 1.2 only when this is
-    /// set.
+    /// This VTA publishes no X-Wing key and refuses `Some(true)` with
+    /// `xwingKeyNotOffered`: a party that wants the post-quantum sealed transfer
+    /// v3 names a key in each request instead, as
+    /// `external/credentials/issue/0.5` does. `Some(false)` is what removes a
+    /// derived key. `None` leaves X-Wing methods alone; the SDK sends 1.4 when
+    /// this is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xwing_key_agreement: Option<bool>,
-    /// `vta/webvh/dids/update/1.3`: list (`Some(true)`) an ML-KEM-1024
+    /// `vta/webvh/dids/update/1.4` (first in 1.3): list (`Some(true)`) an ML-KEM-1024
     /// key-agreement key (`keys/_shared/0.4` CONVENTIONS §8) the VTA mints and
     /// holds for the DID, or remove (`Some(false)`) every one — and, in the same
     /// entry, the `didcomm/v2;env=pq-hybrid` profile when none is left. A key
@@ -109,7 +108,7 @@ pub struct UpdateDidWebvhBody {
     /// sends a key. Changing it publishes an entry and so **rotates the update
     /// key**.
     ///
-    /// `None` leaves ML-KEM-1024 methods alone; the SDK sends 1.3 only when
+    /// `None` leaves ML-KEM-1024 DIDComm methods alone; the SDK sends 1.4 when
     /// this or [`Self::pq_hybrid_didcomm`] is set.
     #[serde(
         default,
@@ -117,7 +116,7 @@ pub struct UpdateDidWebvhBody {
         rename = "mlKem1024KeyAgreement"
     )]
     pub ml_kem_1024_key_agreement: Option<bool>,
-    /// `vta/webvh/dids/update/1.3`: add (`Some(true)`) or remove
+    /// `vta/webvh/dids/update/1.4`: add (`Some(true)`) or remove
     /// (`Some(false)`) `didcomm/v2;env=pq-hybrid` in every `DIDCommMessaging`
     /// service's `accept` list, applied after
     /// [`Self::ml_kem_1024_key_agreement`]. Adding it is a promise that whoever
@@ -193,12 +192,16 @@ pub struct UpdateDidWebvhResultBody {
     /// when [`Self::scid_also_known_as`] is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scid_did_url: Option<String>,
-    /// `vta/webvh/dids/update/1.2`: whether the published document lists an
-    /// `XWingKeyAgreementKey2026` method. A 1.2 response always carries it;
+    /// `vta/webvh/dids/update/1.4`: whether the published document lists an
+    /// `XWingKeyAgreementKey2026` method. A 1.4 response always carries it;
     /// `None` from an earlier version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xwing_key_agreement: Option<bool>,
-    /// `vta/webvh/dids/update/1.3`: whether the published document lists an
+    /// `vta/webvh/dids/update/1.4`: the DID URL of the X-Wing method the
+    /// published document lists, when it lists one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xwing_verification_method: Option<String>,
+    /// `vta/webvh/dids/update/1.4`: whether the published document lists an
     /// ML-KEM-1024 key-agreement method the VTA holds. A 1.3 response always
     /// carries it; `None` from an earlier version.
     #[serde(
@@ -207,7 +210,7 @@ pub struct UpdateDidWebvhResultBody {
         rename = "mlKem1024KeyAgreement"
     )]
     pub ml_kem_1024_key_agreement: Option<bool>,
-    /// `vta/webvh/dids/update/1.3`: the DID URL of the ML-KEM-1024
+    /// `vta/webvh/dids/update/1.4`: the DID URL of the ML-KEM-1024
     /// key-agreement method the published document lists, when it lists one.
     #[serde(
         default,
@@ -215,7 +218,7 @@ pub struct UpdateDidWebvhResultBody {
         rename = "mlKem1024VerificationMethod"
     )]
     pub ml_kem_1024_verification_method: Option<String>,
-    /// `vta/webvh/dids/update/1.3`: whether every `DIDCommMessaging` service
+    /// `vta/webvh/dids/update/1.4`: whether every `DIDCommMessaging` service
     /// of the published document accepts `didcomm/v2;env=pq-hybrid`. A 1.3
     /// response always carries it; `None` from an earlier version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -298,6 +301,7 @@ mod tests {
             scid_also_known_as: None,
             scid_did_url: None,
             xwing_key_agreement: None,
+            xwing_verification_method: None,
             ml_kem_1024_key_agreement: None,
             ml_kem_1024_verification_method: None,
             pq_hybrid_didcomm: None,
@@ -485,6 +489,7 @@ mod casing_tests {
             scid_also_known_as: None,
             scid_did_url: None,
             xwing_key_agreement: None,
+            xwing_verification_method: None,
             ml_kem_1024_key_agreement: None,
             ml_kem_1024_verification_method: None,
             pq_hybrid_didcomm: None,

@@ -59,7 +59,7 @@
 //! # The ML-KEM-1024 key-agreement key: rotated with the rest
 //!
 //! A method whose record is an ML-KEM-1024 key — the one
-//! `vta/webvh/dids/update/1.3` mints (`#mlkem1024-N`), or a template's slot —
+//! `vta/webvh/dids/update/1.4` mints (`#mlkem1024-N`), or a template's slot —
 //! is rotated like any other held key, deliberately: it is a key of the DID's
 //! context, recoverable from its path, and a rotation is the operator's "replace
 //! every key". It keeps its id and its place in `keyAgreement` (and so the
@@ -278,33 +278,11 @@ pub async fn rotate_did_webvh_keys(
         )));
     }
 
-    // 3a. An X-Wing key-agreement method has no key of its own: it is derived
-    //     from the X25519 key-agreement secret just replaced, so it is
-    //     re-derived from the new one here, or the document would go on
-    //     publishing a key nobody can open (keys/_shared/0.2 CONVENTIONS §7).
-    if super::xwing::publishes_xwing(&new_doc) {
-        let mut rotated_ka = Vec::new();
-        for r in rotated.iter().filter(|r| r.key_type == KeyType::X25519) {
-            let secret = crate::keys::custody::derive_secret_in_base(
-                deps.keys_ks,
-                engine,
-                Some(seed_id),
-                &context.base_path,
-                &r.path,
-                &r.key_type,
-            )
-            .await
-            .map_err(|e| match e {
-                AppError::Forbidden(m) => UpdateDidWebvhError::Forbidden(m),
-                e => UpdateDidWebvhError::Persistence(format!(
-                    "derive the rotated key-agreement key `{}`: {e}",
-                    r.vm_id
-                )),
-            })?;
-            rotated_ka.push((r.vm_id.clone(), secret));
-        }
-        super::xwing::rederive_after_rotation(&mut new_doc, &record.did, &rotated_ka)?;
-    }
+    // 3a. An X-Wing key-agreement method is the key update 1.2 and 1.3
+    //     derived from the X25519 secret this rotation replaces; it gives no
+    //     post-quantum protection, and this VTA lists none (update 1.4). It
+    //     goes with the rotation rather than go on naming the replaced secret.
+    super::xwing::remove_all(&mut new_doc, &record.did);
 
     // 4. Stage the new keys' paths durably, inert, before anything is published.
     //    Staging ids are unique to this rotation, so a concurrent rotation that
@@ -987,7 +965,7 @@ pub async fn recover_staged_rotations(
 }
 
 /// Promote the staging records the local head of `did` publishes — a key an
-/// update minted for it (`vta/webvh/dids/update/1.3`'s ML-KEM-1024 key) once
+/// update minted for it (`vta/webvh/dids/update/1.4`'s ML-KEM-1024 key) once
 /// its entry is published — under the DID's lock, which the caller holds.
 /// Never for this VTA's own DID, whose promotion waits for its host and swaps
 /// its live secrets ([`complete_own_rotation`]).
@@ -1770,7 +1748,7 @@ async fn try_complete_own_rotation(
     let mut retired = Vec::new();
     let mut secrets = Vec::new();
     // ML-KEM-1024 keys promoted — a rotation's successor, or the key
-    // `vta/webvh/dids/update/1.3` minted — load through the one loader every
+    // `vta/webvh/dids/update/1.4` minted — load through the one loader every
     // own ML-KEM secret goes through (`server::load_own_ml_kem_secrets`).
     let mut ml_kem = Vec::new();
     // Whether a key a session signs, authcrypts or authenticates with changed:

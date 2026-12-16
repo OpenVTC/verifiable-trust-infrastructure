@@ -23,11 +23,12 @@ minutes, and never uses one for another room or the bucket as a whole
 (`vtc/storage/configs/create/0.3`, "Room-scoped credentials"). If it cannot get one,
 the operation fails — it never falls back to the unscoped identity or key.
 
-With `vta-account` the VTA seals each credential to the community: sealed transfer v2
-(X-Wing) when the community's DID publishes an `XWingKeyAgreementKey2026` key, v1 when
-it does not (`external/credentials/issue/0.4`). A community minted from `vtc-host`
-publishes one, and then refuses a v1 answer, so its VTA must serve `issue/0.4` (Fig does
-not). What a VTA's floor refuses is under [the sealed-transfer floor](#the-sealed-transfer-floor).
+With `vta-account` the VTA seals each credential to the community: sealed transfer v3
+(ML-KEM-1024) to a fresh key the community names in each `external/credentials/issue/0.5`
+request and holds only in memory until it opens the answer; a VTA without `issue/0.5` is
+asked `0.4` and then `0.3`, sealed to the community's X25519 key-agreement key (v1). The
+community's DID publishes no sealing key. What a VTA's floor refuses is under
+[the sealed-transfer floor](#the-sealed-transfer-floor).
 
 **`sealed` does not protect the credential from whoever operates this machine.** The
 process must be able to use the key, so an operator with access to the process or
@@ -105,12 +106,11 @@ the newest key the answer carries: v3, else v2, else v1. The console still seals
 describes it) limits what a node **seals**. The community seals nothing here — it opens
 what administrators seal to it, of any version — so its own floor changes nothing on
 this page. The floor that matters for a `vta` config is the **community's VTA's**: it
-seals every short-lived credential it issues to the key-agreement key the community's
-DID publishes. With the VTA's floor at 2, a community whose DID publishes no X-Wing
-key-agreement key (a `did:key`, or a document from before post-quantum templates) is
-refused every credential, so its `vta` configs stop working until its DID gains one. At
-3 the VTA refuses every community, since no DID publishes an ML-KEM-1024 key to seal
-to. Either refusal fails closed: nothing is sealed to a weaker key.
+seals every short-lived credential it issues. Asked at `issue/0.5`, it seals v3 to the
+key the request names, which passes either floor. A VTA that serves only `0.4` or `0.3`
+seals to the key-agreement key the community's DID publishes; with that VTA's floor at
+2 or 3 the community is refused every credential, since it publishes no X-Wing key.
+Either refusal fails closed: nothing is sealed to a weaker key.
 
 From a terminal holding an administrator's `cnm` profile:
 

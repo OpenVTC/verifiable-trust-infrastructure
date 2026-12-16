@@ -8,8 +8,11 @@
 //! Two helpers carry the family's sealed material:
 //! [`seal_external_secret`] seals an account's secret in the client, to a
 //! wrapping key from `keys/import-wrapping-key`, for
-//! [`VtaClient::external_accounts_secret_set`]; [`open_external_credential`]
-//! opens what [`VtaClient::external_credentials_issue`] returns.
+//! [`VtaClient::external_accounts_secret_set`]; [`IssueSealingKey`] is the
+//! fresh key an `external/credentials/issue/0.5` request carries and opens what
+//! [`VtaClient::external_credentials_issue`] returns (and
+//! [`open_external_credential`] what an older VTA answering 0.4 or 0.3
+//! returns).
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -239,21 +242,26 @@ impl VtaClient {
         .await
     }
 
-    /// `external/credentials/issue/0.4`: a credential under `scope`, or — for an
+    /// `external/credentials/issue/0.5`: a credential under `scope`, or — for an
     /// `s3-static-presign` account — a batch of at most 64 presigned requests
     /// under `presign`, whose sealed cleartext is a
     /// [`PresignedRequests`](crate::sealed_transfer::ExternalCredentialPayload::PresignedRequests)
-    /// set. Open it with [`open_external_credential`] — or, when this caller's
-    /// DID publishes an X-Wing key-agreement method, with
-    /// [`open_external_credential_pq`], which refuses the classical seal — and
-    /// keep it in memory only.
+    /// set. Keep it in memory only.
     ///
-    /// 0.4 seals with the post-quantum sealed transfer v2 when the caller's DID
-    /// document publishes an `XWingKeyAgreementKey2026` method, and v1 to its
-    /// X25519 key otherwise. A VTA that does not serve 0.4 (`unsupportedType` /
+    /// `req` carries `sealingKey`: a fresh ML-KEM-1024 encapsulation key made
+    /// for this request alone ([`IssueSealingKey::generate`]). The VTA seals the
+    /// answer to it with sealed transfer v3 and to nothing else, so it opens
+    /// only with that key's [`IssueSealingKey::open`], which refuses any other
+    /// version. A retry of this call — and the transport's own — sends `req`
+    /// unchanged, key included; a new request takes a new key.
+    ///
+    /// A VTA that does not serve 0.5 (`unsupportedType` /
     /// `unsupportedVersion`) refuses before it does anything, and is asked the
-    /// same request at 0.3, whose request and response are 0.4's; its answer is
-    /// always v1, which [`open_external_credential_pq`] refuses.
+    /// same request without `sealingKey` at 0.4, then 0.3, which seal to the
+    /// caller's DID instead (0.4 v2 to a published X-Wing key, else v1 to its
+    /// X25519 key; 0.3 always v1). [`IssueAnswer::sealed_to`] says which: open
+    /// a [`IssueSeal::CallerDid`] answer with [`open_external_credential`] (or
+    /// [`open_external_credential_pq`] when the DID publishes an X-Wing key).
     ///
     /// A batch whose sealed answer would not fit is refused with
     /// `external/credentials/issue:responseTooLarge` ([`VtaError::Rejected`]),
@@ -261,33 +269,65 @@ impl VtaClient {
     /// [`Self::external_credentials_issue_presign`] splits it for you.
     pub async fn external_credentials_issue(
         &self,
-        req: &ext::credentials::issue::v0_4::Payload,
-    ) -> Result<ext::credentials::issue::v0_4::Response, VtaError> {
+        req: &ext::credentials::issue::v0_5::Payload,
+    ) -> Result<IssueAnswer, VtaError> {
         match self
             .external_call(
-                trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4,
+                trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_5,
                 req,
                 EXTERNAL_TT_TIMEOUT,
             )
             .await
         {
             Err(VtaError::UnsupportedTaskType { .. }) => {}
-            other => return other,
+            other => {
+                return other.map(|response| IssueAnswer {
+                    response,
+                    sealed_to: IssueSeal::RequestKey,
+                });
+            }
         }
-        // 0.3, still served by older VTAs: the same request and response.
-        self.external_call(
-            trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3,
-            req,
-            EXTERNAL_TT_TIMEOUT,
-        )
-        .await
+        // 0.4 and 0.3, still served by older VTAs: 0.5's request less
+        // `sealingKey`, and the same response.
+        let mut older = serde_json::to_value(req)
+            .map_err(|e| VtaError::Validation(format!("issue request: {e}")))?;
+        if let Some(o) = older.as_object_mut() {
+            o.remove("sealingKey");
+        }
+        let response = match self
+            .external_call(
+                trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4,
+                &older,
+                EXTERNAL_TT_TIMEOUT,
+            )
+            .await
+        {
+            Err(VtaError::UnsupportedTaskType { .. }) => {
+                self.external_call(
+                    trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3,
+                    &older,
+                    EXTERNAL_TT_TIMEOUT,
+                )
+                .await?
+            }
+            other => other?,
+        };
+        Ok(IssueAnswer {
+            response,
+            sealed_to: IssueSeal::CallerDid,
+        })
     }
 
-    /// A presign batch at `external/credentials/issue/0.4`, split as its consumer
+    /// A presign batch at `external/credentials/issue/0.5`, split as its consumer
     /// item 5 says: on `responseTooLarge`, ask for the first `maxOperations`
     /// operations when the VTA names it, else the first half, then for the rest.
-    /// Returns one answer per part, in order; their sets together hold one
-    /// presigned request per operation asked.
+    /// Returns one answer per part, in order, each beside the key it is sealed
+    /// to; their sets together hold one presigned request per operation asked.
+    ///
+    /// Every request this sends — the first included — carries a fresh
+    /// [`IssueSealingKey`] of its own, so `req`'s `sealingKey` is not used: a
+    /// key is made for one request only (0.5's `sealingKey`). Open each answer
+    /// with the key beside it ([`IssuedPart::open`]).
     ///
     /// Each part is a new request for fewer operations, never the refused one
     /// sent again, so this is not a retry loop: it ends when every operation is
@@ -297,11 +337,12 @@ impl VtaClient {
     /// guess for the next. A part carries the batch's `uploadId` only when one of
     /// its operations needs it (Conformance item 4), so cutting `upload-part`s
     /// from a `head` does not make the `head` an `invalidBatch`.
+    #[cfg(feature = "sealed-transfer")]
     pub async fn external_credentials_issue_presign(
         &self,
-        req: &ext::credentials::issue::v0_4::Payload,
-    ) -> Result<Vec<ext::credentials::issue::v0_4::Response>, VtaError> {
-        use ext::credentials::issue::v0_4;
+        req: &ext::credentials::issue::v0_5::Payload,
+    ) -> Result<Vec<IssuedPart>, VtaError> {
+        use ext::credentials::issue::v0_5;
         let base = serde_json::to_value(req)
             .map_err(|e| VtaError::Validation(format!("issue request: {e}")))?;
         let ops = base
@@ -310,19 +351,21 @@ impl VtaClient {
             .and_then(|r| r.as_array())
             .cloned()
             .ok_or_else(|| VtaError::Validation("not a presign request".into()))?;
-        let too_large = v0_4::error_codes::RESPONSE_TOO_LARGE.code;
+        let too_large = v0_5::error_codes::RESPONSE_TOO_LARGE.code;
         let mut answers = Vec::new();
         let mut rest = ops.as_slice();
         let mut take = rest.len();
         while !rest.is_empty() {
             let n = take.min(rest.len());
-            let part = presign_part(&base, &rest[..n]);
-            let p: v0_4::Payload = serde_json::from_value(part)
+            let key = IssueSealingKey::generate();
+            let mut part = presign_part(&base, &rest[..n]);
+            part["sealingKey"] = serde_json::Value::String(key.sealing_key().to_string());
+            let p: v0_5::Payload = serde_json::from_value(part)
                 .map_err(|e| VtaError::Validation(format!("issue request: {e}")))?;
             let answer = self.external_credentials_issue(&p).await;
             match answer {
-                Ok(a) => {
-                    answers.push(a);
+                Ok(answer) => {
+                    answers.push(IssuedPart { answer, key });
                     rest = &rest[n..];
                     take = n;
                 }
@@ -344,6 +387,128 @@ impl VtaClient {
             }
         }
         Ok(answers)
+    }
+}
+
+/// What [`VtaClient::external_credentials_issue`] answered.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct IssueAnswer {
+    /// The response: 0.5's generated type, which 0.4's and 0.3's share.
+    pub response: ext::credentials::issue::v0_5::Response,
+    /// What `response.sealedCredential` is sealed to.
+    pub sealed_to: IssueSeal,
+}
+
+impl IssueAnswer {
+    /// The armored `sealedCredential`, whichever shape the response took.
+    pub fn sealed_credential(&self) -> Option<&str> {
+        use ext::credentials::issue::v0_5::Response;
+        match &self.response {
+            Response::Variant0 {
+                sealed_credential, ..
+            } => Some(sealed_credential.as_str()),
+            Response::Variant1 {
+                sealed_credential, ..
+            } => Some(sealed_credential.as_str()),
+            _ => None,
+        }
+    }
+}
+
+/// What an issued credential is sealed to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IssueSeal {
+    /// Answered at 0.5: sealed transfer v3 to the request's `sealingKey`, and
+    /// nothing else (Conformance item 13). Only that key opens it.
+    RequestKey,
+    /// Answered at 0.4 or 0.3 by a VTA that does not serve 0.5: sealed to the
+    /// caller's DID — v2 to a published X-Wing key at 0.4, else v1 to its
+    /// X25519 key-agreement key.
+    CallerDid,
+}
+
+/// One part of a presign batch [`VtaClient::external_credentials_issue_presign`]
+/// asked for: the answer, and the key its request carried.
+#[cfg(feature = "sealed-transfer")]
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct IssuedPart {
+    /// The VTA's answer.
+    pub answer: IssueAnswer,
+    /// The fresh key the part's request carried as `sealingKey`.
+    pub key: IssueSealingKey,
+}
+
+#[cfg(feature = "sealed-transfer")]
+impl IssuedPart {
+    /// Open the part's credential: with [`Self::key`] when the VTA answered at
+    /// 0.5 (v3 only), else with the caller's X25519 key-agreement secret (v1
+    /// only — a caller whose DID publishes an X-Wing key opens a 0.4 answer
+    /// with [`open_external_credential_pq`] instead).
+    pub fn open(
+        &self,
+        x25519_secret: &[u8; 32],
+    ) -> Result<crate::sealed_transfer::ExternalCredentialPayload, VtaError> {
+        let armored = self.answer.sealed_credential().ok_or_else(|| {
+            VtaError::Protocol("the VTA answered with no sealedCredential".into())
+        })?;
+        match self.answer.sealed_to {
+            IssueSeal::RequestKey => self.key.open(armored),
+            IssueSeal::CallerDid => open_external_credential(armored, x25519_secret),
+        }
+    }
+}
+
+/// A fresh ML-KEM-1024 key pair for one `external/credentials/issue/0.5`
+/// request: its encapsulation key is the request's `sealingKey`, and its
+/// decapsulation key opens the answer — and nothing else ever.
+///
+/// Make one per request, put [`Self::sealing_key`] in it, and keep this in
+/// memory until the answer is opened; a retry of the same request document
+/// carries the same key, a new request a new one. The decapsulation key is
+/// zeroized on drop and `Debug` never prints it.
+#[cfg(feature = "sealed-transfer")]
+pub struct IssueSealingKey {
+    secret: crate::sealed_transfer::MlKem1024Secret,
+    sealing_key: String,
+}
+
+#[cfg(feature = "sealed-transfer")]
+impl IssueSealingKey {
+    /// A new key pair, from the system's CSPRNG.
+    pub fn generate() -> Self {
+        let (secret, public) = crate::sealed_transfer::generate_mlkem1024_keypair();
+        Self {
+            secret,
+            sealing_key: public.to_multibase(),
+        }
+    }
+
+    /// The request's `sealingKey`: base58btc (`z`) of the raw 1568-byte
+    /// encapsulation key, with no multicodec prefix.
+    pub fn sealing_key(&self) -> &str {
+        &self.sealing_key
+    }
+
+    /// Open the answer to the request that carried this key. Only a v3 bundle
+    /// sealed to it opens; a v2 or v1 bundle, or one sealed to another key, is
+    /// refused unopened (`external/credentials/issue/0.5` consumer rules).
+    pub fn open(
+        &self,
+        armored: &str,
+    ) -> Result<crate::sealed_transfer::ExternalCredentialPayload, VtaError> {
+        open_external_credential_v3(armored, &self.secret)
+    }
+}
+
+#[cfg(feature = "sealed-transfer")]
+impl std::fmt::Debug for IssueSealingKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssueSealingKey")
+            .field("secret", &self.secret)
+            .finish_non_exhaustive()
     }
 }
 
@@ -438,17 +603,54 @@ pub async fn seal_external_secret(
     Ok(armor::encode(&bundle))
 }
 
-/// Open an issued credential as a consumer whose DID publishes an X-Wing
-/// key-agreement method (`external/credentials/issue/0.4` consumer item 6):
-/// only a v2 bundle sealed to its X-Wing key opens, and a v1 answer is refused
-/// unopened — whoever sealed or relayed it, since a classical seal is open to
-/// anyone who records it once a quantum computer exists.
+/// Open the answer to an `external/credentials/issue/0.5` request with the
+/// decapsulation key of the `sealingKey` that request carried: only a v3 bundle
+/// sealed to that key opens, and a v2 or v1 answer — or one sealed to any other
+/// key — is refused unopened, whoever sealed or relayed it.
+/// [`IssueSealingKey::open`] is this, for a key made with
+/// [`IssueSealingKey::generate`].
 ///
-/// `xwing_secret` is the secret of the published method; a DID template's is
-/// [`derive_xwing_keypair_for_key_agreement`](crate::sealed_transfer::derive_xwing_keypair_for_key_agreement)
-/// of the DID's X25519 key-agreement secret. As with
-/// [`open_external_credential`], the bundle's integrity anchor is the proof on
-/// the `#response` that carried it.
+/// As with [`open_external_credential`], the bundle's integrity anchor is the
+/// proof on the `#response` that carried it.
+#[cfg(feature = "sealed-transfer")]
+pub fn open_external_credential_v3(
+    armored: &str,
+    sealing_secret: &crate::sealed_transfer::MlKem1024Secret,
+) -> Result<crate::sealed_transfer::ExternalCredentialPayload, VtaError> {
+    use crate::sealed_transfer::{PinnedOnlyPolicy, SealedPayloadV1, armor, open_bundle_v3};
+    let bundles = armor::decode(armored)
+        .map_err(|e| VtaError::Protocol(format!("sealed credential armor: {e}")))?;
+    let [bundle] = bundles.as_slice() else {
+        return Err(VtaError::Protocol(
+            "expected exactly one sealed bundle".into(),
+        ));
+    };
+    let opened = open_bundle_v3(
+        sealing_secret,
+        bundle,
+        None,
+        PinnedOnlyPolicy::CallerHasIndependentTrustAnchor,
+    )
+    .map_err(|e| VtaError::Protocol(format!("sealed credential did not open: {e}")))?;
+    match opened.payload {
+        SealedPayloadV1::ExternalCredential(c) => Ok(*c),
+        _ => Err(VtaError::Protocol(
+            "the sealed bundle is not an external credential".into(),
+        )),
+    }
+}
+
+/// Open an issued credential as a consumer whose DID publishes an X-Wing
+/// key-agreement method, answered at `external/credentials/issue/0.4`
+/// (consumer item 6): only a v2 bundle sealed to its X-Wing key opens, and a v1
+/// answer is refused unopened — whoever sealed or relayed it, since a classical
+/// seal is open to anyone who records it once a quantum computer exists.
+///
+/// `xwing_secret` is the secret of the published method. It must be a key of
+/// its own (`keys/_shared/0.4` CONVENTIONS §7.4): an X-Wing key computable from
+/// the DID's X25519 key-agreement secret protects nothing a v1 seal does not.
+/// As with [`open_external_credential`], the bundle's integrity anchor is the
+/// proof on the `#response` that carried it.
 #[cfg(feature = "sealed-transfer")]
 pub fn open_external_credential_pq(
     armored: &str,
@@ -481,10 +683,10 @@ pub fn open_external_credential_pq(
 /// its armor names: v1 with `x25519_secret`, v2 with `xwing_secret`.
 ///
 /// For a consumer whose DID does **not** publish an X-Wing key-agreement method
-/// today but may soon (a DID template that gained one, a rotation in flight):
-/// it takes whichever seal the VTA chose. A consumer whose DID does publish one
-/// uses [`open_external_credential_pq`] instead, which refuses v1 — here a v1
-/// bundle is no downgrade only because nothing asked for more.
+/// today but may soon (a rotation in flight): it takes whichever seal the VTA
+/// chose. A consumer whose DID does publish one uses
+/// [`open_external_credential_pq`] instead, which refuses v1 — here a v1 bundle
+/// is no downgrade only because nothing asked for more.
 #[cfg(feature = "sealed-transfer")]
 pub fn open_external_credential_either(
     armored: &str,
@@ -504,8 +706,8 @@ pub fn open_external_credential_either(
     let opened = open_bundle_by_version(
         x25519_secret,
         Some(xwing_secret),
-        // An issued credential is sealed to a key the consumer's DID publishes,
-        // which is never an ML-KEM-1024 key today: a v3 bundle is refused.
+        // A v3 answer is sealed to the key an `issue/0.5` request carried, and
+        // opens only with `open_external_credential_v3`; here it is refused.
         None,
         bundle,
         None,
@@ -567,7 +769,7 @@ mod tests {
     #[test]
     fn a_part_without_a_multipart_operation_leaves_the_upload_id_out() {
         let base = json!({
-            "account": "a", "context": "c", "ttlSeconds": 300,
+            "account": "a", "context": "c", "ttlSeconds": 300, "sealingKey": "z1",
             "presign": {
                 "prefix": "rooms/x/", "objectKey": "o", "uploadId": "U",
                 "requests": [],
@@ -595,9 +797,9 @@ mod tests {
         plain["presign"].as_object_mut().unwrap().remove("uploadId");
         let p = presign_part(&plain, &[json!({ "operation": "create-multipart" })]);
         assert!(p["presign"].get("uploadId").is_none());
-        // Every part of the presign is still a valid 0.3 payload.
-        serde_json::from_value::<vti_specs::external::credentials::issue::v0_4::Payload>(rest)
-            .expect("conforms to issue 0.3");
+        // Every part of the presign is still a valid 0.5 payload.
+        serde_json::from_value::<vti_specs::external::credentials::issue::v0_5::Payload>(rest)
+            .expect("conforms to issue 0.5");
     }
 
     /// `issue/0.3` consumer item 5: to `maxOperations` when given, else in half;

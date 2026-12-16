@@ -748,7 +748,7 @@ mod tests {
     }
 
     /// A mediator whose DID this VTA manages receives the hybrid post-quantum
-    /// envelope with the ML-KEM-1024 key `vta/webvh/dids/update/1.3` minted
+    /// envelope with the ML-KEM-1024 key `vta/webvh/dids/update/1.4` minted
     /// for it, so `vta/contexts/secrets` must carry that key — once it is in
     /// force, and never while it is a staged (unpublished) record.
     #[tokio::test]

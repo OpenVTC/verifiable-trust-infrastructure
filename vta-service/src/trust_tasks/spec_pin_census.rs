@@ -42,6 +42,14 @@ const NOT_PINNED: &[(&str, &str)] = &[
         "https://trusttasks.org/spec/git-ns/right/grant/0.1",
         "the `framework` label a projected right carries (git_ns::projection::FRAMEWORK), not a task this workspace sends or serves",
     ),
+    (
+        "https://trusttasks.org/spec/vta/webvh/dids/update/1.2",
+        "retired (its X-Wing key was derived from the X25519 secret); named only by `policy_gate::GATED_AS` so an approval rule written for it still gates 1.4 — never sent or served",
+    ),
+    (
+        "https://trusttasks.org/spec/vta/webvh/dids/update/1.3",
+        "retired (its X-Wing key was derived from the X25519 secret); named only by `policy_gate::GATED_AS` so an approval rule written for it still gates 1.4 — never sent or served",
+    ),
 ];
 
 fn is_framework(uri: &str) -> bool {

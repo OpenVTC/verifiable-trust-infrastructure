@@ -1,28 +1,30 @@
 //! X-Wing key-agreement methods on a `did:webvh` this VTA manages
-//! (`keys/_shared/0.2` CONVENTIONS §7).
+//! (`keys/_shared/0.4` CONVENTIONS §7), and the shared document helpers the
+//! post-quantum update steps use.
 //!
-//! An `XWingKeyAgreementKey2026` method is not a key of its own: its public
-//! key is derived from the DID's X25519 key-agreement secret
-//! ([`vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement`]), so
-//! whoever holds that secret opens what is sealed to it. It therefore has no
-//! key record, and nothing that rotates records reaches it. Every path that
-//! publishes a new document has to keep the two in step instead:
+//! This VTA lists **no** X-Wing key. `vta/webvh/dids/update` 1.2 and 1.3
+//! derived one from the DID's X25519 key-agreement secret; a quantum adversary
+//! recovers that secret from the X25519 key published beside it, and the
+//! X-Wing key with it, so the derived key protected nothing a version 1 seal
+//! did not. Version 1.4 withdraws the derivation, and lets an agent offer the
+//! sealed transfer version 3 alone (ML-KEM-1024, the CNSA 2.0 suite), which
+//! this VTA does. No DID it manages publishes a sealing key: a party wanting a
+//! version 3 seal names a fresh ML-KEM-1024 key in the request that asks for
+//! one (`external/credentials/issue/0.5` `sealingKey`).
 //!
-//! - **a rotation** replaces the X25519 key, so it re-derives the X-Wing key
-//!   from the new secret ([`rederive_after_rotation`]);
-//! - **a caller-supplied document** may carry an X-Wing method of its own, so
-//!   one beside an X25519 key this VTA holds must be the key that secret
-//!   derives, listed after the X25519 key ([`check_caller_document`]);
-//! - **`xwingKeyAgreement`** (`vta/webvh/dids/update/1.2`) lists or removes
-//!   the method by name, the VTA deriving the key ([`apply`]).
-//!
-//! Without them a rotation would leave a stale X-Wing key published: a sender
-//! would seal to a key nobody can open any more, and the holder, which refuses
-//! a v1 answer while it publishes an X-Wing key, could read neither.
+//! - **`xwingKeyAgreement: true`** is refused `xwingKeyNotOffered`
+//!   ([`apply`]);
+//! - **`xwingKeyAgreement: false`** removes every X-Wing method, a derived one
+//!   included, with its references and its `@context` term ([`apply`]);
+//! - **absent**, an entry may not list an X-Wing method at all: one its X25519
+//!   key-agreement secret derives is `derivedXWingKey`, any other
+//!   `sealingKeyNotHeld` (update 1.4 item 4, [`check_listed`]);
+//! - **a rotation** removes every X-Wing method ([`remove_all`]): a derived
+//!   key would otherwise go on naming the X25519 secret just replaced.
 
 use serde_json::Value;
 use vta_sdk::keys::{KeyRecord, KeyType};
-use vta_sdk::sealed_transfer::xwing_vm::{XWING_KEY_AGREEMENT_TERM_IRI, XWING_KEY_AGREEMENT_TYPE};
+use vta_sdk::sealed_transfer::xwing_vm::XWING_KEY_AGREEMENT_TYPE;
 
 use super::errors::UpdateDidWebvhError;
 use super::rotate::RELATIONSHIPS;
@@ -103,29 +105,6 @@ fn classical_key_agreement(doc: &Value, did: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Set the `publicKeyMultibase` of every X-Wing method `doc` defines.
-fn set_xwing(doc: &mut Value, multibase: &str) {
-    let Some(obj) = doc.as_object_mut() else {
-        return;
-    };
-    for (field, value) in obj.iter_mut() {
-        let Value::Array(entries) = value else {
-            continue;
-        };
-        if field != "verificationMethod" && !RELATIONSHIPS.contains(&field.as_str()) {
-            continue;
-        }
-        for vm in entries.iter_mut().filter(|e| is_xwing(e)) {
-            if let Some(o) = vm.as_object_mut() {
-                o.insert(
-                    "publicKeyMultibase".into(),
-                    Value::String(multibase.to_string()),
-                );
-            }
-        }
-    }
-}
-
 /// The `publicKeyMultibase` of every X-Wing method `doc` defines.
 fn xwing_values(doc: &Value) -> Vec<String> {
     methods(doc)
@@ -135,41 +114,12 @@ fn xwing_values(doc: &Value) -> Vec<String> {
         .collect()
 }
 
-/// After a rotation has replaced the key behind each method of `doc`: re-derive
-/// every X-Wing method from the **new** X25519 key-agreement secret.
-///
-/// `rotated_ka` is the secret of each rotated method, by id, whose algorithm
-/// is X25519. A document publishing an X-Wing method must name exactly one
-/// rotated X25519 key-agreement key to derive it from; with none (the VTA did
-/// not hold it, so did not rotate it) the X-Wing key still derives from the
-/// unchanged secret and is left as it is; with more than one, which this VTA
-/// never mints, the rotation is refused rather than guess.
-pub(super) fn rederive_after_rotation(
-    doc: &mut Value,
-    did: &str,
-    rotated_ka: &[(String, affinidi_tdk::secrets_resolver::secrets::Secret)],
-) -> Result<(), UpdateDidWebvhError> {
-    if !publishes_xwing(doc) {
-        return Ok(());
-    }
-    let ka: Vec<String> = classical_key_agreement(doc, did)
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    let mut sources = rotated_ka.iter().filter(|(id, _)| ka.contains(id));
-    let Some((_, secret)) = sources.next() else {
-        return Ok(());
-    };
-    if sources.next().is_some() {
-        return Err(UpdateDidWebvhError::InvalidDocument(format!(
-            "{did} publishes an X-Wing key-agreement method beside more than one X25519 \
-             key-agreement key; it is derived from one, and this rotation cannot tell which"
-        )));
-    }
-    let multibase = crate::operations::did_webvh::xwing_key_agreement_multibase(secret)
-        .map_err(|e| UpdateDidWebvhError::Library(format!("derive the X-Wing key: {e}")))?;
-    set_xwing(doc, &multibase);
-    Ok(())
+/// Remove every X-Wing method of `doc`, every reference to one and the term
+/// from `@context` (update 1.4 X-Wing item 3).
+pub(super) fn remove_all(doc: &mut Value, did: &str) {
+    let ids = xwing_ids(doc, did);
+    remove_methods(doc, did, &ids);
+    undefine_term(doc, XWING_KEY_AGREEMENT_TYPE);
 }
 
 /// What reaches key material for these checks: the DID's context and the
@@ -212,12 +162,18 @@ async fn held_key_agreement(
     Ok(held)
 }
 
-/// The X-Wing key `record`'s secret derives (update 1.2, "The derived key"),
-/// as `publicKeyMultibase`. The secret is reached through key custody.
+/// Whether `published` is the X-Wing key `record`'s X25519 secret derives
+/// (the derivation of update 1.2 and 1.3). The secret is reached through key
+/// custody, and only compared: nothing here can seal or open with the key.
 async fn derived_from(
     record: &KeyRecord,
+    published: &str,
     custody: &Custody<'_>,
-) -> Result<String, UpdateDidWebvhError> {
+) -> Result<bool, UpdateDidWebvhError> {
+    let Ok(public) = vta_sdk::sealed_transfer::xwing_vm::decode_public_key_multibase(published)
+    else {
+        return Ok(false);
+    };
     let key = crate::operations::key_custody::derive_record_key(
         custody.contexts_ks,
         custody.keys_ks,
@@ -235,24 +191,11 @@ async fn derived_from(
     let secret = key
         .x25519_secret()
         .map_err(|e| UpdateDidWebvhError::Library(format!("`{}`: {e}", record.key_id)))?;
-    crate::operations::did_webvh::xwing_key_agreement_multibase(&secret)
-        .map_err(|e| UpdateDidWebvhError::Library(format!("derive the X-Wing key: {e}")))
-}
-
-/// Whether every X-Wing method `doc` references under `keyAgreement` comes
-/// after every other `keyAgreement` entry. A stack that takes the first entry
-/// decoding as X25519 without checking `type` could otherwise take the X-Wing
-/// key, whose raw bytes carry no multicodec prefix (update 1.2, "Why after
-/// every X25519 method"; CONVENTIONS §7.3).
-fn xwing_listed_last(doc: &Value, did: &str) -> bool {
-    let xwing = xwing_ids(doc, did);
-    let ka = key_agreement_ids(doc, did);
-    let first_xwing = ka.iter().position(|id| xwing.contains(id));
-    let last_other = ka.iter().rposition(|id| !xwing.contains(id));
-    match (first_xwing, last_other) {
-        (Some(x), Some(o)) => x > o,
-        _ => true,
-    }
+    let bytes: zeroize::Zeroizing<[u8; 32]> =
+        zeroize::Zeroizing::new(secret.get_private_bytes().try_into().map_err(|_| {
+            UpdateDidWebvhError::Library(format!("`{}` is not a 32-byte secret", record.key_id))
+        })?);
+    Ok(vta_sdk::sealed_transfer::xwing_key_is_derived_from_key_agreement(&bytes, &public))
 }
 
 /// The absolute ids of every X-Wing method `doc` defines.
@@ -264,107 +207,54 @@ pub(super) fn xwing_ids(doc: &Value, did: &str) -> Vec<String> {
         .collect()
 }
 
-/// A caller-supplied document's X-Wing methods must be the key the X25519
-/// key-agreement secret this VTA holds derives — never one the caller chose —
-/// and must come after every other key-agreement entry (update 1.2 consumer
-/// item 4, for every version this handler serves).
-///
-/// The key is checked against the X25519 key-agreement method whose record
-/// this VTA holds ([`held_key_agreement`]). A document whose X25519 key the
-/// VTA does not hold yet — a rotation's, which derived the X-Wing key from the
-/// new secret itself — is not checked for the key.
-pub(super) async fn check_caller_document(
+/// Refuse a resulting document that lists any X-Wing method when
+/// `xwingKeyAgreement` is absent (update 1.4 X-Wing item 4): this VTA mints no
+/// X-Wing key, so every one is either the derived key of 1.2 and 1.3 —
+/// `derivedXWingKey` — or a key it did not mint, `sealingKeyNotHeld`.
+pub(super) async fn check_listed(
     doc: &Value,
     did: &str,
     custody: &Custody<'_>,
 ) -> Result<(), UpdateDidWebvhError> {
-    if !publishes_xwing(doc) {
+    let listed = xwing_values(doc);
+    if listed.is_empty() {
         return Ok(());
     }
-    if !xwing_listed_last(doc, did) {
-        return Err(UpdateDidWebvhError::InvalidDocument(format!(
-            "the document lists an X-Wing key-agreement method before an X25519 one; list \
-             every XWingKeyAgreementKey2026 method under keyAgreement after every other \
-             entry (vta/webvh/dids/update/1.2, keys/_shared/0.2 CONVENTIONS §7.3), or send \
-             xwingKeyAgreement: true and let {did}'s agent place it"
-        )));
-    }
-    let held = held_key_agreement(doc, did, custody).await?;
-    let record = match held.as_slice() {
-        [] => return Ok(()),
-        [one] => one,
-        _ => {
-            return Err(UpdateDidWebvhError::InvalidDocument(format!(
-                "{did} would publish an X-Wing key-agreement method beside more than one \
-                 X25519 key-agreement key this VTA holds; it is derived from one"
-            )));
+    for record in held_key_agreement(doc, did, custody).await? {
+        for published in &listed {
+            if derived_from(&record, published, custody).await? {
+                return Err(UpdateDidWebvhError::DerivedXWingKey(format!(
+                    "{did}'s document lists an X-Wing key-agreement key derived from the X25519 \
+                     key-agreement secret of `{}` (the derivation of vta/webvh/dids/update 1.2 \
+                     and 1.3), which gives no post-quantum protection: send \
+                     xwingKeyAgreement: false to remove it",
+                    record.key_id
+                )));
+            }
         }
-    };
-    let expected = derived_from(record, custody).await?;
-    if let Some(other) = xwing_values(doc).into_iter().find(|v| *v != expected) {
-        return Err(UpdateDidWebvhError::InvalidDocument(format!(
-            "the document's X-Wing key-agreement method publishes `{}…`, which is not the key \
-             derived from `{}` (keys/_shared/0.2 CONVENTIONS §7): publish `{expected}`, or \
-             leave the method out",
-            other.chars().take(16).collect::<String>(),
-            record.key_id
-        )));
     }
-    Ok(())
+    Err(UpdateDidWebvhError::SealingKeyNotHeld(format!(
+        "{did}'s document would list an X-Wing key-agreement method whose key this VTA did not \
+         mint; it lists no X-Wing keys. Send xwingKeyAgreement: false to remove it"
+    )))
 }
 
-/// Apply `xwingKeyAgreement` to `doc`, the document of `did`
-/// (`vta/webvh/dids/update/1.2`, "What the consumer does" items 2 and 3).
+/// Apply `xwingKeyAgreement` to `doc`, the document of `did` (update 1.4,
+/// "Listing an X-Wing key-agreement key").
 ///
-/// - `list == true`: derive the X-Wing key from the one X25519 key-agreement
-///   secret this VTA holds for the document (else `xwingKeyUnavailable`);
-///   remove every X-Wing method publishing another key, with its references;
-///   add a method publishing the derived key unless one does; list it under
-///   `keyAgreement` after every other entry; and define the term in
-///   `@context`.
-/// - `list == false`: remove every X-Wing method, every reference to one, and
-///   the term from `@context`; everything else is left as it was.
-pub(super) async fn apply(
-    doc: &mut Value,
-    did: &str,
-    list: bool,
-    custody: &Custody<'_>,
-) -> Result<(), UpdateDidWebvhError> {
-    if !list {
-        let ids = xwing_ids(doc, did);
-        remove_methods(doc, did, &ids);
-        undefine_term(doc);
-        return Ok(());
-    }
-    let held = held_key_agreement(doc, did, custody).await?;
-    let [record] = held.as_slice() else {
-        return Err(UpdateDidWebvhError::XwingKeyUnavailable(format!(
-            "{did}'s document lists {} X25519 key-agreement methods whose secret this VTA \
-             holds; the X-Wing key is derived from exactly one",
-            held.len()
+/// - `true`: refused `xwingKeyNotOffered` before anything else — this VTA
+///   offers the sealed transfer version 3 alone ("An agent may offer version 3
+///   alone").
+/// - `false`: every X-Wing method, every reference to one and the term are
+///   removed ([`remove_all`]); everything else is left as it was.
+pub(super) fn apply(doc: &mut Value, did: &str, list: bool) -> Result<(), UpdateDidWebvhError> {
+    if list {
+        return Err(UpdateDidWebvhError::XwingKeyNotOffered(format!(
+            "this VTA lists no X-Wing key on {did}: it offers the post-quantum sealed transfer \
+             version 3 (ML-KEM-1024) alone, to a key named in each request for one"
         )));
-    };
-    let derived = derived_from(record, custody).await?;
-    let stale: Vec<String> = methods(doc)
-        .into_iter()
-        .filter(|vm| is_xwing(vm))
-        .filter(|vm| vm.get("publicKeyMultibase").and_then(Value::as_str) != Some(&derived))
-        .filter_map(|vm| vm.get("id")?.as_str().map(|id| absolute(did, id)))
-        .collect();
-    remove_methods(doc, did, &stale);
-    if xwing_values(doc).is_empty() {
-        add_method(doc, did, &derived);
-    } else if !key_agreement_ids(doc, did)
-        .iter()
-        .any(|id| xwing_ids(doc, did).contains(id))
-    {
-        // Defined, but not referenced under keyAgreement: reference it.
-        if let Some(id) = xwing_ids(doc, did).into_iter().next() {
-            push_key_agreement(doc, Value::String(id));
-        }
     }
-    move_xwing_last(doc, did);
-    define_term(doc);
+    remove_all(doc, did);
     Ok(())
 }
 
@@ -399,94 +289,9 @@ pub(super) fn remove_methods(doc: &mut Value, did: &str, ids: &[String]) {
     }
 }
 
-/// Add an X-Wing method publishing `multibase`, under an id the document does
-/// not use, referenced under `keyAgreement`.
-fn add_method(doc: &mut Value, did: &str, multibase: &str) {
-    let used: Vec<String> = methods(doc)
-        .into_iter()
-        .filter_map(|vm| vm.get("id")?.as_str().map(|id| absolute(did, id)))
-        .collect();
-    let id = (0..)
-        .map(|n| format!("{did}#key-{n}"))
-        .find(|id| !used.contains(id))
-        .expect("an unbounded range has an unused id");
-    let Some(obj) = doc.as_object_mut() else {
-        return;
-    };
-    let vms = obj
-        .entry("verificationMethod")
-        .or_insert_with(|| Value::Array(Vec::new()));
-    if let Value::Array(vms) = vms {
-        vms.push(serde_json::json!({
-            "id": id,
-            "type": XWING_KEY_AGREEMENT_TYPE,
-            "controller": did,
-            "publicKeyMultibase": multibase,
-        }));
-    }
-    push_key_agreement(doc, Value::String(id));
-}
-
-fn push_key_agreement(doc: &mut Value, entry: Value) {
-    if let Some(obj) = doc.as_object_mut()
-        && let Value::Array(ka) = obj
-            .entry("keyAgreement")
-            .or_insert_with(|| Value::Array(Vec::new()))
-    {
-        ka.push(entry);
-    }
-}
-
-/// Reorder `keyAgreement` so every X-Wing entry comes after every other one,
-/// each group keeping its order.
-fn move_xwing_last(doc: &mut Value, did: &str) {
-    let xwing = xwing_ids(doc, did);
-    if let Some(Value::Array(ka)) = doc.get_mut("keyAgreement") {
-        let (mut others, last): (Vec<Value>, Vec<Value>) = ka
-            .drain(..)
-            .partition(|e| entry_id(e, did).is_none_or(|id| !xwing.contains(&id)));
-        others.extend(last);
-        *ka = others;
-    }
-}
-
-/// Whether a `@context` entry is an object defining the X-Wing term.
-fn defines_term(entry: &Value) -> bool {
-    entry
-        .as_object()
-        .is_some_and(|o| o.contains_key(XWING_KEY_AGREEMENT_TYPE))
-}
-
-/// Define the X-Wing term in `@context` unless an entry already does.
-fn define_term(doc: &mut Value) {
-    let Some(obj) = doc.as_object_mut() else {
-        return;
-    };
-    let term = serde_json::json!({ XWING_KEY_AGREEMENT_TYPE: XWING_KEY_AGREEMENT_TERM_IRI });
-    match obj.get_mut("@context") {
-        Some(Value::Array(entries)) => {
-            if !entries.iter().any(defines_term) {
-                entries.push(term);
-            }
-        }
-        Some(single) => {
-            if !defines_term(single) {
-                let first = single.take();
-                *single = Value::Array(vec![first, term]);
-            }
-        }
-        None => {
-            obj.insert(
-                "@context".into(),
-                serde_json::json!(["https://www.w3.org/ns/did/v1", term]),
-            );
-        }
-    }
-}
-
-/// Remove the X-Wing term from every `@context` object, dropping an object it
-/// leaves empty.
-fn undefine_term(doc: &mut Value) {
+/// Remove `term` from every `@context` object, dropping an object it leaves
+/// empty.
+pub(super) fn undefine_term(doc: &mut Value, term: &str) {
     let Some(ctx) = doc.get_mut("@context") else {
         return;
     };
@@ -494,13 +299,13 @@ fn undefine_term(doc: &mut Value) {
         Value::Array(entries) => {
             for entry in entries.iter_mut() {
                 if let Value::Object(o) = entry {
-                    o.remove(XWING_KEY_AGREEMENT_TYPE);
+                    o.remove(term);
                 }
             }
             entries.retain(|e| !matches!(e, Value::Object(o) if o.is_empty()));
         }
         Value::Object(o) => {
-            o.remove(XWING_KEY_AGREEMENT_TYPE);
+            o.remove(term);
         }
         _ => {}
     }
@@ -509,164 +314,50 @@ fn undefine_term(doc: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use affinidi_tdk::secrets_resolver::secrets::Secret;
     use serde_json::json;
 
     const DID: &str = "did:webvh:QmScid:example.com";
 
-    fn doc(xwing: Option<&str>) -> Value {
-        let mut vms = vec![
-            json!({ "id": "#key-0", "type": "Multikey", "controller": DID,
-                    "publicKeyMultibase": "z6MkSigning" }),
-            json!({ "id": "#key-1", "type": "Multikey", "controller": DID,
-                    "publicKeyMultibase": "z6LSka" }),
-        ];
-        let mut ka = vec![json!("#key-1")];
-        if let Some(mb) = xwing {
-            vms.push(json!({ "id": "#key-2", "type": XWING_KEY_AGREEMENT_TYPE,
-                             "controller": DID, "publicKeyMultibase": mb }));
-            ka.push(json!("#key-2"));
-        }
-        json!({ "id": DID, "verificationMethod": vms, "authentication": ["#key-0"],
-                "keyAgreement": ka })
-    }
-
-    fn ka_secret(byte: u8) -> Secret {
-        Secret::generate_x25519(None, Some(&[byte; 32])).unwrap()
-    }
-
-    /// A rotation re-derives the published X-Wing key from the new X25519
-    /// secret, and a bundle sealed v2 to it opens with the new key.
-    #[test]
-    fn a_rotation_republishes_the_xwing_key_the_new_secret_derives() {
-        let old =
-            crate::operations::did_webvh::xwing_key_agreement_multibase(&ka_secret(1)).unwrap();
-        let mut d = doc(Some(&old));
-        rederive_after_rotation(&mut d, DID, &[(format!("{DID}#key-1"), ka_secret(2))]).unwrap();
-        let published = xwing_values(&d);
-        let (sk, derived) =
-            vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement(&[2u8; 32]);
-        assert_eq!(
-            published,
-            vec![vta_sdk::sealed_transfer::xwing_vm::encode_public_key_multibase(&derived)]
-        );
-        assert_ne!(published[0], old);
-
-        let key =
-            vta_sdk::sealed_transfer::xwing_vm::decode_public_key_multibase(&published[0]).unwrap();
-        let sealed = vta_sdk::sealed_transfer::hpke::seal_v2(&key, b"credential", b"aad").unwrap();
-        assert_eq!(
-            vta_sdk::sealed_transfer::hpke::open_v2(&sk, &sealed, b"aad").unwrap(),
-            b"credential"
-        );
-    }
-
-    /// A DID whose document publishes no X-Wing method gains none.
-    #[test]
-    fn a_rotation_adds_no_xwing_method_where_none_was_published() {
-        let mut d = doc(None);
-        let before = d.clone();
-        rederive_after_rotation(&mut d, DID, &[(format!("{DID}#key-1"), ka_secret(2))]).unwrap();
-        assert_eq!(d, before);
-        assert!(!publishes_xwing(&d));
-    }
-
-    /// A rotation that did not replace the X25519 key (the VTA does not hold it)
-    /// leaves the X-Wing key derived from the unchanged secret as it was.
-    #[test]
-    fn a_rotation_leaves_the_xwing_key_when_the_x25519_key_was_not_rotated() {
-        let mb =
-            crate::operations::did_webvh::xwing_key_agreement_multibase(&ka_secret(1)).unwrap();
-        let mut d = doc(Some(&mb));
-        rederive_after_rotation(&mut d, DID, &[(format!("{DID}#key-0"), ka_secret(2))]).unwrap();
-        assert_eq!(xwing_values(&d), vec![mb]);
-    }
-
-    /// With two rotated X25519 key-agreement keys there is no telling which one
-    /// the X-Wing key derives from: refused, never guessed.
-    #[test]
-    fn a_rotation_with_two_x25519_key_agreement_keys_is_refused() {
-        let mb =
-            crate::operations::did_webvh::xwing_key_agreement_multibase(&ka_secret(1)).unwrap();
-        let mut d = doc(Some(&mb));
-        d["verificationMethod"].as_array_mut().unwrap().push(
-            json!({ "id": "#key-3", "type": "Multikey", "controller": DID,
-                          "publicKeyMultibase": "z6LSka2" }),
-        );
-        d["keyAgreement"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!("#key-3"));
-        let err = rederive_after_rotation(
-            &mut d,
-            DID,
-            &[
-                (format!("{DID}#key-1"), ka_secret(2)),
-                (format!("{DID}#key-3"), ka_secret(3)),
+    fn doc_with_xwing() -> Value {
+        json!({
+            "@context": [
+                "https://www.w3.org/ns/did/v1",
+                { XWING_KEY_AGREEMENT_TYPE: "https://w3id.org/vti#XWingKeyAgreementKey2026" }
             ],
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, UpdateDidWebvhError::InvalidDocument(_)),
-            "{err:?}"
-        );
+            "id": DID,
+            "verificationMethod": [
+                { "id": "#key-0", "type": "Multikey", "controller": DID,
+                  "publicKeyMultibase": "z6MkSigning" },
+                { "id": "#key-1", "type": "Multikey", "controller": DID,
+                  "publicKeyMultibase": "z6LSka" },
+                { "id": "#key-2", "type": XWING_KEY_AGREEMENT_TYPE, "controller": DID,
+                  "publicKeyMultibase": "zXWing" }
+            ],
+            "authentication": ["#key-0"],
+            "keyAgreement": ["#key-1", "#key-2"]
+        })
     }
 
-    /// Removal drops the method, every reference to it and the term, leaving
-    /// the X25519 key and every other context entry (update 1.2 item 3).
+    /// `false` removes the method, its references and the term, and nothing
+    /// else.
     #[test]
     fn removal_drops_the_method_its_references_and_the_term() {
-        let mut d = doc(Some("zXWing"));
-        d["@context"] = json!([
-            "https://www.w3.org/ns/did/v1",
-            { XWING_KEY_AGREEMENT_TYPE: XWING_KEY_AGREEMENT_TERM_IRI },
-            { "other": "https://example.com/other" }
-        ]);
-        let ids = xwing_ids(&d, DID);
-        remove_methods(&mut d, DID, &ids);
-        undefine_term(&mut d);
-        assert!(!publishes_xwing(&d));
-        assert_eq!(d["keyAgreement"], json!(["#key-1"]));
-        assert_eq!(
-            d["@context"],
-            json!([
-                "https://www.w3.org/ns/did/v1",
-                { "other": "https://example.com/other" }
-            ])
-        );
+        let mut doc = doc_with_xwing();
+        apply(&mut doc, DID, false).unwrap();
+        assert!(!publishes_xwing(&doc));
+        assert_eq!(doc["keyAgreement"], json!(["#key-1"]));
+        assert_eq!(doc["@context"], json!(["https://www.w3.org/ns/did/v1"]));
+        assert_eq!(doc["verificationMethod"].as_array().unwrap().len(), 2);
     }
 
-    /// An added method gets an unused id, is referenced under keyAgreement,
-    /// and an X-Wing entry listed first is moved after the X25519 key
-    /// (update 1.2 item 2, "Why after every X25519 method").
+    /// `true` is refused before the document is touched: this VTA offers the
+    /// sealed transfer version 3 alone (update 1.4, `xwingKeyNotOffered`).
     #[test]
-    fn an_added_method_is_listed_after_the_x25519_key_under_an_unused_id() {
-        let mut d = doc(None);
-        add_method(&mut d, DID, "zDerived");
-        let ids = xwing_ids(&d, DID);
-        // `#key-0` and `#key-1` are taken.
-        assert_eq!(ids, vec![format!("{DID}#key-2")]);
-        assert!(xwing_listed_last(&d, DID));
-        d["keyAgreement"].as_array_mut().unwrap().reverse();
-        assert!(!xwing_listed_last(&d, DID));
-        move_xwing_last(&mut d, DID);
-        assert!(xwing_listed_last(&d, DID));
-        assert_eq!(key_agreement_ids(&d, DID).len(), 2);
-    }
-
-    /// The term is defined once, whatever shape `@context` has.
-    #[test]
-    fn the_term_is_defined_once_in_any_context_shape() {
-        for ctx in [
-            json!("https://www.w3.org/ns/did/v1"),
-            json!(["https://www.w3.org/ns/did/v1"]),
-            json!({ "@vocab": "https://example.com/" }),
-        ] {
-            let mut d = json!({ "@context": ctx, "id": DID });
-            define_term(&mut d);
-            define_term(&mut d);
-            let entries = d["@context"].as_array().unwrap();
-            assert_eq!(entries.iter().filter(|e| defines_term(e)).count(), 1, "{d}");
-        }
+    fn listing_an_xwing_key_is_refused_xwing_key_not_offered() {
+        let mut doc = doc_with_xwing();
+        let before = doc.clone();
+        let err = apply(&mut doc, DID, true).unwrap_err();
+        assert!(matches!(err, UpdateDidWebvhError::XwingKeyNotOffered(_)));
+        assert_eq!(doc, before);
     }
 }

@@ -253,10 +253,16 @@ pub async fn cmd_lifecycle(
 }
 
 /// `issue`: a credential for this CLI's own identity, as a bound consumer
-/// (`external/credentials/issue/0.4`, `scope`: every brokered model but
+/// (`external/credentials/issue/0.5`, `scope`: every brokered model but
 /// `s3-static-presign`, which takes [`cmd_issue_presign`]).
-/// The answer is printed still sealed — it is for the consumer's process, and
-/// a terminal is not where a provider credential should be opened.
+///
+/// The request carries a fresh ML-KEM-1024 key made for it alone
+/// (`sealingKey`), and the VTA seals the answer to that key. The answer is
+/// printed still sealed and the key is never written anywhere: a terminal is
+/// not where a provider credential should be opened, so this shows that the
+/// binding issues, and a consumer's own process asks for what it opens. A VTA
+/// without 0.5 answers at 0.4 or 0.3, sealed to this identity's key-agreement
+/// key as before.
 pub async fn cmd_issue(
     client: &VtaClient,
     context: &str,
@@ -272,17 +278,37 @@ pub async fn cmd_issue(
     if !actions.is_empty() {
         scope["actions"] = json!(actions);
     }
-    let req = payload::<ext::credentials::issue::v0_4::Payload>(
+    let key = vta_sdk::client::IssueSealingKey::generate();
+    let req = payload::<ext::credentials::issue::v0_5::Payload>(
         "external/credentials/issue",
-        json!({ "context": context, "account": account, "scope": scope, "ttlSeconds": ttl_seconds }),
+        json!({ "context": context, "account": account, "scope": scope,
+                "ttlSeconds": ttl_seconds, "sealingKey": key.sealing_key() }),
     )?;
-    show(&client.external_credentials_issue(&req).await?)
+    let answer = client.external_credentials_issue(&req).await?;
+    drop(key);
+    note_sealed_to(&answer);
+    show(&answer.response)
+}
+
+/// Say on stderr what a printed answer is sealed to.
+fn note_sealed_to(answer: &vta_sdk::client::IssueAnswer) {
+    match answer.sealed_to {
+        vta_sdk::client::IssueSeal::RequestKey => eprintln!(
+            "sealed (version 3) to a one-time key this command made and has discarded: the \
+             credential is not recoverable from this output"
+        ),
+        _ => eprintln!(
+            "the VTA does not serve external/credentials/issue/0.5: sealed to this identity's \
+             key-agreement key"
+        ),
+    }
 }
 
 /// `issue --presign`: a batch of presigned requests on one object of an
-/// `s3-static-presign` account (`external/credentials/issue/0.4`). `batch` is
+/// `s3-static-presign` account (`external/credentials/issue/0.5`). `batch` is
 /// the `PresignBatch` JSON, or `@path` to read it; at most 64 operations.
-/// Printed still sealed, like `issue`.
+/// Printed still sealed, like `issue`: each part's request carries a key of
+/// its own, made for it and discarded.
 ///
 /// A batch whose sealed answer would not fit is refused `responseTooLarge`, at
 /// no cost to the binding's rate, and asked for again in parts (consumer item
@@ -301,19 +327,28 @@ pub async fn cmd_issue_presign(
     };
     let presign: serde_json::Value =
         serde_json::from_str(&raw).map_err(|e| format!("the presign batch is not JSON: {e}"))?;
-    let req = payload::<ext::credentials::issue::v0_4::Payload>(
+    // The SDK gives each part's request a fresh key of its own, in place of
+    // this one, which only makes the request well formed.
+    let placeholder = vta_sdk::client::IssueSealingKey::generate();
+    let req = payload::<ext::credentials::issue::v0_5::Payload>(
         "external/credentials/issue",
-        json!({ "context": context, "account": account, "presign": presign, "ttlSeconds": ttl_seconds }),
+        json!({ "context": context, "account": account, "presign": presign,
+                "ttlSeconds": ttl_seconds, "sealingKey": placeholder.sealing_key() }),
     )?;
-    let answers = client.external_credentials_issue_presign(&req).await?;
-    match answers.as_slice() {
+    drop(placeholder);
+    let parts = client.external_credentials_issue_presign(&req).await?;
+    if let Some(first) = parts.first() {
+        note_sealed_to(&first.answer);
+    }
+    let responses: Vec<_> = parts.iter().map(|p| &p.answer.response).collect();
+    match responses.as_slice() {
         [one] => show(one),
-        parts => {
+        many => {
             eprintln!(
                 "the VTA could not seal this batch in one answer; it was issued in {} parts",
-                parts.len()
+                many.len()
             );
-            show(&parts)
+            show(&many)
         }
     }
 }

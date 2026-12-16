@@ -918,18 +918,6 @@ async fn run_update(
         actor: &auth.did,
         channel,
     };
-    // An X-Wing key-agreement method in the document must be the key this
-    // VTA's X25519 key-agreement secret derives, never one the caller chose,
-    // listed after the X25519 key (keys/_shared/0.2 CONVENTIONS §7; update 1.2
-    // item 4). A rotation's document passes the key check: its X25519 key is
-    // not the one the record holds yet, and the rotation derived the X-Wing
-    // key from the new one itself. With `xwingKeyAgreement` set, step 4d
-    // replaces or removes such a method instead (items 2 and 3).
-    if let Some(doc) = &new_doc
-        && opts.xwing_key_agreement.is_none()
-    {
-        super::xwing::check_caller_document(doc, &record.did, &custody).await?;
-    }
     if let Some(ref w) = opts.witnesses {
         validate_witnesses(w, did_resolver).await?;
     }
@@ -1166,20 +1154,21 @@ async fn run_update(
             .then(|| validate_document_for_update(doc, &record.did))
             .transpose()?;
     }
-    // 4d. The X-Wing key-agreement key (`vta/webvh/dids/update/1.2`,
-    //     keys/_shared/0.2 CONVENTIONS §7). Applied like the alias, to the
-    //     document the alias step left: a change goes through `new_doc` and so
-    //     rotates the update key; a request leaving the document as it is sets
-    //     none.
+    // 4d. X-Wing key-agreement keys (`vta/webvh/dids/update/1.4`,
+    //     keys/_shared/0.4 CONVENTIONS §7): `true` is refused
+    //     `xwingKeyNotOffered` (this VTA offers the sealed transfer version 3
+    //     alone), `false` removes them. Applied like the alias, to the document
+    //     the alias step left: a change goes through `new_doc` and so rotates
+    //     the update key; a request leaving the document as it is sets none.
     if let Some(list) = opts.xwing_key_agreement {
         let supplied = new_doc.is_some();
         let mut doc = new_doc.take().unwrap_or_else(|| prior_document.clone());
-        super::xwing::apply(&mut doc, &record.did, list, &custody).await?;
+        super::xwing::apply(&mut doc, &record.did, list)?;
         new_doc = (supplied || doc != prior_document)
             .then(|| validate_document_for_update(doc, &record.did))
             .transpose()?;
     }
-    // 4e. The ML-KEM-1024 key-agreement key (`vta/webvh/dids/update/1.3`,
+    // 4e. The ML-KEM-1024 key-agreement key (`vta/webvh/dids/update/1.4`,
     //     keys/_shared/0.4 CONVENTIONS §8), applied as the X-Wing key is. A
     //     minted key's method carries a placeholder until step 7 allocates its
     //     path. Without the option, a supplied document may still list one only
@@ -1232,6 +1221,14 @@ async fn run_update(
         new_doc = (supplied || doc != prior_document)
             .then(|| validate_document_for_update(doc, &record.did))
             .transpose()?;
+    }
+    // 4g. What the entry may still list without being asked (update 1.4 X-Wing
+    //     item 4): no X-Wing key at all — this VTA mints none, so one is the
+    //     derived key of 1.2 and 1.3 (`derivedXWingKey`) or a key it did not
+    //     mint (`sealingKeyNotHeld`).
+    if opts.xwing_key_agreement.is_none() {
+        let resulting = new_doc.as_ref().unwrap_or(&prior_document);
+        super::xwing::check_listed(resulting, &record.did, &custody).await?;
     }
     // A presented did:scid identity keeps its alias, whichever way the request
     // would drop it — `scidAlsoKnownAs: false`, or a `document` without it,
@@ -1287,7 +1284,7 @@ async fn run_update(
             };
             let already = [
                 states(opts.scid_also_known_as, "its did:scid alias"),
-                states(opts.xwing_key_agreement, "the derived X-Wing key"),
+                states(opts.xwing_key_agreement, "X-Wing keys"),
                 states(
                     opts.ml_kem_1024_key_agreement,
                     "an ML-KEM-1024 key-agreement key",
@@ -1486,15 +1483,14 @@ async fn run_update(
     // approver never saw. Allocating the auth and pre-rotation keys separately, as
     // this once did, left a window for exactly that between the two calls.
     //
-    // A minted ML-KEM-1024 key (step 4e) takes one more path, the block's last,
-    // so the plan peeks the path the execution allocates.
-    let block = total_keys
-        .checked_add(u32::from(ml_kem.mint.is_some()))
-        .ok_or_else(|| {
-            UpdateDidWebvhError::InvalidParameter(format!(
-                "preRotationCount {pre_rotation_count} is out of range"
-            ))
-        })?;
+    // A minted ML-KEM-1024 key (step 4e) takes one more path at the block's
+    // end, so the plan peeks the paths the execution allocates.
+    let mints: Vec<String> = ml_kem.mint.iter().cloned().collect();
+    let block = total_keys.checked_add(mints.len() as u32).ok_or_else(|| {
+        UpdateDidWebvhError::InvalidParameter(format!(
+            "preRotationCount {pre_rotation_count} is out of range"
+        ))
+    })?;
     let mut derived_all = match mode {
         Mode::Plan => peek_webvh_keys(keys_ks, key_engine, &context.base_path, block).await?,
         Mode::Execute => {
@@ -1508,12 +1504,16 @@ async fn run_update(
             .await?
         }
     };
-    // The minted key: (method id, path, seed, public key).
-    let mut minted: Option<(String, String, u32, String)> = None;
-    if let Some(vm_id) = ml_kem.mint.clone() {
-        let slot = derived_all.pop().ok_or_else(|| {
-            UpdateDidWebvhError::Persistence("no path was derived for the ML-KEM-1024 key".into())
-        })?;
+    // The minted keys: (method id, path, seed, public key in record form), in
+    // the order of the paths at the block's end.
+    let mut minted: Vec<(String, String, u32, String)> = Vec::new();
+    let slots = derived_all.split_off(derived_all.len().saturating_sub(mints.len()));
+    if slots.len() != mints.len() {
+        return Err(UpdateDidWebvhError::Persistence(
+            "no path was derived for a minted ML-KEM-1024 key".into(),
+        ));
+    }
+    for (vm_id, slot) in mints.into_iter().zip(slots) {
         // `vta_keys`' `ml-kem-1024-key-derivation` at that path: the
         // derivation `create` uses for a template's `mlkem1024` slot.
         let public_key = key_engine
@@ -1530,7 +1530,7 @@ async fn run_update(
         if let Some(doc) = new_doc.as_mut() {
             super::ml_kem::fill_minted(doc, &record.did, &vm_id, &public_key);
         }
-        minted = Some((vm_id, slot.derivation_path, slot.seed_id, public_key));
+        minted.push((vm_id, slot.derivation_path, slot.seed_id, public_key));
     }
     if new_doc.as_ref().is_some_and(super::ml_kem::has_pending) {
         return Err(UpdateDidWebvhError::InvalidDocument(format!(
@@ -1754,27 +1754,25 @@ async fn run_update(
     // (`ml_kem` module docs): written before the commit point, so a crash
     // after it leaves the path recorded, and removed if the entry is not
     // committed.
-    let staged_ml_kem = match &minted {
-        Some((vm_id, path, seed_id, public_key)) => {
-            let staging = super::rotate::staging_id(vm_id, &uuid::Uuid::new_v4());
-            let staged = super::ml_kem::staged_record(
-                &staging,
-                vm_id,
-                path,
-                public_key,
-                &record.context_id,
-                *seed_id,
-            );
-            keys_ks
-                .insert(crate::keys::store_key(&staging), &staged)
-                .await
-                .map_err(|e| {
-                    UpdateDidWebvhError::Persistence(format!("stage the ML-KEM-1024 key: {e}"))
-                })?;
-            Some(staging)
-        }
-        None => None,
-    };
+    let mut staged_ml_kem: Vec<String> = Vec::new();
+    for (vm_id, path, seed_id, public_key) in &minted {
+        let staging = super::rotate::staging_id(vm_id, &uuid::Uuid::new_v4());
+        let staged = super::ml_kem::staged_record(
+            &staging,
+            vm_id,
+            path,
+            public_key,
+            &record.context_id,
+            *seed_id,
+        );
+        keys_ks
+            .insert(crate::keys::store_key(&staging), &staged)
+            .await
+            .map_err(|e| {
+                UpdateDidWebvhError::Persistence(format!("stage the ML-KEM-1024 key: {e}"))
+            })?;
+        staged_ml_kem.push(staging);
+    }
     // The commit point: from here the new entry is the DID's local head, and
     // an error below no longer means nothing happened. The write and the
     // caller's `on_commit` run in their own task (see [`OnCommit`]).
@@ -1800,14 +1798,16 @@ async fn run_update(
     match write.await {
         Ok(Ok(())) => *commit = Commit::Committed,
         Ok(Err((e, reached))) => {
-            if matches!(reached, Commit::NotCommitted)
-                && let Some(staging) = &staged_ml_kem
-                && let Err(rm) = keys_ks.remove(crate::keys::store_key(staging)).await
-            {
-                tracing::warn!(
-                    staging, error = %rm,
-                    "an uncommitted update's ML-KEM-1024 staging record was not removed;                      the boot recovery removes it"
-                );
+            if matches!(reached, Commit::NotCommitted) {
+                for staging in &staged_ml_kem {
+                    if let Err(rm) = keys_ks.remove(crate::keys::store_key(staging)).await {
+                        tracing::warn!(
+                            staging, error = %rm,
+                            "an uncommitted update's ML-KEM-1024 staging record was not \
+                             removed; the boot recovery removes it"
+                        );
+                    }
+                }
             }
             *commit = reached;
             return Err(e);
@@ -1944,7 +1944,7 @@ async fn run_update(
     // A minted key on this VTA's own DID is promoted, and loaded, by the own
     // completion once the host has the entry; until then it is pending, so a
     // publish that fails is finished by the background retry or the boot.
-    if minted.is_some()
+    if !minted.is_empty()
         && let Some(own) = &own_did
     {
         super::rotate::set_own_rotation_pending(own, true);
@@ -2026,7 +2026,7 @@ async fn run_update(
     // The entry is published (or no host serves the DID): a minted
     // ML-KEM-1024 key comes into force. A failure here leaves the staging
     // record for the next update, the background retry (own DID) or the boot.
-    if minted.is_some() {
+    if !minted.is_empty() {
         let promoted = match &own_did {
             Some(own) => {
                 super::rotate::complete_own_rotation(deps, own, &**deps.didcomm_bridge, true)
@@ -2124,6 +2124,7 @@ async fn run_update(
         scid_also_known_as: None,
         scid_did_url: None,
         xwing_key_agreement: None,
+        xwing_verification_method: None,
         ml_kem_1024_key_agreement: None,
         ml_kem_1024_verification_method: None,
         pq_hybrid_didcomm: None,

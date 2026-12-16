@@ -1352,10 +1352,10 @@ async fn vti_key_166_a_presented_did_scid_keeps_its_alias() {
     assert_eq!(body["payload"]["scidAlsoKnownAs"], true, "{body}");
 }
 
-// ── vta/webvh/dids/update/1.2: the X-Wing key-agreement key ────────────
+// ── vta/webvh/dids/update/1.4: no X-Wing; the sealed-transfer key ──────
 
 #[cfg(feature = "webvh")]
-const TASK_UPDATE_1_2: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2;
+const TASK_UPDATE_1_4: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4;
 
 /// The document of the entry an update response published.
 #[cfg(feature = "webvh")]
@@ -1384,213 +1384,137 @@ fn key_agreement_ids(doc: &Value) -> Vec<String> {
         .collect()
 }
 
-/// `xwingKeyAgreement` lists the X-Wing key derived from the DID's X25519
-/// key-agreement secret after the X25519 key, defines its term, reports it,
-/// and removes it again; asking for what the document has is `noChange`
-/// (vta/webvh/dids/update/1.2, keys/_shared/0.2 CONVENTIONS §7).
+/// Over the Trust Task spine (vta/webvh/dids/update/1.4, keys/_shared/0.4
+/// CONVENTIONS §7): 1.2 and 1.3 are no longer served; `xwingKeyAgreement:
+/// true` is `xwingKeyNotOffered`; 1.4 has no sealing-key member; a supplied
+/// document with an X-Wing key the VTA did not mint is `sealingKeyNotHeld`;
+/// and a published entry reports `xwingKeyAgreement: false`.
 #[cfg(feature = "webvh")]
 #[tokio::test]
-#[allow(deprecated)] // 1.2 is superseded by 1.3, and still served
-async fn update_1_2_lists_and_removes_the_derived_xwing_key() {
-    use vta_sdk::sealed_transfer::xwing_vm::{XWING_KEY_AGREEMENT_TYPE, find_xwing_key_agreement};
+async fn update_1_4_offers_no_xwing_key_and_no_sealing_key() {
+    use vta_sdk::sealed_transfer::xwing_vm::{
+        XWING_KEY_AGREEMENT_TYPE, encode_public_key_multibase,
+    };
 
     let (app, ctx) = TestApp::new().await;
-    let (_token, _scid, did) = create_test_webvh_did(&app, &ctx, "xwing-toggle").await;
+    let (_token, _scid, did) = create_test_webvh_did(&app, &ctx, "xwing-spine").await;
 
-    // A 1.1 request cannot carry it: its closed schema refuses the member.
+    for retired in ["1.2", "1.3"] {
+        let (status, body) = webvh_task(
+            &app,
+            &ctx,
+            &format!("https://trusttasks.org/spec/vta/webvh/dids/update/{retired}"),
+            json!({ "did": did, "xwingKeyAgreement": true }),
+        )
+        .await;
+        assert_ne!(status, StatusCode::OK, "{retired} is not served: {body}");
+    }
+
     let (status, body) = webvh_task(
         &app,
         &ctx,
-        TASK_UPDATE_1_1,
+        TASK_UPDATE_1_4,
         json!({ "did": did, "xwingKeyAgreement": true }),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["payload"]["code"], "vta/webvh/dids/update:xwingKeyNotOffered",
+        "{body}"
+    );
+
+    let (status, body) = webvh_task(
+        &app,
+        &ctx,
+        TASK_UPDATE_1_4,
+        json!({ "did": did, "mlKem1024SealingKey": true }),
     )
     .await;
     assert_ne!(
         status,
         StatusCode::OK,
-        "1.1 has no xwingKeyAgreement: {body}"
+        "1.4 has no sealing-key member: {body}"
     );
 
     let (status, body) = webvh_task(
         &app,
         &ctx,
-        TASK_UPDATE_1_2,
-        json!({ "did": did, "xwingKeyAgreement": true }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "list: {body}");
-    let p = &body["payload"];
-    serde_json::from_value::<vti_specs::vta::webvh::dids::update::v1_2::Response>(p.clone())
-        .unwrap_or_else(|e| panic!("a valid update/1.2 response: {e}: {p}"));
-    assert_eq!(p["xwingKeyAgreement"], true, "{p}");
-    assert_eq!(p["scidAlsoKnownAs"], true, "1.2 extends 1.1: {p}");
-    assert!(p["newVersionId"].as_str().unwrap().starts_with("2-"), "{p}");
-    let listed = published_state(p);
-    let (xwing_id, _key) = find_xwing_key_agreement(&listed)
-        .expect("a valid X-Wing method")
-        .expect("an X-Wing method is listed");
-    let ka = key_agreement_ids(&listed);
-    assert_eq!(
-        ka.last(),
-        Some(&xwing_id),
-        "listed after every X25519 key: {listed}"
-    );
-    assert!(ka.len() >= 2, "{listed}");
-    assert!(
-        listed["@context"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c.get(XWING_KEY_AGREEMENT_TYPE).is_some()),
-        "the term is defined: {listed}"
-    );
-
-    let (status, body) = webvh_task(
-        &app,
-        &ctx,
-        TASK_UPDATE_1_2,
-        json!({ "did": did, "xwingKeyAgreement": true }),
-    )
-    .await;
-    assert_ne!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        body["payload"]["code"], "vta/webvh/dids/update:noChange",
-        "{body}"
-    );
-
-    // A caller's document may not move it before the X25519 key, nor publish
-    // another key in its place (item 4) — under 1.0 as under 1.2.
-    let mut first = listed.clone();
-    first["keyAgreement"].as_array_mut().unwrap().reverse();
-    let (status, body) = webvh_task(
-        &app,
-        &ctx,
-        TASK_UPDATE,
-        json!({ "did": did, "document": first }),
-    )
-    .await;
-    assert_ne!(status, StatusCode::OK, "X-Wing listed first: {body}");
-    let mut other = listed.clone();
-    for vm in other["verificationMethod"].as_array_mut().unwrap() {
-        if vm["type"] == XWING_KEY_AGREEMENT_TYPE {
-            let (_, pk) =
-                vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement(&[7u8; 32]);
-            vm["publicKeyMultibase"] =
-                json!(vta_sdk::sealed_transfer::xwing_vm::encode_public_key_multibase(&pk));
-        }
-    }
-    let (status, body) = webvh_task(
-        &app,
-        &ctx,
-        TASK_UPDATE_1_2,
-        json!({ "did": did, "document": other.clone() }),
-    )
-    .await;
-    assert_ne!(status, StatusCode::OK, "a key the caller chose: {body}");
-    // With `xwingKeyAgreement: true` the agent replaces it instead (item 2),
-    // so the document is the one already published: nothing changes.
-    let (status, body) = webvh_task(
-        &app,
-        &ctx,
-        TASK_UPDATE_1_2,
-        json!({ "did": did, "document": other, "xwingKeyAgreement": true }),
-    )
-    .await;
-    assert_ne!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        body["payload"]["code"], "vta/webvh/dids/update:noChange",
-        "the derived key replaced the caller's: {body}"
-    );
-
-    // An update that does not name it still reports it.
-    let (status, body) = webvh_task(
-        &app,
-        &ctx,
-        TASK_UPDATE_1_2,
-        json!({ "did": did, "ttl": 600 }),
+        TASK_UPDATE_1_4,
+        json!({ "did": did, "preRotationCount": 0 }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["payload"]["xwingKeyAgreement"], true, "{body}");
-
-    let (status, body) = webvh_task(
-        &app,
-        &ctx,
-        TASK_UPDATE_1_2,
-        json!({ "did": did, "xwingKeyAgreement": false }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "remove: {body}");
     let p = &body["payload"];
+    serde_json::from_value::<vti_specs::vta::webvh::dids::update::v1_4::Response>(p.clone())
+        .unwrap_or_else(|e| panic!("a valid update/1.4 response: {e}: {p}"));
     assert_eq!(p["xwingKeyAgreement"], false, "{p}");
-    let removed = published_state(p);
-    assert!(
-        find_xwing_key_agreement(&removed).unwrap().is_none(),
-        "{removed}"
-    );
-    assert!(
-        !removed.to_string().contains(XWING_KEY_AGREEMENT_TYPE),
-        "the term is gone too: {removed}"
-    );
-    assert_eq!(
-        key_agreement_ids(&removed),
-        ka[..ka.len() - 1].to_vec(),
-        "everything else is left as it was"
-    );
 
+    let mut foreign = published_state(p);
+    let (_, pk) = vta_sdk::sealed_transfer::generate_xwing_keypair();
+    let id = format!("{did}#key-xwing");
+    foreign["verificationMethod"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "id": id,
+            "type": XWING_KEY_AGREEMENT_TYPE,
+            "controller": did,
+            "publicKeyMultibase": encode_public_key_multibase(&pk),
+        }));
+    foreign["keyAgreement"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(id));
     let (status, body) = webvh_task(
         &app,
         &ctx,
-        TASK_UPDATE_1_2,
-        json!({ "did": did, "xwingKeyAgreement": false }),
+        TASK_UPDATE_1_4,
+        json!({ "did": did, "document": foreign }),
     )
     .await;
     assert_ne!(status, StatusCode::OK, "{body}");
     assert_eq!(
-        body["payload"]["code"], "vta/webvh/dids/update:noChange",
+        body["payload"]["code"], "vta/webvh/dids/update:sealingKeyNotHeld",
         "{body}"
     );
 }
 
-// ── vta/webvh/dids/update/1.3: the ML-KEM-1024 key ─────────────────────
+// ── vta/webvh/dids/update/1.4: the ML-KEM-1024 key-agreement key ───────
 
-#[cfg(feature = "webvh")]
-const TASK_UPDATE_1_3: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3;
-
-/// Over the Trust Task spine: 1.2 cannot carry the 1.3 members; 1.3 mints the
+/// Over the Trust Task spine: 1.1 cannot carry the 1.4 members; 1.4 mints the
 /// key into the same DID's log and reports it in a response its schema
 /// accepts; asking again is `noChange`; a supplied document with a key the VTA
 /// does not hold is the declared `mlKemKeyNotHeld`.
 #[cfg(feature = "webvh")]
 #[tokio::test]
-async fn update_1_3_lists_the_ml_kem_1024_key_over_the_spine() {
+async fn update_1_4_lists_the_ml_kem_1024_key_over_the_spine() {
     let (app, ctx) = TestApp::new().await;
     let (_token, _scid, did) = create_test_webvh_did(&app, &ctx, "mlkem-spine").await;
 
     let (status, body) = webvh_task(
         &app,
         &ctx,
-        TASK_UPDATE_1_2,
+        TASK_UPDATE_1_1,
         json!({ "did": did, "mlKem1024KeyAgreement": true }),
     )
     .await;
     assert_ne!(
         status,
         StatusCode::OK,
-        "1.2 has no mlKem1024KeyAgreement: {body}"
+        "1.1 has no mlKem1024KeyAgreement: {body}"
     );
 
     let (status, body) = webvh_task(
         &app,
         &ctx,
-        TASK_UPDATE_1_3,
+        TASK_UPDATE_1_4,
         json!({ "did": did, "mlKem1024KeyAgreement": true }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "mint: {body}");
     let p = &body["payload"];
-    serde_json::from_value::<vti_specs::vta::webvh::dids::update::v1_3::Response>(p.clone())
-        .unwrap_or_else(|e| panic!("a valid update/1.3 response: {e}: {p}"));
+    serde_json::from_value::<vti_specs::vta::webvh::dids::update::v1_4::Response>(p.clone())
+        .unwrap_or_else(|e| panic!("a valid update/1.4 response: {e}: {p}"));
     assert_eq!(p["did"], did.as_str(), "the same DID: {p}");
     assert_eq!(p["mlKem1024KeyAgreement"], true, "{p}");
     assert_eq!(
@@ -1610,7 +1534,7 @@ async fn update_1_3_lists_the_ml_kem_1024_key_over_the_spine() {
     let (status, body) = webvh_task(
         &app,
         &ctx,
-        TASK_UPDATE_1_3,
+        TASK_UPDATE_1_4,
         json!({ "did": did, "mlKem1024KeyAgreement": true }),
     )
     .await;
@@ -1636,7 +1560,7 @@ async fn update_1_3_lists_the_ml_kem_1024_key_over_the_spine() {
     let (status, body) = webvh_task(
         &app,
         &ctx,
-        TASK_UPDATE_1_3,
+        TASK_UPDATE_1_4,
         json!({ "did": did, "document": foreign }),
     )
     .await;
@@ -1651,60 +1575,13 @@ async fn update_1_3_lists_the_ml_kem_1024_key_over_the_spine() {
     let (status, body) = webvh_task(
         &app,
         &ctx,
-        TASK_UPDATE_1_3,
+        TASK_UPDATE_1_4,
         json!({ "did": did, "pqHybridDidcomm": true }),
     )
     .await;
     assert_ne!(status, StatusCode::OK, "{body}");
     assert_eq!(
         body["payload"]["code"], "vta/webvh/dids/update:pqHybridKeyUnavailable",
-        "{body}"
-    );
-}
-
-/// With no X25519 key-agreement key the VTA holds, there is nothing to derive
-/// the X-Wing key from: `xwingKeyUnavailable`, nothing published.
-#[cfg(feature = "webvh")]
-#[tokio::test]
-async fn update_1_2_without_a_held_x25519_key_is_xwing_key_unavailable() {
-    let (app, ctx) = TestApp::new().await;
-    let (_token, _scid, did) = create_test_webvh_did(&app, &ctx, "xwing-none").await;
-    let (status, body) = webvh_task(
-        &app,
-        &ctx,
-        "https://trusttasks.org/spec/vta/webvh/dids/get/1.0",
-        json!({ "did": did, "includeLog": true }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let log = body["payload"]["log"].as_str().expect("the log");
-    let last = log.lines().last().unwrap();
-    let current = serde_json::from_str::<Value>(last).unwrap()["state"].clone();
-    // The same document without its key-agreement keys.
-    let mut bare = current.clone();
-    let ka = key_agreement_ids(&current);
-    bare.as_object_mut().unwrap().remove("keyAgreement");
-    if let Some(vms) = bare["verificationMethod"].as_array_mut() {
-        vms.retain(|vm| {
-            let id = vm["id"].as_str().unwrap();
-            let id = if id.starts_with('#') {
-                format!("{did}{id}")
-            } else {
-                id.to_string()
-            };
-            !ka.contains(&id)
-        });
-    }
-    let (status, body) = webvh_task(
-        &app,
-        &ctx,
-        TASK_UPDATE_1_2,
-        json!({ "did": did, "document": bare, "xwingKeyAgreement": true }),
-    )
-    .await;
-    assert_ne!(status, StatusCode::OK, "{body}");
-    assert_eq!(
-        body["payload"]["code"], "vta/webvh/dids/update:xwingKeyUnavailable",
         "{body}"
     );
 }

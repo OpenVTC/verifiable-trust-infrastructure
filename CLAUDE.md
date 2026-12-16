@@ -515,8 +515,11 @@ Invariants (do not relax):
   for v2 or v3 refuses any other version (`open_bundle_v2`, `open_bundle_v3`)
   so a relay cannot downgrade it. A producer's floor
   (`[crypto] min_sealed_transfer_version`, 1–3; 3 warns at boot) refuses to
-  seal below it. A producer given both an X-Wing and an ML-KEM-1024 key seals
-  v3 (`Recipient::for_published_key`); requests default to v2, v3 is opt-in.
+  seal below it. A producer given both an X-Wing and an ML-KEM-1024 wrapping
+  key in a task's answer seals v3 (`Recipient::for_published_key`); requests
+  default to v2, v3 is opt-in. No DID publishes a sealing key:
+  `external/credentials/issue/0.5` seals v3 to the fresh key its request names
+  (`sealingKey`).
 - Info string is domain-bound: `b"vta-sealed-transfer/v1"`,
   `b"vta-sealed-transfer/v2"`, `b"vta-sealed-transfer/v3"`. New protocol → new
   info string, not a version parameter.
