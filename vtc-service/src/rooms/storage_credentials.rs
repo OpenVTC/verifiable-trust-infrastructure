@@ -512,6 +512,43 @@ mod tests {
         ));
     }
 
+    /// The same for v3 (`sealed-transfer.v3.vectors.json`): blocks the console
+    /// sealed to this community's ML-KEM-1024 key (`vtc/storage/credentials/
+    /// recipient/0.4`'s `mlKem1024Key`) open here. Pins the console's HPKE suite
+    /// (ML-KEM-1024, HKDF-SHA384, AES-256-GCM, `vta-sealed-transfer/v3`) to the
+    /// Rust one, and the key it seals to to the one this seed derives.
+    #[tokio::test]
+    async fn blocks_the_console_seals_v3_in_the_browser_open_here() {
+        const VECTORS: &str =
+            include_str!("../../admin-ui/src/lib/sealed-transfer.v3.vectors.json");
+        let v: Value =
+            serde_json::from_str(VECTORS).expect("sealed-transfer.v3.vectors.json parses");
+
+        let dir = tempfile::tempdir().unwrap();
+        let creds = store(dir.path()).await;
+        assert_eq!(
+            v["communityMlKem1024Key"].as_str().unwrap(),
+            creds.ml_kem_1024_key().to_wire(),
+            "the console seals to this community's mlKem1024Key"
+        );
+        let cases = v["cases"].as_array().unwrap();
+        assert!(cases.len() >= 2);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let sealed = case["sealed"].as_str().unwrap();
+            assert!(sealed.contains("Version: 3"), "{name}");
+            let opened = creds
+                .open(
+                    case["configId"].as_str().unwrap(),
+                    case["kind"].as_str().unwrap(),
+                    sealed,
+                    case["digestMultibase"].as_str().unwrap(),
+                )
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            assert_eq!(opened.cleartext, case["cleartext"], "{name}");
+        }
+    }
+
     /// Sealed in a client, opened here, stored encrypted, reported by fingerprint.
     #[tokio::test]
     async fn a_sealed_credential_round_trips_and_is_kept_encrypted() {
