@@ -1,7 +1,6 @@
 //! The pure half of `vta/dids/keys/revoke` (VTI-KEY-120, VTI-KEY-121,
 //! VTI-KEY-123, VTI-KEY-126; CONVENTIONS §9).
 
-use chrono::{TimeZone, Utc};
 use serde_json::{Value, json};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
@@ -57,7 +56,7 @@ fn method<'a>(doc: &'a Value, id: &str) -> Option<&'a Value> {
 fn vti_key_126_a_revoked_key_stays_listed_with_revoked() {
     let k = keys();
     let doc = rendered(&k);
-    let at = Utc.with_ymd_and_hms(2026, 11, 19, 0, 0, 0).unwrap();
+    let at = affinidi_time::parse_rfc3339("2026-11-19T00:00:00Z").unwrap();
     let vm = vm_of(&k[1]);
     let after = revoke_key(&doc, &vm, at, None, None).unwrap();
     let m = method(&after, &vm).expect("kept in verificationMethod");
@@ -103,7 +102,7 @@ fn vti_key_126_a_revoked_key_stays_listed_with_revoked() {
 fn conventions_9_3_replacement_and_the_staged_successor() {
     let k = keys();
     let doc = rendered(&k);
-    let at = Utc.with_ymd_and_hms(2026, 11, 19, 0, 0, 0).unwrap();
+    let at = affinidi_time::parse_rfc3339("2026-11-19T00:00:00Z").unwrap();
     let r = key(IdentityKeyRole::Operational, KeyType::Ed25519, 7);
     let after = revoke_key(
         &doc,
@@ -190,11 +189,11 @@ fn members_follow_the_role() {
 
 #[test]
 fn conventions_9_2_a_compromise_time_after_issued_at_is_refused() {
-    let issued = Utc.with_ymd_and_hms(2026, 11, 20, 14, 0, 0).unwrap();
+    let issued = affinidi_time::parse_rfc3339("2026-11-20T14:00:00Z").unwrap();
     assert!(check_compromise_time(issued, issued).is_ok());
-    assert!(check_compromise_time(issued - chrono::Duration::days(1), issued).is_ok());
+    assert!(check_compromise_time(issued - std::time::Duration::from_secs(86_400), issued).is_ok());
     assert_eq!(
-        check_compromise_time(issued + chrono::Duration::seconds(1), issued)
+        check_compromise_time(issued + std::time::Duration::from_secs(1), issued)
             .unwrap_err()
             .code(),
         Some(COMPROMISE_TIME_IN_FUTURE)
@@ -284,7 +283,7 @@ fn revoking_the_last_ml_kem_key_drops_the_pq_accept_profile_unless_replaced() {
         key(IdentityKeyRole::Messaging, KeyType::X25519, 3),
         kem.clone(),
     ]));
-    let at = Utc.with_ymd_and_hms(2026, 12, 13, 0, 0, 0).unwrap();
+    let at = affinidi_time::parse_rfc3339("2026-12-13T00:00:00Z").unwrap();
     let bare = revoke_key(&doc, &vm_of(&kem), at, None, None).unwrap();
     assert_eq!(
         bare["service"][0]["serviceEndpoint"][0]["accept"],

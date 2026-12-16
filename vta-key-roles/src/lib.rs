@@ -72,6 +72,7 @@ pub mod revoke;
 pub mod role_keys;
 pub mod rotate;
 pub mod rotation_record;
+mod time_fmt;
 pub mod update;
 
 pub use identity::{

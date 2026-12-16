@@ -19,10 +19,10 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use multibase::Base;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use vta_sdk::key_assurance::{KeyAssuranceLevel, RecoveryCommitment};
 use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
 
@@ -72,7 +72,7 @@ pub struct RevokedKey {
     /// The raw public key, as for [`RoleKey::public_key`].
     pub public_key: Vec<u8>,
     /// `compromisedSince`, published as `revoked`.
-    pub compromised_since: DateTime<Utc>,
+    pub compromised_since: SystemTime,
 }
 
 /// The level to declare (VTI-KEY-197). Level 1 binds no role, so there is no
@@ -130,6 +130,10 @@ pub enum RenderError {
     /// and revoked (VTI-KEY-071).
     #[error("a public key appears more than once")]
     KeyReused,
+    /// A revoked key's `compromisedSince` that RFC 3339 cannot state (a year
+    /// outside 0000–9999).
+    #[error("a revoked key's compromise time is out of RFC 3339's range")]
+    RevokedTimeOutOfRange,
     /// No key in any role that is a verification method.
     #[error("no role key to render")]
     NoKeys,
@@ -433,7 +437,8 @@ pub fn render(
             "type": "Multikey",
             "controller": did,
             "publicKeyMultibase": pkmb,
-            "revoked": key.compromised_since.to_rfc3339_opts(SecondsFormat::Secs, true),
+            "revoked": crate::time_fmt::rfc3339_secs(key.compromised_since)
+                .ok_or(RenderError::RevokedTimeOutOfRange)?,
         }));
     }
 

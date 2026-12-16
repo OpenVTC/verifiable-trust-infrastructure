@@ -11879,7 +11879,7 @@ dependencies = [
 name = "vta-key-roles"
 version = "0.5.0"
 dependencies = [
- "chrono",
+ "affinidi-time",
  "hex",
  "jsonschema 0.64.1",
  "multibase",

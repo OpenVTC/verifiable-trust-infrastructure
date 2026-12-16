@@ -27,7 +27,6 @@
 //! ([`Switch::effective_activation`]), so a late apply defers the switch
 //! rather than bringing it inside the horizon.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
@@ -281,9 +280,7 @@ pub fn check_requested_schedule(
 }
 
 fn rfc3339(secs: i64) -> String {
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::time_fmt::unix_rfc3339_secs(secs).unwrap_or_else(|| "1970-01-01T00:00:00Z".into())
 }
 
 /// What a successor minted for a planned rotation carries in its plan
