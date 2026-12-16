@@ -170,6 +170,10 @@ impl PurposeVmResolver for Noting<'_> {
         }
         out
     }
+
+    async fn refresh_document(&self, did: &str) -> bool {
+        self.inner.refresh_document(did).await
+    }
 }
 
 /// `did` without its fragment.

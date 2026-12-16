@@ -182,6 +182,24 @@ pub trait PurposeVmResolver: Send + Sync {
         did: &str,
         purpose: ProofPurpose,
     ) -> Result<Vec<KeyType>, DataIntegrityError>;
+
+    /// Drop any cached copy of `did`'s DID document, so the next resolution
+    /// fetches the current one (VTI-KEY-062). Returns whether anything was
+    /// dropped.
+    ///
+    /// A verifier whose verdict must hold against the identity's *current*
+    /// document calls this before verifying: a cached document from before a
+    /// key change would accept a key since retired, or publish one algorithm
+    /// fewer than the identity now does (VTI-KEY-222).
+    /// [`verify_attest_reply`](crate::dids_attest::verify_attest_reply) does.
+    ///
+    /// The default drops nothing, which is right for a resolver that caches
+    /// nothing (fixed keys, `did:key`). A resolver that caches documents
+    /// overrides it, and a wrapper forwards it to what it wraps.
+    async fn refresh_document(&self, did: &str) -> bool {
+        let _ = did;
+        false
+    }
 }
 
 /// The key algorithms `doc` binds to `purpose` for `did`, each once: the
@@ -241,6 +259,10 @@ impl<R: PurposeVmResolver + ?Sized> PurposeVmResolver for &R {
     ) -> Result<Vec<KeyType>, DataIntegrityError> {
         (**self).published_key_types(did, purpose).await
     }
+
+    async fn refresh_document(&self, did: &str) -> bool {
+        (**self).refresh_document(did).await
+    }
 }
 
 #[async_trait::async_trait]
@@ -259,6 +281,10 @@ impl<R: PurposeVmResolver + ?Sized> PurposeVmResolver for std::sync::Arc<R> {
         purpose: ProofPurpose,
     ) -> Result<Vec<KeyType>, DataIntegrityError> {
         (**self).published_key_types(did, purpose).await
+    }
+
+    async fn refresh_document(&self, did: &str) -> bool {
+        (**self).refresh_document(did).await
     }
 }
 

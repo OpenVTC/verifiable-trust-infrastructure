@@ -172,6 +172,27 @@ impl TrustTaskVmResolver {
         was_cached && evict_for_fresh_resolve(resolver, did).await
     }
 
+    /// Evict `did` for a fresh resolution whenever the cache holds it, whether
+    /// or not this resolver was handed that copy: for a verifier that must
+    /// judge against the current document before it verifies, rather than
+    /// only retry after a failure ([`Self::refresh_if_cached`]). Returns
+    /// whether it evicted.
+    ///
+    /// Rate-limited per DID as every forced refresh is
+    /// ([`crate::did_refresh::FRESH_RESOLVE_MIN_INTERVAL`]): within that
+    /// window the cached copy was itself fetched fresh, so it is at most that
+    /// old.
+    pub async fn refresh_now(&self, did: &str) -> bool {
+        let Some(resolver) = self.resolver.as_ref() else {
+            return false;
+        };
+        self.served_from_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(did);
+        evict_for_fresh_resolve(resolver, did).await
+    }
+
     /// Whether this resolver can resolve a method other than `did:key`.
     #[must_use]
     pub fn resolves_over_the_network(&self) -> bool {
@@ -475,6 +496,10 @@ impl PurposeVmResolver for TrustTaskVmResolver {
         purpose: ProofPurpose,
     ) -> Result<ResolvedKey, DataIntegrityError> {
         self.resolve(vm, purpose).await
+    }
+
+    async fn refresh_document(&self, did: &str) -> bool {
+        self.refresh_now(did).await
     }
 
     async fn published_key_types(
@@ -1038,5 +1063,39 @@ mod tests {
     fn the_debug_rendering_says_whether_it_can_reach_the_network() {
         let s = format!("{:?}", TrustTaskVmResolver::did_key_only());
         assert!(s.contains("network_resolution: false"), "got {s}");
+    }
+
+    /// `refresh_document` evicts a cached document whether or not this
+    /// resolver was the one handed it, so a verifier asking before it verifies
+    /// resolves the current document (#3358 review L1); a DID not cached is
+    /// left alone, and a resolver with no network evicts nothing.
+    #[tokio::test]
+    async fn refresh_document_evicts_a_cached_document() {
+        use super::super::purpose::PurposeVmResolver;
+        use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+        use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+
+        let mut cache = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        let key = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        let doc = cache.resolve(key).await.unwrap().doc;
+        let did = format!("did:web:refresh-now-{}.example", std::process::id());
+        cache.add_did_document(&did, doc).await;
+
+        let resolver = super::TrustTaskVmResolver::new(cache.clone());
+        assert!(
+            resolver.refresh_document(&did).await,
+            "a cached document is evicted"
+        );
+        assert!(
+            !resolver.refresh_document(&did).await,
+            "nothing left to evict"
+        );
+        assert!(
+            !super::TrustTaskVmResolver::did_key_only()
+                .refresh_document(&did)
+                .await
+        );
     }
 }

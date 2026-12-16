@@ -369,3 +369,115 @@ async fn an_unsigned_answer_or_a_false_summary_is_refused() {
         AttestError::Malformed(_)
     ));
 }
+
+/// A caching resolver: serves `stale` until asked for a fresh document of the
+/// identity, then `fresh` (#3358 review L1).
+struct Cached {
+    stale: Published,
+    fresh: Published,
+    refreshed: std::sync::atomic::AtomicBool,
+}
+
+impl Cached {
+    fn new(stale: Published, fresh: Published) -> Self {
+        Self {
+            stale,
+            fresh,
+            refreshed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn current(&self) -> &Published {
+        if self.refreshed.load(std::sync::atomic::Ordering::SeqCst) {
+            &self.fresh
+        } else {
+            &self.stale
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PurposeVmResolver for Cached {
+    async fn resolve_vm_for_purpose(
+        &self,
+        vm: &str,
+        purpose: ProofPurpose,
+    ) -> Result<ResolvedKey, DataIntegrityError> {
+        self.current().resolve_vm_for_purpose(vm, purpose).await
+    }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<KeyType>, DataIntegrityError> {
+        self.current().published_key_types(did, purpose).await
+    }
+
+    async fn refresh_document(&self, did: &str) -> bool {
+        if did != DID {
+            return false;
+        }
+        !self
+            .refreshed
+            .swap(true, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// A cached document from before the identity retired its Ed25519 attestation
+/// key would accept a proof that key made; the verifier asks for the current
+/// document first, which no longer lists it, and refuses.
+#[tokio::test]
+async fn a_stale_cached_document_does_not_admit_a_retired_attestation_key() {
+    let _policy = crate::data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+    let id = identity();
+    let p = submitted();
+    let reply = answer(&p, &[&id.ed], "assertionMethod").await;
+
+    // Against the stale document alone, the answer would pass: the test is
+    // sensitive to the refresh, not to something else.
+    verify_attest_reply(&p, &reply, &Published::new(&id, &[&id.ed]))
+        .await
+        .expect("the stale document lists the retired key");
+
+    let cached = Cached::new(
+        Published::new(&id, &[&id.ed]),
+        Published::new(&id, &[&id.pq]),
+    );
+    let err = verify_attest_reply(&p, &reply, &cached).await.unwrap_err();
+    assert!(
+        matches!(&err, AttestError::NotAttestationMethod { index: 0, .. }),
+        "{err:?}"
+    );
+    assert!(cached.refreshed.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+/// A cached document from before the ML-DSA attestation key was added
+/// publishes one algorithm; judged against it, a classical proof alone would
+/// pass. The current document publishes two, so VTI-KEY-222 refuses it.
+#[tokio::test]
+async fn a_stale_cached_document_does_not_waive_the_ml_dsa_member() {
+    let _policy = crate::data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+    let id = identity();
+    let p = submitted();
+    let reply = answer(&p, &[&id.ed], "assertionMethod").await;
+    let cached = Cached::new(
+        Published::new(&id, &[&id.ed]),
+        Published::new(&id, &[&id.ed, &id.pq]),
+    );
+    let err = verify_attest_reply(&p, &reply, &cached).await.unwrap_err();
+    assert!(
+        matches!(&err, AttestError::NotVerified(d) if d.contains("VTI-KEY-222")),
+        "{err:?}"
+    );
+
+    // And a whole set passes against the current document.
+    let whole = answer(&p, &[&id.ed, &id.pq], "assertionMethod").await;
+    let cached = Cached::new(
+        Published::new(&id, &[&id.ed]),
+        Published::new(&id, &[&id.ed, &id.pq]),
+    );
+    verify_attest_reply(&p, &whole, &cached)
+        .await
+        .expect("the set the current document asks for");
+}

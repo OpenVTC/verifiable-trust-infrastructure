@@ -498,6 +498,10 @@ impl PurposeVmResolver for ObservedResolver<'_> {
         }
         r
     }
+
+    async fn refresh_document(&self, did: &str) -> bool {
+        self.inner.refresh_document(did).await
+    }
 }
 
 /// Count a failed submission against the session on `thread` with `challenge`

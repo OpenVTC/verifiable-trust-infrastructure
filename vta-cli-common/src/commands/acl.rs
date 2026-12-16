@@ -709,6 +709,19 @@ pub async fn cmd_acl_update(
         )
         .into());
     }
+    // One spelling of the sign-attestation grants per command: both would send
+    // each grant twice, and which one the operator meant to be authoritative
+    // cannot be told.
+    if attestation_grants.is_some()
+        && capabilities
+            .as_ref()
+            .is_some_and(|names| names.iter().any(|n| n.starts_with("sign-attestation@")))
+    {
+        return Err("name the sign-attestation grants in one form: either \
+                    `--capabilities sign-attestation@<did>` or `--attestation-grant <did>` \
+                    (or `--clear-attestation-grants`), not both"
+            .into());
+    }
     let approve_scope_echo = approve_scope.clone();
     let allowed_keys_echo = allowed_keys.clone();
     let req = UpdateAclRequest {
