@@ -261,10 +261,11 @@ level 2 (VTI-KEY-196) instead of level 1: the `vta-key-roles` layout
 (attestation Ed25519 + ML-DSA-44, operational Ed25519, messaging X25519 —
 plus ML-KEM-1024 when DIDComm is enabled — and a pre-rotated update key),
 `keyAssurance` declared in the document, the did:scid:vh alias, and the
-services this file enables (TSP > DIDComm > REST). `portable` and
-`pre_rotation_count` do not apply (a level-2 identity is not portable and
-commits one successor update key), and level 2 cannot be combined with the
-advanced modes. The default stays `1`. Before choosing `2`:
+services this file enables (TSP > DIDComm > REST). `portable = true` and a
+`pre_rotation_count` other than 1 are refused with it (a level-2 identity is
+not portable and commits exactly one successor update key), and level 2
+cannot be combined with the advanced modes. The default stays `1`. Before
+choosing `2`:
 
 - **Consumers need the proof-set SDK** (#3328). The VTA's credentials and
   provisioning bundles carry a proof set (`eddsa-jcs-2022` +
@@ -281,7 +282,15 @@ url                 = "https://trust.example.com/dids/vta"
 key_assurance_level = 2
 ```
 
-A `did:key` VTA (`create_did_key`) is always level 1.
+A `did:key` VTA (`create_did_key`) is always level 1: setup refuses
+`key_assurance_level`, or any other field, beside `kind = "create_did_key"`
+rather than ignore it.
+
+If setup fails after it has minted the VTA's identity (registering it with a
+hosting service, or writing the configuration), re-run it with
+`data_dir_exists = "delete"`. The fresh run mints a new identifier, and the
+path the failed run reserved or registered at the hosting service stays there
+until you remove it — the same as for a level-1 identity.
 Operators who need advanced DID options (template-from-file, pre-signed
 log import, user-specified key IDs) should use interactive setup.
 

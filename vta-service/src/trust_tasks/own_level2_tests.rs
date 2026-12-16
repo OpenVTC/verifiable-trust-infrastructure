@@ -545,7 +545,9 @@ async fn the_first_boot_minter_opens_no_network_path() {
     .await
     .expect_err("an identity exists");
     assert!(
-        again.to_string().contains("already has an identity"),
+        again
+            .to_string()
+            .contains("already holds this VTA's identity"),
         "{again}"
     );
 

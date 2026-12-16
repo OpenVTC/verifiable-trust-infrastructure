@@ -15,6 +15,7 @@
 //! `vta/dids/create` at level 2 is still held for its bound step-up, and the
 //! minter refuses once the VTA has an identity.
 
+use super::source_scan::production_part;
 use std::path::Path;
 
 /// Files allowed to name each pattern outside tests, and why.
@@ -53,23 +54,13 @@ const ALLOWED: &[(&str, &str, &str)] = &[
 
 const PATTERNS: &[&str] = &["FirstBootAuthority", "create_own_identity"];
 
-/// The non-test text of a source file: everything before its first
-/// top-level `#[cfg(test)]` module.
-fn production(text: &str) -> &str {
-    let mut at = 0;
-    while let Some(i) = text[at..].find("\n#[cfg(") {
-        let start = at + i + 1;
-        let line_end = text[start..].find('\n').map_or(text.len(), |e| start + e);
-        let attribute = &text[start..line_end];
-        let after = text[line_end..].trim_start_matches('\n');
-        if attribute.contains("test") && (after.starts_with("mod ") || after.starts_with("#[path"))
-        {
-            return &text[..start];
-        }
-        at = line_end;
-    }
-    text
-}
+/// Files that name `did_webs`'s own first-boot minter, which shares the name:
+/// its definition and re-export, and the TEE first boot that calls it.
+const WEBS_MINTER: &[&str] = &[
+    "vta-service/src/operations/did_webs/own_identity.rs",
+    "vta-service/src/operations/did_webs/mod.rs",
+    "vta-service/src/tee_webs.rs",
+];
 
 fn walk(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
@@ -101,19 +92,18 @@ fn vti_vta_008_the_first_boot_minter_is_reached_only_from_setup() {
             continue;
         }
         let text = std::fs::read_to_string(&file).unwrap();
-        let text = production(&text);
+        let text = production_part(&text);
+        let text = text.as_str();
         for pattern in PATTERNS {
             if !text.contains(pattern) {
                 continue;
             }
             // `did_webs` has a `create_own_identity` of its own (a did:webs
-            // VTA's, on the same first-boot authority by construction): a
-            // file names *this* minter only by reaching into
-            // `did_webvh::key_roles` (or by being it).
-            if *pattern == "create_own_identity"
-                && !text.contains("did_webvh::key_roles")
-                && !rel.ends_with("did_webvh/key_roles.rs")
-            {
+            // VTA's, which refuses once the VTA has an identity and takes no
+            // claims). Its files are listed by name, each a reviewer's
+            // decision; any other file naming the name is flagged, whatever
+            // path it imports it by (`use super::key_roles::…` included).
+            if *pattern == "create_own_identity" && WEBS_MINTER.contains(&rel.as_str()) {
                 continue;
             }
             if !ALLOWED.iter().any(|(f, p, _)| *f == rel && p == pattern) {

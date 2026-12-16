@@ -56,6 +56,7 @@ mod security;
 mod session_jti_pin;
 mod session_key_census;
 mod sessions_list_trust_task;
+mod source_scan;
 mod step_up_approve_response;
 mod storage_key_census;
 mod trust_task_admin;

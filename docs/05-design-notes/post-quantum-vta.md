@@ -1205,9 +1205,12 @@ interleaved because D4 pulls them forward.
    (operational authenticates, messaging agrees keys, ML-KEM-1024 through
    `load_own_ml_kem_secrets`), and an unreadable document refuses the start.
    The advanced modes (existing keys, imported document or log) stay level 1
-   and are refused with level 2; a `did:key` dev VTA stays level 1 (a
-   `key_assurance_level` on `create_did_key` is ignored, as serde ignores any
-   key on that unit variant). Not covered: the TEE first boot
+   and are refused with level 2, as are `portable = true` and a
+   `pre_rotation_count` other than 1, which it would ignore; a `did:key` dev
+   VTA stays level 1, and `parse_setup_inputs` refuses a `key_assurance_level`
+   (or any field) on `create_did_key`, which serde would ignore on that unit
+   variant of an internally tagged enum. A failure after the minter begins
+   writing names the `data_dir_exists = "delete"` re-run. Not covered: the TEE first boot
    (`vta_tee::did_autogen`, below `vta-service`, mints level 1; a level-2
    enclave identity is a follow-up, raisable meanwhile by slice 7).
    *Slice 7, as built (decisions B and C: opt-in, no restart, no new DID):*

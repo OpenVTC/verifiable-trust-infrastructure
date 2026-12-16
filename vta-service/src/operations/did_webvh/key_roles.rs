@@ -1458,13 +1458,11 @@ pub async fn create_own_identity(
     _authority: &crate::setup::FirstBootAuthority,
     spec: OwnKeyRoleIdentity,
 ) -> Result<OwnKeyRoleCreated, KeyRoleCreateError> {
-    if let Some(did) = deps.config.vta_did.as_deref() {
-        return Err(AppError::Conflict(format!(
-            "this VTA already has an identity ({did}); its own key-role did:webvh is minted only \
-             at first-boot setup, before it has one"
-        ))
-        .into());
-    }
+    // The guard against minting a second identity is the store's, not the
+    // configuration's: setup builds the configuration as it goes and writes it
+    // only after this returns, so `config.vta_did` is always unset here. The
+    // `vta` context holding a DID is what says this store already has one
+    // (setup also refuses a store that already holds a seed, #3344 review L2).
     let mut ctx = match crate::contexts::get_context(deps.contexts_ks, OWN_IDENTITY_CONTEXT).await?
     {
         Some(ctx) => ctx,
@@ -1572,15 +1570,27 @@ pub async fn create_own_identity(
     // committed, so no state of this store reads the own document leniently.
     webvh_store::mark_own_raised(deps.webvh_ks, &prepared.did, &preview_id).await?;
 
-    // Self-published: setup writes the log; the running VTA serves it.
-    commit(deps, plans_ks, &auth, claimed, &prepared, level).await?;
-
-    super::record_scid_identity(deps.webvh_ks, &prepared.did, applied).await?;
-    let identity = super::presented_identity(&prepared.did, applied);
-    let context_did = identity.context_did();
-    ctx.did = Some(context_did.clone());
-    ctx.updated_at = std::time::SystemTime::now();
-    crate::contexts::store_context(deps.contexts_ks, &ctx).await?;
+    // Self-published: setup writes the log; the running VTA serves it. From
+    // the marker on, a failure leaves this store with a half-made identity
+    // (and no configuration, which setup writes only after this returns): it
+    // never boots, and the way out is a fresh store.
+    let finish = async {
+        commit(deps, plans_ks, &auth, claimed, &prepared, level).await?;
+        super::record_scid_identity(deps.webvh_ks, &prepared.did, applied).await?;
+        let identity = super::presented_identity(&prepared.did, applied);
+        let context_did = identity.context_did();
+        ctx.did = Some(context_did.clone());
+        ctx.updated_at = std::time::SystemTime::now();
+        crate::contexts::store_context(deps.contexts_ks, &ctx).await?;
+        Ok::<_, KeyRoleCreateError>(context_did)
+    };
+    let context_did = finish.await.map_err(|e| {
+        KeyRoleCreateError::App(AppError::Internal(format!(
+            "minting the VTA's level-2 identity failed after it began writing ({e}); this data \
+             directory now holds an unfinished identity and will not boot. Re-run setup with \
+             `data_dir_exists = \"delete\"` to start from a fresh store"
+        )))
+    })?;
     Ok(OwnKeyRoleCreated {
         did: context_did,
         webvh_did: prepared.did.clone(),

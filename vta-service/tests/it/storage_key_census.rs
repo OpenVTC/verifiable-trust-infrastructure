@@ -29,6 +29,7 @@
 //!   a reviewer can check.
 //! - **A count went down:** lower the entry so it cannot silently grow back.
 
+use super::source_scan::production_part;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -94,7 +95,7 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "vta-service/src/tee_webs.rs",
-        2,
+        1,
         "TEE did:webs mint before the enclave's store is sealed (D10: TEE paths move with the TEE work)",
     ),
     (
@@ -206,41 +207,6 @@ fn every_allowed_entry_states_a_reason() {
             "{file}: a storage-key entry needs a reason a reviewer can check"
         );
     }
-}
-
-/// Source with `#[cfg(test)]` modules removed.
-pub(crate) fn production_part(text: &str) -> String {
-    let mut out = String::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.trim() == "#[cfg(test)]"
-            && lines
-                .peek()
-                .is_some_and(|next| next.trim_start().starts_with("mod "))
-        {
-            let mut depth = 0i32;
-            let mut opened = false;
-            for inner in lines.by_ref() {
-                for c in inner.chars() {
-                    match c {
-                        '{' => {
-                            depth += 1;
-                            opened = true;
-                        }
-                        '}' => depth -= 1,
-                        _ => {}
-                    }
-                }
-                if opened && depth <= 0 {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
 }
 
 /// Occurrences of `pattern` outside `//` comments.

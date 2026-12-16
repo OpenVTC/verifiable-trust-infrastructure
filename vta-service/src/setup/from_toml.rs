@@ -859,11 +859,89 @@ fn default_pre_rotation_count() -> u32 {
     1
 }
 
+/// Parse a `vta setup --from` file, refusing what serde would silently
+/// ignore in `[vta_did]` (#3344 review, L1).
+///
+/// `deny_unknown_fields` does not reach the unit variants of an internally
+/// tagged enum, so `kind = "create_did_key"` with `key_assurance_level = 2`
+/// parses and mints a single-key `did:key` VTA: a silent downgrade of an
+/// explicit choice. Likewise `portable` and `pre_rotation_count` have no
+/// effect at level 2 (the identity is not portable and commits one successor
+/// update key), and their defaults make an explicit value invisible after
+/// parsing. So the raw table is read first.
+pub(crate) fn parse_setup_inputs(raw: &str) -> Result<WizardInputs, String> {
+    let table: toml::Table = toml::from_str(raw).map_err(|e| e.to_string())?;
+    if let Some(vta_did) = table.get("vta_did").and_then(toml::Value::as_table) {
+        refuse_ignored_vta_did_keys(vta_did)?;
+    }
+    toml::from_str(raw).map_err(|e| e.to_string())
+}
+
+fn refuse_ignored_vta_did_keys(vta_did: &toml::Table) -> Result<(), String> {
+    let kind = vta_did.get("kind").and_then(toml::Value::as_str);
+    match kind {
+        Some(kind @ ("skip" | "create_did_key")) => {
+            let extra: Vec<&str> = vta_did
+                .keys()
+                .map(String::as_str)
+                .filter(|k| *k != "kind")
+                .collect();
+            if extra.is_empty() {
+                return Ok(());
+            }
+            let level = if kind == "create_did_key" && extra.contains(&"key_assurance_level") {
+                " A did:key VTA is always key assurance level 1; for level 2 use \
+                 kind = \"create_webvh\"."
+            } else {
+                ""
+            };
+            Err(format!(
+                "vta_did: {} has no meaning for kind = \"{kind}\" and would be ignored; \
+                 remove it.{level}",
+                extra.join(", ")
+            ))
+        }
+        Some("create_webvh")
+            if vta_did
+                .get("key_assurance_level")
+                .and_then(toml::Value::as_integer)
+                == Some(2) =>
+        {
+            let mut ignored = Vec::new();
+            if vta_did.get("portable").and_then(toml::Value::as_bool) == Some(true) {
+                ignored.push(
+                    "portable = true (a level-2 identity is not portable: remove it, or set \
+                     it to false)",
+                );
+            }
+            if vta_did
+                .get("pre_rotation_count")
+                .and_then(toml::Value::as_integer)
+                .is_some_and(|n| n != 1)
+            {
+                ignored.push(
+                    "pre_rotation_count other than 1 (a level-2 identity commits exactly one \
+                     successor update key: remove it)",
+                );
+            }
+            if ignored.is_empty() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "vta_did.key_assurance_level = 2 would ignore {}",
+                    ignored.join(" and ")
+                ))
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Entry point for `vta setup --from <file>`.
 pub async fn run_setup_from_file(file_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     let raw = std::fs::read_to_string(&file_path)
         .map_err(|e| format!("read setup file {}: {e}", file_path.display()))?;
-    let inputs: WizardInputs = toml::from_str(&raw)
+    let inputs = parse_setup_inputs(&raw)
         .map_err(|e| format!("parse setup file {}: {e}", file_path.display()))?;
 
     eprintln!(
@@ -3619,6 +3697,53 @@ mod tests {
     /// Level 2 takes nothing from the advanced modes, and there is no level 3
     /// or 0 for a VTA's own identity.
     #[cfg(feature = "keyring")]
+    /// #3344 review L1: what serde would silently ignore in `[vta_did]` is
+    /// refused at parse time, never dropped.
+    #[test]
+    fn setup_files_refuse_settings_that_would_be_ignored() {
+        fn raw_check(raw: &str) -> Result<(), String> {
+            let table: toml::Table = toml::from_str(raw).unwrap();
+            refuse_ignored_vta_did_keys(table["vta_did"].as_table().unwrap())
+        }
+        let base = "[vta_did]\n";
+        let err = parse_setup_inputs(&format!(
+            "{base}kind = \"create_did_key\"\nkey_assurance_level = 2\n"
+        ))
+        .expect_err("a level on a did:key VTA is refused");
+        assert!(err.contains("key_assurance_level"), "{err}");
+        assert!(err.contains("always key assurance level 1"), "{err}");
+        let err = parse_setup_inputs(&format!("{base}kind = \"skip\"\nurl = \"x\"\n"))
+            .expect_err("a field on skip is refused");
+        assert!(err.contains("url"), "{err}");
+        for extra in ["portable = true", "pre_rotation_count = 3"] {
+            let err = parse_setup_inputs(&format!(
+                "{base}kind = \"create_webvh\"\nurl = \"https://v.example/\"\n\
+                 key_assurance_level = 2\n{extra}\n"
+            ))
+            .expect_err(extra);
+            assert!(
+                err.contains("key_assurance_level = 2 would ignore"),
+                "{extra}: {err}"
+            );
+        }
+        // What level 2 honours, stated or not, passes the raw check (the rest
+        // of the file is the schema's to judge).
+        for ok in ["", "portable = false", "pre_rotation_count = 1"] {
+            raw_check(&format!(
+                "{base}kind = \"create_webvh\"\nurl = \"https://v.example/\"\n\
+                 key_assurance_level = 2\n{ok}\n"
+            ))
+            .unwrap_or_else(|e| panic!("{ok}: {e}"));
+        }
+        // Level 1 keeps its settings, and a bare did:key passes.
+        raw_check(&format!(
+            "{base}kind = \"create_webvh\"\nurl = \"https://v.example/\"\nportable = true\n\
+             pre_rotation_count = 3\n"
+        ))
+        .expect("level 1");
+        raw_check(&format!("{base}kind = \"create_did_key\"\n")).expect("bare did:key");
+    }
+
     #[test]
     fn level_two_refuses_the_advanced_modes_and_other_levels() {
         let dir = tempfile::tempdir().expect("tempdir");
