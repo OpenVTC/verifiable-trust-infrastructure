@@ -7,37 +7,21 @@
 //!
 //! # Local time
 //!
-//! The `time` crate refuses to read the local UTC offset once a process has a
-//! second thread (the C library call is not thread-safe), so a CLI's `main`
-//! calls [`init_local_offset`] before it starts its async runtime. A process
-//! that never does shows UTC (`+00:00`), which is also what a test sees.
-//!
-//! The offset is the one in force when the process started. An instant on the
-//! other side of a daylight-saving change is shown at that offset, not at its
-//! own: the `+hh:mm` the full form prints still names the instant exactly.
+//! A local time is shown at the operator's system time zone's offset *for that
+//! instant*, as chrono's `Local` did: a January instant in New York reads
+//! `-05:00` and a July one `-04:00`, whenever the command runs. The zone and its
+//! rules come from the operating system (`TZ`, `/etc/localtime`, the zoneinfo
+//! directory; the registry on Windows) through `jiff`, read once per process.
+//! Where no zone can be determined (or, on Windows, resolved without a bundled
+//! database) local times are UTC (`+00:00`). Never a panic.
 
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use jiff::tz::TimeZone;
 use time::{
     OffsetDateTime, UtcOffset, format_description::BorrowedFormatItem, macros::format_description,
 };
-
-static LOCAL_OFFSET: OnceLock<UtcOffset> = OnceLock::new();
-
-/// Read the local UTC offset while the process has one thread: call it first
-/// thing in `main`, before the tokio runtime exists. Without it every local
-/// display is in UTC.
-pub fn init_local_offset() {
-    if let Ok(offset) = UtcOffset::current_local_offset() {
-        let _ = LOCAL_OFFSET.set(offset);
-    }
-}
-
-/// The offset [`init_local_offset`] read, or UTC.
-pub fn local_offset() -> UtcOffset {
-    LOCAL_OFFSET.get().copied().unwrap_or(UtcOffset::UTC)
-}
 
 /// A layout for an instant shown to the operator. Each names the strftime
 /// pattern the CLIs printed before, which it reproduces exactly.
@@ -55,9 +39,8 @@ pub enum Layout {
     Compact,
 }
 
-const FULL: &[BorrowedFormatItem<'_>] = format_description!(
-    "[year]-[month]-[day] [hour]:[minute]:[second] [offset_hour sign:mandatory]:[offset_minute]"
-);
+const DATE_TIME: &[BorrowedFormatItem<'_>] =
+    format_description!("[year]-[month]-[day] [hour]:[minute]:[second]");
 const MINUTE: &[BorrowedFormatItem<'_>] =
     format_description!("[year]-[month]-[day] [hour]:[minute]");
 const DATE: &[BorrowedFormatItem<'_>] = format_description!("[year]-[month]-[day]");
@@ -70,23 +53,66 @@ const COMPACT: &[BorrowedFormatItem<'_>] =
 /// rather than failing or panicking.
 pub fn format_at(instant: SystemTime, offset: UtcOffset, layout: Layout) -> String {
     let items = match layout {
-        Layout::Full => FULL,
+        Layout::Full => DATE_TIME,
         Layout::Minute => MINUTE,
         Layout::Date => DATE,
         Layout::Clock => CLOCK,
         Layout::Compact => COMPACT,
     };
-    offset_date_time(instant)
+    let Some(text) = offset_date_time(instant)
         .and_then(|t| t.checked_to_offset(offset))
         .filter(|t| (0..=9999).contains(&t.year()))
         .and_then(|t| t.format(items).ok())
-        .unwrap_or_else(|| format!("{instant:?}"))
+    else {
+        return format!("{instant:?}");
+    };
+    match layout {
+        Layout::Full => format!("{text} {}", offset_colon(offset.whole_seconds())),
+        _ => text,
+    }
 }
 
-/// `instant` in the operator's local time ([`local_offset`]), in `layout`:
-/// what chrono's `with_timezone(&Local).format(..)` printed.
+/// chrono's `%:z`: `±hh:mm`, an offset's seconds rounded to the nearest minute
+/// (zones' local mean times have them), the sign the offset's own.
+fn offset_colon(seconds: i32) -> String {
+    let sign = if seconds < 0 { '-' } else { '+' };
+    let minutes = (seconds.unsigned_abs() + 30) / 60;
+    format!("{sign}{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
+/// `instant` in time zone `zone`, at the zone's offset for that instant, in
+/// `layout`.
+pub fn format_in(instant: SystemTime, zone: &TimeZone, layout: Layout) -> String {
+    format_at(instant, offset_in(instant, zone), layout)
+}
+
+/// `zone`'s offset at `instant`; UTC for an instant jiff cannot hold.
+fn offset_in(instant: SystemTime, zone: &TimeZone) -> UtcOffset {
+    jiff::Timestamp::try_from(instant)
+        .ok()
+        .and_then(|ts| UtcOffset::from_whole_seconds(zone.to_offset(ts).seconds()).ok())
+        .unwrap_or(UtcOffset::UTC)
+}
+
+/// The operator's time zone, read once: the system's, or UTC where it cannot be
+/// determined. Unit tests see UTC, so their expected strings do not depend on
+/// the machine's zone; [`format_in`] is tested with fixed zones.
+pub fn local_zone() -> &'static TimeZone {
+    static ZONE: OnceLock<TimeZone> = OnceLock::new();
+    ZONE.get_or_init(|| {
+        if cfg!(test) {
+            TimeZone::UTC
+        } else {
+            TimeZone::try_system().unwrap_or(TimeZone::UTC)
+        }
+    })
+}
+
+/// `instant` in the operator's local time ([`local_zone`]), at that zone's
+/// offset for the instant, in `layout`: what chrono's
+/// `with_timezone(&Local).format(..)` printed.
 pub fn format_local(instant: SystemTime, layout: Layout) -> String {
-    format_at(instant, local_offset(), layout)
+    format_in(instant, local_zone(), layout)
 }
 
 /// `instant` in UTC, in `layout`: what chrono's `DateTime<Utc>::format(..)`
@@ -339,12 +365,67 @@ mod tests {
     }
 
     #[test]
-    fn without_init_local_is_utc() {
-        // Tests run threaded, so the offset is never read here.
+    fn unit_tests_see_utc_as_local() {
         assert_eq!(
             format_local(at(), Layout::Full),
             format_utc(at(), Layout::Full)
         );
+    }
+
+    /// Each instant at its own offset, as chrono's `Local` printed it: New York
+    /// is `-05:00` in January and `-04:00` in July, from one process.
+    fn per_instant_offsets(zone: &TimeZone) {
+        // 2026-01-15T17:00:00Z and 2026-07-15T16:00:00Z
+        let january = UNIX_EPOCH + Duration::from_secs(1_768_496_400);
+        let july = UNIX_EPOCH + Duration::from_secs(1_784_131_200);
+        assert_eq!(
+            format_in(january, zone, Layout::Full),
+            "2026-01-15 12:00:00 -05:00"
+        );
+        assert_eq!(
+            format_in(july, zone, Layout::Full),
+            "2026-07-15 12:00:00 -04:00"
+        );
+        assert_eq!(format_in(january, zone, Layout::Minute), "2026-01-15 12:00");
+        assert_eq!(format_in(july, zone, Layout::Date), "2026-07-15");
+        // Either side of the spring change (2026-03-08T07:00:00Z).
+        let before = UNIX_EPOCH + Duration::from_secs(1_772_953_199);
+        assert_eq!(
+            format_in(before, zone, Layout::Full),
+            "2026-03-08 01:59:59 -05:00"
+        );
+        assert_eq!(
+            format_in(before + Duration::from_secs(1), zone, Layout::Full),
+            "2026-03-08 03:00:00 -04:00"
+        );
+        // The local calendar day, not the UTC one.
+        let late = UNIX_EPOCH + Duration::from_secs(1_768_528_800); // 2026-01-16T02:00:00Z
+        assert_eq!(format_in(late, zone, Layout::Date), "2026-01-15");
+    }
+
+    #[test]
+    fn local_time_uses_each_instants_own_offset() {
+        per_instant_offsets(&TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap());
+    }
+
+    /// The same through the system tzdb, where the machine has one (every
+    /// macOS and Linux host this runs on; Windows has none to read).
+    #[test]
+    fn local_time_uses_each_instants_own_offset_in_an_iana_zone() {
+        if cfg!(windows) {
+            return;
+        }
+        per_instant_offsets(&TimeZone::get("America/New_York").unwrap());
+    }
+
+    /// chrono's `%:z` rounds an offset's seconds to the nearest minute.
+    #[test]
+    fn an_offset_with_seconds_rounds_as_chrono_did() {
+        assert_eq!(offset_colon(0), "+00:00");
+        assert_eq!(offset_colon(19_800), "+05:30");
+        assert_eq!(offset_colon(-17_762), "-04:56"); // -4:56:02, New York's LMT
+        assert_eq!(offset_colon(-17_790), "-04:57"); // -4:56:30 rounds up
+        assert_eq!(offset_colon(-10), "-00:00");
     }
 
     #[test]

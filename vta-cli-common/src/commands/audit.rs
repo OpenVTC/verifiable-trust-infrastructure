@@ -356,8 +356,7 @@ fn print_checkpoints(cp: &vta_sdk::protocols::audit_management::verify::Checkpoi
 mod tests {
     use super::format_recorded_at;
 
-    /// chrono's `%Y-%m-%d %H:%M:%S %:z`, local (UTC here: no start-up offset
-    /// was read); a stamp that does not parse is shown as it came.
+    /// chrono's `%Y-%m-%d %H:%M:%S %:z`, local (UTC in unit tests); a stamp that does not parse is shown as it came.
     #[test]
     fn recorded_at_keeps_chronos_layout() {
         assert_eq!(

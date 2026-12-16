@@ -49,10 +49,13 @@ vti-rooms = { path = "../vti-rooms", version = "0.59", default-features = false,
 ] }
 affinidi-crypto = { workspace = true }
 # Instants are `SystemTime`; RFC 3339 through `affinidi-time`, and the local-time
-# layouts the CLIs print through `time` (`time_fmt`). `local-offset` reads the
-# operator's UTC offset once at start-up.
+# layouts the CLIs print through `time` (`time_fmt`).
 affinidi-time = { workspace = true }
-time = { workspace = true, features = ["formatting", "macros", "local-offset"] }
+time = { workspace = true, features = ["formatting", "macros"] }
+# The operator's time zone, and its offset at each instant (`time_fmt`), from the
+# system's own tzdb. No bundled database: on Windows, which has none, a zone
+# jiff cannot resolve falls back to UTC.
+jiff = { workspace = true, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
 ed25519-dalek = { workspace = true }
 ratatui = { workspace = true }
 serde = { workspace = true }

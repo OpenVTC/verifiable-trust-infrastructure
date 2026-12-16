@@ -107,8 +107,8 @@ pub fn format_local_time(unix_secs: u64) -> String {
 }
 
 /// Format an instant as a readable local-timezone string with an ISO-style
-/// offset (the local offset `time_fmt::init_local_offset` read at start-up;
-/// UTC without it).
+/// offset: the system time zone's offset for that instant
+/// (`time_fmt::format_local`).
 ///
 /// Example: `2026-04-20 15:32:17 +08:00`.
 pub fn format_local_datetime(instant: SystemTime) -> String {
@@ -248,8 +248,8 @@ mod tests {
         assert!(s.contains(':'));
     }
 
-    /// Without a start-up offset the layout is chrono's `%Y-%m-%d %H:%M:%S %:z`
-    /// in UTC, to whole seconds.
+    /// The layout is chrono's `%Y-%m-%d %H:%M:%S %:z`, to whole seconds (in
+    /// UTC: unit tests see UTC as the local zone).
     #[test]
     fn format_local_time_writes_chronos_layout() {
         assert_eq!(

@@ -244,8 +244,7 @@ mod tests {
     use super::*;
 
     /// `Created` keeps chrono's layouts (`%Y-%m-%d %H:%M:%S %:z` in full,
-    /// `%Y-%m-%d %H:%M` in the table), in local time — UTC here, where no
-    /// start-up offset was read — and a value that is not RFC 3339 verbatim.
+    /// `%Y-%m-%d %H:%M` in the table), in local time — UTC in unit tests — and a value that is not RFC 3339 verbatim.
     #[test]
     fn created_keeps_chronos_layouts() {
         assert_eq!(
