@@ -63,10 +63,10 @@
 //! this identity's own key. A reply that cannot be signed is not sent. No
 //! reply names, or is signed as, the operator's VTA.
 
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::SystemTime;
 #[allow(deprecated)] // 0.3 is superseded, and still answered
 use trust_tasks_rs::specs::trust_task_discovery::v0_3;
 use trust_tasks_rs::specs::trust_task_discovery::v0_4;
@@ -208,7 +208,7 @@ pub async fn answer(
     sender: &str,
     document: &[u8],
     resolver: &TrustTaskVmResolver,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Outcome {
     // 1. Classify, on the JSON as received: a reply is never answered.
     let Ok(received) = serde_json::from_slice::<Value>(document) else {
@@ -368,7 +368,7 @@ struct Routes<'a> {
     /// because the VWC's task digest is computed over it.
     document: &'a [u8],
     resolver: &'a TrustTaskVmResolver,
-    now: DateTime<Utc>,
+    now: SystemTime,
 }
 
 impl Dispatcher for Routes<'_> {
@@ -483,7 +483,7 @@ fn malformed(reason: String) -> RejectReason {
 }
 
 /// A `#response` to `doc`, issued at `now` ([`ReplySigner`] addresses it).
-fn respond(doc: &TrustTask<Value>, now: DateTime<Utc>, payload: Value) -> TrustTaskOutcome {
+fn respond(doc: &TrustTask<Value>, now: SystemTime, payload: Value) -> TrustTaskOutcome {
     let mut reply = doc.respond_with(new_id(), payload);
     reply.issued_at = Some(vta_sdk::tt_time::stamp(now));
     match serde_json::to_vec(&reply) {

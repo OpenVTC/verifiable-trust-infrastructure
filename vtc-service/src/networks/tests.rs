@@ -56,7 +56,7 @@ async fn fake_network(community: &str, required: bool) -> (String, Identity, Sha
             iri: format!("{url}/gf"),
             version: "1.0".into(),
         },
-        now,
+        std::time::SystemTime::from(now),
         credential_status(&url, 0),
     )
     .unwrap();
@@ -64,8 +64,8 @@ async fn fake_network(community: &str, required: bool) -> (String, Identity, Sha
     let offer = membership_offer(
         identity.did(),
         community,
-        now,
-        Some(now + Duration::days(365)),
+        std::time::SystemTime::from(now),
+        Some(std::time::SystemTime::from(now + Duration::days(365))),
         credential_status(&url, 1),
     );
     let shared: Shared = Arc::new(Mutex::new(Net {
@@ -198,7 +198,7 @@ async fn fake_network(community: &str, required: bool) -> (String, Identity, Sha
                     &issuer,
                     &me,
                     &LocalDidKeyResolver,
-                    Utc::now(),
+                    std::time::SystemTime::from(Utc::now()),
                 )
                 .await
                 else {
@@ -208,7 +208,7 @@ async fn fake_network(community: &str, required: bool) -> (String, Identity, Sha
                     &me,
                     &reg.group,
                     &doc,
-                    Utc::now() - Duration::seconds(30),
+                    std::time::SystemTime::from(Utc::now() - Duration::seconds(30)),
                     json!([]),
                 )
                 .unwrap();
@@ -236,7 +236,7 @@ async fn fake_network(community: &str, required: bool) -> (String, Identity, Sha
                     &n.offer,
                     &issuer,
                     &LocalDidKeyResolver,
-                    Utc::now(),
+                    std::time::SystemTime::from(Utc::now()),
                 )
                 .await
                 .is_err()
@@ -257,7 +257,7 @@ async fn fake_network(community: &str, required: bool) -> (String, Identity, Sha
                     &n.listing,
                     n.grant.as_ref(),
                     &LocalDidKeyResolver,
-                    Utc::now(),
+                    std::time::SystemTime::from(Utc::now()),
                 )
                 .await
                 else {
@@ -440,8 +440,8 @@ async fn a_broadcast_is_delivered_once_and_only_by_the_network() {
             body: "09:00 UTC".into(),
             reply_to: None,
         },
-        Duration::hours(1),
-        Utc::now(),
+        (Duration::hours(1)).to_std().unwrap(),
+        std::time::SystemTime::from(Utc::now()),
     )
     .await
     .unwrap();
@@ -486,8 +486,8 @@ async fn a_broadcast_is_delivered_once_and_only_by_the_network() {
             body: "y".into(),
             reply_to: None,
         },
-        Duration::hours(1),
-        Utc::now(),
+        (Duration::hours(1)).to_std().unwrap(),
+        std::time::SystemTime::from(Utc::now()),
     )
     .await
     .unwrap();
@@ -520,8 +520,8 @@ async fn a_broadcast_is_delivered_once_and_only_by_the_network() {
             body: "y".into(),
             reply_to: None,
         },
-        Duration::hours(1),
-        Utc::now(),
+        (Duration::hours(1)).to_std().unwrap(),
+        std::time::SystemTime::from(Utc::now()),
     )
     .await
     .unwrap();
@@ -560,9 +560,13 @@ async fn evidence_is_only_for_members_of_the_group() {
         "registration": links[0]["registration"], "acceptance": links[0]["acceptance"],
     }))
     .unwrap();
-    let verified = vti_vtn::rooms::verify_link(&link, &LocalDidKeyResolver, Utc::now())
-        .await
-        .unwrap();
+    let verified = vti_vtn::rooms::verify_link(
+        &link,
+        &LocalDidKeyResolver,
+        std::time::SystemTime::from(Utc::now()),
+    )
+    .await
+    .unwrap();
     assert_eq!(verified.owner, did);
 
     let stranger = Identity::generate();
@@ -608,8 +612,8 @@ async fn leaving_repudiates_the_grant_and_stops_relaying() {
             body: "y".into(),
             reply_to: None,
         },
-        Duration::hours(1),
-        Utc::now(),
+        (Duration::hours(1)).to_std().unwrap(),
+        std::time::SystemTime::from(Utc::now()),
     )
     .await
     .unwrap();

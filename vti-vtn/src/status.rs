@@ -8,12 +8,12 @@ use std::io::{Read, Write};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use crate::error::{Result, VtnError};
 use crate::model::StatusIndex;
@@ -144,7 +144,7 @@ pub fn status_list_credential(
     base_url: &str,
     purpose: Purpose,
     bits: &Bitstring,
-    valid_from: DateTime<Utc>,
+    valid_from: SystemTime,
 ) -> Result<Value> {
     let url = list_url(base_url, purpose);
     Ok(json!({
@@ -152,7 +152,7 @@ pub fn status_list_credential(
         "id": url,
         "type": ["VerifiableCredential", "BitstringStatusListCredential"],
         "issuer": issuer,
-        "validFrom": valid_from.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "validFrom": crate::time::rfc3339_secs(valid_from)?,
         "credentialSubject": {
             "id": format!("{url}#list"),
             "type": "BitstringStatusList",

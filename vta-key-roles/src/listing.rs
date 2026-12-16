@@ -744,9 +744,7 @@ impl PlannedRotation {
 }
 
 fn rfc3339(secs: i64) -> Result<String, ListingError> {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
-        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-        .ok_or(ListingError::TimeOutOfRange(secs))
+    crate::time_fmt::unix_rfc3339_secs(secs).ok_or(ListingError::TimeOutOfRange(secs))
 }
 
 /// What one version shows of a planned rotation's keys: its successors all

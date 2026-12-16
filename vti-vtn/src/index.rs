@@ -4,9 +4,9 @@
 //! entry states its kind and whether it is acknowledged. Repudiated entries are published
 //! with the repudiation. Removed and departed entries are not published.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 
 use crate::model::{Entry, EntryKind, EntryProfile, EntryState, Framework, NetworkProfile};
 
@@ -48,7 +48,8 @@ pub struct NetworkIndex {
     pub owner: String,
     pub framework: Framework,
     /// When the network determined this answer (VTI-REG-011).
-    pub determined_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub determined_at: SystemTime,
     pub entries: Vec<IndexEntry>,
 }
 
@@ -73,7 +74,7 @@ impl IndexEntry {
 pub fn build<'a>(
     profile: &NetworkProfile,
     entries: impl IntoIterator<Item = &'a Entry>,
-    determined_at: DateTime<Utc>,
+    determined_at: SystemTime,
 ) -> NetworkIndex {
     let mut entries: Vec<IndexEntry> = entries
         .into_iter()

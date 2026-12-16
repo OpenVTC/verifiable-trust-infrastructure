@@ -55,8 +55,8 @@ use affinidi_sd_jwt::SdJwt;
 use affinidi_sd_jwt::hasher::Sha256Hasher;
 use affinidi_sd_jwt::holder::{KbJwtInput, present, select_disclosures};
 use affinidi_sd_jwt::signer::JwtSigner;
-use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -106,7 +106,7 @@ pub async fn present_sd_jwt_vc(
     aud: &str,
     iat_unix: u64,
     status_resolver: Option<&dyn super::status::StatusListResolver>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, AppError> {
     // Consent + subject-binding + authorization + status + temporal gate. Shared
     // with the Data-Integrity path ([`present_di_vc`]) — the single source of
@@ -192,7 +192,7 @@ pub(super) async fn gate_present(
     consent_record_id: &str,
     aud: &str,
     status_resolver: Option<&dyn super::status::StatusListResolver>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(super::model::StoredCredential, consent::ConsentRecord), AppError> {
     let cred = storage::get(vault, credential_id)
         .await?
@@ -311,7 +311,7 @@ pub async fn present_di_vc(
     nonce: &str,
     aud: &str,
     status_resolver: Option<&dyn super::status::StatusListResolver>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, AppError> {
     let (cred, record) = gate_present(
         vault,
@@ -403,10 +403,10 @@ pub async fn present_di_vc(
 fn credential_temporally_valid(
     valid_from: Option<&str>,
     valid_until: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     if let Some(from) = valid_from {
-        let from = from.parse::<DateTime<Utc>>().map_err(|e| {
+        let from = crate::time_fmt::parse_rfc3339(from).map_err(|e| {
             AppError::Validation(format!(
                 "credential valid_from `{from}` is not RFC-3339: {e}"
             ))
@@ -416,7 +416,7 @@ fn credential_temporally_valid(
         }
     }
     if let Some(until) = valid_until {
-        let until = until.parse::<DateTime<Utc>>().map_err(|e| {
+        let until = crate::time_fmt::parse_rfc3339(until).map_err(|e| {
             AppError::Validation(format!(
                 "credential valid_until `{until}` is not RFC-3339: {e}"
             ))
@@ -441,9 +441,9 @@ mod tests {
     use affinidi_secrets_resolver::secrets::Secret;
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use chrono::Duration;
     use ed25519_dalek::{Signature, Signer, SigningKey, Verifier as _, VerifyingKey};
     use serde_json::{Value, json};
+    use std::time::Duration;
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
 
@@ -628,7 +628,7 @@ mod tests {
         credential_id: &'a str,
         verifier_did: &'a str,
         claims: Vec<String>,
-        valid_until: DateTime<Utc>,
+        valid_until: SystemTime,
     ) -> ConsentGrant<'a> {
         ConsentGrant {
             holder: crate::consent::HolderIdentity::Subject(holder_did),
@@ -658,7 +658,7 @@ mod tests {
         let opts = VerificationOptions::with_key_binding(KeyBindingCheck::new(
             aud,
             nonce,
-            KbFreshness::new(Utc::now().timestamp(), 300),
+            KbFreshness::new(crate::time_fmt::unix_seconds(SystemTime::now()), 300),
             &holder_key,
         ));
         let result = verify(&sd_jwt, &issuer_v, &hasher, &opts).expect("presentation verifies");
@@ -681,7 +681,7 @@ mod tests {
         let (_dir, _store, vault) = fresh_vault();
         let (holder_did, _kb, consent_key, _vk) = holder(7);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         // Issuer signs a BBS base-proof VC bound to the holder as subject.
         let sk = bbs::keygen(b"present-bbs-issuer-key-material!!", b"").unwrap();
@@ -726,7 +726,7 @@ mod tests {
                 "bbs-cred",
                 verifier,
                 vec!["givenName".into(), "memberSince".into()],
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &consent_key,
         )
@@ -792,7 +792,7 @@ mod tests {
         let (_dir, _store, vault) = fresh_vault();
         let (holder_did, _kb, consent_key, _vk) = holder(9);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         // Issue a pseudonym (holder-binding) base-proof VC bound to the holder.
         let sk = bbs::keygen(b"present-nym-issuer-key-material!!", b"").unwrap();
@@ -843,7 +843,7 @@ mod tests {
                 "nym-cred",
                 verifier,
                 vec!["givenName".into()],
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &consent_key,
         )
@@ -901,7 +901,7 @@ mod tests {
         let (issuer_signer, issuer_did, issuer_vk) = issuer(9);
         let (holder_did, kb_signer, consent_key, holder_vk) = holder(7);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         let claims = json!({
             "givenName": "Alice",
@@ -930,7 +930,7 @@ mod tests {
                 "cred-1",
                 verifier,
                 vec!["givenName".into(), "memberSince".into()],
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &consent_key,
         )
@@ -945,7 +945,7 @@ mod tests {
             &kb_signer,
             nonce,
             verifier,
-            now.timestamp() as u64,
+            crate::time_fmt::unix_seconds(now) as u64,
             None,
             now,
         )
@@ -987,7 +987,7 @@ mod tests {
         let (issuer_signer, issuer_did, issuer_vk) = issuer(11);
         let (holder_did, kb_signer, consent_key, holder_vk) = holder(13);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         let claims = json!({
             "givenName": "Bob",
@@ -1015,7 +1015,7 @@ mod tests {
                 "cred-2",
                 verifier,
                 vec!["memberSince".into()], // ONLY memberSince
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &consent_key,
         )
@@ -1030,7 +1030,7 @@ mod tests {
             &kb_signer,
             nonce,
             verifier,
-            now.timestamp() as u64,
+            crate::time_fmt::unix_seconds(now) as u64,
             None,
             now,
         )
@@ -1076,7 +1076,7 @@ mod tests {
         let (holder_a_did, holder_a_kb, _a_key, _a_vk) = holder(22); // credential subject
         let (holder_b_did, _b_kb, holder_b_key, _b_vk) = holder(23); // consent author
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         // A's credential, disclosable givenName.
         let claims = json!({ "givenName": "Alice" });
@@ -1103,7 +1103,7 @@ mod tests {
                 "cred-1",
                 verifier,
                 vec!["givenName".into()],
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &holder_b_key,
         )
@@ -1120,7 +1120,7 @@ mod tests {
             &holder_a_kb,
             "n",
             verifier,
-            now.timestamp() as u64,
+            crate::time_fmt::unix_seconds(now) as u64,
             None,
             now,
         )
@@ -1144,7 +1144,7 @@ mod tests {
         let (issuer_signer, issuer_did, _ivk) = issuer(31);
         let (holder_did, kb_signer, consent_key, _hvk) = holder(32);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         let claims = json!({ "givenName": "Alice" });
         mint_and_put(
@@ -1169,7 +1169,7 @@ mod tests {
                 "cred-OTHER",
                 verifier,
                 vec!["givenName".into()],
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &consent_key,
         )
@@ -1183,7 +1183,7 @@ mod tests {
             &kb_signer,
             "n",
             verifier,
-            now.timestamp() as u64,
+            crate::time_fmt::unix_seconds(now) as u64,
             None,
             now,
         )
@@ -1218,7 +1218,7 @@ mod tests {
         )
         .await;
 
-        let now = Utc::now();
+        let now = SystemTime::now();
         let err = present_sd_jwt_vc(
             &vault,
             "cred-1",
@@ -1226,7 +1226,7 @@ mod tests {
             &kb_signer,
             "n",
             "did:web:acme-verifier.example",
-            now.timestamp() as u64,
+            crate::time_fmt::unix_seconds(now) as u64,
             None,
             now,
         )
@@ -1246,7 +1246,7 @@ mod tests {
         let (issuer_signer, issuer_did, _ivk) = issuer(9);
         let (holder_did, kb_signer, consent_key, _hvk) = holder(7);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         let claims = json!({ "givenName": "Alice" });
         mint_and_put(
@@ -1270,7 +1270,7 @@ mod tests {
                 "cred-1",
                 verifier,
                 vec!["givenName".into()],
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &consent_key,
         )
@@ -1288,7 +1288,7 @@ mod tests {
             &kb_signer,
             "n",
             verifier,
-            now.timestamp() as u64,
+            crate::time_fmt::unix_seconds(now) as u64,
             None,
             now,
         )
@@ -1308,7 +1308,7 @@ mod tests {
         let (issuer_signer, issuer_did, _ivk) = issuer(9);
         let (holder_did, kb_signer, consent_key, _hvk) = holder(7);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         let claims = json!({ "givenName": "Alice" });
         mint_and_put(
@@ -1333,7 +1333,7 @@ mod tests {
                 "cred-1",
                 verifier,
                 vec!["givenName".into()],
-                now - Duration::minutes(1),
+                now - Duration::from_secs(60),
             ),
             &consent_key,
         )
@@ -1347,7 +1347,7 @@ mod tests {
             &kb_signer,
             "n",
             verifier,
-            now.timestamp() as u64,
+            crate::time_fmt::unix_seconds(now) as u64,
             None,
             now,
         )
@@ -1366,7 +1366,7 @@ mod tests {
         let (_dir, _store, vault) = fresh_vault();
         let (issuer_signer, issuer_did, _ivk) = issuer(9);
         let (holder_did, kb_signer, consent_key, _hvk) = holder(7);
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         let claims = json!({ "givenName": "Alice" });
         mint_and_put(
@@ -1391,7 +1391,7 @@ mod tests {
                 "cred-1",
                 "did:web:acme-verifier.example",
                 vec!["givenName".into()],
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &consent_key,
         )
@@ -1405,7 +1405,7 @@ mod tests {
             &kb_signer,
             "n",
             "did:web:evil-verifier.example", // mismatched aud
-            now.timestamp() as u64,
+            crate::time_fmt::unix_seconds(now) as u64,
             None,
             now,
         )
@@ -1425,7 +1425,7 @@ mod tests {
         let (issuer_signer, issuer_did, _ivk) = issuer(9);
         let (holder_did, kb_signer, consent_key, _hvk) = holder(7);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         let claims = json!({ "givenName": "Alice" });
         mint_and_put(
@@ -1449,7 +1449,7 @@ mod tests {
                 "cred-1",
                 verifier,
                 vec!["givenName".into()],
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &consent_key,
         )
@@ -1463,7 +1463,7 @@ mod tests {
             &kb_signer,
             "n",
             verifier,
-            now.timestamp() as u64,
+            crate::time_fmt::unix_seconds(now) as u64,
             None,
             now,
         )
@@ -1483,7 +1483,7 @@ mod tests {
         let (issuer_signer, issuer_did, _ivk) = issuer(9);
         let (holder_did, kb_signer, consent_key, _hvk) = holder(7);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         let claims = json!({ "givenName": "Alice" });
         // valid_until already in the past.
@@ -1508,7 +1508,7 @@ mod tests {
                 "cred-1",
                 verifier,
                 vec!["givenName".into()],
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &consent_key,
         )
@@ -1522,7 +1522,7 @@ mod tests {
             &kb_signer,
             "n",
             verifier,
-            now.timestamp() as u64,
+            crate::time_fmt::unix_seconds(now) as u64,
             None,
             now,
         )
@@ -1542,7 +1542,7 @@ mod tests {
         let (issuer_signer, issuer_did, issuer_vk) = issuer(9);
         let (holder_did, kb_signer, consent_key, holder_vk) = holder(7);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         let claims = json!({ "givenName": "Alice" });
         mint_and_put(
@@ -1566,7 +1566,7 @@ mod tests {
                 "cred-1",
                 verifier,
                 vec!["givenName".into()],
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &consent_key,
         )
@@ -1580,7 +1580,7 @@ mod tests {
             &kb_signer,
             "the-right-nonce",
             verifier,
-            now.timestamp() as u64,
+            crate::time_fmt::unix_seconds(now) as u64,
             None,
             now,
         )
@@ -1595,7 +1595,7 @@ mod tests {
         let opts = VerificationOptions::with_key_binding(KeyBindingCheck::new(
             verifier,
             "a-different-nonce",
-            KbFreshness::new(Utc::now().timestamp(), 300),
+            KbFreshness::new(crate::time_fmt::unix_seconds(SystemTime::now()), 300),
             &holder_key,
         ));
         assert!(
@@ -1615,7 +1615,7 @@ mod tests {
         let (_is, _id, _ivk) = issuer(9);
         let (_hd, kb_signer, consent_key, _hvk) = holder(7);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
         let (holder_did, _ks2, _cs2, _vk2) = holder(7);
 
         let rec = create_consent(
@@ -1625,7 +1625,7 @@ mod tests {
                 "cred-1",
                 verifier,
                 vec!["givenName".into()],
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &consent_key,
         )
@@ -1639,7 +1639,7 @@ mod tests {
             &kb_signer,
             "n",
             verifier,
-            now.timestamp() as u64,
+            crate::time_fmt::unix_seconds(now) as u64,
             None,
             now,
         )
@@ -1762,7 +1762,7 @@ mod tests {
         let (_dir, _store, vault) = fresh_vault();
         let (holder_did, _kb, holder_secret, _vk) = holder(7);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         // Stored with the Valid tag, status index 5.
         di_put_with_status(&vault, "di-rev", &holder_did, 5).await;
@@ -1773,7 +1773,7 @@ mod tests {
                 "di-rev",
                 verifier,
                 vec!["givenName".into()],
-                now + chrono::Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &holder_secret,
         )
@@ -1821,7 +1821,7 @@ mod tests {
         let (_dir, _store, vault) = fresh_vault();
         let (holder_did, _kb, holder_secret, _vk) = holder(7);
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         di_put(
             &vault,
@@ -1837,7 +1837,7 @@ mod tests {
                 "di-1",
                 verifier,
                 vec!["givenName".into()],
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &holder_secret,
         )
@@ -1906,7 +1906,7 @@ mod tests {
         let (_dir, _store, vault) = fresh_vault();
         let (holder_did, _kb, holder_secret, _vk) = holder(8);
         let verifier = "did:web:v.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         di_put(
             &vault,
@@ -1922,7 +1922,7 @@ mod tests {
                 "di-2",
                 verifier,
                 vec!["givenName".into()], // NOT dateOfBirth
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &holder_secret,
         )
@@ -1951,7 +1951,7 @@ mod tests {
         let (issuer_signer, issuer_did, _ivk) = issuer(9);
         let (holder_did, _kb, holder_secret, _vk) = holder(7);
         let verifier = "did:web:v.example";
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         mint_and_put(
             &vault,
@@ -1973,7 +1973,7 @@ mod tests {
                 "sd-1",
                 verifier,
                 vec!["givenName".into()],
-                now + Duration::hours(1),
+                now + Duration::from_secs(3600),
             ),
             &holder_secret,
         )

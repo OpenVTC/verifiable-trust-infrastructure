@@ -21,6 +21,8 @@
 //! nothing there leads anywhere else — the rest of the pool is not merely
 //! forbidden to them, it is absent.
 
+use std::time::SystemTime;
+
 use serde::{Deserialize, Serialize};
 use vti_common::error::AppError;
 
@@ -77,13 +79,13 @@ pub(crate) struct BindingRecord {
 
 impl BindingRecord {
     /// Whether this binding's `until` has passed at `now`.
-    pub(crate) fn lapsed_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+    pub(crate) fn lapsed_at(&self, now: SystemTime) -> bool {
         self.binding.profile_id.is_some()
             && self
                 .binding
                 .until
                 .as_deref()
-                .and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok())
+                .and_then(crate::time_fmt::parse_rfc3339)
                 .is_some_and(|u| u <= now)
     }
 
@@ -95,7 +97,7 @@ impl BindingRecord {
     /// on an interval. Making the lapse a property of the read rather than of
     /// the sweep means no reader can forget it: they all decode through here.
     /// The version is kept, so a conditional write still sees the row it read.
-    pub(crate) fn into_read(mut self, now: chrono::DateTime<chrono::Utc>) -> Self {
+    pub(crate) fn into_read(mut self, now: SystemTime) -> Self {
         if self.lapsed_at(now) {
             self.binding.profile_id = None;
             self.binding.until = None;
@@ -110,7 +112,7 @@ impl BindingRecord {
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         serde_json::from_slice::<Self>(bytes)
             .ok()
-            .map(|r| r.into_read(chrono::Utc::now()))
+            .map(|r| r.into_read(SystemTime::now()))
     }
 }
 
@@ -121,8 +123,8 @@ pub(crate) fn until_refusal(until: Option<&str>, wears_a_face: bool) -> Option<S
     if !wears_a_face {
         return Some("an `until` ends a face being worn; a cleared binding has none".into());
     }
-    match chrono::DateTime::parse_from_rfc3339(until) {
-        Ok(t) if t > chrono::Utc::now() => None,
+    match affinidi_time::parse_rfc3339(until) {
+        Ok(t) if t > SystemTime::now() => None,
         Ok(_) => Some(format!("until {until} is not in the future")),
         Err(e) => Some(format!("until {until} is not an RFC 3339 date-time: {e}")),
     }
@@ -324,7 +326,7 @@ impl PersonaStore {
             .ks
             .get::<BindingRecord>(storage::binding_key(context_id, persona_did))
             .await?
-            .map(|r| r.into_read(chrono::Utc::now())))
+            .map(|r| r.into_read(SystemTime::now())))
     }
 
     /// What a context-scoped caller may learn. Never the claim values.

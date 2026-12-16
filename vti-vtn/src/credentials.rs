@@ -10,10 +10,10 @@
 //! Network-side builders return **unsigned** credentials; the caller signs with
 //! [`Identity::sign_credential`]. The `member` module holds what a listed party runs.
 
-use chrono::{DateTime, Utc};
 use dtg_credentials::statement::StatementObject;
 use dtg_credentials::{DTGCredential, IssuerScope};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use crate::error::Result;
 use crate::identity::Identity;
@@ -34,7 +34,7 @@ pub fn listing_vsc(
     subject: &str,
     kind: EntryKind,
     framework: &Framework,
-    valid_from: DateTime<Utc>,
+    valid_from: SystemTime,
     credential_status: Value,
 ) -> Result<DTGCredential> {
     let object = StatementObject::Value(json!({
@@ -47,7 +47,7 @@ pub fn listing_vsc(
         subject.to_string(),
         LISTS_V1,
         object,
-        valid_from,
+        crate::time::to_dtg(valid_from),
         None,
     )?
     .with_id(new_credential_id())
@@ -66,8 +66,8 @@ pub fn listing_vsc(
 pub fn membership_offer(
     network: &str,
     subject: &str,
-    valid_from: DateTime<Utc>,
-    valid_until: Option<DateTime<Utc>>,
+    valid_from: SystemTime,
+    valid_until: Option<SystemTime>,
     credential_status: Value,
 ) -> DTGCredential {
     // The network is open to outsiders: it lists parties publicly.
@@ -75,8 +75,8 @@ pub fn membership_offer(
         network.to_string(),
         IssuerScope::Public,
         subject.to_string(),
-        valid_from,
-        valid_until,
+        crate::time::to_dtg(valid_from),
+        valid_until.map(crate::time::to_dtg),
         false,
     )
     .with_id(new_credential_id())
@@ -93,8 +93,8 @@ pub mod member {
     pub fn acknowledgement(
         offer: &Value,
         member: &str,
-        valid_from: DateTime<Utc>,
-        valid_until: Option<DateTime<Utc>>,
+        valid_from: SystemTime,
+        valid_until: Option<SystemTime>,
     ) -> Result<DTGCredential> {
         acknowledgement_scoped(offer, member, IssuerScope::Public, valid_from, valid_until)
     }
@@ -111,8 +111,8 @@ pub mod member {
         offer: &Value,
         member: &str,
         issuer_scope: IssuerScope,
-        valid_from: DateTime<Utc>,
-        valid_until: Option<DateTime<Utc>>,
+        valid_from: SystemTime,
+        valid_until: Option<SystemTime>,
     ) -> Result<DTGCredential> {
         let valid_until = match valid_until {
             Some(until) => Some(until),
@@ -120,22 +120,19 @@ pub mod member {
                 .get("validUntil")
                 .and_then(Value::as_str)
                 .map(|s| {
-                    DateTime::parse_from_rfc3339(s)
-                        .map(|d| d.with_timezone(&Utc))
+                    affinidi_time::parse_rfc3339(s)
                         .map_err(|e| crate::VtnError::Rejected(format!("offer validUntil: {e}")))
                 })
                 .transpose()?,
         };
-        Ok(
-            DTGCredential::new_member_vmc_for(
-                offer,
-                member,
-                issuer_scope,
-                valid_from,
-                valid_until,
-            )?
-            .with_id(new_credential_id()),
-        )
+        Ok(DTGCredential::new_member_vmc_for(
+            offer,
+            member,
+            issuer_scope,
+            crate::time::to_dtg(valid_from),
+            valid_until.map(crate::time::to_dtg),
+        )?
+        .with_id(new_credential_id()))
     }
 
     /// The (unsigned) repudiation of `target` (a listing VSC, or a membership grant to
@@ -143,7 +140,7 @@ pub mod member {
     pub fn repudiation(
         target: &Value,
         member: &str,
-        valid_from: DateTime<Utc>,
+        valid_from: SystemTime,
     ) -> Result<DTGCredential> {
         repudiation_scoped(target, member, IssuerScope::Public, valid_from)
     }
@@ -153,7 +150,7 @@ pub mod member {
         target: &Value,
         member: &str,
         issuer_scope: IssuerScope,
-        valid_from: DateTime<Utc>,
+        valid_from: SystemTime,
     ) -> Result<DTGCredential> {
         let network = target
             .get("issuer")
@@ -166,7 +163,7 @@ pub mod member {
             network.to_string(),
             REPUDIATES_V1,
             StatementObject::DigestMultibase(digest),
-            valid_from,
+            crate::time::to_dtg(valid_from),
             None,
         )?
         .with_id(new_credential_id()))
@@ -176,8 +173,8 @@ pub mod member {
     pub async fn acknowledge(
         offer: &Value,
         member: &Identity,
-        valid_from: DateTime<Utc>,
-        valid_until: Option<DateTime<Utc>>,
+        valid_from: SystemTime,
+        valid_until: Option<SystemTime>,
     ) -> Result<DTGCredential> {
         let mut ack = acknowledgement(offer, member.did(), valid_from, valid_until)?;
         member.sign_credential(&mut ack).await?;
@@ -189,8 +186,8 @@ pub mod member {
     pub async fn acknowledge_as(
         offer: &Value,
         member: &dyn Party,
-        valid_from: DateTime<Utc>,
-        valid_until: Option<DateTime<Utc>>,
+        valid_from: SystemTime,
+        valid_until: Option<SystemTime>,
     ) -> Result<Value> {
         let ack = acknowledgement_scoped(
             offer,
@@ -206,7 +203,7 @@ pub mod member {
     pub async fn repudiate(
         target: &Value,
         member: &Identity,
-        valid_from: DateTime<Utc>,
+        valid_from: SystemTime,
     ) -> Result<DTGCredential> {
         let mut vsc = repudiation(target, member.did(), valid_from)?;
         member.sign_credential(&mut vsc).await?;
@@ -217,7 +214,7 @@ pub mod member {
     pub async fn repudiate_as(
         target: &Value,
         member: &dyn Party,
-        valid_from: DateTime<Utc>,
+        valid_from: SystemTime,
     ) -> Result<Value> {
         let vsc = repudiation_scoped(target, member.did(), member.issuer_scope(), valid_from)?;
         sign_credential_as(member, &vsc).await

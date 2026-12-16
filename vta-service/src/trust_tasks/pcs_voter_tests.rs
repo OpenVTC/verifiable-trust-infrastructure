@@ -232,13 +232,17 @@ async fn a_member_votes_through_the_vta_and_checks_the_receipt() {
         COMMUNITY,
         &json!({ "community": COMMUNITY, "manifest": m,
                  "manifestDigest": digest_multibase(&digest), "parameters": params }),
-        now,
+        std::time::SystemTime::from(now),
     )
     .unwrap();
     let sel = json!({ "community": COMMUNITY, "electionId": "agm-2027" });
     // The head as it stood before the cast: one that cannot hold it.
-    let before = bb.board_head(BoxCaller::Anonymous, &sel, now).unwrap();
-    let receipt_payload = bb.cast(&cast_doc["payload"], now).unwrap();
+    let before = bb
+        .board_head(BoxCaller::Anonymous, &sel, std::time::SystemTime::from(now))
+        .unwrap();
+    let receipt_payload = bb
+        .cast(&cast_doc["payload"], std::time::SystemTime::from(now))
+        .unwrap();
     assert_eq!(receipt_payload["outcome"], "counted");
     let receipt = signed(
         "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
@@ -247,7 +251,9 @@ async fn a_member_votes_through_the_vta_and_checks_the_receipt() {
         receipt_payload.clone(),
     )
     .await;
-    let head = bb.board_head(BoxCaller::Anonymous, &sel, now).unwrap();
+    let head = bb
+        .board_head(BoxCaller::Anonymous, &sel, std::time::SystemTime::from(now))
+        .unwrap();
     let checkpoint = signed(
         "https://trusttasks.org/spec/voting/board/head/0.1#response",
         &box_did,
@@ -258,7 +264,9 @@ async fn a_member_votes_through_the_vta_and_checks_the_receipt() {
     let mut q = sel.clone();
     q["leafIndex"] = receipt_payload["leafIndex"].clone();
     q["treeSize"] = head["head"]["treeSize"].clone();
-    let inclusion = bb.board_inclusion(BoxCaller::Anonymous, &q, now).unwrap();
+    let inclusion = bb
+        .board_inclusion(BoxCaller::Anonymous, &q, std::time::SystemTime::from(now))
+        .unwrap();
     let receipt_doc = |r: &Value, c: Option<&Value>| {
         let mut p = json!({ "contextId": "member", "community": COMMUNITY,
                             "electionId": "agm-2027", "receipt": r });
@@ -621,10 +629,15 @@ async fn the_vta_keeps_no_clear_pairing_and_discards_after_the_election() {
         COMMUNITY,
         &json!({ "community": COMMUNITY, "manifest": m,
                  "manifestDigest": digest_multibase(&digest), "parameters": params }),
-        now,
+        std::time::SystemTime::from(now),
     )
     .unwrap();
-    let receipt_payload = bb.cast(&voted["castDocument"]["payload"], now).unwrap();
+    let receipt_payload = bb
+        .cast(
+            &voted["castDocument"]["payload"],
+            std::time::SystemTime::from(now),
+        )
+        .unwrap();
     let receipt = signed(
         "https://trusttasks.org/spec/voting/ballot/cast/0.1#response",
         &box_did,

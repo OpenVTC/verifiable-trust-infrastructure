@@ -1,8 +1,8 @@
 //! The ballot box end to end: register, tickets, casts, revotes, the board, the result.
 
-use chrono::{DateTime, Duration, Utc};
 use rand::{SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 use vti_voting::{
     board::{Hash, verify_consistency, verify_inclusion},
     election::{Election, ElectionId},
@@ -109,8 +109,8 @@ const COMMUNITY: &str = "did:webvh:QmCommunity:vtc.example.org";
 const BOX: &str = "did:webvh:QmVote:vote.example.net";
 const AUDITOR: &str = "did:webvh:QmAudit:audit.example.com";
 
-fn t(s: &str) -> DateTime<Utc> {
-    s.parse().unwrap()
+fn t(s: &str) -> SystemTime {
+    affinidi_time::parse_rfc3339(s).unwrap()
 }
 
 fn manifest(visibility: &str, revote: &str, early: bool) -> Value {
@@ -473,7 +473,7 @@ fn vot_070_the_board_closes_and_tallies_on_its_own_clock() {
             .local,
         "notTallied"
     );
-    let after = t("2026-11-07T18:00:00Z") + Duration::seconds(1);
+    let after = t("2026-11-07T18:00:00Z") + Duration::from_secs(1);
     let r = s.bb.result(Caller::Anonymous, &s.sel(), after).unwrap();
     assert_eq!(r["state"], "tallied");
     assert_eq!(r["provisional"], false);

@@ -59,7 +59,6 @@ axum = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -72,6 +71,7 @@ toml = { workspace = true }
 serde_ignored = { workspace = true }
 
 [dev-dependencies]
+affinidi-time = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 http-body-util = { workspace = true }
 

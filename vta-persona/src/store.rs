@@ -737,7 +737,7 @@ pub(crate) fn check_precondition(
 }
 
 pub(crate) fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    crate::time_fmt::rfc3339_offset(std::time::SystemTime::now())
 }
 
 /// Build an attribute with server-assigned identity and timestamps.

@@ -17,11 +17,11 @@
 //! **Assumption A14:** a network group is identified by a DID URL on the network's DID,
 //! `<network DID>#role-<name>`, not a DID of its own minted by the VTA.
 
-use chrono::{DateTime, Utc};
 use dtg_credentials::statement::StatementObject;
 use dtg_credentials::{DTGCredential, IssuerScope};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use crate::credentials::new_credential_id;
 use crate::error::{Result, VtnError};
@@ -86,11 +86,12 @@ pub struct RegisteredGroup {
     pub registration: Value,
     /// The network's `groupRegistered` VSC.
     pub acceptance: Issued,
-    pub registered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub registered_at: SystemTime,
 }
 
 /// How far a registration's `issuedAt` may run ahead of the verifier's clock.
-const CLOCK_SKEW: chrono::Duration = chrono::Duration::minutes(5);
+const CLOCK_SKEW: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// Member side: the payload registering `group` to serve `role`, deliveries to `endpoint`.
 pub fn registration(role: &str, group: &str, endpoint: &str) -> Result<register::Payload> {
@@ -152,7 +153,7 @@ pub async fn verify_registration(
     member: &str,
     network: &str,
     resolver: &dyn KeyResolver,
-    at: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<Registration> {
     let member_of = |name: &str| registration.get(name).and_then(Value::as_str);
     if member_of("type") != Some(<register::Payload as trust_tasks_rs::Payload>::TYPE_URI) {
@@ -171,10 +172,13 @@ pub async fn verify_registration(
             "registration names another network".into(),
         ));
     }
-    let issued_at: DateTime<Utc> = member_of("issuedAt")
-        .and_then(|t| t.parse().ok())
+    let issued_at = member_of("issuedAt")
+        .and_then(|t| affinidi_time::parse_rfc3339(t).ok())
         .ok_or_else(|| VtnError::Rejected("registration has no issuedAt".into()))?;
-    if issued_at > at + CLOCK_SKEW {
+    if issued_at
+        .duration_since(at)
+        .is_ok_and(|ahead| ahead > CLOCK_SKEW)
+    {
         return Err(VtnError::Rejected(
             "registration is issued in the future".into(),
         ));
@@ -214,7 +218,7 @@ pub fn acceptance(
     network: &str,
     group: &str,
     registration: &Value,
-    valid_from: DateTime<Utc>,
+    valid_from: SystemTime,
     credential_status: Value,
 ) -> Result<DTGCredential> {
     let digest = registration_digest(registration)?;
@@ -224,7 +228,7 @@ pub fn acceptance(
         group.to_string(),
         GROUP_REGISTERED_V1,
         StatementObject::DigestMultibase(digest),
-        valid_from,
+        crate::time::to_dtg(valid_from),
         None,
     )?
     .with_id(new_credential_id())
@@ -269,7 +273,7 @@ mod tests {
             member.did(),
             network.did(),
             &LocalDidKeyResolver,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .unwrap();
@@ -283,7 +287,7 @@ mod tests {
                 member.did(),
                 "did:key:zOther",
                 &LocalDidKeyResolver,
-                Utc::now()
+                SystemTime::now()
             )
             .await
             .is_err()
@@ -298,7 +302,7 @@ mod tests {
                 member.did(),
                 network.did(),
                 &LocalDidKeyResolver,
-                Utc::now()
+                SystemTime::now()
             )
             .await
             .is_err()
@@ -321,7 +325,7 @@ mod tests {
                 member.did(),
                 network.did(),
                 &LocalDidKeyResolver,
-                Utc::now()
+                SystemTime::now()
             )
             .await
             .is_err()

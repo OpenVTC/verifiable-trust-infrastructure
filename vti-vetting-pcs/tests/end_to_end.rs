@@ -2,9 +2,10 @@
 //! adversarial cases included, on `pcreds` with a helper key per vetter period. Counting is
 //! VTI's own `requirements::evaluate`, unchanged.
 
-use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use affinidi_time::Rfc3339Date;
 use rand::{SeedableRng, rngs::StdRng};
 use serde_json::json;
+use std::time::SystemTime;
 use vta_sdk::{
     protocols::vetting::{VETTED_PREDICATE, VettingMethod, VettingRelationship},
     vetting::requirements::Need,
@@ -22,8 +23,8 @@ use vti_vetting_pcs::{
 const COMMUNITY: &str = "did:example:kernel-vtc";
 const R: usize = 3; // tokens per tick in these tests
 
-fn now() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 9, 22, 12, 0, 0).unwrap()
+fn now() -> SystemTime {
+    affinidi_time::parse_rfc3339("2026-09-22T12:00:00Z").unwrap()
 }
 
 fn requirements() -> serde_json::Value {
@@ -93,8 +94,8 @@ fn meta(app: &ApplicantEngine, vtc: &Vtc, method: VettingMethod) -> StatementMet
             declared_relationship: VettingRelationship::None,
             identity_commitment: "zCommitmentOfThisApplication".into(),
             card_digest_multibase: "zCardDigest".into(),
-            valid_from: NaiveDate::from_ymd_opt(2026, 9, 20).unwrap(),
-            valid_until: NaiveDate::from_ymd_opt(2027, 1, 18).unwrap(),
+            valid_from: Rfc3339Date::parse("2026-09-20").unwrap(),
+            valid_until: Rfc3339Date::parse("2027-01-18").unwrap(),
             token_label: String::new(),
             token_serial: String::new(),
         },

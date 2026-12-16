@@ -312,7 +312,7 @@ impl StoredCredential {
     /// RFC-3339 reads as `Expired`: nobody can show such a credential is
     /// still inside its window, and present refuses it too
     /// (`present::credential_temporally_valid`).
-    pub fn effective_status(&self, now: chrono::DateTime<chrono::Utc>) -> CredentialStatus {
+    pub fn effective_status(&self, now: std::time::SystemTime) -> CredentialStatus {
         if matches!(
             self.status,
             CredentialStatus::Revoked | CredentialStatus::Expired
@@ -320,9 +320,7 @@ impl StoredCredential {
             return self.status;
         }
         let lapsed = self.valid_until.as_deref().is_some_and(|until| {
-            until
-                .parse::<chrono::DateTime<chrono::Utc>>()
-                .map_or(true, |until| now >= until)
+            crate::time_fmt::parse_rfc3339(until).map_or(true, |until| now >= until)
         });
         if lapsed {
             CredentialStatus::Expired

@@ -86,7 +86,10 @@ clap = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# Only at the `dtg-credentials` boundary (`src/time.rs`): its constructors and
+# accessors take and return chrono's `DateTime<Utc>`.
 chrono = { workspace = true }
+affinidi-time = { workspace = true }
 uuid = { workspace = true }
 anyhow = { workspace = true }
 
