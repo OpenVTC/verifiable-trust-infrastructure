@@ -182,6 +182,11 @@ mod room_profile;
 mod room_read;
 mod room_read_marker;
 mod seeds;
+// The source censuses' lexer (production text = the file less its test
+// modules), one implementation shared by path with the `tests/it` censuses.
+#[cfg(test)]
+#[path = "../../tests/it/source_scan.rs"]
+mod source_scan;
 #[cfg(test)]
 mod spec_pin_census;
 mod strict_unspecced;
@@ -5086,9 +5091,11 @@ mod tests {
                 .replace('\\', "/");
             let src = std::fs::read_to_string(file).expect("read a transport source");
             // Test code is exempt: a test constructing a document to feed the
-            // spine is the spine being tested, not a second one.
-            let production = src.split("#[cfg(test)]").next().unwrap_or(&src);
-            for (n, line) in production.lines().enumerate() {
+            // spine is the spine being tested, not a second one. Only test
+            // modules are exempt — not everything below the first
+            // `#[cfg(test)]`, which may sit on a function (#3344 review).
+            for (n, line) in super::source_scan::production_lines(&src) {
+                let line = line.trim_end_matches('\n');
                 let parses = line.contains("TrustTask<")
                     && (line.contains("from_slice")
                         || line.contains("from_str")
@@ -5102,7 +5109,7 @@ mod tests {
                     }
                     continue;
                 }
-                offenders.push(format!("{rel}:{}  {}", n + 1, line.trim()));
+                offenders.push(format!("{rel}:{n}  {}", line.trim()));
             }
         }
 
