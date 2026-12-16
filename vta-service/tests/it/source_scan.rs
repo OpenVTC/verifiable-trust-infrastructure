@@ -32,27 +32,51 @@
 /// `text` without its `#[cfg(test)]` modules: inline ones through their
 /// closing brace, declarations alone.
 pub(crate) fn production_part(text: &str) -> String {
+    production_lines(text).into_iter().map(|(_, s)| s).collect()
+}
+
+/// [`production_part`] as the pieces it keeps, each with the 1-based number
+/// of the line of `text` it comes from, so a census reports an offender's
+/// real line (#3350 review, N2) — not the first line with the same text.
+/// Each piece is a whole line (its `\n` included), or the tail of the line
+/// a dropped module ends on.
+pub(crate) fn production_lines(text: &str) -> Vec<(usize, &str)> {
     let b = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out = Vec::new();
     let mut line_start = 0;
+    let mut line_no = 1;
+    // How far the text has been read as Rust: a line starting before this
+    // starts inside a string, raw string or block comment, so a `#[` there is
+    // text, not an attribute (#3350 review, N1).
+    let mut lexed = 0;
     while line_start < b.len() {
         let line_end = text[line_start..]
             .find('\n')
             .map_or(b.len(), |n| line_start + n + 1);
+        while lexed < line_start {
+            lexed = literal_end(text, lexed).unwrap_or(lexed + 1);
+        }
         let first = skip_spaces(b, line_start);
-        if text[first..].starts_with("#[")
+        if lexed == line_start
+            && text[first..].starts_with("#[")
             && let Some(end) = test_module_end(text, first)
         {
             // Drop the module; keep whatever shares its last line after it.
             let next_line = text[end..].find('\n').map_or(b.len(), |n| end + n + 1);
+            line_no += text[line_start..end].matches('\n').count();
             let tail = &text[end..next_line];
             if !tail.trim().is_empty() {
-                out.push_str(tail);
+                out.push((line_no, tail));
+            }
+            if next_line > end && text.as_bytes()[next_line - 1] == b'\n' {
+                line_no += 1;
             }
             line_start = next_line;
+            lexed = next_line;
             continue;
         }
-        out.push_str(&text[line_start..line_end]);
+        out.push((line_no, &text[line_start..line_end]));
+        line_no += 1;
         line_start = line_end;
     }
     out
@@ -224,91 +248,11 @@ fn block_len(text: &str) -> usize {
     let mut opened = false;
     let mut i = 0;
     while i < b.len() {
+        if let Some(end) = literal_end(text, i) {
+            i = end;
+            continue;
+        }
         match b[i] {
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                let mut nest = 1;
-                i += 2;
-                while i < b.len() && nest > 0 {
-                    if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-                        nest += 1;
-                        i += 2;
-                    } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-                        nest -= 1;
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                }
-                continue;
-            }
-            b'r' if matches!(b.get(i + 1), Some(b'"') | Some(b'#'))
-                && (i == 0 || !is_ident_byte(b[i - 1])) =>
-            {
-                // A raw string: r"…", r#"…"#, …
-                let mut j = i + 1;
-                let mut hashes = 0;
-                while b.get(j) == Some(&b'#') {
-                    hashes += 1;
-                    j += 1;
-                }
-                if b.get(j) != Some(&b'"') {
-                    i += 1;
-                    continue;
-                }
-                j += 1;
-                'raw: while j < b.len() {
-                    if b[j] == b'"' {
-                        let mut k = 0;
-                        while k < hashes && b.get(j + 1 + k) == Some(&b'#') {
-                            k += 1;
-                        }
-                        if k == hashes {
-                            j += 1 + hashes;
-                            break 'raw;
-                        }
-                    }
-                    j += 1;
-                }
-                i = j;
-                continue;
-            }
-            b'"' => {
-                i += 1;
-                while i < b.len() && b[i] != b'"' {
-                    if b[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                i += 1;
-                continue;
-            }
-            b'\'' => {
-                // A character literal ('x', '\n', '\u{..}'), not a lifetime.
-                if b.get(i + 1) == Some(&b'\\') {
-                    let mut j = i + 2;
-                    while j < b.len() && b[j] != b'\'' {
-                        j += 1;
-                    }
-                    i = j + 1;
-                    continue;
-                }
-                if let Some(c) = text[i + 1..].chars().next() {
-                    let after = i + 1 + c.len_utf8();
-                    if b.get(after) == Some(&b'\'') {
-                        i = after + 1;
-                        continue;
-                    }
-                }
-                i += 1;
-                continue;
-            }
             b'{' => {
                 depth += 1;
                 opened = true;
@@ -324,6 +268,86 @@ fn block_len(text: &str) -> usize {
         i += 1;
     }
     text.len()
+}
+
+/// When a comment, string, raw string or character literal starts at `i`,
+/// the offset just past it (the end of the text if it never closes); `None`
+/// when `i` starts none of them. A lifetime is not a literal.
+fn literal_end(text: &str, i: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    match b[i] {
+        b'/' if b.get(i + 1) == Some(&b'/') => {
+            Some(text[i..].find('\n').map_or(b.len(), |n| i + n))
+        }
+        b'/' if b.get(i + 1) == Some(&b'*') => {
+            let mut nest = 1;
+            let mut i = i + 2;
+            while i < b.len() && nest > 0 {
+                if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                    nest += 1;
+                    i += 2;
+                } else if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    nest -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            Some(i)
+        }
+        b'r' if matches!(b.get(i + 1), Some(b'"') | Some(b'#'))
+            && (i == 0 || !is_ident_byte(b[i - 1])) =>
+        {
+            // A raw string: r"…", r#"…"#, …
+            let mut j = i + 1;
+            let mut hashes = 0;
+            while b.get(j) == Some(&b'#') {
+                hashes += 1;
+                j += 1;
+            }
+            if b.get(j) != Some(&b'"') {
+                return None;
+            }
+            j += 1;
+            while j < b.len() {
+                if b[j] == b'"' {
+                    let mut k = 0;
+                    while k < hashes && b.get(j + 1 + k) == Some(&b'#') {
+                        k += 1;
+                    }
+                    if k == hashes {
+                        return Some(j + 1 + hashes);
+                    }
+                }
+                j += 1;
+            }
+            Some(b.len())
+        }
+        b'"' => {
+            let mut i = i + 1;
+            while i < b.len() && b[i] != b'"' {
+                if b[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            Some((i + 1).min(b.len()))
+        }
+        b'\'' => {
+            // A character literal ('x', '\n', '\u{..}'), not a lifetime.
+            if b.get(i + 1) == Some(&b'\\') {
+                let mut j = i + 2;
+                while j < b.len() && b[j] != b'\'' {
+                    j += 1;
+                }
+                return Some((j + 1).min(b.len()));
+            }
+            let c = text[i + 1..].chars().next()?;
+            let after = i + 1 + c.len_utf8();
+            (b.get(after) == Some(&b'\'')).then_some(after + 1)
+        }
+        _ => None,
+    }
 }
 
 fn is_ident_byte(c: u8) -> bool {

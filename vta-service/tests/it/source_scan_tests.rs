@@ -2,7 +2,7 @@
 //! from it so that the library, which includes the lexer by `#[path]` for its
 //! own censuses, does not run them a second time.
 
-use super::source_scan::{is_test_only_cfg, production_part};
+use super::source_scan::{is_test_only_cfg, production_lines, production_part};
 
 /// The #3344 review's S1: a reach placed after a test-module declaration is
 /// still production text, and an inline test module is removed exactly.
@@ -154,4 +154,41 @@ fn the_dispatcher_is_scanned_past_its_test_module_declarations() {
     // And the inline test modules after them are gone, `all(test, …)` too.
     assert!(!kept.contains("\nmod tests {"));
     assert!(!kept.contains("mod didcomm_sender_binding"));
+}
+
+/// #3350 review, N1: a line that starts with `#[` inside a string, raw string
+/// or block comment is text, not an attribute — the module after it is kept.
+#[test]
+fn an_attribute_inside_a_literal_is_text() {
+    let text = "const A: &str = \"\n#[cfg(test)]\n\";\nmod kept_one { fn f() { reach_one(); } }\n\
+                const B: &str = r#\"\n#[cfg(test)]\n\"#;\nmod kept_two { fn f() { reach_two(); } }\n\
+                /*\n#[cfg(test)]\n*/\nmod kept_three { fn f() { reach_three(); } }\n\
+                #[cfg(test)]\nmod tests { fn f() { test_only(); } }\n";
+    let kept = production_part(text);
+    for reach in ["reach_one()", "reach_two()", "reach_three()"] {
+        assert!(kept.contains(reach), "{reach}: {kept}");
+    }
+    assert!(!kept.contains("test_only()"), "{kept}");
+}
+
+/// #3350 review, N2: each kept piece carries the line it comes from, so two
+/// identical lines are told apart and lines after a dropped module keep
+/// their own numbers.
+#[test]
+fn kept_lines_carry_their_own_line_numbers() {
+    let text = "reach();\n#[cfg(test)]\nmod tests {\n    reach();\n}\nreach();\nother();\n";
+    let lines: Vec<(usize, &str)> = production_lines(text)
+        .into_iter()
+        .map(|(n, l)| (n, l.trim_end_matches('\n')))
+        .collect();
+    assert_eq!(
+        lines,
+        vec![(1, "reach();"), (6, "reach();"), (7, "other();")]
+    );
+    let text = "#[cfg(test)]\nmod tests { x(); } tail();\nnext();\n";
+    let lines: Vec<(usize, &str)> = production_lines(text)
+        .into_iter()
+        .map(|(n, l)| (n, l.trim()))
+        .collect();
+    assert_eq!(lines, vec![(2, "tail();"), (3, "next();")]);
 }

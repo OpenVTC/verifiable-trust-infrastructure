@@ -5094,8 +5094,8 @@ mod tests {
             // spine is the spine being tested, not a second one. Only test
             // modules are exempt — not everything below the first
             // `#[cfg(test)]`, which may sit on a function (#3344 review).
-            let production = super::source_scan::production_part(&src);
-            for line in production.lines() {
+            for (n, line) in super::source_scan::production_lines(&src) {
+                let line = line.trim_end_matches('\n');
                 let parses = line.contains("TrustTask<")
                     && (line.contains("from_slice")
                         || line.contains("from_str")
@@ -5109,8 +5109,7 @@ mod tests {
                     }
                     continue;
                 }
-                let n = src.lines().position(|l| l == line).unwrap_or(0);
-                offenders.push(format!("{rel}:{}  {}", n + 1, line.trim()));
+                offenders.push(format!("{rel}:{n}  {}", line.trim()));
             }
         }
 
