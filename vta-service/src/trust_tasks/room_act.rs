@@ -1242,8 +1242,8 @@ mod tests {
             subject.to_string(),
             room.did.clone(),
             actions.iter().map(|a| a.to_string()).collect(),
-            now - Span::minutes(1),
-            now + Span::days(30),
+            (now - Span::minutes(1)).into(),
+            (now + Span::days(30)).into(),
         )
         .expect("the room's grant")
         .with_id(format!("urn:uuid:vac-{tag}"));
@@ -1252,8 +1252,8 @@ mod tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
-            now - Span::minutes(1),
-            Some(now + Span::days(30)),
+            (now - Span::minutes(1)).into(),
+            Some((now + Span::days(30)).into()),
             false,
         );
         vmc.sign(&room.secret, None).await.expect("sign the VMC");

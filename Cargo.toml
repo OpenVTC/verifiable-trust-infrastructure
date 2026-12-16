@@ -386,7 +386,7 @@ futures-util = "0.3"
 
 # Decentralized Trust Graph Credentials
 # 0.18: on affinidi-data-integrity 0.11, the TDK 0.55 generation.
-dtg-credentials = "0.18"
+dtg-credentials = "0.19"
 
 # JSON Schema validation (issue-time credentialSchema checks).
 #

@@ -66,7 +66,6 @@
 
 use affinidi_data_integrity::crypto_suites::CryptoSuite;
 use dtg_credentials::{DTGCredential, DTGCredentialType};
-use std::time::SystemTime;
 
 /// The cryptosuites an invitation's proof may use: the ones VTI verifies policy for. The same
 /// list as `vta_sdk::data_integrity_suites::ACCEPTED_CRYPTOSUITES`, kept here because this
@@ -236,11 +235,11 @@ pub fn verify(
     // 4. In window, and the proof verifies.
     let now = vti_rooms::clock::now();
     let common = credential.credential();
-    if SystemTime::from(common.valid_from) > now {
+    if common.valid_from() > now {
         return Err("the invitation is not valid yet".into());
     }
-    if let Some(until) = common.valid_until
-        && SystemTime::from(until) < now
+    if let Some(until) = common.valid_until()
+        && until < now
     {
         return Err("the invitation has expired".into());
     }

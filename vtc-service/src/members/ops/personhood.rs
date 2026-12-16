@@ -1193,7 +1193,7 @@ mod witness_binding_tests {
             ALICE.into(),
             IssuerScope::Pairwise,
             BOB.into(),
-            Utc::now(),
+            Utc::now().into(),
             None,
         );
         let mut vrc_jsonld = dtg_json(&vrc);
@@ -1231,7 +1231,7 @@ mod witness_binding_tests {
             ALICE.into(),
             IssuerScope::Pairwise,
             BOB.into(),
-            Utc::now(),
+            Utc::now().into(),
             None,
         ))
     }
@@ -1373,7 +1373,7 @@ mod witness_binding_tests {
             "did:key:zCarol".into(),
             IssuerScope::Pairwise,
             "did:key:zDave".into(),
-            Utc::now(),
+            Utc::now().into(),
             None,
         )
         .digest_multibase()

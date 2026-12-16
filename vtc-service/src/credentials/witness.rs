@@ -833,7 +833,7 @@ pub(crate) mod fixtures {
             IssuerScope::Public,
             edge,
             &session,
-            Utc::now(),
+            Utc::now().into(),
             None,
             None,
         )
@@ -1249,7 +1249,7 @@ mod tests {
             issuer.into(),
             IssuerScope::Pairwise,
             subject.into(),
-            Utc::now(),
+            Utc::now().into(),
             None,
         );
         let mut vrc_jsonld = dtg_json(&vrc);
@@ -1288,7 +1288,7 @@ mod tests {
             IssuerScope::Directed,
             &dtg_json(witnessed),
             &witness_session(),
-            Utc::now(),
+            Utc::now().into(),
             None,
             None,
         )

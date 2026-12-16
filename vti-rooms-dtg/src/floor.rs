@@ -116,7 +116,7 @@ pub async fn verify_admin_chain(
         room_id,
         "admin",
         &claim.issuer,
-        claim.issued_at.into(),
+        claim.issued_at,
     )
     .map_err(|e| {
         AppError::Forbidden(format!(

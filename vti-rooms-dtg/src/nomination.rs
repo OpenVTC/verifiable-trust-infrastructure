@@ -77,7 +77,7 @@ pub async fn verify(
         room_id,
         ACTION_SUCCEED,
         claimant,
-        vti_rooms::clock::now().into(),
+        vti_rooms::clock::now(),
     )
     .map_err(|e| chain_refusal(room_id, e))?;
 
@@ -145,8 +145,8 @@ mod tests {
             subject.to_string(),
             scope.to_string(),
             actions,
-            valid_from.into(),
-            valid_until.into(),
+            valid_from,
+            valid_until,
         )
         .expect("build the nomination")
         .with_id("urn:uuid:vac-nomination");

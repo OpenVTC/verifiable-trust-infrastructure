@@ -342,9 +342,8 @@ async fn verify_role_credential(
     }
     let valid_until = vac
         .valid_until()
-        .map(std::time::SystemTime::from)
         .ok_or_else(|| malformed("no validUntil — a role grant is bounded".into()))?;
-    let valid_from = std::time::SystemTime::from(vac.valid_from());
+    let valid_from = vac.valid_from();
     // An instant past what the platform holds is outside the window.
     if expect
         .now
@@ -404,8 +403,8 @@ mod tests {
             subject.to_string(),
             community_did.to_string(),
             vec![crate::protocols::vetting::role_action(role)],
-            valid_from.into(),
-            valid_until.into(),
+            valid_from,
+            valid_until,
         )
         .unwrap()
         .with_max_attenuation(0)
@@ -714,8 +713,8 @@ mod tests {
             did(vetter),
             did(community),
             vec!["role:vetter".into()],
-            (now - std::time::Duration::from_secs(86_400)).into(),
-            (now + std::time::Duration::from_secs(86_400 * 30)).into(),
+            now - std::time::Duration::from_secs(86_400),
+            now + std::time::Duration::from_secs(86_400 * 30),
         )
         .unwrap();
         vac.sign(community, None).await.unwrap();
@@ -751,8 +750,8 @@ mod tests {
                 scope,
                 did(&vetter),
                 "vetter",
-                (now - std::time::Duration::from_secs(86_400)).into(),
-                (now + std::time::Duration::from_secs(86_400 * 30)).into(),
+                now - std::time::Duration::from_secs(86_400),
+                now + std::time::Duration::from_secs(86_400 * 30),
             )
             .unwrap();
             vac.sign(&community, None).await.unwrap();
@@ -793,8 +792,8 @@ mod tests {
                 "did:key:z".into(),
                 scope.into(),
                 actions.iter().map(|a| a.to_string()).collect(),
-                now.into(),
-                (now + std::time::Duration::from_secs(86_400)).into(),
+                now,
+                now + std::time::Duration::from_secs(86_400),
             )
             .unwrap();
             crate::vetting::tests_support_json(&vac)

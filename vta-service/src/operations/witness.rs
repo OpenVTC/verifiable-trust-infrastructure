@@ -545,6 +545,7 @@ fn check_role(
             }
         }
     }
+    let now = std::time::SystemTime::from(now);
     let valid = dtg.valid_from() <= now && dtg.valid_until().is_none_or(|until| now < until);
     if !valid {
         return Err(mismatch("is outside its validity period".into()));
@@ -885,6 +886,7 @@ async fn reread(
     }
     let dtg = dtg_credentials::DTGCredential::try_from(held.body.clone())
         .map_err(|e| WitnessError::CredentialMismatch(format!("credential `{}`: {e}", bound.id)))?;
+    let now = std::time::SystemTime::from(now);
     if !(dtg.valid_from() <= now && dtg.valid_until().is_none_or(|until| now < until)) {
         return Err(WitnessError::CredentialMismatch(format!(
             "credential `{}` has left its validity period",

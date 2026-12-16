@@ -531,8 +531,8 @@ mod tests {
             subject.into(),
             room.did.clone(),
             actions.iter().map(|a| a.to_string()).collect(),
-            now - chrono::Duration::days(1),
-            now + chrono::Duration::days(1),
+            (now - chrono::Duration::days(1)).into(),
+            (now + chrono::Duration::days(1)).into(),
         )
         .unwrap()
         .with_id(format!("urn:example:{subject}"));

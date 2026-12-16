@@ -287,8 +287,8 @@ impl Held {
     fn new(id: String, parsed: &DTGCredential, credential: Value) -> Self {
         Self {
             id,
-            valid_from: parsed.valid_from(),
-            valid_until: parsed.valid_until(),
+            valid_from: chrono::DateTime::<Utc>::from(parsed.valid_from()),
+            valid_until: parsed.valid_until().map(chrono::DateTime::<Utc>::from),
             credential,
         }
     }
@@ -491,8 +491,8 @@ pub async fn present_as_until(
             dtg_credentials::IssuerScope::Directed,
             agent_did.to_string(),
             vec![action.to_string()],
-            now,
-            expires,
+            std::time::SystemTime::from(now),
+            std::time::SystemTime::from(expires),
             None,
         )
         .map_err(|e| {
@@ -751,8 +751,8 @@ mod tests {
             member_did.clone(),
             room.did.clone(),
             vec!["read".into(), "write".into()],
-            now - Span::minutes(1),
-            now + Span::days(30),
+            (now - Span::minutes(1)).into(),
+            (now + Span::days(30)).into(),
         )
         .expect("the room's grant to the member")
         .with_id("urn:uuid:vac-member");
@@ -762,8 +762,8 @@ mod tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             member_did.clone(),
-            now - Span::minutes(1),
-            Some(now + Span::days(30)),
+            (now - Span::minutes(1)).into(),
+            Some((now + Span::days(30)).into()),
             false,
         );
         vmc.sign(&room.secret, None).await.expect("sign the VMC");
@@ -843,8 +843,8 @@ mod tests {
             member_did.clone(),
             room.did.clone(),
             vec!["read".into()],
-            now - Span::minutes(1),
-            now + Span::days(30),
+            (now - Span::minutes(1)).into(),
+            (now + Span::days(30)).into(),
         )
         .expect("the room's grant")
         .with_id("urn:uuid:vac-member-2");
@@ -854,8 +854,8 @@ mod tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             member_did.clone(),
-            now - Span::minutes(1),
-            Some(now + Span::days(30)),
+            (now - Span::minutes(1)).into(),
+            Some((now + Span::days(30)).into()),
             false,
         );
         vmc.sign(&room.secret, None).await.expect("sign the VMC");
@@ -1029,8 +1029,8 @@ mod tests {
             subject.to_string(),
             room.did.clone(),
             actions.iter().map(|a| a.to_string()).collect(),
-            now,
-            now + Span::days(30),
+            now.into(),
+            (now + Span::days(30)).into(),
         )
         .expect("the room's grant")
         .with_id(format!("urn:uuid:vac-{tag}"));
@@ -1039,8 +1039,8 @@ mod tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
-            now,
-            Some(now + Span::days(30)),
+            now.into(),
+            Some((now + Span::days(30)).into()),
             false,
         );
         vmc.sign(&room.secret, None).await.expect("sign the VMC");
@@ -1309,8 +1309,8 @@ mod tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             Party::new().did,
-            now - Span::minutes(1),
-            Some(now + Span::days(30)),
+            (now - Span::minutes(1)).into(),
+            Some((now + Span::days(30)).into()),
             false,
         );
         other.sign(&room.secret, None).await.unwrap();

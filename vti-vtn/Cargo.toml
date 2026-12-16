@@ -26,9 +26,6 @@ affinidi-data-integrity = { workspace = true }
 affinidi-secrets-resolver = { workspace = true }
 dtg-credentials = { workspace = true }
 base64 = { workspace = true }
-# Only at the `dtg-credentials` boundary (`crate::time`): its constructors and
-# accessors take and return chrono's `DateTime<Utc>`. Nothing public names it.
-chrono = { workspace = true }
 affinidi-time = { workspace = true }
 flate2 = { workspace = true }
 multibase = { workspace = true }

@@ -358,8 +358,5 @@ fn issuer_of(vc: &Value) -> Option<&str> {
 }
 
 fn in_window(vc: &DTGCredential, now: SystemTime) -> bool {
-    crate::time::from_dtg(vc.valid_from()) <= now
-        && vc
-            .valid_until()
-            .is_none_or(|until| now < crate::time::from_dtg(until))
+    vc.valid_from() <= now && vc.valid_until().is_none_or(|until| now < until)
 }

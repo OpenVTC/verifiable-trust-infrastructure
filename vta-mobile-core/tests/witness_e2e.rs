@@ -210,7 +210,7 @@ impl World {
             self.relationship.clone(),
             IssuerScope::Pairwise,
             self.counterparty.clone(),
-            (affinidi_time::now() - std::time::Duration::from_secs(5 * 60)).into(),
+            affinidi_time::now() - std::time::Duration::from_secs(5 * 60),
             None,
         )
         .with_id(urn());
@@ -246,7 +246,7 @@ impl World {
             community.did.clone(),
             dtg_credentials::IssuerScope::Public,
             self.relationship.clone(),
-            (affinidi_time::now() - std::time::Duration::from_secs(86_400)).into(),
+            affinidi_time::now() - std::time::Duration::from_secs(86_400),
             None,
             false,
         )

@@ -105,13 +105,13 @@ pub async fn verify(
 
     let now = Utc::now();
     let common = credential.credential();
-    if common.valid_from > now {
+    if common.valid_from() > std::time::SystemTime::from(now) {
         return Err(AppError::Validation(
             "the invitation is not valid yet".into(),
         ));
     }
-    if let Some(until) = common.valid_until
-        && until < now
+    if let Some(until) = common.valid_until()
+        && until < std::time::SystemTime::from(now)
     {
         return Err(AppError::Validation("the invitation has expired".into()));
     }
@@ -332,8 +332,8 @@ mod tests {
             issuer.to_string(),
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
-            from,
-            until,
+            from.into(),
+            until.map(Into::into),
         )
         .with_id(id);
         vic.sign(signer, None).await.expect("sign the invitation");

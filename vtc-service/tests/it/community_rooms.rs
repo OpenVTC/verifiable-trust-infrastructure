@@ -179,8 +179,8 @@ impl FakeVta {
                 room.did.clone(),
                 dtg_credentials::IssuerScope::Public,
                 subject.to_string(),
-                from,
-                Some(until),
+                from.into(),
+                Some(until.into()),
                 false,
             ),
             "authority" => DTGCredential::new_vac(
@@ -194,16 +194,16 @@ impl FakeVta {
                     .iter()
                     .map(|a| a.as_str().unwrap().to_string())
                     .collect(),
-                from,
-                until,
+                from.into(),
+                until.into(),
             )
             .expect("a VAC"),
             _ => DTGCredential::new_vic(
                 room.did.clone(),
                 IssuerScope::Public,
                 subject.to_string(),
-                from,
-                Some(until),
+                from.into(),
+                Some(until.into()),
             ),
         };
         c.sign(&room.secret, None).await.expect("sign");
