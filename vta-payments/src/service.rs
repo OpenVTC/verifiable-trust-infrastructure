@@ -44,7 +44,7 @@ use crate::model::{
 };
 use crate::money::Currency;
 use crate::rail::{EnrolOutcome, EnrolRequest, Rail, RailError};
-use crate::store::{InstrumentRecord, OwnerMark, PaymentStores, Retention, StoreError};
+use crate::store::{FreezeMark, InstrumentRecord, OwnerMark, PaymentStores, Retention, StoreError};
 
 /// The most steps one `payments/pay` takes before it answers.
 const MAX_STEPS: usize = 16;
@@ -449,6 +449,18 @@ fn instrument_to_wire(instrument: &Instrument) -> Value {
     }
     if let Some(last_four) = &instrument.last_four {
         wire["lastFour"] = json!(last_four.as_str());
+    }
+    wire
+}
+
+/// An instrument as `reader` is shown it: the freeze that stands on it is
+/// its owner's to see, and nobody else's.
+fn record_to_wire(record: &InstrumentRecord, reader: &str) -> Value {
+    let mut wire = instrument_to_wire(&record.instrument);
+    if let Some(freeze) = &record.freeze
+        && record.instrument.owner == reader
+    {
+        wire["freeze"] = json!(freeze);
     }
     wire
 }
@@ -946,6 +958,7 @@ impl Payments {
             policy: policy_from_wire(&payload["policy"])?,
             approval: approval_from_wire(&payload)?,
             retention: Retention::default(),
+            freeze: None,
             pending_rail: Some(rail_id.clone()),
             scope_since: now,
         };
@@ -964,7 +977,7 @@ impl Payments {
         // answers and a VTA that then stops still agree there is one.
         self.stores.put_instrument(&record).await?;
         let owner_action = self.settle_enrolment(caller, &mut record).await?;
-        let mut response = json!({ "instrument": instrument_to_wire(&record.instrument) });
+        let mut response = json!({ "instrument": record_to_wire(&record, caller.did) });
         if let Some(url) = owner_action.filter(|url| url.starts_with("https://")) {
             response["ownerActionUrl"] = json!(url);
         }
@@ -990,7 +1003,7 @@ impl Payments {
             .filter(|record| Self::sees(caller, &record.instrument, context))
             .filter(|record| context.is_none_or(|context| record.instrument.scope.covers(context)))
             .take(256)
-            .map(|record| instrument_to_wire(&record.instrument))
+            .map(|record| record_to_wire(record, caller.did))
             .collect();
         to_wire(json!({ "instruments": instruments }))
     }
@@ -1013,7 +1026,7 @@ impl Payments {
             self.settle_enrolment(caller, &mut record).await?;
         }
         to_wire(json!({
-            "instrument": instrument_to_wire(&record.instrument),
+            "instrument": record_to_wire(&record, caller.did),
             "policy": policy_to_wire(&record.policy),
             "approval": approval_to_wire(&record.approval),
         }))
@@ -1038,7 +1051,7 @@ impl Payments {
             // Not the owner's to change this way: frozen, pending or removed.
             return Err(self.refused(caller, action, id).await);
         }
-        Ok(json!({ "instrument": instrument_to_wire(&record.instrument) }))
+        Ok(json!({ "instrument": record_to_wire(&record, caller.did) }))
     }
 
     /// `payments/freeze`: the stop button for a party that is not the owner.
@@ -1046,11 +1059,13 @@ impl Payments {
     /// The one change to an instrument that does not go through `owned`:
     /// whoever may see it, as an administrator (`PaymentInstrumentManage`) or
     /// as an agent that may use it (`PaymentRequest`), may stop it. It can
-    /// only stop spending, and only the owner undoes it.
+    /// only stop spending, and only the owner undoes it. The freeze is kept
+    /// apart from the owner's suspension (`InstrumentRecord::freeze`).
     pub async fn freeze(
         &self,
         caller: &Caller<'_>,
         payload: &wire::freeze::v0_1::Payload,
+        now: DateTime<Utc>,
     ) -> Result<wire::freeze::v0_1::Response, ServiceError> {
         let payload = from_wire(payload)?;
         if guard::check_json(&payload).is_err() {
@@ -1063,26 +1078,37 @@ impl Payments {
         if !(caller.capabilities.instrument_manage || caller.capabilities.request) {
             return Err(self.refused(caller, action, id).await);
         }
-        match record.instrument.status {
-            InstrumentStatus::Active => {
-                let reason = payload
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .map(|reason| bounded(reason, 200));
-                self.audit(caller, action, id, "success", json!({"reason": reason}))
-                    .await?;
-                record.instrument.status = InstrumentStatus::Frozen;
-                self.stores.put_instrument(&record).await?;
+        let stopped = match record.instrument.status {
+            InstrumentStatus::Active => Some(InstrumentStatus::Frozen),
+            // The owner's suspension stays; the freeze is recorded beside it
+            // and holds once the owner resumes.
+            InstrumentStatus::Suspended if record.freeze.is_none() => {
+                Some(InstrumentStatus::Suspended)
             }
-            // Already stopped: a freeze never replaces the owner's suspension.
-            InstrumentStatus::Frozen | InstrumentStatus::Suspended => {}
+            // A freeze already stands: the first one's record is kept.
+            InstrumentStatus::Frozen | InstrumentStatus::Suspended => None,
             _ => return Err(self.refused(caller, action, id).await),
+        };
+        if let Some(status) = stopped {
+            let reason = payload
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(|reason| bounded(reason, 200));
+            self.audit(caller, action, id, "success", json!({"reason": reason}))
+                .await?;
+            record.instrument.status = status;
+            record.freeze = Some(FreezeMark {
+                by: caller.did.to_owned(),
+                at: now,
+                reason,
+            });
+            self.stores.put_instrument(&record).await?;
         }
-        to_wire(json!({ "instrument": instrument_to_wire(&record.instrument) }))
+        to_wire(json!({ "instrument": record_to_wire(&record, caller.did) }))
     }
 
-    /// `payments/unfreeze`: the owner, and nobody else, puts a frozen
-    /// instrument back into use.
+    /// `payments/unfreeze`: the owner, and nobody else, lifts a freeze. A
+    /// suspended instrument that was frozen while suspended stays suspended.
     pub async fn unfreeze(
         &self,
         caller: &Caller<'_>,
@@ -1090,16 +1116,26 @@ impl Payments {
     ) -> Result<wire::unfreeze::v0_1::Response, ServiceError> {
         let payload = from_wire(payload)?;
         let id = text(&payload, "instrumentId")?;
-        let response = self
-            .set_status(
-                caller,
-                id,
-                actions::INSTRUMENT_UNFREEZE,
-                InstrumentStatus::Frozen,
-                InstrumentStatus::Active,
-            )
+        let action = actions::INSTRUMENT_UNFREEZE;
+        let mut record = self
+            .owned(caller, id, caller.capabilities.instrument_manage, action)
             .await?;
-        to_wire(response)
+        let lifted = match record.instrument.status {
+            InstrumentStatus::Frozen => Some(InstrumentStatus::Active),
+            InstrumentStatus::Suspended if record.freeze.is_some() => {
+                Some(InstrumentStatus::Suspended)
+            }
+            InstrumentStatus::Active => None,
+            // Suspended and never frozen, pending or removed.
+            _ => return Err(self.refused(caller, action, id).await),
+        };
+        if let Some(status) = lifted {
+            self.audit(caller, action, id, "success", json!({})).await?;
+            record.instrument.status = status;
+            record.freeze = None;
+            self.stores.put_instrument(&record).await?;
+        }
+        to_wire(json!({ "instrument": record_to_wire(&record, caller.did) }))
     }
 
     /// `payments/instruments/suspend`.
@@ -1122,7 +1158,8 @@ impl Payments {
         to_wire(response)
     }
 
-    /// `payments/instruments/resume`.
+    /// `payments/instruments/resume`. The owner lifts their own suspension
+    /// and nothing else: a freeze recorded while suspended then holds.
     pub async fn resume(
         &self,
         caller: &Caller<'_>,
@@ -1130,16 +1167,27 @@ impl Payments {
     ) -> Result<wire::instruments::resume::v0_1::Response, ServiceError> {
         let payload = from_wire(payload)?;
         let id = text(&payload, "instrumentId")?;
-        let response = self
-            .set_status(
-                caller,
-                id,
-                actions::INSTRUMENT_RESUME,
-                InstrumentStatus::Suspended,
-                InstrumentStatus::Active,
-            )
+        let action = actions::INSTRUMENT_RESUME;
+        let mut record = self
+            .owned(caller, id, caller.capabilities.instrument_manage, action)
             .await?;
-        to_wire(response)
+        match record.instrument.status {
+            InstrumentStatus::Suspended => {
+                let frozen = record.freeze.is_some();
+                self.audit(caller, action, id, "success", json!({"frozen": frozen}))
+                    .await?;
+                record.instrument.status = if frozen {
+                    InstrumentStatus::Frozen
+                } else {
+                    InstrumentStatus::Active
+                };
+                self.stores.put_instrument(&record).await?;
+            }
+            InstrumentStatus::Active => {}
+            // Frozen, pending or removed: not the owner's to restart this way.
+            _ => return Err(self.refused(caller, action, id).await),
+        }
+        to_wire(json!({ "instrument": record_to_wire(&record, caller.did) }))
     }
 
     /// `payments/instruments/delete`.
@@ -1242,7 +1290,7 @@ impl Payments {
         // longer stands (its context was deleted and made again) is set
         // afresh: that is how its owner takes the new context.
         if scope == record.instrument.scope && self.stands(&record).await? {
-            return to_wire(json!({ "instrument": instrument_to_wire(&record.instrument) }));
+            return to_wire(json!({ "instrument": record_to_wire(&record, caller.did) }));
         }
         let before = record.instrument.scope.clone();
         record.instrument.scope = scope;
@@ -1259,7 +1307,7 @@ impl Payments {
         )
         .await?;
         self.stores.put_instrument(&record).await?;
-        to_wire(json!({ "instrument": instrument_to_wire(&record.instrument) }))
+        to_wire(json!({ "instrument": record_to_wire(&record, caller.did) }))
     }
 
     /// `payments/mandates/create`. A closed mandate is how an owner approves
@@ -1296,6 +1344,11 @@ impl Payments {
             ..
         } = &terms
         {
+            // Not while the instrument is stopped: the owner lifts the stop
+            // first, so an approval never outlives a freeze unnoticed.
+            if record.instrument.status != InstrumentStatus::Active {
+                return Err(ServiceError::Declared(codes::NOT_APPROVABLE));
+            }
             // The owner approves what the VTA fetched from the seller, never
             // an agent's description of it.
             let waiting = self.stores.payment(id, reference).await?;
@@ -1514,6 +1567,7 @@ impl Payments {
                     Wait::RailUnavailable => "railUnavailable",
                     Wait::SellerUnavailable => "sellerUnavailable",
                     Wait::SellerReview => "sellerReview",
+                    Wait::InstrumentStopped => "instrumentStopped",
                     _ => "outcomeUnknown",
                 });
             }

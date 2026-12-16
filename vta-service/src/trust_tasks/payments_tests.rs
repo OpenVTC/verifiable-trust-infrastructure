@@ -1167,3 +1167,30 @@ async fn a_rotated_owner_keeps_its_card() {
     let out = handle_instruments_suspend(&state, &claims(OWNER, Role::Admin), suspend).await;
     assert_eq!(code(&out), "permissionDenied", "{:#}", body(&out));
 }
+
+#[tokio::test]
+async fn the_owner_is_not_asked_again_about_a_payment_on_a_frozen_card() {
+    let (state, _dir, id, _request) = waiting_world().await;
+    let agent = claims(AGENT, Role::Application);
+    let freeze = doc(
+        uris::FREEZE,
+        json!({"instrumentId": id, "reason": "odd requests"}),
+    );
+    ok(&handle_freeze(&state, &agent, freeze).await);
+
+    let stopped = pay(&state, &id).await;
+    assert_eq!(stopped["next"], "tryLater", "{stopped:#}");
+    assert_eq!(stopped["wait"], "instrumentStopped");
+    assert_eq!(stopped["payment"]["state"], "awaitingApproval");
+    assert!(
+        consent_requests(&state).is_empty(),
+        "nothing is put to the owner while the card is stopped"
+    );
+
+    // The owner sees who froze it and why.
+    let owner = claims(&did_for_seed(OWNER_SEED).0, Role::Admin);
+    let get = doc(uris::INSTRUMENTS_GET, json!({"instrumentId": id}));
+    let seen = ok(&handle_instruments_get(&state, &owner, get).await);
+    assert_eq!(seen["instrument"]["freeze"]["by"], AGENT, "{seen:#}");
+    assert_eq!(seen["instrument"]["freeze"]["reason"], "odd requests");
+}

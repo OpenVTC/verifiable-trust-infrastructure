@@ -279,6 +279,10 @@
             "$ref": "#/$defs/RailId"
           },
           "description": "The rails the instrument is enrolled on."
+        },
+        "freeze": {
+          "$ref": "#/$defs/FreezeMark",
+          "description": "Present, to the owner only, while a freeze stands: on a `frozen` instrument, and on a `suspended` one that was frozen while suspended and will be `frozen` when resumed."
         }
       }
     },
@@ -730,6 +734,31 @@
         },
         "amount": {
           "$ref": "#/$defs/Money"
+        }
+      }
+    },
+    "FreezeMark": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "by",
+        "at"
+      ],
+      "description": "Who stopped an instrument with `payments/freeze`, when, and the reason they gave. Shown to the instrument's owner only.",
+      "properties": {
+        "by": {
+          "$ref": "#/$defs/Did",
+          "description": "The party that froze it."
+        },
+        "at": {
+          "$ref": "#/$defs/Instant",
+          "description": "When."
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "The reason given, if one was."
         }
       }
     }

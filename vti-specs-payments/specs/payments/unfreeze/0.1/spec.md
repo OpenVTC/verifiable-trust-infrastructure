@@ -130,9 +130,10 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 
 ## Rules
 
-1. A `frozen` instrument becomes `active`.
-2. An `active` instrument is left as it is. An instrument in any other state is refused with `permissionDenied`: a suspended one is resumed with `payments/instruments/resume`.
-3. Mandates and limits are as they were before the freeze.
+1. A `frozen` instrument becomes `active` and its `freeze` record is removed.
+2. A `suspended` instrument that was frozen while suspended stays `suspended` and its `freeze` record is removed, so resuming it makes it `active`.
+3. An `active` instrument is left as it is. An instrument in any other state is refused with `permissionDenied`: a suspended one with no freeze is resumed with `payments/instruments/resume`.
+4. Mandates and limits are as they were before the freeze.
 
 ## Errors
 

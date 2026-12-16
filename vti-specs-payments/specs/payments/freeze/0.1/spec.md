@@ -137,12 +137,15 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 ## Rules
 
 1. An `active` instrument becomes `frozen`. From then on no payment is authorised with it and no credential is issued for it.
-2. An instrument that is already stopped (`frozen` or `suspended`) is left as it is and answered as it stands: a freeze never starts spending and never replaces the owner's own suspension.
-3. A `pending` or `removed` instrument cannot be frozen; the request is refused with `permissionDenied`.
-4. A payment already sent to a seller is not undone. A payment waiting for its owner stays waiting and cannot be paid while the instrument is frozen.
-5. Mandates, limits and history are kept.
-6. The Wallet records who froze the instrument and the `reason`. `reason` is the issuer's own text: a consumer shows it as such and never acts on it.
-7. Only the owner can undo a freeze. Nobody who froze an instrument can unfreeze it unless they own it.
+2. A `suspended` instrument stays `suspended` and the freeze is recorded beside the owner's suspension: when the owner resumes it, it becomes `frozen`, not `active`. The two stops are separate, and the owner lifts each one.
+3. An instrument on which a freeze already stands is left as it is and answered as it stands; the first freeze's issuer, time and reason are kept.
+4. The Wallet records who froze the instrument, when and the reason, and shows them to the owner as the instrument's `freeze` member.
+5. A `pending` or `removed` instrument cannot be frozen; the request is refused with `permissionDenied`.
+6. A payment for which a credential has already been issued is not undone by a freeze; its owner stops it with `payments/credentials/revoke`. A payment whose budget is held and for which no credential has been issued ends unpaid and its hold is released the next time it is carried forward.
+7. A payment waiting for its owner stays waiting: `payments/pay` answers `tryLater` with `wait: instrumentStopped`, the owner is not asked again, and an approval given while the instrument is stopped is refused. The owner unfreezes first.
+8. Mandates, limits and history are kept.
+9. The Wallet records who froze the instrument and the `reason`. `reason` is the issuer's own text: a consumer shows it as such and never acts on it.
+10. Only the owner can undo a freeze. Nobody who froze an instrument can unfreeze it unless they own it.
 
 ## Errors
 

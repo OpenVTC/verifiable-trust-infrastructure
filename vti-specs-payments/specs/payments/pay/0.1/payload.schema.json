@@ -72,9 +72,10 @@
             "railUnavailable",
             "sellerUnavailable",
             "sellerReview",
-            "outcomeUnknown"
+            "outcomeUnknown",
+            "instrumentStopped"
           ],
-          "description": "Why to try later, when `next` is `tryLater`."
+          "description": "Why to try later, when `next` is `tryLater`. `instrumentStopped`: the payment waits for its owner and the instrument has been frozen or suspended since; nothing happens until the owner lifts the stop."
         },
         "delivery": {
           "type": "object",

@@ -156,7 +156,7 @@ handler!(
 handler!(handle_mandates_list, mandates::list, list_mandates);
 handler!(handle_scope_set, scope::set, set_scope, chrono::Utc::now());
 handler!(handle_receipts_get, receipts::get, receipt);
-handler!(handle_freeze, freeze, freeze);
+handler!(handle_freeze, freeze, freeze, chrono::Utc::now());
 handler!(handle_unfreeze, unfreeze, unfreeze);
 handler!(
     handle_transactions_annotate,
@@ -203,7 +203,9 @@ pub(super) async fn handle_pay(
     match state.payments.service.pay(&caller, &payload, now).await {
         Ok(response) => {
             let answer = serde_json::to_value(&response).unwrap_or(Value::Null);
-            if answer["payment"]["state"] == "awaitingApproval" {
+            // Asked only when the payment can go on once approved: one that
+            // waits on a stopped instrument answers `tryLater`.
+            if answer["next"] == "awaitingApproval" {
                 approval::ask_owner(state, &answer["payment"], doc.thread_id.as_deref()).await;
             }
             success_response(&doc, response)

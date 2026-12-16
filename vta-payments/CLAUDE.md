@@ -70,8 +70,18 @@ Rules to keep:
   caller's DID is the instrument's owner. A capability alone is never enough,
   whatever the caller's role. The one exception is `freeze`, which whoever may
   see the instrument (an administrator or an agent that uses it) may call: it
-  only moves `Active` to `Frozen`, and `unfreeze` goes through `owned`. Never
-  add a second exception, and never one that can start spending.
+  only stops, and `unfreeze` goes through `owned`. Never add a second
+  exception, and never one that can start spending.
+- **A freeze and a suspension are two stops.** The freeze is
+  `InstrumentRecord::freeze`; the suspension is the status. `resume` lifts
+  only the suspension (a recorded freeze then makes the status `Frozen`) and
+  `unfreeze` only the freeze. Never let one clear the other, and show the
+  freeze record to the owner alone (`record_to_wire`).
+- **A stopped instrument issues nothing.** `decide` and `choose_rail` both
+  check `usable_in`: a held payment is let go, a waiting one answers
+  `Wait::InstrumentStopped` without ending, and a closed mandate is refused
+  while the instrument is not active. A new step that can mint must check
+  it too.
 - **An owner's note and flag are theirs alone.** `OwnerMark` is kept beside a
   payment (`mark:`), never in `PaymentRecord`, so the engine never reads or
   writes it. Never send one to a seller, a provider or an agent, never let it

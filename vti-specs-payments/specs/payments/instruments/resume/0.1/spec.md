@@ -133,7 +133,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 
 ## Rules
 
-1. Only an instrument that is `suspended` is resumed. One that is `frozen`, `pending` or `removed` is refused with `permissionDenied`: the owner did not stop it, so the owner cannot restart it this way.
+1. Only an instrument that is `suspended` is resumed. It becomes `active`, unless it was frozen with `payments/freeze` while suspended: then it becomes `frozen`, and its owner lifts that with `payments/unfreeze`. One that is `frozen`, `pending` or `removed` is refused with `permissionDenied`: the owner did not stop it, so the owner cannot restart it this way.
 
 ## Errors
 

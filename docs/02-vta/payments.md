@@ -177,6 +177,22 @@ The owner can also decide without a device prompt, with
   written to the audit trail. Nothing new is paid until the **owner** sends
   `payments/unfreeze`; nobody else can. A freeze only ever stops spending. It
   does mean an agent that misbehaves can block a card until its owner acts.
+  What a freeze does to payments under way:
+  - A payment the owner has not yet approved stays waiting. The agent is
+    told to try later (`wait: instrumentStopped`), the owner is not asked
+    again, and an approval sent while the card is stopped is refused: the
+    owner unfreezes first.
+  - A payment that was approved but has no payment token yet ends unpaid and
+    its budget is returned.
+  - A payment whose token was already issued is **not** stopped by the
+    freeze. Its owner stops it with `payments/credentials/revoke`.
+
+  A freeze and the owner's own pause (`suspend`) are separate. A card frozen
+  while paused stays paused, and becomes frozen, not active, when the owner
+  resumes it; `unfreeze` lifts the freeze only. The owner sees who froze the
+  card, when and why in the card's `freeze` member (`pnm payments cards
+  show`). Nobody else is shown it. The owner is not notified of a freeze
+  yet.
 - **A receipt** (`payments/receipts/get`): the seller's receipt for one
   payment, as the VTA kept it, for anyone who may see that payment. It is the
   seller's own text.

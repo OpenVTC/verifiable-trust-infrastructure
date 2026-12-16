@@ -1136,3 +1136,160 @@ async fn a_key_rotation_carries_an_owners_instruments_and_an_agents_mandates() {
         0
     );
 }
+
+fn by_card<T: DeserializeOwned>(id: &str) -> T {
+    wire(json!({"instrumentId": id}))
+}
+
+#[tokio::test]
+async fn a_freeze_and_the_owners_pause_are_lifted_separately() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    world
+        .payments
+        .suspend(&owner(), &by_card(&id))
+        .await
+        .unwrap();
+
+    // An agent freezes a card its owner has paused: it stays paused, and the
+    // freeze is recorded beside the pause.
+    let freeze = wire(json!({"instrumentId": id, "reason": "odd requests"}));
+    let frozen = json_of(
+        &world
+            .payments
+            .freeze(&agent(AGENT), &freeze, now())
+            .await
+            .unwrap(),
+    );
+    assert_eq!(frozen["instrument"]["status"], "suspended");
+    assert!(
+        frozen["instrument"]["freeze"].is_null(),
+        "the owner's to see: {frozen:#}"
+    );
+    let seen = json_of(
+        &world
+            .payments
+            .get_instrument(&owner(), &by_card(&id))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(seen["instrument"]["freeze"]["by"], AGENT, "{seen:#}");
+    assert_eq!(seen["instrument"]["freeze"]["reason"], "odd requests");
+
+    // Resuming lifts the pause only.
+    let resumed = json_of(
+        &world
+            .payments
+            .resume(&owner(), &by_card(&id))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(resumed["instrument"]["status"], "frozen");
+    let unfrozen = json_of(
+        &world
+            .payments
+            .unfreeze(&owner(), &by_card(&id))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(unfrozen["instrument"]["status"], "active");
+    assert!(unfrozen["instrument"]["freeze"].is_null());
+
+    // The other order: unfreezing a paused card lifts the freeze only.
+    world
+        .payments
+        .suspend(&owner(), &by_card(&id))
+        .await
+        .unwrap();
+    world
+        .payments
+        .freeze(&agent(AGENT), &freeze, now())
+        .await
+        .unwrap();
+    let still = json_of(
+        &world
+            .payments
+            .unfreeze(&owner(), &by_card(&id))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(still["instrument"]["status"], "suspended");
+    let resumed = json_of(
+        &world
+            .payments
+            .resume(&owner(), &by_card(&id))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(resumed["instrument"]["status"], "active");
+    // A paused card that was never frozen is not the owner's to "unfreeze".
+    world
+        .payments
+        .suspend(&owner(), &by_card(&id))
+        .await
+        .unwrap();
+    assert!(matches!(
+        world.payments.unfreeze(&owner(), &by_card(&id)).await,
+        Err(ServiceError::PermissionDenied)
+    ));
+}
+
+#[tokio::test]
+async fn a_payment_waiting_for_its_owner_waits_out_a_freeze() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    // No mandate: the payment is put to the owner.
+    let waiting = world.pay(&agent(AGENT), &id, "order-1").await;
+    assert_eq!(waiting["next"], "awaitingApproval", "{waiting:#}");
+    let freeze = wire(json!({"instrumentId": id}));
+    world
+        .payments
+        .freeze(&agent(AGENT), &freeze, now())
+        .await
+        .unwrap();
+
+    // Asked again, it neither ends nor asks the owner again.
+    let stopped = world.pay(&agent(AGENT), &id, "order-1").await;
+    assert_eq!(stopped["next"], "tryLater", "{stopped:#}");
+    assert_eq!(stopped["wait"], "instrumentStopped");
+    assert_eq!(stopped["payment"]["state"], "awaitingApproval");
+    // A new payment on the frozen card is refused outright.
+    let new = world.pay(&agent(AGENT), &id, "order-2").await;
+    assert_eq!(new["next"], "ended", "{new:#}");
+
+    // The owner cannot approve it while the card is stopped.
+    let approval = || {
+        wire(json!({
+            "instrumentId": id, "agent": AGENT,
+            "terms": {
+                "kind": "closed", "reference": "order-1",
+                "seller": waiting["payment"]["seller"]["id"],
+                "amount": waiting["payment"]["amount"],
+                "notAfter": "2026-12-17T12:00:00Z",
+            },
+        }))
+    };
+    assert_eq!(
+        declared(
+            world
+                .payments
+                .create_mandate(&owner(), &approval(), now())
+                .await
+        ),
+        codes::NOT_APPROVABLE
+    );
+    world
+        .payments
+        .unfreeze(&owner(), &by_card(&id))
+        .await
+        .unwrap();
+    world
+        .payments
+        .create_mandate(&owner(), &approval(), now())
+        .await
+        .unwrap();
+    assert_eq!(
+        world.pay(&agent(AGENT), &id, "order-1").await["next"],
+        "paid"
+    );
+}

@@ -2026,7 +2026,10 @@ When adding a flow, add it here and a line to the root index.
   `freeze` is the one change to an instrument that is not its owner's: whoever
   may see it and holds `PaymentInstrumentManage` or `PaymentRequest` may stop
   it, and only the owner unfreezes. Keep it that way round: a freeze may only
-  ever reduce what can be spent.
+  ever reduce what can be spent. `handle_pay` puts a payment to its owner
+  only when the answer's `next` is `awaitingApproval`, never on the payment's
+  state: one waiting on a stopped card answers `tryLater` and must not
+  prompt.
   `transactions/export` takes records out of the VTA: it needs
   `PaymentHistoryExport` (reading history is not enough) and writes its audit
   row before it answers.

@@ -185,7 +185,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 
 1. An open mandate's limits narrow the instrument's limits and MUST NOT widen them: a payment is checked against the lower of the two for every limit.
 2. A closed mandate MUST cover only a payment with exactly its `reference`, `seller` and `amount`. If the seller's terms change after it is given, the payment goes back to the owner.
-3. For a closed mandate, the Wallet MUST refuse with `payments:notApprovable` unless a payment with that reference is `awaitingApproval` on the instrument for the same seller and amount: an owner approves what the Wallet fetched from the seller, never an agent's description of it.
+3. For a closed mandate, the Wallet MUST refuse with `payments:notApprovable` unless a payment with that reference is `awaitingApproval` on the instrument for the same seller and amount: an owner approves what the Wallet fetched from the seller, never an agent's description of it. It MUST also refuse with `payments:notApprovable` while the instrument is `frozen` or `suspended`: the owner lifts the stop first.
 4. A mandate whose `notAfter` is not in the future MUST be refused as malformed.
 5. What a closed mandate shows the seller, if anything, MUST be limited to that one payment. An open mandate MUST NOT be shown to a seller.
 
@@ -194,7 +194,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 | Code | Meaning | Retryable |
 |---|---|---|
 | `payments:instrumentNotFound` | No instrument has this identifier, or the caller may not see it. The two are not told apart. | no |
-| `payments:notApprovable` | The payment is not waiting for approval, or the terms do not match what it is waiting for. | no |
+| `payments:notApprovable` | The payment is not waiting for approval, the terms do not match what it is waiting for, or the instrument is frozen or suspended. | no |
 
 The framework's standard codes apply as well: `permissionDenied`, and `malformedRequest` for a payload that does not match the schema.
 

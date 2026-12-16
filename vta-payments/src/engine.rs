@@ -27,7 +27,7 @@ use crate::guard;
 use crate::ledger::{HoldRequest, Ledger};
 use crate::limits::Policy;
 use crate::mandate::{Mandate, MandateTerms};
-use crate::model::{DeploymentMode, Instrument, PaymentReference, PaymentState};
+use crate::model::{DeploymentMode, Instrument, InstrumentStatus, PaymentReference, PaymentState};
 use crate::rail::{
     CredentialRef, MintOutcome, MintRequest, ProviderState, Rail, RailDescriptor, RailError,
     RevokeOutcome,
@@ -225,6 +225,9 @@ pub enum Wait {
     SellerReview,
     /// What happened is not yet known.
     OutcomeUnknown,
+    /// The payment waits for its owner and the instrument has been stopped
+    /// since. Nothing happens until the owner lifts the stop.
+    InstrumentStopped,
 }
 
 /// What one step came to.
@@ -369,6 +372,18 @@ async fn decide(
     if authority.instrument.id != record.instrument
         || !authority.instrument.usable_in(&record.context)
     {
+        // A payment already put to its owner waits out a stop: it is neither
+        // paid nor ended, and the owner is not asked again meanwhile.
+        if authority.instrument.id == record.instrument
+            && record.state == PaymentState::AwaitingApproval
+            && authority.instrument.scope.covers(&record.context)
+            && matches!(
+                authority.instrument.status,
+                InstrumentStatus::Frozen | InstrumentStatus::Suspended
+            )
+        {
+            return Step::TryLater(Wait::InstrumentStopped);
+        }
         return record.end(PaymentState::Denied, Denial::InstrumentNotUsable, now);
     }
     if record
@@ -458,6 +473,10 @@ async fn choose_rail(
         let _ = ledger.release(&record.reference);
         record.end(PaymentState::Released, denial, now)
     };
+    // Stopped since the budget was held: no credential is issued for it.
+    if !authority.instrument.usable_in(&record.context) {
+        return let_go(record, Denial::InstrumentNotUsable);
+    }
     let Some(mut quote) = record.quote.clone() else {
         return let_go(record, Denial::HoldLapsed);
     };

@@ -586,3 +586,21 @@ async fn two_payments_share_one_budget() {
     assert!(matches!(third.denial, Some(Denial::OverBudget { .. })));
     assert_eq!(world.day_used(), 2_500);
 }
+
+#[tokio::test]
+async fn a_held_payment_gets_no_credential_once_its_instrument_is_frozen() {
+    let mut world = World::new().with_open_mandate();
+    let mut record = world.record("order-1");
+    while record.state != PaymentState::Held {
+        world.step(&mut record).await;
+    }
+    assert_eq!(world.day_used(), 1_250);
+    world.instrument.status = crate::model::InstrumentStatus::Frozen;
+
+    assert_eq!(world.drive(&mut record).await, Step::Ended);
+    assert_eq!(record.state, PaymentState::Released);
+    assert_eq!(record.denial, Some(Denial::InstrumentNotUsable));
+    // Nothing was minted and the budget is back.
+    assert_eq!(world.rail.lookup(&record.reference).await.unwrap(), None);
+    assert_eq!(world.day_used(), 0);
+}

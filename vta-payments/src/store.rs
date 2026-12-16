@@ -61,6 +61,10 @@ pub struct InstrumentRecord {
     /// as long as the instrument is.
     #[serde(default)]
     pub retention: Retention,
+    /// The freeze that stands on it, kept apart from the owner's own
+    /// suspension so that lifting one never lifts the other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub freeze: Option<FreezeMark>,
     /// The rail an enrolment was started on and has not finished at. Present
     /// only while the instrument is pending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,6 +72,19 @@ pub struct InstrumentRecord {
     /// When the instrument was given its scope. A scope names a context as
     /// it existed then: one created later at the same path is not it.
     pub scope_since: DateTime<Utc>,
+}
+
+/// Who froze an instrument, when, and the reason they gave.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FreezeMark {
+    /// The party that froze it.
+    pub by: String,
+    /// When.
+    pub at: DateTime<Utc>,
+    /// The reason given, already bounded and checked for card data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// A ledger as read, with what a later [`PaymentStores::commit`] compares.
@@ -352,6 +369,7 @@ mod tests {
             policy: policy(),
             approval: Default::default(),
             retention: Default::default(),
+            freeze: None,
             pending_rail: None,
             scope_since: now(),
         }
