@@ -368,10 +368,8 @@ impl PersonaStore {
 
 /// An RFC 3339 time as a comparable instant. Unparseable sorts first, so a
 /// malformed row cannot hide the rest of the timeline behind it.
-fn timestamp(at: &str) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339(at)
-        .map(|t| t.with_timezone(&chrono::Utc))
-        .unwrap_or(chrono::DateTime::<chrono::Utc>::MIN_UTC)
+fn timestamp(at: &str) -> Option<std::time::SystemTime> {
+    crate::time_fmt::parse_rfc3339(at)
 }
 
 #[cfg(test)]
@@ -632,13 +630,19 @@ mod tests {
             persona_did: Some("did:key:z6MkA".into()),
             wear: false,
             label: None,
-            until: Some((chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339()),
+            until: Some(crate::time_fmt::rfc3339_offset(crate::time_fmt::shift(
+                std::time::SystemTime::now(),
+                -3600,
+            ))),
         };
         assert_eq!(
             s.compose_refusal(&r).await.unwrap(),
             Some(crate::ComposeRefusal::UntilNotFuture)
         );
-        r.until = Some((chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339());
+        r.until = Some(crate::time_fmt::rfc3339_offset(crate::time_fmt::shift(
+            std::time::SystemTime::now(),
+            2 * 86_400,
+        )));
         let c = s.compose(r).await.unwrap();
         let (_, usage) = s.face_usage(&c.profile_id, Some("conf")).await.unwrap();
         assert!(usage[0].until.is_some());

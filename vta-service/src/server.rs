@@ -2686,7 +2686,7 @@ fn run_storage_thread(
                         // retire each face that leaves worn nowhere. Reads already
                         // treat a lapsed binding as cleared; this makes it durable
                         // and does the retiring (persona/binding/set, `until`).
-                        match persona.expire_bindings(chrono::Utc::now()).await {
+                        match persona.expire_bindings(std::time::SystemTime::now()).await {
                             Ok(lapsed) if !lapsed.is_empty() => {
                                 for l in &lapsed {
                                     let detail = format!(

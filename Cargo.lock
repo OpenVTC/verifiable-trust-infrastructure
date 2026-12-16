@@ -12004,8 +12004,8 @@ dependencies = [
 name = "vta-persona"
 version = "0.66.0"
 dependencies = [
+ "affinidi-time",
  "async-trait",
- "chrono",
  "hmac 0.13.0",
  "serde",
  "serde_json",

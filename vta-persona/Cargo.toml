@@ -20,7 +20,7 @@ async-trait = { workspace = true }
 vti-common = { path = "../vti-common", version = "0.88", features = ["encryption"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 tracing = { workspace = true }
 tokio = { workspace = true }
 # Keyed hash for the correlation index. HMAC-SHA256 over a per-agent key, so
