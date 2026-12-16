@@ -1580,17 +1580,52 @@ impl VtaClient {
         }
     }
 
-    /// Provision this client's own allow-all mediator ACL over its live DIDComm
-    /// socket, awaiting the result. No-op on a REST or TSP-only client.
+    /// Provision this client's own allow-all mediator ACL over its live
+    /// session, awaiting the result. No-op on a REST client.
     ///
-    /// Call before an operation whose reply the mediator must *forward* back to
-    /// this DID — a freshly bootstrapped or rotated client is otherwise closed
-    /// for forwarded delivery and the reply is dropped. Reuses the connection
+    /// Call before an operation whose reply the mediator must deliver back to
+    /// this DID — a freshly bootstrapped or rotated client's account may be
+    /// closed to it and the reply is dropped. Reuses the connection
     /// already open here rather than building a second one for the same DID.
     #[cfg(feature = "session")]
     pub async fn provision_client_acl(&self, client_name: &str) {
-        if let Transport::DIDComm { session, .. } = &self.transport {
-            session.provision_client_acl(client_name).await;
+        match &self.transport {
+            Transport::DIDComm { session, .. } => {
+                session.provision_client_acl(client_name).await;
+            }
+            #[cfg(feature = "tsp")]
+            // Still best-effort, but said aloud: the next call that waits for
+            // a reply would otherwise time out with nothing explaining it.
+            Transport::Tsp {
+                session,
+                mediator_did,
+                ..
+            } => {
+                if let Err(e) = self.open_tsp_inbox().await {
+                    tracing::warn!(
+                        client = client_name,
+                        client_did = %session.client_did(),
+                        mediator = %mediator_did,
+                        error = %e,
+                        "could not open this DID's mediator inbox over TSP; replies to it may not be delivered"
+                    );
+                }
+            }
+            Transport::Rest { .. } => {}
+        }
+    }
+
+    /// Open this TSP client's own mediator account, reporting a request the
+    /// mediator did not take. `Ok` on any other transport.
+    #[cfg(feature = "tsp")]
+    pub(crate) async fn open_tsp_inbox(&self) -> Result<(), String> {
+        match &self.transport {
+            Transport::Tsp {
+                session,
+                mediator_did,
+                ..
+            } => session.open_inbox(mediator_did).await,
+            _ => Ok(()),
         }
     }
 

@@ -316,21 +316,7 @@ pub async fn set_client_acl_over_tsp(
     channel: &str,
     client_name: &str,
 ) {
-    let doc = match build_account_update_document(atm, client_did, mediator_did).await {
-        Ok(doc) => doc,
-        Err(e) => {
-            debug!(
-                channel,
-                client_did = %client_did,
-                error = %e,
-                client = client_name,
-                "could not build the account/update document for TSP (ACL unchanged)"
-            );
-            return;
-        }
-    };
-
-    match atm.tsp().send(profile, mediator_did, &doc).await {
+    match try_set_client_acl_over_tsp(atm, profile, client_did, mediator_did).await {
         // Note the wording: *sent*, not *configured*. See the module docs.
         Ok(()) => debug!(
             channel,
@@ -346,6 +332,40 @@ pub async fn set_client_acl_over_tsp(
             "could not send account/update over TSP (ACL unchanged)"
         ),
     }
+}
+
+/// [`set_client_acl_over_tsp`], returning the outcome instead of logging it,
+/// for a caller that must not go on with its account closed.
+///
+/// `Err` means the mediator did not take it: the request could not be built,
+/// the mediator refused it, or it did not answer the send in time. The send
+/// is an HTTP POST the mediator answers only after it has run the task, so
+/// every refusal of the task itself (proof, freshness, permission, a type it
+/// withholds) is the POST's status and lands here.
+///
+/// `Ok` is the mediator's 200, which one case does not make a confirmation:
+/// a mediator that does not know this task version at all files the message
+/// as mail for itself and answers 200 just the same.
+#[cfg(feature = "tsp")]
+pub async fn try_set_client_acl_over_tsp(
+    atm: &ATM,
+    profile: &Arc<ATMProfile>,
+    client_did: &str,
+    mediator_did: &str,
+) -> Result<(), AclSetupError> {
+    // Bound the send so a stuck mediator can't hang the caller.
+    const ACL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    let send = async {
+        let doc = build_account_update_document(atm, client_did, mediator_did)
+            .await
+            .map_err(|e| AclSetupError::Failed(e.to_string()))?;
+        // Kept on one line: the TSP binding census finds this send by its text.
+        let sent = atm.tsp().send(profile, mediator_did, &doc).await;
+        sent.map_err(|e| AclSetupError::Failed(e.to_string()))
+    };
+    tokio::time::timeout(ACL_TIMEOUT, send)
+        .await
+        .unwrap_or(Err(AclSetupError::TimedOut(ACL_TIMEOUT)))
 }
 
 /// The `messaging/account/update/0.1` request that opens `client_did`'s account,
