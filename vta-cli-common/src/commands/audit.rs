@@ -180,8 +180,8 @@ pub async fn cmd_list_audit_logs(
 /// timezone, falling back to the raw string if it does not parse —
 /// an audit row must still be readable when its timestamp is odd.
 fn format_recorded_at(recorded_at: &str) -> String {
-    match chrono::DateTime::parse_from_rfc3339(recorded_at) {
-        Ok(dt) => crate::duration::format_local_datetime(dt.with_timezone(&chrono::Utc)),
+    match affinidi_time::parse_rfc3339(recorded_at) {
+        Ok(at) => crate::duration::format_local_datetime(at),
         Err(_) => recorded_at.to_string(),
     }
 }
@@ -349,5 +349,21 @@ fn print_checkpoints(cp: &vta_sdk::protocols::audit_management::verify::Checkpoi
     }
     if let Some(detail) = &cp.detail {
         println!("    \x1b[{colour}m{detail}\x1b[0m");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_recorded_at;
+
+    /// chrono's `%Y-%m-%d %H:%M:%S %:z`, local (UTC here: no start-up offset
+    /// was read); a stamp that does not parse is shown as it came.
+    #[test]
+    fn recorded_at_keeps_chronos_layout() {
+        assert_eq!(
+            format_recorded_at("2026-07-01T09:15:00.123Z"),
+            "2026-07-01 09:15:00 +00:00"
+        );
+        assert_eq!(format_recorded_at("not a time"), "not a time");
     }
 }

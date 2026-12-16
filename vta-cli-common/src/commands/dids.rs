@@ -64,16 +64,9 @@ fn columns(show_names: bool) -> (Vec<&'static str>, Vec<Constraint>) {
 }
 
 fn created(v: &str, full: bool) -> String {
-    chrono::DateTime::parse_from_rfc3339(v)
-        .map(|t| {
-            t.with_timezone(&chrono::Local)
-                .format(if full {
-                    "%Y-%m-%d %H:%M:%S %:z"
-                } else {
-                    "%Y-%m-%d %H:%M"
-                })
-                .to_string()
-        })
+    use crate::time_fmt::{Layout, format_local};
+    affinidi_time::parse_rfc3339(v)
+        .map(|t| format_local(t, if full { Layout::Full } else { Layout::Minute }))
         .unwrap_or_else(|_| v.to_string())
 }
 
@@ -249,6 +242,22 @@ pub async fn cmd_dids_methods_list(client: &VtaClient) -> CmdResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Created` keeps chrono's layouts (`%Y-%m-%d %H:%M:%S %:z` in full,
+    /// `%Y-%m-%d %H:%M` in the table), in local time — UTC here, where no
+    /// start-up offset was read — and a value that is not RFC 3339 verbatim.
+    #[test]
+    fn created_keeps_chronos_layouts() {
+        assert_eq!(
+            created("2026-04-20T15:32:17.5+08:00", true),
+            "2026-04-20 07:32:17 +00:00"
+        );
+        assert_eq!(
+            created("2026-04-20T15:32:17+08:00", false),
+            "2026-04-20 07:32"
+        );
+        assert_eq!(created("last tuesday", true), "last tuesday");
+    }
 
     /// The header and the widths must describe the same columns. They are
     /// separate lists in ratatui, and a short widths list silently drops the

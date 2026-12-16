@@ -680,8 +680,8 @@ fn closing_checkpoint(shown: &Value, from_tombstone: bool) -> Result<Value, Stri
             shown["manifest"]["votingClosesAt"].as_str(),
         )
         && let (Ok(at), Ok(closes)) = (
-            chrono::DateTime::parse_from_rfc3339(at),
-            chrono::DateTime::parse_from_rfc3339(closes),
+            affinidi_time::parse_rfc3339(at),
+            affinidi_time::parse_rfc3339(closes),
         )
         && at < closes
     {

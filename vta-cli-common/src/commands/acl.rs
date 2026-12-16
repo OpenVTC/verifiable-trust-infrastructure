@@ -1078,7 +1078,7 @@ pub struct RoomsChange {
     pub scope: Option<RoomScope>,
     /// An end time for every room in a [`RoomScope::Only`] scope: at it, the
     /// entry's reach into those rooms ends.
-    pub until: Option<chrono::DateTime<chrono::Utc>>,
+    pub until: Option<std::time::SystemTime>,
     /// Replace the cap on each presentation leaf's lifetime, in seconds:
     /// `Some(None)` clears it.
     pub leaf_lifetime_secs: Option<Option<u64>>,
@@ -1086,17 +1086,18 @@ pub struct RoomsChange {
 
 /// Parse `--until`: an RFC 3339 instant, or a duration from now
 /// (`30m`, `7d`, as `--expires` takes).
-pub fn parse_until(s: &str) -> Result<chrono::DateTime<chrono::Utc>, Box<dyn std::error::Error>> {
-    if let Ok(t) = chrono::DateTime::parse_from_rfc3339(s.trim()) {
-        return Ok(t.with_timezone(&chrono::Utc));
+pub fn parse_until(s: &str) -> Result<std::time::SystemTime, Box<dyn std::error::Error>> {
+    if let Ok(t) = affinidi_time::parse_rfc3339(s.trim()) {
+        return Ok(t);
     }
     let secs = crate::duration::parse_duration_secs(s).map_err(|_| {
         format!("--until takes an RFC 3339 time (2026-12-14T00:00:00Z) or a duration (30m, 7d), found '{s}'")
     })?;
-    i64::try_from(secs)
-        .ok()
-        .and_then(chrono::TimeDelta::try_seconds)
-        .and_then(|d| chrono::Utc::now().checked_add_signed(d))
+    // Too far is past what the request can carry (RFC 3339 ends at 9999) or
+    // what this clock holds.
+    affinidi_time::now()
+        .checked_add(std::time::Duration::from_secs(secs))
+        .filter(|t| vta_sdk::tt_time::rfc3339_secs(*t).is_ok())
         .ok_or_else(|| format!("--until '{s}' is too far in the future").into())
 }
 
@@ -1119,10 +1120,7 @@ pub fn rooms_change_payload(
             ext.insert(ROOMS_EXT_MEMBER.to_string(), serde_json::Value::Null);
         }
         (Some(RoomScope::Only(rooms)), until) => {
-            let scope = rooms
-                .iter()
-                .map(|r| (r.clone(), until.map(std::time::SystemTime::from)))
-                .collect();
+            let scope = rooms.iter().map(|r| (r.clone(), until)).collect();
             if let Some(serde_json::Value::Object(m)) = rooms_into_ext(None, Some(&scope)) {
                 ext.extend(m);
             }
@@ -1169,12 +1167,7 @@ pub async fn cmd_acl_rooms(
         .await?;
     let until = change
         .until
-        .map(|t| {
-            format!(
-                " until {}",
-                t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            )
-        })
+        .map(|t| format!(" until {}", crate::time_fmt::display_rfc3339_secs(t)))
         .unwrap_or_default();
     match change.scope {
         None => {}
@@ -1209,8 +1202,7 @@ pub fn format_rooms(entry: &AclEntryResponse) -> Option<String> {
                     None => room.clone(),
                     Some(t) => format!(
                         "{room} (until {})",
-                        chrono::DateTime::<chrono::Utc>::from(*t)
-                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                        crate::time_fmt::display_rfc3339_secs(*t)
                     ),
                 })
                 .collect::<Vec<_>>()
@@ -1277,13 +1269,14 @@ mod rooms_tests {
         assert!(parse_until("99999999999999w").is_err());
         assert!(parse_until(&format!("{}s", u64::MAX)).is_err());
         let t = parse_until("30m").unwrap();
-        assert!((t - chrono::Utc::now()).num_minutes() >= 29);
+        let ahead = t.duration_since(affinidi_time::now()).unwrap();
+        assert!(ahead.as_secs() >= 29 * 60, "{ahead:?}");
         assert_eq!(
             parse_until("2026-12-14T00:00:00Z").unwrap(),
-            "2026-12-14T00:00:00Z"
-                .parse::<chrono::DateTime<chrono::Utc>>()
-                .unwrap()
+            affinidi_time::parse_rfc3339("2026-12-14T00:00:00Z").unwrap()
         );
+        // Past the year 9999 no request can carry it.
+        assert!(parse_until("999999999d").is_err());
     }
 
     #[test]
@@ -1297,7 +1290,7 @@ mod rooms_tests {
             serde_json::json!({ "subject": "did:key:zAgent",
                                 "ext": { "org.openvtc.rooms": ["did:key:zA"] } })
         );
-        let until = "2026-12-14T00:00:00Z".parse().unwrap();
+        let until = affinidi_time::parse_rfc3339("2026-12-14T00:00:00Z").unwrap();
         let ended = RoomsChange {
             scope: Some(RoomScope::Only(vec!["did:key:zA".into()])),
             until: Some(until),

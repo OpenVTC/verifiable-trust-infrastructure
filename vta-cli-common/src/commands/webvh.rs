@@ -54,10 +54,8 @@ pub async fn cmd_webvh_server_list(client: &VtaClient) -> Result<(), Box<dyn std
     if is_full_display() {
         print_full_list_title("WebVH Servers", resp.servers.len());
         for s in &resp.servers {
-            let created = chrono::DateTime::<chrono::Utc>::from(s.created_at)
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S %:z")
-                .to_string();
+            let created =
+                crate::time_fmt::format_local(s.created_at, crate::time_fmt::Layout::Full);
             let mut fields = vec![("ID", s.id.clone())];
             fields.extend(full_display_pairs(&book, &s.did));
             fields.push(("Created", created));
@@ -77,10 +75,8 @@ pub async fn cmd_webvh_server_list(client: &VtaClient) -> Result<(), Box<dyn std
         .servers
         .iter()
         .map(|s| {
-            let created = chrono::DateTime::<chrono::Utc>::from(s.created_at)
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M")
-                .to_string();
+            let created =
+                crate::time_fmt::format_local(s.created_at, crate::time_fmt::Layout::Minute);
 
             Row::new(vec![
                 Cell::from(s.id.clone()),

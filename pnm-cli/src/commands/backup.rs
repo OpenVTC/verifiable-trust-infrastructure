@@ -100,7 +100,10 @@ async fn cmd_backup_export_descriptor(
         serde_json::from_slice(&bytes)?;
 
     let path = output.unwrap_or_else(|| {
-        let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let ts = vta_cli_common::time_fmt::format_utc(
+            affinidi_time::now(),
+            vta_cli_common::time_fmt::Layout::Compact,
+        );
         let slug = secure_file::did_filename_slug(envelope.source_did.as_deref(), "vta");
         std::path::PathBuf::from(format!("vta-backup-{slug}-{ts}.vtabak"))
     });
@@ -198,7 +201,7 @@ async fn cmd_backup_import_descriptor(
     );
     println!(
         "  Created:     {}",
-        chrono::DateTime::<chrono::Utc>::from(envelope.created_at)
+        vta_cli_common::time_fmt::display_utc_chrono(envelope.created_at)
     );
     println!("  Version:     {}", envelope.source_version);
     println!("  Audit:       {}", envelope.includes_audit);

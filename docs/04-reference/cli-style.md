@@ -58,7 +58,10 @@ Rules:
 - Missing optional fields render as `(not set)` or `—` (U+2014 em-dash),
   not blank.
 - Timestamps in operator-local timezone with an ISO offset (use
-  `vta_cli_common::duration::format_local_datetime`).
+  `vta_cli_common::duration::format_local_datetime`, or
+  `vta_cli_common::time_fmt::format_local` for the shorter layouts). The
+  binary's `main` calls `vta_cli_common::time_fmt::init_local_offset()`
+  before it starts the tokio runtime; without it the times are UTC.
 - A `--rendered` or `--raw` flag may emit pretty-printed JSON instead —
   useful for scripting (`jq` pipelines) or showing a DID document
   inside a template record. The decision is per-command, not workspace-

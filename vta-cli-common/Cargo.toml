@@ -48,7 +48,11 @@ vti-rooms = { path = "../vti-rooms", version = "0.59", default-features = false,
   "files",
 ] }
 affinidi-crypto = { workspace = true }
-chrono = { workspace = true }
+# Instants are `SystemTime`; RFC 3339 through `affinidi-time`, and the local-time
+# layouts the CLIs print through `time` (`time_fmt`). `local-offset` reads the
+# operator's UTC offset once at start-up.
+affinidi-time = { workspace = true }
+time = { workspace = true, features = ["formatting", "macros", "local-offset"] }
 ed25519-dalek = { workspace = true }
 ratatui = { workspace = true }
 serde = { workspace = true }

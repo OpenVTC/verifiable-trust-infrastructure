@@ -11,7 +11,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Local, Utc};
+use crate::time_fmt::{Layout, format_local};
 
 /// Parse a duration string into seconds.
 ///
@@ -93,22 +93,26 @@ pub fn now_unix() -> u64 {
 /// Format a unix-epoch seconds value as a readable local-timezone string
 /// with an ISO-style offset, suitable for operator-facing output.
 ///
-/// Example: `2026-04-20 15:32:17 +08:00`.
+/// Example: `2026-04-20 15:32:17 +08:00`. A value past the year 9999 shows
+/// as the number it is.
 pub fn format_local_time(unix_secs: u64) -> String {
-    match DateTime::from_timestamp(unix_secs as i64, 0) {
-        Some(utc) => format_local_datetime(utc),
+    match i64::try_from(unix_secs)
+        .ok()
+        .and_then(affinidi_time::from_unix_seconds)
+        .filter(|t| affinidi_time::format_rfc3339_secs(*t).is_ok())
+    {
+        Some(instant) => format_local_datetime(instant),
         None => unix_secs.to_string(),
     }
 }
 
-/// Format a `DateTime<Utc>` (the protocol-level wire format) as a readable
-/// local-timezone string with an ISO-style offset.
+/// Format an instant as a readable local-timezone string with an ISO-style
+/// offset (the local offset `time_fmt::init_local_offset` read at start-up;
+/// UTC without it).
 ///
 /// Example: `2026-04-20 15:32:17 +08:00`.
-pub fn format_local_datetime(dt: DateTime<Utc>) -> String {
-    dt.with_timezone(&Local)
-        .format("%Y-%m-%d %H:%M:%S %:z")
-        .to_string()
+pub fn format_local_datetime(instant: SystemTime) -> String {
+    format_local(instant, Layout::Full)
 }
 
 /// Format a relative-time string showing how long until `unix_secs` from
@@ -242,5 +246,23 @@ mod tests {
         assert!(s.len() > 10, "unexpectedly short: {s}");
         // Should contain a colon from HH:MM:SS
         assert!(s.contains(':'));
+    }
+
+    /// Without a start-up offset the layout is chrono's `%Y-%m-%d %H:%M:%S %:z`
+    /// in UTC, to whole seconds.
+    #[test]
+    fn format_local_time_writes_chronos_layout() {
+        assert_eq!(
+            format_local_time(1_776_670_337),
+            "2026-04-20 07:32:17 +00:00"
+        );
+        assert_eq!(
+            format_local_datetime(
+                UNIX_EPOCH + std::time::Duration::new(1_776_670_337, 999_999_999)
+            ),
+            "2026-04-20 07:32:17 +00:00"
+        );
+        // Past what chrono held (and what RFC 3339 writes): the number itself.
+        assert_eq!(format_local_time(u64::MAX), u64::MAX.to_string());
     }
 }

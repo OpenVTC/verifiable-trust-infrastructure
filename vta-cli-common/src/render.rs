@@ -374,10 +374,10 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
             } => {
                 let (headline, hints) = rate_limit_message(
                     *limited_by,
-                    (*retry_after).map(chrono::DateTime::<chrono::Utc>::from),
+                    *retry_after,
                     limiter.as_deref(),
                     url.as_deref(),
-                    chrono::Utc::now(),
+                    affinidi_time::now(),
                     bin_name(),
                 );
                 eprintln!("{RED}\u{2717}{RESET} {headline}");
@@ -583,10 +583,10 @@ fn no_matching_protocol_message(
 /// `vta_sdk::rate_limit`, which holds every one of them once.
 fn rate_limit_message(
     limited_by: vta_sdk::rate_limit::RateLimitSource,
-    retry_after: Option<chrono::DateTime<chrono::Utc>>,
+    retry_after: Option<std::time::SystemTime>,
     limiter: Option<&str>,
     url: Option<&str>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
     bin: &str,
 ) -> (String, Vec<String>) {
     use vta_sdk::rate_limit::{self as rl, RateLimitSource};
@@ -602,9 +602,10 @@ fn rate_limit_message(
     hints.push(match retry_after {
         Some(at) => {
             // Round up: "wait 0s" for a 400 ms hint would invite an immediate,
-            // refused, retry.
-            let ms = (at - now).num_milliseconds().max(0);
-            let secs = (ms + 999) / 1000;
+            // refused, retry. A hint already past (or a clock ahead of the
+            // server's) is no wait.
+            let ms = at.duration_since(now).map_or(0, |d| d.as_millis());
+            let secs = ms.div_ceil(1000);
             format!("Wait {secs}s before retrying.")
         }
         None => "No wait was given; wait a few seconds before retrying.".to_string(),
@@ -866,17 +867,17 @@ mod rate_limit_render_tests {
     use super::rate_limit_message;
     use vta_sdk::rate_limit::RateLimitSource;
 
-    fn now() -> chrono::DateTime<chrono::Utc> {
-        chrono::DateTime::parse_from_rfc3339("2026-09-16T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc)
+    use std::time::{Duration, SystemTime};
+
+    fn now() -> SystemTime {
+        affinidi_time::parse_rfc3339("2026-09-16T12:00:00Z").unwrap()
     }
 
     #[test]
     fn a_vta_refusal_names_the_vta_the_wait_and_every_knob() {
         let (headline, hints) = rate_limit_message(
             RateLimitSource::Vta,
-            Some(now() + chrono::Duration::milliseconds(3_200)),
+            Some(now() + Duration::from_millis(3_200)),
             Some("auth"),
             Some("https://vta.example.com/auth/challenge"),
             now(),
@@ -906,7 +907,7 @@ mod rate_limit_render_tests {
     fn an_operation_budget_refusal_names_the_budget_not_the_per_ip_knobs() {
         let (headline, hints) = rate_limit_message(
             RateLimitSource::Vta,
-            Some(now() + chrono::Duration::seconds(1)),
+            Some(now() + Duration::from_secs(1)),
             Some("operations"),
             None,
             now(),
@@ -963,7 +964,7 @@ mod rate_limit_render_tests {
     fn a_mediator_refusal_names_the_mediator_limits_not_the_vta_config() {
         let (headline, hints) = rate_limit_message(
             RateLimitSource::Mediator,
-            Some(now() - chrono::Duration::seconds(5)),
+            Some(now() - Duration::from_secs(5)),
             None,
             None,
             now(),

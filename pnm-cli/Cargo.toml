@@ -37,7 +37,8 @@ vta-cli-common = { path = "../vta-cli-common", version = "0.85", features = [
   "agent-names",
 ] }
 affinidi-did-resolver-cache-sdk = { workspace = true }
-chrono = { workspace = true }
+# RFC 3339 over `SystemTime`.
+affinidi-time = { workspace = true }
 clap = { workspace = true, features = ["env"] }
 clap_complete = { workspace = true }
 dialoguer = { workspace = true }

@@ -381,8 +381,7 @@ pub(crate) async fn device_wait(
         .clamp(1, 300);
     let until = device["expiresAt"]
         .as_str()
-        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-        .map(|t| t.with_timezone(&chrono::Utc));
+        .and_then(|t| affinidi_time::parse_rfc3339(t).ok());
     if !is_json_output() {
         println!("On any device, open {BOLD}{uri}{RESET} and enter the code:");
         println!();
@@ -395,7 +394,7 @@ pub(crate) async fn device_wait(
         if let Some(t) = until {
             println!(
                 "{DIM}Waiting for you to sign in (until {} UTC)…{RESET}",
-                t.format("%H:%M")
+                crate::time_fmt::format_utc(t, crate::time_fmt::Layout::Clock)
             );
         }
     }
@@ -407,7 +406,10 @@ pub(crate) async fn device_wait(
             return Ok(shown);
         }
         // The VTA closes it at expiry; allow it a couple of polls past that.
-        if until.is_some_and(|t| chrono::Utc::now() > t + chrono::Duration::seconds(30)) {
+        if until.is_some_and(|t| {
+            t.checked_add(std::time::Duration::from_secs(30))
+                .is_some_and(|grace| affinidi_time::now() > grace)
+        }) {
             return Ok(shown);
         }
     }

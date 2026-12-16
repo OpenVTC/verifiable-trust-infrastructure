@@ -1386,8 +1386,16 @@ fn install_force_exit_handler() {
     });
 }
 
+fn main() {
+    // The operator's UTC offset, for the local times commands print, read while
+    // this is the only thread: the `time` crate will not read it once the
+    // runtime's worker threads exist.
+    vta_cli_common::time_fmt::init_local_offset();
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     // Pin rustls to the aws-lc-rs backend before any TLS object is built;
     // see `vta_sdk::crypto_init`. Without this, rustls 0.23 panics on
     // backend auto-detection when both backends are compiled in.
