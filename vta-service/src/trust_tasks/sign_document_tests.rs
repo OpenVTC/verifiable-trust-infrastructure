@@ -338,6 +338,57 @@ async fn sign_document_refuses_what_its_specification_declares() {
     );
 }
 
+/// A revoked key's `keys/sign` refusal is the declared
+/// `keys/sign:failedPrecondition` ("the named key exists but its `status` is
+/// not `active`", every version), never `malformedRequest` — the key-in-force
+/// refusal every signing door shares (VTI-KEY-125).
+#[tokio::test]
+async fn a_revoked_key_is_refused_keys_sign_as_failed_precondition() {
+    let f = Fixture::new().await;
+    async fn sign(f: &Fixture) -> TrustTaskOutcome {
+        let uri: TypeUri = "https://trusttasks.org/spec/keys/sign/0.1"
+            .parse()
+            .expect("task uri");
+        let doc = TrustTask::new(
+            format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            uri,
+            serde_json::json!({
+                "keyId": f.key_id,
+                "payload": "aGVsbG8",
+                "algorithm": "EdDSA",
+            }),
+        );
+        handle_sign(&f.state, &f.auth, doc).await
+    }
+    let signed = sign(&f).await;
+    assert!(
+        code(&signed).is_empty(),
+        "an active key signs: {}",
+        body(&signed)
+    );
+
+    let mut record: vta_sdk::keys::KeyRecord = f
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&f.key_id))
+        .await
+        .unwrap()
+        .unwrap();
+    record.status = vta_sdk::keys::KeyStatus::Revoked;
+    f.state
+        .keys_ks
+        .insert(crate::keys::store_key(&f.key_id), &record)
+        .await
+        .unwrap();
+    let refused = sign(&f).await;
+    assert_eq!(
+        code(&refused),
+        "keys/sign:failedPrecondition",
+        "{}",
+        body(&refused)
+    );
+}
+
 /// `sign` is not `sign-document`: a holder narrowed to the general oracle is
 /// refused, and one narrowed to `sign-document` alone signs.
 #[tokio::test]
