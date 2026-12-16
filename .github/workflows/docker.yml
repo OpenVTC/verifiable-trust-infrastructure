@@ -174,6 +174,75 @@ jobs:
           binary: ${{ matrix.binary }}
           expect-non-root: ${{ matrix.expect_non_root }}
 
+  nitro-docker-e2e:
+    # The Nitro image as built, booted in plain Docker: an LD_PRELOAD shim
+    # carries vsock and the NSM ioctl over TCP to an NSM emulator, a KMS fake
+    # that answers only an attested Recipient, and DynamoDB Local for the
+    # anti-rollback anchor. Checks first boot, an attested admin claim, a
+    # restart, and that a wrong PCR0 keeps the VTA down. No Nitro hardware, so
+    # PCR0 is a stand-in, not a measurement. See deploy/nitro/docker-e2e.
+    #
+    # Its own job rather than a step of `image`, so a failure here is not read
+    # as a broken image build. Same triggers as `image`.
+    name: Nitro image in Docker (attested KMS fake)
+    needs: release-pr
+    if: needs.release-pr.outputs.build != 'false'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    # On top of the enclave build: cold pnm and enclave-proxy builds, then a
+    # few minutes of booting.
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/add-swap
+
+      # The enclave, pnm and enclave-proxy build trees do not fit beside the
+      # preinstalled toolchains. Do NOT remove $AGENT_TOOLSDIRECTORY.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          df -h /
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ghcr (read the build cache)
+        continue-on-error: true
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: ./.github/actions/docker-image
+        with:
+          file: Dockerfile.nitro
+          tag: vta-nitro:ci
+          cache-ref: ghcr.io/openvtc/vti-buildcache:vta-nitro
+          binary: /usr/local/bin/vta-enclave
+          expect-non-root: "false"
+
+      - name: Boot it in Docker
+        env:
+          # Compose builds FROM the image just loaded into the daemon, which
+          # the daemon's own builder sees and the buildx container builder
+          # above does not.
+          BUILDX_BUILDER: default
+          LOG_DIR: ${{ runner.temp }}/nitro-docker-e2e
+        run: bash deploy/nitro/docker-e2e/run.sh
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nitro-docker-e2e-logs
+          path: ${{ runner.temp }}/nitro-docker-e2e
+          retention-days: 14
+
   image-main:
     name: Docker image (${{ matrix.name }})
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

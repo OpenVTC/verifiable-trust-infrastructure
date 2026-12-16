@@ -121,8 +121,16 @@ updates:
   # Rust image used to be `rust:${RUST_VERSION}-bookworm`, which this entry
   # cannot resolve; it is inline now. The Nitro image's apk pins are not
   # Dependabot's to move: see Dockerfile.nitro, Stage 3.
+  #
+  # deploy/nitro/docker-e2e (the CI harness that boots the Nitro image in
+  # plain Docker) pins its bases the same way. Its compose file's DynamoDB
+  # Local image and its fakes' requirements.txt are moved by hand.
   - package-ecosystem: docker
-    directory: /
+    directories:
+      - /
+      - /deploy/nitro/docker-e2e
+      - /deploy/nitro/docker-e2e/fakes
+      - /deploy/nitro/docker-e2e/pnm
     schedule:
       interval: monthly
     # A release is at its most dangerous in the days before anyone has looked

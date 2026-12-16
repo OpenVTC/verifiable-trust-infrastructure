@@ -1,0 +1,29 @@
+diff --git a/vta-sdk/src/attestation/verify.rs b/vta-sdk/src/attestation/verify.rs
+index 30e59d7cb..a5e4cbc97 100644
+--- a/vta-sdk/src/attestation/verify.rs
++++ b/vta-sdk/src/attestation/verify.rs
+@@ -56,10 +56,23 @@ pub enum TrustAnchor {
+     RootFingerprint([u8; 32]),
+ }
+ 
++/// TEST BUILD ONLY (docker-nitro harness patch): `NITRO_TEST_ROOT_SHA256`
++/// replaces the AWS root, so this binary accepts quotes from an emulator.
++fn test_root() -> Option<[u8; 32]> {
++    let hex = std::env::var("NITRO_TEST_ROOT_SHA256").ok()?;
++    let bytes: Vec<u8> = (0..hex.len())
++        .step_by(2)
++        .map(|i| u8::from_str_radix(hex.get(i..i + 2).unwrap_or("zz"), 16))
++        .collect::<Result<_, _>>()
++        .expect("NITRO_TEST_ROOT_SHA256 is not hex");
++    eprintln!("WARNING: test build, Nitro root overridden to {hex}");
++    Some(bytes.try_into().expect("NITRO_TEST_ROOT_SHA256 is not 32 bytes"))
++}
++
+ impl TrustAnchor {
+     fn fingerprint(&self) -> [u8; 32] {
+         match self {
+-            TrustAnchor::AwsProduction => AWS_NITRO_ROOT_G1_FINGERPRINT,
++            TrustAnchor::AwsProduction => test_root().unwrap_or(AWS_NITRO_ROOT_G1_FINGERPRINT),
+             TrustAnchor::RootFingerprint(fp) => *fp,
+         }
+     }

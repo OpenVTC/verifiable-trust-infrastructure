@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# The patched pnm, trusting the NSM emulator's current root (nsm.py mints one on each start).
+set -euo pipefail
+if [[ -f /pki/root.pem ]]; then
+  NITRO_TEST_ROOT_SHA256=$(openssl x509 -in /pki/root.pem -outform DER | sha256sum | cut -d' ' -f1)
+  export NITRO_TEST_ROOT_SHA256
+fi
+# The TLS front's CA (tls.py) beside the system roots.
+if [[ -f /pki/tls-ca.pem ]]; then
+  cat /etc/ssl/system-ca.crt /pki/tls-ca.pem >/etc/ssl/certs/ca-certificates.crt
+fi
+exec pnm-bin "$@"
