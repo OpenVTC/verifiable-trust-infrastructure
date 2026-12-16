@@ -515,7 +515,9 @@ mod tests {
                     verifier_did: "did:web:verifier.example",
                     purpose: "age check",
                     claims: vec!["age_over_18".into()],
-                    valid_until: Utc::now() + chrono::Duration::minutes(5),
+                    valid_until: std::time::SystemTime::from(
+                        Utc::now() + chrono::Duration::minutes(5),
+                    ),
                 },
                 &keys.signer,
             )

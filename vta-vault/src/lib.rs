@@ -62,6 +62,7 @@ pub mod query;
 pub mod receive;
 pub mod status;
 pub mod storage;
+mod time_fmt;
 
 pub use consent::{
     ConsentGrant, ConsentProcess, ConsentRecord, ConsentStatusEvent, ConsentStatusType, authorizes,

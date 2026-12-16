@@ -194,7 +194,7 @@ fn grant<'a>(
         verifier_did,
         purpose: "join the Acme community",
         claims,
-        valid_until,
+        valid_until: std::time::SystemTime::from(valid_until),
     }
 }
 
@@ -288,7 +288,7 @@ async fn present_discloses_only_consented_claims_with_kb_jwt_end_to_end() {
         verifier,
         now.timestamp() as u64,
         None,
-        now,
+        std::time::SystemTime::from(now),
     )
     .await
     .expect("present");
@@ -340,7 +340,7 @@ async fn present_refused_for_missing_withdrawn_and_expired_consent() {
         verifier,
         now.timestamp() as u64,
         None,
-        now,
+        std::time::SystemTime::from(now),
     )
     .await
     .expect_err("missing consent refused");
@@ -373,7 +373,7 @@ async fn present_refused_for_missing_withdrawn_and_expired_consent() {
         verifier,
         now.timestamp() as u64,
         None,
-        now,
+        std::time::SystemTime::from(now),
     )
     .await
     .expect_err("withdrawn consent refused");
@@ -402,7 +402,7 @@ async fn present_refused_for_missing_withdrawn_and_expired_consent() {
         verifier,
         now.timestamp() as u64,
         None,
-        now,
+        std::time::SystemTime::from(now),
     )
     .await
     .expect_err("expired consent refused");
@@ -475,7 +475,7 @@ async fn present_refused_for_revoked_or_temporally_invalid_credential() {
             verifier,
             now.timestamp() as u64,
             None,
-            now,
+            std::time::SystemTime::from(now),
         )
         .await
         .unwrap_err();

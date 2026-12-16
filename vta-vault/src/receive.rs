@@ -52,8 +52,8 @@ use affinidi_sd_jwt::SdJwt;
 use affinidi_sd_jwt::hasher::Sha256Hasher;
 use affinidi_sd_jwt::signer::JwtVerifier;
 use affinidi_sd_jwt::verifier::{VerificationOptions, verify};
-use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use vta_sdk::jws::{JwsKey, sd_jwt_issuer_method};
 use vta_sdk::trust_task_proof::{ProofPurpose, PurposeVmResolver, TrustTaskVmResolver};
 use vti_common::error::AppError;
@@ -156,7 +156,7 @@ pub type Provenance = Option<String>;
 /// `TrustTaskVmResolver` over the agent's DID cache reaches `did:web` /
 /// `did:webvh` issuers, `TrustTaskVmResolver::did_key_only()` reaches
 /// `did:key` alone. `source` is optional provenance. `now_unix` is the current time in Unix seconds, injected for
-/// testability (production callers pass `chrono::Utc::now().timestamp()`).
+/// testability (production callers pass `affinidi_time::unix_seconds(affinidi_time::now())`).
 ///
 /// On success the credential is stored under `id` and indexed by
 /// `{type, community_did, issuer_did, purpose, status}` so it is findable via
@@ -251,7 +251,7 @@ pub async fn receive_sd_jwt_vc(
         status,
         valid_from,
         valid_until,
-        received_at: chrono::Utc::now().to_rfc3339(),
+        received_at: crate::time_fmt::rfc3339_offset(SystemTime::now()),
         source,
         tags: std::collections::BTreeMap::new(),
         // Store the credential verbatim as the holder received it, so a later
@@ -339,7 +339,7 @@ pub async fn receive_di_vc(
     vc_json: &[u8],
     resolver: &(dyn PurposeVmResolver + '_),
     source: Provenance,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<StoredCredential, AppError> {
     if id.trim().is_empty() {
         return Err(AppError::Validation(
@@ -401,7 +401,7 @@ pub async fn receive_di_vc(
         status: CredentialStatus::Valid,
         valid_from,
         valid_until,
-        received_at: now.to_rfc3339(),
+        received_at: crate::time_fmt::rfc3339_offset(now),
         source,
         tags: std::collections::BTreeMap::new(),
         body: vc_json.to_vec(),
@@ -483,7 +483,7 @@ pub async fn receive_mdoc(
     issuer_pub: &[u8],
     device_key_id: &str,
     source: Provenance,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<StoredCredential, AppError> {
     if id.trim().is_empty() {
         return Err(AppError::Validation(
@@ -524,7 +524,7 @@ pub async fn receive_mdoc(
     }
 
     // 3. Temporal validity.
-    let now_odt = time::OffsetDateTime::from_unix_timestamp(now.timestamp())
+    let now_odt = time::OffsetDateTime::from_unix_timestamp(crate::time_fmt::unix_seconds(now))
         .map_err(|e| AppError::Internal(format!("clock conversion: {e}")))?;
     mso.validity_info
         .check(now_odt)
@@ -549,7 +549,7 @@ pub async fn receive_mdoc(
         status: CredentialStatus::Valid,
         valid_from: Some(mso.validity_info.valid_from.clone()),
         valid_until: Some(mso.validity_info.valid_until.clone()),
-        received_at: now.to_rfc3339(),
+        received_at: crate::time_fmt::rfc3339_offset(now),
         source,
         // The holder-binding key, recorded now because nothing else in the
         // stored envelope says which VTA key can speak for this credential.
@@ -611,14 +611,14 @@ pub async fn receive(
     body: &[u8],
     issuer: IssuerKey<'_>,
     source: Provenance,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<StoredCredential, AppError> {
     match format {
         CredentialFormat::SdJwtVc => {
             let compact = std::str::from_utf8(body).map_err(|e| {
                 AppError::Validation(format!("SD-JWT-VC body is not valid UTF-8: {e}"))
             })?;
-            let now_unix = now.timestamp().max(0) as u64;
+            let now_unix = crate::time_fmt::unix_seconds(now).max(0) as u64;
             match issuer {
                 IssuerKey::Resolver(resolver) => {
                     receive_sd_jwt_vc(vault, id, compact, resolver, source, now_unix).await
@@ -687,9 +687,9 @@ const MAX_FORMAT_TAG_CHARS: usize = 64;
 /// True iff `now` lies within a W3C VC 2.0 `validFrom`/`validUntil` window.
 /// Either bound may be absent; a malformed RFC-3339 bound is a hard error
 /// (default-deny — never store a credential whose window can't be evaluated).
-pub(super) fn di_temporal_valid(vc: &Value, now: DateTime<Utc>) -> Result<(), AppError> {
+pub(super) fn di_temporal_valid(vc: &Value, now: SystemTime) -> Result<(), AppError> {
     if let Some(from) = vc.get("validFrom").and_then(Value::as_str) {
-        let from = from.parse::<DateTime<Utc>>().map_err(|e| {
+        let from = crate::time_fmt::parse_rfc3339(from).map_err(|e| {
             AppError::Validation(format!("`validFrom` ({from}) is not RFC-3339: {e}"))
         })?;
         if now < from {
@@ -699,7 +699,7 @@ pub(super) fn di_temporal_valid(vc: &Value, now: DateTime<Utc>) -> Result<(), Ap
         }
     }
     if let Some(until) = vc.get("validUntil").and_then(Value::as_str) {
-        let until = until.parse::<DateTime<Utc>>().map_err(|e| {
+        let until = crate::time_fmt::parse_rfc3339(until).map_err(|e| {
             AppError::Validation(format!("`validUntil` ({until}) is not RFC-3339: {e}"))
         })?;
         if now >= until {
@@ -787,7 +787,9 @@ pub(super) fn infer_purpose(types: &[String]) -> Option<CredentialPurpose> {
 /// claim is absent or not a representable timestamp.
 fn unix_claim_to_rfc3339(claims: &Value, key: &str) -> Option<String> {
     let secs = claims.get(key).and_then(Value::as_i64)?;
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0).map(|dt| dt.to_rfc3339())
+    affinidi_time::from_unix_seconds(secs)
+        .filter(|t| affinidi_time::format_rfc3339(*t).is_ok())
+        .map(crate::time_fmt::rfc3339_offset)
 }
 
 #[cfg(test)]
@@ -1262,7 +1264,7 @@ mod tests {
             &body,
             &FixedKeys::of(&[&ed, &pq]),
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect("a hybrid proof set is received");
@@ -1278,7 +1280,7 @@ mod tests {
             &body,
             IssuerKey::Resolver(&FixedKeys::of(&[&ed, &pq])),
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect("dispatch a hybrid proof set");
@@ -1301,7 +1303,7 @@ mod tests {
             &serde_json::to_vec(&vc).unwrap(),
             &FixedKeys::of(&[&ed, &pq]),
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect_err("one bad proof refuses the set");
@@ -1329,7 +1331,7 @@ mod tests {
             &serde_json::to_vec(&vc).unwrap(),
             &FixedKeys::of(&[&ed, &stranger]),
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect_err("a key outside the issuer DID");
@@ -1347,7 +1349,7 @@ mod tests {
             &serde_json::to_vec(&vc).unwrap(),
             &FixedKeys::of(&[&stranger]),
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect_err("issuer spoofing");
@@ -1379,7 +1381,7 @@ mod tests {
                 &serde_json::to_vec(&vc).unwrap(),
                 &FixedKeys::of(&[&ed]),
                 None,
-                Utc::now(),
+                SystemTime::now(),
             )
             .await
             .is_err()
@@ -1420,7 +1422,7 @@ mod tests {
                 &serde_json::to_vec(&signed).unwrap(),
                 &FixedKeys::of(&[&ed]),
                 None,
-                Utc::now(),
+                SystemTime::now(),
             )
             .await;
             assert_eq!(r.is_ok(), accepted, "{suite}: {r:?}");
@@ -1445,7 +1447,7 @@ mod tests {
             &serde_json::to_vec(&vc).unwrap(),
             &FixedKeys::of(&[&pq]),
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect("an ML-DSA-44 proof verifies");
@@ -1459,7 +1461,7 @@ mod tests {
     async fn di_vc_verifies_and_stores() {
         let (_dir, _store, vault) = fresh_vault();
         let (vc, keys) = signed_di_vc(9, Some("2100-01-01T00:00:00Z")).await;
-        let cred = receive_di_vc(&vault, "c1", &vc, &keys, None, Utc::now())
+        let cred = receive_di_vc(&vault, "c1", &vc, &keys, None, SystemTime::now())
             .await
             .expect("receive DI VC");
         assert_eq!(cred.format, CredentialFormat::EddsaJcs2022);
@@ -1476,7 +1478,7 @@ mod tests {
         let mut v: Value = serde_json::from_slice(&vc).unwrap();
         v["credentialSubject"]["givenName"] = json!("Mallory"); // tamper after signing
         let tampered = serde_json::to_vec(&v).unwrap();
-        let err = receive_di_vc(&vault, "c1", &tampered, &keys, None, Utc::now())
+        let err = receive_di_vc(&vault, "c1", &tampered, &keys, None, SystemTime::now())
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Validation(_)), "{err:?}");
@@ -1487,7 +1489,7 @@ mod tests {
     async fn di_vc_expired_is_rejected() {
         let (_dir, _store, vault) = fresh_vault();
         let (vc, keys) = signed_di_vc(9, Some("2001-01-01T00:00:00Z")).await;
-        let err = receive_di_vc(&vault, "c1", &vc, &keys, None, Utc::now())
+        let err = receive_di_vc(&vault, "c1", &vc, &keys, None, SystemTime::now())
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Validation(_)), "{err:?}");
@@ -1509,7 +1511,7 @@ mod tests {
             b"{}",
             IssuerKey::None,
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .unwrap_err();
@@ -1538,7 +1540,7 @@ mod tests {
                 &vc,
                 IssuerKey::None,
                 None,
-                Utc::now()
+                SystemTime::now()
             )
             .await
             .is_err()
@@ -1551,7 +1553,7 @@ mod tests {
             &vc,
             IssuerKey::Resolver(&keys),
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect("dispatch DI");
@@ -1565,7 +1567,7 @@ mod tests {
                 &vc,
                 IssuerKey::None,
                 None,
-                Utc::now()
+                SystemTime::now()
             )
             .await
             .is_err()
@@ -1578,7 +1580,7 @@ mod tests {
             &vc,
             IssuerKey::None,
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .unwrap_err();
@@ -1596,7 +1598,7 @@ mod tests {
             &vc,
             IssuerKey::None,
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .unwrap_err();
@@ -1682,7 +1684,7 @@ mod tests {
             &issuer_pub,
             "key-device-1",
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect("a well-formed mdoc should store");
@@ -1712,7 +1714,7 @@ mod tests {
             &attacker,
             "key-device-1",
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .unwrap_err();
@@ -1737,7 +1739,7 @@ mod tests {
             &attacker,
             "key-device-1",
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await;
 
@@ -1753,7 +1755,7 @@ mod tests {
     async fn mdoc_receive_rejects_an_expired_credential() {
         let (_tmp, _store, vault) = fresh_vault();
         let (body, issuer_pub) = test_mdoc();
-        let long_after = "2040-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let long_after = crate::time_fmt::parse_rfc3339("2040-01-01T00:00:00Z").unwrap();
 
         let err = receive_mdoc(
             &vault,
@@ -1787,7 +1789,7 @@ mod tests {
             &issuer_pub,
             "key-device-42",
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect("stores");
@@ -1809,7 +1811,7 @@ mod tests {
             &[0u8; 65],
             "key-device-1",
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .unwrap_err();
@@ -1908,7 +1910,7 @@ mod tests {
             compact.as_bytes(),
             IssuerKey::Resolver(&resolver),
             None,
-            chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            affinidi_time::from_unix_seconds(1_800_000_000).unwrap(),
         )
         .await
         .expect("dispatch with a resolver");
@@ -1967,7 +1969,7 @@ mod tests {
             compact.as_bytes(),
             IssuerKey::None,
             None,
-            chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+            affinidi_time::from_unix_seconds(1_800_000_000).unwrap(),
         )
         .await
         .expect_err("did:web needs a resolver");

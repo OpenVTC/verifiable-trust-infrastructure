@@ -182,8 +182,15 @@ pub(super) async fn handle_receive(
                 }
             };
 
-            match receive::receive_di_vc(&state.vault_ks, &id, &body, &resolver, provenance, now)
-                .await
+            match receive::receive_di_vc(
+                &state.vault_ks,
+                &id,
+                &body,
+                &resolver,
+                provenance,
+                std::time::SystemTime::from(now),
+            )
+            .await
             {
                 Ok(s) => s,
                 Err(e) => return app_error_to_reject(&doc, e),
@@ -243,7 +250,7 @@ pub(super) async fn handle_receive(
 
             let issuer_pub = match state
                 .mdoc_trust
-                .resolve_issuer_key(&issued.issuer_auth, now)
+                .resolve_issuer_key(&issued.issuer_auth, std::time::SystemTime::from(now))
             {
                 Ok(k) => k,
                 Err(e) => return app_error_to_reject(&doc, e),
@@ -308,7 +315,7 @@ pub(super) async fn handle_receive(
                 &issuer_pub,
                 &device_key.key_id,
                 provenance,
-                now,
+                std::time::SystemTime::from(now),
             )
             .await
             {
