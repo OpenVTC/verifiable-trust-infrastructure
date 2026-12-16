@@ -4156,6 +4156,33 @@ pub(crate) enum WebvhCommands {
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
     },
+    /// Set a key-role identity's cryptographic posture
+    /// (`vta/dids/posture/set/1.0`, CONVENTIONS §21): `classical`, `hybrid`
+    /// or `pq`.
+    ///
+    /// The VTA mints the posture's keys, sets the DIDComm `accept` lists and
+    /// publishes them in one log entry, which also rotates the update key.
+    /// Moving down retires the post-quantum keys for good. The preview is
+    /// shown first; nothing is published until you confirm and approve.
+    PostureDid {
+        /// The DID (a level-2 key-role identity, did:webvh or did:scid).
+        #[arg(long)]
+        did: String,
+        /// The posture: classical, hybrid or pq.
+        #[arg(value_parser = ["classical", "hybrid", "pq"])]
+        posture: String,
+        /// Algorithm of a new attestation key: mldsa44 (default) or the
+        /// draft mldsa65 / mldsa87. An existing attestation key keeps its own.
+        #[arg(long, value_parser = ["mldsa44", "mldsa65", "mldsa87"])]
+        attestation_key_type: Option<String>,
+        /// Reason recorded in the audit trail.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Skip the "Publish?" confirmation prompt (the preview is still
+        /// shown).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+    },
     /// List or remove the ML-KEM-1024 key-agreement key of an existing DID, and
     /// advertise or withdraw the hybrid post-quantum DIDComm profile
     /// (`vta/webvh/dids/update/1.3`).
@@ -4656,6 +4683,33 @@ pub(crate) enum DidMgmtDidCommands {
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
     },
+    /// Set a key-role identity's cryptographic posture
+    /// (`vta/dids/posture/set/1.0`, CONVENTIONS §21): `classical`, `hybrid`
+    /// or `pq`.
+    ///
+    /// The VTA mints the posture's keys, sets the DIDComm `accept` lists and
+    /// publishes them in one log entry, which also rotates the update key.
+    /// Moving down retires the post-quantum keys for good. The preview is
+    /// shown first; nothing is published until you confirm and approve.
+    Posture {
+        /// The DID (a level-2 key-role identity, did:webvh or did:scid).
+        #[arg(long)]
+        did: String,
+        /// The posture: classical, hybrid or pq.
+        #[arg(value_parser = ["classical", "hybrid", "pq"])]
+        posture: String,
+        /// Algorithm of a new attestation key: mldsa44 (default) or the
+        /// draft mldsa65 / mldsa87. An existing attestation key keeps its own.
+        #[arg(long, value_parser = ["mldsa44", "mldsa65", "mldsa87"])]
+        attestation_key_type: Option<String>,
+        /// Reason recorded in the audit trail.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Skip the "Publish?" confirmation prompt (the preview is still
+        /// shown).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+    },
     /// List or remove the ML-KEM-1024 key-agreement key of an existing DID, and
     /// advertise or withdraw the hybrid post-quantum DIDComm profile
     /// (`vta/webvh/dids/update/1.3`).
@@ -4928,6 +4982,19 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     list,
                     remove,
                     label,
+                    no_confirm,
+                },
+                DidMgmtDidCommands::Posture {
+                    did,
+                    posture,
+                    attestation_key_type,
+                    reason,
+                    no_confirm,
+                } => WebvhCommands::PostureDid {
+                    did,
+                    posture,
+                    attestation_key_type,
+                    reason,
                     no_confirm,
                 },
                 DidMgmtDidCommands::MlKemKey {

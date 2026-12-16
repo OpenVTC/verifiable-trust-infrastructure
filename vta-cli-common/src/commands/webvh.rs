@@ -597,6 +597,132 @@ pub async fn cmd_webvh_did_xwing_key(
     Ok(())
 }
 
+/// Printed by `ml-kem-key`, which `dids posture` supersedes for a key-role
+/// identity: the posture sets the whole suite — keys, `accept` lists and the
+/// declaration — in one entry (CONVENTIONS §21).
+pub fn print_ml_kem_key_replacement(did: &str) {
+    eprintln!(
+        "{YELLOW}note:{RESET} for a key-role (level-2) identity, use `pnm did-mgmt dids posture \
+         --did {did} hybrid` (or `classical`): it sets the keys, the DIDComm accept lists and \
+         the posture in one entry. `ml-kem-key` still works for a single-key identity."
+    );
+}
+
+/// The longest `pnm` waits for an apply's approval before it stops asking.
+const POSTURE_APPROVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// `pnm did-mgmt dids posture`: preview a posture change
+/// (`vta/dids/posture/set/1.0`, `dryRun`), show it, then apply the plan the
+/// apply's own preview holds, resubmitting the same request while the VTA
+/// holds it for its approval and the caller's step-up.
+pub async fn cmd_did_posture(
+    client: &VtaClient,
+    did: &str,
+    posture: &str,
+    attestation_key_type: Option<String>,
+    reason: Option<String>,
+    no_confirm: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut request = vta_sdk::client::PostureRequest::new(did, posture);
+    request.attestation_key_type = attestation_key_type;
+    request.reason = reason;
+    request.dry_run = true;
+    let answer = client.set_did_posture(&request).await?;
+    let preview = serde_json::to_value(&answer.preview)?;
+    let changes = preview["changes"].as_array().cloned().unwrap_or_default();
+    if changes.is_empty() {
+        println!("{did} is already {posture}: nothing to change, nothing published.");
+        return Ok(());
+    }
+    println!("Posture of {did}: {} → {posture}", answer.posture);
+    for c in &changes {
+        let op = c["op"].as_str().unwrap_or("?");
+        let role = c["role"].as_str().unwrap_or("");
+        let detail = c["keyType"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| c["accept"].as_array().map(|a| format!("{a:?}")))
+            .or_else(|| c["cryptoPosture"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        println!("  {CYAN}{op:<22}{RESET} {role:<12} {detail}");
+    }
+    if let Some(warnings) = preview["warnings"].as_array().filter(|w| !w.is_empty()) {
+        for w in warnings {
+            println!(
+                "  {YELLOW}warning:{RESET} {}",
+                w.as_str().unwrap_or_default()
+            );
+        }
+    }
+    println!("  {DIM}This publishes one log entry and ROTATES the DID's update key.{RESET}");
+    if !no_confirm {
+        let go = dialoguer::Confirm::new()
+            .with_prompt("Publish?")
+            .default(false)
+            .interact()?;
+        if !go {
+            eprintln!("Cancelled. Nothing was published.");
+            return Ok(());
+        }
+    }
+    // The plan the preview holds, spent once by this same request (its digest
+    // leaves out `dryRun` and `previewId`, CONVENTIONS §6.1); a change at the
+    // DID since is `previewStale`.
+    request.dry_run = false;
+    request.preview_id = preview["previewId"].as_str().map(str::to_string);
+    let started = std::time::Instant::now();
+    let mut announced = false;
+    loop {
+        match client.set_did_posture(&request).await {
+            Ok(applied) => {
+                let version = applied.new_version_id.as_deref().unwrap_or("(unchanged)");
+                let now = applied.posture.to_string();
+                if now == posture {
+                    println!("{GREEN}{did} is {now}{RESET} at {version}.");
+                } else {
+                    // Published, but not the whole suite: nothing declared, so
+                    // readers take what the document publishes (CONVENTIONS §21.1).
+                    println!(
+                        "{GREEN}Published{RESET} at {version}. {did} reads as {now}: the \
+                         {posture} suite is not complete on this VTA yet, so the document does \
+                         not declare {posture}."
+                    );
+                }
+                return Ok(());
+            }
+            Err(VtaError::NextStep(step))
+                if step
+                    .asks_resubmission_of(vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0) =>
+            {
+                if !announced {
+                    eprintln!(
+                        "Held for approval{}. Approve it (step-up) and pnm resubmits; Ctrl-C \
+                         to stop — nothing is published until it is approved.",
+                        step.message
+                            .as_deref()
+                            .map(|m| format!(": {m}"))
+                            .unwrap_or_default()
+                    );
+                    announced = true;
+                }
+                if started.elapsed() > POSTURE_APPROVAL_WAIT {
+                    return Err(
+                        "not approved within ten minutes; nothing was published. Run the \
+                         command again to preview afresh"
+                            .into(),
+                    );
+                }
+                let wait = step
+                    .retry_after
+                    .unwrap_or(std::time::Duration::from_secs(5))
+                    .min(std::time::Duration::from_secs(30));
+                tokio::time::sleep(wait).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// List or remove the ML-KEM-1024 key-agreement key of an existing did:webvh
 /// DID, and add or remove the hybrid post-quantum DIDComm profile
 /// (`vta/webvh/dids/update/1.3`, `mlKem1024KeyAgreement`, `pqHybridDidcomm`).

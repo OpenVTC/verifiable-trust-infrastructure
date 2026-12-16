@@ -18,6 +18,65 @@ use crate::trust_tasks;
 /// Round-trip timeout (seconds): reads only.
 const DIDS_TT_TIMEOUT: u64 = 30;
 
+/// Round-trip timeout (seconds) for a posture change, which mints keys and
+/// may publish an entry.
+const POSTURE_TT_TIMEOUT: u64 = 120;
+
+/// What [`VtaClient::set_did_posture`] asks for
+/// (`vta/dids/posture/set/1.0`, CONVENTIONS §21).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PostureRequest {
+    pub did: String,
+    /// `classical`, `hybrid` or `pq`.
+    pub posture: String,
+    /// The algorithm of a new attestation key (`mldsa44`, the default, or
+    /// the draft `mldsa65` / `mldsa87`).
+    pub attestation_key_type: Option<String>,
+    /// Applied only at this version of the log (`previewStale` otherwise).
+    pub expected_version_id: Option<String>,
+    /// Ask for the preview only; nothing is held or published.
+    pub dry_run: bool,
+    /// Apply the plan previewed under this id.
+    pub preview_id: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl PostureRequest {
+    pub fn new(did: impl Into<String>, posture: impl Into<String>) -> Self {
+        Self {
+            did: did.into(),
+            posture: posture.into(),
+            attestation_key_type: None,
+            expected_version_id: None,
+            dry_run: false,
+            preview_id: None,
+            reason: None,
+        }
+    }
+
+    fn payload(&self) -> Value {
+        let mut p = json!({ "did": self.did, "posture": self.posture });
+        let o = p.as_object_mut().expect("an object");
+        if let Some(t) = &self.attestation_key_type {
+            o.insert("attestationKeyType".into(), json!(t));
+        }
+        if let Some(v) = &self.expected_version_id {
+            o.insert("expectedVersionId".into(), json!(v));
+        }
+        if self.dry_run {
+            o.insert("dryRun".into(), json!(true));
+        }
+        if let Some(id) = &self.preview_id {
+            o.insert("previewId".into(), json!(id));
+        }
+        if let Some(r) = &self.reason {
+            o.insert("reason".into(), json!(r));
+        }
+        p
+    }
+}
+
 /// The most pages [`VtaClient::list_dids`] reads before deciding the VTA is
 /// misbehaving: a cursor that never ends must not spin a client. At the
 /// maximum page size this is 25,000 identities.
@@ -109,6 +168,23 @@ impl VtaClient {
         let payload = json!({ "did": did, "kind": kind, "document": document });
         self.dids_call(trust_tasks::TASK_VTA_DIDS_ATTEST_0_1, payload)
             .await
+    }
+
+    /// `vta/dids/posture/set/1.0`: preview (`dry_run`) or apply a key-role
+    /// identity's cryptographic posture (CONVENTIONS §21). Applying holds
+    /// for the preview's approval and the caller's step-up: such an answer
+    /// is [`VtaError::NextStep`]; resubmit the same request once approved.
+    pub async fn set_did_posture(
+        &self,
+        request: &PostureRequest,
+    ) -> Result<dids::posture::set::v1_0::Response, VtaError> {
+        let uri = trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0;
+        let answer = self
+            .dispatch_trust_task(uri, request.payload(), POSTURE_TT_TIMEOUT)
+            .await?;
+        serde_json::from_value(answer).map_err(|e| {
+            VtaError::Protocol(format!("{uri} response does not match its schema: {e}"))
+        })
     }
 
     /// `vta/dids/list/0.1`, one page. A page carrying `nextCursor` is not the

@@ -410,7 +410,7 @@ pub use crate::did_templates::{
 // callers can continue to use `vta_sdk::client::*` without reaching
 // into the submodule path.
 mod types;
-pub use dids::DidListFilter;
+pub use dids::{DidListFilter, PostureRequest};
 pub use types::*;
 
 // ── Per-domain impl blocks ─────────────────────────────────────────
