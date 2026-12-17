@@ -242,7 +242,7 @@ fn mod_item_body(item: &str) -> Option<usize> {
 /// The byte length of `text` up to and including the brace that closes the
 /// first `{`, reading braces only outside string, character and comment text.
 /// The whole text if it never closes.
-fn block_len(text: &str) -> usize {
+pub(crate) fn block_len(text: &str) -> usize {
     let b = text.as_bytes();
     let mut depth = 0i32;
     let mut opened = false;

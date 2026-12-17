@@ -48,6 +48,7 @@ mod pending_presentation_trust_task;
 mod persona_trust_task;
 mod producer_payload_conformance;
 mod provision_integration_provisionable;
+mod purpose_vm_resolver_census;
 mod push_new_attempt_freshness;
 mod refresh_trust_task;
 mod revoke_session_trust_task;

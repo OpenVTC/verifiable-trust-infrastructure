@@ -340,6 +340,66 @@ async fn acl_attestation_grants_round_trip_through_the_real_client() {
     assert_eq!(regranted.attestation_grants(), std::slice::from_ref(&own));
 }
 
+/// A grant named in both spellings — `sign-attestation@<DID>` in
+/// `capabilities` and `attestation_grants` — is refused before anything is
+/// sent, and the entry is left as it was (#3358 review N2).
+#[tokio::test]
+async fn acl_attestation_grant_named_both_ways_is_refused() {
+    let mock = MockVta::start().await;
+    let client = admin_client(&mock).await;
+    let own = mock.vta_did().to_string();
+    let service = "did:key:z6MkGrantNamedTwice";
+    client
+        .create_acl(CreateAclRequest::new(service, "application").contexts(vec!["ctx1".into()]))
+        .await
+        .expect("entry without a grant");
+
+    let err = client
+        .update_acl(
+            service,
+            UpdateAclRequest {
+                capabilities: Some(vec![format!("sign-attestation@{own}")]),
+                attestation_grants: Some(vec![own.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("one spelling per update");
+    assert!(
+        matches!(&err, vta_sdk::error::VtaError::Validation(m) if m.contains("one form")),
+        "{err:?}"
+    );
+    let shown = client.get_acl(service).await.expect("show");
+    assert!(shown.attestation_grants().is_empty());
+
+    #[cfg(feature = "cli-synthesis")]
+    {
+        let message = vta_cli_common::commands::acl::cmd_acl_update(
+            &client,
+            service,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(vec![format!("sign-attestation@{own}")]),
+            None,
+            Some(vec![own.clone()]),
+            None,
+        )
+        .await
+        .expect_err("the CLI refuses both flags")
+        .to_string();
+        assert!(
+            message.contains("--capabilities sign-attestation@<did>")
+                && message.contains("--attestation-grant <did>"),
+            "{message}"
+        );
+    }
+}
+
 /// A writer who may not confer the grant is refused `permissionDenied`, and
 /// `pnm acl update` turns the refusal into the command a super-admin runs
 /// (Appendix C.2 `may_confer_own_identity`; the operator-errors rule).

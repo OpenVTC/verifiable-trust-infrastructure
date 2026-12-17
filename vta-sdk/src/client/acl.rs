@@ -1,7 +1,8 @@
 //! ACL methods on [`VtaClient`].
 
 use super::types::{
-    AclEntryEnvelope, AclListPage, AclShowResponse, act_for, capability_scope_with_grants,
+    AclEntryEnvelope, AclListPage, AclShowResponse, SIGN_ATTESTATION, act_for,
+    capability_scope_with_grants,
 };
 use super::{
     AclEntryResponse, AclListResponse, ChangeAclRoleRequest, CreateAclRequest, SwapAclRequest,
@@ -156,6 +157,26 @@ impl VtaClient {
     /// [`Self::update_acl`], recording `reason` with the change: the
     /// `reason` member of `acl/update/0.3` and, for a narrowing, of
     /// `acl/revoke/0.3`, which the VTA keeps in the audit trail.
+    ///
+    /// # A concurrent change can be overwritten
+    ///
+    /// `acl/update/0.3` replaces the capability narrowing and the
+    /// `sign-attestation` grants in one member, so changing either copies the
+    /// other back from the entry read just before the write. The write carries
+    /// no version of that read. A change made to the entry in between is
+    /// overwritten by the copy: a grant another administrator removed is
+    /// written again, judged as a new grant by this writer, and one added is
+    /// dropped. The same holds for the narrowing and for `act`.
+    ///
+    /// Neither prevented nor detectable here: the VTA stores exactly the grants
+    /// sent and its answer names no grant's writer, so the returned entry is
+    /// the same whether or not the race happened. The cure is a version
+    /// precondition on `acl/update`, which the specification does not yet
+    /// define: `acl/update/0.5`'s `expectedVersion`, proposed in
+    /// [trustoverip/dtgwg-trust-tasks-tf#1596](https://github.com/trustoverip/dtgwg-trust-tasks-tf/pull/1596).
+    /// Until then, keep the read-to-write window short (this method
+    /// reads immediately before writing), and re-read the entry after a change
+    /// made during an incident.
     pub async fn update_acl_with_reason(
         &self,
         did: &str,
@@ -176,8 +197,24 @@ impl VtaClient {
                 b.insert(k.to_string(), v);
             };
         let mut narrow_to: Option<AuthorityScope> = None;
+        // A grant named both ways would be sent twice, and which spelling the
+        // caller meant to be authoritative cannot be told (#3358 review N2).
+        let qualified_names = req
+            .capabilities
+            .as_deref()
+            .map(qualified_attestation_grants)
+            .unwrap_or_default();
+        if !qualified_names.is_empty() && req.attestation_grants.is_some() {
+            return Err(VtaError::Validation(format!(
+                "name the sign-attestation grants in one form: either \
+                 `{SIGN_ATTESTATION}@<did>` in capabilities or attestation_grants, not both"
+            )));
+        }
         // Read the stored entry whenever the change depends on it: the act
         // comparison, and the role a capability narrowing is spelled against.
+        // Read here, immediately before the write and never earlier: the read
+        // carries no version into the write (see the method docs), so the
+        // window between them is kept as short as it can be.
         let current = if req.allowed_contexts.is_some()
             || req.capabilities.is_some()
             || req.attestation_grants.is_some()
@@ -228,13 +265,11 @@ impl VtaClient {
                 .unwrap_or_else(|| cur.capabilities());
             // A `sign-attestation@<DID>` name in `capabilities` states the
             // grants itself (the older spelling), so none is carried over then.
-            let names_state_grants = req
-                .capabilities
-                .as_ref()
-                .is_some_and(|n| n.iter().any(|n| n.contains('@')));
+            // Only that capability: another qualified name, should one exist,
+            // says nothing about these grants (#3358 review N1).
             let grants = match &req.attestation_grants {
                 Some(grants) => grants.clone(),
-                None if names_state_grants => Vec::new(),
+                None if !qualified_names.is_empty() => Vec::new(),
                 None => cur.attestation_grants().to_vec(),
             };
             put(
@@ -434,5 +469,43 @@ impl VtaClient {
         let wrapped: AclEntryEnvelope = serde_json::from_value(response)
             .map_err(|e| VtaError::Protocol(format!("acl/swap-key response decode: {e}")))?;
         Ok(wrapped.entry)
+    }
+}
+
+/// The DIDs of the `sign-attestation@<DID>` names in a capability list (the
+/// older spelling of an attestation grant), in order.
+#[cfg(feature = "client")]
+fn qualified_attestation_grants(names: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter_map(|n| {
+            n.strip_prefix(SIGN_ATTESTATION)
+                .and_then(|rest| rest.strip_prefix('@'))
+                .map(str::to_string)
+        })
+        .collect()
+}
+
+#[cfg(all(test, feature = "client"))]
+mod tests {
+    use super::qualified_attestation_grants;
+
+    /// Only `sign-attestation@<DID>` states a grant: another qualified name,
+    /// or a bare `sign-attestation`, names none, so it never switches off the
+    /// copy-back of the stored grants (#3358 review N1).
+    #[test]
+    fn only_a_sign_attestation_name_states_a_grant() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            qualified_attestation_grants(&names(&[
+                "sign",
+                "sign-attestation@did:webvh:Qm:a.example",
+                "sign-attestation",
+                "rooms-open@room-1",
+                "sign-attestationx@did:key:z6Mk",
+            ])),
+            ["did:webvh:Qm:a.example".to_string()]
+        );
+        assert!(qualified_attestation_grants(&names(&["vault-read@x"])).is_empty());
     }
 }

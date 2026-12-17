@@ -182,6 +182,52 @@ pub trait PurposeVmResolver: Send + Sync {
         did: &str,
         purpose: ProofPurpose,
     ) -> Result<Vec<KeyType>, DataIntegrityError>;
+
+    /// Drop any cached copy of `did`'s DID document, so the next resolution
+    /// fetches the current one (VTI-KEY-062). Returns whether anything was
+    /// dropped.
+    ///
+    /// A verifier whose verdict must hold against the identity's *current*
+    /// document calls this before verifying: a cached document from before a
+    /// key change would accept a key since retired, or publish one algorithm
+    /// fewer than the identity now does (VTI-KEY-222).
+    /// [`verify_attest_reply`](crate::dids_attest::verify_attest_reply) does.
+    ///
+    /// The default drops nothing, which is right for a resolver that caches
+    /// nothing (fixed keys, `did:key`). A resolver that caches documents
+    /// overrides it, and a wrapper forwards it to what it wraps, together with
+    /// [`Self::can_refresh`]. `vta-service`'s `purpose_vm_resolver_census`
+    /// fails on a workspace resolver that does neither.
+    ///
+    /// `false` does not say why: nothing was cached, the DID was refreshed
+    /// within [`FRESH_RESOLVE_MIN_INTERVAL`](crate::did_refresh::FRESH_RESOLVE_MIN_INTERVAL)
+    /// (the cached copy is then at most that old, since that refresh fetched
+    /// it anew), or the resolver cannot refresh at all, which
+    /// [`Self::can_refresh`] tells apart.
+    async fn refresh_document(&self, did: &str) -> bool {
+        let _ = did;
+        false
+    }
+
+    /// Whether [`Self::refresh_document`] can bring this resolver's view of a
+    /// network-resolved identity up to date: `true` for a resolver that
+    /// resolves documents over the network and evicts its cache on request,
+    /// and for a wrapper over one.
+    ///
+    /// The default is `false`, so a resolver that predates the method reads
+    /// as unable to refresh rather than as fresh.
+    /// [`verify_attest_reply`](crate::dids_attest::verify_attest_reply) logs a
+    /// warning when it is `false`; it does not refuse, because a fixed-key
+    /// resolver (a test's, or a caller that pinned the identity's keys itself)
+    /// holds nothing stale and is a legitimate caller.
+    ///
+    /// `true` is about this process's cache only: with a remote resolver
+    /// (`resolver_url`, the cache's network mode) an eviction clears only the
+    /// local copy, and the remote resolver keeps answering from its own until
+    /// that entry expires ([`crate::did_refresh::evict_for_fresh_resolve`]).
+    fn can_refresh(&self) -> bool {
+        false
+    }
 }
 
 /// The key algorithms `doc` binds to `purpose` for `did`, each once: the
@@ -241,6 +287,14 @@ impl<R: PurposeVmResolver + ?Sized> PurposeVmResolver for &R {
     ) -> Result<Vec<KeyType>, DataIntegrityError> {
         (**self).published_key_types(did, purpose).await
     }
+
+    async fn refresh_document(&self, did: &str) -> bool {
+        (**self).refresh_document(did).await
+    }
+
+    fn can_refresh(&self) -> bool {
+        (**self).can_refresh()
+    }
 }
 
 #[async_trait::async_trait]
@@ -259,6 +313,14 @@ impl<R: PurposeVmResolver + ?Sized> PurposeVmResolver for std::sync::Arc<R> {
         purpose: ProofPurpose,
     ) -> Result<Vec<KeyType>, DataIntegrityError> {
         (**self).published_key_types(did, purpose).await
+    }
+
+    async fn refresh_document(&self, did: &str) -> bool {
+        (**self).refresh_document(did).await
+    }
+
+    fn can_refresh(&self) -> bool {
+        (**self).can_refresh()
     }
 }
 
