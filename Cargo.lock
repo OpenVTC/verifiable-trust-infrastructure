@@ -12587,6 +12587,7 @@ dependencies = [
  "vta-keys",
  "vta-keyspaces",
  "vta-support",
+ "vta-webvh",
  "vti-common",
  "zeroize",
 ]
