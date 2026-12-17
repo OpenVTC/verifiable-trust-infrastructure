@@ -159,6 +159,15 @@ impl std::fmt::Debug for SecretEntry {
     }
 }
 
+/// Every copy of a private key is cleared when dropped: a bundle is built from
+/// zeroizing carriers (`RoleKeyMaterial::secrets_bundle`), and a plain
+/// `String` left in freed memory would undo them.
+impl Drop for SecretEntry {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.private_key_multibase);
+    }
+}
+
 impl DidSecretsBundle {
     /// The bundle's Ed25519 assertion key, as a Trust Task signing key.
     ///
@@ -323,20 +332,14 @@ mod tests {
         };
         assert_eq!(entry.mlkem768_x25519_seed().unwrap(), Some(seed));
 
-        let wrong_base = SecretEntry {
-            private_key_multibase: multibase::encode(multibase::Base::Base58Btc, seed),
-            ..entry.clone()
-        };
+        let mut wrong_base = entry.clone();
+        wrong_base.private_key_multibase = multibase::encode(multibase::Base::Base58Btc, seed);
         assert!(wrong_base.mlkem768_x25519_seed().is_err());
-        let short = SecretEntry {
-            private_key_multibase: multibase::encode(multibase::Base::Base64Url, [7u8; 31]),
-            ..entry.clone()
-        };
+        let mut short = entry.clone();
+        short.private_key_multibase = multibase::encode(multibase::Base::Base64Url, [7u8; 31]);
         assert!(short.mlkem768_x25519_seed().is_err());
-        let ed = SecretEntry {
-            key_type: KeyType::Ed25519,
-            ..entry
-        };
+        let mut ed = entry;
+        ed.key_type = KeyType::Ed25519;
         assert_eq!(ed.mlkem768_x25519_seed().unwrap(), None);
     }
 

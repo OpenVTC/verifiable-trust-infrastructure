@@ -222,7 +222,6 @@ sealed-transfer = [
   "dep:getrandom",
   "dep:sha2",
   "dep:ed25519-dalek",
-  "dep:zeroize",
   # did:key + ed25519↔x25519 conversion helpers. `affinidi-crypto::did_key`
   # gives us raw-bytes entry points (vs. the multikey-string shape in
   # `affinidi-crypto::ed25519`) that fit the HPKE key shapes directly.
@@ -429,7 +428,9 @@ x509-parser = { workspace = true, features = ["validate"], optional = true }
 ring = { version = "0.17.14", optional = true }
 time = { workspace = true, features = ["macros"], optional = true }
 # Scrub secret byte buffers on drop (sealed-transfer, key derivation).
-zeroize = { workspace = true, optional = true }
+# Unconditional: `did_secrets::SecretEntry` (always built) clears its private
+# key on drop.
+zeroize = { workspace = true }
 # Structure-aware fuzzing: `#[derive(Arbitrary)]` on the sealed-transfer wire
 # structs. Optional + gated on the `arbitrary` feature so the published
 # artifact stays slim for non-fuzzing consumers.

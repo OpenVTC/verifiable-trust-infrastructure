@@ -286,12 +286,38 @@ and commit. No wire member changes; `DID_METHOD=webs`, `DID_METHOD=scid` and
 - **The step-up (decision D5).** VTI-KEY-180 says a step-up SHOULD precede a
   level-2 creation. A provisioning already rests on the operator's
   out-of-band context grant to the holder, and that grant counts as the
-  step-up: the plan is claimed without one. Only provision-integration can
-  claim this way — `create_provisioned_identity` takes a
-  `provision_integration::ProvisioningGrant`, whose field is private to that
-  module.
-- **Authority.** Unchanged: an admin of the target context (a super-admin
-  included). The specification makes no level-2 creation super-admin only;
+  step-up **when the holder presents it itself**: the caller is the holder
+  the signed request names (`auth.did == request.holder()`), and the plan is
+  claimed without a step-up. A standing context admin (or super-admin)
+  relaying a request another key signed holds a grant of its own, not the one
+  made for this provisioning: it is refused (`Forbidden`) before anything is
+  minted, naming the two ways forward — grant the holder the context and let
+  it send its own request, or create the identity with `vta/dids/create`,
+  which holds for the step-up. (The provisioning wire has no step-up hold, so
+  a relayed request cannot take one; the offline `vta bootstrap
+  provision-integration`, which relays as the local CLI principal, is refused
+  the same way.) Only provision-integration can claim this way —
+  `create_provisioned_identity` takes a
+  `provision_integration::ProvisioningGrant`, made only by
+  `ProvisioningGrant::for_holder`, whose field is private to that module.
+- **Resumable (R2.1).** After the preview and before the claim, the creation
+  is recorded in `dids_plans` as `provision:<holder>\0<request id>` (the
+  request's signed nonce): the plan's `previewId` and the identity it
+  creates. A resubmission of the same signed request reads it and never mints
+  a second identity: a plan never claimed (or handed back after a failed
+  publish) is claimed; a claimed one is refused while its lease
+  (`APPLY_LEASE_SECS`) may still be live, then resumed, publishing the same
+  entry again and committing; a committed identity (plan spent, DID record
+  present) is returned as created and sealed; only a plan that lapsed or was
+  set aside unpublished is minted afresh. The record is dropped once the
+  bundle is sealed, and a request whose nonce is spent is refused before
+  anything is minted. A failure between the commit and the seal is audited
+  (`provision.integration` failure) and logged naming the live DID. An
+  abandoned request — one never resubmitted — still leaves its claimed plan
+  reported by the sweep as `stuck_applying`; extending the reconciler and the
+  operator discard to creation plans is not done here.
+- **Authority.** Otherwise unchanged: an admin of the target context (a
+  super-admin included), who is also the holder. The specification makes no level-2 creation super-admin only;
   the separate rule that a VTA whose own identity is at level 2 signs the
   authorization credential through `vta/dids/attest` (`sign-attestation`)
   still applies, and is about the VTA's level, not the integration's.
@@ -303,8 +329,13 @@ and commit. No wire member changes; `DID_METHOD=webs`, `DID_METHOD=scid` and
   `attestation` or `update` key or the committed successor (VTI-VTA-033,
   VTI-KEY-110, VTI-KEY-111, VTI-KEY-113, VTI-KEY-115): those are
   never-exportable and stay in the VTA, which keeps the DID's history.
-  Producer and opener both run `RoleKeyMaterial::check_deliverable`. The
-  bundle seals at the version the request names (v1, v2 or v3).
+  Producer, opener and both `bootstrap open` printers run
+  `RoleKeyMaterial::check_deliverable`; the producer also checks each key's
+  `publicKeyMultibase` against the method the document publishes under its
+  id. The private keys travel as `SealedPrivateKey`, and the pair-shaped
+  copies a consumer that predates key roles reads (`SlotKeyPair`,
+  `SecretEntry`) are zeroized on drop. The bundle seals at the version the
+  request names (v1, v2 or v3).
 - **Consumers.** `vta_sdk::provision_client::response_to_result_v2` accepts
   the variant: `ProvisionResultV2::role_keys` carries the full set, and the
   pair an older consumer reads is lifted from it (operational as the signing

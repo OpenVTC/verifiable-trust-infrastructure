@@ -283,6 +283,15 @@ impl std::fmt::Debug for SlotKeyPair {
     }
 }
 
+/// Every copy of a private key is cleared when dropped: a role key lifted to
+/// the pair shape (`RoleKeyMaterial::as_pair`) leaves its zeroizing carrier,
+/// and a plain `String` left in freed memory would undo it.
+impl Drop for SlotKeyPair {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.private_key_multibase);
+    }
+}
+
 impl DidKeyMaterialV2 {
     /// Read a V1 [`DidKeyMaterial`] as the V2 shape.
     ///

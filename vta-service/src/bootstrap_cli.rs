@@ -331,6 +331,12 @@ fn print_opened(
             println!("Payload: RawPrivateKey ({})", k.key_type);
         }
         SealedPayloadV1::TemplateBootstrapKeyRoles(p) => {
+            // Checked before anything is listed: a bundle carrying an
+            // attestation or update key (VTI-VTA-033) is refused, never
+            // described as one that does not.
+            p.integration
+                .check_deliverable()
+                .map_err(|refusal| format!("refusing this bundle: {refusal}"))?;
             println!("Payload: TemplateBootstrapKeyRoles");
             println!("  Template:     {}", p.config.template_name);
             println!("  Kind:         {}", p.config.template_kind);

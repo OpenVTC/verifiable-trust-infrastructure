@@ -93,12 +93,51 @@ use vta_sdk::sealed_transfer::{
 
 /// What lets `did_webvh::key_roles::create_provisioned_identity` create a
 /// level-2 identity without the plan-bound step-up VTI-KEY-180 recommends
-/// (decision D5): the operator's out-of-band context grant behind a
-/// provisioning counts as that step-up. Its field is private to this module,
-/// so only provision-integration can make one, and no other path reaches a
-/// step-up-free key-role creation through it.
+/// (decision D5): the operator's out-of-band context grant to the holder of
+/// a provisioning request counts as that step-up, **when the holder presents
+/// it itself**. Made only by [`Self::for_holder`], which refuses a caller that
+/// is not the holder named in the signed request: a standing context admin
+/// relaying a request another key signed holds a grant of its own, not the
+/// one the operator made for this provisioning, and creates a level-2
+/// identity through `vta/dids/create`, which holds for the step-up. Its field
+/// is private to this module, so only provision-integration can make one,
+/// and no other path reaches a step-up-free key-role creation through it.
 pub(crate) struct ProvisioningGrant {
-    _private: (),
+    holder: String,
+}
+
+impl ProvisioningGrant {
+    /// The grant for `request`, presented by `auth`: refused unless `auth`
+    /// is the holder the request names (D5, VTI-KEY-180), before anything is
+    /// minted.
+    fn for_holder(
+        auth: &AuthClaims,
+        request: &VerifiedBootstrapRequest,
+        context: &str,
+        template: &str,
+    ) -> Result<Self, AppError> {
+        let holder = request.holder();
+        if auth.did != holder {
+            return Err(AppError::Forbidden(format!(
+                "template '{template}' creates a key assurance level 2 identity, whose creation \
+                 takes a step-up (VTI-KEY-180). A provisioning stands in for it only when the \
+                 holder presents its own out-of-band grant, and this request is signed by \
+                 {holder} and relayed by {caller}. Grant the holder the context, then have it \
+                 send its own request: `pnm acl create --did {holder} --role admin --contexts \
+                 {context} --expires 1h`. Or create the identity with `vta/dids/create`, which \
+                 holds for the step-up.",
+                caller = auth.did,
+            )));
+        }
+        Ok(Self {
+            holder: holder.to_string(),
+        })
+    }
+
+    /// The holder this grant is for, who alone may present it.
+    pub(crate) fn holder(&self) -> &str {
+        &self.holder
+    }
 }
 
 /// How the producer assertion on the returned sealed bundle should be
@@ -297,11 +336,56 @@ pub async fn provision_integration(
 
 /// [`provision_integration`], publishing a `did:webs` integration DID through
 /// `webs_hosts` (the registered servers; a recording fake in tests).
+///
+/// A key-role integration that fails after its DID is committed and before
+/// its bundle is sealed is audited and logged naming the DID (L1): it is live,
+/// its keys are active, and no bundle carries them. The same request,
+/// resubmitted, resumes it and seals that DID rather than minting another
+/// (`did_webvh::key_roles::create_provisioned_identity`).
 pub(crate) async fn provision_integration_with<W: WebsHostSource>(
     state: &ProvisionIntegrationDeps,
     auth: &AuthClaims,
     params: ProvisionIntegrationParams,
     webs_hosts: &W,
+) -> Result<ProvisionIntegrationOutput, AppError> {
+    let context = params.context.clone();
+    let mut committed: Option<String> = None;
+    let result = provision_integration_inner(state, auth, params, webs_hosts, &mut committed).await;
+    if let (Err(e), Some(did)) = (&result, &committed) {
+        warn!(
+            did = %did,
+            context = %context,
+            caller = %auth.did,
+            error = %e,
+            "a key-role integration DID was created and committed, and no bundle was sealed for \
+             it; resubmit the same provisioning request to seal it, or deactivate the DID"
+        );
+        vta_audit::record_with_detail_best_effort(
+            &state.audit,
+            "provision.integration",
+            &auth.did,
+            Some(did),
+            "failure",
+            Some("provision-integration"),
+            Some(&context),
+            Some(&format!(
+                "integration DID committed, no bundle sealed (resubmit the same request to \
+                 resume): {e}"
+            )),
+        )
+        .await;
+    }
+    result
+}
+
+/// [`provision_integration_with`]'s body. `committed` names a key-role
+/// integration DID from its commit until its bundle is sealed.
+async fn provision_integration_inner<W: WebsHostSource>(
+    state: &ProvisionIntegrationDeps,
+    auth: &AuthClaims,
+    params: ProvisionIntegrationParams,
+    webs_hosts: &W,
+    committed: &mut Option<String>,
 ) -> Result<ProvisionIntegrationOutput, AppError> {
     let ProvisionIntegrationParams {
         origin_id,
@@ -497,6 +581,7 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
     // `messaging` keys by role (VTI-VTA-033). Every other template takes the
     // paths below exactly as before.
     let use_key_roles = integration_template.is_key_role();
+    let mut key_role_grant: Option<ProvisioningGrant> = None;
     if use_key_roles {
         templates::refuse_key_role_presentation(
             &template_name,
@@ -504,6 +589,35 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
             did_method.as_ref(),
             scid_also_known_as,
         )?;
+        // D5: only the holder's own grant stands in for the step-up.
+        key_role_grant = Some(ProvisioningGrant::for_holder(
+            auth,
+            &request,
+            &context,
+            &template_name,
+        )?);
+        // A request whose bundle was already sealed cannot be answered again
+        // (its nonce is spent, VTI-VTA-031): refused here, before a second
+        // identity is minted for it, and its creation record let go.
+        if vta_support::sealed_nonce_store::PersistentNonceStore::new(
+            state.sealed_nonces_ks.clone(),
+        )
+        .is_spent(&bundle_id)
+        .await?
+        {
+            super::did_webvh::key_roles::forget_provisioned_identity(
+                &state.dids_plans_ks,
+                &client_did,
+                &hex_lower(&bundle_id),
+            )
+            .await?;
+            return Err(AppError::Conflict(format!(
+                "this provisioning request (bundle id {}) was already answered with a sealed \
+                 bundle, and a bundle is sealed once per request. Sign a new request to \
+                 provision again",
+                hex_lower(&bundle_id)
+            )));
+        }
     } else if !use_did_peer && !use_did_key {
         templates::require_bundle_shape(&template_name, &integration_template)?;
     }
@@ -538,10 +652,13 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
                 ),
                 webvh_server_id.is_some(),
             )?;
+            // Transport metadata is not document content: `WEBVH_PATH`,
+            // `WEBVH_DOMAIN`, `DID_METHOD` and `SCID_ALSO_KNOWN_AS` were taken
+            // out of `template_vars` above (`webvh::take_*`), and
+            // `WEBVH_SERVER`, which `resolve_webvh_server` only reads, is left
+            // out here.
             let mut vars = serde_json::Map::new();
             for (k, v) in &template_vars {
-                // Transport metadata, not document content: where the log is
-                // published, never a template variable.
                 if k != "WEBVH_SERVER" {
                     vars.insert(k.clone(), v.clone());
                 }
@@ -566,12 +683,16 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
                 #[cfg(feature = "tsp")]
                 tsp: None,
             };
+            let grant = key_role_grant
+                .as_ref()
+                .ok_or_else(|| AppError::Internal("no provisioning grant".into()))?;
             let minted = super::did_webvh::key_roles::create_provisioned_identity(
                 &create_deps,
                 &state.dids_plans_ks,
                 auth,
-                &ProvisioningGrant { _private: () },
+                grant,
                 super::did_webvh::key_roles::ProvisionedKeyRoleRequest {
+                    request_id: hex_lower(&bundle_id),
                     context_id: context.clone(),
                     template: template_name.clone(),
                     template_vars: vars,
@@ -590,6 +711,9 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
             .await
             .map_err(key_role_create_error)?;
             drop(config);
+            // From here the DID is live and committed: a failure before the
+            // bundle is sealed strands it, and is reported as such (L1).
+            *committed = Some(minted.did.clone());
             let out = (
                 minted.did.clone(),
                 // A key-role integration has no signing/ka pair: its keys are
@@ -841,12 +965,18 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
     if let Some(minted) = key_role_minted.take() {
         let mut keys = Vec::with_capacity(minted.deliverable.len());
         for (role, key_id) in &minted.deliverable {
-            if !lists_verification_method(&did_document, key_id) {
+            let Some(published) = verification_method_key(&did_document, key_id) else {
                 return Err(AppError::Internal(format!(
-                    "the document of '{integration_did}' lists no verification method {key_id}"
+                    "the document of '{integration_did}' lists no verification method {key_id} \
+                     with a publicKeyMultibase"
                 )));
-            }
-            let resp = super::keys::get_key_secret(
+            };
+            let vta_sdk::client::GetKeySecretResponse {
+                key_type,
+                public_key_multibase,
+                private_key_multibase,
+                ..
+            } = super::keys::get_key_secret(
                 &state.keys_ks,
                 &state.imported_ks,
                 &state.contexts_ks,
@@ -858,12 +988,22 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
                 super::keys::ExportChannel::Sealed("provision-integration"),
             )
             .await?;
+            // Moved, not copied, into its zeroizing carrier.
+            let private_key_multibase = SealedPrivateKey::new(private_key_multibase);
+            // The key read back is the key the document publishes under that
+            // id, not only an id it lists.
+            if published != public_key_multibase {
+                return Err(AppError::Internal(format!(
+                    "the document of '{integration_did}' publishes {key_id} as {published}, and \
+                     the VTA's record of that key is {public_key_multibase}"
+                )));
+            }
             keys.push(RoleKeyPair {
                 role: role.to_string(),
-                key_type: resp.key_type.clone(),
+                key_type,
                 key_id: key_id.clone(),
-                public_key_multibase: resp.public_key_multibase.clone(),
-                private_key_multibase: SealedPrivateKey::new(resp.private_key_multibase.clone()),
+                public_key_multibase,
+                private_key_multibase,
             });
         }
         let material = RoleKeyMaterial {
@@ -1243,6 +1383,21 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
     )
     .await?;
     let bundle_id_hex = hex_lower(&bundle_id);
+    // Sealed: the request's nonce is spent, so nothing is left to resume.
+    // Best effort: a record left behind is let go by the next submission of
+    // the request, which the spent nonce refuses.
+    if use_key_roles
+        && let Err(e) = super::did_webvh::key_roles::forget_provisioned_identity(
+            &state.dids_plans_ks,
+            &client_did,
+            &bundle_id_hex,
+        )
+        .await
+    {
+        warn!(bundle_id = %bundle_id_hex, error = %e,
+            "the key-role provisioning's creation record could not be dropped");
+    }
+    *committed = None;
 
     let admin_rolled_over = admin_template_ref.is_some();
     let admin_template_name = admin_template_ref.as_ref().map(|r| r.name.clone());
@@ -1962,6 +2117,22 @@ fn string_list_var(vars: &BTreeMap<String, Value>, key: &str) -> Option<Vec<Stri
 /// the kid against the live document and find a matching private key.
 /// Whether `doc` lists a verification method with the absolute id `key_id`
 /// (a method's `id` may be relative, `#fragment`).
+/// The `publicKeyMultibase` of the verification method `doc` lists as
+/// `key_id` (an absolute id, or a relative `#fragment`).
+fn verification_method_key<'a>(doc: &'a Value, key_id: &str) -> Option<&'a str> {
+    let fragment = key_id.split_once('#').map(|(_, f)| f);
+    doc.get("verificationMethod")?
+        .as_array()?
+        .iter()
+        .find(|vm| {
+            vm.get("id").and_then(Value::as_str).is_some_and(|id| {
+                id == key_id || (id.starts_with('#') && Some(&id[1..]) == fragment)
+            })
+        })?
+        .get("publicKeyMultibase")?
+        .as_str()
+}
+
 fn lists_verification_method(doc: &Value, key_id: &str) -> bool {
     let fragment = key_id.split_once('#').map(|(_, f)| f);
     doc.get("verificationMethod")

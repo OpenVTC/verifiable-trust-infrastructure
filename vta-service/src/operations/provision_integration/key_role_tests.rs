@@ -27,6 +27,26 @@ use crate::test_support::{
 
 const SEED: [u8; 32] = [7u8; 32];
 
+/// The holder's own claims (D5): the request's ephemeral `did:key`, granted
+/// admin of `context` out of band, presenting its own provisioning.
+async fn holder_claims(ts: &crate::test_support::TestStore, context: &str) -> AuthClaims {
+    let holder = affinidi_crypto::did_key::ed25519_pub_to_did_key(
+        &SigningKey::from_bytes(&SEED).verifying_key().to_bytes(),
+    );
+    crate::test_support::seed_acl_entry(
+        &ts.acl_ks,
+        &holder,
+        crate::acl::Role::Admin,
+        vec![context.to_string()],
+    )
+    .await;
+    AuthClaims {
+        did: holder,
+        allowed_contexts: vec![context.to_string()],
+        ..super_admin_claims()
+    }
+}
+
 fn vtc_vars() -> BTreeMap<String, Value> {
     BTreeMap::from([("URL".to_string(), json!("https://vtc.test"))])
 }
@@ -136,7 +156,8 @@ fn ids_under(document: &Value, relationship: &str) -> Vec<String> {
 /// provisions a level-2 `did:webvh` whose bundle carries its operational and
 /// messaging keys by role, and neither an attestation key nor the update key
 /// (nor its committed successor) — those stay in the VTA, never exportable.
-/// D5: no step-up is asked for; the identity is created in the one call.
+/// D5: the holder presents its own grant, so no step-up is asked for; the
+/// identity is created in the one call.
 #[tokio::test]
 async fn vti_vta_033_a_key_role_template_seals_only_operational_and_messaging_keys() {
     let ts = open_test_store().await;
@@ -145,7 +166,8 @@ async fn vti_vta_033_a_key_role_template_seals_only_operational_and_messaging_ke
         .await
         .expect("create context");
     let request = signed_request_with_vars("vtc-key-roles", "community", vtc_vars()).await;
-    let output = provision_integration(&deps, &super_admin_claims(), params(request, "community"))
+    let holder = holder_claims(&ts, "community").await;
+    let output = provision_integration(&deps, &holder, params(request, "community"))
         .await
         .expect("provision a key-role integration");
 
@@ -311,7 +333,8 @@ async fn a_level_2_bundle_seals_v3_and_opens_through_the_vtc_opener() {
         vtc_vars(),
     )
     .await;
-    let output = provision_integration(&deps, &super_admin_claims(), params(request, "community"))
+    let holder = holder_claims(&ts, "community").await;
+    let output = provision_integration(&deps, &holder, params(request, "community"))
         .await
         .expect("provision");
     let integration_did = output.summary.integration_did.clone().unwrap();
@@ -421,9 +444,9 @@ async fn a_level_1_template_is_untouched_by_the_key_role_path() {
     );
 }
 
-/// The authority is today's: a context admin provisions into its own
-/// context (decision D5 asks no step-up and no super-admin at level 2; the
-/// VTA's own identity stays super-admin through `sign-attestation`, a separate
+/// The authority is today's: the holder, granted a context, provisions into
+/// it (decision D5 asks no step-up and no super-admin at level 2; the VTA's
+/// own identity stays super-admin through `sign-attestation`, a separate
 /// rule), and is refused another context before anything is minted.
 #[tokio::test]
 async fn a_context_admin_provisions_a_level_2_integration_in_its_own_context_only() {
@@ -434,7 +457,8 @@ async fn a_context_admin_provisions_a_level_2_integration_in_its_own_context_onl
             .await
             .expect("create context");
     }
-    let admin = crate::test_support::admin_claims_for_context("community");
+    // The holder, granted the one context out of band.
+    let admin = holder_claims(&ts, "community").await;
 
     let request = signed_request_with_vars("vtc-key-roles", "community", vtc_vars()).await;
     let output = provision_integration(&deps, &admin, params(request, "community"))
@@ -470,7 +494,8 @@ async fn a_key_role_template_refuses_an_undeclared_variable() {
     let mut vars = vtc_vars();
     vars.insert("NOT_DECLARED".into(), json!("x"));
     let request = signed_request_with_vars("vtc-key-roles", "community", vars).await;
-    let err = provision_integration(&deps, &super_admin_claims(), params(request, "community"))
+    let holder = holder_claims(&ts, "community").await;
+    let err = provision_integration(&deps, &holder, params(request, "community"))
         .await
         .err()
         .expect("refused");
@@ -484,4 +509,233 @@ async fn a_key_role_template_refuses_an_undeclared_variable() {
         ts.dids_plans_ks.prefix_keys("").await.unwrap().is_empty(),
         "no plan is left behind"
     );
+}
+
+// ---------------------------------------------------------------------------
+// D5 narrowed (#3378 review, S1), and resumption (S2, R2.1).
+// ---------------------------------------------------------------------------
+
+use crate::operations::did_webvh::key_roles::crash::{AT as CRASH_AT, Stage};
+
+/// The creation a provisioning recorded: its `previewId` and DID.
+async fn recorded(ts: &crate::test_support::TestStore) -> (String, String) {
+    let rows = ts
+        .dids_plans_ks
+        .prefix_iter_raw("provision:")
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1, "one creation recorded per request");
+    let record: Value = serde_json::from_slice(&rows[0].1).unwrap();
+    (
+        record["previewId"].as_str().unwrap().to_string(),
+        record["identity"]["did"].as_str().unwrap().to_string(),
+    )
+}
+
+/// Age a claimed plan past the apply lease, as time passing after a process
+/// died would.
+async fn age_claim(ts: &crate::test_support::TestStore, preview_id: &str) {
+    use vta_key_roles::plan::{Plan, PlanState};
+    let key = format!("plan:{preview_id}");
+    let mut plan: Plan = ts.dids_plans_ks.get(key.clone()).await.unwrap().unwrap();
+    let PlanState::Applying { since } = plan.state else {
+        panic!("the plan is claimed: {:?}", plan.state);
+    };
+    plan.state = PlanState::Applying {
+        since: since - crate::operations::did_webvh::key_roles::APPLY_LEASE_SECS - 1,
+    };
+    ts.dids_plans_ks.insert(key, &plan).await.unwrap();
+}
+
+async fn webvh_dids(ts: &crate::test_support::TestStore) -> Vec<String> {
+    crate::webvh_store::list_dids(&ts.webvh_ks)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.did)
+        .collect()
+}
+
+async fn submit(
+    deps: &ProvisionIntegrationDeps,
+    auth: &AuthClaims,
+) -> Result<ProvisionIntegrationOutput, AppError> {
+    let request = signed_request_with_vars("vtc-key-roles", "community", vtc_vars()).await;
+    provision_integration(deps, auth, params(request, "community")).await
+}
+
+async fn submit_crashing_at(
+    deps: &ProvisionIntegrationDeps,
+    auth: &AuthClaims,
+    stage: Stage,
+) -> AppError {
+    CRASH_AT
+        .scope(stage, submit(deps, auth))
+        .await
+        .err()
+        .expect("the injected crash")
+}
+
+/// VTI-KEY-180, D5 as decided: a standing admin relaying a provisioning
+/// another key signed holds no grant made for it, so it is refused before
+/// anything is minted, with the operator's two ways forward.
+#[tokio::test]
+async fn vti_key_180_a_relayed_level_2_provisioning_is_refused_before_the_mint() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    crate::contexts::create_context(&ts.contexts_ks, "community", "Community")
+        .await
+        .expect("create context");
+    for relayer in [
+        super_admin_claims(),
+        crate::test_support::admin_claims_for_context("community"),
+    ] {
+        let err = submit(&deps, &relayer).await.err().expect("refused");
+        let AppError::Forbidden(m) = &err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            m.contains("VTI-KEY-180") && m.contains("pnm acl create"),
+            "{m}"
+        );
+        assert!(m.contains("vta/dids/create"), "{m}");
+    }
+    let ctx = crate::contexts::get_context(&ts.contexts_ks, "community")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ctx.did.is_none(), "nothing was minted");
+    assert!(
+        ts.dids_plans_ks.prefix_keys("").await.unwrap().is_empty(),
+        "no plan, no record"
+    );
+    assert!(webvh_dids(&ts).await.is_empty());
+
+    // The holder itself is exempt.
+    let holder = holder_claims(&ts, "community").await;
+    submit(&deps, &holder)
+        .await
+        .expect("the holder's own grant");
+}
+
+/// R2.1: a provisioning that dies after claiming its plan is resumed by the
+/// same request — refused while the claim may still be live, then published
+/// and committed as the DID first recorded, never a second one.
+#[tokio::test]
+async fn a_provisioning_that_dies_after_its_claim_is_resumed_by_the_same_request() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    crate::contexts::create_context(&ts.contexts_ks, "community", "Community")
+        .await
+        .expect("create context");
+    let holder = holder_claims(&ts, "community").await;
+
+    submit_crashing_at(&deps, &holder, Stage::Claimed).await;
+    let (preview_id, did) = recorded(&ts).await;
+    assert!(webvh_dids(&ts).await.is_empty(), "nothing committed");
+
+    // Within the lease the claimant may still be running.
+    let err = submit(&deps, &holder).await.err().expect("in progress");
+    assert!(
+        matches!(err, AppError::Conflict(ref m) if m.contains(&did)),
+        "{err:?}"
+    );
+
+    age_claim(&ts, &preview_id).await;
+    let output = submit(&deps, &holder).await.expect("resumed");
+    assert_eq!(
+        output.summary.integration_did.as_deref(),
+        Some(did.as_str())
+    );
+    assert_eq!(webvh_dids(&ts).await, vec![did]);
+    assert!(
+        ts.dids_plans_ks.prefix_keys("").await.unwrap().is_empty(),
+        "the plan is spent and the record dropped"
+    );
+}
+
+/// R2.1: dying after the record and before the claim leaves a plan never
+/// claimed, which the same request claims rather than minting afresh.
+#[tokio::test]
+async fn a_provisioning_that_dies_before_its_claim_claims_the_recorded_plan() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    crate::contexts::create_context(&ts.contexts_ks, "community", "Community")
+        .await
+        .expect("create context");
+    let holder = holder_claims(&ts, "community").await;
+
+    submit_crashing_at(&deps, &holder, Stage::Recorded).await;
+    let (_, did) = recorded(&ts).await;
+    let output = submit(&deps, &holder).await.expect("claimed");
+    assert_eq!(
+        output.summary.integration_did.as_deref(),
+        Some(did.as_str())
+    );
+    assert_eq!(webvh_dids(&ts).await, vec![did]);
+}
+
+/// R2.1: dying after the publish and before the commit leaves the plan
+/// claimed; once the lease passes the same request publishes the same entry
+/// again and commits it.
+#[tokio::test]
+async fn a_provisioning_that_dies_after_its_publish_commits_on_resume() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    crate::contexts::create_context(&ts.contexts_ks, "community", "Community")
+        .await
+        .expect("create context");
+    let holder = holder_claims(&ts, "community").await;
+
+    submit_crashing_at(&deps, &holder, Stage::Published).await;
+    let (preview_id, did) = recorded(&ts).await;
+    age_claim(&ts, &preview_id).await;
+    let output = submit(&deps, &holder).await.expect("resumed");
+    assert_eq!(
+        output.summary.integration_did.as_deref(),
+        Some(did.as_str())
+    );
+    assert!(matches!(
+        open_raw_for_test(&output.armored, &output.digest, &SEED),
+        SealedPayloadV1::TemplateBootstrapKeyRoles(ref p) if p.integration.did == did
+    ));
+    assert_eq!(webvh_dids(&ts).await, vec![did]);
+}
+
+/// L1 and R2.1: a failure after the commit strands the DID until the same
+/// request seals it; it is never minted twice, and a request whose bundle was
+/// sealed is refused before minting anything.
+#[tokio::test]
+async fn a_provisioning_that_dies_after_its_commit_seals_the_same_did_once() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    crate::contexts::create_context(&ts.contexts_ks, "community", "Community")
+        .await
+        .expect("create context");
+    let holder = holder_claims(&ts, "community").await;
+
+    submit_crashing_at(&deps, &holder, Stage::Committed).await;
+    let (_, did) = recorded(&ts).await;
+    assert_eq!(webvh_dids(&ts).await, vec![did.clone()], "live, no bundle");
+
+    let output = submit(&deps, &holder)
+        .await
+        .expect("sealed on resubmission");
+    assert_eq!(
+        output.summary.integration_did.as_deref(),
+        Some(did.as_str())
+    );
+    assert_eq!(webvh_dids(&ts).await, vec![did.clone()]);
+
+    // Sealed once: the same request again is refused, and mints nothing.
+    let err = submit(&deps, &holder)
+        .await
+        .err()
+        .expect("already answered");
+    assert!(
+        matches!(err, AppError::Conflict(ref m) if m.contains("already answered")),
+        "{err:?}"
+    );
+    assert_eq!(webvh_dids(&ts).await, vec![did]);
+    assert!(ts.dids_plans_ks.prefix_keys("").await.unwrap().is_empty());
 }
