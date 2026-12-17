@@ -108,6 +108,7 @@ mod connect;
 pub mod elections;
 pub mod git_ns;
 pub mod members;
+pub mod payments;
 pub mod rooms;
 mod send;
 pub mod signin;

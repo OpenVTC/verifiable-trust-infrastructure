@@ -107,6 +107,12 @@ pub const GUIDES: &[Guide] = &[
         source: "docs/03-vtc/booking.md",
         text: include_str!("../../docs/03-vtc/booking.md"),
     },
+    Guide {
+        topic: "payments",
+        title: "Community payment cards (draft: read its warning first)",
+        source: "docs/03-vtc/payments.md",
+        text: include_str!("../../docs/03-vtc/payments.md"),
+    },
 ];
 
 /// The resource URI prefix every guide sits under.

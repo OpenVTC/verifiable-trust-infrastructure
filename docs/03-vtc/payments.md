@@ -1,0 +1,126 @@
+# Community payment cards
+
+> **⚠️ Draft, on the `payments` branch. Read this box before enrolling a card.**
+>
+> - **Who answers for a shared card's spending is not settled.** A community card
+>   is spent by members who do not pay its bill. Whether the cardholder, the
+>   community, its administrators or the member who paid answers for a payment
+>   — to the card issuer, to a seller, or to each other — is **unknown**.
+> - **No liability is taken on** by this software or its authors for anything
+>   spent with a community card, for a payment made or refused, or for a limit
+>   that did or did not hold.
+> - **A legal review is pending.** Until it is done, use a community card only
+>   in a payment provider's test mode, or with a card whose holder has agreed in
+>   writing, outside this software, to every member who can spend with it.
+> - Not released, not reviewed for compliance. Do not use it with a live key.
+
+A VTC built with the `payments` feature holds payment cards for the community
+and lets the members of chosen groups pay with them, within limits its
+administrators set. Design: [payments.md](../05-design-notes/payments.md)
+(*Community cards in a VTC*). The VTA side (the wallet that holds the card and
+pays the seller) is [Agent payments](../02-vta/payments.md).
+
+**No card number is stored, sent or shown by the community.** A card is
+entered on the provider's own page, which enrolling answers. The community
+shows a card by its brand and last four digits, and refuses any request that
+carries what reads as a card number.
+
+## How it fits together
+
+- **The community's VTA holds the card.** The community's own DID is the card's
+  one owner there, in the context set by `[payments] context`. The community
+  never holds a card number or a payment credential.
+- **Administrators govern it.** Holding `vtc.payments.manage` (for every card,
+  or one: `card:<cardId>`) lets an administrator see a card, change it and
+  decide its payments.
+- **Groups spend it.** A card is opened to a group with the group's own limits,
+  sellers and end date; that is one mandate at the VTA, given to the community.
+  The card's own limits still count every group's payments together.
+- **Members ask the community to pay.** A member of a group the card is open to
+  sends `payments/community/pay`. The community checks they are an active
+  member now and pays under that group's mandate. The VTA reads the seller's
+  request and pays the seller itself.
+
+## Turning it on
+
+```bash
+cargo build -p vtc-service --features payments
+```
+
+```toml
+[payments]
+# The context at the community's VTA the cards are in. Absent: `vta_context`.
+context = "community"
+```
+
+The community's VTA must be built with `payments` too and reached over the
+VTA link the community already uses (TSP, else DIDComm). Absent `[payments]`,
+every card task answers `payments:walletUnavailable`.
+
+Give the administrators who will govern cards `vtc.payments.manage`
+([admin-access.md](admin-access.md)).
+
+## Governing a card (`cnm payments`)
+
+```bash
+cnm payments limits-init --currency USD --per-payment 5000 --per-day 20000 -o limits.json
+cnm payments cards enrol --label "Team card" --rail dev.simulated --limits limits.json
+cnm payments cards list
+cnm payments groups open <card-id> <group-id> --limits group-limits.json --days 90
+cnm payments transactions <card-id>
+```
+
+Amounts are in minor units (cents). Every limit is required: there is no
+unlimited.
+
+**Changes that can start or widen spending wait for approval:** enrolling,
+changing limits, opening a card to a group, lifting a freeze and deleting. Each
+takes your passkey gesture, then the consent of the other administrators who
+may approve `vtc.payments.manage`, by the community's consent threshold
+(`cnm actions`). Nothing is sent to the VTA until the last approval; then it
+runs, with every check made again. In single-administrator mode your own
+gesture is enough.
+
+**Stops are at once:**
+
+```bash
+cnm payments cards freeze <card-id> --reason "lost phone"
+cnm payments groups close <card-id> <group-id>
+```
+
+A stop holds at the community before the VTA is asked. If the VTA cannot be
+reached the answer is `payments:walletUnavailable`, but the community already
+pays nothing more with that card (or for that group); send the command again
+once the VTA answers. A mandate the VTA did not revoke is retried at the next
+change to the card.
+
+**A payment outside a group's limits waits for one administrator.** It shows in
+`transactions` as *waiting for a governor*:
+
+```bash
+cnm payments decide <card-id> <reference> approve
+```
+
+Deciding takes your passkey gesture, bound to that one decision. Approving
+gives the VTA a one-off mandate for exactly that payment; declining cancels it.
+
+## Paying as a member
+
+A member's agent (or `vtc-mcp`'s `vtc_call`) sends:
+
+- `payments/community/mine` — the cards open to the member's groups;
+- `payments/community/pay` — `cardId`, `groupId`, the member's own `reference`
+  and the `target` to buy; sending the same reference again asks about the
+  same payment;
+- `payments/community/status` — where one of the member's own payments stands.
+
+A member sees their own reference and themselves as the payer. The VTA sees
+only the community and a reference of the community's own.
+
+## What a community card cannot do
+
+- Pay without a group: there is no personal use of a community card.
+- Be seen by an administrator who governs no part of it, or by a member whose
+  group it is not open to now: both get the same `payments:instrumentNotFound`
+  as a card that does not exist.
+- Carry a card number anywhere but the provider's page.

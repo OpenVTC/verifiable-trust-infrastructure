@@ -14,6 +14,7 @@ mod member;
 mod members;
 mod networks;
 mod onboard;
+mod payments;
 mod pnm_profile;
 mod rooms;
 mod setup;
@@ -306,6 +307,14 @@ enum Commands {
     Boards {
         #[command(subcommand)]
         command: boards::BoardsCommands,
+    },
+
+    /// The community's payment cards: enrol and govern them, open them to groups, read and
+    /// decide their payments (`payments/community/*`, a VTC built with `payments`). Read
+    /// `docs/03-vtc/payments.md` first: who is liable for a shared card is not settled.
+    Payments {
+        #[command(subcommand)]
+        command: payments::PaymentsCommands,
     },
 
     /// The community's polls, surveys and elections: create them from a manifest, list,
@@ -1225,6 +1234,7 @@ fn requires_auth(cmd: &Commands) -> bool {
             | Commands::Networks { .. }
             | Commands::Elections { .. }
             | Commands::Boards { .. }
+            | Commands::Payments { .. }
             | Commands::Consent { .. }
             | Commands::Actions { .. }
             | Commands::Access { .. }
@@ -1978,6 +1988,18 @@ async fn main() {
             match community_vtc(&cli.community, &cli.vtc_did, &url_override, &cnm_config).await {
                 Ok((key, target)) => {
                     boards::run(command, &key, &target, cli.transport.into()).await
+                }
+                Err(e) => Err(e),
+            }
+        }
+        // Offline: starting limits need nothing from the community.
+        Commands::Payments {
+            command: command @ payments::PaymentsCommands::LimitsInit { .. },
+        } => payments::run_limits_init(command),
+        Commands::Payments { command } => {
+            match community_vtc(&cli.community, &cli.vtc_did, &url_override, &cnm_config).await {
+                Ok((key, target)) => {
+                    payments::run(command, &key, &target, cli.transport.into()).await
                 }
                 Err(e) => Err(e),
             }

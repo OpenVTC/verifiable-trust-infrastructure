@@ -1625,7 +1625,11 @@ When adding a flow, add it here and a line to the root index.
   themselves as the agent, never the community's.
 - **Code**: `vtc-service/src/community_payments.rs`,
   `vtc-service/src/trust_tasks/payment_tasks.rs`, `vtc-service/tests/it/community_payments.rs`.
-- **Docs**: `docs/05-design-notes/payments.md` (*Community cards in a VTC*).
+- **Clients**: `vtc_client::payments`, `cnm payments …` (`cnm-cli/src/payments.rs`), and
+  `vtc-mcp`'s `vtc_call` (every pinned URI; the guard classes them in
+  `vti-mcp-common/src/guard.rs`) with the guide `vtc://guide/payments`.
+- **Docs**: `docs/03-vtc/payments.md` (keep its liability warning first),
+  `docs/05-design-notes/payments.md` (*Community cards in a VTC*).
 
 ### VTC notifications (`notifications/*`, VTI-NTF-040 – 063)
 - **What**: The community as **originator** of the `election` kind — an election under a

@@ -60,6 +60,7 @@ built against:
 | `vtc://guide/badges` | [Member badges](badges.md) |
 | `vtc://guide/events` | [Community events, meetings and scheduling polls](events.md) |
 | `vtc://guide/booking` | [Booking pages](booking.md) |
+| `vtc://guide/payments` | [Community payment cards](payments.md) (draft: who answers for a shared card is not settled) |
 
 **Prompts.** One per multi-step job, each an ordered brief: the preconditions
 to check, the tasks to send in order, which of them **park** on the action

@@ -427,6 +427,9 @@ Design: payments.md §10, *Community cards in a VTC* (decided 2026-12-17).
   (`Act::ChangePaymentCard`, five action-list kinds); the VTA calls through
   `VtaLink`. Stops hold locally first; owed revocations retried at the next
   change. `vtc-service/tests/it/community_payments.rs` (eight, a stand-in VTA).
-- [ ] **V4 — `cnm payments …` and `vtc-mcp` tools.**
+- [x] **V4 — `cnm payments …` and `vtc-mcp` tools.** `vtc_client::payments`
+  (every task, schema-checked); `cnm payments` (`limits-init` offline, `cards`,
+  `groups`, `transactions`, `decide`); `vtc-mcp` sends them through `vtc_call`
+  and serves `docs/03-vtc/payments.md` as `vtc://guide/payments`.
 - [ ] **V5 — The admin console and member portal pages.**
 - [ ] **V6 — End to end**: a VTC and its VTA with a simulated seller.

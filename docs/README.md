@@ -245,6 +245,9 @@ How to operate and integrate against a VTC.
   member's page, tiers proven not asserted, slots clear of busy time.
 - **[Bookable resources](03-vtc/resources.md)** — the rooms, equipment and
   vehicles a community owns, booked for its events or standalone.
+- **[Community payment cards](03-vtc/payments.md)** — draft, on the `payments`
+  branch: cards the community holds at its VTA, governed by administrators and
+  spent by groups' members. Who answers for a shared card is not settled.
 - **[Rooms the community owns](03-vtc/community-rooms.md)** — turning on
   community-owned data rooms and running one.
 - **[Room storage](03-vtc/room-storage.md)** — storage configs (local, S3,
