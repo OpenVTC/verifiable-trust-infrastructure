@@ -200,7 +200,7 @@ uniffi = "0.33"
 # 0.55 is the chrono-free trust-tasks generation (trust-tasks-rs 0.46), with
 # `affinidi-messaging-sdk` 0.55, tdk-common 0.10, data-integrity 0.11,
 # did-resolver-cache-sdk 0.11 and affinidi-tsp 0.7.
-affinidi-tdk = "0.55"
+affinidi-tdk = "0.59"
 # Raw crypto primitives (ed25519↔x25519 conversion, did:key helpers). Pulled
 # directly so sealed-transfer can use `affinidi_crypto::did_key::*` without
 # going through the higher-level Secret wrapper in secrets-resolver.
@@ -386,7 +386,7 @@ affinidi-messaging-core = "0.1.12"
 # 0.55.2: ML-KEM-1024 key agreement in the hybrid DIDComm envelope.
 # 0.55.3: the monitor/event 0.4 decoder `affinidi-messaging-mediator-admin`
 # 0.65 (pnm's console) calls; its own manifest still asks for 0.55.2.
-affinidi-messaging-sdk = { version = "0.55.3", default-features = false }
+affinidi-messaging-sdk = { version = "0.57", default-features = false }
 # Async `Stream` combinators (`StreamExt`, `BoxStream`) for draining the
 # delivery layer's `subscribe()` inbound. Matches the `= "0.3"` pin the
 # services already use directly.
