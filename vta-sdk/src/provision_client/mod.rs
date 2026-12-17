@@ -49,6 +49,7 @@ pub mod diagnostics;
 pub mod driver;
 pub mod error;
 pub mod event;
+pub mod grant;
 pub mod intent;
 pub mod messages;
 pub mod resolve;

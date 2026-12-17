@@ -266,7 +266,7 @@ version of each is fail-*open*:
 | `tee.kms.allow_anchor_init = true` *(only if `anchor.table_name` also baked-required)* | `public_url` |
 | `tee.attestation_cache_ttl`, `tee.allowed_did_methods` | `vta_name` (optional) |
 | `tee.kms.admin_context_id` | `tee.kms.anchor.table_name` |
-| `tee.kms.key_assurance_level` (default 2; a parent choosing it could lower a fleet enclave's first-boot identity to level 1) | — |
+| `tee.kms.key_assurance_level` (default 1, 2 opt-in; a parent choosing it could change the level of a fleet enclave's first-boot identity) | — |
 | `resolver_url`, `server.*` (bar the operation budget), `store.*`, `log.*`, `services.*` | `tee.kms.anchor.writer_credential_ciphertext` (self-protecting — KMS-sealed) |
 | `policy.*`, `trusted_presentation_verifiers` | `messaging.setup_acl` — opens the VTA's *own* account on the chosen mediator; no power beyond choosing `mediator_did` |
 | — | `tee.bootstrap_claim_did` (Ed25519 `did:key`; authorizes who may claim Mode B, grants nothing itself) |
