@@ -185,6 +185,8 @@ pub mod member_role_tasks;
 pub(crate) mod room_admin_tasks;
 // The administrators' view of the OpenID4VP verifier identities (#1988).
 pub(crate) mod oid4vp_tasks;
+#[cfg(feature = "payments")]
+pub(crate) mod payment_tasks;
 pub(crate) mod storage_tasks;
 // Direct admission: adding a member without a join request, and making an
 // existing ACL entry a membership — decided by the community's `admission`
@@ -1155,6 +1157,25 @@ pub(crate) async fn capable_signer(
     let actor = admin_signer(state, ctx, doc).await?;
     actor
         .require(cap, resource)
+        .map_err(|e| app_error_to_reject(doc, &e))?;
+    Ok(actor)
+}
+
+/// [`capable_signer`] for a capability held anywhere: community-wide, or at any
+/// resource. The handler then asks which resources.
+#[cfg(feature = "payments")]
+pub(crate) async fn capable_signer_any(
+    state: &AppState,
+    ctx: &JoinAuthCtx,
+    doc: &TrustTask<Value>,
+    cap: crate::acl::Capability,
+) -> Result<crate::acl::AdminActor, TrustTaskOutcome> {
+    let actor = admin_signer(state, ctx, doc).await?;
+    if actor.can_any(cap) {
+        return Ok(actor);
+    }
+    actor
+        .require(cap, None)
         .map_err(|e| app_error_to_reject(doc, &e))?;
     Ok(actor)
 }

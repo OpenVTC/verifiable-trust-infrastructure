@@ -166,6 +166,12 @@ async fn build_state(public_url: Option<&str>) -> (AppState, tempfile::TempDir) 
                 .unwrap(),
             None,
         ),
+        community_payments: vtc_service::community_payments::CommunityPayments::new(
+            store
+                .keyspace(vtc_service::store::keyspaces::COMMUNITY_PAYMENTS)
+                .unwrap(),
+            None,
+        ),
         directory: std::sync::Arc::new(vtc_service::directory::Directory::new(
             store
                 .keyspace(vtc_service::store::keyspaces::DIRECTORY)

@@ -1,0 +1,653 @@
+//! The community's payment cards (`payments/community/*/0.1`, feature `payments`),
+//! driven through the signed-document door as a governor's and a member's clients do.
+//!
+//! The community's VTA is a stand-in holding the cards: it answers what this
+//! community asks of it and records every request, so a test can say what was sent
+//! and what was not. The rules held here:
+//!
+//! - a change that can start or widen spending parks for another governor, and
+//!   nothing reaches the VTA before the approval;
+//! - a member pays only under a group the card is open to, as the community, with
+//!   the group's mandate and a reference of the community's own;
+//! - a stop holds here first, whatever the VTA answers;
+//! - no card number is stored or sent.
+
+#![cfg(feature = "payments")]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::http::StatusCode;
+use chrono::Utc;
+use serde_json::{Value, json};
+use trust_tasks_rs::TrustTask;
+use vti_rooms_dtg::test_support::Party;
+
+use vtc_service::acl::{AdminAuthority, VtcAclEntry, VtcRole, store_acl_entry};
+use vtc_service::config::PaymentsConfig;
+use vtc_service::members::{Member, store_member};
+use vtc_service::rooms::vta_storage::{PeerError, VtaChannel};
+use vtc_service::test_support::{TEST_VTC_DID, TestVtc};
+
+use crate::common::second_party::Gesturer;
+use crate::common::signed::{error_code, post, seed_role, signed};
+
+const RP_ORIGIN: &str = "https://vtc.example.com";
+const SPEC: &str = "https://trust-tasks.affinidi.com/spec/payments";
+const GROUP: &str = "grp_TeamTeamTeamTeam01";
+
+fn task(name: &str) -> String {
+    format!("{SPEC}/community/{name}/0.1")
+}
+
+fn wallet(name: &str) -> String {
+    format!("{SPEC}/{name}/0.1")
+}
+
+/// A `trust-task-error` reply's code.
+fn tt_error_code(doc: &Value) -> &str {
+    error_code(doc).unwrap_or_default()
+}
+
+fn policy() -> Value {
+    json!({ "lines": [{
+        "currency": "USD",
+        "perPayment": 5000,
+        "day": { "amount": 10000, "count": 10 },
+        "week": { "amount": 20000, "count": 20 },
+        "month": { "amount": 50000, "count": 50 },
+    }] })
+}
+
+// ─── the community's VTA, standing in ───────────────────────────────────
+
+#[derive(Default)]
+struct Wallet {
+    calls: Vec<(String, Value)>,
+    /// What `payments/pay` answers next: `paid` unless set.
+    next: Option<&'static str>,
+    /// Requests the stand-in does not answer.
+    silent: Vec<String>,
+    frozen: bool,
+    mandates: u32,
+}
+
+#[derive(Clone, Default)]
+struct FakeVta(Arc<Mutex<Wallet>>);
+
+impl FakeVta {
+    fn calls_of(&self, name: &str) -> Vec<Value> {
+        let uri = wallet(name);
+        self.0
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .filter(|(t, _)| *t == uri)
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    fn silence(&self, name: &str) {
+        self.0.lock().unwrap().silent.push(wallet(name));
+    }
+
+    fn answer_pay(&self, next: &'static str) {
+        self.0.lock().unwrap().next = Some(next);
+    }
+}
+
+fn reply(type_uri: &str, payload: Value) -> TrustTask<Value> {
+    serde_json::from_value(json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": type_uri,
+        "threadId": "urn:uuid:00000000-0000-4000-8000-000000000001",
+        "issuer": "did:example:community-vta",
+        "recipient": TEST_VTC_DID,
+        "issuedAt": Utc::now().to_rfc3339(),
+        "payload": payload,
+    }))
+    .unwrap()
+}
+
+fn instrument(frozen: bool) -> Value {
+    json!({
+        "instrumentId": "ins_team",
+        "kind": "ownerCard",
+        "owner": TEST_VTC_DID,
+        "label": "Team card",
+        "brand": "visa",
+        "lastFour": "4242",
+        "scope": { "kind": "contextTree", "path": "community" },
+        "status": if frozen { "frozen" } else { "active" },
+        "rails": [],
+    })
+}
+
+fn payment(reference: &str, state: &str) -> Value {
+    json!({
+        "reference": reference,
+        "instrumentId": "ins_team",
+        "context": "community",
+        "agent": TEST_VTC_DID,
+        "target": "https://shop.example.com/item",
+        "state": state,
+        "requestedAt": "2026-12-17T10:00:00Z",
+        "updatedAt": "2026-12-17T10:00:00Z",
+        "amount": { "amount": 1200, "currency": "USD" },
+        "seller": { "id": "shop.example.com", "displayName": "Shop", "verified": true },
+    })
+}
+
+#[async_trait]
+impl VtaChannel for FakeVta {
+    async fn exchange(
+        &self,
+        type_uri: &str,
+        payload: &Value,
+        _timeout: Duration,
+    ) -> Result<TrustTask<Value>, PeerError> {
+        let mut w = self.0.lock().unwrap();
+        w.calls.push((type_uri.to_string(), payload.clone()));
+        if w.silent.iter().any(|s| s == type_uri) {
+            return Err(PeerError::Transient("no answer within the timeout".into()));
+        }
+        let name = type_uri
+            .strip_prefix(&format!("{SPEC}/"))
+            .and_then(|s| s.strip_suffix("/0.1"))
+            .unwrap_or(type_uri)
+            .to_string();
+        let answer = match name.as_str() {
+            "instruments/enrol" => json!({ "instrument": instrument(false) }),
+            "instruments/get" => json!({
+                "instrument": instrument(w.frozen),
+                "policy": policy(),
+                "approval": { "lines": [{ "currency": "USD", "proof": "never" }] },
+            }),
+            "instruments/delete" | "mandates/revoke" => json!({}),
+            "policy/set" => {
+                json!({ "instrument": instrument(w.frozen), "policy": payload["policy"] })
+            }
+            "freeze" => {
+                w.frozen = true;
+                json!({ "instrument": instrument(true), "credentialsRevoked": 1 })
+            }
+            "unfreeze" => {
+                w.frozen = false;
+                json!({ "instrument": instrument(false) })
+            }
+            "mandates/create" => {
+                w.mandates += 1;
+                json!({ "mandate": {
+                    "mandateId": format!("man_{}", w.mandates),
+                    "instrumentId": "ins_team",
+                    "owner": TEST_VTC_DID,
+                    "agent": payload["agent"],
+                    "issuedAt": "2026-12-17T10:00:00Z",
+                    "terms": payload["terms"],
+                } })
+            }
+            "pay" => {
+                let next = w.next.take().unwrap_or("paid");
+                let state = match next {
+                    "awaitingApproval" => "awaitingApproval",
+                    _ => "captured",
+                };
+                json!({ "payment": payment(payload["reference"].as_str().unwrap(), state), "next": next })
+            }
+            "status" | "cancel" => {
+                json!({ "payment": payment(payload["reference"].as_str().unwrap(), "awaitingApproval") })
+            }
+            "transactions/list" => {
+                let refs: Vec<String> = w
+                    .calls
+                    .iter()
+                    .filter(|(t, _)| *t == wallet("pay"))
+                    .map(|(_, p)| p["reference"].as_str().unwrap().to_string())
+                    .collect();
+                let mut seen = std::collections::BTreeSet::new();
+                let payments: Vec<Value> = refs
+                    .into_iter()
+                    .filter(|r| seen.insert(r.clone()))
+                    .map(|r| payment(&r, "captured"))
+                    .collect();
+                json!({ "payments": payments })
+            }
+            other => panic!("the stand-in serves no {other}"),
+        };
+        Ok(reply(&format!("{type_uri}#response"), answer))
+    }
+}
+
+// ─── the community ──────────────────────────────────────────────────────
+
+struct Fixture {
+    vtc: TestVtc,
+    vta: FakeVta,
+    gesturer: Gesturer,
+    /// Two governors: one asks, the other approves.
+    alice: Party,
+    bob: Party,
+    member: Party,
+}
+
+async fn governor(vtc: &TestVtc) -> Party {
+    let p = Party::new();
+    let admin = AdminAuthority::community_admin();
+    store_acl_entry(
+        &vtc.state.acl_ks,
+        &VtcAclEntry {
+            did: p.did.clone(),
+            role: VtcRole::implied_by(admin.admin_role.as_ref()),
+            label: None,
+            admin,
+            delegated_by: None,
+            created_at: 0,
+            created_by: "did:key:vtc-install".into(),
+            updated_at: None,
+            updated_by: None,
+            expires_at: None,
+            resource_grants: Vec::new(),
+            group_grants: Vec::new(),
+            label_set_by_subject: false,
+            suspension: None,
+        },
+    )
+    .await
+    .unwrap();
+    p
+}
+
+async fn fixture_with(payments: bool) -> Fixture {
+    let vta = FakeVta::default();
+    let mut builder = TestVtc::builder()
+        .vtc_did(TEST_VTC_DID)
+        .with_public_url(RP_ORIGIN)
+        .with_signers(true)
+        .with_audit(true)
+        .with_payments_wallet(Arc::new(vta.clone()));
+    if payments {
+        builder = builder.with_payments(PaymentsConfig {
+            context: Some("community".into()),
+        });
+    }
+    let vtc = builder.build().await;
+    vtc_service::policy::default::install_defaults(
+        &vtc.state.policies_ks,
+        &vtc.state.active_policies_ks,
+    )
+    .await
+    .unwrap();
+    let mut gesturer = Gesturer::new();
+    let alice = governor(&vtc).await;
+    let bob = governor(&vtc).await;
+    gesturer.enrol(&vtc, &alice.did).await;
+    gesturer.enrol(&vtc, &bob.did).await;
+    let member = Party::new();
+    seed_role(&vtc, &member.did, VtcRole::Member, &[]).await;
+    store_member(&vtc.state.members_ks, &Member::fresh(&member.did))
+        .await
+        .unwrap();
+    Fixture {
+        vtc,
+        vta,
+        gesturer,
+        alice,
+        bob,
+        member,
+    }
+}
+
+async fn fixture() -> Fixture {
+    fixture_with(true).await
+}
+
+impl Fixture {
+    async fn send(&self, by: &Party, name: &str, payload: Value) -> (StatusCode, Value) {
+        post(&self.vtc, &signed(by, &task(name), payload).await).await
+    }
+
+    /// Alice asks, Bob approves.
+    async fn through(&mut self, name: &str, payload: Value) -> (StatusCode, Value) {
+        let doc = signed(&self.alice, &task(name), payload).await;
+        let Fixture {
+            vtc,
+            gesturer,
+            alice,
+            bob,
+            ..
+        } = self;
+        gesturer.send_through(vtc, alice, &[&*bob], &doc).await
+    }
+
+    async fn enrol(&mut self) -> String {
+        let (status, doc) = self
+            .through(
+                "cards/enrol",
+                json!({ "label": "Team card", "railId": "dev.simulated", "policy": policy() }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{doc}");
+        doc["payload"]["card"]["cardId"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// A group with the member in it, seeded as the groups tasks would leave it.
+    async fn group_with_member(&self) {
+        let ks = self.vtc.state.directory.ks();
+        let now = Utc::now();
+        let group = serde_json::from_value(json!({
+            "groupId": GROUP,
+            "groupDid": "did:key:z6MkGroup",
+            "signingKeyId": "k",
+            "name": "Team",
+            "joinPolicy": "request",
+            "visibility": "members",
+            "showMembers": "members",
+            "issuesCredentials": false,
+            "createdAt": now,
+            "updatedAt": now,
+        }))
+        .unwrap();
+        vtc_service::groups::put(ks, &group).await.unwrap();
+        let (status, card) = post(
+            &self.vtc,
+            &signed(
+                &self.member,
+                "https://trusttasks.org/spec/vtc/directory/card/show/0.1",
+                json!({}),
+            )
+            .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{card}");
+        let entry = card["payload"]["card"]["entryId"].as_str().unwrap();
+        let m = serde_json::from_value(json!({
+            "groupId": GROUP,
+            "entryId": entry,
+            "source": "added",
+            "since": now,
+            "state": "active",
+        }))
+        .unwrap();
+        vtc_service::groups::put_membership(ks, &m).await.unwrap();
+    }
+
+    async fn open(&mut self, card: &str) -> Value {
+        let (status, doc) = self
+            .through(
+                "groups/open",
+                json!({
+                    "cardId": card,
+                    "groupId": GROUP,
+                    "policy": policy(),
+                    "sellers": { "kind": "anyVerified" },
+                    "notAfter": "2027-12-31T00:00:00Z",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{doc}");
+        doc
+    }
+
+    async fn pay(&self, card: &str, reference: &str) -> (StatusCode, Value) {
+        self.send(
+            &self.member,
+            "pay",
+            json!({
+                "cardId": card,
+                "groupId": GROUP,
+                "reference": reference,
+                "target": "https://shop.example.com/item",
+            }),
+        )
+        .await
+    }
+}
+
+// ─── governors ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn enrolling_a_card_waits_for_another_governor_and_sends_nothing_before() {
+    let mut fix = fixture().await;
+    // Alice alone: parked, and nothing sent to the VTA.
+    let doc = signed(
+        &fix.alice,
+        &task("cards/enrol"),
+        json!({ "label": "Team card", "railId": "dev.simulated", "policy": policy() }),
+    )
+    .await;
+    let (_, first) = post(&fix.vtc, &doc).await;
+    fix.gesturer.gesture(&fix.vtc, &fix.alice, &first).await;
+    let (_, parked) = post(&fix.vtc, &doc).await;
+    assert!(
+        crate::common::second_party::parked_action(&parked).is_some(),
+        "{parked}"
+    );
+    assert!(fix.vta.calls_of("instruments/enrol").is_empty());
+
+    let card = fix.enrol().await;
+    assert_eq!(card, "ins_team");
+    let sent = fix.vta.calls_of("instruments/enrol");
+    assert_eq!(sent.len(), 1);
+    // Scoped to the configured context; approval rules `never` for each currency:
+    // the governors' step-up here is the owner's presence.
+    assert_eq!(
+        sent[0]["scope"],
+        json!({ "kind": "contextTree", "path": "community" })
+    );
+    assert_eq!(
+        sent[0]["approval"],
+        json!({ "lines": [{ "currency": "USD", "proof": "never" }] })
+    );
+
+    let (status, list) = fix.send(&fix.bob, "cards/list", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let c = &list["payload"]["cards"][0];
+    assert_eq!(c["cardId"], "ins_team");
+    assert_eq!(c["lastFour"], "4242");
+    assert_eq!(c["enrolledBy"], json!(fix.alice.did));
+}
+
+#[tokio::test]
+async fn without_payments_configured_every_task_is_wallet_unavailable() {
+    let fix = fixture_with(false).await;
+    let (status, doc) = fix.send(&fix.alice, "cards/list", json!({})).await;
+    assert_ne!(status, StatusCode::OK);
+    assert_eq!(tt_error_code(&doc), "payments:walletUnavailable", "{doc}");
+    assert!(fix.vta.0.lock().unwrap().calls.is_empty());
+}
+
+#[tokio::test]
+async fn a_member_pays_under_the_groups_mandate_as_the_community() {
+    let mut fix = fixture().await;
+    let card = fix.enrol().await;
+    fix.group_with_member().await;
+
+    // Not open to the group yet: not found.
+    let (_, doc) = fix.pay(&card, "order-1").await;
+    assert_eq!(tt_error_code(&doc), "payments:instrumentNotFound", "{doc}");
+    assert!(fix.vta.calls_of("pay").is_empty());
+
+    let opened = fix.open(&card).await;
+    let group = &opened["payload"]["card"]["groups"][0];
+    assert_eq!(group["groupId"], GROUP);
+    let mandate = group["mandateId"].as_str().unwrap().to_string();
+    let made = fix.vta.calls_of("mandates/create");
+    assert_eq!(made[0]["agent"], TEST_VTC_DID);
+    assert_eq!(made[0]["terms"]["kind"], "open");
+
+    let (status, mine) = fix.send(&fix.member, "mine", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!(mine["payload"]["cards"][0]["groupId"], GROUP);
+    assert_eq!(mine["payload"]["cards"][0]["lastFour"], "4242");
+
+    let (status, paid) = fix.pay(&card, "order-1").await;
+    assert_eq!(status, StatusCode::OK, "{paid}");
+    assert_eq!(paid["payload"]["next"], "paid");
+    // The member sees their own reference and themselves as the agent.
+    assert_eq!(paid["payload"]["payment"]["reference"], "order-1");
+    assert_eq!(paid["payload"]["payment"]["agent"], json!(fix.member.did));
+    let sent = fix.vta.calls_of("pay");
+    assert_eq!(sent[0]["mandateId"], json!(mandate));
+    assert_eq!(sent[0]["context"], "community");
+    let community_ref = sent[0]["reference"].as_str().unwrap();
+    assert!(community_ref.starts_with("vtc-"), "{community_ref}");
+
+    // The same reference for another target is another payment: refused.
+    let (_, doc) = fix
+        .send(
+            &fix.member,
+            "pay",
+            json!({
+                "cardId": card, "groupId": GROUP, "reference": "order-1",
+                "target": "https://other.example.com/thing",
+            }),
+        )
+        .await;
+    assert_eq!(tt_error_code(&doc), "payments:referenceReused", "{doc}");
+
+    // A governor sees the member and the group beside the payment.
+    let (status, list) = fix
+        .send(&fix.bob, "transactions/list", json!({ "cardId": card }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let row = &list["payload"]["payments"][0];
+    assert_eq!(row["member"], json!(fix.member.did));
+    assert_eq!(row["groupId"], GROUP);
+    assert_eq!(row["memberReference"], "order-1");
+
+    let (status, st) = fix
+        .send(
+            &fix.member,
+            "status",
+            json!({ "cardId": card, "reference": "order-1" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{st}");
+    assert_eq!(st["payload"]["payment"]["reference"], "order-1");
+}
+
+#[tokio::test]
+async fn a_card_number_is_refused_before_anything_is_stored_or_sent() {
+    let mut fix = fixture().await;
+    let card = fix.enrol().await;
+    fix.group_with_member().await;
+    fix.open(&card).await;
+    let (_, doc) = fix.pay(&card, "4242-4242-4242-4242").await;
+    assert_eq!(tt_error_code(&doc), "payments:cardDataRefused", "{doc}");
+    assert!(fix.vta.calls_of("pay").is_empty());
+}
+
+#[tokio::test]
+async fn closing_a_group_stops_its_spending_even_when_the_vta_is_not_reached() {
+    let mut fix = fixture().await;
+    let card = fix.enrol().await;
+    fix.group_with_member().await;
+    fix.open(&card).await;
+    fix.vta.silence("mandates/revoke");
+    let (status, doc) = fix
+        .send(
+            &fix.alice,
+            "groups/close",
+            json!({ "cardId": card, "groupId": GROUP }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(doc["payload"]["card"]["groups"], json!([]));
+    let (_, doc) = fix.pay(&card, "order-2").await;
+    assert_eq!(tt_error_code(&doc), "payments:instrumentNotFound", "{doc}");
+    // The revocation is owed, and sent again at the next change.
+    let owed = fix
+        .vtc
+        .state
+        .community_payments
+        .card(&card)
+        .await
+        .unwrap()
+        .unwrap()
+        .owed_revocations;
+    assert_eq!(owed, vec!["man_1".to_string()]);
+}
+
+#[tokio::test]
+async fn a_freeze_holds_here_first_and_unfreezing_waits_for_another_governor() {
+    let mut fix = fixture().await;
+    let card = fix.enrol().await;
+    fix.group_with_member().await;
+    fix.open(&card).await;
+    fix.vta.silence("freeze");
+    let (_, doc) = fix
+        .send(&fix.alice, "cards/freeze", json!({ "cardId": card }))
+        .await;
+    assert_eq!(tt_error_code(&doc), "payments:walletUnavailable", "{doc}");
+    // The VTA was not reached, and still the community pays nothing with it.
+    let (_, doc) = fix.pay(&card, "order-3").await;
+    assert_eq!(tt_error_code(&doc), "payments:walletRefused", "{doc}");
+    assert!(fix.vta.calls_of("pay").is_empty());
+
+    let (status, doc) = fix
+        .through("cards/unfreeze", json!({ "cardId": card }))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(doc["payload"]["card"]["status"], "active");
+    let (status, _) = fix.pay(&card, "order-3").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_payment_outside_the_mandate_waits_for_one_governor() {
+    let mut fix = fixture().await;
+    let card = fix.enrol().await;
+    fix.group_with_member().await;
+    fix.open(&card).await;
+    fix.vta.answer_pay("awaitingApproval");
+    let (status, paid) = fix.pay(&card, "big-order").await;
+    assert_eq!(status, StatusCode::OK, "{paid}");
+    assert_eq!(paid["payload"]["next"], "awaitingApproval");
+    let reference = fix.vta.calls_of("pay")[0]["reference"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // One governor decides, after a step-up bound to the decision.
+    let doc = signed(
+        &fix.bob,
+        &task("approvals/decide"),
+        json!({ "cardId": card, "reference": reference, "decision": "approve" }),
+    )
+    .await;
+    let (status, decided) = fix
+        .gesturer
+        .send_through(&fix.vtc, &fix.bob, &[], &doc)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert_eq!(
+        decided["payload"]["payment"]["memberReference"],
+        "big-order"
+    );
+    let closed = fix.vta.calls_of("mandates/create");
+    let approval = closed.last().unwrap();
+    assert_eq!(approval["terms"]["kind"], "closed");
+    assert_eq!(approval["terms"]["reference"], json!(reference));
+    assert_eq!(approval["terms"]["seller"], "shop.example.com");
+}
+
+#[tokio::test]
+async fn a_card_another_governor_cannot_see_is_not_found() {
+    let fix = fixture().await;
+    let (_, doc) = fix
+        .send(
+            &fix.alice,
+            "cards/freeze",
+            json!({ "cardId": "ins_nobody" }),
+        )
+        .await;
+    assert_eq!(tt_error_code(&doc), "payments:instrumentNotFound", "{doc}");
+    // A member holds no `vtc.payments.manage`.
+    let (status, _) = fix.send(&fix.member, "cards/list", json!({})).await;
+    assert_ne!(status, StatusCode::OK);
+}

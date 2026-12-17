@@ -205,6 +205,8 @@ fn build() -> Routes {
     let routes = policy_tasks::register(routes);
     let routes = storage_tasks::register(routes);
     let routes = oid4vp_tasks::register(routes);
+    #[cfg(feature = "payments")]
+    let routes = payment_tasks::register(routes);
     let routes = directory_tasks::register(routes);
     let routes = group_tasks::register(routes);
     let routes = board_tasks::register(routes);

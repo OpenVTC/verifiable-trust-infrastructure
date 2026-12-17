@@ -176,8 +176,10 @@ pub struct TestVtcBuilder {
     /// `[rooms.community]`.
     community_rooms: Option<crate::config::CommunityRoomsConfig>,
     groups: Option<crate::config::GroupsConfig>,
+    payments: Option<crate::config::PaymentsConfig>,
     /// The community's VTA, as the key holder of the rooms it owns.
     community_key_holder: Option<Arc<dyn crate::rooms::vta_storage::VtaChannel>>,
+    payments_wallet: Option<Arc<dyn crate::rooms::vta_storage::VtaChannel>>,
     /// `[directory]`, as the directory runs with it.
     directory: crate::directory::model::Settings,
     /// `[voting]`.
@@ -217,6 +219,8 @@ impl Default for TestVtcBuilder {
             room_rate_limits: None,
             community_rooms: None,
             groups: None,
+            payments: None,
+            payments_wallet: None,
             community_key_holder: None,
             directory: crate::directory::model::Settings::default(),
             voting: Default::default(),
@@ -265,6 +269,12 @@ impl TestVtcBuilder {
         self
     }
 
+    /// The community's payment cards (`[payments]`), turned on.
+    pub fn with_payments(mut self, config: crate::config::PaymentsConfig) -> Self {
+        self.payments = Some(config);
+        self
+    }
+
     /// The community's groups (`[groups]`), turned on.
     pub fn with_groups(mut self, config: crate::config::GroupsConfig) -> Self {
         self.groups = Some(config);
@@ -278,6 +288,16 @@ impl TestVtcBuilder {
         vta: Arc<dyn crate::rooms::vta_storage::VtaChannel>,
     ) -> Self {
         self.community_key_holder = Some(vta);
+        self
+    }
+
+    /// The community's VTA, as the wallet holding its payment cards — a stand-in a
+    /// test scripts.
+    pub fn with_payments_wallet(
+        mut self,
+        vta: Arc<dyn crate::rooms::vta_storage::VtaChannel>,
+    ) -> Self {
+        self.payments_wallet = Some(vta);
         self
     }
 
@@ -671,6 +691,9 @@ impl TestVtcBuilder {
             }
             None => vti_trust_task_server::budget::BudgetClock::default(),
         };
+        if let Some(payments) = &self.payments {
+            config.payments = Some(payments.clone());
+        }
         if let Some(groups) = &self.groups {
             config.groups = Some(groups.clone());
         }
@@ -875,6 +898,12 @@ impl TestVtcBuilder {
                     .keyspace(crate::store::keyspaces::COMMUNITY_ROOMS)
                     .expect("community_rooms ks"),
                 self.community_key_holder,
+            ),
+            community_payments: crate::community_payments::CommunityPayments::new(
+                store
+                    .keyspace(crate::store::keyspaces::COMMUNITY_PAYMENTS)
+                    .expect("community_payments ks"),
+                self.payments_wallet,
             ),
             directory: Arc::new(crate::directory::Directory::new(
                 store

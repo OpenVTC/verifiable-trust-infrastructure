@@ -95,6 +95,11 @@ impl AdminActor {
         self.entry.can(cap, resource)
     }
 
+    /// Whether the actor holds `cap` anywhere — community-wide or at any resource.
+    pub fn can_any(&self, cap: Capability) -> bool {
+        self.entry.can_any(cap)
+    }
+
     /// [`Self::can`] as a refusal, worded exactly as
     /// [`super::require_capability`] words it: a suspended entry names its
     /// suspension, anything else the capability that is missing.

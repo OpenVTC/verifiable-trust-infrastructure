@@ -36,6 +36,7 @@ pub mod capability_modules;
 pub mod ceremony;
 pub mod community;
 pub mod community_events;
+pub mod community_payments;
 pub mod config;
 pub mod config_store;
 pub mod credentials;

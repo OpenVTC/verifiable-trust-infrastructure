@@ -235,6 +235,17 @@ export const PINNED_TEMPLATE_DIGESTS: Readonly<Record<string, string>> = Object.
     "zQmer3KKgKaxJV2UUTH3jyEVyQeaQ2MuBHZvfYxAerEka2L",
   [pinKey("rooms.storage.migrate", `${SPEC}/vtc/rooms/storage/migrate/0.3`)]:
     "zQmdLkFUd8giwGZH79H1htDfCrSxJWE9mKwpSSkbhhQRjGy",
+  // Community payment cards (the draft `payments/community/*` family, feature `payments`).
+  [pinKey("payments.card.enrol", "https://trust-tasks.affinidi.com/spec/payments/community/cards/enrol/0.1")]:
+    "zQmdLgA84epVDerTh8gfy92G9Qi7Qtc7HpdDFZZhq7MhXE6",
+  [pinKey("payments.card.limits", "https://trust-tasks.affinidi.com/spec/payments/community/cards/limits/0.1")]:
+    "zQmfBZe8GaxUQGKdS2puzWTVHXHDMcK6RnYxDrFDxcfRxgD",
+  [pinKey("payments.card.groupOpen", "https://trust-tasks.affinidi.com/spec/payments/community/groups/open/0.1")]:
+    "zQmPMsE1cHMnJmiJbXnQqsf1REBcTY6aRoJPKLfCrcA8RpT",
+  [pinKey("payments.card.unfreeze", "https://trust-tasks.affinidi.com/spec/payments/community/cards/unfreeze/0.1")]:
+    "zQmTq8EpbEqJqCBkQwicBNhH3Q733Die9dJdMp71RJKMV9x",
+  [pinKey("payments.card.delete", "https://trust-tasks.affinidi.com/spec/payments/community/cards/delete/0.1")]:
+    "zQmWjaqtLf6Bp197w3vFkSXnDueihnSsDzqA3sZVoSqcZ8T",
 });
 
 function pinKey(kind: string, typeUri: string): string {

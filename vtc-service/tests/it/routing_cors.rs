@@ -63,6 +63,7 @@ fn cfg_with(routing: RoutingConfig, cors: CorsConfig) -> AppConfig {
         boards: Default::default(),
         events: Default::default(),
         groups: None,
+        payments: None,
         dids: Default::default(),
         credentials: Default::default(),
         webauthn: Default::default(),

@@ -246,6 +246,15 @@ jobs:
       # core. Doctests run separately — nextest does not run them.
       - run: cargo nextest run --profile ci -p vtc-service -p vtc-client --no-fail-fast
 
+      # Community payment cards (`payments`, off by default, so the step above
+      # compiles none of `trust_tasks::payment_tasks` or its tests). On the
+      # `payments` branch only, until it merges.
+      - name: vtc-service payments
+        if: ${{ !cancelled() }}
+        run: |
+          cargo clippy -p vtc-service --features payments --all-targets -- -D warnings
+          cargo nextest run --profile ci -p vtc-service --features payments --no-fail-fast -E 'test(payment) | test(summary) | test(census)'
+
       - name: Doctests
         if: ${{ !cancelled() }}
         run: cargo test -p vtc-service -p vtc-client --doc --no-fail-fast

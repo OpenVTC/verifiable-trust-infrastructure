@@ -61,8 +61,35 @@
         },
         "wait": {
           "type": "string",
-          "maxLength": 64,
-          "description": "With `tryLater`: why, as the Wallet answered."
+          "enum": [
+            "railUnavailable",
+            "sellerUnavailable",
+            "sellerReview",
+            "outcomeUnknown",
+            "instrumentStopped"
+          ],
+          "description": "Why to try later, when `next` is `tryLater`. `instrumentStopped`: the payment waits for its owner and the instrument has been frozen or suspended since; nothing happens until the owner lifts the stop."
+        },
+        "delivery": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "body"
+          ],
+          "description": "What the seller served for the paid request, where the checkout protocol returns it with the payment. Present once, in the response that first reports `paid`.",
+          "properties": {
+            "contentType": {
+              "type": "string",
+              "maxLength": 256,
+              "description": "The media type the seller named."
+            },
+            "body": {
+              "type": "string",
+              "maxLength": 1398104,
+              "pattern": "^[A-Za-z0-9_-]*$",
+              "description": "The body, base64url without padding. At most 1 MiB decoded."
+            }
+          }
         }
       }
     }

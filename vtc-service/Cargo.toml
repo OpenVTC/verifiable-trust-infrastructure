@@ -53,6 +53,12 @@ default = ["setup", "keyring", "website", "admin-ui", "tsp", "jemalloc"]
 ## (`--no-default-features`) to profile against the system allocator.
 jemalloc = ["dep:tikv-jemallocator"]
 
+# Community payment cards (`payments/community/*`, the draft `vti-specs-payments`
+# family; on the `payments` branch). Off by default, as the VTA's `payments` is: the
+# records, the capability and the action-list kinds are built without it, and only
+# the tasks are served with it.
+payments = []
+
 # Hidden-vetter admission (ZKP), development branch `zkp-pcs`. Off by default and
 # never in `default`. It adds no curve the graph did not already have —
 # `bls12_381_plus` arrives with `affinidi-bbs` behind the `bbs` feature — but it

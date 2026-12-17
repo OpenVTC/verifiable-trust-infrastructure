@@ -226,6 +226,9 @@ pub struct AppState {
     /// The rooms this community owns (`crate::rooms::community`): the owner's record,
     /// in its own keyspace, and the community's VTA that holds the rooms' keys.
     pub community_rooms: Arc<crate::rooms::community::CommunityRooms>,
+    /// The community's payment cards (`crate::community_payments`): its records, in their
+    /// own keyspace, and the community's VTA that holds the cards.
+    pub community_payments: Arc<crate::community_payments::CommunityPayments>,
     /// The member directory (`crate::directory`): its schema and every
     /// member's card, in its own keyspace.
     pub directory: Arc<crate::directory::Directory>,
@@ -936,6 +939,15 @@ pub async fn run(
             .map(|l| l as Arc<dyn crate::rooms::vta_storage::VtaChannel>),
     );
 
+    // The community's payment cards (`community_payments`): its VTA holds them,
+    // reached over the same link. Without one, every task is `walletUnavailable`.
+    let community_payments = crate::community_payments::CommunityPayments::new(
+        at_rest.keyspace(keyspaces::COMMUNITY_PAYMENTS)?,
+        vta_link
+            .clone()
+            .map(|l| l as Arc<dyn crate::rooms::vta_storage::VtaChannel>),
+    );
+
     // The member directory (`crate::directory`). Its settings are the
     // operator's `[directory]`; one it cannot use stops the boot rather than
     // run wider than written.
@@ -1158,6 +1170,7 @@ pub async fn run(
         room_files,
         room_storage,
         community_rooms,
+        community_payments,
         directory,
         community_logo: Arc::new(crate::community::logo::LogoState::default()),
         elections,

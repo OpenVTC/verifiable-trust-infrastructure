@@ -167,6 +167,12 @@ pub struct AppConfig {
     /// naming this section. Writing it is what turns them on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups: Option<GroupsConfig>,
+    /// The community's payment cards (`[payments]`, the `payments/community/*` tasks,
+    /// feature `payments`): the context at the community's VTA its cards are scoped
+    /// to. **Absent means off**: every task is refused `payments:walletUnavailable`
+    /// naming this section.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payments: Option<PaymentsConfig>,
     /// Where the identities this community mints — its groups' and its own
     /// rooms' — are published (`[dids] webvh_server`): the file layer of the
     /// runtime key `dids.webvh_server` (`crate::did_hosting`). **Absent means
@@ -435,6 +441,23 @@ impl From<CommunityIssuerScope> for dtg_credentials::IssuerScope {
             CommunityIssuerScope::Public => Self::Public,
         }
     }
+}
+
+/// The community's payment cards (`[payments]`; payments design note §10, *Community
+/// cards in a VTC*).
+///
+/// The community's VTA holds every card and enforces its limits; this community is
+/// each card's single owner there. It reaches the VTA over the messaging link it
+/// already keeps, so `vta_did` and `[messaging]` are needed too, and this community's
+/// DID needs an entry at the VTA in `context` holding the seven `payment-*`
+/// capabilities, and no administrator role.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub struct PaymentsConfig {
+    /// The context at the community's VTA the cards are scoped to (a path, as the
+    /// VTA names it). Absent: `vta_context`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
 }
 
 /// Where the community's groups get their identities (`[groups]`).

@@ -165,11 +165,17 @@ pub enum Capability {
     /// that one — changing and retiring it and deciding and reading its bookings. Not
     /// conferring: a booking grants nothing (VTI-EVT-002).
     ResourcesManage,
+    /// The community's payment cards (`payments/community/*`, payments design note §10
+    /// *Community cards in a VTC*): unqualified, enrolling cards and governing every one;
+    /// qualified `card:<cardId>`, governing that one — its limits, the groups it is open to,
+    /// its freeze, the payments waiting on it. A change that starts or widens spending is
+    /// consent-gated among the card's governors. Not conferring: a card grants nothing.
+    PaymentsManage,
 }
 
 impl Capability {
     /// Every capability, in registry order.
-    pub const ALL: [Capability; 35] = [
+    pub const ALL: [Capability; 36] = [
         Capability::RolesAssign,
         Capability::ApprovalsAdmin,
         Capability::PolicyAdmin,
@@ -205,6 +211,7 @@ impl Capability {
         Capability::EventsChair,
         Capability::EventsSecretary,
         Capability::ResourcesManage,
+        Capability::PaymentsManage,
     ];
 
     /// The registry identifier (`acl/_shared/0.2` `Capability` grammar).
@@ -245,6 +252,7 @@ impl Capability {
             Capability::EventsChair => "vtc.events.chair",
             Capability::EventsSecretary => "vtc.events.secretary",
             Capability::ResourcesManage => "vtc.resources.manage",
+            Capability::PaymentsManage => "vtc.payments.manage",
         }
     }
 
@@ -305,6 +313,7 @@ impl Capability {
                 matches!(resource, Q::Event(_))
             }
             Capability::ResourcesManage => matches!(resource, Q::Resource(_)),
+            Capability::PaymentsManage => matches!(resource, Q::Card(_)),
             Capability::GitRepoManage | Capability::GitCommitSign => {
                 matches!(resource, Q::GitNs(_) | Q::GitRepo(_))
             }
@@ -372,6 +381,8 @@ pub enum ResourceQualifier {
     Event(String),
     /// `resource:<resourceId>` — one bookable resource (VTI-RES-002).
     Resource(String),
+    /// `card:<cardId>` — one community payment card.
+    Card(String),
 }
 
 impl ResourceQualifier {
@@ -404,6 +415,7 @@ impl fmt::Display for ResourceQualifier {
             ResourceQualifier::Board(v) => write!(f, "board:{v}"),
             ResourceQualifier::Event(v) => write!(f, "event:{v}"),
             ResourceQualifier::Resource(v) => write!(f, "resource:{v}"),
+            ResourceQualifier::Card(v) => write!(f, "card:{v}"),
         }
     }
 }
@@ -414,7 +426,7 @@ impl FromStr for ResourceQualifier {
         let bad = |why: &str| {
             AppError::Validation(format!(
                 "resource qualifier '{s}' {why} — expected git-ns:<namespace>, \
-                 git-repo:<repository-id>, policy:<purpose>, criterion:<id>, group:<id>, board:<id>, event:<id> or resource:<id>"
+                 git-repo:<repository-id>, policy:<purpose>, criterion:<id>, group:<id>, board:<id>, event:<id>, resource:<id> or card:<id>"
             ))
         };
         let (kind, value) = s.split_once(':').ok_or_else(|| bad("has no kind"))?;
@@ -429,6 +441,7 @@ impl FromStr for ResourceQualifier {
             "board" => Ok(ResourceQualifier::Board(value.to_string())),
             "event" => Ok(ResourceQualifier::Event(value.to_string())),
             "resource" => Ok(ResourceQualifier::Resource(value.to_string())),
+            "card" => Ok(ResourceQualifier::Card(value.to_string())),
             "policy" => serde_json::from_value::<PolicyPurpose>(serde_json::Value::String(
                 value.to_string(),
             ))

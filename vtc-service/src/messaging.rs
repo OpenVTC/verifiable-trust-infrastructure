@@ -1665,8 +1665,16 @@ fn unhandled_message(message: &Message) -> Option<Reply> {
 /// refusal is about the *carriage*, which is wrong for every Trust Task URI
 /// whether or not this service serves it — enveloped, an unserved task gets
 /// the spine's own `trust-task-error`, which is the better answer.
+///
+/// A Type URI under another authority (the draft `payments/*` family is
+/// `trust-tasks.affinidi.com`) is one too when it parses as one, as the VTA
+/// reads it (`vta-service` `messaging::handlers`).
 pub(crate) fn trust_task_needs_envelope(typ: &str) -> Option<String> {
-    typ.starts_with(TRUST_TASK_SPEC_PREFIX).then(|| {
+    let is_type_uri = typ.starts_with(TRUST_TASK_SPEC_PREFIX)
+        || (typ.starts_with("https://")
+            && typ.contains("/spec/")
+            && typ.parse::<trust_tasks_rs::TypeUri>().is_ok());
+    is_type_uri.then(|| {
         format!(
             "unsupported message type: {typ} — Trust Tasks must be carried in the DIDComm \
              binding envelope `{}` with the task document as the body",

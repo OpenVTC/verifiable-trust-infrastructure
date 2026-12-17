@@ -94,14 +94,14 @@ source = "affinidi"
 slug = "payments/community/pay"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/pay/0.1"
-digest = "sha256:266ed0a47ad80bf3c7d5dad35209517f4b4be01dd1ecca36722bbdd4c7e8fdd6"
+digest = "sha256:a18b6049d3131f0e43c08c3366e16796fcd29f6b5a4f670abd88b44dd1c66553"
 
 [[task]]
 source = "affinidi"
 slug = "payments/community/status"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/status/0.1"
-digest = "sha256:a8ff4b985183f59b0b6bec67fb9000ad77fe9e82887404cd239e0663fb89fa4b"
+digest = "sha256:f9a9fb25de2b0c6a12410487c193988496b0cdce00c4b2c9047c03a77759ece1"
 
 [[task]]
 source = "affinidi"

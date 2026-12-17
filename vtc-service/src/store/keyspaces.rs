@@ -110,6 +110,17 @@ pub const STORAGE_CREDENTIALS: &str = "storage_credentials";
 /// the room, and a room whose log it no longer served would stop resolving.
 pub const COMMUNITY_ROOMS: &str = "community_rooms";
 
+/// The community's payment cards (`crate::community_payments`): one record per card it
+/// enrolled at its VTA (`card:<cardId>`: who enrolled it, the groups it is open to and
+/// each group's mandate there, a freeze the community recorded), and one per payment a
+/// member asked for (`pay:<reference>`: the member, the group and the member's own
+/// reference, beside the reference the community paid under).
+///
+/// **Backed up**: the VTA holds the cards and the money, but not who in the community a
+/// payment was for. A restore without it would leave every payment without its member
+/// and every open group without its mandate, which the community could then not close.
+pub const COMMUNITY_PAYMENTS: &str = "community_payments";
+
 /// The member directory (`crate::directory`): the community's field schema
 /// (`field:<key>`), every member's card (`card:<entryId>`), and the index from a
 /// member's DID to their entry (`entry:<did>`).
@@ -349,6 +360,7 @@ pub const ALL: &[&str] = &[
     STORAGE_CONFIGS,
     STORAGE_CREDENTIALS,
     COMMUNITY_ROOMS,
+    COMMUNITY_PAYMENTS,
     DIRECTORY,
     ELECTIONS,
     NOTIFICATIONS,
@@ -420,6 +432,7 @@ pub const BACKED_UP: &[&str] = &[
     // them, the removals owed on members' departures, and the logs of the room
     // identities it publishes.
     COMMUNITY_ROOMS,
+    COMMUNITY_PAYMENTS,
     // The directory's schema and every member's card.
     DIRECTORY,
     // Who took a ticket, the manifests, the checkpoints and certifications.
@@ -594,8 +607,9 @@ mod tests {
         // `AppState::directory` holds (`DIRECTORY`), plus the one
         // `AppState::elections` holds (`ELECTIONS`), plus the one
         // `AppState::room_watches` holds (`ROOM_WATCHES`). 49 with `audit_index_ks`; 50 with
-        // `events_ks`.
-        assert_eq!(ALL.len(), 63, "ALL must list every AppState keyspace");
+        // `events_ks`; plus the one `AppState::community_payments` holds
+        // (`COMMUNITY_PAYMENTS`).
+        assert_eq!(ALL.len(), 64, "ALL must list every AppState keyspace");
     }
 
     /// The backup census (P3.9): every keyspace is either backed up or

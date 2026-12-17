@@ -4393,6 +4393,12 @@ pub(crate) async fn sign_requests(
             "The community creates an election whose result it treats as deciding something in \
              its name, and registers it with the ballot box its manifest names.",
         ),
+        Act::ChangePaymentCard => (
+            "paymentCardChange",
+            json!({ "subject": rec.subject }),
+            "What one of this community's payment cards may be spent on, by whom, or how much, \
+             changes.",
+        ),
         Act::ChangeJoinCriteria => (
             "joinCriteriaChange",
             json!({ "criterion": rec.subject }),

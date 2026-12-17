@@ -298,6 +298,12 @@ pub enum Act {
     /// every member who loses something is a party to it, so none of them
     /// approves; the stake is what they lose.
     ReduceGroupAuthority,
+    /// A change to a community payment card that starts or widens spending
+    /// (`payments/community/*`: enrolling one, its limits, opening it to a
+    /// group, lifting a freeze, deleting it; payments design note §10). The
+    /// subject is `card:<cardId>` (`card:new` for an enrolment); the approvers
+    /// are the card's other governors, holders of `vtc.payments.manage` for it.
+    ChangePaymentCard,
 }
 
 /// The subject a group-wide act names: `group:<groupId>`.
@@ -333,6 +339,8 @@ impl Act {
             | Self::ChangeHiddenVetting
             | Self::ChangeRecognitionPolicy(_) => "VTI-APV-023",
             Self::GroupAuthority | Self::ReduceGroupAuthority => "VTI-DIR-104",
+            // The community's own rule (payments design note §10).
+            Self::ChangePaymentCard => "the community card consent",
         }
     }
 
@@ -417,6 +425,7 @@ impl Act {
             Self::DirectAdmission => vec![CapRef::all(Capability::MembersManage)],
             Self::ChangeStorage => vec![CapRef::all(Capability::RoomsAdmin)],
             Self::ChangeTrustedWitnesses => vec![CapRef::all(Capability::ConfigAdmin)],
+            Self::ChangePaymentCard => vec![CapRef::all(Capability::PaymentsManage)],
             Self::ChangeJoinCriteria => vec![CapRef::all(Capability::SurfaceAdmin)],
             Self::ChangeHiddenVetting => vec![CapRef::all(Capability::VettingManage)],
             Self::ChangeDirectoryPrivacy => vec![CapRef::all(Capability::DirectoryAdmin)],
@@ -486,6 +495,13 @@ impl Act {
             Self::ChangeRecognitionPolicy(_) => s::KIND_POLICY_RECOGNITION,
             Self::GroupAuthority => s::KIND_GRANT_AUTHORITY,
             Self::ReduceGroupAuthority => s::KIND_REDUCE_AUTHORITY,
+            Self::ChangePaymentCard => match type_uri {
+                crate::community_payments::ENROL_TYPE => s::KIND_PAYMENT_CARD_ENROL,
+                crate::community_payments::LIMITS_TYPE => s::KIND_PAYMENT_CARD_LIMITS,
+                crate::community_payments::GROUPS_OPEN_TYPE => s::KIND_PAYMENT_CARD_GROUP_OPEN,
+                crate::community_payments::UNFREEZE_TYPE => s::KIND_PAYMENT_CARD_UNFREEZE,
+                _ => s::KIND_PAYMENT_CARD_DELETE,
+            },
         }
     }
 }
@@ -1649,6 +1665,11 @@ pub(crate) fn requester_still_authorized(
     if matches!(act, Act::GroupAuthority | Act::ReduceGroupAuthority) {
         return entry.can_any(Capability::GroupsManage);
     }
+    // A card's governor may hold it as a resource grant (`card:<id>`), beside no
+    // administrative role. The handler re-reads which card when the action runs.
+    if act == Act::ChangePaymentCard {
+        return entry.can_any(Capability::PaymentsManage);
+    }
     if !entry.admin.is_administrator() {
         return false;
     }
@@ -1698,6 +1719,7 @@ pub(crate) fn requester_still_authorized(
         // re-reads which, and every other bound, when the action executes
         // (VTI-APV-017).
         Act::GroupAuthority | Act::ReduceGroupAuthority => true,
+        Act::ChangePaymentCard => true,
     }
 }
 
@@ -1768,6 +1790,13 @@ pub(crate) async fn pin_for(
         // What the approvers were shown is this config (none, for a create) or
         // this room's assignment. Either moving means the change they agreed to
         // is not the one that would run.
+        // The approvers were shown a change to *this* card as the community records
+        // it (none, for an enrolment). Any change to it in the meantime — a group
+        // opened or closed, a freeze — voids the action.
+        Act::ChangePaymentCard => match subject.strip_prefix("card:") {
+            Some(id) => json!(state.community_payments.card(id).await?),
+            None => json!(subject),
+        },
         Act::ChangeStorage => json!({
             "config": state.room_storage.config(subject).await?,
             "assignment": state.room_storage.assignment(subject).await?,

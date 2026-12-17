@@ -218,6 +218,8 @@ impl ResourceGrant {
             (Capability::EventsSecretary, _) => exact && cap == Capability::EventsSecretary,
             // A resource's manager for that resource, nothing else (VTI-RES-002).
             (Capability::ResourcesManage, _) => exact && cap == Capability::ResourcesManage,
+            // A card's governor for that card, nothing else.
+            (Capability::PaymentsManage, _) => exact && cap == Capability::PaymentsManage,
             _ => false,
         }
     }

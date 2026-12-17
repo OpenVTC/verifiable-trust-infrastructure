@@ -1597,6 +1597,36 @@ When adding a flow, add it here and a line to the root index.
   `Resources*` wrappers.
 - **Docs**: `docs/03-vtc/resources.md`, `docs/05-design-notes/vtc-events.md` (decision 20).
 
+### VTC community payment cards (`payments/community/*`, feature `payments`)
+- **What**: Cards the community itself holds at its own VTA, governed by its administrators
+  and spent by members of the groups a card is open to (payments design note, *Community
+  cards in a VTC*). The community's DID is the card's one owner at the VTA; each group the
+  card is open to has its own **open mandate** there, given to the community's DID. A member
+  asks the community to pay; the community checks the member's live group membership and pays
+  under that group's `mandateId`. Off unless built with `payments` **and** `[payments]` is
+  configured (`context`, else `vta_context`: where the cards sit at the VTA).
+- **Invariants to preserve**: **no card number is stored, sent or answered** — every payload is
+  read by `community_payments::reads_as_card_number` before anything happens
+  (`payments:cardDataRefused`), and a view shows brand and last four only. Who governs is
+  `vtc.payments.manage` on the live entry, unqualified or `card:<id>`; a card the caller may not
+  see is the one `payments:instrumentNotFound`, for governors and members alike. A change that
+  can start or widen spending (`cards/{enrol,limits,unfreeze,delete}`, `groups/open`) parks as
+  `Act::ChangePaymentCard` and sends **nothing** to the VTA before the last approval. A **stop**
+  (`cards/freeze`, `groups/close`) never parks and holds **here first**: the freeze is recorded,
+  the opening removed, before the VTA is asked, so a VTA that cannot be reached stops nothing
+  less; a revocation the VTA did not take is owed (`owed_revocations`) and sent again at the
+  next change. The VTA's approval rules are `never` per currency — the governors' consent and
+  step-up stand for the owner's presence — so an unfreeze the VTA answers with a `next` is
+  refused, never followed. A payment outside a mandate is decided by **one** governor after a
+  bound step-up (`approvals/decide`), as a closed mandate for exactly that payment. A member's
+  payment is recorded (`PaymentRecord`) **before** it is sent, under a reference of the
+  community's own (`vta_reference`, never the member's); a reused reference for another card,
+  group or target is `payments:referenceReused`. Members see their own reference and
+  themselves as the agent, never the community's.
+- **Code**: `vtc-service/src/community_payments.rs`,
+  `vtc-service/src/trust_tasks/payment_tasks.rs`, `vtc-service/tests/it/community_payments.rs`.
+- **Docs**: `docs/05-design-notes/payments.md` (*Community cards in a VTC*).
+
 ### VTC notifications (`notifications/*`, VTI-NTF-040 – 063)
 - **What**: The community as **originator** of the `election` kind — an election under a
   credential roll naming a member party is notified to that party once the ballot box has

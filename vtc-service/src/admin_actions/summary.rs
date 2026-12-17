@@ -62,6 +62,16 @@ pub const KIND_HIDDEN_VETTING_CHANGE: &str = "join.criteria.hiddenVetting";
 pub const KIND_DIRECTORY_FIELD_WIDEN: &str = "directory.field.widen";
 /// Creating a binding election (VTI-VOT-081).
 pub const KIND_ELECTION_BINDING_CREATE: &str = "election.binding.create";
+/// Enrolling a community payment card (payments design note §10).
+pub const KIND_PAYMENT_CARD_ENROL: &str = "payments.card.enrol";
+/// Changing a community card's limits.
+pub const KIND_PAYMENT_CARD_LIMITS: &str = "payments.card.limits";
+/// Opening a community card to a group, or changing what a group may spend.
+pub const KIND_PAYMENT_CARD_GROUP_OPEN: &str = "payments.card.groupOpen";
+/// Lifting a community card's freeze.
+pub const KIND_PAYMENT_CARD_UNFREEZE: &str = "payments.card.unfreeze";
+/// Deleting a community card.
+pub const KIND_PAYMENT_CARD_DELETE: &str = "payments.card.delete";
 pub const KIND_INVITE_CREATE: &str = "admin.invite.create";
 /// An operator's offline write, raised for acknowledgement (VTI-VTC-023).
 pub const KIND_OPERATOR_WRITE: &str = "operator.offlineWrite";
@@ -189,6 +199,12 @@ pub(crate) const ELECTIONS_CREATE_V0_3: &str =
 /// a history-only URI as one this service serves.
 const ELECTIONS_CREATE_V0_1: &str =
     concat!("https://trusttasks.org/spec/", "vtc/elections/create/0.1");
+// The community card changes this build parks (payments design note §10).
+const PAYMENT_CARD_ENROL: &str = crate::community_payments::ENROL_TYPE;
+const PAYMENT_CARD_LIMITS: &str = crate::community_payments::LIMITS_TYPE;
+const PAYMENT_CARD_GROUP_OPEN: &str = crate::community_payments::GROUPS_OPEN_TYPE;
+const PAYMENT_CARD_UNFREEZE: &str = crate::community_payments::UNFREEZE_TYPE;
+const PAYMENT_CARD_DELETE: &str = crate::community_payments::DELETE_TYPE;
 const ROLES_DEFINE: &str = "https://trusttasks.org/spec/vtc/roles/define/0.1";
 const ROLES_DELETE: &str = "https://trusttasks.org/spec/vtc/roles/delete/0.1";
 const BACKUP_FINALIZE_IMPORT: &str = "https://trusttasks.org/spec/backup/finalize-import/0.1";
@@ -336,6 +352,17 @@ const ELECTION_CREATE_EFFECT: &str = "The community creates {electionId}, a bind
                                       result decides something in the community's name. Voting \
                                       runs from {votingOpens} to {votingCloses} at the ballot box \
                                       {ballotBox}, and the roll is {roll}.";
+const PAYMENT_CARD_ENROL_EFFECT: &str = "The community's wallet takes a new payment card, \
+with these limits, owned by the community. Nobody can spend it until it is opened to a group.";
+const PAYMENT_CARD_LIMITS_EFFECT: &str = "How much may be spent with the community card {cardId} \
+changes, for every group it is open to.";
+const PAYMENT_CARD_GROUP_OPEN_EFFECT: &str = "Every member of the group {groupId} may ask the \
+community to pay with the card {cardId}, within these limits and sellers, until {until}. A \
+group already open to it has its limits replaced.";
+const PAYMENT_CARD_UNFREEZE_EFFECT: &str = "The community card {cardId} can be spent again by \
+the groups it is open to.";
+const PAYMENT_CARD_DELETE_EFFECT: &str = "The community card {cardId} is removed from the \
+community's wallet. Its payments stay in the history.";
 const POLICY_EFFECT: &str = "The rules that decide who holds authority in this community change.";
 const RECOGNITION_POLICY_EFFECT: &str = "The rules that decide who this community recognises as a \
                                          person change — for joining, and for members whose \
@@ -1110,6 +1137,54 @@ pub const TEMPLATES: &[Template] = &[
             f("reason", "/reason", "text"),
         ],
     },
+    Template {
+        kind: KIND_PAYMENT_CARD_ENROL,
+        type_uri: PAYMENT_CARD_ENROL,
+        title: "Enrol the community card {label}",
+        effect: PAYMENT_CARD_ENROL_EFFECT,
+        fields: &[
+            f("label", "/label", "text"),
+            f("rail", "/railId", "text"),
+            f("limits", "/policy/lines", "text"),
+        ],
+    },
+    Template {
+        kind: KIND_PAYMENT_CARD_LIMITS,
+        type_uri: PAYMENT_CARD_LIMITS,
+        title: "Change the limits of the community card {cardId}",
+        effect: PAYMENT_CARD_LIMITS_EFFECT,
+        fields: &[
+            f("cardId", "/cardId", "text"),
+            f("limits", "/policy/lines", "text"),
+        ],
+    },
+    Template {
+        kind: KIND_PAYMENT_CARD_GROUP_OPEN,
+        type_uri: PAYMENT_CARD_GROUP_OPEN,
+        title: "Open the community card {cardId} to the group {groupId}",
+        effect: PAYMENT_CARD_GROUP_OPEN_EFFECT,
+        fields: &[
+            f("cardId", "/cardId", "text"),
+            f("groupId", "/groupId", "text"),
+            f("limits", "/policy/lines", "text"),
+            f("sellers", "/sellers", "text"),
+            f("until", "/notAfter", "datetime"),
+        ],
+    },
+    Template {
+        kind: KIND_PAYMENT_CARD_UNFREEZE,
+        type_uri: PAYMENT_CARD_UNFREEZE,
+        title: "Lift the freeze on the community card {cardId}",
+        effect: PAYMENT_CARD_UNFREEZE_EFFECT,
+        fields: &[f("cardId", "/cardId", "text")],
+    },
+    Template {
+        kind: KIND_PAYMENT_CARD_DELETE,
+        type_uri: PAYMENT_CARD_DELETE,
+        title: "Delete the community card {cardId}",
+        effect: PAYMENT_CARD_DELETE_EFFECT,
+        fields: &[f("cardId", "/cardId", "text")],
+    },
 ];
 
 /// The digest of every template, pinned. A change to a template's prose,
@@ -1427,6 +1502,31 @@ pub const PINNED: &[(&str, &str, &str)] = &[
         KIND_ROOM_STORAGE_MIGRATE,
         ROOM_STORAGE_MIGRATE,
         "zQmdLkFUd8giwGZH79H1htDfCrSxJWE9mKwpSSkbhhQRjGy",
+    ),
+    (
+        KIND_PAYMENT_CARD_ENROL,
+        PAYMENT_CARD_ENROL,
+        "zQmdLgA84epVDerTh8gfy92G9Qi7Qtc7HpdDFZZhq7MhXE6",
+    ),
+    (
+        KIND_PAYMENT_CARD_LIMITS,
+        PAYMENT_CARD_LIMITS,
+        "zQmfBZe8GaxUQGKdS2puzWTVHXHDMcK6RnYxDrFDxcfRxgD",
+    ),
+    (
+        KIND_PAYMENT_CARD_GROUP_OPEN,
+        PAYMENT_CARD_GROUP_OPEN,
+        "zQmPMsE1cHMnJmiJbXnQqsf1REBcTY6aRoJPKLfCrcA8RpT",
+    ),
+    (
+        KIND_PAYMENT_CARD_UNFREEZE,
+        PAYMENT_CARD_UNFREEZE,
+        "zQmTq8EpbEqJqCBkQwicBNhH3Q733Die9dJdMp71RJKMV9x",
+    ),
+    (
+        KIND_PAYMENT_CARD_DELETE,
+        PAYMENT_CARD_DELETE,
+        "zQmWjaqtLf6Bp197w3vFkSXnDueihnSsDzqA3sZVoSqcZ8T",
     ),
 ];
 

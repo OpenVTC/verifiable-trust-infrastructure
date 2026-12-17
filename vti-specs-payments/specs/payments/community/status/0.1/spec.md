@@ -122,8 +122,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
         "amount": 1250,
         "currency": "USD"
       }
-    },
-    "next": "paid"
+    }
   }
 }
 ```

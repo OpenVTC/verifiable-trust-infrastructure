@@ -421,9 +421,12 @@ Design: payments.md §10, *Community cards in a VTC* (decided 2026-12-17).
   `vti-specs-payments`): governors' `cards/{enrol,list,limits,freeze,unfreeze,delete}`,
   `groups/{open,close}`, `transactions/list`, `approvals/decide`; members'
   `mine`, `pay`, `status`.
-- [ ] **V3 — The VTC's side.** Feature `payments` in `vtc-service`;
+- [x] **V3 — The VTC's side.** Feature `payments` in `vtc-service`;
   capability `vtc.payments.manage` with qualifier `card:<id>`; keyspace
-  `payments`; the consent-gated acts; the VTA calls through `VtaLink`.
+  `community_payments` (backed up); the consent-gated acts
+  (`Act::ChangePaymentCard`, five action-list kinds); the VTA calls through
+  `VtaLink`. Stops hold locally first; owed revocations retried at the next
+  change. `vtc-service/tests/it/community_payments.rs` (eight, a stand-in VTA).
 - [ ] **V4 — `cnm payments …` and `vtc-mcp` tools.**
 - [ ] **V5 — The admin console and member portal pages.**
 - [ ] **V6 — End to end**: a VTC and its VTA with a simulated seller.

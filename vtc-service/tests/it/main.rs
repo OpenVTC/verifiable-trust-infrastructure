@@ -65,6 +65,7 @@ mod community_events_series;
 mod community_events_sessions;
 mod community_events_ticket_door;
 mod community_logo;
+mod community_payments;
 mod community_profile;
 mod community_rooms;
 mod community_theme;
