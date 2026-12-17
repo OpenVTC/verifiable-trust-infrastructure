@@ -2777,6 +2777,22 @@ fn run_storage_thread(
                             }
                             Err(e) => warn!("dids plan sweeper error: {e}"),
                         }
+                        // Drop key-role provisioning answers kept past their
+                        // expiry (#3378 re-review, L-A); a creation not yet
+                        // sealed is left for its request to resume.
+                        #[cfg(feature = "webvh")]
+                        match crate::operations::did_webvh::key_roles::sweep_sealed_provisions(
+                            &dids_plans_ks,
+                            crate::clock::now_secs(),
+                        )
+                        .await
+                        {
+                            Ok(n) if n > 0 => {
+                                debug!(removed = n, "provisioning answer sweeper")
+                            }
+                            Ok(_) => {}
+                            Err(e) => warn!("provisioning answer sweeper error: {e}"),
+                        }
                         // Discard held notifications that lapsed or were withdrawn
                         // longer ago than `[notifications] retain_lapsed_days`
                         // (VTI-NTF-052).

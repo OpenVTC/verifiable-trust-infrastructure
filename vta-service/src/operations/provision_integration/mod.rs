@@ -42,6 +42,7 @@
 //!   producer assertion
 //! - `webvh` — `WEBVH_SERVER` / `WEBVH_PATH` template-var helpers
 
+mod answered;
 #[cfg(all(test, feature = "webvh"))]
 mod key_role_tests;
 mod mint;
@@ -582,6 +583,8 @@ async fn provision_integration_inner<W: WebsHostSource>(
     // paths below exactly as before.
     let use_key_roles = integration_template.is_key_role();
     let mut key_role_grant: Option<ProvisioningGrant> = None;
+    // What identifies this request, for its recorded answer (key-role only).
+    let mut key_role_fingerprint: Option<String> = None;
     if use_key_roles {
         templates::refuse_key_role_presentation(
             &template_name,
@@ -596,9 +599,32 @@ async fn provision_integration_inner<W: WebsHostSource>(
             &context,
             &template_name,
         )?);
-        // A request whose bundle was already sealed cannot be answered again
-        // (its nonce is spent, VTI-VTA-031): refused here, before a second
-        // identity is minted for it, and its creation record let go.
+        // A request answered already gets its recorded bundle back, never a
+        // second identity or a second seal (#3378 re-review, L-A); another
+        // request under the same nonce is refused.
+        let fingerprint = answered::fingerprint(&request, &context, admin_scope)?;
+        if let Some(sealed) = super::did_webvh::key_roles::sealed_provision(
+            &state.dids_plans_ks,
+            &client_did,
+            &hex_lower(&bundle_id),
+        )
+        .await?
+        {
+            return answer_again(
+                state,
+                &client_did,
+                &context,
+                &bundle_id,
+                sealed,
+                &fingerprint,
+            )
+            .await;
+        }
+        key_role_fingerprint = Some(fingerprint);
+        // A request whose bundle was sealed and whose answer is no longer
+        // kept cannot be answered again (its nonce is spent, VTI-VTA-031):
+        // refused here, before a second identity is minted for it, and its
+        // creation record let go.
         if vta_support::sealed_nonce_store::PersistentNonceStore::new(
             state.sealed_nonces_ks.clone(),
         )
@@ -711,6 +737,34 @@ async fn provision_integration_inner<W: WebsHostSource>(
             .await
             .map_err(key_role_create_error)?;
             drop(config);
+            let minted = match minted {
+                super::did_webvh::key_roles::ProvisionedOutcome::Identity(minted) => *minted,
+                // Another copy of this request sealed while this one was on
+                // its way (L-B): its answer is the request's.
+                super::did_webvh::key_roles::ProvisionedOutcome::Sealed => {
+                    let sealed = super::did_webvh::key_roles::sealed_provision(
+                        &state.dids_plans_ks,
+                        &client_did,
+                        &hex_lower(&bundle_id),
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        AppError::Internal("the provisioning's recorded answer is gone".into())
+                    })?;
+                    let fingerprint = key_role_fingerprint
+                        .as_deref()
+                        .ok_or_else(|| AppError::Internal("no request fingerprint".into()))?;
+                    return answer_again(
+                        state,
+                        &client_did,
+                        &context,
+                        &bundle_id,
+                        sealed,
+                        fingerprint,
+                    )
+                    .await;
+                }
+            };
             // From here the DID is live and committed: a failure before the
             // bundle is sealed strands it, and is reported as such (L1).
             *committed = Some(minted.did.clone());
@@ -1215,18 +1269,9 @@ async fn provision_integration_inner<W: WebsHostSource>(
     )
     .await?;
 
-    // ── 5.5. Retire the ephemeral after admin rollover ──────────────
-    //
-    // When the request asked for an admin-DID rollover, the ephemeral
-    // `client_did` only existed to open the bundle. Its ACL row
-    // (granted by the operator before this call) is now stale —
-    // delete it and emit an `acl.swap` audit so the ephemeral →
-    // long-term hand-off is recorded the same shape as
-    // `operations::acl::swap_acl`. No-op when `admin_did == client_did`
-    // (no rollover requested) or when client_did has no ACL row
-    // (relayer ≠ holder flow — the ephemeral was never granted on
-    // this VTA).
-    retire_ephemeral_after_rollover(state, &client_did, &admin_did, &context).await?;
+    // The ephemeral `client_did` is retired after an admin rollover only
+    // once the bundle is sealed (step 8.5, `retire_after_seal`): until then
+    // a failure leaves the holder able to send the same request again.
 
     // ── 6. Build + sign the VTA authorization VC ────────────────────
     let config = state.config.read().await;
@@ -1368,11 +1413,22 @@ async fn provision_integration_inner<W: WebsHostSource>(
     };
 
     // ── 8. Seal ─────────────────────────────────────────────────────
+    //
+    // A key-role provisioning records its bundle as the request's answer
+    // before the nonce is spent (#3378 re-review, L-A, R2.1): dying after the
+    // seal and before the record leaves the nonce unspent, and dying after
+    // the record leaves the bundle to send again. Every other path spends the
+    // nonce in the seal, as before.
+    let spend = if use_key_roles {
+        seal::SpendNonce::AfterRecording
+    } else {
+        seal::SpendNonce::AtSeal
+    };
     let seal::SealedProvisionBundle {
         armored,
         digest,
         digest_multibase,
-    } = seal::seal_provision_payload(
+    } = seal::seal_provision_payload_spending(
         state,
         &vta_did,
         assertion_mode,
@@ -1380,27 +1436,101 @@ async fn provision_integration_inner<W: WebsHostSource>(
         &client_x25519_pub,
         &recipient,
         payload,
+        spend,
     )
     .await?;
     let bundle_id_hex = hex_lower(&bundle_id);
-    // Sealed: the request's nonce is spent, so nothing is left to resume.
-    // Best effort: a record left behind is let go by the next submission of
-    // the request, which the spent nonce refuses.
-    if use_key_roles
-        && let Err(e) = super::did_webvh::key_roles::forget_provisioned_identity(
-            &state.dids_plans_ks,
-            &client_did,
-            &bundle_id_hex,
-        )
-        .await
-    {
-        warn!(bundle_id = %bundle_id_hex, error = %e,
-            "the key-role provisioning's creation record could not be dropped");
+    #[cfg(test)]
+    if use_key_roles {
+        super::did_webvh::key_roles::crash::at(super::did_webvh::key_roles::crash::Stage::Sealed)?;
     }
-    *committed = None;
 
     let admin_rolled_over = admin_template_ref.is_some();
     let admin_template_name = admin_template_ref.as_ref().map(|r| r.name.clone());
+
+    let output = ProvisionIntegrationOutput {
+        armored,
+        digest,
+        digest_multibase,
+        summary: ProvisionSummary {
+            client_did: client_did.clone(),
+            admin_did: admin_did.clone(),
+            admin_rolled_over,
+            integration_did: Some(integration_did.clone()),
+            template_name: Some(template_name.clone()),
+            template_kind: Some(template_kind),
+            admin_template_name: admin_template_name.clone(),
+            bundle_id_hex: bundle_id_hex.clone(),
+            secret_count,
+            output_count,
+            webvh_server_id,
+            context: context.clone(),
+            admin_scope,
+        },
+    };
+
+    if use_key_roles {
+        let fingerprint = key_role_fingerprint
+            .as_deref()
+            .ok_or_else(|| AppError::Internal("no request fingerprint".into()))?;
+        let sealed = answered::record(&output, fingerprint, crate::clock::now_secs())?;
+        // Compare-and-set over the creation record: of two copies of the
+        // request that both sealed, one records its bundle and the other
+        // answers with it, discarding its own unsent (L-B).
+        match super::did_webvh::key_roles::record_sealed_provision(
+            &state.dids_plans_ks,
+            &client_did,
+            &bundle_id_hex,
+            sealed,
+        )
+        .await?
+        {
+            super::did_webvh::key_roles::RecordedSeal::Recorded => {
+                #[cfg(test)]
+                super::did_webvh::key_roles::crash::at(
+                    super::did_webvh::key_roles::crash::Stage::AnswerRecorded,
+                )?;
+                if !seal::spend_nonce(state, &bundle_id).await? {
+                    // Spent by something other than this request's
+                    // recorded answer: never expected, since every key-role
+                    // seal refuses a spent nonce and only the recorded one
+                    // spends it.
+                    tracing::error!(
+                        security_alert = true,
+                        bundle_id = %bundle_id_hex,
+                        "a key-role provisioning's nonce was spent before its recorded answer \
+                         spent it"
+                    );
+                }
+            }
+            super::did_webvh::key_roles::RecordedSeal::AlreadySealed(first) => {
+                return answer_again(state, &client_did, &context, &bundle_id, first, fingerprint)
+                    .await;
+            }
+        }
+    }
+    *committed = None;
+
+    // ── 8.5. Retire the ephemeral after admin rollover ──────────────
+    //
+    // When the request asked for an admin-DID rollover, the ephemeral
+    // `client_did` only existed to open the bundle. Its ACL row
+    // (granted by the operator before this call) is now stale —
+    // delete it and emit an `acl.swap` audit so the ephemeral →
+    // long-term hand-off is recorded the same shape as
+    // `operations::acl::swap_acl`. No-op when `admin_did == client_did`
+    // (no rollover requested) or when client_did has no ACL row
+    // (relayer ≠ holder flow — the ephemeral was never granted on
+    // this VTA).
+    //
+    // After the seal, not before it (#3378 re-review, L-D): a failure before
+    // the seal leaves the holder its grant, so the same request can be sent
+    // again — to resume a key-role creation, or simply to retry — and the
+    // failure audit's "resubmit the same request" is true. Remote-First
+    // (R2.1) holds: the hand-off is the local half that follows the bundle;
+    // dying before it leaves the ephemeral its operator-granted row until
+    // that row's own expiry, and a key-role resubmission retires it then.
+    retire_after_seal(state, &client_did, &admin_did, &context).await;
 
     info!(
         client_did = %client_did,
@@ -1414,26 +1544,65 @@ async fn provision_integration_inner<W: WebsHostSource>(
         "provision-integration bundle sealed"
     );
 
-    Ok(ProvisionIntegrationOutput {
-        armored,
-        digest,
-        digest_multibase,
-        summary: ProvisionSummary {
+    Ok(output)
+}
+
+/// Answer a key-role provisioning request again with the bundle recorded for
+/// it (#3378 re-review, L-A): the same armored bundle and summary, never a
+/// second seal. Finishes what the first answer may not have: the nonce spent
+/// and, after a rollover, the ephemeral retired.
+async fn answer_again(
+    state: &ProvisionIntegrationDeps,
+    client_did: &str,
+    context: &str,
+    bundle_id: &[u8; 16],
+    sealed: super::did_webvh::key_roles::SealedProvision,
+    fingerprint: &str,
+) -> Result<ProvisionIntegrationOutput, AppError> {
+    let output = answered::answer(sealed, fingerprint, crate::clock::now_secs())?;
+    seal::spend_nonce(state, bundle_id).await?;
+    retire_after_seal(state, client_did, &output.summary.admin_did, context).await;
+    info!(
+        client_did = %client_did,
+        integration_did = ?output.summary.integration_did,
+        bundle_id = %output.summary.bundle_id_hex,
+        "provision-integration request answered again with its recorded bundle"
+    );
+    Ok(output)
+}
+
+/// [`retire_ephemeral_after_rollover`] once the bundle is sealed: a failure
+/// is not the request's, whose bundle exists — it is logged as a security
+/// alert and audited, and the ephemeral keeps its operator-granted row (and
+/// its expiry) until an operator removes it or, for a key-role request, the
+/// same request is sent again.
+async fn retire_after_seal(
+    state: &ProvisionIntegrationDeps,
+    client_did: &str,
+    admin_did: &str,
+    context: &str,
+) {
+    if let Err(e) = retire_ephemeral_after_rollover(state, client_did, admin_did, context).await {
+        tracing::error!(
+            security_alert = true,
+            from = %client_did,
+            to = %admin_did,
+            context = %context,
+            error = %e,
+            "the bundle is sealed, and the ephemeral's ACL row could not be retired after the \
+             admin rollover; remove it with `pnm acl delete {client_did}`"
+        );
+        audit::record_best_effort(
+            &state.audit,
+            "acl.swap",
             client_did,
-            admin_did,
-            admin_rolled_over,
-            integration_did: Some(integration_did),
-            template_name: Some(template_name),
-            template_kind: Some(template_kind),
-            admin_template_name,
-            bundle_id_hex,
-            secret_count,
-            output_count,
-            webvh_server_id,
-            context,
-            admin_scope,
-        },
-    })
+            Some(admin_did),
+            "failure",
+            Some("provision-integration"),
+            Some(context),
+        )
+        .await;
+    }
 }
 
 use vta_sdk::hex::lower as hex_lower;
@@ -1891,12 +2060,9 @@ async fn provision_admin_rotation(
     )
     .await?;
 
-    // ── 2.5. Retire the ephemeral after admin rollover ──────────────
-    //
     // AdminRotation always mints a fresh admin DID, so the ephemeral
-    // `client_did` is always being swapped out. Same shape as the
-    // TemplateBootstrap path — see the comment there for rationale.
-    retire_ephemeral_after_rollover(state, client_did, &admin_did, context).await?;
+    // `client_did` is always swapped out — once the bundle is sealed (step
+    // 7.5), as on the TemplateBootstrap path.
 
     // ── 3. VTA identity ─────────────────────────────────────────────
     let config = state.config.read().await;
@@ -1955,6 +2121,10 @@ async fn provision_admin_rotation(
     )
     .await?;
     let bundle_id_hex = hex_lower(&bundle_id);
+
+    // ── 7.5. Retire the ephemeral after admin rollover ──────────────
+    // After the seal, for the TemplateBootstrap path's reason (8.5).
+    retire_after_seal(state, client_did, &admin_did, context).await;
 
     info!(
         client_did = %client_did,

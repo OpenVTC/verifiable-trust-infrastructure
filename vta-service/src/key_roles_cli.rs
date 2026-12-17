@@ -50,14 +50,34 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
     let mut any = false;
     for plan in plans.stalled(i64::MAX, 0).await? {
         any = true;
-        let PlanSubject::Identity { did } = &plan.subject else {
-            continue;
-        };
         let since = match plan.state {
             PlanState::Applying { since } => affinidi_time::from_unix_seconds(since)
                 .and_then(|t| vta_sdk::tt_time::rfc3339_offset(t).ok())
                 .unwrap_or_default(),
             _ => String::new(),
+        };
+        let did = match &plan.subject {
+            PlanSubject::Identity { did } => did,
+            PlanSubject::Creation { context_id } => {
+                let target = crate::operations::did_webvh::key_roles::creation_target(&plan);
+                let obs = plans.observation(&plan.preview_id).await?;
+                println!(
+                    "{} (creation)\n  context:    {context_id}\n  did:        {}\n  task:       \
+                     {}\n  caller:     {}\n  claimed:    {since}\n  published:  {}\n  host \
+                     serves: {}",
+                    plan.preview_id,
+                    target.as_ref().map_or("unreadable", |t| t.did.as_str()),
+                    plan.type_uri,
+                    plan.caller,
+                    match target.as_ref().map(|t| t.host.as_ref()) {
+                        None => "unknown",
+                        Some(None) => "by the caller (selfPublish)",
+                        Some(Some(_)) => "through a hosting service",
+                    },
+                    obs.host_version_id.as_deref().unwrap_or("unknown"),
+                );
+                continue;
+            }
         };
         let entry = match plan.prepared.as_ref() {
             None => "none (nothing signed)",
@@ -148,6 +168,11 @@ pub async fn run_discard(
              starts on them. Its {} pending key(s) are quarantined: if the host serves the raise \
              after all, the VTA adopts it and switches to the level-2 keys, retiring the level-1 \
              keys.",
+            plan.pending_keys.len()
+        ),
+        Discarded::CreationSetAside(plan) => println!(
+            "Discarded {preview_id}, a creation nothing published: it is set aside, and its {} \
+             pending key(s) are destroyed by the plan sweep when the VTA starts.",
             plan.pending_keys.len()
         ),
         _ => {}

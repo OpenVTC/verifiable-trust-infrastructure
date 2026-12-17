@@ -647,8 +647,17 @@ When adding a flow, add it here and a line to the root index.
   elsewhere, and never widen it to a relayer. Authority stays a context admin.
   The creation is recorded (`dids_plans` ▸ `provision:<holder>\0<nonce>`)
   before its claim, so the same request resumes it and never mints twice
-  (R2.1); the record goes when the bundle is sealed, and a spent nonce is
-  refused before the mint.
+  (R2.1). The record holds the request's digest — a different request under
+  the same id is `previewStale` on every branch, never handed the committed
+  identity — and then the sealed answer for an hour, written by
+  compare-and-set before the nonce is spent, so a lost response or a racing
+  copy gets that same bundle; never re-seal a recorded answer, and never spend
+  the nonce before the record. A spent nonce with no answer kept is refused
+  before the mint. An admin rollover retires the holder only after the seal.
+  A creation never resubmitted is settled by the reconciler past the lease
+  and `CREATION_GRACE_SECS`: set aside when nothing published it, finished
+  when committed here, kept and alerted when its host serves it — never
+  dropped.
   `DID_METHOD=webs|scid` and `SCID_ALSO_KNOWN_AS=true` are refused before the
   mint. Level-1 templates take their old paths unchanged.
 - **Agents sign nothing as the person**: a template of kind `ai-agent` (`ai-agent`,

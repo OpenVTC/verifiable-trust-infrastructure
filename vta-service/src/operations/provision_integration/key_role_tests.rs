@@ -649,9 +649,14 @@ async fn a_provisioning_that_dies_after_its_claim_is_resumed_by_the_same_request
     );
     assert_eq!(webvh_dids(&ts).await, vec![did]);
     assert!(
-        ts.dids_plans_ks.prefix_keys("").await.unwrap().is_empty(),
-        "the plan is spent and the record dropped"
+        ts.dids_plans_ks
+            .prefix_keys("plan:")
+            .await
+            .unwrap()
+            .is_empty(),
+        "the plan is spent"
     );
+    assert!(followups::answer_recorded(&ts).await, "the answer is kept");
 }
 
 /// R2.1: dying after the record and before the claim leaves a plan never
@@ -703,8 +708,8 @@ async fn a_provisioning_that_dies_after_its_publish_commits_on_resume() {
 }
 
 /// L1 and R2.1: a failure after the commit strands the DID until the same
-/// request seals it; it is never minted twice, and a request whose bundle was
-/// sealed is refused before minting anything.
+/// request seals it; it is never minted twice, and once sealed the same
+/// request gets the same bundle back, minting nothing (#3378 re-review, L-A).
 #[tokio::test]
 async fn a_provisioning_that_dies_after_its_commit_seals_the_same_did_once() {
     let ts = open_test_store().await;
@@ -727,15 +732,17 @@ async fn a_provisioning_that_dies_after_its_commit_seals_the_same_did_once() {
     );
     assert_eq!(webvh_dids(&ts).await, vec![did.clone()]);
 
-    // Sealed once: the same request again is refused, and mints nothing.
-    let err = submit(&deps, &holder)
-        .await
-        .err()
-        .expect("already answered");
-    assert!(
-        matches!(err, AppError::Conflict(ref m) if m.contains("already answered")),
-        "{err:?}"
+    // Answered once: the same request again gets the same bundle, and mints
+    // nothing.
+    let again = submit(&deps, &holder).await.expect("answered again");
+    assert_eq!(again.armored, output.armored);
+    assert_eq!(again.digest, output.digest);
+    assert_eq!(
+        again.summary.integration_did,
+        output.summary.integration_did
     );
     assert_eq!(webvh_dids(&ts).await, vec![did]);
-    assert!(ts.dids_plans_ks.prefix_keys("").await.unwrap().is_empty());
 }
+
+#[path = "key_role_followup_tests.rs"]
+mod followups;

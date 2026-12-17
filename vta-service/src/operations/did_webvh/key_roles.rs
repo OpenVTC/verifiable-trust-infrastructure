@@ -1322,35 +1322,7 @@ async fn commit(
     let PlanSubject::Creation { context_id } = &plan.subject else {
         return Err(AppError::Internal("a creation plan for an existing identity".into()).into());
     };
-    let now = crate::clock::now();
-    let (server_id, mnemonic) = match &prepared.publish {
-        Publish::Server {
-            server_id,
-            path_label,
-            ..
-        } => (server_id.clone(), path_label.clone()),
-        Publish::SelfPublish => ("serverless".to_string(), String::new()),
-    };
-    let record = WebvhDidRecord {
-        did: prepared.did.clone(),
-        server_id,
-        mnemonic,
-        scid: prepared.scid.clone(),
-        context_id: context_id.clone(),
-        portable: prepared.portable,
-        log_entry_count: 1,
-        pre_rotation_count: 1,
-        // Key-role fragments come from the keys (VTI-KEY-150), never `#key-N`.
-        next_fragment_id: 0,
-        created_at: now,
-        updated_at: now,
-    };
-    webvh_store::store_did(deps.webvh_ks, &record).await?;
-    webvh_store::store_did_log(deps.webvh_ks, &prepared.did, &prepared.log_entry).await?;
-    if matches!(prepared.publish, Publish::Server { .. }) {
-        webvh_store::set_published_version(deps.webvh_ks, &prepared.did, &prepared.version_id)
-            .await?;
-    }
+    store_created(deps.webvh_ks, context_id, prepared, true).await?;
 
     // No webvh key handles: they are what the single-key update path signs
     // with, and a key-role identity's update key signs only through the
@@ -1429,6 +1401,134 @@ async fn commit(
         "newVersionId": prepared.version_id,
         "publication": publication,
     })))
+}
+
+/// The DID record and its log for a creation whose entry is durable where it
+/// is published. `replace` writes the record afresh; otherwise a record
+/// already there (a commit that stopped after writing it) is kept, its
+/// creation time with it, and the log and published version written again.
+async fn store_created(
+    webvh_ks: &KeyspaceHandle,
+    context_id: &str,
+    prepared: &Prepared,
+    replace: bool,
+) -> Result<(), AppError> {
+    if replace
+        || webvh_store::get_did(webvh_ks, &prepared.did)
+            .await?
+            .is_none()
+    {
+        let now = crate::clock::now();
+        let (server_id, mnemonic) = match &prepared.publish {
+            Publish::Server {
+                server_id,
+                path_label,
+                ..
+            } => (server_id.clone(), path_label.clone()),
+            Publish::SelfPublish => ("serverless".to_string(), String::new()),
+        };
+        let record = WebvhDidRecord {
+            did: prepared.did.clone(),
+            server_id,
+            mnemonic,
+            scid: prepared.scid.clone(),
+            context_id: context_id.to_string(),
+            portable: prepared.portable,
+            log_entry_count: 1,
+            pre_rotation_count: 1,
+            // Key-role fragments come from the keys (VTI-KEY-150), never `#key-N`.
+            next_fragment_id: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        webvh_store::store_did(webvh_ks, &record).await?;
+    }
+    webvh_store::store_did_log(webvh_ks, &prepared.did, &prepared.log_entry).await?;
+    if matches!(prepared.publish, Publish::Server { .. }) {
+        webvh_store::set_published_version(webvh_ks, &prepared.did, &prepared.version_id).await?;
+    }
+    Ok(())
+}
+
+/// Where a creation plan publishes, read off its entry: what the reconciler
+/// and the operator discard judge a stalled creation by
+/// (`key_role_reconcile`, S2 of the #3378 review).
+#[derive(Debug, Clone)]
+pub struct CreationTarget {
+    /// The DID the creation makes.
+    pub did: String,
+    /// Its first entry's `versionId`.
+    pub version_id: String,
+    /// The hosting service publishing it; `None` when the caller publishes
+    /// it itself (`selfPublish`), so the entry leaves the VTA only in the
+    /// answer to the request that committed it.
+    pub host: Option<CreationHost>,
+}
+
+/// A creation's hosting service slot.
+#[derive(Debug, Clone)]
+pub struct CreationHost {
+    pub server_id: String,
+    /// The host's path label (its "mnemonic").
+    pub path_label: String,
+    pub domain: Option<String>,
+}
+
+/// The [`CreationTarget`] of a creation plan; `None` for any other plan, or
+/// one whose entry this build cannot read.
+pub fn creation_target(plan: &Plan) -> Option<CreationTarget> {
+    if !matches!(plan.subject, PlanSubject::Creation { .. }) {
+        return None;
+    }
+    let prepared: Prepared = serde_json::from_value(plan.prepared.clone()?).ok()?;
+    let host = match prepared.publish {
+        Publish::Server {
+            server_id,
+            path_label,
+            domain,
+        } => Some(CreationHost {
+            server_id,
+            path_label,
+            domain,
+        }),
+        Publish::SelfPublish => None,
+    };
+    Some(CreationTarget {
+        did: prepared.did,
+        version_id: prepared.version_id,
+        host,
+    })
+}
+
+/// Finish a claimed creation whose commit stopped after writing the DID
+/// record — published, since a creation commits only once its entry is
+/// durable where it is published (R2.1): the record and log kept or written
+/// again, then its keys activated and the plan spent, as the commit would
+/// have. Returns the first entry, for the resolver.
+pub(crate) async fn finish_creation(
+    webvh_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    plans: &PlanStore<'_>,
+    claimed: ClaimedPlan,
+) -> Result<String, AppError> {
+    let PlanSubject::Creation { context_id } = &claimed.plan().subject else {
+        return Err(AppError::Internal("not a creation plan".into()));
+    };
+    let context_id = context_id.clone();
+    let prepared: Prepared = claimed
+        .plan()
+        .prepared
+        .clone()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| AppError::Internal(format!("the creation plan's entry: {e}")))?
+        .ok_or_else(|| AppError::Internal("the creation plan holds no entry".into()))?;
+    store_created(webvh_ks, &context_id, &prepared, false).await?;
+    match activate_and_complete(plans, keys_ks, claimed, &prepared.did).await {
+        Ok(_) => Ok(prepared.log_entry),
+        Err(ActivateError::Store(e)) => Err(e),
+        Err(e) => Err(AppError::Internal(e.to_string())),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1854,11 +1954,15 @@ mod level_number {
 }
 
 /// `provision:<holder>\0<request id>` in `dids_plans`: the creation a
-/// provisioning request started — its plan's `previewId` and the identity
-/// that plan creates — so a resubmission of the same request resumes it
-/// (R2.1). Written after the preview and before the claim; dropped once the
-/// bundle is sealed ([`forget_provisioned_identity`]). Public data only: the
-/// DID, its document and log entry, and key ids.
+/// provisioning request started — its plan's `previewId`, the identity that
+/// plan creates and the digest of the creation request — so a resubmission of
+/// the same request resumes it (R2.1). Written after the preview and before
+/// the claim. Once the bundle is sealed it is kept as the request's answer
+/// ([`record_sealed_provision`]): the armored bundle, already ciphertext to
+/// the holder's recipient key, returned as it is to a resubmission of the same
+/// request whose response was lost, until it expires and the sweep drops it
+/// ([`sweep_sealed_provisions`]). Public data and ciphertext only: the DID,
+/// its document and log entry, key ids and the sealed bundle.
 const PROVISION_PREFIX: &str = "provision:";
 
 fn provision_key(holder: &str, request_id: &str) -> String {
@@ -1871,7 +1975,59 @@ fn provision_key(holder: &str, request_id: &str) -> String {
 struct ProvisionRecord {
     preview_id: String,
     identity: ProvisionedKeyRoleIdentity,
+    /// The digest of the creation request the provisioning built (context,
+    /// template, variables, method parameters; CONVENTIONS §6.1 item 2). A
+    /// resubmission under the same request id that digests differently is
+    /// another creation, refused on every branch — a committed identity
+    /// included, whose plan (and its digest) is gone (#3378 re-review, L-C).
+    /// Absent only from a record written before it was kept: such a record is
+    /// judged by its plan's digest while the plan exists, and refused once it
+    /// does not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_digest: Option<String>,
+    /// The request's answer, once its bundle is sealed (#3378 re-review, L-A,
+    /// L-B): from then the record is a tombstone no submission mints past.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sealed: Option<SealedProvision>,
 }
+
+/// A provisioning request's answer, kept after its bundle is sealed so a
+/// resubmission of the same request whose response was lost gets the same
+/// bundle (never one sealed again, to any key), until `expires_at`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct SealedProvision {
+    /// Unix seconds after which the answer is no longer given, and the sweep
+    /// drops the record.
+    pub expires_at: i64,
+    /// The answer as provision-integration recorded it: the armored bundle,
+    /// its digest and the summary, with what the request it answers was.
+    /// Opaque here.
+    pub answer: Value,
+}
+
+/// What [`create_provisioned_identity`] came to.
+#[derive(Debug, Clone)]
+pub(crate) enum ProvisionedOutcome {
+    /// The identity, minted now or by an earlier submission of the request,
+    /// whose bundle is still owed.
+    Identity(Box<ProvisionedKeyRoleIdentity>),
+    /// The request was answered already: its bundle is sealed and recorded
+    /// ([`sealed_provision`]). Nothing was minted.
+    Sealed,
+}
+
+/// A `provision:` record, if one was read, from its bytes.
+fn read_provision_record(raw: Option<&[u8]>) -> Result<Option<ProvisionRecord>, AppError> {
+    raw.map(serde_json::from_slice)
+        .transpose()
+        .map_err(|e| AppError::Internal(format!("the provisioning's creation record: {e}")))
+}
+
+/// The refusal of a provisioning request id reused for another request.
+pub(crate) const DIFFERENT_PROVISIONING: &str = "this provisioning request's id was first used for a \
+     different request (another context, template, variables or recipient key); sign a new \
+     request";
 
 /// What became of the creation a provisioning request recorded.
 enum Recorded {
@@ -1922,7 +2078,12 @@ enum Recorded {
 /// again, then committed), a plan never claimed or handed back is claimed, a
 /// committed identity is returned as it was created, and only a plan that
 /// lapsed unpublished is minted afresh. One request never creates two
-/// identities.
+/// identities. The record holds the request's digest, and a different request
+/// under the same id is refused `previewStale` on every branch, a committed
+/// identity's included; once the answer is sealed and recorded
+/// ([`record_sealed_provision`]) this returns [`ProvisionedOutcome::Sealed`],
+/// and the caller answers with that recorded bundle. A request never sent
+/// again is settled by the reconciler (`key_role_reconcile::reconcile_creation`).
 ///
 /// A level-3 template is refused (no level-3 key is mintable here), as a
 /// creation refuses it. The `did:scid` presentation is refused for now, as a
@@ -1937,7 +2098,7 @@ pub(crate) async fn create_provisioned_identity(
     auth: &AuthClaims,
     grant: &crate::operations::provision_integration::ProvisioningGrant,
     req: ProvisionedKeyRoleRequest,
-) -> Result<ProvisionedKeyRoleIdentity, KeyRoleCreateError> {
+) -> Result<ProvisionedOutcome, KeyRoleCreateError> {
     // The grant is the holder's own (D5); one made for another caller is a
     // bug, refused rather than honoured.
     if grant.holder() != auth.did {
@@ -2043,11 +2204,22 @@ pub(crate) async fn create_provisioned_identity(
     // What an earlier submission of this request recorded, if anything.
     let key = provision_key(&auth.did, &req.request_id);
     let held = plans_ks.get_raw(key.clone()).await?;
-    let record: Option<ProvisionRecord> =
-        held.as_deref()
-            .map(serde_json::from_slice)
-            .transpose()
-            .map_err(|e| AppError::Internal(format!("the provisioning's creation record: {e}")))?;
+    let record = read_provision_record(held.as_deref())?;
+    if let Some(r) = &record {
+        // Answered already — a copy of the request sealed while this one was
+        // on its way (#3378 re-review, L-B): nothing is minted past a sealed
+        // record.
+        if r.sealed.is_some() {
+            return Ok(ProvisionedOutcome::Sealed);
+        }
+        // Another creation under this request id: refused on every branch,
+        // before anything is claimed or returned (L-C). A record without a
+        // digest is judged by its plan's, and refused once the plan is gone
+        // (`resume_recorded`).
+        if r.request_digest.as_deref().is_some_and(|d| d != digest) {
+            return Err(refused(PREVIEW_STALE, DIFFERENT_PROVISIONING));
+        }
+    }
     let resumed = match &record {
         Some(r) => Some(resume_recorded(deps, &plans, r, &apply_request, now).await?),
         None => None,
@@ -2060,7 +2232,7 @@ pub(crate) async fn create_provisioned_identity(
                 preview_id = %r.preview_id,
                 "provisioning resubmitted after its identity was committed; sealing it"
             );
-            return Ok(r.identity);
+            return Ok(ProvisionedOutcome::Identity(Box::new(r.identity)));
         }
         (Some(Recorded::Claimed(claimed)), Some(r)) => {
             let claimed = *claimed;
@@ -2102,6 +2274,8 @@ pub(crate) async fn create_provisioned_identity(
                 &ProvisionRecord {
                     preview_id: preview_id.clone(),
                     identity: identity.clone(),
+                    request_digest: Some(digest.clone()),
+                    sealed: None,
                 },
             )?;
             if !plans_ks.apply_batch(batch).await?.is_applied() {
@@ -2152,7 +2326,7 @@ pub(crate) async fn create_provisioned_identity(
     commit(deps, plans_ks, auth, claimed, &prepared, level).await?;
     #[cfg(test)]
     crash::at(crash::Stage::Committed)?;
-    Ok(identity)
+    Ok(ProvisionedOutcome::Identity(Box::new(identity)))
 }
 
 /// Settle the creation an earlier submission of the same request recorded
@@ -2174,16 +2348,19 @@ async fn resume_recorded(
                 ))
                 .into()
             }
-            ClaimError::Refused(ApplyRefusal::Stale(StaleReason::DifferentRequest)) => refused(
-                PREVIEW_STALE,
-                "this provisioning request's id was first used for a different creation \
-                     (another context, template or variables); sign a new request",
-            ),
+            ClaimError::Refused(ApplyRefusal::Stale(StaleReason::DifferentRequest)) => {
+                refused(PREVIEW_STALE, DIFFERENT_PROVISIONING)
+            }
             ClaimError::Refused(r) => apply_refusal(r),
             ClaimError::Store(e) => e.into(),
         }
     };
     let Some(plan) = plans.get(&record.preview_id).await? else {
+        // The plan's digest went with it: a record that kept none cannot say
+        // this is the request that created the identity (L-C).
+        if record.request_digest.is_none() {
+            return Err(refused(PREVIEW_STALE, DIFFERENT_PROVISIONING));
+        }
         // Completed (committed) or reaped (lapsed unpublished): the DID
         // record says which.
         return Ok(
@@ -2257,9 +2434,95 @@ fn identity_of(
     })
 }
 
+/// The answer recorded for `holder`'s request `request_id` once its bundle is
+/// sealed ([`record_sealed_provision`]); `None` while it is not, or when no
+/// creation was recorded for it.
+pub(crate) async fn sealed_provision(
+    plans_ks: &KeyspaceHandle,
+    holder: &str,
+    request_id: &str,
+) -> Result<Option<SealedProvision>, AppError> {
+    let raw = plans_ks.get_raw(provision_key(holder, request_id)).await?;
+    Ok(read_provision_record(raw.as_deref())?.and_then(|r| r.sealed))
+}
+
+/// What [`record_sealed_provision`] did.
+#[derive(Debug)]
+pub(crate) enum RecordedSeal {
+    /// The answer is recorded: this submission's bundle is the request's.
+    Recorded,
+    /// Another submission of the request recorded its answer first: that one
+    /// is the request's, and this submission's bundle is discarded unsent.
+    AlreadySealed(SealedProvision),
+}
+
+/// Record `sealed` as the answer to `holder`'s request `request_id`, over the
+/// creation record as read, by compare-and-set: of two submissions of the
+/// same request that both sealed, one records its answer and the other is
+/// handed it (#3378 re-review, L-B). Written **before** the request's nonce
+/// is spent, so a process dying between the two leaves an answer the next
+/// submission returns, never a spent request with no bundle (L-A, R2.1).
+pub(crate) async fn record_sealed_provision(
+    plans_ks: &KeyspaceHandle,
+    holder: &str,
+    request_id: &str,
+    sealed: SealedProvision,
+) -> Result<RecordedSeal, AppError> {
+    let key = provision_key(holder, request_id);
+    for _ in 0..4 {
+        let Some(raw) = plans_ks.get_raw(key.clone()).await? else {
+            return Err(AppError::Internal(format!(
+                "the provisioning request {request_id} has no creation record to answer"
+            )));
+        };
+        let mut record: ProvisionRecord = serde_json::from_slice(&raw)
+            .map_err(|e| AppError::Internal(format!("the provisioning's creation record: {e}")))?;
+        if let Some(first) = record.sealed {
+            return Ok(RecordedSeal::AlreadySealed(first));
+        }
+        record.sealed = Some(sealed.clone());
+        let mut batch = Batch::new();
+        batch.require_unchanged(key.clone(), raw);
+        batch.insert(key.clone(), &record)?;
+        if plans_ks.apply_batch(batch).await?.is_applied() {
+            return Ok(RecordedSeal::Recorded);
+        }
+    }
+    Err(AppError::Conflict(
+        "this provisioning request is being answered by another submission; send it again \
+         shortly"
+            .into(),
+    ))
+}
+
+/// Drop every recorded provisioning answer that expired by `now`, each by
+/// compare-and-set over the row as read. Records of creations not yet sealed
+/// are left: they are what a resubmission resumes. Returns how many went.
+pub(crate) async fn sweep_sealed_provisions(
+    plans_ks: &KeyspaceHandle,
+    now: i64,
+) -> Result<usize, AppError> {
+    let mut dropped = 0;
+    for (key, raw) in plans_ks.prefix_iter_raw(PROVISION_PREFIX).await? {
+        let Ok(Some(record)) = read_provision_record(Some(&raw)) else {
+            continue;
+        };
+        if !record.sealed.is_some_and(|s| s.expires_at <= now) {
+            continue;
+        }
+        let mut batch = Batch::new();
+        batch.require_unchanged(key.clone(), raw);
+        batch.remove(key);
+        if plans_ks.apply_batch(batch).await?.is_applied() {
+            dropped += 1;
+        }
+    }
+    Ok(dropped)
+}
+
 /// Drop the record of the creation `holder`'s request `request_id` started,
-/// once its bundle is sealed: the request's nonce is spent, so no
-/// resubmission of it can be answered, and none is resumed.
+/// when its nonce is spent and no answer is recorded for it: no resubmission
+/// of it can be answered, and none is resumed.
 pub(crate) async fn forget_provisioned_identity(
     plans_ks: &KeyspaceHandle,
     holder: &str,
@@ -2283,6 +2546,12 @@ pub(crate) mod crash {
         Published,
         /// After the commit, before the bundle.
         Committed,
+        /// After the bundle is sealed, before it is recorded as the request's
+        /// answer (`provision_integration`).
+        Sealed,
+        /// After the sealed bundle is recorded as the request's answer,
+        /// before its nonce is spent (`provision_integration`).
+        AnswerRecorded,
     }
 
     tokio::task_local! {
@@ -2290,7 +2559,7 @@ pub(crate) mod crash {
         pub(crate) static AT: Stage;
     }
 
-    pub(super) fn at(stage: Stage) -> Result<(), crate::error::AppError> {
+    pub(crate) fn at(stage: Stage) -> Result<(), crate::error::AppError> {
         if AT.try_with(|s| *s == stage).unwrap_or(false) {
             return Err(crate::error::AppError::Internal(format!(
                 "injected crash at {stage:?}"
