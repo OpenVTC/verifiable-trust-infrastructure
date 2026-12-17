@@ -1053,10 +1053,13 @@ impl Payments {
         if administrators.len() == 1 || change == Change::Stops {
             return Ok(record);
         }
+        // Never more than there are administrators: with fewer, all of them.
+        let everyone = u32::try_from(administrators.len()).unwrap_or(u32::MAX);
         let needed = match change {
             Change::Pays => governance.payment_approvals,
             _ => governance.approvals,
-        };
+        }
+        .min(everyone);
         let have = caller.co_approvals.saturating_add(1);
         if have >= needed {
             return Ok(record);

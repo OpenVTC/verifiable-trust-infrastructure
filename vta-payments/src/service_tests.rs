@@ -1626,3 +1626,28 @@ fn the_stops_are_named_and_none_of_them_starts_spending() {
         "a change to this list is a decision: add only what can only stop"
     );
 }
+
+#[tokio::test]
+async fn a_quorum_larger_than_the_administrators_is_every_one_of_them() {
+    let world = World::new();
+    *world.directory.admins.lock().unwrap() = vec![OWNER.to_owned(), SECOND_ADMIN.to_owned()];
+    let enrol = wire(json!({
+        "label": "Family card", "railId": SIMULATED_RAIL_ID,
+        "scope": {"kind": "contextTree", "path": "home"},
+        "policy": limits(5_000, 10_000),
+        "governance": {"kind": "administrators", "approvals": 3},
+    }));
+    let card = json_of(&world.payments.enrol(&owner(), &enrol, now()).await.unwrap());
+    let id = card["instrument"]["instrumentId"].as_str().unwrap();
+    let set = wire(json!({"instrumentId": id, "policy": limits(1_000, 2_000)}));
+    // Three asked for, two administrators: both, and no more, decide.
+    match world.payments.set_policy(&admin(OWNER, 0), &set).await {
+        Err(ServiceError::NeedsApprovals { still_needed, .. }) => assert_eq!(still_needed, 1),
+        other => panic!("decided alone: {other:?}"),
+    }
+    world
+        .payments
+        .set_policy(&admin(OWNER, 1), &set)
+        .await
+        .expect("every administrator approved");
+}

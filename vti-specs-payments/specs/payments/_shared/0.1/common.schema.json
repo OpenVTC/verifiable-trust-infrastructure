@@ -781,13 +781,13 @@
           "type": "integer",
           "minimum": 2,
           "maximum": 16,
-          "description": "Distinct administrators a change that starts or widens spending needs when there are two or more, the one asking included. Absent means 2."
+          "description": "Distinct administrators a change that starts or widens spending needs when there are two or more, the one asking included. Absent means 2. With fewer administrators than this, every one of them."
         },
         "paymentApprovals": {
           "type": "integer",
           "minimum": 1,
           "maximum": 16,
-          "description": "Distinct administrators a payment waiting for approval needs. Absent means 1."
+          "description": "Distinct administrators a payment waiting for approval needs. Absent means 1. With fewer administrators than this, every one of them."
         }
       }
     }

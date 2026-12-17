@@ -386,6 +386,12 @@ owner proven present, the administrator who asked proves it on their device.
 
 Every administrator sees who froze the card, when and why.
 
+Who counts as an administrator is read at each request: whoever may act in
+the context now, including the VTA's unrestricted administrators, who
+administer every context. `approvals` (default 2) and `paymentApprovals`
+(default 1) never ask for more than there are: a card set to 3 with two
+administrators needs both.
+
 ### Enrolling one
 
 ```sh

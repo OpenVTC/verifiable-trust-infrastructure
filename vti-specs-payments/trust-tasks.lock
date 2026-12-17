@@ -38,14 +38,14 @@ source = "affinidi"
 slug = "payments/freeze"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/freeze/0.1"
-digest = "sha256:5f9b0021c0551689e86299ec3735275756f5d390607a3ac1eb2c3c96a29fde9b"
+digest = "sha256:b19d435c88067c25b25e0eef3226fb1ae6c83cfa1614f0f2a2d12c44560b3d4d"
 
 [[task]]
 source = "affinidi"
 slug = "payments/governance/set"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/governance/set/0.1"
-digest = "sha256:1303cafb71029db43e0fb4d5e4877ab0929fb2c9b2871b4b9258a1b11f567978"
+digest = "sha256:f09dbaa6c28f3b9210c7492e13be77d124126d850a4a5f20e884cca9bc5f4d21"
 
 [[task]]
 source = "affinidi"
@@ -59,7 +59,7 @@ source = "affinidi"
 slug = "payments/instruments/enrol"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/enrol/0.1"
-digest = "sha256:833ee23aeaa2fdcddd4226eb1467b6d2e48ebb2fee819ee361862e66967a00de"
+digest = "sha256:79cf75844bdd74e61e270ca7ea52a17cdb56bfe606fdf56d8df0479d14c96f65"
 
 [[task]]
 source = "affinidi"
@@ -73,28 +73,28 @@ source = "affinidi"
 slug = "payments/instruments/get"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/get/0.1"
-digest = "sha256:0d606d10036de82bd2364a7605adb57f5b431b00d614e825dc443869a9d687ac"
+digest = "sha256:e083420f0ebe8abd64e5d0ed510ad2d9cf495abd7be757acf0d82d1d5b9937ec"
 
 [[task]]
 source = "affinidi"
 slug = "payments/instruments/list"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/list/0.1"
-digest = "sha256:e37f0cdb2427eb9457676c716dceed1dbdeda25f9ca15afaa014af37b59f8a24"
+digest = "sha256:ee30db066c1a29be2e192ede0bc7287528407d958847bf394df300dcdbea2ac2"
 
 [[task]]
 source = "affinidi"
 slug = "payments/instruments/resume"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/resume/0.1"
-digest = "sha256:4a5b54ee85310e5e5dc752e3d4defe28be25f3a548a0c0ace9d890c6c996a150"
+digest = "sha256:4a28c420df8276f8bfaccdbcb3d1ae1d6f497438f4322f428391458069b0fba1"
 
 [[task]]
 source = "affinidi"
 slug = "payments/instruments/suspend"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/suspend/0.1"
-digest = "sha256:b1739077fda1bd901ffaeffcb883fc188052bd8bba3ee963abdf8441b168dab6"
+digest = "sha256:797624dde1ad9c17670a178f0954e1f0833724430cb22be425be59d7cc515d4a"
 
 [[task]]
 source = "affinidi"
@@ -164,7 +164,7 @@ source = "affinidi"
 slug = "payments/scope/set"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/scope/set/0.1"
-digest = "sha256:1e34352123532a5d48944981b25ac16391b47b5dc0db76565a0eb0b9219212ef"
+digest = "sha256:c4b3d46b88c435fcdda707bd6f1bb3f80bed0443102945f93bf80ad05b4e603e"
 
 [[task]]
 source = "affinidi"
@@ -234,4 +234,4 @@ source = "affinidi"
 slug = "payments/unfreeze"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/unfreeze/0.1"
-digest = "sha256:7015c5a67b0ac9698e6c5fae9001506589cedcba11b5f3d85e7a7223692bba33"
+digest = "sha256:06f76d134921aa2b3aa419b6990a84d4fb4bb42f7ac60ee0b3325b3a394f955a"
