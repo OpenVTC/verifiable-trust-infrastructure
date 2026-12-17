@@ -2030,7 +2030,7 @@ pub(crate) async fn create_provisioned_identity(
     let requests = layout_requests(&template.template)?;
     refuse_unlisted_key_types(type_uri, &requests)?;
 
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let plans = PlanStore::new(plans_ks);
     let digest = digest(&request)?;
     let apply_request = ApplyRequest {
