@@ -645,6 +645,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "client")] // signs with `trust_task_sign`, which `client` brings
     /// The same resolver failure, reached through the identical production
     /// path as the case above, but this time the proof carries a real
     /// `did:key` signature that simply does not verify — classified as

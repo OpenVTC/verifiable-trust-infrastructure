@@ -2404,6 +2404,7 @@ async fn shutdown_is_noop_for_rest() {
 
 // ── external/credentials/issue/0.3: splitting a presign batch ───────
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// A stand-in VTA for `external/credentials/issue/0.3` presign batches. It
 /// refuses `invalidBatch` a batch whose `uploadId` no operation needs (as
 /// `vta_external::batch::check_batch` does, Conformance item 4), and
@@ -2421,6 +2422,7 @@ struct PresignVta {
     keys: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 impl wiremock::Respond for PresignVta {
     fn respond(&self, req: &wiremock::Request) -> ResponseTemplate {
         let body: Value = serde_json::from_slice(&req.body).unwrap();
@@ -2448,6 +2450,7 @@ impl wiremock::Respond for PresignVta {
     }
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// Mount a [`PresignVta`] and return what it records.
 #[allow(clippy::type_complexity)]
 async fn mount_presign_vta(
@@ -2500,6 +2503,7 @@ async fn mount_presign_vta(
     (asked, keys)
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 fn presign_request(
     upload_id: Option<&str>,
     ops: Vec<Value>,
@@ -2516,6 +2520,7 @@ fn presign_request(
     .expect("a valid issue/0.5 presign payload")
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// `issue/0.3` consumer items 4 and 5: the checks-and-completion batch of a
 /// multipart upload, split, sends the trailing `head` without `uploadId` —
 /// carrying it there is `invalidBatch` (Conformance item 4).
@@ -2557,6 +2562,7 @@ async fn a_split_part_with_no_multipart_operation_omits_the_upload_id() {
     }
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// `issue/0.3` consumer item 5: `maxOperations` holds for the first part only.
 /// A later part refused `responseTooLarge` again is split again — here in
 /// half, since that refusal names no count — rather than failing the batch.
@@ -2583,6 +2589,7 @@ async fn a_part_refused_again_is_split_again() {
     assert_eq!(sizes, [8, 4, 2, 2, 2, 2]);
 }
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// `issue/0.3` consumer item 5: a single operation refused `responseTooLarge`
 /// cannot be split, and asking for it again will not succeed — the refusal is
 /// returned after exactly one request for it.
@@ -2608,6 +2615,7 @@ async fn a_single_operation_too_large_is_not_asked_again() {
 
 // ── external/credentials/issue 0.5, falling back to 0.4, then 0.3 ───────
 
+#[cfg(feature = "sealed-transfer")] // `IssueSealingKey` and the presign client are behind it
 /// `external/credentials/issue/0.5`: a VTA that serves neither 0.5 nor 0.4
 /// refuses each `unsupportedType` before doing anything, and is asked the same
 /// request at 0.3 without `sealingKey`, which 0.3 does not define; its answer
