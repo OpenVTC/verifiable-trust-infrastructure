@@ -231,7 +231,7 @@ async fn l_a_an_expired_answer_is_refused_and_swept() {
 
     let now = crate::clock::now_secs();
     assert_eq!(
-        sweep_sealed_provisions(&ts.dids_plans_ks, now)
+        sweep_sealed_provisions(&ts.dids_plans_ks, &ts.sealed_nonces_ks, now)
             .await
             .unwrap(),
         0,
@@ -254,7 +254,7 @@ async fn l_a_an_expired_answer_is_refused_and_swept() {
         "{err:?}"
     );
     assert_eq!(
-        sweep_sealed_provisions(&ts.dids_plans_ks, now)
+        sweep_sealed_provisions(&ts.dids_plans_ks, &ts.sealed_nonces_ks, now)
             .await
             .unwrap(),
         1
@@ -281,8 +281,12 @@ async fn l_b_concurrent_copies_of_a_request_mint_once_and_answer_one_bundle() {
     let holder = holder_claims(&ts, "community").await;
 
     let (a, b) = tokio::join!(submit(&deps, &holder), submit(&deps, &holder));
+    let refusals: Vec<String> = [&a, &b]
+        .iter()
+        .filter_map(|r| r.as_ref().err().map(|e| format!("{e:?}")))
+        .collect();
     let answered: Vec<_> = [a, b].into_iter().filter_map(Result::ok).collect();
-    assert!(!answered.is_empty(), "a copy is answered");
+    assert!(!answered.is_empty(), "a copy is answered: {refusals:?}");
     assert!(
         answered.iter().all(|o| o.armored == answered[0].armored),
         "one bundle for the request"
@@ -308,7 +312,7 @@ async fn l_b_a_second_answer_is_never_recorded_over_the_first() {
         expires_at: i64::MAX,
         answer: json!({ "armored": "another bundle" }),
     };
-    let out = record_sealed_provision(&ts.dids_plans_ks, &holder_did, &request_id, other)
+    let out = record_sealed_provision(&ts.dids_plans_ks, &holder_did, &request_id, other, None)
         .await
         .unwrap();
     let RecordedSeal::AlreadySealed(kept) = out else {
@@ -590,4 +594,657 @@ async fn s2_the_operator_discard_judges_creations_by_what_can_have_been_publishe
         plan_of(&ts, &preview_id).await.unwrap().state,
         PlanState::Aborted { .. }
     ));
+}
+
+// ---------------------------------------------------------------------------
+// The #3387 review: positive evidence of absence before a creation's keys go
+// (M1, L2), the hand-off after the recorded answer (S1), a failed rollover
+// retried (L1), and the nonce spent before an expired answer goes (L3).
+// ---------------------------------------------------------------------------
+
+use crate::operations::did_webvh::key_role_reconcile::{
+    CreationVerdict, SlotEvidence, judge_creation, slot_evidence,
+};
+use crate::operations::dids::plans::PlanStore;
+use crate::webvh_host::{ServedLog, SlotReading};
+
+fn reading(head: Option<&str>, served: ServedLog) -> Result<SlotReading, AppError> {
+    Ok(SlotReading {
+        head: head.map(str::to_string),
+        served,
+    })
+}
+
+fn log_of(version_id: &str) -> ServedLog {
+    ServedLog::Log(format!("{}\n", json!({ "versionId": version_id })))
+}
+
+/// Make the claimed creation `preview_id` publish through a hosting service
+/// this VTA has no record of, so every read of its host fails; its
+/// `versionId`.
+async fn make_hosted(ts: &crate::test_support::TestStore, preview_id: &str) -> String {
+    let mut plan = plan_of(ts, preview_id).await.unwrap();
+    let prepared = plan.prepared.as_mut().unwrap();
+    prepared["publish"] = json!({ "mode": "server", "serverId": "host", "pathLabel": "p" });
+    let version = prepared["versionId"].as_str().unwrap().to_string();
+    ts.dids_plans_ks
+        .insert(format!("plan:{preview_id}"), &plan)
+        .await
+        .unwrap();
+    version
+}
+
+async fn sweep_plans(
+    ts: &crate::test_support::TestStore,
+    deps: &ProvisionIntegrationDeps,
+) -> crate::operations::dids::plans::SweepReport {
+    crate::operations::dids::plans::sweep(
+        &ts.dids_plans_ks,
+        &ts.keys_ks,
+        &deps.audit,
+        crate::clock::now_secs(),
+    )
+    .await
+    .unwrap()
+}
+
+/// M1: only "no head named" **and** "the public log URL answers not-found"
+/// reads as absent. A host that names no head while it serves the log, a
+/// head beside a not-found log, a missing URL, an unreadable log and an error
+/// tell nothing, or tell it is published.
+#[test]
+fn m1_only_a_head_and_a_log_both_absent_read_as_absent() {
+    let v = "1-zTarget";
+    assert_eq!(
+        slot_evidence(&reading(None, ServedLog::NotFound), v),
+        SlotEvidence::Absent
+    );
+    assert_eq!(
+        slot_evidence(&reading(None, log_of(v)), v),
+        SlotEvidence::Serves(v.into()),
+        "a host omitting its head while serving the entry"
+    );
+    assert_eq!(
+        slot_evidence(&reading(None, log_of("1-zOther")), v),
+        SlotEvidence::Other("1-zOther".into())
+    );
+    assert_eq!(
+        slot_evidence(&reading(Some(v), ServedLog::NotFound), v),
+        SlotEvidence::Serves(v.into()),
+        "a head beside a not-found log is a disagreement, never absence"
+    );
+    assert_eq!(
+        slot_evidence(&reading(None, ServedLog::NoUrl), v),
+        SlotEvidence::Unknown
+    );
+    assert_eq!(
+        slot_evidence(&reading(None, ServedLog::Log("not json".into())), v),
+        SlotEvidence::Unknown
+    );
+    assert_eq!(
+        slot_evidence(&Err(AppError::Internal("timeout".into())), v),
+        SlotEvidence::Unknown
+    );
+}
+
+/// M1: a creation is unpublished only after two empty reads at least
+/// `CREATION_GRACE_SECS` apart, with nothing else read between them; a host
+/// that omits its head while serving the log is never judged unpublished,
+/// and an error starts the wait again.
+#[tokio::test]
+async fn m1_unpublished_needs_two_empty_reads_apart_and_nothing_between() {
+    let ts = open_test_store().await;
+    let plans = PlanStore::new(&ts.dids_plans_ks);
+    let (id, v) = ("pv_m1", "1-zTarget");
+    let t = 1_000_000;
+    let empty = || reading(None, ServedLog::NotFound);
+
+    assert_eq!(
+        judge_creation(&plans, id, empty(), v, t).await.unwrap(),
+        CreationVerdict::Waiting
+    );
+    assert_eq!(
+        judge_creation(&plans, id, empty(), v, t + CREATION_GRACE_SECS - 1)
+            .await
+            .unwrap(),
+        CreationVerdict::Waiting,
+        "within the grace"
+    );
+    // The host omits its head but serves the entry: published, and the
+    // earlier empty read is forgotten.
+    assert_eq!(
+        judge_creation(
+            &plans,
+            id,
+            reading(None, log_of(v)),
+            v,
+            t + CREATION_GRACE_SECS
+        )
+        .await
+        .unwrap(),
+        CreationVerdict::Published(v.into())
+    );
+    assert_eq!(
+        judge_creation(&plans, id, empty(), v, t + 2 * CREATION_GRACE_SECS)
+            .await
+            .unwrap(),
+        CreationVerdict::Waiting,
+        "the wait starts again"
+    );
+    // A transient error is Waiting, and starts the wait again too.
+    assert_eq!(
+        judge_creation(
+            &plans,
+            id,
+            Err(AppError::Internal("timeout".into())),
+            v,
+            t + 3 * CREATION_GRACE_SECS
+        )
+        .await
+        .unwrap(),
+        CreationVerdict::Waiting
+    );
+    assert_eq!(
+        judge_creation(&plans, id, empty(), v, t + 4 * CREATION_GRACE_SECS)
+            .await
+            .unwrap(),
+        CreationVerdict::Waiting
+    );
+    assert!(!plans.absence_confirmed(id).await.unwrap());
+    assert_eq!(
+        judge_creation(&plans, id, empty(), v, t + 5 * CREATION_GRACE_SECS)
+            .await
+            .unwrap(),
+        CreationVerdict::Unpublished
+    );
+    assert!(plans.absence_confirmed(id).await.unwrap());
+}
+
+/// M1: a hosted creation whose host cannot be read is never abandoned: the
+/// reconciler waits, the plan stays claimed and the sweep keeps its keys.
+#[tokio::test]
+async fn m1_a_hosted_creation_whose_host_cannot_be_read_waits() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    community(&ts).await;
+    let holder = holder_claims(&ts, "community").await;
+
+    submit_crashing_at(&deps, &holder, Stage::Claimed).await;
+    let (preview_id, _) = recorded(&ts).await;
+    make_hosted(&ts, &preview_id).await;
+    age_claim_by(&ts, &preview_id, APPLY_LEASE_SECS + CREATION_GRACE_SECS + 1).await;
+
+    let done = reconcile(&deps).await;
+    assert!(
+        matches!(done.as_slice(), [(id, Reconciled::Waiting { .. })] if *id == preview_id),
+        "{done:?}"
+    );
+    let plan = plan_of(&ts, &preview_id).await.unwrap();
+    assert!(
+        matches!(plan.state, PlanState::Applying { .. }),
+        "{:?}",
+        plan.state
+    );
+    let report = sweep_plans(&ts, &deps).await;
+    assert!(report.reaped.is_empty());
+    assert!(
+        !plan_of(&ts, &preview_id)
+            .await
+            .unwrap()
+            .pending_keys
+            .is_empty()
+    );
+}
+
+/// Hand the claimed creation `preview_id` back after a publish attempt, as a
+/// publish that errored on this side does, and let it lapse.
+async fn release_after_attempt(ts: &crate::test_support::TestStore, preview_id: &str) {
+    let plans = PlanStore::new(&ts.dids_plans_ks);
+    plans
+        .record_publish_attempt(preview_id, crate::clock::now_secs())
+        .await
+        .unwrap();
+    let mut plan = plan_of(ts, preview_id).await.unwrap();
+    plan.state = PlanState::Pending;
+    plan.expires_at = crate::clock::now_secs() - 1;
+    ts.dids_plans_ks
+        .insert(format!("plan:{preview_id}"), &plan)
+        .await
+        .unwrap();
+}
+
+/// L2: a creation handed back after a publish attempt and lapsed keeps its
+/// keys until its host is read serving nothing at its slot on two reads
+/// apart: never on the lapse alone, nor while its host cannot be read.
+#[tokio::test]
+async fn l2_a_lapsed_creation_whose_publish_was_attempted_waits_for_its_host() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    community(&ts).await;
+    let holder = holder_claims(&ts, "community").await;
+
+    submit_crashing_at(&deps, &holder, Stage::Claimed).await;
+    let (preview_id, _) = recorded(&ts).await;
+    let version = make_hosted(&ts, &preview_id).await;
+    release_after_attempt(&ts, &preview_id).await;
+
+    let report = sweep_plans(&ts, &deps).await;
+    assert!(report.reaped.is_empty(), "never on the lapse alone");
+    assert_eq!(report.kept, vec![preview_id.clone()]);
+
+    // Its host cannot be read: the reconciler waits, the keys stay.
+    let done = reconcile(&deps).await;
+    assert!(
+        matches!(done.as_slice(), [(id, Reconciled::Waiting { .. })] if *id == preview_id),
+        "{done:?}"
+    );
+    assert!(sweep_plans(&ts, &deps).await.reaped.is_empty());
+
+    // Two empty reads apart: confirmed unpublished, and only then reaped.
+    let plans = PlanStore::new(&ts.dids_plans_ks);
+    let now = crate::clock::now_secs();
+    let empty = || reading(None, ServedLog::NotFound);
+    assert_eq!(
+        judge_creation(&plans, &preview_id, empty(), &version, now)
+            .await
+            .unwrap(),
+        CreationVerdict::Waiting
+    );
+    assert!(sweep_plans(&ts, &deps).await.reaped.is_empty());
+    assert_eq!(
+        judge_creation(
+            &plans,
+            &preview_id,
+            empty(),
+            &version,
+            now + CREATION_GRACE_SECS
+        )
+        .await
+        .unwrap(),
+        CreationVerdict::Unpublished
+    );
+    let report = sweep_plans(&ts, &deps).await;
+    assert_eq!(report.reaped, vec![(preview_id.clone(), true)]);
+    assert!(report.kept.is_empty(), "every pending key was destroyed");
+}
+
+/// L2: a lapsed creation whose host serves its entry is held again as a
+/// stalled claim, its keys kept and never reaped, for the same request to
+/// commit.
+#[tokio::test]
+async fn l2_a_lapsed_creation_its_host_serves_is_held_again() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    community(&ts).await;
+    let holder = holder_claims(&ts, "community").await;
+
+    submit_crashing_at(&deps, &holder, Stage::Claimed).await;
+    let (preview_id, _) = recorded(&ts).await;
+    let version = make_hosted(&ts, &preview_id).await;
+    release_after_attempt(&ts, &preview_id).await;
+
+    let plans = PlanStore::new(&ts.dids_plans_ks);
+    let now = crate::clock::now_secs();
+    assert_eq!(
+        judge_creation(
+            &plans,
+            &preview_id,
+            reading(None, log_of(&version)),
+            &version,
+            now
+        )
+        .await
+        .unwrap(),
+        CreationVerdict::Published(version.clone())
+    );
+    let plan = plan_of(&ts, &preview_id).await.unwrap();
+    assert!(plans.hold_published_creation(&plan, now).await.unwrap());
+    assert!(matches!(
+        plan_of(&ts, &preview_id).await.unwrap().state,
+        PlanState::Applying { .. }
+    ));
+    let report = sweep_plans(&ts, &deps).await;
+    assert!(report.reaped.is_empty());
+    assert!(
+        !plan_of(&ts, &preview_id)
+            .await
+            .unwrap()
+            .pending_keys
+            .is_empty()
+    );
+}
+
+/// L3: an answer recorded by a process that died before spending its nonce,
+/// and never asked for again, has its nonce spent by the sweep before the
+/// row goes; a later submission is refused as spent, never minted again.
+#[tokio::test]
+async fn l3_the_sweep_spends_the_nonce_before_dropping_the_answer() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    community(&ts).await;
+    let holder = holder_claims(&ts, "community").await;
+
+    submit_crashing_at(&deps, &holder, Stage::AnswerRecorded).await;
+    let (_, did) = recorded(&ts).await;
+    assert!(!nonce_spent(&ts).await);
+
+    let (holder_did, request_id, mut row) = provision_row(&ts).await;
+    row["sealed"]["expiresAt"] = json!(1);
+    ts.dids_plans_ks
+        .insert_raw(
+            format!("provision:{holder_did}\0{request_id}"),
+            serde_json::to_vec(&row).unwrap(),
+        )
+        .await
+        .unwrap();
+    let now = crate::clock::now_secs();
+    assert_eq!(
+        sweep_sealed_provisions(&ts.dids_plans_ks, &ts.sealed_nonces_ks, now)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(nonce_spent(&ts).await, "spent before the row went");
+    assert!(
+        ts.dids_plans_ks
+            .prefix_keys("provision:")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let err = submit(&deps, &holder).await.err().expect("spent");
+    assert!(matches!(err, AppError::Conflict(_)), "{err:?}");
+    assert_eq!(webvh_dids(&ts).await, vec![did]);
+}
+
+/// The holder as an operator grants it for a level-2 provisioning: admin of
+/// `community`, expiring in an hour, marked as a hand-off (`--expires 1h
+/// --handoff`).
+async fn handoff_holder(deps: &ProvisionIntegrationDeps) -> AuthClaims {
+    let holder = affinidi_crypto::did_key::ed25519_pub_to_did_key(
+        &SigningKey::from_bytes(&SEED).verifying_key().to_bytes(),
+    );
+    crate::operations::acl::create_acl(
+        &deps.acl_ks,
+        &deps.audit,
+        &deps.keys_ks,
+        &deps.contexts_ks,
+        &super_admin_claims(),
+        crate::operations::acl::CreateAclParams {
+            attestation_grants: Vec::new(),
+            did: holder.clone(),
+            role: crate::acl::Role::Admin,
+            allowed_contexts: vec!["community".into()],
+            expires_at: Some(vti_common::auth::session::now_epoch() + 3600),
+            handoff: true,
+            ..Default::default()
+        },
+        "test",
+    )
+    .await
+    .expect("the operator marks the holder");
+    AuthClaims {
+        did: holder,
+        allowed_contexts: vec!["community".into()],
+        ..super_admin_claims()
+    }
+}
+
+/// The hand-off's audit rows with `outcome`.
+async fn handoff_rows(ts: &crate::test_support::TestStore, outcome: &str) -> usize {
+    use vta_sdk::protocols::audit_management::list::AuditLogEntry;
+    ts.audit_ks
+        .prefix_iter_raw("log:")
+        .await
+        .unwrap()
+        .iter()
+        .filter_map(|(_, v)| serde_json::from_slice::<AuditLogEntry>(v).ok())
+        .filter(|e| e.action == "acl.handoff" && e.outcome == outcome)
+        .count()
+}
+
+async fn rollover_rows(ts: &crate::test_support::TestStore) -> Vec<(Vec<u8>, Vec<u8>)> {
+    ts.dids_plans_ks.prefix_iter_raw("rollover:").await.unwrap()
+}
+
+async fn submit_rollover(
+    deps: &ProvisionIntegrationDeps,
+    holder: &AuthClaims,
+) -> Result<ProvisionIntegrationOutput, AppError> {
+    provision_integration(
+        deps,
+        holder,
+        params(
+            request_with("community", Some("vta-admin")).await,
+            "community",
+        ),
+    )
+    .await
+}
+
+/// S1: a real `--expires 1h --handoff` holder. Its response lost after the
+/// answer is recorded (the process dying before the hand-off), it still
+/// authenticates, sends the same request again, gets the same bundle, and the
+/// hand-off completes then, once.
+#[tokio::test]
+async fn s1_a_handoff_holder_whose_response_was_lost_is_answered_and_handed_off_once() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    community(&ts).await;
+    let holder = handoff_holder(&deps).await;
+
+    CRASH_AT
+        .scope(Stage::AnswerRecorded, submit_rollover(&deps, &holder))
+        .await
+        .err()
+        .expect("the injected crash");
+    let entry = crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
+        .await
+        .unwrap()
+        .expect("the holder keeps its entry until its answer is handed over");
+    assert!(entry.handoff.is_some(), "its marker unexercised");
+    assert_eq!(rollover_rows(&ts).await.len(), 1, "the hand-off is owed");
+    let (_, _, row) = provision_row(&ts).await;
+    let armored = row["sealed"]["answer"]["armored"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(handoff_rows(&ts, "success").await, 0);
+
+    let output = submit_rollover(&deps, &holder).await.expect("answered");
+    assert_eq!(output.armored, armored, "the recorded bundle");
+    assert!(output.summary.admin_rolled_over);
+    let successor = crate::acl::get_acl_entry(&ts.acl_ks, &output.summary.admin_did)
+        .await
+        .unwrap()
+        .expect("the successor is written");
+    assert!(successor.handoff.is_none());
+    assert!(
+        crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
+            .await
+            .unwrap()
+            .is_none(),
+        "the holder's entry is consumed"
+    );
+    assert!(rollover_rows(&ts).await.is_empty());
+    assert_eq!(handoff_rows(&ts, "success").await, 1);
+
+    // Nothing is owed any more: the reconciler changes nothing.
+    let later = crate::clock::now_secs() + 10 * super::rollover::ROLLOVER_GRACE_SECS;
+    assert_eq!(
+        super::rollover::settle_pending(&deps, later).await.unwrap(),
+        0
+    );
+    assert_eq!(handoff_rows(&ts, "success").await, 1, "once");
+    assert_eq!(webvh_dids(&ts).await.len(), 1);
+}
+
+/// S1: dying between the admin's registration and the seal leaves the
+/// hand-off holder its entry (nothing was written for the successor), so the
+/// same request is answered and hands off then.
+#[tokio::test]
+async fn s1_a_handoff_holder_keeps_its_entry_until_the_answer_is_recorded() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    community(&ts).await;
+    let holder = handoff_holder(&deps).await;
+
+    CRASH_AT
+        .scope(Stage::Sealed, submit_rollover(&deps, &holder))
+        .await
+        .err()
+        .expect("the injected crash");
+    assert!(
+        crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
+            .await
+            .unwrap()
+            .is_some_and(|e| e.handoff.is_some())
+    );
+    assert!(
+        rollover_rows(&ts).await.is_empty(),
+        "no answer, nothing owed"
+    );
+
+    let output = submit_rollover(&deps, &holder).await.expect("answered");
+    assert!(
+        crate::acl::get_acl_entry(&ts.acl_ks, &output.summary.admin_did)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(handoff_rows(&ts, "success").await, 1);
+}
+
+/// L1: a rollover owed after the answer is retried by the reconciler from
+/// its record: never before its grace when nobody attempted it, at once
+/// after an attempt failed, until it is done.
+#[tokio::test]
+async fn l1_a_failed_rollover_is_retried_from_its_record() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    community(&ts).await;
+    let holder = handoff_holder(&deps).await;
+
+    CRASH_AT
+        .scope(Stage::AnswerRecorded, submit_rollover(&deps, &holder))
+        .await
+        .err()
+        .expect("the injected crash");
+    let rows = rollover_rows(&ts).await;
+    let (key, raw) = rows[0].clone();
+    let good: Value = serde_json::from_slice(&raw).unwrap();
+    let admin_did = good["adminDid"].as_str().unwrap().to_string();
+    let recorded_at = good["recordedAt"].as_i64().unwrap();
+
+    // Nobody attempted it: left for a resubmission within the grace.
+    assert_eq!(
+        super::rollover::settle_pending(&deps, recorded_at)
+            .await
+            .unwrap(),
+        0
+    );
+
+    // A successor the marker does not admit: the attempt fails, is alerted
+    // and recorded, and the holder keeps its entry.
+    let mut bad = good.clone();
+    bad["handoff"]["capabilities"] = json!(["persona-holder"]);
+    ts.dids_plans_ks
+        .insert_raw(key.clone(), serde_json::to_vec(&bad).unwrap())
+        .await
+        .unwrap();
+    let due = recorded_at + super::rollover::ROLLOVER_GRACE_SECS;
+    assert_eq!(
+        super::rollover::settle_pending(&deps, due).await.unwrap(),
+        0
+    );
+    let held: Value = serde_json::from_slice(&rollover_rows(&ts).await[0].1).unwrap();
+    assert!(
+        held["attemptedAt"].is_i64(),
+        "the failed attempt is recorded"
+    );
+    assert!(
+        crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // Corrected, a failed rollover is retried on the next pass, grace or not.
+    let mut fixed = good.clone();
+    fixed["attemptedAt"] = held["attemptedAt"].clone();
+    ts.dids_plans_ks
+        .insert_raw(key, serde_json::to_vec(&fixed).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        super::rollover::settle_pending(&deps, recorded_at)
+            .await
+            .unwrap(),
+        1
+    );
+    assert!(rollover_rows(&ts).await.is_empty());
+    assert!(
+        crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        crate::acl::get_acl_entry(&ts.acl_ks, &admin_did)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(handoff_rows(&ts, "success").await, 1);
+}
+
+/// L1: a non-hand-off rollover (a holder entry without expiry) left owed by
+/// a process that died after the answer is performed by the reconciler after
+/// its grace: the holder is retired.
+#[tokio::test]
+async fn l1_an_owed_retirement_is_performed_after_its_grace() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    community(&ts).await;
+    let holder = holder_claims(&ts, "community").await;
+
+    CRASH_AT
+        .scope(Stage::AnswerRecorded, submit_rollover(&deps, &holder))
+        .await
+        .err()
+        .expect("the injected crash");
+    let rows = rollover_rows(&ts).await;
+    assert_eq!(rows.len(), 1);
+    let owed: Value = serde_json::from_slice(&rows[0].1).unwrap();
+    assert!(
+        owed.get("handoff").is_none(),
+        "a retirement, not a hand-off"
+    );
+    let recorded_at = owed["recordedAt"].as_i64().unwrap();
+    assert!(
+        crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let due = recorded_at + super::rollover::ROLLOVER_GRACE_SECS;
+    assert_eq!(
+        super::rollover::settle_pending(&deps, due).await.unwrap(),
+        1
+    );
+    assert!(
+        crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
+            .await
+            .unwrap()
+            .is_none(),
+        "retired"
+    );
+    assert!(rollover_rows(&ts).await.is_empty());
 }

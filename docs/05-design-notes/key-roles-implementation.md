@@ -318,22 +318,46 @@ and commit. No wire member changes; `DID_METHOD=webs`, `DID_METHOD=scid` and
   nonce is spent (the seal itself only checks the nonce is unspent), so a
   racing copy finds the first answer and returns it (L-B), and a process that
   dies between the seal and the record leaves the request answerable. The
-  storage sweeper drops expired answers (`sweep_sealed_provisions`); a request
+  storage sweeper drops expired answers (`sweep_sealed_provisions`), spending
+  the request's nonce first (#3387 review, L3), so an answer whose response
+  and nonce spend were both lost is never followed by a second mint; a request
   whose nonce is spent and whose answer is gone is refused before anything is
-  minted. With an admin rollover the holder's grant is retired after the seal,
-  not before (L-D): a failure before the seal leaves the holder able to send
-  the request again, and a failed retirement is alerted and audited, never
-  failing the answer. A failure between the commit and the seal is audited
+  minted. Copies of one request racing are serialised from reading the record
+  to the claim, so the second resumes the first's plan rather than
+  superseding it. An admin rollover — the holder's hand-off to its successor
+  (VTI-ACL-054), or its retirement — happens only once the answer is
+  recorded (#3387 review, S1; L-D): the hand-off is checked in full before the
+  seal (`acl::check_handoff`) and written after the record
+  (`provision_integration::rollover`), from a `rollover:<holder>\0<request
+  id>` row written in the same batch as the answer. So a lost response is
+  fetched again by the holder, which still authenticates, and the
+  resubmission performs the owed rollover once. The limit: a response lost
+  *after* the hand-off cannot be fetched again, since the holder's entry is
+  consumed in one atomic step (VTI-ACL-056). A rollover that fails is alerted,
+  audited and recorded (`attemptedAt`), and the reconciler retries it each
+  pass (`rollover::settle_pending`); one never attempted (the process died) is
+  performed after `ROLLOVER_GRACE_SECS`, leaving the holder that long to fetch
+  its answer (L1). A failure between the commit and the seal is audited
   (`provision.integration` failure) and logged naming the live DID.
 - **Abandoned creations** (#3378 review, S2). `PlanStore::stalled` returns
   creation plans too. The reconciler (`reconcile_creation`) leaves one until
   its claim is `APPLY_LEASE_SECS + CREATION_GRACE_SECS` old, then: a DID
   record here means the commit stopped after its publish, so it finishes the
   commit; a self-published creation (whose entry leaves the VTA only in the
-  answer) or a hosted one whose host serves nothing at its slot is set aside,
-  and the plan sweep destroys its pending keys; one whose host serves its
-  entry is kept, claimed, and alerted (`Reconciled::Published`), never
-  dropped — the same request commits it. `vta key-roles plans discard` takes
+  answer) is set aside, and the plan sweep destroys its pending keys. A hosted
+  one is set aside only on positive evidence of absence (#3387 review, M1):
+  `did/info` names no head **and** the public log URL answers not-found, on
+  two reads at least `CREATION_GRACE_SECS` apart with nothing else read
+  between (`judge_creation`, the `absent:<previewId>` row). Any other reading
+  — a head, any served log content, an error, a missing URL — is Waiting or
+  Published, and resets the wait. One whose host serves its entry is kept,
+  claimed, and alerted (`Reconciled::Published`), never dropped — the same
+  request commits it. A creation (here or through `vta/dids/create`) whose
+  publish was attempted and then handed back or lapsed is never reaped on the
+  lapse alone (#3387 review, L2): the attempt is counted before the publish
+  (`publish_counted`), the plan sweep keeps such a plan, and the reconciler
+  reads its host (`reconcile_released_creation`) — held again as a stalled
+  claim when the host serves it, reaped only once its absence is confirmed. `vta key-roles plans discard` takes
   a stalled creation only when nothing can have published it (self-published,
   not committed); a hosted one is left to the running reconciler, which reads
   the host.

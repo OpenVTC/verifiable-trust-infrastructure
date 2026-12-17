@@ -1269,14 +1269,37 @@ async fn apply(
         }
     };
 
-    // R2.1: the remote effect first. A failure here publishes nothing, so the
-    // plan goes back, approval and all, for the same request to try again.
-    if let Err(e) = publish(deps, &prepared).await {
+    // R2.1: the remote effect first. A failure commits nothing, so the plan
+    // goes back, approval and all, for the same request to try again; the
+    // attempt is counted, so a lapse never destroys its keys before its host
+    // is read (#3387 review, L2).
+    if let Err(e) = publish_counted(deps, &plans, &claimed, &prepared).await {
         plans.release(claimed).await?;
         return Err(e.into());
     }
 
     commit(deps, plans_ks, auth, claimed, &prepared, level).await
+}
+
+/// [`publish`], the attempt counted on the claimed plan first when it goes to
+/// a hosting service (`PlanStore::record_publish_attempt`). A failed send is
+/// no proof the host dropped the entry (R1.1), so a plan handed back after it
+/// is never reaped on its lapse alone: the plan sweep keeps its keys until the
+/// reconciler reads its host serving nothing at its slot (#3387 review, L2).
+/// Both creation paths publish through here: `vta/dids/create` and
+/// key-role provisioning.
+async fn publish_counted(
+    deps: &CreateDidWebvhDeps<'_>,
+    plans: &PlanStore<'_>,
+    claimed: &ClaimedPlan,
+    prepared: &Prepared,
+) -> Result<(), AppError> {
+    if matches!(prepared.publish, Publish::Server { .. }) {
+        plans
+            .record_publish_attempt(&claimed.plan().preview_id, crate::clock::now_secs())
+            .await?;
+    }
+    publish(deps, prepared).await
 }
 
 /// Publish the prepared entry: to the hosting service, or nothing to do when
@@ -1969,6 +1992,23 @@ fn provision_key(holder: &str, request_id: &str) -> String {
     format!("{PROVISION_PREFIX}{holder}\0{request_id}")
 }
 
+/// Serialises the preview, record and claim of a provisioning's creation
+/// (`create_provisioned_identity`), so racing copies of one request never
+/// supersede each other's plan.
+static PROVISION_CREATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// `rollover:<holder>\0<request id>` in `dids_plans`: the admin rollover a
+/// key-role provisioning still owes once its answer is recorded — the
+/// holder's hand-off to its successor, or its retirement — written in the
+/// same batch as the answer, removed once done
+/// (`operations::provision_integration::rollover`; #3387 review, S1, L1).
+/// Opaque here.
+pub(crate) const ROLLOVER_PREFIX: &str = "rollover:";
+
+pub(crate) fn rollover_key(holder: &str, request_id: &str) -> String {
+    format!("{ROLLOVER_PREFIX}{holder}\0{request_id}")
+}
+
 /// What `provision:` holds.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2201,6 +2241,13 @@ pub(crate) async fn create_provisioned_identity(
         current_version_id: None,
     };
 
+    // Copies of one request racing would each preview, and a later preview
+    // supersedes the earlier one (CONVENTIONS §6.1): the copy whose record
+    // won would then claim a superseded plan and both be refused. Reading
+    // the record, previewing, recording and claiming are serialised, so a
+    // second copy reads the first one's record and resumes it. Held only to
+    // the claim: the publish runs outside it.
+    let creation_guard = PROVISION_CREATION_LOCK.lock().await;
     // What an earlier submission of this request recorded, if anything.
     let key = provision_key(&auth.did, &req.request_id);
     let held = plans_ks.get_raw(key.clone()).await?;
@@ -2300,6 +2347,7 @@ pub(crate) async fn create_provisioned_identity(
             (claimed, identity)
         }
     };
+    drop(creation_guard);
     #[cfg(test)]
     crash::at(crash::Stage::Claimed)?;
 
@@ -2312,10 +2360,11 @@ pub(crate) async fn create_provisioned_identity(
     };
 
     // R2.1: the remote effect first. A failed publish leaves nothing
-    // committed; the plan goes back, for a resubmission to claim, or lapses,
-    // its pending keys with it. A resumed plan publishes the same entry
-    // again, never a second identity.
-    if let Err(e) = publish(deps, &prepared).await {
+    // committed; the plan goes back, for a resubmission to claim. If it
+    // lapses, its pending keys go only once its host is read serving nothing
+    // at its slot (the attempt is counted; #3387 review, L2). A resumed plan
+    // publishes the same entry again, never a second identity.
+    if let Err(e) = publish_counted(deps, &plans, &claimed, &prepared).await {
         plans.release(claimed).await?;
         return Err(e.into());
     }
@@ -2462,11 +2511,18 @@ pub(crate) enum RecordedSeal {
 /// handed it (#3378 re-review, L-B). Written **before** the request's nonce
 /// is spent, so a process dying between the two leaves an answer the next
 /// submission returns, never a spent request with no bundle (L-A, R2.1).
+///
+/// `rollover`, when the request rolls its admin over, is the rollover still
+/// owed (`ROLLOVER_PREFIX`), written in the same batch: an answer is never
+/// recorded without it, so a process dying before the hand-off or the
+/// retirement leaves it for a resubmission or the reconciler (#3387 review,
+/// S1, L1).
 pub(crate) async fn record_sealed_provision(
     plans_ks: &KeyspaceHandle,
     holder: &str,
     request_id: &str,
     sealed: SealedProvision,
+    rollover: Option<&Value>,
 ) -> Result<RecordedSeal, AppError> {
     let key = provision_key(holder, request_id);
     for _ in 0..4 {
@@ -2484,6 +2540,9 @@ pub(crate) async fn record_sealed_provision(
         let mut batch = Batch::new();
         batch.require_unchanged(key.clone(), raw);
         batch.insert(key.clone(), &record)?;
+        if let Some(rollover) = rollover {
+            batch.insert(rollover_key(holder, request_id), rollover)?;
+        }
         if plans_ks.apply_batch(batch).await?.is_applied() {
             return Ok(RecordedSeal::Recorded);
         }
@@ -2498,10 +2557,20 @@ pub(crate) async fn record_sealed_provision(
 /// Drop every recorded provisioning answer that expired by `now`, each by
 /// compare-and-set over the row as read. Records of creations not yet sealed
 /// are left: they are what a resubmission resumes. Returns how many went.
+///
+/// The request's nonce is spent **before** its row goes (#3387 review, L3):
+/// a process that died between recording the answer and spending the nonce
+/// leaves it unspent, and a row dropped then would let a later submission of
+/// the same, still valid, request mint a second identity. A row whose nonce
+/// cannot be read from its request id, or not be recorded spent, is kept.
 pub(crate) async fn sweep_sealed_provisions(
     plans_ks: &KeyspaceHandle,
+    sealed_nonces_ks: &KeyspaceHandle,
     now: i64,
 ) -> Result<usize, AppError> {
+    use vta_sdk::sealed_transfer::{NonceStore, SealedTransferError};
+    let nonces =
+        vta_support::sealed_nonce_store::PersistentNonceStore::new(sealed_nonces_ks.clone());
     let mut dropped = 0;
     for (key, raw) in plans_ks.prefix_iter_raw(PROVISION_PREFIX).await? {
         let Ok(Some(record)) = read_provision_record(Some(&raw)) else {
@@ -2509,6 +2578,20 @@ pub(crate) async fn sweep_sealed_provisions(
         };
         if !record.sealed.is_some_and(|s| s.expires_at <= now) {
             continue;
+        }
+        let Some(nonce) = request_nonce(&key) else {
+            tracing::warn!(
+                "an expired provisioning answer names no nonce this build can read; it is kept"
+            );
+            continue;
+        };
+        match nonces.check_and_record(&nonce).await {
+            Ok(()) | Err(SealedTransferError::NonceReplay) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, "an expired provisioning answer's nonce could not be \
+                     recorded spent; it is kept");
+                continue;
+            }
         }
         let mut batch = Batch::new();
         batch.require_unchanged(key.clone(), raw);
@@ -2518,6 +2601,21 @@ pub(crate) async fn sweep_sealed_provisions(
         }
     }
     Ok(dropped)
+}
+
+/// The nonce a `provision:` row's request id names: the request id is the
+/// nonce in lowercase hex.
+fn request_nonce(key: &[u8]) -> Option<[u8; 16]> {
+    let key = std::str::from_utf8(key).ok()?;
+    let (_, request_id) = key.strip_prefix(PROVISION_PREFIX)?.rsplit_once('\0')?;
+    if request_id.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(request_id.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Drop the record of the creation `holder`'s request `request_id` started,

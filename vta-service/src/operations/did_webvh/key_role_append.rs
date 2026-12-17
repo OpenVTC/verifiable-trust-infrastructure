@@ -1765,19 +1765,20 @@ pub(super) async fn served_log(
         .await
 }
 
-/// The `versionId` the hosting service `server_id` names as the head of the
-/// slot `path_label` (in `domain`) — for a creation, which has no DID record
-/// yet (`key_role_reconcile`). `None` when it serves nothing there.
-pub(super) async fn host_head_at(
+/// Both reads of the slot `path_label` (in `domain`) at the hosting service
+/// `server_id` — the head it names and what its public log URL serves — for a
+/// creation, which has no DID record yet (`key_role_reconcile`; #3387
+/// review, M1).
+pub(super) async fn slot_reading_at(
     deps: &AppendDeps<'_>,
     server_id: &str,
     path_label: &str,
     domain: Option<&str>,
     did: &str,
-) -> Result<Option<String>, AppError> {
+) -> Result<crate::webvh_host::SlotReading, AppError> {
     host_client_for(deps, server_id, did)
         .await?
-        .latest_version_id(path_label, domain)
+        .slot_reading(path_label, domain)
         .await
 }
 

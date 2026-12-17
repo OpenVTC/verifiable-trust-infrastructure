@@ -358,6 +358,19 @@ pub fn spawn(
             // configuration lock is not held across that.
             let config = state.config.read().await.clone();
             let deps = AppendDeps::from_app_state(&state, &config, resolver);
+            // Key-role provisionings' admin rollovers owed after their answer
+            // was recorded: a failed one retried, one nobody attempted
+            // performed after its grace (#3387 review, S1, L1).
+            let provisioning =
+                crate::operations::provision_integration::ProvisionIntegrationDeps::from(&state);
+            if let Err(e) = crate::operations::provision_integration::rollover::settle_pending(
+                &provisioning,
+                system_clock(),
+            )
+            .await
+            {
+                warn!(error = %e, "the owed admin rollovers could not be read this pass");
+            }
             match reconcile_stalled(&deps, &system_clock).await {
                 Ok(done) => {
                     // A completed change may have revoked or retired a key a
@@ -632,6 +645,19 @@ pub async fn reconcile_stalled(
             ),
         }
     }
+    // Creations handed back or set aside after a publish was attempted: the
+    // plan sweep keeps their keys until their host is read (#3387 review, L2).
+    for plan in plans.awaiting_host_evidence(clock()).await? {
+        match reconcile_released_creation(deps, &plan, clock).await {
+            Ok(Some(r)) => out.push((plan.preview_id.clone(), r)),
+            Ok(None) => {}
+            Err(e) => warn!(
+                preview_id = %plan.preview_id,
+                error = %e,
+                "a lapsed key-role creation could not be reconciled this pass"
+            ),
+        }
+    }
     for plan in plans.stalled(clock(), APPLY_LEASE_SECS).await? {
         if matches!(plan.subject, PlanSubject::Creation { .. }) {
             match reconcile_creation(deps, &plan.preview_id, clock).await {
@@ -702,10 +728,15 @@ pub async fn reconcile_one(
 /// |---|---|---|
 /// | yes | (it committed only after publishing) | finish the commit: keys activated, plan spent |
 /// | no | self-published: the entry leaves only in the answer to the request that commits it | set aside; the sweep destroys its keys |
-/// | no | the host serves nothing at its slot | set aside; the sweep destroys its keys |
-/// | no | the host serves its entry | left claimed with its keys, alerted and audited; the request sent again commits it |
+/// | no | the host names no head and its public log URL answers not-found, on two reads at least [`CREATION_GRACE_SECS`] apart | set aside; the sweep destroys its keys |
+/// | no | the host serves its entry (its head, or its public log) | left claimed with its keys, alerted and audited; the request sent again commits it |
 /// | no | the host serves something else | left, alerted |
-/// | no | no answer | wait |
+/// | no | no answer, no head and nothing readable, or one empty read so far | wait |
+///
+/// A host's missing head is never read as nothing published: `logSummary`
+/// and `latestVersionId` are optional in `did/info/0.1`, and a host may omit
+/// them while it serves the log (#3387 review, M1). Keys go only on positive
+/// evidence of absence ([`judge_creation`]).
 ///
 /// A creation never holds an identity against anything (no identity exists
 /// until it commits), so nothing here signs or publishes.
@@ -757,21 +788,24 @@ pub async fn reconcile_creation(
             version_id: target.version_id.clone(),
         }
     } else {
-        let served = match &target.host {
-            None => Ok(None),
+        let verdict = match &target.host {
+            // Self-published: the entry leaves the VTA only in the answer to
+            // the request that commits it, and nothing committed it.
+            None => CreationVerdict::Unpublished,
             Some(h) => {
-                super::key_role_append::host_head_at(
+                let read = super::key_role_append::slot_reading_at(
                     deps,
                     &h.server_id,
                     &h.path_label,
                     h.domain.as_deref(),
                     &target.did,
                 )
-                .await
+                .await;
+                judge_creation(&plans, preview_id, read, &target.version_id, clock()).await?
             }
         };
-        match served {
-            Ok(None) => {
+        match verdict {
+            CreationVerdict::Unpublished => {
                 if !plans.set_aside(claimed, clock()).await? {
                     return Err(AppError::Conflict(format!(
                         "the stalled creation {preview_id} changed before it was set aside"
@@ -786,27 +820,208 @@ pub async fn reconcile_creation(
                 );
                 Reconciled::Abandoned
             }
-            Ok(Some(v)) => {
-                let mut obs = plans.observation(preview_id).await?;
-                obs.host_version_id = Some(v.clone());
-                obs.host_read_at = Some(clock());
-                plans.observe(preview_id, &obs).await?;
-                if v == target.version_id {
-                    Reconciled::Published { version_id: v }
-                } else {
-                    Reconciled::Diverged {
-                        head: format!("host:{v}"),
-                    }
-                }
-            }
-            // No answer: nothing is known, the claim stays.
-            Err(_) => Reconciled::Waiting {
+            CreationVerdict::Published(v) => Reconciled::Published { version_id: v },
+            CreationVerdict::Diverged(v) => Reconciled::Diverged {
+                head: format!("host:{v}"),
+            },
+            // Nothing is known yet: the claim, and the keys, stay.
+            CreationVerdict::Waiting => Reconciled::Waiting {
                 host_version_id: None,
-                attempts: 0,
+                attempts: plans.observation(preview_id).await?.publish_attempts,
             },
         }
     };
     report(deps, &plans, preview_id, &target.did, &outcome, clock).await;
+    Ok(Some(outcome))
+}
+
+/// What a creation's slot was read as ([`slot_evidence`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotEvidence {
+    /// No head named, and the public log URL answered not-found.
+    Absent,
+    /// Nothing can be told: no answer, or no head and no log to read.
+    Unknown,
+    /// The host serves the creation's entry: its head, or its public log
+    /// holding the entry's `versionId`.
+    Serves(String),
+    /// The host serves another version.
+    Other(String),
+}
+
+/// Judge one read of a creation's slot by the evidence rule (#3387 review,
+/// M1). Only a host naming **no** head **and** a public log URL answering
+/// not-found is [`SlotEvidence::Absent`]. A head is the host's word that it
+/// holds a log; any log served is read for the entry; an error, a missing
+/// URL, or a log that cannot be read tell nothing. Pure.
+pub fn slot_evidence(
+    read: &Result<crate::webvh_host::SlotReading, AppError>,
+    target_version: &str,
+) -> SlotEvidence {
+    use crate::webvh_host::ServedLog;
+    let Ok(reading) = read else {
+        return SlotEvidence::Unknown;
+    };
+    if let Some(head) = &reading.head {
+        return if head == target_version {
+            SlotEvidence::Serves(head.clone())
+        } else {
+            SlotEvidence::Other(head.clone())
+        };
+    }
+    match &reading.served {
+        ServedLog::NotFound => SlotEvidence::Absent,
+        ServedLog::NoUrl => SlotEvidence::Unknown,
+        ServedLog::Log(log) => match version_ids(log) {
+            Some(ids) if ids.iter().any(|id| id == target_version) => {
+                SlotEvidence::Serves(target_version.to_string())
+            }
+            Some(ids) => match ids.last() {
+                Some(last) => SlotEvidence::Other(last.clone()),
+                None => SlotEvidence::Unknown,
+            },
+            None => SlotEvidence::Unknown,
+        },
+    }
+}
+
+/// What [`judge_creation`] concluded of a creation's publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreationVerdict {
+    /// Confirmed unpublished: two empty reads at least
+    /// [`CREATION_GRACE_SECS`] apart, nothing else read between them.
+    Unpublished,
+    /// Not known yet.
+    Waiting,
+    /// Its host serves its entry.
+    Published(String),
+    /// Its host serves another version.
+    Diverged(String),
+}
+
+/// Judge `read`, one read of the creation `preview_id`'s slot at `now`, and
+/// record it: an empty read through [`PlanStore::record_absent`] (confirmed
+/// only by an earlier one at least [`CREATION_GRACE_SECS`] before), anything
+/// else forgetting the empty reads, a served version recorded beside the plan
+/// for the operator discard. Never [`CreationVerdict::Unpublished`] on one
+/// read, on a missing head alone, or on an error (#3387 review, M1, L2).
+pub async fn judge_creation(
+    plans: &PlanStore<'_>,
+    preview_id: &str,
+    read: Result<crate::webvh_host::SlotReading, AppError>,
+    target_version: &str,
+    now: i64,
+) -> Result<CreationVerdict, AppError> {
+    if let Err(e) = &read {
+        warn!(preview_id, error = %e, "a creation's host could not be read; nothing is concluded");
+    }
+    match slot_evidence(&read, target_version) {
+        SlotEvidence::Absent => Ok(
+            if plans
+                .record_absent(preview_id, now, CREATION_GRACE_SECS)
+                .await?
+            {
+                CreationVerdict::Unpublished
+            } else {
+                CreationVerdict::Waiting
+            },
+        ),
+        SlotEvidence::Unknown => {
+            plans.forget_absence(preview_id).await?;
+            Ok(CreationVerdict::Waiting)
+        }
+        SlotEvidence::Serves(v) | SlotEvidence::Other(v) => {
+            plans.forget_absence(preview_id).await?;
+            let mut obs = plans.observation(preview_id).await?;
+            obs.host_version_id = Some(v.clone());
+            obs.host_read_at = Some(now);
+            plans.observe(preview_id, &obs).await?;
+            Ok(if v == target_version {
+                CreationVerdict::Published(v)
+            } else {
+                CreationVerdict::Diverged(v)
+            })
+        }
+    }
+}
+
+/// Settle a creation that lapsed, was declined or was set aside after a
+/// publish of its entry was attempted (#3387 review, L2): the plan sweep
+/// keeps it with its keys ([`PlanStore::needs_host_evidence`]) until its host
+/// is read here. Confirmed unpublished, the sweep then reaps it; served, it is
+/// held again as a stalled claim ([`PlanStore::hold_published_creation`]),
+/// so its keys stay and the same request sent again commits it. `None` when
+/// it no longer awaits evidence.
+pub async fn reconcile_released_creation(
+    deps: &AppendDeps<'_>,
+    listed: &Plan,
+    clock: Clock<'_>,
+) -> Result<Option<Reconciled>, AppError> {
+    let plans = PlanStore::new(deps.plans_ks);
+    let Some(plan) = plans.get(&listed.preview_id).await? else {
+        return Ok(None);
+    };
+    let now = clock();
+    if !plan.is_reapable(now) || !plans.needs_host_evidence(&plan).await? {
+        return Ok(None);
+    }
+    let preview_id = plan.preview_id.clone();
+    let Some(target) = super::key_roles::creation_target(&plan) else {
+        let outcome = Reconciled::Unreadable {
+            host_version_id: None,
+        };
+        report(deps, &plans, &preview_id, "unknown", &outcome, clock).await;
+        return Ok(Some(outcome));
+    };
+    let verdict = match &target.host {
+        // A creation's commit completes its plan, so a record here means the
+        // entry was published: held again for the request to finish.
+        _ if crate::webvh_store::get_did(deps.webvh_ks, &target.did)
+            .await?
+            .is_some() =>
+        {
+            CreationVerdict::Published(target.version_id.clone())
+        }
+        // Only a hosted publish is counted, so this is not expected; nothing
+        // left the VTA.
+        None => CreationVerdict::Waiting,
+        Some(h) => {
+            let read = super::key_role_append::slot_reading_at(
+                deps,
+                &h.server_id,
+                &h.path_label,
+                h.domain.as_deref(),
+                &target.did,
+            )
+            .await;
+            judge_creation(&plans, &preview_id, read, &target.version_id, now).await?
+        }
+    };
+    let outcome = match verdict {
+        CreationVerdict::Unpublished => {
+            warn!(
+                did = %target.did,
+                preview_id = %preview_id,
+                "a lapsed key-role creation whose publish was attempted is confirmed unpublished; \
+                 its pending keys go with the next plan sweep"
+            );
+            Reconciled::Abandoned
+        }
+        CreationVerdict::Waiting => Reconciled::Waiting {
+            host_version_id: None,
+            attempts: plans.observation(&preview_id).await?.publish_attempts,
+        },
+        CreationVerdict::Published(v) => {
+            if !plans.hold_published_creation(&plan, now).await? {
+                return Ok(None);
+            }
+            Reconciled::Published { version_id: v }
+        }
+        CreationVerdict::Diverged(v) => Reconciled::Diverged {
+            head: format!("host:{v}"),
+        },
+    };
+    report(deps, &plans, &preview_id, &target.did, &outcome, clock).await;
     Ok(Some(outcome))
 }
 

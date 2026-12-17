@@ -709,8 +709,143 @@ pub async fn exercise_handoff(
     context_id: Option<&str>,
 ) -> Result<CreateAclResultBody, AppError> {
     let _serialised = HANDOFF_LOCK.lock().await;
-    let now = now_epoch();
+    let PreparedHandOff {
+        entry,
+        expected,
+        marker,
+    } = prepare_handoff(
+        acl_ks,
+        audit,
+        keys_ks,
+        contexts_ks,
+        auth,
+        &successor,
+        channel,
+    )
+    .await?;
 
+    // Durable record before the commit (VTI-ACL-057): no row, no rollover.
+    let detail = format!("hand-off granted by {}", marker.granted_by);
+    vta_audit::record_with_detail(
+        audit,
+        "acl.handoff",
+        &auth.did,
+        Some(&entry.did),
+        "committing",
+        Some(channel),
+        context_id,
+        Some(&detail),
+    )
+    .await?;
+
+    let outcome =
+        vti_common::acl::move_acl_entry_if_unchanged(acl_ks, &auth.did, expected, &entry).await;
+    let refusal = match outcome {
+        Ok(crate::store::MoveOutcome::Moved) => None,
+        Ok(crate::store::MoveOutcome::SourceMissing) => Some(AppError::Conflict(
+            "the hand-off was exercised or revoked concurrently (VTI-ACL-056)".into(),
+        )),
+        Ok(crate::store::MoveOutcome::SourceChanged) => Some(AppError::Conflict(
+            "the hand-off entry changed while the rollover was prepared; retry (VTI-ACL-056)"
+                .into(),
+        )),
+        Ok(crate::store::MoveOutcome::TargetExists) => Some(AppError::Conflict(format!(
+            "ACL entry already exists for DID: {}",
+            entry.did
+        ))),
+        Err(e) => Some(e),
+    };
+    if let Some(e) = refusal {
+        audit::record_with_detail_best_effort(
+            audit,
+            "acl.handoff",
+            &auth.did,
+            Some(&entry.did),
+            "failure",
+            Some(channel),
+            context_id,
+            Some(&detail),
+        )
+        .await;
+        return Err(e);
+    }
+
+    info!(
+        channel,
+        from = %auth.did,
+        to = %entry.did,
+        granted_by = %marker.granted_by,
+        expires_at = ?entry.expires_at,
+        "hand-off exercised; marked entry replaced by its successor (VTI-ACL-056)"
+    );
+    audit!(
+        "acl.handoff",
+        actor = &auth.did,
+        resource = &entry.did,
+        outcome = "success"
+    );
+    audit::record_with_detail_best_effort(
+        audit,
+        "acl.handoff",
+        &auth.did,
+        Some(&entry.did),
+        "success",
+        Some(channel),
+        context_id,
+        Some(&detail),
+    )
+    .await;
+    Ok(to_result_body(&entry))
+}
+
+/// A hand-off checked and ready to commit: the successor's entry, the marked
+/// entry's bytes as read and its marker.
+struct PreparedHandOff {
+    entry: AclEntry,
+    expected: Vec<u8>,
+    marker: vti_common::acl::HandOff,
+}
+
+/// Every check [`exercise_handoff`] makes, writing nothing: whether the
+/// caller's marker would admit `successor` now (VTI-ACL-055). For a caller
+/// that commits the hand-off later, after a remote effect it must not precede
+/// (R2.1) — provision-integration's key-role path, which hands off only once
+/// its answer is recorded. Not a reservation: [`exercise_handoff`] checks
+/// everything again when it commits.
+#[allow(clippy::too_many_arguments)]
+pub async fn check_handoff(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    keys_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    successor: &HandOffSuccessor,
+    channel: &str,
+) -> Result<(), AppError> {
+    prepare_handoff(
+        acl_ks,
+        audit,
+        keys_ks,
+        contexts_ks,
+        auth,
+        successor,
+        channel,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_handoff(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    keys_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    successor: &HandOffSuccessor,
+    channel: &str,
+) -> Result<PreparedHandOff, AppError> {
+    let now = now_epoch();
     let Some((me, expected)) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, &auth.did).await?
     else {
         return Err(AppError::Forbidden(format!(
@@ -821,79 +956,11 @@ pub async fn exercise_handoff(
                 marker.granted_by
             ))
         })?;
-
-    // Durable record before the commit (VTI-ACL-057): no row, no rollover.
-    let detail = format!("hand-off granted by {}", marker.granted_by);
-    vta_audit::record_with_detail(
-        audit,
-        "acl.handoff",
-        &auth.did,
-        Some(&entry.did),
-        "committing",
-        Some(channel),
-        context_id,
-        Some(&detail),
-    )
-    .await?;
-
-    let outcome =
-        vti_common::acl::move_acl_entry_if_unchanged(acl_ks, &auth.did, expected, &entry).await;
-    let refusal = match outcome {
-        Ok(crate::store::MoveOutcome::Moved) => None,
-        Ok(crate::store::MoveOutcome::SourceMissing) => Some(AppError::Conflict(
-            "the hand-off was exercised or revoked concurrently (VTI-ACL-056)".into(),
-        )),
-        Ok(crate::store::MoveOutcome::SourceChanged) => Some(AppError::Conflict(
-            "the hand-off entry changed while the rollover was prepared; retry (VTI-ACL-056)"
-                .into(),
-        )),
-        Ok(crate::store::MoveOutcome::TargetExists) => Some(AppError::Conflict(format!(
-            "ACL entry already exists for DID: {}",
-            entry.did
-        ))),
-        Err(e) => Some(e),
-    };
-    if let Some(e) = refusal {
-        audit::record_with_detail_best_effort(
-            audit,
-            "acl.handoff",
-            &auth.did,
-            Some(&entry.did),
-            "failure",
-            Some(channel),
-            context_id,
-            Some(&detail),
-        )
-        .await;
-        return Err(e);
-    }
-
-    info!(
-        channel,
-        from = %auth.did,
-        to = %entry.did,
-        granted_by = %marker.granted_by,
-        expires_at = ?entry.expires_at,
-        "hand-off exercised; marked entry replaced by its successor (VTI-ACL-056)"
-    );
-    audit!(
-        "acl.handoff",
-        actor = &auth.did,
-        resource = &entry.did,
-        outcome = "success"
-    );
-    audit::record_with_detail_best_effort(
-        audit,
-        "acl.handoff",
-        &auth.did,
-        Some(&entry.did),
-        "success",
-        Some(channel),
-        context_id,
-        Some(&detail),
-    )
-    .await;
-    Ok(to_result_body(&entry))
+    Ok(PreparedHandOff {
+        entry,
+        expected,
+        marker,
+    })
 }
 
 /// Audit a write a revocation record refused (VTI-ACL-086, VTI-AUD-003) and

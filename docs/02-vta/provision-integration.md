@@ -952,13 +952,22 @@ sealed it is kept for an hour, and the same request sent again in that time
 again; after the hour the request is refused and the holder signs a new one.
 A request reusing an earlier one's nonce for another context, template,
 variables or recipient key is refused `vta/dids:previewStale`, never answered
-with the earlier identity. With an admin rollover the holder's own grant is
-retired only after the bundle is sealed, so a failure before that leaves the
-holder able to send the request again. A request that is never sent again
-leaves its creation to the reconciler: once its claim is
-`APPLY_LEASE_SECS` + 600 seconds old, a creation nothing published is set
-aside and its keys destroyed; one its hosting service serves is kept and
-alerted for an operator, never dropped. `DID_METHOD=webs`,
+with the earlier identity. With an admin rollover the holder's hand-off to
+the long-term admin (an `--expires --handoff` grant), or its retirement,
+happens only once the answer is recorded: the hand-off is checked before the
+bundle is sealed and written after, so a holder whose response was lost still
+authenticates, sends the request again, gets the same bundle, and the
+hand-off completes then, once. A response lost after the hand-off cannot be
+fetched again: the hand-off consumes the holder's entry. A rollover that fails
+is retried by the reconciler from its record; one nobody attempted is
+performed after five minutes. An expired answer's nonce is spent before the
+answer is dropped. A request that is never sent again leaves its creation to
+the reconciler: once its claim is `APPLY_LEASE_SECS` + 600 seconds old, a
+self-published creation is set aside and its keys destroyed; a hosted one only
+when its hosting service names no head and serves no log, on two reads at
+least 600 seconds apart. One its hosting service serves is kept and alerted
+for an operator, never dropped, and so is a creation whose publish failed on
+this side while the host may have stored it. `DID_METHOD=webs`,
 `DID_METHOD=scid` and `SCID_ALSO_KNOWN_AS=true` are refused for a key-role
 template. A level-1 template is provisioned exactly as before.
 

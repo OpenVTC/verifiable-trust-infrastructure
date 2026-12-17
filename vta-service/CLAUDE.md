@@ -660,11 +660,19 @@ When adding a flow, add it here and a line to the root index.
   compare-and-set before the nonce is spent, so a lost response or a racing
   copy gets that same bundle; never re-seal a recorded answer, and never spend
   the nonce before the record. A spent nonce with no answer kept is refused
-  before the mint. An admin rollover retires the holder only after the seal.
-  A creation never resubmitted is settled by the reconciler past the lease
-  and `CREATION_GRACE_SECS`: set aside when nothing published it, finished
-  when committed here, kept and alerted when its host serves it — never
-  dropped.
+  before the mint; the sweep spends an expired answer's nonce before dropping
+  it. An admin rollover (the hand-off, or the holder's retirement) happens
+  only after the answer is recorded: checked before the seal
+  (`acl::check_handoff`), written from the `rollover:` row recorded with the
+  answer (`provision_integration::rollover`), settled by the resubmission or
+  retried by the reconciler — never exercise a key-role hand-off before the
+  record. A creation never resubmitted is settled by the reconciler past the
+  lease and `CREATION_GRACE_SECS`: finished when committed here, kept and
+  alerted when its host serves it, set aside only when self-published or on
+  positive evidence of absence (no head **and** a public 404, two reads the
+  grace apart, `judge_creation`) — never on an absent field, an error or a
+  lapse alone; a creation whose publish was attempted is kept by the plan
+  sweep until that evidence.
   `DID_METHOD=webs|scid` and `SCID_ALSO_KNOWN_AS=true` are refused before the
   mint. Level-1 templates take their old paths unchanged.
 - **Agents sign nothing as the person**: a template of kind `ai-agent` (`ai-agent`,
