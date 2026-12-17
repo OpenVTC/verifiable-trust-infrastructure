@@ -34,10 +34,13 @@ person's wallet to those apps, it keeps the VTA free of an inbound OIDC surface,
 
 **In scope.** Sign-in to web apps that act as OIDC relying parties; admission by a static allow list; per-app pairwise
 subjects that survive a DID rotation the operator records; explicit account linking by subject; refusal of a DID that is
-not, or no longer, on the allow list at every step; key handling; the threat model; the dependency rule.
+not, or no longer, on the allow list at every step; a short provider session, so `prompt=none` and a second app work
+without a second wallet approval (§3.7; one setting turns it off); key handling; the threat model; the dependency rule.
 
-**Not in scope.** Dynamic client registration; the implicit and hybrid flows; logout; SAML; provisioning; API tokens; any
-change to the VTA or to a specification; any change to a shared crate beyond step 0's (§3.8).
+**Not in scope.** Dynamic client registration; the implicit and hybrid flows; `request` and `request_uri` objects;
+logout (RP-Initiated and Back-Channel Logout); token revocation and introspection (RFC 7009, RFC 7662); SAML;
+provisioning; API tokens; any change to the VTA or to a specification; any change to a shared crate beyond step 0's
+(§3.8). None of these is required of an OP with a static client set (§3.13).
 
 **What it does not claim.** The provider is a full identity provider for the apps behind it: whoever controls it can
 sign in as any of their users (§3.11). It does not end a session an app has already made; short app sessions do.
@@ -139,8 +142,10 @@ sequenceDiagram
     B->>P: auth/oob request (page origin = provider origin)
     P-->>B: request id, number; QR as SVG from /signin/qr/<id>
     W->>P: claim; prove carrying identify (gate Known, Proved); respond carrying grant (gate Decided)
-    P-->>B: redeem answers (long poll); complete checks the cookie
+    P-->>B: redeem answers (long poll); complete checks the cookie, sets the session cookie
     B->>P: GET /authorize/resume (cookie)
+    P-->>B: confirmation: the signed-in DID and the app, continue or "not me"
+    B->>P: POST /authorize/resume (continue)
     P-->>B: 302 to redirect_uri with a one-use code, state and iss
     A->>P: POST /token (client authentication, code, code_verifier)
     P-->>A: id_token (pairwise sub), access_token
@@ -150,15 +155,31 @@ sequenceDiagram
 browser that started the request by the authorization cookie, not only by `state`.*
 
 Rules:
-1. `/authorize` validates `client_id`, the exact `redirect_uri` (byte equality with a registered one),
-   `response_type=code`, `scope` containing `openid`, PKCE (`S256` only; required for public clients and for clients
-   configured `require_pkce = true`), `prompt` (`none` answers `login_required`, since a wallet sign-in always needs the
-   person), `max_age`, `nonce`. Errors before the redirect URI is trusted are shown on the provider's own page, never
-   redirected.
+1. `/authorize` accepts GET (query) and POST (form) (OIDC Core §3.1.2.1). It first validates `client_id` and the exact
+   `redirect_uri` (simple string comparison with a registered one, RFC 3986 §6.2.1); an error there is shown on the
+   provider's own page and never redirected (RFC 6749 §4.1.2.1). Every later error is redirected to that URI with
+   `error`, `state` (exactly as received) and `iss` (RFC 9207 §2), never with a code: `unsupported_response_type`
+   unless `response_type=code`; `invalid_scope` unless `scope` contains `openid`; `invalid_request` for a repeated
+   parameter (RFC 6749 §3.1), a missing PKCE challenge where one is required (public clients and clients configured
+   `require_pkce = true`) or a method other than `S256` (RFC 7636 §4.4.1); `request_not_supported`,
+   `request_uri_not_supported` or `registration_not_supported` for those parameters (OIDC Core §3.1.2.6). A
+   `response_mode` other than `query` is answered `400` on the provider's page with no error parameters (OIDC Core
+   §3.1.2.6). `prompt`: `none` with any other value is `invalid_request`; `none` issues a code only from a live session
+   (§3.7) and otherwise answers `login_required`, with no page; `login` (or `max_age=0`) always starts a new wallet
+   sign-in; `consent` and `select_account` are met by the confirmation of rule 6; unknown values are ignored.
+   `max_age` older than the session's `auth_time` starts a new wallet sign-in. `id_token_hint` is verified as an ID
+   token this provider signed (`vta_signing::verify_jws` against its own current and retired keys; `exp` not
+   enforced, OIDC Core §3.1.2.2), and if the person who is or becomes signed in has another `sub` for this client the
+   answer is `login_required`. `display`, `ui_locales`, `claims_locales`, `acr_values`, `login_hint`, `claims` and
+   unknown parameters are accepted and ignored (OIDC Core §15.1 requires only that they cause no error).
 2. It stores an **authorization request** under a random 128-bit id, sets it in a `__Host-` cookie (`Secure`,
    `HttpOnly`, `SameSite=Lax`, path `/`), and serves the sign-in page. The cookie and the authorization request live
    `CLAIM_WINDOW_SECS + DECISION_WINDOW_SECS` plus a 60 s margin to reach `/authorize/resume`: 300 s at the library's
-   current constants, computed from them, not copied.
+   current constants, computed from them, not copied. If the browser holds a live provider session (§3.7) that rule 1
+   allows and admission still admits, the wallet is skipped: `prompt=none` gets its code at once, anything else goes
+   to the confirmation of rule 6. Every HTML page the provider serves sends `Content-Security-Policy: frame-ancestors
+   'none'` and `X-Frame-Options: DENY` (clickjacking: OIDC Core §3.1.2.3, RFC 6749 §10.13, RFC 9700 §4.16), and
+   `/authorize` sends no CORS headers (RFC 9700 §2.6).
 3. **Binding the `auth/oob` request to the browser, with no library change.** The page creates `K_b` and sends
    `auth/oob/request` to the provider's own `/v1/trust-tasks` door (§3.3). That door reads the `__Host-` cookie from the
    request headers. For a `request` document it refuses before dispatch unless the cookie names a live authorization
@@ -186,19 +207,39 @@ Rules:
    provider requires the task-local cookie to equal the authorization request id bound to `approved.record.request_id`,
    asks admission again (`decide`), records the subject DID, `not_after` and `auth_time` against that authorization
    request by compare-and-set (only if no approval is set, so a second approval cannot overwrite the first before
-   `/authorize/resume`), and returns `Completion::Issued { display_name, ends_at }`, with `display_name` the provider's
-   `service_name` and `ends_at` the authorization request's expiry, never later than `not_after`. A missing or different
+   `/authorize/resume`), creates the provider session (§3.7) and sets its `__Host-` cookie through `HttpContext` (as
+   `auth/oob/redeem` 0.2 asks a service to deliver the session: `Secure; HttpOnly; SameSite=Lax` cookies, no token in
+   the body), and returns `Completion::Issued { display_name, ends_at }`, with `display_name` the provider's
+   `service_name` and `ends_at` the session's end, never later than `not_after`. A missing or different
    cookie, a missing binding, an approval already set or `Unavailable` is `Completion::NotAuthorized`; `Refuse` is `Completion::Declined { told:
    "notAdmitted" }`.
 6. The page navigates to `/authorize/resume`. It does so also when the `redeem` response is lost (a network error
    after the provider completed, or a retried `redeem` answered as consumed or unknown): `vti-oob-server` spends the
-   request whatever `complete` answers, so `/authorize/resume` decides from the stored approval alone, and without one
-   shows the provider's error page. The provider requires the cookie and an approved record for it, asks
-   admission again, mints a one-use code (60 s), and redirects with `code`, `state` and `iss` (RFC 9207).
-7. `/token` authenticates the client (`client_secret_basic` or `client_secret_post`, as registered; §3.8), checks code,
-   redirect URI and `code_verifier`, marks the code used (kept until it expires, so a second use is detected and revokes
-   the tokens issued from it), asks admission
-   again, and returns the ID token, an access token and, for clients configured for it, a refresh token.
+   request whatever `complete` answers, so `/authorize/resume` decides from the stored approval alone. `GET
+   /authorize/resume` requires the cookie and an approved record (or a live session, rule 2) and shows a confirmation:
+   the signed-in DID and the app's name, with "Continue" and "Not me" (`auth/oob/redeem` 0.2 asks the starter to show
+   the identity and let the person refuse it before the session is used; refusing signs out at once). `POST
+   /authorize/resume` (same-origin `Origin` required) asks admission again; "Continue" mints a one-use code (256 random
+   bits, 60 s) and redirects with `code`, `state` and `iss`; "Not me" ends the provider session and redirects with
+   `error=access_denied`. A sign-in that ended without approval (declined, refused by admission, expired) also
+   redirects with `access_denied`, `state` and `iss` while the authorization request is live (RFC 6749 §4.1.2.1); once
+   it has expired there is no trusted redirect URI left, and the provider shows its own error page. Redirects are
+   `302`, never `307` (RFC 9700 §4.12).
+7. `/token` takes a form body by POST only, and refuses client credentials in the query. It authenticates the client
+   (`client_secret_basic`, with the id and secret form-decoded as RFC 6749 §2.3.1 requires, or `client_secret_post`,
+   as registered; `none` with PKCE for a public client; §3.8): a failure is `invalid_client`, as `401` with
+   `WWW-Authenticate: Basic` when the client tried Basic (RFC 6749 §5.2). It checks that the code was issued to this
+   client, the `redirect_uri` is identical to the authorization request's, and `code_verifier` matches the stored S256
+   challenge; a `code_verifier` for a code issued without a challenge is refused (PKCE downgrade, RFC 9700 §2.1.1). It
+   marks the code used (kept until it expires, so a second use is detected, refused as `invalid_grant` and revokes the
+   tokens issued from it, RFC 6749 §4.1.2), asks admission again, and returns the ID token, an access token
+   (`token_type` `Bearer`, `expires_in`) and, for clients configured for it, a refresh token. Every `/token` and
+   `/userinfo` response, errors included, carries `Cache-Control: no-store` and `Pragma: no-cache` (RFC 6749 §5.1,
+   OIDC Core §3.1.3.3).
+8. `/userinfo` accepts GET and POST, the token in the `Authorization: Bearer` header or, for POST, in a form body
+   (RFC 6750 §2.1, §2.2), never in the query. It answers `application/json` with `sub` always present and equal to the
+   ID token's for that client (OIDC Core §5.3.2). A missing token is `401` with `WWW-Authenticate: Bearer`; a bad,
+   expired or revoked token, or a DID admission now refuses, is `401` with `error="invalid_token"` (RFC 6750 §3).
 
 ### 3.3 The `auth/oob` side
 
@@ -242,7 +283,7 @@ as `did` or in `previous_dids`; a DID listed only in `previous_dids` is not admi
 **Fit with `OobHost::gate`.** `Gate::Known` must be answered from local records: the allow list is local, so `known` is
 a lookup in memory. `Gate::Proved` and `Gate::Decided` must be read "from the live records each time": `decide` reads
 the current allow list, so a DID removed from it is refused at the next gate. The same `decide` is asked at `complete`,
-at `/authorize/resume`, at `/token` (code and refresh grants) and at `/userinfo`.
+at `/authorize/resume`, at every use of the provider session (§3.7), at `/token` (code and refresh grants) and at `/userinfo`.
 
 The one interface, so that a follow-up can supply admission from elsewhere without changing the provider:
 
@@ -275,14 +316,18 @@ The core ships one implementation, `AllowList`. There is no plug-in registry and
 | `iss` | the provider's issuer URL | equals discovery `issuer` exactly |
 | `sub` | pairwise (§3.6) | never the DID |
 | `aud` | the client id | one audience per token |
-| `auth_time` | time of the wallet grant | for `max_age` |
-| `nonce` | echoed when sent | |
+| `exp`, `iat` | NumericDate, `exp` = `iat` + 300 s | |
+| `auth_time` | when `complete` accepted the wallet grant; a session-based or refreshed token keeps the original | always sent, so `max_age` and an essential `auth_time` request are met (OIDC Core §2) |
+| `nonce` | echoed exactly when sent | absent from a refreshed ID token (OIDC Core §12.2) |
+| `acr`, `amr`, `azp`, `at_hash` | absent | `acr_values` is accepted and ignored (OIDC Core §15.1) |
 | `groups` | the allow-list entry's static `groups`, for clients configured `groups = true` | from nowhere else |
 | `email` | only for clients with `email = "synthetic"`: `u-<lowercase hex of the first 16 bytes of the HMAC output the sub encodes>@<synthetic_email_domain>` | never from the wallet or the person |
 | `email_verified` | **never sent** | not `true`, not `false`, not a string |
 | `name`, `preferred_username` | absent | |
 
-The ID token and userinfo carry the same values. No DID claim is offered.
+The ID token and userinfo carry the same values. No DID claim is offered. `scope` values other than `openid` and
+`email` are ignored, and `offline_access` is ignored too: refresh tokens here never outlive the grant (§3.7), so they are
+not offline access (OIDC Core §11).
 
 **Why no verified email.** An app that links an incoming identity to an existing account by a verified email would let
 whoever controls the asserted address enter that account. The provider has verified no address, so it asserts none.
@@ -307,10 +352,24 @@ The subject secret is backed up; losing it re-identifies every person as new.
 
 ### 3.7 Tokens and refusal at each step
 
-- Code 60 s, one use. ID token 300 s. Access token 600 s, **opaque** (256 random bits, stored as its SHA-256), for
-  userinfo only. Refresh token only for clients configured for it: opaque, rotated on each use with reuse detection, at
-  most 8 h and never past the grant's `not_after` (the `Approved` contract).
-- Admission is asked at `gate(Proved)`, `gate(Decided)`, `complete`, `/authorize/resume`, `/token` and `/userinfo`. A DID
+- Code 60 s, one use, 256 random bits (RFC 6749 §10.10 asks at most 2^-128 guessing odds). ID token 300 s. Access token
+  600 s, **opaque** (256 random bits, stored as its SHA-256), for userinfo only. Refresh token only for clients
+  configured for it: opaque, rotated on each use with reuse detection (RFC 9700 §2.2.2), claimed by compare-and-set so
+  exactly one concurrent use succeeds (as VTI-SES-030 asks of VTI sessions), at most 8 h and never past the grant's `not_after` (the `Approved` contract). A
+  refresh may return a new ID token with the same `iss`, `sub`, `aud` and `auth_time`, a new `iat` and no `nonce`
+  (OIDC Core §12.2).
+- **The provider session.** `complete` creates one (rule 5 of §3.2): a `sessions` row (subject DID, `auth_time`, end)
+  named by a `__Host-` cookie (`Secure`, `HttpOnly`, `SameSite=Lax`), ending at the earliest of the grant's
+  `not_after` and `auth_time` + `session_max_secs` (default 3600; `0` turns sessions off). It lets `prompt=none`, an
+  `id_token_hint` and a second app succeed without another wallet approval, as OIDC Core §3.1.2.1 describes and the
+  Basic OP test plan checks (`oidcc-prompt-none-logged-in`, `oidcc-id-token-hint`, `oidcc-max-age-10000`). Admission
+  is asked at every use. "Not me" (§3.2 rule 6) ends it. **Assumption:** one hour is short enough for a shared
+  computer and long enough for a person moving between the operator's apps; fallback: `session_max_secs = 0`, after
+  which every sign-in needs the wallet, `prompt=none` always answers `login_required` (which OIDC Core allows) and the
+  three tests above fail by design. Because the cookie is `SameSite=Lax`, silent sign-in from a cross-site iframe or a
+  cross-site POST does not see the session; apps use top-level redirects.
+- Admission is asked at `gate(Proved)`, `gate(Decided)`, `complete`, `/authorize/resume`, every use of the provider
+  session, `/token` and `/userinfo`. A DID
   removed from the allow list gets no further code, token, refresh or userinfo answer. VTI-SES-021: "A node MUST NOT
   establish or continue a session for a subject whose entry has been removed, has expired, or no longer confers any
   authority." VTI-SES-022: "A node MUST NOT rely on authority captured at authentication when performing an operation
@@ -351,7 +410,8 @@ plan step 0. Who writes it is the maintainers' call (G2).
   derives them), so generation stays in the provider.
 - Every ID token is `vta_signing::sign_jws(&key, header, JwsPayload::Json(&claims), refuse_x5c)` with header
   `{"typ": "JWT", "kid": …}`; `alg` is written from the key. The JWKS publishes `kid`, `use = "sig"` and the public
-  JWK only. The provider never verifies a JWT in production, which is why no JWT library is used (plan §2).
+  JWK only. The only JWT the provider verifies is an `id_token_hint`, which must be one it signed itself, with
+`vta_signing::verify_jws` against its own keys (§3.2 rule 1), which is why no JWT library is used (plan §2).
 - **Client secrets** are generated by the provider (`vti-oidc-provider clients new-secret`): 256 random bits shown once;
   configuration holds only their SHA-256, compared in constant time. A random 256-bit secret needs no password hash.
   This is the pattern the workspace already uses for bearer tokens (`vta-hcp/src/token.rs`, with `rand`, `sha2` and
@@ -394,6 +454,9 @@ domain is refused (VTI-LNK-060, VTI-LNK-084), as the VTC's `sign_in_link_host` i
 | Code interception, open redirect | exact redirect URIs; one-use 60 s codes; client authentication; `iss` in the response |
 | Email-based account takeover in the app | no `email_verified`; synthetic address only on request; linking by `sub` only |
 | A DID removed from the allow list keeps access | `decide` at every step (§3.7); short app sessions |
+| Someone else at a shared browser uses the provider session | at most an hour and never past the grant; "Not me" ends it; `session_max_secs = 0` turns it off (§3.7) |
+| Page framed to trick a click (clickjacking) | `frame-ancestors 'none'` and `X-Frame-Options: DENY` on every page (§3.2 rule 2) |
+| Tokens cached by an intermediary | `Cache-Control: no-store`, `Pragma: no-cache` on `/token` and `/userinfo` (§3.2 rule 7) |
 | Allow list unreadable or corrupt | `Unavailable`, every sign-in refused |
 | Stolen client secret | 256-bit, per client, stored as a digest; rotate in configuration |
 | Malicious or compromised app | pairwise `sub`; minimal claims; no DID |
@@ -433,6 +496,52 @@ domain is refused (VTI-LNK-060, VTI-LNK-084), as the VTC's `sign_in_link_host` i
   well-maintained crate, only with the maintainers' approval; otherwise our own code, following how `vtc-service` and
   `vti-witness` do the same thing. Every direct dependency of the provider is already in the workspace; none is
   proposed as new.
+
+### 3.13 Standards conformance (design review, 2026-12-17)
+
+This design was checked, requirement by requirement, against the current published texts below. Nothing is built, so
+this is a design review only: it does not claim the provider is compliant or certified. What only running it can show
+is listed at the end.
+
+**Checked:** OpenID Connect Core 1.0 incorporating errata set 2 and Discovery 1.0 incorporating errata set 2 (both
+2023-12-15); RFC 6749, RFC 6750 (2012-10); RFC 7636 (2015-09); RFC 7515, 7517, 7518, 7519 (2015-05); RFC 8414
+(2018-06); RFC 9207 (2022-03); RFC 9700 (2025-01); the OpenID conformance suite's `oidcc-basic-certification-test-plan`
+and `oidcc-config-certification-test-plan` as published on 2026-12-17; and, for the wallet side, the VTI
+specification (`spec/07a-links.md`, `spec/06-sessions-auth.md`, `spec/04-identity-keys.md`) and `auth/oob`
+`request` 0.2, `redeem` 0.2 and `grant` 0.3 at the versions `vti-oob-server` serves. RFC 7009, RFC 7662,
+RP-Initiated Logout 1.0 and Back-Channel Logout 1.0 were read only to place them out of scope (§1).
+
+| Area | Requirement | Where met |
+|---|---|---|
+| Mandatory OP features (Core §15.1) | RS256; `prompt` incl. `none` and `login`; `display`, `ui_locales`, `claims_locales`, `acr_values` cause no error; `auth_time`; `max_age` | §3.2 rule 1, §3.5, §3.7, §3.8 |
+| Authorization endpoint (Core §3.1.2, RFC 6749 §3.1, §4.1) | GET and POST; exact redirect URI; no redirect on a bad client or redirect URI; errors redirected with `state`; repeated parameters refused | §3.2 rule 1, rule 6 |
+| `iss` in responses (RFC 9207) | in success and error responses; advertised in discovery | §3.2 rules 1, 6; plan 1d |
+| PKCE (RFC 7636, RFC 9700 §2.1.1) | S256; required for public clients; downgrade refused | §3.2 rules 1, 7 |
+| Code (RFC 6749 §4.1.2, §10.10) | short-lived, one use, reuse refused and its tokens revoked, bound to client and redirect URI, 256 bits | §3.2 rule 7, §3.7 |
+| Token endpoint (Core §3.1.3, RFC 6749 §5) | client authentication as registered; `invalid_client` 401 for Basic; `Bearer`; `no-store`, `no-cache` | §3.2 rule 7 |
+| ID token (Core §2, §3.1.3.6, §10.1) | required claims; `nonce` echoed; RS256 with `kid`; no `none`; no `x5u`/`jku`/`jwk` headers | §3.5, §3.8 |
+| Userinfo (Core §5.3, RFC 6750) | GET and POST; Bearer header or form; `sub` always and equal to the ID token's; `WWW-Authenticate` on 401 | §3.2 rule 8 |
+| Pairwise `sub` (Core §8.1) | unique per sector, not reversible, deterministic; a sector is required for redirect URIs on several hosts | §3.6; plan §1.2 |
+| Refresh (Core §12, RFC 9700 §2.2.2) | bound to client; rotation with reuse detection; ID token rules | §3.7 |
+| Keys (Core §10.1.1, RFC 7517, RFC 7518 §3.3) | rotation with retained old keys; RSA ≥ 2048 bits | §3.8 |
+| Discovery (Discovery §3, §4) | required metadata; RS256 listed; `request_uri_parameter_supported` false (its default is true) | plan 1d |
+| TLS (Core §16.17, RFC 9700 §2.6) | every endpoint over HTTPS; `https` redirect URIs only | `public_url` is `https`; plan §1.2 |
+| Clickjacking and CORS (Core §3.1.2.3, RFC 9700 §2.6, §4.16) | no framing; no CORS on `/authorize` | §3.2 rule 2 |
+| `auth/oob` (`redeem` 0.2) | session delivered as cookies; identity shown and refusable before use; membership checked again | §3.2 rules 5, 6 |
+
+**Deliberate deviations, all allowed.** No `email_verified` and no profile claims, though the `email` and `profile`
+scopes may be asked for (Core §5.3.2 lets an OP leave out requested claims; §3.5). Client secrets rather than
+asymmetric client authentication (RFC 9700 §2.5 RECOMMENDS asymmetric). Bearer, not sender-constrained, access tokens
+(RFC 9700 §2.2.1, SHOULD). No CORS on `/userinfo` (Core §5.3, SHOULD): the apps in scope are server-side. No way for the
+person to revoke tokens themselves (Core §16.18, SHOULD): the operator removes the DID. `sector_identifier` is set by
+the operator, not fetched from a `sector_identifier_uri`, which belongs to dynamic registration (Core §8.1). Only
+the OIDC discovery path is served, not RFC 8414's `oauth-authorization-server`. None of Core §15.2 (dynamic OPs) is
+implemented, which is allowed for an OP with pre-configured clients.
+
+**What only running it can prove.** That the code does all of the above; the Basic OP and Config OP plans passing
+(step 3); that the suite's browser holds the session cookie across its two-authorization tests; and that real wallets
+and a real app interoperate (task 1e). The full matrix, with every MUST and SHOULD considered, is kept with the
+proposal's working notes, not in the repository.
 
 ## 4. Constraints (cited)
 
@@ -498,6 +607,7 @@ fits its reason but not its curve list or its "the VTA still mints and custodies
 | A hand-written provider layer, tested against the OpenID conformance suite, is safer than any available provider crate | §7, plan §2 | fix our layer case by case; broker it behind an existing identity provider where an operator wants a certified front |
 | The door's task-local is visible in `audit` and `complete` (nothing between spawns a task) | §3.2 rule 3 | a prerequisite `vti-oob-server` change: inbound cookies on `HttpContext` |
 | The provider DID is minted by the operator's VTA from the crate's own template, uploaded by the operator | §3.9 | the template becomes a `vta-sdk` built-in, if the maintainers prefer |
+| A one-hour provider session is acceptable | §3.7 | `session_max_secs = 0`: no session, three Basic OP tests fail by design |
 
 ## 7. Rejected alternatives
 
@@ -531,5 +641,6 @@ fits its reason but not its curve list or its "the VTA still mints and custodies
   [`../04-reference/health-probes.md`](../04-reference/health-probes.md).
 - VTI specification: `spec/07a-links.md`, `spec/04-identity-keys.md`, `spec/06-sessions-auth.md`.
 - `vta-signing` (`src/key.rs`, `src/jws.rs`, `src/error.rs`, `CLAUDE.md`, `README.md`).
-- OpenID Connect Core 1.0, Discovery 1.0, RFC 7636, RFC 9207, RFC 7515 (JWS), RFC 7517 (JWK), RFC 7518 (JWA), RFC 7520
-  (JOSE examples).
+- OpenID Connect Core 1.0 and Discovery 1.0 (both incorporating errata set 2), RFC 6749, RFC 6750, RFC 7636, RFC 9207,
+  RFC 9700, RFC 7515 (JWS), RFC 7517 (JWK), RFC 7518 (JWA), RFC 7519 (JWT), RFC 7520 (JOSE examples); the OpenID
+  conformance suite's Basic OP and Config OP test plans (§3.13).

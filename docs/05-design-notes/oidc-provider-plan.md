@@ -129,6 +129,7 @@ code_ttl_secs = 60
 id_token_ttl_secs = 300
 access_token_ttl_secs = 600
 refresh_token_max_secs = 28800
+session_max_secs = 3600                        # the provider session (note §3.7); 0 turns it off
 
 [signing]
 keys = [ { kid = "rs256-a", alg = "RS256", active = true } ]   # the key itself is in [secrets] under its kid
@@ -148,7 +149,8 @@ email = "none"                                  # or "synthetic"
 synthetic_email_domain = "users.signin.example.org"
 ```
 
-`check --config` validates every rule: https URLs without a port, redirect URIs absolute without fragments, the secret
+`check --config` validates every rule: https URLs without a port, redirect URIs absolute `https` URLs without fragments
+(RFC 9700 §2.6 forbids `http` redirect URIs outside native loopback, which the core does not serve), the secret
 store opens and holds the DID's keys, the subject secret and every configured `kid`, exactly one active RS256 key, a
 `client_secret_sha256` for each confidential client, a client whose redirect URIs are on more than one host has a
 `sector_identifier` (OIDC Core 1.0 §8.1), `link_host` passes `vti_oob_server::check_link_host` against `public_url`'s
@@ -166,7 +168,7 @@ Keyspaces in the provider's own `vti-common` `Store`, named as `const`s in `src/
 | `authz_requests` | 128-bit id (cookie) | client, redirect URI, state, nonce, PKCE challenge, max_age, approved DID, `not_after`, `auth_time` | claim + decision windows + 60 s (300 s now; note §3.2 rule 2) |
 | `oob_bindings` | `auth/oob` request id | authorization request id | as `authz_requests` |
 | `codes` | SHA-256 of the code | authz request id, issued-at, used flag (a used code is kept, not deleted, so reuse is detected and revokes) | 60 s |
-| `sessions` | session id | DID, client ids, `auth_time`, `not_after` | until `not_after` |
+| `sessions` | SHA-256 of the session cookie value | DID, client ids, `auth_time`, end (note §3.7) | until its end: ≤ `auth_time` + `session_max_secs`, ≤ `not_after` |
 | `access_tokens` | SHA-256 of the token | session id, client, expiry | 600 s |
 | `refresh_tokens` | SHA-256 of the token | session id, client, family id, expiry | ≤ 8 h, ≤ `not_after` |
 
@@ -421,7 +423,7 @@ not on the list, and a DID removed from it, get no token. Size: medium.
   `subject_key_is_the_oldest_previous_did`, `vti_ses_021_a_did_removed_from_the_file_is_refused_at_the_next_decide`,
   `a_corrupt_allow_file_makes_decide_unavailable`, `store_opens_every_keyspace`,
   `config_requires_a_sector_identifier_for_redirects_on_several_hosts`, `config_refuses_a_link_host_on_the_provider_domain`,
-  `require_pkce_defaults_to_true`, `the_keyring_round_trips_and_its_debug_shows_no_secret`,
+  `require_pkce_defaults_to_true`, `config_refuses_an_http_redirect_uri`, `the_keyring_round_trips_and_its_debug_shows_no_secret`,
   `the_template_renders_trust_task_https_at_v1_and_sign_in_portal` (rendered with `vta-sdk`'s template renderer).
 - Acceptance: tests pass; `cargo deny check` passes; crate map regenerated. Out of scope: any endpoint.
 
@@ -436,7 +438,8 @@ not on the list, and a DID removed from it, get no token. Size: medium.
   set the authorization request's binding by compare-and-set in the provider's store (only if none is set), then write
   `oob_bindings[request_id] = authz id`; in `complete` require the task-local cookie to equal the binding for
   `approved.record.request_id`, and record the approval by compare-and-set (only if no approval is set, else
-  `NotAuthorized`). Per-IP limits through `vti-common`'s `rate-limit` feature on this door and `/authorize`;
+  `NotAuthorized`), then create the provider session and set its `__Host-` cookie through `HttpContext` (note §3.2
+  rule 5, §3.7). Per-IP limits through `vti-common`'s `rate-limit` feature on this door and `/authorize`;
   a cap of 1,000 pending `auth/oob` requests; the 1 MB body cap.
 - Tests (Rust): `a_request_from_another_origin_is_refused`, `a_request_without_a_live_authorization_cookie_is_refused`,
   `gate_known_refuses_a_did_not_on_the_allow_list`, `gate_proved_tells_a_proven_did_it_is_not_admitted`,
@@ -446,6 +449,7 @@ not on the list, and a DID removed from it, get no token. Size: medium.
   `a_second_request_for_one_authorization_is_refused`, `concurrent_requests_for_one_authorization_bind_only_once`
   (two `request`s with one cookie raced through the door: exactly one binding, the other request never completes),
   `a_second_approval_for_one_authorization_is_refused` (the stored approval keeps the first subject DID),
+  `complete_sets_a_secure_httponly_lax_session_cookie_ending_by_not_after`,
   `rate_limit_applies_per_ip`.
 - Acceptance: a full `auth/oob` exchange in-process with a fake wallet signer (as `tests/flow.rs` does, but through the
   provider's door, cookie included) ends in an approved authorization request; every refusal above leaves none. If the
@@ -458,10 +462,11 @@ not on the list, and a DID removed from it, get no token. Size: medium.
 - `web/signin.js`: port of `vtc-service/admin-ui/src/members/oob.ts` and the signing and JCS helpers it uses
   (`lib/console-key.ts`, `lib/jcs.ts`): create `K_b` (WebCrypto Ed25519, non-extractable), send `request` (no `ext`;
   the cookie travels with the same-origin `fetch`), show the QR image and the number in elements marked
-  `data-oob-request-id` and `data-oob-match-number` (VTI-LNK-107), long-poll `redeem`, then go to `/authorize/resume`;
+  `data-oob-request-id` and `data-oob-match-number` (VTI-LNK-107), long-poll `redeem`, then go to `/authorize/resume` (whose server-rendered confirmation shows the signed-in identity
+  and offers "Not me", note §3.2 rule 6, so the page needs no confirmation of its own);
   also go there if the `redeem` response is lost (network error, or a retry answered as consumed or unknown), since
   resume decides from the stored approval (note §3.2 rule 6).
-  No inline script, strict CSP. `web/signin.test.js` covers JCS against the Rust canonicaliser's vectors and the
+  No inline script, strict CSP with `frame-ancestors 'none'`, and `X-Frame-Options: DENY`. `web/signin.test.js` covers JCS against the Rust canonicaliser's vectors and the
   request document shape.
 - CI: the `Test (OIDC provider page)` job of §0.1.
 - Tests (Rust): `qr_renders_only_held_requests`, `the_qr_link_uses_the_configured_link_host`.
@@ -481,22 +486,48 @@ not on the list, and a DID removed from it, get no token. Size: medium.
   vti-oidc-provider/src` finds no JWS assembly.
 
 #### Task 1d: OIDC endpoints (PR)
-- `op/*`: discovery (`issuer`, endpoints, `response_types_supported = ["code"]`, `subject_types_supported =
-  ["pairwise"]`, `id_token_signing_alg_values_supported` from the keys (always `RS256`),
-  `token_endpoint_auth_methods_supported` from the client set, `code_challenge_methods_supported = ["S256"]`,
-  `scopes_supported = ["openid","profile","email"]`, `claims_supported`,
-  `authorization_response_iss_parameter_supported = true`); `/jwks.json`; `/authorize` and `/authorize/resume`
-  (note §3.2); `/token` (`authorization_code`, and `refresh_token` for clients that have it, with rotation and reuse
-  detection); `/userinfo` (GET and POST, bearer in header or body); client secrets compared as SHA-256 digests in
-  constant time; `clients new-secret`.
-- Every rule of note §3.2 and §3.7: `prompt=none` answers `login_required`; code reuse revokes what the code issued;
-  refresh never past `not_after`; `decide` at resume, token, refresh and userinfo.
+- `op/*`: discovery at `/.well-known/openid-configuration`, `application/json` (`issuer` = `public_url` exactly,
+  `authorization_endpoint`, `token_endpoint`, `userinfo_endpoint`, `jwks_uri`, `response_types_supported = ["code"]`,
+  `response_modes_supported = ["query"]`, `grant_types_supported = ["authorization_code"]` plus `"refresh_token"` when
+  a client has it (the default would wrongly include `implicit`), `subject_types_supported = ["pairwise"]`,
+  `id_token_signing_alg_values_supported = ["RS256"]`, `token_endpoint_auth_methods_supported` from the client set,
+  `code_challenge_methods_supported = ["S256"]`, `scopes_supported = ["openid","email"]`, `claims_supported`,
+  `claims_parameter_supported = false`, `request_parameter_supported = false`, `request_uri_parameter_supported =
+  false` (Discovery's default is `true`), `authorization_response_iss_parameter_supported = true`; an empty list is
+  omitted, Discovery §4.2); `/jwks.json`; `/authorize` (GET and POST) and `/authorize/resume` (GET shows the
+  confirmation, POST continues or answers "Not me"; note §3.2 rules 1, 2, 6); `/token` (`authorization_code`, and
+  `refresh_token` for clients that have it, with rotation, reuse detection and a compare-and-set claim);
+  `/userinfo` (note §3.2 rule 8); client secrets compared as SHA-256 digests in constant time; `clients new-secret`.
+- Every rule of note §3.2, §3.5 and §3.7: errors redirected with `state` and `iss` once the redirect URI is trusted;
+  the provider session (`prompt=none`, `max_age`, `id_token_hint`, "Not me"); code reuse revokes what the code issued;
+  refresh never past `not_after`; `decide` at resume, at every session use, token, refresh and userinfo;
+  `Cache-Control: no-store` and `Pragma: no-cache` on every `/token` and `/userinfo` response.
 - Tests: `an_unregistered_redirect_uri_is_shown_not_redirected`, `pkce_s256_is_checked`, `a_plain_pkce_method_is_refused`,
   `a_code_works_once`, `a_reused_code_revokes_its_tokens`, `an_expired_code_is_refused`,
   `client_secret_basic_and_post_both_work_as_registered`, `a_wrong_secret_is_refused`,
   `vti_ses_021_a_did_removed_from_the_allow_list_gets_no_code`, `vti_ses_022_a_did_removed_from_the_allow_list_gets_no_refresh`,
   `vti_ses_021_userinfo_refuses_a_removed_did`, `email_verified_is_never_sent`, `groups_come_only_from_the_allow_list`,
-  `userinfo_matches_the_id_token`.
+  `userinfo_matches_the_id_token`, and, each named for the rule it holds:
+  `oidc_core_3_1_2_1_authorize_accepts_post`, `rfc6749_3_1_a_repeated_parameter_is_invalid_request`,
+  `rfc9207_iss_is_on_success_and_error_redirects`, `rfc6749_4_1_2_1_a_declined_sign_in_redirects_access_denied_with_state`,
+  `oidc_core_3_1_2_6_request_and_request_uri_get_their_not_supported_errors`,
+  `oidc_core_3_1_2_6_an_unsupported_response_mode_is_400_without_redirect`,
+  `oidc_core_15_1_display_locales_acr_values_and_unknown_parameters_cause_no_error`,
+  `oidc_core_3_1_2_1_prompt_none_with_another_value_is_invalid_request`,
+  `oidc_core_3_1_2_1_prompt_none_without_a_session_is_login_required`,
+  `oidc_core_3_1_2_1_prompt_none_with_a_session_issues_a_code_with_the_original_auth_time`,
+  `oidc_core_3_1_2_1_prompt_login_and_max_age_0_need_the_wallet_again`,
+  `oidc_core_3_1_2_2_an_id_token_hint_for_another_subject_is_login_required`,
+  `oidc_core_3_1_2_2_an_id_token_hint_not_signed_here_is_refused`, `the_session_never_outlives_not_after`,
+  `not_me_ends_the_session_and_redirects_access_denied`, `session_max_secs_0_means_no_session`,
+  `oidc_core_2_auth_time_is_always_present`, `oidc_core_12_2_a_refreshed_id_token_keeps_sub_and_auth_time_and_has_no_nonce`,
+  `vti_ses_030_concurrent_refreshes_succeed_once`, `rfc9700_2_1_1_a_code_verifier_without_a_challenge_is_refused`,
+  `rfc7636_4_4_1_a_missing_challenge_for_a_public_client_is_invalid_request`,
+  `oidc_core_3_1_3_2_a_code_issued_to_another_client_is_refused`,
+  `rfc6749_2_3_1_basic_credentials_are_form_decoded`, `rfc6749_5_2_invalid_client_over_basic_is_401_with_www_authenticate`,
+  `rfc6749_5_1_token_and_userinfo_responses_are_no_store`, `rfc6750_3_userinfo_401s_carry_www_authenticate`,
+  `rfc6750_2_3_a_query_access_token_is_refused`, `discovery_says_request_uri_parameter_supported_false`,
+  `every_page_refuses_framing`.
 - Acceptance: tests pass; an in-process run with a fake wallet and a small test OIDC client in `tests/` (built on `tower`
   `oneshot`, not an OIDC client crate) completes the flow.
 
@@ -555,16 +586,22 @@ binding, gates and `complete`) is the production code.
   find nothing. The harness binary also refuses to start unless every allow-list DID is a `did:key` whose secret it
   generated itself at start-up (so a real person's DID can never be signed for), and it prints a banner naming itself.
 - **What it does.** It serves the production `router` behind one extra axum layer: on `GET /authorize`, it forwards to
-  the real handler, takes the `Set-Cookie` and, instead of returning the page, acts as the page (makes `K_b`, posts
+  the real handler; a redirect (an error, or a code from a live session) goes back to the suite's browser unchanged.
+  When the handler returns the confirmation page instead (a live session), the layer posts "Continue" with the
+  browser's cookies. When it returns the sign-in page, the layer takes the `Set-Cookie` and acts as the page (makes `K_b`, posts
   `request` with the cookie and the provider's `Origin`) and as the wallet (`claim`, `prove` carrying `identify`,
   `respond` carrying an approving `grant`, signed by the fixture DID's key, as `vti-oob-server/tests/flow.rs` does),
-  then `redeem`s with the cookie and answers the suite's browser with a 302 to `/authorize/resume` carrying the cookie.
-  The suite's browser follows the redirect and the real `/authorize/resume` issues the code. Its browser configuration
-  is therefore only "follow redirects to the callback": no page script, no wait step.
-- Items already designed in step 1 that the suite checks: `prompt`, `max_age` and `auth_time`, userinfo by POST, both
-  client authentication methods, `alg=none` never accepted, code reuse (also after 30 s), unregistered redirect URI,
-  `request` and `request_uri` correctly rejected (`request_not_supported`), essential claims handled safely, refresh when
-  enabled.
+  then `redeem`s with the cookie, posts "Continue" to the real `/authorize/resume`, and answers the suite's browser
+  with that 302 and every cookie the production code set (the provider session included, so the suite's second
+  authorization in a two-authorization test sees it). Its browser configuration is therefore only "follow redirects
+  to the callback": no page script, no wait step.
+- Items already designed in step 1 that the suite checks: `prompt` (`login`, `none` with and without a session),
+  `max_age` (1 and 10000) and `auth_time`, `id_token_hint`, authorization by POST, userinfo by GET, POST header and
+  POST body, both client authentication methods, `alg=none` never accepted, code reuse (also after 30 s, with the first
+  access token refused), unregistered redirect URI, `request` and `request_uri` rejected (`request_not_supported`,
+  `request_uri_not_supported`), essential claims handled safely (the `name` warning is expected), refresh when enabled.
+  The tests of `oidcc-prompt-none-logged-in`, `oidcc-id-token-hint` and `oidcc-max-age-10000` need the provider session
+  (note §3.7), so the harness runs with the default `session_max_secs`.
 - Task 3a (PR): the harness crate and its two checks above; add it to the workspace `members` (not `default-members`),
   then regenerate the crate map with `python3 scripts/check-docs.py --write` and commit the result (`check-docs.py`
   must pass); tests in the harness that a non-`did:key` allow-list entry stops it, and that a full authorization
@@ -608,6 +645,7 @@ binding, gates and `complete`) is the production code.
 | No account entered by email | 2b | `tests/` |
 | Pairwise subjects, kept across a recorded DID rotation, no DID leaked | 1c, 2b | unit |
 | OIDC conformance | step 3 | local suite, against the harness (production code behind a test-only page-and-wallet layer) |
+| Each requirement of the design review (note §3.13) | 1d tests named for their section | `tests/` |
 | The test wallet cannot ship | 3a | `tests/no_test_wallet.rs`; `cargo tree -i` in CI |
 | RS256 reproduces RFC 7515 A.2 and RFC 7520 §4.1; short keys and forbidden header members refused | step 0 | `vta-signing` unit |
 | No `rsa`, no OpenSSL, no dependency new to the workspace without approval (§2.1) | `cargo deny check`, `cargo tree` | CI, review |
