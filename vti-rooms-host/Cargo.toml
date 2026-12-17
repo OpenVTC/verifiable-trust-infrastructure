@@ -23,7 +23,7 @@ vti-common = { path = "../vti-common", version = "0.88" }
 # renders these answers exactly as it renders its own.
 vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.34" }
 # The generated payload types the dispatcher is keyed on.
-vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.15" }
+vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.16" }
 trust-tasks-rs = { workspace = true }
 
 async-trait = { workspace = true }

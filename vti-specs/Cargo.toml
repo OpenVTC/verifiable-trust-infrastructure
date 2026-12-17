@@ -29,11 +29,11 @@ rooms = ["dep:vti-specs-rooms"]
 [dependencies]
 trust-tasks-rs = { workspace = true }
 vti-specs-core = { path = "../vti-specs-core", version = "0.14", optional = true }
-vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.15.1", optional = true }
+vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.16", optional = true }
 vti-specs-vta = { path = "../vti-specs-vta", version = "0.23", optional = true }
 vti-specs-vtc = { path = "../vti-specs-vtc", version = "0.15.0", optional = true }
-vti-specs-vtn = { path = "../vti-specs-vtn", version = "0.6.3", optional = true }
-vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.6", optional = true }
+vti-specs-vtn = { path = "../vti-specs-vtn", version = "0.7", optional = true }
+vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.7", optional = true }
 
 [lints]
 workspace = true
