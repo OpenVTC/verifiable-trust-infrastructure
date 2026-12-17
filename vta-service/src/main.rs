@@ -3142,9 +3142,10 @@ async fn run_bootstrap_admin(
         eprintln!(
             "VTA is already sealed (by {} on {}).",
             existing.sealed_by,
-            chrono::DateTime::<chrono::Utc>::from(existing.sealed_at)
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S %:z")
+            vta_cli_common::time_fmt::format_local(
+                existing.sealed_at,
+                vta_cli_common::time_fmt::Layout::Full
+            )
         );
         eprintln!("Cannot bootstrap again. Manage admins via the REST API or DIDComm.");
         std::process::exit(1);
@@ -3204,9 +3205,10 @@ async fn run_bootstrap_admin(
     eprintln!("  Admin DID: {}", did);
     eprintln!(
         "  Sealed at: {}",
-        chrono::DateTime::<chrono::Utc>::from(seal_record.sealed_at)
-            .with_timezone(&chrono::Local)
-            .format("%Y-%m-%d %H:%M:%S %:z")
+        vta_cli_common::time_fmt::format_local(
+            seal_record.sealed_at,
+            vta_cli_common::time_fmt::Layout::Full
+        )
     );
     eprintln!();
     eprintln!("  The VTA is now sealed. Offline CLI commands that modify state are disabled.");

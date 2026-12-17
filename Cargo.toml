@@ -446,15 +446,13 @@ serde_json = "1"
 # Identifiers
 uuid = { version = "1", features = ["v4", "serde"] }
 
-# Date/time
-chrono = { version = "0.4", features = ["serde"] }
-# IANA time zones: an event's local start read in its zone (vtc-service events, VTI-EVT-005).
-chrono-tz = "0.10"
+# Date/time. The workspace keeps time in `std::time` (`SystemTime`,
+# `Duration`); chrono is not a dependency of any workspace crate (it remains
+# in the graph only through regorus's Rego time builtins, see deny.toml).
 # RFC 3339 timestamps over std types (affinidi-tdk-rs #1243): the type
-# `trust-tasks-rs` 0.46 uses for every instant in a Trust Task document
+# `trust-tasks-rs` uses for every instant in a Trust Task document
 # (`issued_at`, `expires_at`, `Proof::created`, generated `date-time`/`date`
-# members). Named only where code reads or builds those members; inside the
-# workspace chrono stays, converted at that boundary.
+# members), and the serde helpers every stored or wire instant goes through.
 affinidi-time = "0.1.2"
 
 # Random number generation
@@ -982,7 +980,7 @@ maxminddb = { version = "0.33", default-features = false }
 # source of truth so the served `/openapi.json` can't drift from the routes.
 # The SDK gates its `ToSchema` derives behind its own `openapi` feature so the
 # published artifact stays slim; the services depend on utoipa unconditionally.
-utoipa = { version = "6", features = ["axum_extras", "chrono", "uuid"] }
+utoipa = { version = "6", features = ["axum_extras", "uuid"] }
 utoipa-axum = "0.3"
 
 # Used by every CLI (operator config) and both services (config-from-toml).

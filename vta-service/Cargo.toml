@@ -391,13 +391,15 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 bip39 = { workspace = true }
 ed25519-dalek = { workspace = true }
-chrono-tz = { workspace = true }
 hex = { workspace = true }
 subtle = { workspace = true }
 keyring-core = { workspace = true, optional = true }
 uuid = { workspace = true }
-chrono = { workspace = true }
 affinidi-time = { workspace = true }
+# IANA time zones for the member's calendar (operations::calendar_tz). The
+# database is bundled into the binary on every platform, as a server cannot
+# rely on the host's zoneinfo.
+jiff = { workspace = true, features = ["std", "tzdb-bundle-always"] }
 # Civil dates and times (calendar recurrence, fixed layouts) without chrono.
 time = { workspace = true, features = ["formatting", "parsing", "macros"] }
 clap = { workspace = true }

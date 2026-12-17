@@ -94,7 +94,6 @@ mod tests {
     /// number of timers."
     #[tokio::test]
     async fn drain_set_survives_simulated_restart() {
-        use chrono::{Duration, Utc};
         use std::sync::Arc;
         use vta_service::messaging::drain_store::{self, PersistedDrainEntry};
         use vta_service::messaging::drain_sweeper::{DrainSweeper, teardown_channel};
@@ -103,7 +102,7 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let data_dir = dir.path().to_path_buf();
-        let deadline = Utc::now() + Duration::hours(24);
+        let deadline = std::time::SystemTime::now() + std::time::Duration::from_secs(24 * 3600);
 
         // Phase 1: open the store, write a drain entry, drop.
         {
@@ -114,7 +113,7 @@ mod tests {
                 &PersistedDrainEntry {
                     mediator_did: "did:peer:2.M-DRAINING".into(),
                     endpoint: "https://m.example".into(),
-                    drains_until: std::time::SystemTime::from(deadline),
+                    drains_until: deadline,
                 },
             )
             .await
