@@ -15,11 +15,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tower::ServiceExt;
 use vtc_service::acl::VtcRole;
+use vtc_service::clock;
 use vtc_service::community_events as ce;
 use vtc_service::test_support::{TEST_VERIFIER_DID, TestVtc, oid4vp_test_identity};
 use vti_rooms_dtg::test_support::Party;
@@ -69,13 +70,13 @@ fn tt_error_code(doc: &Value) -> &str {
         .unwrap_or_default()
 }
 
-fn local(t: DateTime<Utc>) -> String {
-    t.format("%Y-%m-%dT%H:%M:%S").to_string()
+fn local(t: SystemTime) -> String {
+    clock::local_secs(t)
 }
 
 /// A `when` starting `days` from now, an hour long, in UTC.
 fn when_in(days: i64) -> Value {
-    json!({ "start": local(Utc::now() + Duration::days(days)), "timeZone": "Etc/UTC", "duration": "PT1H" })
+    json!({ "start": local(clock::shift_days(SystemTime::now(), days)), "timeZone": "Etc/UTC", "duration": "PT1H" })
 }
 
 // ─── fixtures ────────────────────────────────────────────────────────────
@@ -171,7 +172,7 @@ async fn give_identity(tv: &TestVtc, id: &str, issuer: &Party) {
         did_log_path: None,
         authority: vtc_service::groups::Authority {
             credential_id: format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-            valid_until: Utc::now() + Duration::days(30),
+            valid_until: SystemTime::now() + clock::days(30),
             status_list_index: 0,
         },
         revoked_at: None,
@@ -194,15 +195,15 @@ async fn ticket(tv: &TestVtc, id: &str, slot: &str, holder: &Party, issuer: &Par
     .unwrap()
     .unwrap();
     let status = vtc_service::credentials::vmc::CredentialStatusRef::revocation(STATUS_LIST, index);
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut vc = ce::tickets::document(
         &ev,
         &issuer.did,
         vtc_service::test_support::TEST_VTC_DID,
         &holder.did,
         &format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-        now - Duration::minutes(1),
-        now + Duration::days(60),
+        now - clock::minutes(1),
+        now + clock::days(60),
         &status,
     );
     let proof = DataIntegrityProof::sign(
@@ -216,7 +217,7 @@ async fn ticket(tv: &TestVtc, id: &str, slot: &str, holder: &Party, issuer: &Par
     let mut reg = ce::get_registration(ks, id, slot).await.unwrap().unwrap();
     reg.ticket = Some(ce::Ticket {
         credential: vc.clone(),
-        valid_until: now + Duration::days(60),
+        valid_until: now + clock::days(60),
         status_list_index: index,
         revoked: false,
     });
@@ -521,7 +522,7 @@ async fn vti_evt_173_a_ticket_is_refused_for_the_first_reason_that_applies() {
         .await
         .unwrap()
         .unwrap();
-    s.expires_at = Utc::now() - Duration::seconds(1);
+    s.expires_at = SystemTime::now() - clock::seconds(1);
     ks.insert(format!("session:{session}"), &s).await.unwrap();
     let (_, doc) = door_status(&tv, &chair, &session).await;
     assert_eq!(payload(&doc)["state"], "expired", "{doc}");
@@ -566,7 +567,7 @@ async fn vti_evt_173_the_door_tasks_answer_with_their_declared_codes() {
     let ks = &tv.state.events_ks;
     let mut ev = ce::get_event(ks, &past).await.unwrap().unwrap();
     ev.when = serde_json::from_value(
-        json!({ "start": local(Utc::now() - Duration::hours(3)), "timeZone": "Etc/UTC", "duration": "PT1H" }),
+        json!({ "start": local(SystemTime::now() - clock::hours(3)), "timeZone": "Etc/UTC", "duration": "PT1H" }),
     )
     .unwrap();
     ce::put_event(ks, &ev).await.unwrap();
@@ -665,8 +666,8 @@ async fn vti_evt_195_a_series_ticket_admits_once_per_occurrence() {
     let chair = admin(&tv).await;
     let alice = member(&tv).await;
     let issuer = Party::new();
-    let first = Utc::now() + Duration::days(1);
-    let name = |k: i64| local(first + Duration::days(k));
+    let first = SystemTime::now() + clock::days(1);
+    let name = |k: i64| local(first + clock::days(k));
     let series = |scope: &str| {
         json!({
             "title": "Build night",

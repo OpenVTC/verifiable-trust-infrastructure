@@ -10,10 +10,11 @@
 #![cfg(feature = "vetting-pcs")]
 
 use axum::http::StatusCode;
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::TrustTask;
 use vtc_service::acl::VtcRole;
+use vtc_service::clock;
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
 use vti_vetting_pcs::events::{Binding, MemberEngine};
@@ -161,12 +162,12 @@ fn tt_error_code(doc: &Value) -> &str {
         .unwrap_or_default()
 }
 
-fn stamp(t: chrono::DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
-fn local(t: chrono::DateTime<Utc>) -> String {
-    t.format("%Y-%m-%dT%H:%M:%S").to_string()
+fn local(t: SystemTime) -> String {
+    clock::local_secs(t)
 }
 
 // ─── fixtures ────────────────────────────────────────────────────────────
@@ -298,15 +299,15 @@ async fn shown(tv: &TestVtc, who: &Party, id: &str) -> Value {
 }
 
 fn when_in(days: i64) -> Value {
-    json!({ "start": local(Utc::now() + Duration::days(days)), "timeZone": "Etc/UTC", "duration": "PT1H" })
+    json!({ "start": local(clock::shift_days(SystemTime::now(), days)), "timeZone": "Etc/UTC", "duration": "PT1H" })
 }
 
 fn running() -> Value {
-    json!({ "start": local(Utc::now() - Duration::minutes(30)), "timeZone": "Etc/UTC", "duration": "PT2H" })
+    json!({ "start": local(SystemTime::now() - clock::minutes(30)), "timeZone": "Etc/UTC", "duration": "PT2H" })
 }
 
 fn open_until(days: i64) -> Value {
-    json!({ "mode": "open", "closesAt": stamp(Utc::now() + Duration::days(days)) })
+    json!({ "mode": "open", "closesAt": stamp(clock::shift_days(SystemTime::now(), days)) })
 }
 
 /// What a tampered attestation changes.
@@ -885,7 +886,7 @@ async fn vti_evt_216_anonymous_registration_keeps_the_event_rules() {
     let later = published(
         &tv,
         &chair,
-        json!({ "title": "Later", "when": when_in(9), "roster": "anonymous", "registration": { "mode": "open", "opensAt": stamp(Utc::now() + Duration::days(5)) } }),
+        json!({ "title": "Later", "when": when_in(9), "roster": "anonymous", "registration": { "mode": "open", "opensAt": stamp(SystemTime::now() + clock::days(5)) } }),
     )
     .await;
     let ev = shown(&tv, &chair, &later).await;
@@ -935,7 +936,7 @@ async fn vti_evt_216_anonymous_registration_keeps_the_event_rules() {
     );
 
     // A series registered by occurrence.
-    let start = Utc::now() + Duration::days(2);
+    let start = SystemTime::now() + clock::days(2);
     let series = published(
         &tv,
         &chair,
@@ -949,7 +950,7 @@ async fn vti_evt_216_anonymous_registration_keeps_the_event_rules() {
     )
     .await;
     let ev = shown(&tv, &chair, &series).await;
-    let second = local(start + Duration::weeks(1));
+    let second = local(start + 7 * clock::days(1));
     let (status, doc) = call(
         &tv,
         &chair,
@@ -1613,7 +1614,7 @@ async fn vti_evt_232_persona_registration_keeps_the_event_rules() {
     )
     .await;
     assert_eq!(tt_error_code(&doc), PERSONA_ERR_NOT_OPEN, "{doc}");
-    let doc = persona_on(&tv, h, &chair, json!({ "title": "Later", "when": when_in(9), "registration": { "mode": "open", "opensAt": stamp(Utc::now() + Duration::days(5)) } }), going.clone()).await;
+    let doc = persona_on(&tv, h, &chair, json!({ "title": "Later", "when": when_in(9), "registration": { "mode": "open", "opensAt": stamp(SystemTime::now() + clock::days(5)) } }), going.clone()).await;
     assert_eq!(tt_error_code(&doc), PERSONA_ERR_WINDOW_CLOSED, "{doc}");
     let doc = persona_on(&tv, h, &chair, json!({ "title": "Asks", "when": when_in(3), "registration": { "mode": "open", "questions": [{ "questionId": "diet", "label": "Diet?", "kind": "text", "required": true }] } }), going.clone()).await;
     assert_eq!(tt_error_code(&doc), PERSONA_ERR_ANSWERS_INVALID, "{doc}");
@@ -1724,7 +1725,7 @@ async fn vti_evt_232_persona_registration_keeps_the_event_rules() {
     assert_eq!(tt_error_code(&doc), PERSONA_ERR_EVENT_CANCELLED, "{doc}");
 
     // By occurrence on a series.
-    let start = Utc::now() + Duration::days(2);
+    let start = SystemTime::now() + clock::days(2);
     let series = published(
         &tv,
         &chair,
@@ -1737,7 +1738,7 @@ async fn vti_evt_232_persona_registration_keeps_the_event_rules() {
     )
     .await;
     let ev = shown(&tv, &chair, &series).await;
-    let second = local(start + Duration::weeks(1));
+    let second = local(start + 7 * clock::days(1));
     let (status, doc) = call(
         &tv,
         &chair,
@@ -1828,16 +1829,16 @@ async fn board_of(
     max: Option<u32>,
 ) -> String {
     use vtc_service::boards::{Board, BoardAudience, Window};
-    let now = Utc::now();
+    let now = SystemTime::now();
     let proposals = if open {
         Window {
-            opens_at: now - Duration::hours(1),
-            closes_at: now + Duration::days(3),
+            opens_at: now - clock::hours(1),
+            closes_at: now + clock::days(3),
         }
     } else {
         Window {
-            opens_at: now - Duration::days(3),
-            closes_at: now - Duration::days(2),
+            opens_at: now - clock::days(3),
+            closes_at: now - clock::days(2),
         }
     };
     let board = Board {
@@ -1850,8 +1851,8 @@ async fn board_of(
         },
         proposals,
         voting: Window {
-            opens_at: now + Duration::days(4),
-            closes_at: now + Duration::days(5),
+            opens_at: now + clock::days(4),
+            closes_at: now + clock::days(5),
         },
         formats: topics.clone(),
         topics,
@@ -2593,7 +2594,7 @@ async fn vti_evt_309_an_anonymous_registrant_holds_a_seat_by_tag() {
         .unwrap()
         .unwrap();
     stored.when = serde_json::from_value(json!({
-        "start": local(Utc::now() - Duration::hours(4)), "timeZone": "Etc/UTC", "duration": "PT8H"
+        "start": local(SystemTime::now() - clock::hours(4)), "timeZone": "Etc/UTC", "duration": "PT8H"
     }))
     .unwrap();
     vtc_service::community_events::put_event(&tv.state.events_ks, &stored)

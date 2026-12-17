@@ -34,8 +34,8 @@
 //! accumulate identical checkpoints.
 
 use std::time::Duration;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -298,7 +298,7 @@ pub async fn emit_checkpoint(
     checkpoint_ks: &KeyspaceHandle,
     signing_key: &SigningKey,
     verification_method: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<AuditCheckpoint>, AppError> {
     let previous = latest_checkpoint(checkpoint_ks).await?;
     let previous = previous.as_ref();
@@ -351,7 +351,7 @@ pub async fn emit_checkpoint(
         head: state.head,
         entry_count: state.entry_count,
         head_event_id: state.head_event_id,
-        checkpoint_at: std::time::SystemTime::from(now),
+        checkpoint_at: now,
         prev_checkpoint: previous.map(AuditCheckpoint::link_hash),
         verification_method: verification_method.to_string(),
     };
@@ -536,7 +536,7 @@ async fn emit_and_log(
         checkpoint_ks,
         signing_key,
         verification_method,
-        Utc::now(),
+        SystemTime::now(),
     )
     .await
     {
@@ -583,7 +583,7 @@ mod tests {
         let (audit, _d1) = ks("audit").await;
         let (cps, _d2) = ks("audit_checkpoint").await;
 
-        let cp = emit_checkpoint(&audit, &cps, &key(), VM, Utc::now())
+        let cp = emit_checkpoint(&audit, &cps, &key(), VM, SystemTime::now())
             .await
             .expect("emit")
             .expect("a first checkpoint is emitted even for an empty log");
@@ -614,13 +614,13 @@ mod tests {
         let (cps, _d2) = ks("audit_checkpoint").await;
 
         assert!(
-            emit_checkpoint(&audit, &cps, &key(), VM, Utc::now())
+            emit_checkpoint(&audit, &cps, &key(), VM, SystemTime::now())
                 .await
                 .expect("first")
                 .is_some()
         );
         assert!(
-            emit_checkpoint(&audit, &cps, &key(), VM, Utc::now())
+            emit_checkpoint(&audit, &cps, &key(), VM, SystemTime::now())
                 .await
                 .expect("second")
                 .is_none(),
@@ -642,14 +642,14 @@ mod tests {
             head: [3u8; 32],
             entry_count: 5,
             head_event_id: Uuid::new_v4(),
-            checkpoint_at: std::time::SystemTime::from(Utc::now()),
+            checkpoint_at: SystemTime::now(),
             prev_checkpoint: None,
             verification_method: VM.to_string(),
         };
         let cp = AuditCheckpoint::sign(claim, &key());
         cps.insert(cp.storage_key(), &cp).await.expect("insert");
 
-        let err = emit_checkpoint(&audit, &cps, &key(), VM, Utc::now())
+        let err = emit_checkpoint(&audit, &cps, &key(), VM, SystemTime::now())
             .await
             .expect_err("must refuse");
         assert!(
@@ -668,7 +668,7 @@ mod tests {
             head: [3u8; 32],
             entry_count: 100,
             head_event_id: Uuid::new_v4(),
-            checkpoint_at: std::time::SystemTime::from(Utc::now()),
+            checkpoint_at: SystemTime::now(),
             prev_checkpoint: None,
             verification_method: VM.to_string(),
         };
@@ -703,7 +703,7 @@ mod tests {
             head: [3u8; 32],
             entry_count: 1,
             head_event_id,
-            checkpoint_at: std::time::SystemTime::from(Utc::now()),
+            checkpoint_at: SystemTime::now(),
             prev_checkpoint: None,
             verification_method: VM.to_string(),
         };
@@ -795,7 +795,7 @@ mod tests {
     }
 
     async fn emit(c: &Chained) -> AuditCheckpoint {
-        emit_checkpoint(&c.audit, &c.cps, &key(), VM, Utc::now())
+        emit_checkpoint(&c.audit, &c.cps, &key(), VM, SystemTime::now())
             .await
             .expect("emit")
             .expect("a checkpoint")
@@ -907,7 +907,7 @@ mod tests {
         let (head, _) = rows(&c).await.pop().expect("a row");
         c.audit.remove(head).await.expect("remove");
 
-        let err = emit_checkpoint(&c.audit, &c.cps, &key(), VM, Utc::now())
+        let err = emit_checkpoint(&c.audit, &c.cps, &key(), VM, SystemTime::now())
             .await
             .expect_err("the full walk finds fewer rows than were signed");
         assert!(err.to_string().contains("truncation"), "{err}");
@@ -942,7 +942,7 @@ mod tests {
         let c = chained().await;
         write(&c, 2).await;
         let other = SigningKey::from_bytes(&[8u8; 32]);
-        emit_checkpoint(&c.audit, &c.cps, &other, VM, Utc::now())
+        emit_checkpoint(&c.audit, &c.cps, &other, VM, SystemTime::now())
             .await
             .expect("emit")
             .expect("checkpoint");

@@ -6,11 +6,12 @@
 //! — is driven here and asserted by its code (the error-code census names these tests).
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_service::acl::{
     AdminAuthority, AdminRole, Capability, CapabilityGrant, CapabilityScope, store_acl_entry,
 };
+use vtc_service::clock;
 use vtc_service::community_events::{self as ce, sessions as ses};
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
@@ -104,17 +105,14 @@ fn tt_error_code(doc: &Value) -> &str {
         .unwrap_or_default()
 }
 
-fn local(t: DateTime<Utc>) -> String {
-    t.format("%Y-%m-%dT%H:%M:%S").to_string()
+fn local(t: SystemTime) -> String {
+    clock::local_secs(t)
 }
 
 /// A day's event, `days` from now, published when `publish`: the programme's frame.
 async fn day(tv: &TestVtc, host: &Party, days: i64, publish: bool, extra: Value) -> String {
-    let start = (Utc::now() + Duration::days(days))
-        .date_naive()
-        .and_hms_opt(9, 0, 0)
-        .unwrap()
-        .and_utc();
+    let start = clock::start_of_day(clock::utc_day(clock::shift_days(SystemTime::now(), days)))
+        + clock::hours(9);
     let mut body = json!({
         "title": "Summit",
         "when": { "start": local(start), "timeZone": "Etc/UTC", "duration": "PT8H" },
@@ -219,7 +217,7 @@ async fn vti_evt_300_sessions_are_kept_by_hosts_within_one_event() {
 
     // 200 is the most.
     let ks = &tv.state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     for i in 0..200u32 {
         ses::put_session(
             ks,
@@ -480,10 +478,8 @@ async fn vti_evt_301_a_session_lies_within_its_event_and_moves_with_it() {
         .as_str()
         .unwrap()
         .to_string();
-    let later = (chrono::NaiveDateTime::parse_from_str(&start, "%Y-%m-%dT%H:%M:%S").unwrap()
-        + Duration::days(1))
-    .format("%Y-%m-%dT%H:%M:%S")
-    .to_string();
+    let later =
+        clock::format_local(clock::parse_local(&start).unwrap() + jiff::Span::new().days(1));
     let (status, doc) = call(
         &tv,
         &host,
@@ -505,9 +501,9 @@ async fn vti_evt_301_a_session_lies_within_its_event_and_moves_with_it() {
         .as_str()
         .unwrap()
         .to_string();
-    let b = DateTime::parse_from_rfc3339(&before).unwrap();
-    let a = DateTime::parse_from_rfc3339(&after).unwrap();
-    assert_eq!(a - b, Duration::days(1));
+    let b = affinidi_time::parse_rfc3339(&before).unwrap();
+    let a = affinidi_time::parse_rfc3339(&after).unwrap();
+    assert_eq!(clock::since(a, b), clock::days(1));
 }
 
 // ─── VTI-EVT-302, 303 ────────────────────────────────────────────────────
@@ -1200,7 +1196,7 @@ async fn vti_evt_308_seats() {
 
     // An ended session takes no reservation.
     let mut stored = event_of(&tv, &ev).await;
-    let start = (Utc::now() - Duration::hours(4)).format("%Y-%m-%dT%H:%M:%S");
+    let start = clock::local_secs(SystemTime::now() - clock::hours(4));
     stored.when = serde_json::from_value(
         json!({ "start": start.to_string(), "timeZone": "Etc/UTC", "duration": "PT8H" }),
     )

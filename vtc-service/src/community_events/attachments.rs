@@ -32,9 +32,10 @@
 //! registrant who registers again is not readmitted without asking again. Nothing about an
 //! entry is answered to anyone: the room shows its members to each other, and that is all.
 
+use crate::clock;
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vti_common::error::AppError;
@@ -121,7 +122,8 @@ pub struct Attachment {
     /// `EventMaterial`, as received and checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material: Option<Value>,
-    pub attached_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub attached_at: SystemTime,
     /// The host who attached it, by DID: audited, never answered.
     pub attached_by: String,
     /// A bound room being removed: it covers nobody, and is forgotten once no admission names
@@ -151,7 +153,7 @@ impl Attachment {
             "attachmentId": self.attachment_id,
             "eventId": self.event_id,
             "kind": self.kind.as_str(),
-            "attachedAt": self.attached_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "attachedAt": clock::secs(self.attached_at),
         });
         if let Some(r) = &self.room_id {
             out["roomId"] = json!(r);
@@ -277,7 +279,8 @@ pub struct Entry {
     pub persona: bool,
     /// The digest of the disclosure they were shown.
     pub disclosure_digest: String,
-    pub entered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub entered_at: SystemTime,
 }
 
 fn entry_key(attachment: &str, identifier: &str) -> String {
@@ -340,7 +343,7 @@ pub fn going_by(
     reg: &Registration,
     identifier: &str,
     member_entry: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> bool {
     if reg.status != RegStatus::Going || reg.guest {
         return false;
@@ -369,7 +372,7 @@ async fn entry_stands(
     ev: &EventRecord,
     regs: &[Registration],
     e: &Entry,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     if ev.roster != Roster::Hidden {
         return Ok(false);
@@ -401,7 +404,7 @@ async fn entry_stands(
 /// A store failure.
 pub async fn persona_entered(state: &AppState, did: &str) -> Result<bool, AppError> {
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     for a in all(ks).await? {
         if a.kind != Kind::OptInRoom || a.removing {
             continue;
@@ -472,8 +475,8 @@ pub async fn on_event_deleted(ks: &KeyspaceHandle, event: &str) -> Result<(), Ap
 /// Whether a bound room's binding still stands at `now`: the event has not ended longer ago
 /// than `retention_days` (VTI-EVT-241).
 #[must_use]
-pub fn within_retention(ev: &EventRecord, now: DateTime<Utc>, retention_days: u32) -> bool {
-    !ev.ended(now - Duration::days(i64::from(retention_days)))
+pub fn within_retention(ev: &EventRecord, now: SystemTime, retention_days: u32) -> bool {
+    !ev.ended(now - clock::days(i64::from(retention_days)))
 }
 
 /// Every bound room as the reconciler reads it ([`Attachment::as_binding`]). A binding whose
@@ -482,7 +485,7 @@ pub fn within_retention(ev: &EventRecord, now: DateTime<Utc>, retention_days: u3
 ///
 /// # Errors
 /// A store failure.
-pub async fn room_bindings(state: &AppState, now: DateTime<Utc>) -> Result<Vec<Binding>, AppError> {
+pub async fn room_bindings(state: &AppState, now: SystemTime) -> Result<Vec<Binding>, AppError> {
     let ks = &state.events_ks;
     let retention = state.config.read().await.events.room_retention_days;
     let mut out = Vec::new();
@@ -567,7 +570,7 @@ async fn entered(
     a: &Attachment,
 ) -> Result<BTreeSet<String>, AppError> {
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let regs = super::registrations_of(ks, &ev.event_id).await?;
     let mut out = BTreeSet::new();
     for e in entries_of(ks, &a.attachment_id).await? {
@@ -662,7 +665,7 @@ mod tests {
             board_id: None,
             election_id: None,
             material: None,
-            attached_at: Utc::now(),
+            attached_at: SystemTime::now(),
             attached_by: "did:key:z6Mk".into(),
             removing: false,
         }

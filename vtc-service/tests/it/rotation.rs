@@ -2,6 +2,7 @@
 //! (Phase 2 M2.15.1, `did:key` path only).
 
 use std::sync::Arc;
+use vtc_service::clock;
 
 use affinidi_status_list::StatusPurpose;
 use axum::http::StatusCode;
@@ -218,9 +219,9 @@ async fn mint_challenge_with_reason(fix: &Fixture, reason: Option<&str>) -> (Str
     let id = body["rotationId"].as_str().unwrap().to_string();
     // expiresAt is RFC3339 — convert to epoch for the canonical
     // payload.
-    let expires_at = chrono::DateTime::parse_from_rfc3339(body["expiresAt"].as_str().unwrap())
-        .unwrap()
-        .timestamp();
+    let expires_at = clock::unix_secs(
+        affinidi_time::parse_rfc3339(body["expiresAt"].as_str().unwrap()).unwrap(),
+    );
     (id, expires_at)
 }
 
@@ -570,10 +571,9 @@ async fn a_member_on_a_did_webs_can_rotate_again() {
         .as_str()
         .unwrap()
         .to_string();
-    let expires_at =
-        chrono::DateTime::parse_from_rfc3339(challenge["payload"]["expiresAt"].as_str().unwrap())
-            .unwrap()
-            .timestamp();
+    let expires_at = clock::unix_secs(
+        affinidi_time::parse_rfc3339(challenge["payload"]["expiresAt"].as_str().unwrap()).unwrap(),
+    );
 
     let next_key = SigningKey::from_bytes(&[0xB3; 32]);
     let next_did =

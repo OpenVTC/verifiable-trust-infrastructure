@@ -9,6 +9,8 @@
 //! goes through.
 
 use serde_json::{Value, json};
+use std::time::SystemTime;
+use vtc_service::clock;
 use vti_rooms_dtg::test_support::Party;
 
 use vtc_service::acl::VtcRole;
@@ -52,7 +54,7 @@ async fn delegated_admin(vtc: &TestVtc) -> (Party, Party, Party) {
         .await
         .unwrap();
     let delegated = Party::new();
-    let now = chrono::Utc::now();
+    let now = SystemTime::now();
     vtc_service::acl::console_key::store_delegation(
         &vtc.state.console_keys_ks,
         &vtc_service::acl::console_key::ConsoleKeyDelegation {
@@ -61,7 +63,7 @@ async fn delegated_admin(vtc: &TestVtc) -> (Party, Party, Party) {
             scope: vtc_service::acl::console_key::DelegationScope::Console,
             label: Some("assistant".into()),
             created_at: now,
-            expires_at: now + chrono::Duration::days(1),
+            expires_at: now + clock::days(1),
             last_used_at: None,
             revoked_at: None,
             revoked_by: None,

@@ -44,10 +44,11 @@ pub mod sessions;
 pub mod ticket_door;
 pub mod tickets;
 
+use crate::clock;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Duration, LocalResult, NaiveDateTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vti_common::error::AppError;
@@ -238,7 +239,7 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
         }
         None => (rest, None),
     };
-    let mut total = Duration::zero();
+    let mut total = Duration::ZERO;
     let mut take = |part: &str, units: &[(char, i64)]| -> Option<()> {
         let mut num = String::new();
         let mut last = None;
@@ -252,7 +253,7 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
                 return None;
             }
             let n: i64 = num.parse().ok()?;
-            total = total.checked_add(&Duration::seconds(n.checked_mul(units[pos].1)?))?;
+            total = total.checked_add(clock::seconds(n.checked_mul(units[pos].1)?))?;
             num.clear();
             last = Some(pos);
         }
@@ -282,49 +283,33 @@ impl When {
     /// # Errors
     /// An unknown zone, a malformed start or duration, or an all-day event whose start is not
     /// midnight or whose duration is not whole days.
-    pub fn interval(&self) -> Result<(DateTime<Utc>, DateTime<Utc>), WhenError> {
-        let tz: chrono_tz::Tz = self
-            .time_zone
-            .parse()
-            .map_err(|_| WhenError::TimeZoneUnknown(self.time_zone.clone()))?;
-        let local = NaiveDateTime::parse_from_str(&self.start, "%Y-%m-%dT%H:%M:%S")
-            .map_err(|_| WhenError::Invalid("`start` is not a local date-time".into()))?;
+    pub fn interval(&self) -> Result<(SystemTime, SystemTime), WhenError> {
+        let tz = clock::zone(&self.time_zone)
+            .ok_or_else(|| WhenError::TimeZoneUnknown(self.time_zone.clone()))?;
+        let local = clock::parse_local(&self.start)
+            .ok_or_else(|| WhenError::Invalid("`start` is not a local date-time".into()))?;
         let duration = parse_duration(&self.duration)
             .ok_or_else(|| WhenError::Invalid("`duration` is not a JSCalendar duration".into()))?;
         if self.show_without_time == Some(true) {
-            if local.time() != chrono::NaiveTime::MIN {
+            if local.time() != jiff::civil::Time::midnight() {
                 return Err(WhenError::Invalid(
                     "an all-day event starts at T00:00:00".into(),
                 ));
             }
-            if duration.num_seconds() % 86_400 != 0 || duration.is_zero() {
+            if duration.as_secs() % 86_400 != 0 || duration.is_zero() {
                 return Err(WhenError::Invalid(
                     "an all-day event lasts whole days".into(),
                 ));
             }
         }
-        let start = resolve_local(&tz, local)
+        let start = clock::resolve_local(&tz, local)
             .ok_or_else(|| WhenError::Invalid("`start` does not exist in the zone".into()))?;
         let end = start
-            .checked_add_signed(duration)
+            .checked_add(duration)
+            .filter(|end| *end <= clock::latest())
             .ok_or_else(|| WhenError::Invalid("`duration` is too long".into()))?;
         Ok((start, end))
     }
-}
-
-/// A local time in `tz` as an instant: the first of two where the zone repeats it, and the
-/// first time that exists after a gap where the zone skips it (RFC 5545 §3.3.5).
-fn resolve_local(tz: &chrono_tz::Tz, local: NaiveDateTime) -> Option<DateTime<Utc>> {
-    for step in 0..=16 {
-        let candidate = local + Duration::minutes(15 * step);
-        match tz.from_local_datetime(&candidate) {
-            LocalResult::Single(t) | LocalResult::Ambiguous(t, _) => {
-                return Some(t.with_timezone(&Utc));
-            }
-            LocalResult::None => continue,
-        }
-    }
-    None
 }
 
 // ─── records ─────────────────────────────────────────────────────────────
@@ -393,7 +378,8 @@ pub struct Calendar {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counts_attendance: Option<bool>,
     pub state: CalendarState,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
 }
 
 /// `EventSelfCheckIn` (VTI-EVT-164).
@@ -472,7 +458,8 @@ pub struct EventIdentity {
     pub authority: crate::groups::Authority,
     /// When the authority was revoked, if it was (VTI-EVT-142).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub revoked_at: Option<SystemTime>,
 }
 
 /// `EventLifecycle` (VTI-EVT-004).
@@ -576,11 +563,15 @@ pub struct EventRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub published_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub published_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cancelled_at: Option<DateTime<Utc>>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub cancelled_at: Option<SystemTime>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
     /// The creator's directory entry.
     pub created_by: String,
 }
@@ -626,16 +617,15 @@ pub struct Settings {
     pub capacity: Option<u32>,
     pub waitlist: bool,
     pub plus_ones: u32,
-    pub opens_at: Option<DateTime<Utc>>,
-    pub closes_at: Option<DateTime<Utc>>,
+    pub opens_at: Option<SystemTime>,
+    pub closes_at: Option<SystemTime>,
     pub questions: Vec<Value>,
     pub code_of_conduct: Option<String>,
 }
 
-fn instant(v: Option<&Value>) -> Option<DateTime<Utc>> {
+fn instant(v: Option<&Value>) -> Option<SystemTime> {
     v.and_then(Value::as_str)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+        .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
 }
 
 impl Settings {
@@ -681,13 +671,13 @@ impl EventRecord {
     /// # Errors
     /// As [`When::interval`]; a stored event was checked when written, so only a zone a later
     /// database no longer knows fails here.
-    pub fn interval(&self) -> Result<(DateTime<Utc>, DateTime<Utc>), WhenError> {
+    pub fn interval(&self) -> Result<(SystemTime, SystemTime), WhenError> {
         self.when.interval()
     }
 
     /// Whether it has ended at `now` — read from its time, never stored (VTI-EVT-004).
     #[must_use]
-    pub fn ended(&self, now: DateTime<Utc>) -> bool {
+    pub fn ended(&self, now: SystemTime) -> bool {
         if self.recurrence.is_some() {
             // A series has ended when its last occurrence has (VTI-EVT-194).
             return series::all(self).is_ok_and(|all| all.iter().all(|o| o.end <= now));
@@ -708,7 +698,7 @@ impl EventRecord {
 
     /// When registrations close: `closesAt`, or the event's start (VTI-EVT-038).
     #[must_use]
-    pub fn closes_at(&self) -> Option<DateTime<Utc>> {
+    pub fn closes_at(&self) -> Option<SystemTime> {
         self.closes_at_for(None)
     }
 
@@ -716,7 +706,7 @@ impl EventRecord {
     /// registration for a whole series stays open until its last occurrence starts, since it
     /// counts for every occurrence not yet ended (VTI-EVT-194).
     #[must_use]
-    pub fn closes_at_for(&self, occurrence: Option<&series::Occurrence>) -> Option<DateTime<Utc>> {
+    pub fn closes_at_for(&self, occurrence: Option<&series::Occurrence>) -> Option<SystemTime> {
         if let Some(t) = self.settings().closes_at {
             return Some(t);
         }
@@ -844,13 +834,16 @@ pub struct Registration {
     pub code_of_conduct_acknowledged: Option<String>,
     /// When it joined the waitlist: the queue's order (VTI-EVT-033).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waitlisted_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub waitlisted_at: Option<SystemTime>,
     pub roster: Roster,
     pub event_sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 /// `EventCheckInMethod` (VTI-EVT-162 – 164).
@@ -881,7 +874,8 @@ impl CheckInMethod {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckIn {
-    pub at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub at: SystemTime,
     pub method: CheckInMethod,
     /// Door staff who checked them in by name (VTI-EVT-163), by entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -896,7 +890,8 @@ pub struct CheckIn {
 pub struct Ticket {
     /// The signed credential, exactly as issued.
     pub credential: Value,
-    pub valid_until: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub valid_until: SystemTime,
     /// Its slot in the community's revocation list.
     pub status_list_index: u32,
     #[serde(default)]
@@ -913,7 +908,8 @@ pub struct Report {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     #[serde(default)]
     pub closed: bool,
 }
@@ -1037,7 +1033,7 @@ pub async fn community_calendar(ks: &KeyspaceHandle) -> Result<Calendar, AppErro
         self_check_in: SelfCheckIn::None,
         counts_attendance: None,
         state: CalendarState::Active,
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
     };
     put_calendar(ks, &cal).await?;
     Ok(cal)
@@ -1282,11 +1278,7 @@ pub fn regs_for(regs: &[Registration], occurrence: Option<&str>) -> Vec<Registra
 /// [`promote`], applied to each occurrence on its own where the series is registered by
 /// occurrence (VTI-EVT-195), else to the event.
 #[must_use]
-pub fn promote_all(
-    ev: &EventRecord,
-    regs: &[Registration],
-    now: DateTime<Utc>,
-) -> Vec<Registration> {
+pub fn promote_all(ev: &EventRecord, regs: &[Registration], now: SystemTime) -> Vec<Registration> {
     if ev.registration_scope != Some(RegScope::Occurrence) {
         return promote(ev, regs, now);
     }
@@ -1337,7 +1329,7 @@ pub fn waitlist_position(regs: &[Registration], registration_id: &str) -> Option
 /// not (VTI-EVT-033). Joining a waitlist is consent to be moved. Returns the registrations
 /// changed; the caller stores them.
 #[must_use]
-pub fn promote(ev: &EventRecord, regs: &[Registration], now: DateTime<Utc>) -> Vec<Registration> {
+pub fn promote(ev: &EventRecord, regs: &[Registration], now: SystemTime) -> Vec<Registration> {
     let settings = ev.settings();
     let mut taken = places_taken(regs);
     let mut changed = Vec::new();
@@ -1371,7 +1363,7 @@ pub async fn on_departure(
 ) -> Result<usize, AppError> {
     let _guard = WRITE_LOCK.lock().await;
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut removed = 0;
     for mut reg in registrations_by(ks, entry_id).await? {
         let live = reg.status.is_live();
@@ -1411,13 +1403,13 @@ pub async fn on_departure(
 /// A store failure.
 pub async fn sweep_answers(state: &AppState, retention_days: u32) -> Result<usize, AppError> {
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut cleared = 0;
     for ev in events(ks).await? {
         let Ok((_, end)) = ev.interval() else {
             continue;
         };
-        if end + Duration::days(i64::from(retention_days)) > now {
+        if end + clock::days(i64::from(retention_days)) > now {
             continue;
         }
         let _guard = WRITE_LOCK.lock().await;
@@ -1456,11 +1448,11 @@ pub fn spawn_sweeper(state: AppState, mut shutdown: tokio::sync::watch::Receiver
                 _ = KICK.notified() => {}
             }
             // Invitations and their notifications: the one sender (VTI-EVT-102).
-            if let Err(e) = invitations::settle(&state, Utc::now()).await {
+            if let Err(e) = invitations::settle(&state, SystemTime::now()).await {
                 tracing::warn!(error = %e, "event invitations could not be settled; the next pass tries again");
             }
             // Scheduling polls: the one sender of `schedulingPoll` (VTI-EVT-274).
-            if let Err(e) = poll_notices::settle(&state, Utc::now()).await {
+            if let Err(e) = poll_notices::settle(&state, SystemTime::now()).await {
                 tracing::warn!(error = %e, "scheduling poll notifications could not be settled; the next pass tries again");
             }
             // Feedback forms: opened as their events end, and the one sender of
@@ -1478,10 +1470,10 @@ pub fn spawn_sweeper(state: AppState, mut shutdown: tokio::sync::watch::Receiver
             }
             // Tickets owed, and tickets no longer valid: the one issuer and revoker
             // (VTI-EVT-170, VTI-EVT-172).
-            if let Err(e) = tickets::sweep(&state, Utc::now()).await {
+            if let Err(e) = tickets::sweep(&state, SystemTime::now()).await {
                 tracing::warn!(error = %e, "event tickets could not be settled; the next pass tries again");
             }
-            if let Err(e) = door::sweep_challenges(&state.events_ks, Utc::now()).await {
+            if let Err(e) = door::sweep_challenges(&state.events_ks, SystemTime::now()).await {
                 tracing::warn!(error = %e, "expired door challenges could not be removed");
             }
             if last_hourly.is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3600)) {
@@ -1510,7 +1502,7 @@ pub fn spawn_sweeper(state: AppState, mut shutdown: tokio::sync::watch::Receiver
             if let Err(e) = hosts::sweep(&state).await {
                 tracing::warn!(error = %e, "event host review sweep failed; it runs again within the hour");
             }
-            if let Err(e) = renew_identities(&state, Utc::now()).await {
+            if let Err(e) = renew_identities(&state, SystemTime::now()).await {
                 tracing::warn!(error = %e, "event identities could not be renewed; the next pass tries again");
             }
         }
@@ -1522,7 +1514,7 @@ pub fn spawn_sweeper(state: AppState, mut shutdown: tokio::sync::watch::Receiver
 ///
 /// # Errors
 /// A store failure.
-pub async fn renew_identities(state: &AppState, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn renew_identities(state: &AppState, now: SystemTime) -> Result<usize, AppError> {
     let ks = &state.events_ks;
     let mut renewed = 0;
     for ev in events(ks).await? {
@@ -1607,7 +1599,7 @@ pub async fn uphold_reports(
     reason: Option<&str>,
 ) -> Result<Value, AppError> {
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     {
         let _guard = WRITE_LOCK.lock().await;
         let mut ev = get_event(ks, event_id)
@@ -1872,8 +1864,8 @@ pub fn audience_admits(audience: &Value, subject: &Subject, schema: &[FieldDef])
 
 // ─── what is answered ────────────────────────────────────────────────────
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// `Calendar` as the wire states it.
@@ -2037,7 +2029,7 @@ pub fn event_wire(ev: &EventRecord, host: bool, regs: &[Registration], hosts: &[
     // (VTI-EVT-195): each occurrence has its places on its own.
     let counted = match (ev.registration_scope, &ev.recurrence) {
         (Some(RegScope::Occurrence), Some(_)) => {
-            let now = Utc::now();
+            let now = SystemTime::now();
             let next = series::all(ev).ok().and_then(|all| {
                 all.into_iter()
                     .find(|o| !o.cancelled && o.end > now)
@@ -2242,12 +2234,12 @@ mod tests {
 
     #[test]
     fn durations_parse_as_jscalendar_states_them() {
-        assert_eq!(parse_duration("PT1H30M"), Some(Duration::minutes(90)));
-        assert_eq!(parse_duration("P1D"), Some(Duration::days(1)));
-        assert_eq!(parse_duration("P2W"), Some(Duration::weeks(2)));
+        assert_eq!(parse_duration("PT1H30M"), Some(clock::minutes(90)));
+        assert_eq!(parse_duration("P1D"), Some(clock::days(1)));
+        assert_eq!(parse_duration("P2W"), Some(7 * clock::days(2)));
         assert_eq!(
             parse_duration("P1DT2H"),
-            Some(Duration::days(1) + Duration::hours(2))
+            Some(clock::days(1) + clock::hours(2))
         );
         for bad in ["P", "PT", "1H", "PT1H1H", "PM1T", "P1M", "PT30M1H", "P1DT"] {
             assert_eq!(parse_duration(bad), None, "{bad}");
@@ -2311,7 +2303,7 @@ mod tests {
     }
 
     fn reg(id: &str, status: RegStatus, guests: u32, at: i64) -> Registration {
-        let t = DateTime::from_timestamp(1_800_000_000 + at, 0).unwrap();
+        let t = clock::from_unix_secs(1_800_000_000 + at).unwrap();
         Registration {
             registration_id: id.into(),
             event_id: "evt_x".into(),
@@ -2369,7 +2361,7 @@ mod tests {
     }
 
     fn event_with(registration: Value) -> EventRecord {
-        let t = Utc::now();
+        let t = SystemTime::now();
         EventRecord {
             event_id: "evt_x".into(),
             calendar_id: "cal_x".into(),
@@ -2426,7 +2418,7 @@ mod tests {
         ];
         assert_eq!(places_taken(&regs), 2);
         assert_eq!(waitlist_position(&regs, "d"), Some(2));
-        let moved = promote(&ev, &regs, Utc::now());
+        let moved = promote(&ev, &regs, SystemTime::now());
         // c (3 people) does not fit beside 2 going; d and e do, in order.
         let ids: Vec<&str> = moved.iter().map(|r| r.registration_id.as_str()).collect();
         assert_eq!(ids, ["d", "e"]);

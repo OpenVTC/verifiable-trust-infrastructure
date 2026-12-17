@@ -9,9 +9,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use vtc_service::acl::{
     AdminAuthority, AdminRole, Capability, CapabilityGrant, CapabilityScope, ResourceQualifier,
@@ -129,8 +130,8 @@ fn tt_error_code(doc: &Value) -> &str {
         .unwrap_or_default()
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 // ─── the ballot box ──────────────────────────────────────────────────────
@@ -177,34 +178,17 @@ impl BallotBoxChannel for InProcessBox {
             });
         }
         let signer = payload["community"].as_str().unwrap_or_default();
-        let now = Utc::now() + Duration::seconds(self.ahead.load(Ordering::SeqCst));
+        let now = clock::add_secs(SystemTime::now(), self.ahead.load(Ordering::SeqCst));
         let mut bb = self.bb.lock().unwrap();
         let out = match slug {
-            "voting/election/register" => bb.register_at(
-                ElectionVersion::V0_4,
-                signer,
-                payload,
-                std::time::SystemTime::from(now),
-            ),
-            "voting/election/close" => bb.close(signer, payload, std::time::SystemTime::from(now)),
-            "voting/election/cancel" => {
-                bb.cancel(signer, payload, std::time::SystemTime::from(now))
+            "voting/election/register" => {
+                bb.register_at(ElectionVersion::V0_4, signer, payload, now)
             }
-            "voting/board/head" => bb.board_head(
-                Caller::Did(signer),
-                payload,
-                std::time::SystemTime::from(now),
-            ),
-            "voting/board/read" => bb.board_read(
-                Caller::Did(signer),
-                payload,
-                std::time::SystemTime::from(now),
-            ),
-            "voting/result/show" => bb.result(
-                Caller::Did(signer),
-                payload,
-                std::time::SystemTime::from(now),
-            ),
+            "voting/election/close" => bb.close(signer, payload, now),
+            "voting/election/cancel" => bb.cancel(signer, payload, now),
+            "voting/board/head" => bb.board_head(Caller::Did(signer), payload, now),
+            "voting/board/read" => bb.board_read(Caller::Did(signer), payload, now),
+            "voting/result/show" => bb.result(Caller::Did(signer), payload, now),
             other => panic!("the community sent {other}"),
         };
         Ok(match out {
@@ -297,18 +281,18 @@ fn template() -> Value {
 
 /// A board taking proposals now, with voting open from half an hour ago for two hours.
 fn board_body() -> Value {
-    let now = Utc::now();
+    let now = SystemTime::now();
     json!({
         "title": "Trust Week Unconference",
         "audience": { "kind": "members" },
-        "proposals": { "opensAt": stamp(now - Duration::hours(1)), "closesAt": stamp(now + Duration::hours(1)) },
-        "voting": { "opensAt": stamp(now - Duration::minutes(30)), "closesAt": stamp(now + Duration::hours(2)) },
+        "proposals": { "opensAt": stamp(now - clock::hours(1)), "closesAt": stamp(now + clock::hours(1)) },
+        "voting": { "opensAt": stamp(now - clock::minutes(30)), "closesAt": stamp(now + clock::hours(2)) },
         "topics": ["Identity", "Governance"],
         "formats": ["Talk", "Discussion"],
         "selectionRule": "The sessions the most members would attend.",
         "timetable": [
-            { "slotId": "a-0900", "label": "Room A", "startsAt": stamp(now + Duration::days(1)), "endsAt": stamp(now + Duration::days(1) + Duration::hours(1)) },
-            { "slotId": "b-0900", "label": "Room B", "startsAt": stamp(now + Duration::days(1)), "endsAt": stamp(now + Duration::days(1) + Duration::hours(1)) }
+            { "slotId": "a-0900", "label": "Room A", "startsAt": stamp(now + clock::days(1)), "endsAt": stamp(now + clock::days(1) + clock::hours(1)) },
+            { "slotId": "b-0900", "label": "Room B", "startsAt": stamp(now + clock::days(1)), "endsAt": stamp(now + clock::days(1) + clock::hours(1)) }
         ],
         "template": template()
     })
@@ -423,12 +407,12 @@ async fn vti_brd_004_update_refuses_what_its_specification_declares() {
     assert_eq!(tt_error_code(&doc), UPDATE_ERR_NOT_FOUND, "{doc}");
 
     // Voting has opened: its window and the audience are fixed.
-    let now = Utc::now();
+    let now = SystemTime::now();
     let (_, doc) = call(
         &tv,
         &chair,
         &uri("update"),
-        up(json!({ "voting": { "opensAt": stamp(now - Duration::minutes(30)), "closesAt": stamp(now + Duration::hours(5)) } })),
+        up(json!({ "voting": { "opensAt": stamp(now - clock::minutes(30)), "closesAt": stamp(now + clock::hours(5)) } })),
     )
     .await;
     assert_eq!(
@@ -441,7 +425,7 @@ async fn vti_brd_004_update_refuses_what_its_specification_declares() {
         &tv,
         &chair,
         &uri("update"),
-        up(json!({ "proposals": { "opensAt": stamp(now - Duration::hours(1)), "closesAt": stamp(now + Duration::hours(9)) } })),
+        up(json!({ "proposals": { "opensAt": stamp(now - clock::hours(1)), "closesAt": stamp(now + clock::hours(9)) } })),
     )
     .await;
     assert_eq!(tt_error_code(&doc), UPDATE_ERR_SCHEDULE_INVALID, "{doc}");
@@ -574,10 +558,10 @@ async fn vti_brd_010_propose_refuses_what_its_specification_declares() {
     body["maxIdeasPerMember"] = json!(1);
     let board = create_board(&tv, &chair, body).await;
     let later = {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let mut b = board_body();
-        b["proposals"] = json!({ "opensAt": stamp(now + Duration::hours(1)), "closesAt": stamp(now + Duration::hours(2)) });
-        b["voting"] = json!({ "opensAt": stamp(now + Duration::hours(1)), "closesAt": stamp(now + Duration::hours(3)) });
+        b["proposals"] = json!({ "opensAt": stamp(now + clock::hours(1)), "closesAt": stamp(now + clock::hours(2)) });
+        b["voting"] = json!({ "opensAt": stamp(now + clock::hours(1)), "closesAt": stamp(now + clock::hours(3)) });
         create_board(&tv, &chair, b).await
     };
     let idea = |board: &str, topic: &str, format: &str| json!({ "boardId": board, "title": "A session", "description": "What it covers.", "topic": topic, "format": format });
@@ -869,10 +853,10 @@ async fn vti_brd_031_accepting_an_idea_opens_its_election() {
     }
 
     // A board whose voting has closed opens no election.
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut past = board_body();
-    past["proposals"] = json!({ "opensAt": stamp(now - Duration::hours(3)), "closesAt": stamp(now - Duration::hours(2)) });
-    past["voting"] = json!({ "opensAt": stamp(now - Duration::hours(2)), "closesAt": stamp(now - Duration::hours(1)) });
+    past["proposals"] = json!({ "opensAt": stamp(now - clock::hours(3)), "closesAt": stamp(now - clock::hours(2)) });
+    past["voting"] = json!({ "opensAt": stamp(now - clock::hours(2)), "closesAt": stamp(now - clock::hours(1)) });
     let closed = create_board(&tv, &chair, past).await;
     let late = vtc_service::boards::Idea {
         idea_id: vtc_service::boards::new_idea_id(),
@@ -883,7 +867,7 @@ async fn vti_brd_031_accepting_an_idea_opens_its_election() {
         format: None,
         topic: None,
         proposer: "dir_AAAAAAAAAAAAAAAAAAAAAA".into(),
-        proposed_at: now - Duration::hours(2),
+        proposed_at: now - clock::hours(2),
         election_id: None,
         accepted_at: None,
         refusal: None,
@@ -1437,7 +1421,7 @@ async fn election_state(tv: &TestVtc, election_id: &str) -> String {
     vtc_service::elections::store::get(tv.state.elections.ks(), election_id)
         .await
         .unwrap()
-        .map_or_else(|| "gone".into(), |r| r.state(Utc::now()).to_string())
+        .map_or_else(|| "gone".into(), |r| r.state(SystemTime::now()).to_string())
 }
 
 /// Wait for the background ask after a close to land, as the sweeper would otherwise.
@@ -1458,7 +1442,7 @@ async fn settled(tv: &TestVtc, election_id: &str) -> String {
 async fn final_head_kept(tv: &TestVtc, election_id: &str) {
     let ks = tv.state.elections.ks();
     for _ in 0..50 {
-        vtc_service::elections::sweeper::pass(&tv.state, Utc::now())
+        vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now())
             .await
             .unwrap();
         let rec = vtc_service::elections::store::get(ks, election_id)
@@ -1477,7 +1461,7 @@ async fn final_head_kept(tv: &TestVtc, election_id: &str) {
     panic!(
         "the final head of {election_id} was never kept: state {}, standing {:?}, \
          final_checkpoint {}, checkpoints {}, pending_end {:?}",
-        rec.state(Utc::now()),
+        rec.state(SystemTime::now()),
         rec.standing,
         rec.final_checkpoint,
         rec.checkpoints.len(),
@@ -1541,8 +1525,8 @@ async fn vti_brd_006_closing_a_board_ends_its_voting() {
 
     // Voting not yet open: the election is cancelled, and its idea not selected.
     let mut body = board_body();
-    let now = Utc::now();
-    body["voting"] = json!({ "opensAt": stamp(now + Duration::minutes(50)), "closesAt": stamp(now + Duration::hours(3)) });
+    let now = SystemTime::now();
+    body["voting"] = json!({ "opensAt": stamp(now + clock::minutes(50)), "closesAt": stamp(now + clock::hours(3)) });
     let later = create_board(&tv, &chair, body).await;
     let idea = propose(&tv, &alice, &later, "Not voting yet").await;
     let e = accepted(&tv, &chair, &idea).await;
@@ -1602,7 +1586,7 @@ async fn vti_brd_006_an_unanswered_close_is_retried_by_the_sweeper() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(rec.state(Utc::now()), "voting");
+    assert_eq!(rec.state(SystemTime::now()), "voting");
     let pending = rec
         .pending_end
         .expect("recorded before the ballot box was asked");
@@ -1610,7 +1594,7 @@ async fn vti_brd_006_an_unanswered_close_is_retried_by_the_sweeper() {
 
     bx.silent.store(false, Ordering::SeqCst);
     // Past its backoff.
-    vtc_service::elections::sweeper::pass(&tv.state, Utc::now() + Duration::hours(1))
+    vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now() + clock::hours(1))
         .await
         .unwrap();
     assert_eq!(election_state(&tv, &e).await, "closed");
@@ -1678,7 +1662,7 @@ async fn vti_brd_007_deleting_a_closed_board_keeps_only_tombstones() {
     assert_eq!(tt_error_code(&doc), DELETE_ERR_ELECTIONS_RUNNING, "{doc}");
 
     // Its election ends.
-    vtc_service::elections::ops::cancel(&tv.state, &e, "ended for the test", Utc::now())
+    vtc_service::elections::ops::cancel(&tv.state, &e, "ended for the test", SystemTime::now())
         .await
         .unwrap();
 
@@ -1697,17 +1681,9 @@ async fn vti_brd_007_deleting_a_closed_board_keeps_only_tombstones() {
     assert_eq!(out["notesRemoved"], 1, "{doc}");
     assert_eq!(out["electionsRemoved"], 1, "{doc}");
     assert_eq!(out["tombstones"]["kept"], 1, "{doc}");
-    let remove_at: DateTime<Utc> = out["tombstones"]["removeAt"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert!(
-        (remove_at - Utc::now() - Duration::days(365))
-            .num_minutes()
-            .abs()
-            < 5
-    );
+    let remove_at =
+        affinidi_time::parse_rfc3339(out["tombstones"]["removeAt"].as_str().unwrap()).unwrap();
+    assert!(clock::abs_diff(remove_at, SystemTime::now() + clock::days(365)) < clock::minutes(5));
 
     let (_, doc) = call(
         &tv,
@@ -1741,7 +1717,7 @@ async fn vti_brd_007_deleting_a_closed_board_keeps_only_tombstones() {
     );
 
     // Once its retention has passed, the sweeper removes it.
-    vtc_service::elections::sweeper::pass(&tv.state, Utc::now() + Duration::days(366))
+    vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now() + clock::days(366))
         .await
         .unwrap();
     assert!(
@@ -1908,7 +1884,7 @@ async fn vti_brd_009_a_tombstone_is_read_by_members_until_it_is_removed() {
     assert_eq!(tt_error_code(&doc), TOMBSTONE_ERR_ELECTION_UNKNOWN, "{doc}");
 
     // Gone once its retention has passed.
-    vtc_service::elections::sweeper::pass(&tv.state, Utc::now() + Duration::days(366))
+    vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now() + clock::days(366))
         .await
         .unwrap();
     let (_, doc) = call(&tv, &alice, &read, json!({ "electionId": e })).await;
@@ -2159,7 +2135,8 @@ async fn vti_brd_090_a_member_appointed_facilitator_runs_the_board_until_removed
         .await
         .unwrap()
         .unwrap();
-    entry.resource_grants[0].review.as_mut().unwrap().deadline = Utc::now() - Duration::seconds(1);
+    entry.resource_grants[0].review.as_mut().unwrap().deadline =
+        SystemTime::now() - clock::seconds(1);
     store_acl_entry(&tv.state.acl_ks, &entry).await.unwrap();
     assert_eq!(
         vtc_service::boards::facilitators::sweep(&tv.state)

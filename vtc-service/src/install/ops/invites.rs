@@ -23,10 +23,11 @@
 //! - `revoke` removes an invite by deleting its install-token row, and with it
 //!   the provisional entry an unclaimed wallet invitation wrote.
 
+use crate::clock;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::Serialize;
 use tracing::info;
 use uuid::Uuid;
@@ -66,7 +67,9 @@ pub struct CreateInviteResponse {
     /// and code through separate channels.
     pub claim_code: String,
     /// Wall-clock expiry for the token.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub expires_at: SystemTime,
     /// `true` when the call also wrote the ACL entry; `false` when a wallet
     /// invitation's DID was already an admin (idempotent), and always for a
     /// passkey invitation, whose entry is written when it is claimed.
@@ -90,11 +93,15 @@ pub struct InviteSummary {
     /// `Issued` token expiry. `None` for `Consumed` rows (the
     /// state machine clears the timing data on transition).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub expires_at: Option<SystemTime>,
     /// `Consumed` rows record the wall-clock at which the
     /// ceremony succeeded.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub consumed_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub consumed_at: Option<SystemTime>,
 }
 
 /// `vtc/_shared/0.2/invite#InviteKind`: whether an invitation names the DID
@@ -296,7 +303,7 @@ pub(crate) async fn commit_invite(
             .await
             .map_err(|e| AppError::Internal(format!("claim-secret hash task failed: {e}")))??
     };
-    let expires_at = Utc::now() + ChronoDuration::seconds(ttl_seconds as i64);
+    let expires_at = SystemTime::now() + clock::seconds(ttl_seconds as i64);
 
     let (minted, kind, acl_entry_created) = match req.did.as_ref().map(|d| d.as_str()) {
         None => {
@@ -441,7 +448,7 @@ pub(crate) async fn commit_invite(
 
 /// `vtc/admin/invites/list/0.2`.
 pub(crate) async fn list_invites(state: &AppState) -> Result<ListInvitesResponse, AppError> {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut invites: Vec<InviteSummary> = state
         .install_store
         .list_tokens()
@@ -550,7 +557,7 @@ pub(crate) async fn write_provisional_entry(
     state: &AppState,
     jti: &Uuid,
     entry: VtcAclEntry,
-    invite_expires: DateTime<Utc>,
+    invite_expires: SystemTime,
     floor: Option<u64>,
     replacing: Option<Vec<u8>>,
 ) -> Result<(), AppError> {
@@ -672,7 +679,7 @@ pub(crate) async fn withdraw_invite_grant(
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn summarise(jti: Uuid, state: InstallTokenState, now: DateTime<Utc>) -> InviteSummary {
+fn summarise(jti: Uuid, state: InstallTokenState, now: SystemTime) -> InviteSummary {
     match state {
         InstallTokenState::Issued {
             exp,

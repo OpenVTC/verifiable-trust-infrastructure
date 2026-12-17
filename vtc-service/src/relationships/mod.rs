@@ -61,9 +61,9 @@ pub(crate) mod ops;
 pub mod rate_limit;
 pub mod storage;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 use uuid::Uuid;
 
 pub use crate::credentials::lifecycle::{self, InForce, LifecycleEventKind, LifecycleLog};
@@ -110,7 +110,9 @@ pub struct Relationship {
     /// reproduce, so two conforming services could digest the same credential
     /// differently and neither be wrong.
     pub vrc_digest_multibase: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: SystemTime,
     /// The persona (VPC) this edge's issuer has asserted on it,
     /// if any. Absent on every edge published before #1067 and
     /// on every edge whose issuer has not asserted a persona —
@@ -177,14 +179,12 @@ impl Relationship {
     /// `validUntil` is not a timestamp is genuinely reachable here, and
     /// treating it as "no bound stated" is the failure mode that makes the
     /// whole check ornamental.
-    pub fn in_force_at(&self, now: DateTime<Utc>) -> InForce {
+    pub fn in_force_at(&self, now: SystemTime) -> InForce {
         match crate::credentials::ingress::validity_window(
             &self.vrc_jsonld,
             "RelationshipCredential",
         ) {
-            Ok(window) => {
-                lifecycle::resolve(&window, &self.lifecycle, std::time::SystemTime::from(now))
-            }
+            Ok(window) => lifecycle::resolve(&window, &self.lifecycle, now),
             Err(e) => InForce::Indeterminate {
                 reason: e.to_string(),
             },
@@ -216,5 +216,7 @@ pub struct PersonaAnnotation {
     /// proof, so a consumer of the row can re-verify the
     /// assertion rather than taking the VTC's word for it.
     pub vpc_jsonld: JsonValue,
-    pub attached_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub attached_at: SystemTime,
 }

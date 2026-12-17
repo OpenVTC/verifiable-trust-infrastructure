@@ -9,10 +9,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration as StdDuration;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 use vtc_service::acl::VtcRole;
@@ -106,13 +107,13 @@ fn tt_error_code(doc: &Value) -> &str {
         .unwrap_or_default()
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// A `when` starting `days` from now, an hour long, in UTC.
 fn when_in(days: i64) -> Value {
-    let start = (Utc::now() + Duration::days(days)).format("%Y-%m-%dT%H:%M:%S");
+    let start = clock::local_secs(clock::shift_days(SystemTime::now(), days));
     json!({ "start": start.to_string(), "timeZone": "Etc/UTC", "duration": "PT1H" })
 }
 
@@ -161,7 +162,7 @@ fn reply(type_uri: &str, payload: Value) -> TrustTask<Value> {
         "threadId": "urn:uuid:00000000-0000-4000-8000-000000000001",
         "issuer": "did:example:community-vta",
         "recipient": TEST_VTC_DID,
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": clock::rfc3339_offset(SystemTime::now()),
         "payload": payload,
     }))
     .unwrap()
@@ -203,7 +204,7 @@ impl VtaChannel for FakeVta {
                     "signingKeyId": format!("{did}#key-1"),
                     "kaKeyId": format!("{did}#key-2"),
                     "preRotationKeyCount": 0,
-                    "createdAt": Utc::now().to_rfc3339(),
+                    "createdAt": clock::rfc3339_offset(SystemTime::now()),
                     "serverId": payload["serverId"],
                 })
             }
@@ -214,7 +215,7 @@ impl VtaChannel for FakeVta {
                     "cryptosuite": "eddsa-jcs-2022",
                     "verificationMethod": payload["keyId"],
                     "proofPurpose": "assertionMethod",
-                    "created": Utc::now().to_rfc3339(),
+                    "created": clock::rfc3339_offset(SystemTime::now()),
                     "proofValue": "z3a4b5c6d7e8f9",
                 });
                 json!({
@@ -296,7 +297,7 @@ async fn member(tv: &TestVtc) -> Party {
 /// A static group `GROUP` with `who` as its member.
 async fn group_with(tv: &TestVtc, who: &[&Party]) {
     let ks = tv.state.directory.ks();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let g: vtc_service::groups::Group = serde_json::from_value(json!({
         "groupId": GROUP,
         "groupDid": Party::new().did,
@@ -306,8 +307,8 @@ async fn group_with(tv: &TestVtc, who: &[&Party]) {
         "visibility": "members",
         "showMembers": "members",
         "issuesCredentials": false,
-        "createdAt": now,
-        "updatedAt": now,
+        "createdAt": vtc_service::clock::rfc3339(now),
+        "updatedAt": vtc_service::clock::rfc3339(now),
     }))
     .unwrap();
     vtc_service::groups::put(ks, &g).await.unwrap();
@@ -371,7 +372,7 @@ async fn going(tv: &TestVtc, who: &Party, id: &str) -> String {
 async fn start_ago(tv: &TestVtc, id: &str, minutes_ago: i64) {
     let ks = &tv.state.events_ks;
     let mut ev = ce::get_event(ks, id).await.unwrap().unwrap();
-    let start = (Utc::now() - Duration::minutes(minutes_ago)).format("%Y-%m-%dT%H:%M:%S");
+    let start = clock::local_secs(SystemTime::now() - clock::minutes(minutes_ago));
     ev.when = serde_json::from_value(
         json!({ "start": start.to_string(), "timeZone": "Etc/UTC", "duration": "PT1H" }),
     )
@@ -624,10 +625,13 @@ async fn vti_evt_162_check_in_over_a_challenge_and_by_staff() {
     )
     .await;
     assert_eq!(tt_error_code(&doc), CHECKIN_ERR_CHALLENGE_INVALID, "{doc}");
-    let (stale, _) =
-        ce::door::issue_challenge(&tv.state.events_ks, &id, Utc::now() - Duration::minutes(10))
-            .await
-            .unwrap();
+    let (stale, _) = ce::door::issue_challenge(
+        &tv.state.events_ks,
+        &id,
+        SystemTime::now() - clock::minutes(10),
+    )
+    .await
+    .unwrap();
     let (_, doc) = call(
         &tv,
         &alice,
@@ -872,7 +876,9 @@ async fn vti_evt_171_tickets_are_issued_and_revoked() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{doc}");
-    ce::tickets::sweep(&tv.state, Utc::now()).await.unwrap();
+    ce::tickets::sweep(&tv.state, SystemTime::now())
+        .await
+        .unwrap();
     let entry = entry_of(&tv, &alice).await;
     let reg = ce::get_registration(&tv.state.events_ks, &id, &entry)
         .await
@@ -987,7 +993,7 @@ async fn vti_evt_151_guests_register_and_withdraw() {
         &chair,
         &uri("invitations/links/create"),
         json!({ "eventId": open, "maxRedemptions": 1, "forGuests": true,
-                "expiresAt": stamp(Utc::now() + Duration::days(2)) }),
+                "expiresAt": stamp(SystemTime::now() + clock::days(2)) }),
     )
     .await;
     assert_eq!(
@@ -1006,7 +1012,7 @@ async fn vti_evt_151_guests_register_and_withdraw() {
         &chair,
         &uri("invitations/links/create"),
         json!({ "eventId": invited, "maxRedemptions": 1, "forGuests": true,
-                "expiresAt": stamp(Utc::now() + Duration::days(2)) }),
+                "expiresAt": stamp(SystemTime::now() + clock::days(2)) }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{doc}");
@@ -1073,7 +1079,7 @@ async fn vti_evt_152_guest_registration_follows_the_rules() {
     let doc = register(json!({ "eventId": closed, "status": "going" })).await;
     assert_eq!(tt_error_code(&doc), GUEST_ERR_NOT_OPEN, "{doc}");
 
-    let later = stamp(Utc::now() + Duration::days(1));
+    let later = stamp(SystemTime::now() + clock::days(1));
     let not_yet = published(
         &tv,
         &chair,

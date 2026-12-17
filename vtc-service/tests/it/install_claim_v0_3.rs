@@ -12,9 +12,10 @@
 //! item 7).
 
 use std::sync::Arc;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use axum::http::StatusCode;
-use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::{Value, json};
 use vti_rooms_dtg::test_support::Party;
 
@@ -87,7 +88,7 @@ async fn token_for(fix: &Fixture, admin_did: &str) -> (String, String) {
             &minted.jti,
             minted.cnonce_bytes,
             *minted.ephemeral_signing_key,
-            Utc::now() + ChronoDuration::seconds(600),
+            SystemTime::now() + clock::seconds(600),
             Some(hash),
             Some(admin_did.into()),
         )
@@ -477,7 +478,7 @@ async fn claim_finish_v0_3_refuses_a_founder_did_that_does_not_resolve() {
         "type": FINISH,
         "issuer": founder,
         "recipient": fix.audience,
-        "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": clock::secs(SystemTime::now()),
         "payload": {
             "claimId": opened["claimId"],
             "approverDid": Party::new().did,
@@ -487,7 +488,7 @@ async fn claim_finish_v0_3_refuses_a_founder_did_that_does_not_resolve() {
             "type": "DataIntegrityProof",
             "cryptosuite": "eddsa-jcs-2022",
             "verificationMethod": format!("{founder}#key-1"),
-            "created": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "created": clock::secs(SystemTime::now()),
             "proofPurpose": "authentication",
             "proofValue": "z3kg",
         },
@@ -523,7 +524,7 @@ async fn wallet_invitation(fix: &Fixture, admin_did: &str, ttl: i64) -> (String,
     let minted = mint_install_token(&fix.signer, &fix.audience, admin_did, 600).unwrap();
     let code = vtc_service::install::claim_secret::generate();
     let hash = vtc_service::install::claim_secret::hash(&code).unwrap();
-    let exp = Utc::now() + ChronoDuration::seconds(ttl);
+    let exp = SystemTime::now() + clock::seconds(ttl);
     let mut entry = vtc_service::acl::VtcAclEntry::new(
         admin_did.to_string(),
         VtcRole::Admin,

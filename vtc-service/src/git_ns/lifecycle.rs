@@ -141,8 +141,8 @@ pub async fn sweep_departures(state: &AppState) -> Result<bool, AppError> {
                 (None, true) => {
                     row.review = Some(crate::acl::resource_grant::GrantReview {
                         granter: row.granted_by.clone(),
-                        raised_at: chrono::DateTime::<chrono::Utc>::from(t),
-                        deadline: chrono::DateTime::<chrono::Utc>::from(deadline),
+                        raised_at: t,
+                        deadline,
                     });
                     touched = true;
                     raised
@@ -155,7 +155,7 @@ pub async fn sweep_departures(state: &AppState) -> Result<bool, AppError> {
                             scope: scope.clone(),
                         });
                 }
-                (Some(r), true) if SystemTime::from(r.deadline) <= t => {
+                (Some(r), true) if r.deadline <= t => {
                     gone.push((row.clone(), "granterDeparted"));
                     continue;
                 }

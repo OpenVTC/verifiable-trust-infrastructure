@@ -452,7 +452,7 @@ mod tests {
             .unwrap();
         let member = Member {
             did: APPLICANT.into(),
-            joined_at: chrono::Utc::now(),
+            joined_at: std::time::SystemTime::now(),
             status_list_index: None,
             publish_consent: false,
             departure_preference: crate::members::Disposition::Historical,
@@ -470,7 +470,7 @@ mod tests {
             member_vmc: None,
             member_vmc_id: None,
             member_vmc_bound: false,
-            member_vmc_received_at: acknowledged.then(chrono::Utc::now),
+            member_vmc_received_at: acknowledged.then(std::time::SystemTime::now),
         };
         crate::members::storage::store_member(&state.members_ks, &member)
             .await

@@ -7,6 +7,7 @@
 //! `vti-e2e-tests`.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_tdk::secrets_resolver::secrets::Secret;
@@ -208,7 +209,7 @@ const TRUST_TASKS_URI: &str = "/v1/trust-tasks";
 /// measured against is refused as `expired`, whatever the test is about.
 /// `now` is also what every real producer stamps.
 fn issued_now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    vtc_service::clock::secs(SystemTime::now())
 }
 
 /// Sign a Trust Task **document** (`type` = `typ`, `payload` = `payload`) with
@@ -590,13 +591,13 @@ async fn rest_submit_rejects_an_expired_document() {
     let fix = build_fixture().await;
     let vp = json!({});
     let (_did, mut doc) = submit_doc(&vp).await;
-    let now = chrono::Utc::now();
-    doc["issuedAt"] = json!(
-        (now - chrono::TimeDelta::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    );
-    doc["expiresAt"] = json!(
-        (now - chrono::TimeDelta::minutes(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    );
+    let now = SystemTime::now();
+    doc["issuedAt"] = json!(vtc_service::clock::secs(
+        now - vtc_service::clock::minutes(5)
+    ));
+    doc["expiresAt"] = json!(vtc_service::clock::secs(
+        now - vtc_service::clock::minutes(1)
+    ));
 
     let (status, body) = post_tt(&fix.router, doc).await;
     assert_eq!(
@@ -1771,7 +1772,7 @@ async fn admin_query_send_prepares_a_dcql_query_and_issues_a_challenge() {
         description: Some("present a MembershipCredential to join".into()),
         vetting: None,
         hidden_vetting: None,
-        created_at: chrono::Utc::now(),
+        created_at: SystemTime::now(),
         created_by_did: ADMIN_DID.into(),
     };
     store_accepts(&fix.state.schemas_ks, &criterion)
@@ -2087,7 +2088,7 @@ async fn store_join_criterion(fix: &Fixture) {
         description: Some("present a MembershipCredential to join".into()),
         vetting: None,
         hidden_vetting: None,
-        created_at: chrono::Utc::now(),
+        created_at: SystemTime::now(),
         created_by_did: ADMIN_DID.into(),
     };
     store_accepts(&fix.state.schemas_ks, &criterion)
@@ -2179,7 +2180,7 @@ async fn the_manifest_advertises_vetting_requirements_and_their_digest() {
             }))
             .unwrap(),
         ),
-        created_at: chrono::Utc::now(),
+        created_at: SystemTime::now(),
         created_by_did: ADMIN_DID.into(),
     };
     store_accepts(&fix.state.schemas_ks, &criterion)
@@ -2264,7 +2265,7 @@ async fn grants_of(fix: &Fixture, did: &str) -> Vec<vtc_service::endorsements::E
 /// A community member, admitted a month ago. Holding no vetter grant.
 async fn seed_member(fix: &Fixture, did: &str) {
     let mut member = vtc_service::members::Member::fresh(did);
-    member.joined_at = chrono::Utc::now() - chrono::Duration::days(30);
+    member.joined_at = SystemTime::now() - vtc_service::clock::days(30);
     vtc_service::members::storage::store_member(&fix.members_ks, &member)
         .await
         .expect("store member");
@@ -2325,7 +2326,7 @@ async fn store_vetting_criterion_with(fix: &Fixture, hidden_vetting: Option<Valu
                 }))
                 .unwrap(),
             ),
-            created_at: chrono::Utc::now(),
+            created_at: SystemTime::now(),
             created_by_did: ADMIN_DID.into(),
         },
     )
@@ -2336,7 +2337,7 @@ async fn store_vetting_criterion_with(fix: &Fixture, hidden_vetting: Option<Valu
 /// A Vetting Statement signed by `vetter` about `applicant`, valid from now —
 /// after any grant the test made first.
 async fn vetting_statement(vetter: &Secret, applicant: &str, n: u8) -> Value {
-    vetting_statement_from(vetter, applicant, n, chrono::Utc::now()).await
+    vetting_statement_from(vetter, applicant, n, SystemTime::now()).await
 }
 
 /// As [`vetting_statement`], valid from `valid_from`.
@@ -2344,7 +2345,7 @@ async fn vetting_statement_from(
     vetter: &Secret,
     applicant: &str,
     n: u8,
-    valid_from: chrono::DateTime<chrono::Utc>,
+    valid_from: SystemTime,
 ) -> Value {
     use vta_sdk::protocols::vetting::{VettedObjectValue, VettingMethod, VettingRelationship};
     use vta_sdk::vetting::statement::{IssuerScope, StatementDraft, sign_statement};
@@ -2369,15 +2370,15 @@ async fn vetting_statement_from(
                 declared_relationship: Some(VettingRelationship::None),
                 attestation_text_digest: None,
             },
-            valid_from: std::time::SystemTime::from(now),
-            valid_until: std::time::SystemTime::from(now + chrono::Duration::days(90)),
+            valid_from: now,
+            valid_until: (now + vtc_service::clock::days(90)),
             session: json!({
                 "id": session_id,
                 "type": "https://trusttasks.org/spec/vetting/session/0.1",
                 "threadId": session_id,
                 "issuer": issuer,
                 "recipient": applicant,
-                "issuedAt": now.to_rfc3339(),
+                "issuedAt": vtc_service::clock::rfc3339_offset(now),
                 "payload": { "method": "video" }
             }),
         },
@@ -2664,7 +2665,7 @@ async fn a_grant_made_after_a_statement_was_signed_does_not_count_it() {
         &dave_key,
         &applicant,
         2,
-        chrono::Utc::now() - chrono::Duration::hours(1),
+        SystemTime::now() - vtc_service::clock::hours(1),
     )
     .await;
     let (status, body) = grant_vetter(&fix, &dave).await;
@@ -2804,9 +2805,11 @@ async fn the_vetter_role_credential_is_revocable_and_verifies_for_an_applicant()
         json!({ "scope": community, "actions": ["role:vetter"], "maxAttenuation": 0 })
     );
     assert_eq!(
-        chrono::DateTime::<chrono::Utc>::from(grant.response.valid_until.system_time())
-            - chrono::DateTime::<chrono::Utc>::from(grant.response.valid_from.system_time()),
-        chrono::Duration::days(30)
+        vtc_service::clock::since(
+            grant.response.valid_until.system_time(),
+            grant.response.valid_from.system_time()
+        ),
+        vtc_service::clock::days(30)
     );
 
     // The vetter answers an applicant's `vetting/request`: `nonce` is that
@@ -2824,7 +2827,7 @@ async fn the_vetter_role_credential_is_revocable_and_verifies_for_an_applicant()
             role: "vetter",
             challenge: request_id,
             domain: &join_did,
-            now: std::time::SystemTime::from(chrono::Utc::now()),
+            now: SystemTime::now(),
         },
         &TrustTaskVmResolver::did_key_only(),
     )
@@ -2860,7 +2863,6 @@ async fn naming_a_vetter_twice_returns_the_same_grant() {
 /// the member joined sorted before the membership and never read as live.
 #[tokio::test]
 async fn a_vetter_named_in_the_second_they_joined_is_not_granted_twice() {
-    use chrono::{SubsecRound, Timelike};
     let fix = build_fixture().await;
     let (carol, _) = did_key_secret([0x11; 32]);
     seed_member(&fix, &carol).await;
@@ -2870,10 +2872,8 @@ async fn a_vetter_named_in_the_second_they_joined_is_not_granted_twice() {
         .await
         .unwrap()
         .expect("seeded member");
-    member.joined_at = chrono::Utc::now()
-        .trunc_subsecs(0)
-        .with_nanosecond(999_999_999)
-        .unwrap();
+    member.joined_at = vtc_service::clock::whole_seconds(SystemTime::now())
+        + std::time::Duration::from_nanos(999_999_999);
     vtc_service::members::storage::store_member(&fix.members_ks, &member)
         .await
         .unwrap();
@@ -2927,9 +2927,7 @@ async fn admin_document(fix: &Fixture, typ: &str, payload: Value) -> (StatusCode
 }
 
 fn day(offset: i64) -> String {
-    (chrono::Utc::now() + chrono::Duration::days(offset))
-        .format("%Y-%m-%d")
-        .to_string()
+    vtc_service::clock::date(vtc_service::clock::shift_days(SystemTime::now(), offset))
 }
 
 /// A profile with one event already over and one to come.
@@ -3321,7 +3319,7 @@ async fn activate_vetter_policy(fix: &Fixture, source: &str) {
     use sha2::{Digest, Sha256};
     use vtc_service::policy::{Policy, PolicyPurpose, set_active_policy_id, store_policy};
     let id = Uuid::new_v4();
-    let now = chrono::Utc::now();
+    let now = SystemTime::now();
     store_policy(
         &fix.state.policies_ks,
         &Policy {
@@ -3557,7 +3555,7 @@ async fn post_status_signed_by(fix: &Fixture, seed: &[u8; 32], id: Uuid) -> (Sta
 fn manifest_doc() -> Value {
     json!({
         "type": MANIFEST_TASK,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vtc_service::clock::secs(SystemTime::now()),
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "recipient": vtc_service::test_support::TEST_VTC_DID,
         "expiresAt": "2099-01-01T00:00:00Z",

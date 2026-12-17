@@ -96,7 +96,7 @@ pub fn member_state(role: String, member: Option<&Member>) -> MemberState {
             .unwrap_or("active")
             .to_string(),
         joined_at: member
-            .map(|m| std::time::SystemTime::from(m.joined_at))
+            .map(|m| m.joined_at)
             .unwrap_or_else(vti_rooms::clock::now),
         personhood: None,
     }

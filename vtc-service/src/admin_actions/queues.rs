@@ -50,6 +50,7 @@
 //! lost (R2.1). Deciders who gain the capability later are given a slot by the
 //! sweeper ([`refresh_slots`]).
 
+use crate::clock;
 use serde_json::{Value, json};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -630,7 +631,7 @@ pub(crate) async fn raise_event_report(
         "eventId": report.event_id,
         "title": title,
         "reason": report.reason,
-        "reportedAt": rfc3339(report.created_at.timestamp().max(0) as u64),
+        "reportedAt": rfc3339(clock::unix_secs(report.created_at).max(0) as u64),
     });
     if let Some(n) = &report.note {
         payload["note"] = json!(n);
@@ -700,7 +701,7 @@ fn join_spec(req: &crate::join::JoinRequest) -> QueueSpec {
         payload: json!({
             "requestId": req.id.to_string(),
             "applicant": req.applicant_did,
-            "submittedAt": vti_rooms::clock::rfc3339_secs(req.submitted_at),
+            "submittedAt": clock::secs(req.submitted_at),
         }),
         summary: format!("Admit or reject {}", req.applicant_did),
     }
@@ -873,7 +874,7 @@ async fn try_raise_vetting_reviews(
                 "issuer": row.issuer,
                 "statementId": row.statement_id,
                 "statementDigestMultibase": row.statement_digest_multibase,
-                "recordedAt": rfc3339(vti_rooms::clock::unix_secs(row.recorded_at)),
+                "recordedAt": rfc3339(clock::unix_secs(row.recorded_at).max(0) as u64),
                 "joinRequests": row.affected_join_requests,
             });
             if let Some(r) = &row.reason {

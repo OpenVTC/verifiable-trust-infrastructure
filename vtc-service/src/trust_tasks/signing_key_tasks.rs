@@ -46,9 +46,9 @@
 use super::routing::{Routes, on};
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
+use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use trust_tasks_rs::validate::ValidatedPayload;
 use trust_tasks_rs::{Payload, RejectReason, StandardCode, TrustTask, TrustTaskCode};
@@ -125,7 +125,7 @@ static ATTEMPTS: LazyLock<Mutex<HashMap<String, (Instant, u32)>>> =
 
 /// Count one enrolment attempt against every bucket it falls in, or say when
 /// the first full one frees up. Nothing is counted when any bucket is full.
-fn admit_attempt(identity: &str, key: &str) -> Result<(), DateTime<Utc>> {
+fn admit_attempt(identity: &str, key: &str) -> Result<(), SystemTime> {
     let now = Instant::now();
     let mut buckets = ATTEMPTS.lock().unwrap_or_else(|p| p.into_inner());
     if buckets.len() > MAX_TRACKED {
@@ -142,7 +142,7 @@ fn admit_attempt(identity: &str, key: &str) -> Result<(), DateTime<Utc>> {
             && *count >= *limit
         {
             let wait = WINDOW.saturating_sub(now.duration_since(*start));
-            return Err(Utc::now() + chrono::Duration::from_std(wait).unwrap_or_default());
+            return Err(SystemTime::now() + wait);
         }
     }
     for (bucket, _) in keys {
@@ -167,23 +167,23 @@ fn declared(doc: &TrustTask<Value>, code: &str, message: impl Into<String>) -> T
 }
 
 /// A delegation as `auth/_shared/0.1/signing-key.schema.json` describes it.
-fn view(d: &ConsoleKeyDelegation, now: DateTime<Utc>) -> Value {
+fn view(d: &ConsoleKeyDelegation, now: SystemTime) -> Value {
     let mut v = json!({
         "signingKeyDid": d.console_did,
         "identityDid": d.admin_did,
         "scope": d.scope.as_str(),
-        "createdAt": d.created_at,
-        "expiresAt": d.expires_at,
+        "createdAt": crate::clock::rfc3339(d.created_at),
+        "expiresAt": crate::clock::rfc3339(d.expires_at),
         "active": d.is_active_at(now),
     });
     if let Some(label) = &d.label {
         v["deviceLabel"] = json!(label);
     }
     if let Some(t) = d.last_used_at {
-        v["lastUsedAt"] = json!(t);
+        v["lastUsedAt"] = json!(crate::clock::rfc3339(t));
     }
     if let Some(t) = d.revoked_at {
-        v["revokedAt"] = json!(t);
+        v["revokedAt"] = json!(crate::clock::rfc3339(t));
     }
     v
 }
@@ -228,7 +228,7 @@ struct EnrolTerms {
     key: String,
     identity: String,
     label: Option<String>,
-    expires_at: Option<DateTime<Utc>>,
+    expires_at: Option<SystemTime>,
     /// An active key of the same identity to revoke in the same step.
     replaces: Option<String>,
     /// The enrolment can list active keys in `tooManyKeys`.
@@ -246,10 +246,7 @@ fn enrol_terms(doc: &TrustTask<Value>) -> Result<EnrolTerms, TrustTaskOutcome> {
             key: p.signing_key_did.to_string(),
             identity: p.identity_did.to_string(),
             label: p.device_label.as_ref().map(|l| l.to_string()),
-            expires_at: p
-                .expires_at
-                .as_ref()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
+            expires_at: p.expires_at.as_ref().map(|t| t.system_time()),
             replaces: p.replaces.as_ref().map(|k| k.to_string()),
             lists_active_keys: true,
         });
@@ -259,10 +256,7 @@ fn enrol_terms(doc: &TrustTask<Value>) -> Result<EnrolTerms, TrustTaskOutcome> {
         key: p.signing_key_did.to_string(),
         identity: p.identity_did.to_string(),
         label: p.device_label.as_ref().map(|l| l.to_string()),
-        expires_at: p
-            .expires_at
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
+        expires_at: p.expires_at.as_ref().map(|t| t.system_time()),
         replaces: p.replaces.as_ref().map(|k| k.to_string()),
         lists_active_keys: true,
     })
@@ -284,7 +278,7 @@ async fn handle_enroll(
         ..
     } = &terms;
     let (key, identity, label) = (key.clone(), identity.clone(), label.clone());
-    let now = Utc::now();
+    let now = SystemTime::now();
 
     // Item 1 — the enrolment is signed by the key being enrolled.
     let Some(signer) = ctx.verified_signer.clone() else {
@@ -442,11 +436,7 @@ async fn handle_enroll(
         Some(inner) => {
             match state
                 .accepted_ids()
-                .claim(
-                    inner,
-                    super::retain_until(inner, std::time::SystemTime::from(now)),
-                    std::time::SystemTime::from(now),
-                )
+                .claim(inner, super::retain_until(inner, now), now)
                 .await
             {
                 Ok(super::accepted_ids::Acceptance::Fresh(claim)) => Some(claim),
@@ -548,7 +538,10 @@ async fn handle_enroll(
         evidence = if by_authorization { "authorization" } else { "passkey" },
         "signing key enrolled"
     );
-    success_response(&doc, json!({ "signingKey": view(&delegation, Utc::now()) }))
+    success_response(
+        &doc,
+        json!({ "signingKey": view(&delegation, SystemTime::now()) }),
+    )
 }
 
 /// Verify an `enroll/0.2` document's `authorization` — the identity's own
@@ -564,7 +557,7 @@ async fn verify_authorization(
     outer: &TrustTask<Value>,
     raw: &Value,
     identity: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<TrustTask<Value>, TrustTaskOutcome> {
     let invalid = |why: &str| {
         declared(
@@ -588,7 +581,7 @@ async fn verify_authorization(
     // Its own acceptance window and recipient binding, as the spine applies
     // them to any document (SPEC §7.2 items 4, 5 and 13).
     if inner
-        .validate_freshness(std::time::SystemTime::from(now), &super::freshness_policy())
+        .validate_freshness(now, &super::freshness_policy())
         .is_err()
     {
         return Err(invalid("it is outside its acceptance window"));
@@ -596,10 +589,7 @@ async fn verify_authorization(
     let Some(vtc_did) = state.config.read().await.vtc_did.clone() else {
         return Err(invalid("this community has no DID to bind it to"));
     };
-    if inner
-        .validate_basic(std::time::SystemTime::from(now), &vtc_did)
-        .is_err()
-    {
+    if inner.validate_basic(now, &vtc_did).is_err() {
         return Err(invalid(
             "it is not addressed to this community, or has expired",
         ));
@@ -635,7 +625,7 @@ async fn verify_authorization(
 async fn active_keys_summary(
     state: &AppState,
     identity: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, AppError> {
     let mut active: Vec<ConsoleKeyDelegation> =
         console_key::list_delegations_for_admin(&state.console_keys_ks, identity)
@@ -651,14 +641,14 @@ async fn active_keys_summary(
             .map(|d| {
                 let mut v = json!({
                     "signingKeyDid": d.console_did,
-                    "createdAt": d.created_at,
-                    "expiresAt": d.expires_at,
+                    "createdAt": crate::clock::rfc3339(d.created_at),
+                    "expiresAt": crate::clock::rfc3339(d.expires_at),
                 });
                 if let Some(label) = &d.label {
                     v["deviceLabel"] = json!(label);
                 }
                 if let Some(t) = d.last_used_at {
-                    v["lastUsedAt"] = json!(t);
+                    v["lastUsedAt"] = json!(crate::clock::rfc3339(t));
                 }
                 v
             })
@@ -721,7 +711,7 @@ async fn handle_list(
         }
         Err(e) => return app_error_to_reject(&doc, &e),
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     match console_key::list_delegations_for_admin(&state.console_keys_ks, &identity).await {
         Ok(keys) => {
             let body = json!({ "signingKeys": keys.iter().take(256).map(|d| view(d, now)).collect::<Vec<_>>() });
@@ -826,7 +816,7 @@ async fn handle_revoke(
         Ok(None) => return not_found(&doc),
         Err(e) => return app_error_to_reject(&doc, &e),
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let remaining =
         match console_key::active_count(&state.console_keys_ks, &revoked.admin_did, now).await {
             Ok(n) => n,
@@ -851,7 +841,7 @@ async fn handle_revoke(
         &doc,
         json!({
             "signingKeyDid": revoked.console_did,
-            "revokedAt": revoked.revoked_at.unwrap_or(now),
+            "revokedAt": crate::clock::rfc3339(revoked.revoked_at.unwrap_or(now)),
             "remainingActive": remaining,
         }),
     )
@@ -869,7 +859,7 @@ mod tests {
             assert!(admit_attempt(identity, &format!("did:key:z6MkKey{i}")).is_ok());
         }
         let retry = admit_attempt(identity, "did:key:z6MkOneMore").unwrap_err();
-        assert!(retry > Utc::now());
+        assert!(retry > SystemTime::now());
         // A different identity is unaffected by the first one's bucket.
         assert!(admit_attempt("did:key:z6MkAnotherIdentity", "did:key:z6MkKeyX").is_ok());
         let key = "did:key:z6MkBusyKey";

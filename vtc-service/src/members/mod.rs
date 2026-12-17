@@ -33,9 +33,9 @@ pub(crate) mod ops;
 pub mod pseudonym;
 pub mod storage;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 
 pub use storage::{
     DEFAULT_DEPARTURE_PREFERENCE, MEMBER_EXTENSIONS_MAX_BYTES, MEMBERS_PREFIX, delete_member,
@@ -58,7 +58,8 @@ pub(crate) fn top_level_id(vc: &JsonValue) -> Option<String> {
 #[serde(rename_all = "camelCase")]
 pub struct Member {
     pub did: String,
-    pub joined_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub joined_at: SystemTime,
     /// Random-with-decoys status-list slot (spec §6.2). Populated by
     /// Phase 2's issuance flow; `None` until then.
     #[serde(default)]
@@ -139,7 +140,8 @@ pub struct Member {
     /// don't mint a credential for a departed member that the
     /// reconciler hasn't yet caught up on.
     #[serde(default)]
-    pub removed_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub removed_at: Option<SystemTime>,
     /// Personhood flag (spec §6.3 + Phase 4 M4.1). `true` after a
     /// successful `POST /v1/members/{did}/personhood/assert`
     /// (M4.3); flipped back to `false` on revoke (M4.4) or
@@ -156,7 +158,8 @@ pub struct Member {
     /// VP is verified at assert time and discarded — only this
     /// timestamp persists.
     #[serde(default)]
-    pub personhood_asserted_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub personhood_asserted_at: Option<SystemTime>,
     /// `id` of the member-issued reciprocal VC that closed the
     /// bidirectional DTG membership edge (`join-requests/accept/1.0`).
     /// `None` until the member discharges the `reciprocate_vmc`
@@ -168,7 +171,8 @@ pub struct Member {
     /// Timestamp the reciprocation was recorded. Paired with
     /// [`Self::reciprocal_vc_id`]; `None` until accept.
     #[serde(default)]
-    pub accepted_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub accepted_at: Option<SystemTime>,
     /// Whether this member auto-joined by presenting a verified
     /// Invitation Credential (VIC). Set at admit time on the
     /// invitation path; surfaced in the admin UI as a "joined via
@@ -193,7 +197,8 @@ pub struct Member {
     /// When the member VMC was received + stored. Paired with
     /// [`Self::member_vmc`].
     #[serde(default)]
-    pub member_vmc_received_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub member_vmc_received_at: Option<SystemTime>,
     /// Whether [`Self::member_vmc`]'s `digest` was verified against
     /// [`Self::current_vmc`] when it arrived — i.e. whether the membership edge
     /// is **complete**.
@@ -223,7 +228,7 @@ impl Member {
     pub fn fresh(did: impl Into<String>) -> Self {
         Self {
             did: did.into(),
-            joined_at: Utc::now(),
+            joined_at: SystemTime::now(),
             status_list_index: None,
             publish_consent: false,
             departure_preference: Disposition::default_preference(),
@@ -290,7 +295,7 @@ impl Member {
     pub fn record_member_vmc(&mut self, vmc_id: impl Into<String>, vmc: JsonValue, bound: bool) {
         self.member_vmc_id = Some(vmc_id.into());
         self.member_vmc = Some(vmc);
-        self.member_vmc_received_at = Some(Utc::now());
+        self.member_vmc_received_at = Some(SystemTime::now());
         self.member_vmc_bound = bound;
     }
 
@@ -315,7 +320,7 @@ impl Member {
     /// flow guards against re-recording a different VC.
     pub fn record_reciprocation(&mut self, reciprocal_vc_id: impl Into<String>) {
         self.reciprocal_vc_id = Some(reciprocal_vc_id.into());
-        self.accepted_at = Some(Utc::now());
+        self.accepted_at = Some(SystemTime::now());
     }
 
     /// Returns `true` if this Member has been tombstoned or marked
@@ -337,7 +342,7 @@ impl Member {
         self.current_role_vac_id = None;
         self.current_role_vac = None;
         self.extensions = JsonValue::Null;
-        self.removed_at = Some(Utc::now());
+        self.removed_at = Some(SystemTime::now());
         // Tombstone wipes personhood — it's a PII-bearing
         // assertion (timestamps reveal when the operator
         // performed the assert ceremony). Members reasserting
@@ -360,7 +365,7 @@ impl Member {
     /// Mark the row historical — keep all fields verbatim, just
     /// stamp `removed_at`.
     pub fn mark_historical(&mut self) {
-        self.removed_at = Some(Utc::now());
+        self.removed_at = Some(SystemTime::now());
     }
 }
 

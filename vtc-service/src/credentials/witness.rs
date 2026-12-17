@@ -1081,7 +1081,7 @@ mod tests {
                 "credentialSubject": { "id": subject }
             }),
             vrc_digest_multibase: format!("{:x}", id.as_u128()),
-            created_at: chrono::Utc::now(),
+            created_at: std::time::SystemTime::now(),
             persona: None,
             lifecycle: Default::default(),
         }
@@ -1268,7 +1268,7 @@ mod tests {
             vrc_digest_multibase: crate::credentials::ingress::digest_multibase(&vrc_jsonld)
                 .unwrap(),
             vrc_jsonld,
-            created_at: chrono::Utc::now(),
+            created_at: std::time::SystemTime::now(),
             persona: None,
             lifecycle: Default::default(),
         };
@@ -1496,7 +1496,7 @@ mod tests {
             subject_did: BOB.into(),
             vrc_jsonld: witnessed_edge(),
             vrc_digest_multibase: String::new(),
-            created_at: chrono::Utc::now(),
+            created_at: std::time::SystemTime::now(),
             persona: None,
             lifecycle: Default::default(),
         };

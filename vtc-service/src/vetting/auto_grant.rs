@@ -311,7 +311,7 @@ pub async fn eligibility_facts(
             status: "active".into(),
             roles,
             tenure_days: i64::try_from(
-                vti_rooms::clock::since(now, SystemTime::from(member.joined_at)).as_secs() / 86_400,
+                vti_rooms::clock::since(now, member.joined_at).as_secs() / 86_400,
             )
             .unwrap_or(i64::MAX),
             admitted_via: admission.via,

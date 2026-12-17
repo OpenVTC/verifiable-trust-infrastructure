@@ -1,7 +1,9 @@
+use crate::clock;
 use crate::store::keyspaces;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use std::time::SystemTime;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_tdk::common::TDKSharedState;
@@ -1866,8 +1868,7 @@ pub async fn run(
         let mut shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(e) =
-                    crate::step_up_approver::sweep_expired(&ks, chrono::Utc::now()).await
+                if let Err(e) = crate::step_up_approver::sweep_expired(&ks, SystemTime::now()).await
                 {
                     warn!(error = %e, "step-up approver sweep failed");
                 }
@@ -1906,7 +1907,7 @@ pub async fn run(
         let mut shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(e) = crate::oid4vp::session::sweep(&ks, chrono::Utc::now()).await {
+                if let Err(e) = crate::oid4vp::session::sweep(&ks, SystemTime::now()).await {
                     warn!(error = %e, "wallet session sweep failed");
                 }
                 tokio::select! {
@@ -2144,7 +2145,6 @@ async fn report_invalid_claim_schemas(state: &AppState) {
 /// written (pre-fix `vtc admin invite` + claim flow, or a partial
 /// bootstrap that crashed between PasskeyUser and AdminEntry).
 async fn heal_missing_admin_entries(state: &AppState) -> Result<(), AppError> {
-    use chrono::Utc;
     use vti_passkey::store::get_passkey_user_by_did;
 
     use crate::acl::admin::{AdminEntry, RegisteredPasskey, get_admin_entry, store_admin_entry};
@@ -2173,7 +2173,7 @@ async fn heal_missing_admin_entries(state: &AppState) -> Result<(), AppError> {
             // anyway. Leave alone; nothing to heal from.
             continue;
         };
-        let now = Utc::now();
+        let now = SystemTime::now();
         let passkeys: Vec<RegisteredPasskey> = pk_user
             .credentials
             .iter()
@@ -3065,7 +3065,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                 marker: format!(
                     "emergency:{}:{}",
                     pending.operator_hostname,
-                    pending.invoked_at.to_rfc3339()
+                    clock::rfc3339_offset(pending.invoked_at)
                 ),
                 command: "vtc admin emergency-bootstrap".into(),
                 action: "emergencyBootstrap".into(),
@@ -3081,7 +3081,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                 Ok(false) => {
                     warn!(
                         operator_hostname = %pending.operator_hostname,
-                        invoked_at = %pending.invoked_at,
+                        invoked_at = %clock::display(pending.invoked_at),
                         "EMERGENCY BOOTSTRAP was invoked since the daemon last ran — auditing now",
                     );
                     if let Some(writer) = state.audit_writer.as_ref()
@@ -3092,7 +3092,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                                 vtc_audit::AuditEvent::EmergencyBootstrapInvoked(
                                     vtc_audit::EmergencyBootstrapData {
                                         operator_hostname: pending.operator_hostname.clone(),
-                                        invoked_at: pending.invoked_at.into(),
+                                        invoked_at: pending.invoked_at,
                                     },
                                 ),
                             )
@@ -3143,7 +3143,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                     action = %w.action,
                     did = %w.did,
                     operator_hostname = %w.operator_hostname,
-                    invoked_at = %w.invoked_at,
+                    invoked_at = %clock::display(w.invoked_at),
                     "an offline change (break-glass) was made since the daemon last ran \
                      — auditing now and raising it for every administrator to acknowledge",
                 );
@@ -3160,7 +3160,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                                     role: w.role.clone(),
                                     contexts: w.contexts.clone(),
                                     operator_hostname: w.operator_hostname.clone(),
-                                    invoked_at: w.invoked_at.into(),
+                                    invoked_at: w.invoked_at,
                                 },
                             ),
                         )

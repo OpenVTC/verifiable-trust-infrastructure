@@ -22,9 +22,10 @@
 //! ticket's identifier, hashed, and kept as long as the event's records are. Nothing of the
 //! presentation is kept beyond the outcome (consumer rule 8).
 
-use chrono::{DateTime, Utc};
+use crate::clock;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use tracing::{info, warn};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -73,7 +74,7 @@ pub async fn open(
     ev: &EventRecord,
     occurrence: Option<&Occurrence>,
     prefix: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(WalletSession, String), StartRefusal> {
     let (cfg, public_url, community_name) = {
         let config = state.config.read().await;
@@ -116,10 +117,7 @@ pub async fn open(
 /// Where a door session stands for `ticket-session/status/0.1`: `pending`, `admitted` (with
 /// the check-in), `refused` (with the reason) or `expired`.
 #[must_use]
-pub fn state_of(
-    session: &WalletSession,
-    now: DateTime<Utc>,
-) -> (&'static str, Option<&DoorOutcome>) {
+pub fn state_of(session: &WalletSession, now: SystemTime) -> (&'static str, Option<&DoorOutcome>) {
     let outcome = session.door.as_ref().and_then(|d| d.outcome.as_ref());
     match outcome {
         Some(o @ DoorOutcome::Admitted(_)) => ("admitted", Some(o)),
@@ -187,7 +185,7 @@ async fn verify_ticket(
     state: &AppState,
     session: &WalletSession,
     vp_token: &affinidi_openid4vp::response::VpToken,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Presented, TicketRefusal> {
     let invalid = |detail: &dyn std::fmt::Display| {
         warn!(session = %session.id, %detail, "door: ticket refused as invalid");
@@ -208,7 +206,7 @@ async fn verify_ticket(
         &session.nonce,
         state.did_resolver.as_ref(),
         &state.x509_trust_anchors,
-        std::time::SystemTime::from(now),
+        now,
     )
     .await
     .map_err(|e| invalid(&e))?;
@@ -304,7 +302,7 @@ pub async fn answer(
     state: &AppState,
     session: &WalletSession,
     vp_token: Result<affinidi_openid4vp::response::VpToken, RefusalReason>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<DoorOutcome, AppError> {
     let Some(door) = session.door.as_ref() else {
         return Err(AppError::Internal("not a door session".into()));
@@ -371,7 +369,7 @@ pub async fn answer(
     }
     ks.insert_raw(
         used_key(&ev.event_id, occ, &presented.ticket_id),
-        now.timestamp().to_string().into_bytes(),
+        clock::unix_secs(now).to_string().into_bytes(),
     )
     .await?;
     // VTI-EVT-195: a whole-series registration is checked in to each occurrence; one already
@@ -411,7 +409,7 @@ async fn admitted_follow_up(
     session: &WalletSession,
     ev: &EventRecord,
     reg: &Registration,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) {
     if let Err(e) = super::door::offer_attendance_badge(state, ev, reg, now).await {
         warn!(event = %ev.event_id, error = %e, "door: the attendance badge could not be offered");

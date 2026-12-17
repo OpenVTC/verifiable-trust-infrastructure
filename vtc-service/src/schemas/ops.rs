@@ -19,8 +19,8 @@
 //! Schema; registering an Accepts criterion validates the DCQL query and that
 //! every type it references is registered (in [`store_accepts`]).
 
-use chrono::Utc;
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 use tracing::info;
 use vtc_audit::{AuditEvent, SchemaChangeData};
 use vti_common::error::AppError;
@@ -62,7 +62,7 @@ pub(crate) async fn register_inner(
         credential_schema,
         kind,
         description: body.description.map(String::from),
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
         created_by_did: actor.to_string(),
     };
     store_schema(&state.schemas_ks, &entry).await?;
@@ -146,7 +146,7 @@ pub(crate) async fn register_accepts_inner(
         )));
     }
     criterion.id = id.clone();
-    criterion.created_at = Utc::now();
+    criterion.created_at = SystemTime::now();
     criterion.created_by_did = actor.to_string();
     // The register payload has no member for the hidden-vetting parameters —
     // they are written by `vtc/vetting/hidden/publish` and removed by

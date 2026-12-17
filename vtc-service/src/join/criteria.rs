@@ -212,7 +212,7 @@ pub async fn govern(
             }
         }
         if let Some(version) = superseded_version(&state.schemas_ks, digest).await?
-            && version.within_grace(chrono::DateTime::<chrono::Utc>::from(now))
+            && version.within_grace(now)
         {
             let served = manifest_criterion(version.criterion)?;
             return ctx.evaluate(served, true, true).await;
@@ -247,7 +247,7 @@ pub async fn served_by_digest(
         }
     }
     match superseded_version(&state.schemas_ks, digest).await? {
-        Some(version) if version.within_grace(chrono::DateTime::<chrono::Utc>::from(now)) => {
+        Some(version) if version.within_grace(now) => {
             Ok(Some(manifest_criterion(version.criterion)?))
         }
         _ => Ok(None),
@@ -283,8 +283,13 @@ pub async fn issuer_admitted(
             let swiyu = state.config.read().await.oid4vp.swiyu_trust.clone();
             match swiyu {
                 Some(swiyu) => {
-                    crate::oid4vp::swiyu_issuer::trusted(state, &swiyu, issuer, chrono::Utc::now())
-                        .await
+                    crate::oid4vp::swiyu_issuer::trusted(
+                        state,
+                        &swiyu,
+                        issuer,
+                        std::time::SystemTime::now(),
+                    )
+                    .await
                 }
                 None => false,
             }
@@ -337,7 +342,7 @@ pub async fn govern_again(
         }
     }
     if let Some(version) = superseded_version(&state.schemas_ks, digest).await?
-        && version.within_grace(chrono::DateTime::<chrono::Utc>::from(now))
+        && version.within_grace(now)
     {
         let served = manifest_criterion(version.criterion)?;
         return ctx.evaluate(served, true, true).await;

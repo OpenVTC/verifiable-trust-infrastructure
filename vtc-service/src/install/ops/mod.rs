@@ -45,6 +45,7 @@
 pub(crate) mod bootstrap;
 pub(crate) mod invites;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use axum::http::StatusCode;
 use base64::Engine as _;
@@ -245,7 +246,7 @@ async fn open_passkey_row(
     code: &'static str,
 ) -> Result<Option<Box<InvitedAuthority>>, TaskError> {
     match state.install_store.get_token(jti).await? {
-        Some(InstallTokenState::Issued { exp, authority, .. }) if chrono::Utc::now() < exp => {
+        Some(InstallTokenState::Issued { exp, authority, .. }) if SystemTime::now() < exp => {
             if authority.is_none() && has_administrator(state).await? {
                 return Err(declared(
                     code,
@@ -614,7 +615,7 @@ pub(crate) async fn claim_finish(
     let cred_id_hex = hex::encode(passkey.cred_id().as_ref() as &[u8]);
     store_credential_mapping(&state.passkey_ks, &cred_id_hex, user_uuid).await?;
 
-    let now = chrono::Utc::now();
+    let now = SystemTime::now();
     let registered = RegisteredPasskey {
         credential_id: cred_id_hex.clone(),
         label: "install".into(),

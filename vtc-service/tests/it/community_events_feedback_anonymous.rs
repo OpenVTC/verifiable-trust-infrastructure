@@ -10,9 +10,10 @@
 #![cfg(feature = "vetting-pcs")]
 
 use axum::http::StatusCode;
-use chrono::Utc;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::TrustTask;
+use vtc_service::clock;
 use vtc_service::community_events::{self as ce, anonymity as anon};
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
@@ -543,7 +544,7 @@ async fn anonymous_event_enrolment(tv: &TestVtc, host: &Party, holder: &Party) {
             &mut rng,
         )
         .unwrap();
-    let now = Utc::now().to_rfc3339();
+    let now = clock::rfc3339_offset(SystemTime::now());
     for (i, tag) in std::iter::once(probe.tag.clone())
         .chain((1..10).map(|n| format!("zStandInTag{n}")))
         .enumerate()

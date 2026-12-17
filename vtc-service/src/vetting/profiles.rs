@@ -314,7 +314,7 @@ pub async fn list(
         let Some(grant) = live.get(&stored.vetter_did) else {
             continue;
         };
-        let Some(grant_valid_until) = grant.valid_until.map(SystemTime::from) else {
+        let Some(grant_valid_until) = grant.valid_until else {
             continue;
         };
         let Some(event_date) = matches(&stored.profile, body, today) else {

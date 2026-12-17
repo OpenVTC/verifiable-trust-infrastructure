@@ -18,8 +18,9 @@
 //! | `epub:cal:<calendarId>` | present while the calendar is public |
 //! | `epub:evt:<eventId>` | present while the event is public |
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -105,17 +106,17 @@ pub struct Projected {
     pub title: String,
     pub description: Option<String>,
     pub place_summary: Option<String>,
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
+    pub start: SystemTime,
+    pub end: SystemTime,
     pub cancelled: bool,
 }
 
 /// What `ev` projects: each occurrence still to end, or ended within the last month; a
 /// cancelled event or occurrence only until it ends (VTI-EVT-281). Never its access details.
 #[must_use]
-pub fn project_event(ev: &EventRecord, now: DateTime<Utc>) -> Vec<Projected> {
-    let from = now - Duration::days(KEEP_ENDED_DAYS);
-    let to = now + Duration::days(SERIES_AHEAD_DAYS);
+pub fn project_event(ev: &EventRecord, now: SystemTime) -> Vec<Projected> {
+    let from = now - clock::days(KEEP_ENDED_DAYS);
+    let to = now + clock::days(SERIES_AHEAD_DAYS);
     let event_cancelled = ev.status == Lifecycle::Cancelled;
     let Ok(occurrences) = super::series::within(ev, from, to) else {
         return Vec::new();
@@ -150,7 +151,7 @@ pub fn project_event(ev: &EventRecord, now: DateTime<Utc>) -> Vec<Projected> {
 ///
 /// # Errors
 /// A store failure.
-pub async fn projection(state: &AppState, now: DateTime<Utc>) -> Result<Vec<Projected>, AppError> {
+pub async fn projection(state: &AppState, now: SystemTime) -> Result<Vec<Projected>, AppError> {
     if !state.config.read().await.events.enabled {
         return Ok(Vec::new());
     }
@@ -178,8 +179,8 @@ fn ics_escape(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
-fn ics_time(t: DateTime<Utc>) -> String {
-    t.format("%Y%m%dT%H%M%SZ").to_string()
+fn ics_time(t: SystemTime) -> String {
+    clock::ical(t)
 }
 
 /// Fold a content line at 75 octets (RFC 5545 §3.1), never inside a character.
@@ -201,7 +202,7 @@ fn fold(line: &str) -> String {
 
 /// The projection as an iCalendar object (RFC 5545).
 #[must_use]
-pub fn to_ics(items: &[Projected], calendar_name: &str, host: &str, now: DateTime<Utc>) -> String {
+pub fn to_ics(items: &[Projected], calendar_name: &str, host: &str, now: SystemTime) -> String {
     let mut out = String::from(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OpenVTC//VTC public events//EN\r\nCALSCALE:GREGORIAN\r\nMETHOD:PUBLISH\r\n",
     );
@@ -236,7 +237,7 @@ pub fn to_ics(items: &[Projected], calendar_name: &str, host: &str, now: DateTim
 /// The projection as schema.org `Event` data (JSON-LD), for the community's website.
 #[must_use]
 pub fn to_json_ld(items: &[Projected]) -> Value {
-    let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let stamp = |t: SystemTime| clock::secs(t);
     let graph: Vec<Value> = items
         .iter()
         .map(|p| {
@@ -274,15 +275,15 @@ mod tests {
             title: "AGM, 2026; all welcome".into(),
             description: Some("Line one\nline two".into()),
             place_summary: Some("Harbour clubhouse".into()),
-            start: "2026-12-05T10:00:00Z".parse().unwrap(),
-            end: "2026-12-05T13:00:00Z".parse().unwrap(),
+            start: affinidi_time::parse_rfc3339("2026-12-05T10:00:00Z").unwrap(),
+            end: affinidi_time::parse_rfc3339("2026-12-05T13:00:00Z").unwrap(),
             cancelled,
         }
     }
 
     #[test]
     fn vti_evt_280_ics_is_a_folded_rfc_5545_object() {
-        let now: DateTime<Utc> = "2026-11-28T00:00:00Z".parse().unwrap();
+        let now: SystemTime = affinidi_time::parse_rfc3339("2026-11-28T00:00:00Z").unwrap();
         let ics = to_ics(
             &[item(false), item(true)],
             "Harbour Rowing",

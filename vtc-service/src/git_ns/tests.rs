@@ -1907,7 +1907,7 @@ async fn a_departed_member_with_no_rights_loses_their_linked_accounts() {
     let ns = bind_bridge(&f).await;
     link_account(&f, &ns, &f.carol, "5550001", "carol-c").await;
     crate::members::storage::edit_member(&f.vtc.state.members_ks, &f.carol.did, |m| {
-        m.removed_at = Some(chrono::Utc::now());
+        m.removed_at = Some(std::time::SystemTime::now());
         true
     })
     .await
@@ -4412,7 +4412,7 @@ async fn activate_git_policy(f: &Fixture, source: &str) {
         2,
     );
     policy.id = id;
-    policy.activated_at = Some(chrono::Utc::now());
+    policy.activated_at = Some(std::time::SystemTime::now());
     store_policy(&f.vtc.state.policies_ks, &policy)
         .await
         .unwrap();
@@ -7916,8 +7916,8 @@ async fn namespace_list_signed_by_a_console_key_answers_its_administrator() {
             admin_did: f.carol.did.clone(),
             scope: crate::acl::console_key::DelegationScope::Console,
             label: None,
-            created_at: chrono::Utc::now(),
-            expires_at: chrono::Utc::now() + chrono::Duration::days(1),
+            created_at: std::time::SystemTime::now(),
+            expires_at: crate::clock::add(std::time::SystemTime::now(), crate::clock::days(1)),
             last_used_at: None,
             revoked_at: None,
             revoked_by: None,

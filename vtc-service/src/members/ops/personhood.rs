@@ -65,11 +65,12 @@
 //! [`revoke_inner`] are the shared operations every transport calls; the
 //! caller-identity gate is the document's proof signer throughout.
 
+use crate::clock;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_vc::VerifiableCredential;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 use tracing::{info, warn};
@@ -128,7 +129,8 @@ struct PersonhoodChallenge {
     /// Bound to the path-DID at mint time. The assert handler
     /// refuses if the path-DID on the assert URL doesn't match.
     member_did: String,
-    expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    expires_at: SystemTime,
 }
 
 fn challenge_key(id: Uuid) -> Vec<u8> {
@@ -169,7 +171,9 @@ async fn take_challenge(
 #[schema(as = PersonhoodChallengeResponse)]
 pub struct ChallengeResponse {
     pub challenge_id: Uuid,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub expires_at: SystemTime,
     /// Vendor-namespaced extension members (SPEC §4.5.1). Carries
     /// [`match_code::MATCH_CODE_EXT_KEY`] — the eight characters the
     /// admin and the member read to each other to confirm they are
@@ -202,7 +206,7 @@ pub(crate) async fn challenge_inner(
         })?;
 
     let id = Uuid::new_v4();
-    let expires_at = Utc::now() + chrono::Duration::seconds(CHALLENGE_TTL_SECS);
+    let expires_at = SystemTime::now() + clock::seconds(CHALLENGE_TTL_SECS);
     let chal = PersonhoodChallenge {
         id,
         member_did: member_did.to_string(),
@@ -342,7 +346,7 @@ pub(crate) async fn assert_inner(
         ))
         .into());
     }
-    if Utc::now() > chal.expires_at {
+    if SystemTime::now() > chal.expires_at {
         return Err(TaskError::declared(
             ASSERT_ERR_CHALLENGE_EXPIRED,
             AppError::Validation("challenge expired".into()),
@@ -462,7 +466,7 @@ pub(crate) async fn assert_inner(
     };
     let status_ref = CredentialStatusRef::revocation(sl_state.list_credential_id.clone(), slot);
 
-    let now = Utc::now();
+    let now = SystemTime::now();
     let vmc_id = format!("urn:uuid:{}", Uuid::new_v4());
     let vmc = build_vmc(
         signer,
@@ -927,8 +931,8 @@ async fn evaluate_personhood_assert(
         .unwrap_or(false))
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 // Suppress unused-import warning for `VerifiableCredential` —
@@ -1193,7 +1197,7 @@ mod witness_binding_tests {
             ALICE.into(),
             IssuerScope::Pairwise,
             BOB.into(),
-            Utc::now().into(),
+            SystemTime::now(),
             None,
         );
         let mut vrc_jsonld = dtg_json(&vrc);
@@ -1211,7 +1215,7 @@ mod witness_binding_tests {
             vrc_digest_multibase: crate::credentials::ingress::digest_multibase(&vrc_jsonld)
                 .unwrap(),
             vrc_jsonld,
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             persona: None,
             lifecycle: Default::default(),
         };
@@ -1231,7 +1235,7 @@ mod witness_binding_tests {
             ALICE.into(),
             IssuerScope::Pairwise,
             BOB.into(),
-            Utc::now().into(),
+            SystemTime::now(),
             None,
         ))
     }
@@ -1373,7 +1377,7 @@ mod witness_binding_tests {
             "did:key:zCarol".into(),
             IssuerScope::Pairwise,
             "did:key:zDave".into(),
-            Utc::now().into(),
+            SystemTime::now(),
             None,
         )
         .digest_multibase()

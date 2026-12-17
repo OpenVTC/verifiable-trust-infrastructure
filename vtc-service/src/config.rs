@@ -1,7 +1,9 @@
+use crate::clock;
 use crate::error::AppError;
 use ipnetwork::IpNetwork;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::time::Duration;
 
 // Re-export shared config types
 pub use vti_common::config::{
@@ -480,20 +482,20 @@ impl GroupsConfig {
     /// [`Self::authority_renew_within_days`], defaulted, and never more than
     /// half the authority's own life: a renewal due again as soon as it landed
     /// would renew on every pass.
-    pub fn authority_renew_within(&self) -> chrono::Duration {
+    pub fn authority_renew_within(&self) -> Duration {
         let days = self
             .authority_renew_within_days
             .unwrap_or_else(|| 30.max(self.credential_valid_days()))
             .min(self.authority_valid_days() / 2)
             .max(1);
-        chrono::Duration::days(i64::from(days))
+        clock::days(i64::from(days))
     }
 
     /// How long before a member's group credential lapses it is renewed: a
     /// third of its life (ten days of a 30-day credential), at least an hour.
-    pub fn credential_renew_within(&self) -> chrono::Duration {
-        let life = chrono::Duration::days(i64::from(self.credential_valid_days()));
-        (life / 3).max(chrono::Duration::hours(1))
+    pub fn credential_renew_within(&self) -> Duration {
+        let life = clock::days(i64::from(self.credential_valid_days()));
+        (life / 3).max(clock::hours(1))
     }
 
     /// [`Self::authority_valid_days`], defaulted and at least one day.
@@ -708,12 +710,12 @@ impl CommunityRoomsConfig {
     /// [`Self::authority_renew_within_days`], defaulted, and never more than half the
     /// authority's own life: a renewal that was due again as soon as it landed would ask
     /// the VTA for a fresh credential on every pass.
-    pub fn authority_renew_within(&self) -> chrono::Duration {
-        let configured = chrono::Duration::days(i64::from(
+    pub fn authority_renew_within(&self) -> Duration {
+        let configured = clock::days(i64::from(
             self.authority_renew_within_days
                 .unwrap_or(crate::rooms::community_renewal::DEFAULT_RENEW_WITHIN_DAYS),
         ));
-        let half_life = chrono::Duration::days(i64::from(self.authority_valid_days())) / 2;
+        let half_life = clock::days(i64::from(self.authority_valid_days())) / 2;
         configured.min(half_life)
     }
 }

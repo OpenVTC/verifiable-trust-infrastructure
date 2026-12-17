@@ -6,10 +6,11 @@
 //! end in `community_rooms.rs`, beside the group bindings it shares a reconciler with.
 
 use axum::http::StatusCode;
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_service::acl::VtcRole;
 use vtc_service::boards::{Board, BoardAudience};
+use vtc_service::clock;
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
 
@@ -54,7 +55,7 @@ fn tt_error_code(doc: &Value) -> &str {
 }
 
 fn when_in(days: i64) -> Value {
-    let start = (Utc::now() + Duration::days(days)).format("%Y-%m-%dT%H:%M:%S");
+    let start = clock::local_secs(clock::shift_days(SystemTime::now(), days));
     json!({ "start": start.to_string(), "timeZone": "Etc/UTC", "duration": "PT1H" })
 }
 
@@ -120,7 +121,7 @@ async fn attach(tv: &TestVtc, host: &Party, body: Value) -> Value {
 
 /// A board stored directly, whose audience is `event_id`, open for proposals now.
 async fn event_board(tv: &TestVtc, event_id: &str) -> String {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let board = Board {
         board_id: vtc_service::boards::new_board_id(),
         title: "Questions for the speaker".into(),
@@ -130,12 +131,12 @@ async fn event_board(tv: &TestVtc, event_id: &str) -> String {
             event_id: event_id.into(),
         },
         proposals: vtc_service::boards::Window {
-            opens_at: now - Duration::hours(1),
-            closes_at: now + Duration::days(3),
+            opens_at: now - clock::hours(1),
+            closes_at: now + clock::days(3),
         },
         voting: vtc_service::boards::Window {
-            opens_at: now + Duration::days(2),
-            closes_at: now + Duration::days(4),
+            opens_at: now + clock::days(2),
+            closes_at: now + clock::days(4),
         },
         topics: Vec::new(),
         formats: Vec::new(),

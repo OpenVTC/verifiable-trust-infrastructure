@@ -33,6 +33,7 @@
 //! Offline: run on a **stopped** daemon, which holds the store's lock and
 //! loads the identities at boot. Not for TEE deployments (the VTC has none).
 
+use crate::clock;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -444,8 +445,8 @@ pub async fn run_certificate(
     println!("  subject:   {}", checked.subject);
     println!(
         "  expires:   {}",
-        chrono::DateTime::from_timestamp(checked.not_after, 0)
-            .map(|t| t.to_rfc3339())
+        clock::from_unix_secs(checked.not_after)
+            .map(clock::rfc3339_offset)
             .unwrap_or_else(|| checked.not_after.to_string())
     );
     if checked.dropped_root {

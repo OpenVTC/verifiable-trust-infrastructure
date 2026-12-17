@@ -11,6 +11,7 @@
 
 use axum::Json;
 use axum::extract::State;
+use std::time::SystemTime;
 use vta_sdk::openapi::{CredentialIssue01Payload, CredentialRequest01Payload};
 use vti_common::error::AppError;
 
@@ -39,7 +40,7 @@ pub async fn request(
     let response = crate::credentials::redeem(
         &state.join_requests_ks,
         &request,
-        vti_rooms::clock::now(),
+        SystemTime::now(),
         &DidVmResolver::new(state.did_resolver.clone()),
     )
     .await?;

@@ -33,8 +33,10 @@
 //! [`exceeding`]). Policy can neither define nor widen a role
 //! (**VTI-VTC-022**): this is host code over host records.
 
+use crate::clock;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -183,9 +185,7 @@ pub fn is_reserved(name: &str) -> bool {
 }
 
 fn epoch_rfc3339(secs: u64) -> String {
-    chrono::DateTime::from_timestamp(secs as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    clock::secs(clock::from_unix_secs(secs as i64).unwrap_or(UNIX_EPOCH))
 }
 
 /// A built-in role as a `RoleDefinition` (`builtIn: true`): its ceilings

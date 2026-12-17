@@ -160,7 +160,7 @@ async fn sweep_backup_bundles(ks: &KeyspaceHandle, blob_dir: &std::path::Path) {
 /// Drop lapsed step-up passkey invites and ceremonies. Its own pass for the
 /// same reason as [`sweep_backup_bundles`].
 async fn sweep_step_up_passkeys(ks: &KeyspaceHandle) {
-    match crate::step_up_passkey::sweep_expired(ks, chrono::Utc::now()).await {
+    match crate::step_up_passkey::sweep_expired(ks, std::time::SystemTime::now()).await {
         Ok(0) => {}
         Ok(n) => info!(
             expired = n,
@@ -241,11 +241,7 @@ async fn sweep_all(
     // costs only storage — `claim` already treats an expired record as absent.
     let accepted_ids =
         crate::trust_tasks::accepted_ids::sweep_expired(accepted_ids_ks, now).await?;
-    let step_up_marks = crate::acl::bound_step_up::sweep_expired(
-        step_up_marks_ks,
-        chrono::DateTime::<chrono::Utc>::from(now),
-    )
-    .await?;
+    let step_up_marks = crate::acl::bound_step_up::sweep_expired(step_up_marks_ks, now).await?;
     if challenges + offers + failed_jobs + accepted_ids + step_up_marks > 0 {
         info!(
             expired_challenges = challenges,

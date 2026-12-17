@@ -222,7 +222,7 @@ pub async fn room_ext(state: &AppState, room_id: &str) -> Result<Option<Value>, 
         .await?
         .map(|r| r.status())
         .unwrap_or_else(|| json!({ "state": "ok" }));
-    v["renewWithinDays"] = json!(community.authority_renew_within().num_days());
+    v["renewWithinDays"] = json!(community.authority_renew_within().as_secs() / 86_400);
     Ok(Some(v))
 }
 
@@ -239,7 +239,7 @@ pub async fn list_ext(state: &AppState, room_ids: &[String]) -> Result<Option<Va
         }
     }
     Ok(Some(json!({
-        "renewWithinDays": community.authority_renew_within().num_days(),
+        "renewWithinDays": community.authority_renew_within().as_secs() / 86_400,
         "rooms": rooms,
     })))
 }
@@ -300,10 +300,7 @@ pub async fn sweep(state: &AppState, now: SystemTime) -> Result<SweepReport, App
         return Ok(report);
     };
     // Never negative: it is derived from the configured validity.
-    let window = community
-        .authority_renew_within()
-        .to_std()
-        .unwrap_or_default();
+    let window = community.authority_renew_within();
 
     for room in state.community_rooms.rooms().await? {
         let Some(until) = parse_time(&room.owner_authority_valid_until) else {
@@ -766,11 +763,11 @@ mod tests {
             authority_renew_within_days: None,
             removal_grace_days: None,
         };
-        assert_eq!(c.authority_renew_within(), chrono::Duration::days(30));
+        assert_eq!(c.authority_renew_within(), crate::clock::days(30));
         c.authority_renew_within_days = Some(400);
-        assert_eq!(c.authority_renew_within(), chrono::Duration::days(365) / 2);
+        assert_eq!(c.authority_renew_within(), crate::clock::days(365) / 2);
         c.authority_valid_days = Some(1);
-        assert_eq!(c.authority_renew_within(), chrono::Duration::hours(12));
+        assert_eq!(c.authority_renew_within(), crate::clock::hours(12));
     }
 
     fn candidate(id: &str, from: &str, until: Option<&str>) -> Candidate {

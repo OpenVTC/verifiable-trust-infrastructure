@@ -11,10 +11,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 use vti_rooms_dtg::test_support::Party;
@@ -116,7 +116,7 @@ impl FakeVta {
                     "signingKeyId": format!("{did}#key-1"),
                     "kaKeyId": format!("{did}#key-2"),
                     "preRotationKeyCount": 0,
-                    "createdAt": Utc::now().to_rfc3339(),
+                    "createdAt": vtc_service::clock::rfc3339_offset(SystemTime::now()),
                     "serverId": p["serverId"],
                 }))
             }
@@ -181,7 +181,7 @@ fn credential(room: &str, tag: &str, subject: &str, valid_until: &str) -> Value 
         "@context": ["https://www.w3.org/ns/credentials/v2"],
         "type": ["VerifiableCredential", "DTGCredential", tag],
         "issuer": room,
-        "validFrom": Utc::now().to_rfc3339(),
+        "validFrom": vtc_service::clock::rfc3339_offset(SystemTime::now()),
         "validUntil": valid_until,
         "credentialSubject": { "id": subject },
     })
@@ -194,7 +194,7 @@ fn reply(type_uri: &str, payload: Value) -> TrustTask<Value> {
         "threadId": "urn:uuid:00000000-0000-4000-8000-000000000001",
         "issuer": "did:example:community-vta",
         "recipient": TEST_VTC_DID,
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": vtc_service::clock::rfc3339_offset(SystemTime::now()),
         "payload": payload,
     }))
     .unwrap()
@@ -285,18 +285,18 @@ async fn fixture() -> Fixture {
 
 /// A room the community owns and hosts, as a create before this release left it: no
 /// record of where the VTA keeps the community's credentials.
-async fn seed_room(fix: &Fixture, authority_until: DateTime<Utc>) -> String {
+async fn seed_room(fix: &Fixture, authority_until: SystemTime) -> String {
     seed_room_owned_by(fix, authority_until, TEST_VTC_DID, None).await
 }
 
 async fn seed_room_owned_by(
     fix: &Fixture,
-    authority_until: DateTime<Utc>,
+    authority_until: SystemTime,
     host_owner: &str,
     epoch_expires_at: Option<u64>,
 ) -> String {
     let room_id = format!("did:example:room-{}", uuid::Uuid::new_v4().simple());
-    let at = Utc::now().timestamp() as u64;
+    let at = vtc_service::clock::unix_secs(SystemTime::now()) as u64;
     let room = vti_rooms::Room {
         room_id: room_id.clone(),
         owner_did: host_owner.to_string(),
@@ -323,14 +323,14 @@ async fn seed_room_owned_by(
     room_id
 }
 
-async fn seed_owner_record(fix: &Fixture, room_id: &str, authority_until: DateTime<Utc>) {
+async fn seed_owner_record(fix: &Fixture, room_id: &str, authority_until: SystemTime) {
     let owned = OwnedRoom {
         room_id: room_id.to_string(),
         label: "Board pack".into(),
         visibility: "attributed".into(),
         signing_key_id: format!("{room_id}#key-1"),
         created_by: fix.admin.did.clone(),
-        created_at: Utc::now().to_rfc3339(),
+        created_at: vtc_service::clock::rfc3339_offset(SystemTime::now()),
         owner_authority_valid_until: rfc3339(authority_until),
         did_path: None,
         description: Some("Papers for the board's meetings.".into()),
@@ -349,16 +349,15 @@ async fn seed_owner_record(fix: &Fixture, room_id: &str, authority_until: DateTi
 }
 
 /// Now, to the second: what the community writes back is to the second.
-fn whole_now() -> DateTime<Utc> {
-    use chrono::Timelike as _;
-    Utc::now().with_nanosecond(0).unwrap()
+fn whole_now() -> SystemTime {
+    vtc_service::clock::whole_seconds(SystemTime::now())
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    vtc_service::clock::secs(t)
 }
 
-async fn owner_until(fix: &Fixture, room: &str) -> DateTime<Utc> {
+async fn owner_until(fix: &Fixture, room: &str) -> SystemTime {
     let r = fix
         .vtc
         .state
@@ -367,15 +366,11 @@ async fn owner_until(fix: &Fixture, room: &str) -> DateTime<Utc> {
         .await
         .unwrap()
         .unwrap();
-    DateTime::parse_from_rfc3339(&r.owner_authority_valid_until)
-        .unwrap()
-        .with_timezone(&Utc)
+    affinidi_time::parse_rfc3339(&r.owner_authority_valid_until).unwrap()
 }
 
-async fn sweep(fix: &Fixture, now: DateTime<Utc>) -> SweepReport {
-    community_renewal::sweep(&fix.vtc.state, now.into())
-        .await
-        .unwrap()
+async fn sweep(fix: &Fixture, now: SystemTime) -> SweepReport {
+    community_renewal::sweep(&fix.vtc.state, now).await.unwrap()
 }
 
 async fn audit_rows(fix: &Fixture) -> String {
@@ -395,17 +390,18 @@ async fn audit_rows(fix: &Fixture) -> String {
 
 /// Exactly one membership and one authority for the community in `room`, both valid until
 /// about `until`; answers their handles.
-fn assert_one_each(fix: &Fixture, room: &str, until: DateTime<Utc>) -> (String, String) {
+fn assert_one_each(fix: &Fixture, room: &str, until: SystemTime) -> (String, String) {
     let mut handles = Vec::new();
     for kind in ["MembershipCredential", "AuthorityCredential"] {
         let held = fix.vta.held(room, kind, TEST_VTC_DID);
         assert_eq!(held.len(), 1, "one {kind} for the community: {held:?}");
-        let valid_until = DateTime::parse_from_rfc3339(held[0].1["validUntil"].as_str().unwrap())
-            .unwrap()
-            .with_timezone(&Utc);
+        let valid_until =
+            affinidi_time::parse_rfc3339(held[0].1["validUntil"].as_str().unwrap()).unwrap();
         assert!(
-            (valid_until - until).num_seconds().abs() <= 1,
-            "{kind} valid until {valid_until}, expected {until}"
+            vtc_service::clock::abs_diff(valid_until, until).as_secs() <= 1,
+            "{kind} valid until {}, expected {}",
+            vtc_service::clock::display(valid_until),
+            vtc_service::clock::display(until)
         );
         handles.push(held[0].0.clone());
     }
@@ -469,13 +465,13 @@ async fn a_room_inside_the_window_is_renewed_in_place_and_its_new_validity_recor
     assert_eq!(rec.authority_vault_id.as_deref(), Some(authority.as_str()));
 
     // Twenty days before it lapses: inside the default thirty.
-    let now = created_until - chrono::Duration::days(20);
+    let now = created_until - vtc_service::clock::days(20);
     fix.vta.clear_calls();
     let report = sweep(&fix, now).await;
     assert_eq!(report.renewed, vec![room.clone()]);
     assert!(report.failed.is_empty());
 
-    let new_until = now + chrono::Duration::days(365);
+    let new_until = now + vtc_service::clock::days(365);
     assert_eq!(owner_until(&fix, &room).await, new_until);
     let after = assert_one_each(&fix, &room, new_until);
     assert_eq!(
@@ -515,7 +511,7 @@ async fn a_room_inside_the_window_is_renewed_in_place_and_its_new_validity_recor
     // Renewed: no longer due.
     fix.vta.clear_calls();
     assert_eq!(
-        sweep(&fix, now + chrono::Duration::hours(1)).await,
+        sweep(&fix, now + vtc_service::clock::hours(1)).await,
         SweepReport::default()
     );
     assert!(fix.vta.calls().is_empty());
@@ -526,13 +522,13 @@ async fn a_room_inside_the_window_is_renewed_in_place_and_its_new_validity_recor
 async fn a_room_outside_the_window_is_not_renewed() {
     let fix = fixture().await;
     let now = whole_now();
-    let until = now + chrono::Duration::days(31);
+    let until = now + vtc_service::clock::days(31);
     let room = seed_room(&fix, until).await;
     assert_eq!(sweep(&fix, now).await, SweepReport::default());
     assert!(fix.vta.calls().is_empty());
     assert_eq!(
-        owner_until(&fix, &room).await.timestamp(),
-        until.timestamp()
+        vtc_service::clock::unix_secs(owner_until(&fix, &room).await),
+        vtc_service::clock::unix_secs(until)
     );
     assert!(
         community_renewal::record(&fix.vtc.state.community_rooms, &room)
@@ -556,7 +552,7 @@ async fn a_room_outside_the_window_is_not_renewed() {
 async fn an_unreachable_vta_is_retried_after_a_backoff_and_then_renews() {
     let fix = fixture().await;
     let now = whole_now();
-    let until = now + chrono::Duration::days(10);
+    let until = now + vtc_service::clock::days(10);
     let room = seed_room(&fix, until).await;
     fix.vta.stored(
         "m-1",
@@ -571,8 +567,8 @@ async fn an_unreachable_vta_is_retried_after_a_backoff_and_then_renews() {
     let report = sweep(&fix, now).await;
     assert_eq!(report.failed, vec![room.clone()]);
     assert_eq!(
-        owner_until(&fix, &room).await.timestamp(),
-        until.timestamp()
+        vtc_service::clock::unix_secs(owner_until(&fix, &room).await),
+        vtc_service::clock::unix_secs(until)
     );
     let rec = community_renewal::record(&fix.vtc.state.community_rooms, &room)
         .await
@@ -586,11 +582,10 @@ async fn an_unreachable_vta_is_retried_after_a_backoff_and_then_renews() {
             .contains("could not be reached"),
         "{rec:?}"
     );
-    let next = DateTime::parse_from_rfc3339(rec.next_attempt_at.as_deref().unwrap())
-        .unwrap()
-        .with_timezone(&Utc);
+    let next = affinidi_time::parse_rfc3339(rec.next_attempt_at.as_deref().unwrap()).unwrap();
     assert!(
-        next >= now + chrono::Duration::seconds(30) && next <= now + chrono::Duration::seconds(60)
+        next >= now + vtc_service::clock::seconds(30)
+            && next <= now + vtc_service::clock::seconds(60)
     );
     // The handles found on the way are kept.
     assert_eq!(rec.membership_vault_id.as_deref(), Some("m-1"));
@@ -613,15 +608,15 @@ async fn an_unreachable_vta_is_retried_after_a_backoff_and_then_renews() {
     // Not before the backoff.
     fix.vta.clear_calls();
     assert_eq!(
-        sweep(&fix, now + chrono::Duration::seconds(20)).await,
+        sweep(&fix, now + vtc_service::clock::seconds(20)).await,
         SweepReport::default()
     );
     assert!(fix.vta.calls().is_empty());
 
     // After it, the VTA answers.
-    let later = now + chrono::Duration::minutes(2);
+    let later = now + vtc_service::clock::minutes(2);
     assert_eq!(sweep(&fix, later).await.renewed, vec![room.clone()]);
-    let new_until = later + chrono::Duration::days(365);
+    let new_until = later + vtc_service::clock::days(365);
     assert_eq!(owner_until(&fix, &room).await, new_until);
     assert_eq!(
         assert_one_each(&fix, &room, new_until),
@@ -642,7 +637,7 @@ async fn an_unreachable_vta_is_retried_after_a_backoff_and_then_renews() {
 async fn a_renewal_cut_off_mid_way_is_finished_by_the_next_pass() {
     let fix = fixture().await;
     let now = whole_now();
-    let until = now + chrono::Duration::days(5);
+    let until = now + vtc_service::clock::days(5);
     let room = seed_room(&fix, until).await;
     fix.vta.stored(
         "m-1",
@@ -659,17 +654,17 @@ async fn a_renewal_cut_off_mid_way_is_finished_by_the_next_pass() {
     let report = sweep(&fix, now).await;
     assert_eq!(report.failed, vec![room.clone()]);
     // The VTA holds the new pair already; this community has not committed to it.
-    let stored_until = now + chrono::Duration::days(365);
+    let stored_until = now + vtc_service::clock::days(365);
     assert_one_each(&fix, &room, stored_until);
     assert_eq!(
-        owner_until(&fix, &room).await.timestamp(),
-        until.timestamp()
+        vtc_service::clock::unix_secs(owner_until(&fix, &room).await),
+        vtc_service::clock::unix_secs(until)
     );
 
     // A restart: the next pass runs with nothing but what was persisted.
-    let later = now + chrono::Duration::minutes(5);
+    let later = now + vtc_service::clock::minutes(5);
     assert_eq!(sweep(&fix, later).await.renewed, vec![room.clone()]);
-    let new_until = later + chrono::Duration::days(365);
+    let new_until = later + vtc_service::clock::days(365);
     assert_eq!(
         assert_one_each(&fix, &room, new_until),
         ("m-1".into(), "a-1".into())
@@ -683,7 +678,7 @@ async fn a_renewal_cut_off_mid_way_is_finished_by_the_next_pass() {
 async fn retired_rooms_are_not_renewed() {
     let fix = fixture().await;
     let now = whole_now();
-    let until = now + chrono::Duration::days(3);
+    let until = now + vtc_service::clock::days(3);
     // Not hosted here any more: only the owner's record is left.
     seed_owner_record(&fix, "did:example:gone", until).await;
     // Transferred away at its host.
@@ -702,7 +697,7 @@ async fn retired_rooms_are_not_renewed() {
 async fn an_older_rooms_credentials_are_found_in_the_vtas_vault() {
     let fix = fixture().await;
     let now = whole_now();
-    let until = now + chrono::Duration::days(1);
+    let until = now + vtc_service::clock::days(1);
     let room = seed_room(&fix, until).await;
     fix.vta.stored(
         "legacy-m",
@@ -721,7 +716,7 @@ async fn an_older_rooms_credentials_are_found_in_the_vtas_vault() {
     fix.vta.stored("another-a", other.clone());
 
     assert_eq!(sweep(&fix, now).await.renewed, vec![room.clone()]);
-    let new_until = now + chrono::Duration::days(365);
+    let new_until = now + vtc_service::clock::days(365);
     assert_eq!(
         assert_one_each(&fix, &room, new_until),
         ("legacy-m".into(), "legacy-a".into())
@@ -745,9 +740,9 @@ async fn an_older_rooms_credentials_are_found_in_the_vtas_vault() {
 async fn a_lapsed_authority_is_renewed() {
     let fix = fixture().await;
     let now = whole_now();
-    let room = seed_room(&fix, now - chrono::Duration::days(2)).await;
+    let room = seed_room(&fix, now - vtc_service::clock::days(2)).await;
     assert_eq!(sweep(&fix, now).await.renewed, vec![room.clone()]);
-    assert_one_each(&fix, &room, now + chrono::Duration::days(365));
+    assert_one_each(&fix, &room, now + vtc_service::clock::days(365));
     // The renewal rewrites the owner's record; the room's details survive it.
     let r = fix
         .vtc
@@ -770,12 +765,12 @@ async fn a_lapsed_authority_is_renewed() {
 async fn nothing_is_renewed_while_off_or_unlinked() {
     let now = whole_now();
     let fix = fixture_with(None, true).await;
-    seed_room(&fix, now + chrono::Duration::days(1)).await;
+    seed_room(&fix, now + vtc_service::clock::days(1)).await;
     assert_eq!(sweep(&fix, now).await, SweepReport::default());
     assert!(fix.vta.calls().is_empty());
 
     let fix = fixture_with(Some(config()), false).await;
-    let room = seed_room(&fix, now + chrono::Duration::days(1)).await;
+    let room = seed_room(&fix, now + vtc_service::clock::days(1)).await;
     assert_eq!(sweep(&fix, now).await, SweepReport::default());
     assert!(
         community_renewal::record(&fix.vtc.state.community_rooms, &room)

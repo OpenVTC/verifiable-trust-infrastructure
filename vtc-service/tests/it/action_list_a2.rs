@@ -17,6 +17,8 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
+use vtc_service::clock;
 use vti_rooms_dtg::test_support::Party;
 
 use vtc_service::acl::{VtcAclEntry, VtcRole, get_acl_entry, store_acl_entry};
@@ -281,9 +283,9 @@ async fn allow_every_removal(fix: &Fixture) {
             purpose: PolicyPurpose::Removal,
             rego_source: src.into(),
             sha256: sha,
-            activated_at: Some(chrono::Utc::now()),
+            activated_at: Some(SystemTime::now()),
             author_did: "did:key:test".into(),
-            created_at: chrono::Utc::now(),
+            created_at: SystemTime::now(),
             version: 99,
             name: None,
             description: None,
@@ -484,7 +486,7 @@ async fn vti_vtc_023_an_emergency_bootstrap_is_acknowledged_by_the_new_administr
         .install_store
         .mark_emergency_pending(vtc_service::install::PendingEmergencyBootstrap {
             operator_hostname: "ops-host-1".into(),
-            invoked_at: chrono::Utc::now(),
+            invoked_at: SystemTime::now(),
             dids: vec![
                 "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH".into(),
                 "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into(),
@@ -1104,7 +1106,7 @@ async fn an_interrupted_execution_is_reconciled_from_its_effect() {
     let s3 = Party::new();
     let id3 = park(&mut fix, &a, &signed(&a, GRANT, grant(&s3.did)).await).await;
 
-    let now = chrono::Utc::now().timestamp() as u64;
+    let now = clock::unix_secs(SystemTime::now()) as u64;
     for id in [&id1, &id2, &id3] {
         let mut rec = record(&fix, id).await;
         rec.status = vtc_service::admin_actions::Status::Executing;
@@ -1166,7 +1168,7 @@ async fn an_interrupted_policy_upsert_is_reconciled_from_its_revision() {
     // Interrupted before it wrote anything.
     let unwritten = park(&mut fix, &a, &signed(&a, UPSERT, module("unwritten")).await).await;
 
-    let now = chrono::Utc::now().timestamp() as u64;
+    let now = clock::unix_secs(SystemTime::now()) as u64;
     for id in [&written, &unwritten] {
         let mut rec = record(&fix, id).await;
         rec.status = vtc_service::admin_actions::Status::Executing;
@@ -1185,7 +1187,7 @@ async fn an_interrupted_policy_upsert_is_reconciled_from_its_revision() {
             sha256: [0; 32],
             activated_at: None,
             author_did: a.did.clone(),
-            created_at: chrono::Utc::now(),
+            created_at: SystemTime::now(),
             version: 7,
             name: Some("written".into()),
             description: None,

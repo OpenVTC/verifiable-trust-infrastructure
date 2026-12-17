@@ -9,7 +9,7 @@
 //! `credentialSchema`) for any catalog type not already present, and never
 //! overwrites an operator's edits.
 
-use chrono::Utc;
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -53,7 +53,7 @@ pub async fn seed_default_issues(schemas_ks: &KeyspaceHandle) -> Result<(), AppE
             delete_schema(schemas_ks, type_uri).await?;
         }
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     for (type_uri, dtg_type) in DEFAULT_ISSUES_TYPES {
         if schema_exists(schemas_ks, type_uri).await? {
             continue;
@@ -116,7 +116,7 @@ mod tests {
             credential_schema: None,
             kind: SchemaKind::Issues,
             description: None,
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             created_by_did: by.into(),
         };
         store_schema(&ks, &row(SEED_AUTHOR)).await.unwrap();
@@ -149,7 +149,7 @@ mod tests {
             credential_schema: Some(serde_json::json!({ "type": "object" })),
             kind: SchemaKind::Issues,
             description: Some("operator-tuned".into()),
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             created_by_did: "did:key:zAdmin".into(),
         };
         store_schema(&ks, &custom).await.unwrap();

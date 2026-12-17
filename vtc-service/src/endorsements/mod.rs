@@ -34,9 +34,9 @@
 pub(crate) mod ops;
 pub mod storage;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 use uuid::Uuid;
 
 /// `endorsement_type` of a vetter-grant row: the VAC action the grant confers.
@@ -83,18 +83,24 @@ pub struct Endorsement {
     /// before statements and grants stopped being endorsement credentials.
     #[serde(alias = "vecId")]
     pub credential_id: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: SystemTime,
     /// `Some(_)` once `DELETE /v1/credentials/endorsements/{id}`
     /// fires. The row stays in the keyspace for audit + list
     /// surfaces; only the status-list bit + `revoked_at` flip.
     /// (Mirrors the `Tombstone` / `Historical` Member-row
     /// pattern.)
     #[serde(default)]
-    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub revoked_at: Option<SystemTime>,
     /// The credential's `validUntil`. Absent on rows written before it was
     /// recorded; those rows' lifetime is unknown here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub valid_until: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub valid_until: Option<SystemTime>,
     /// Issued by the automatic vetter-grant sweep rather than by an admin. The
     /// sweep revokes only rows that carry this. Absent (false) on every other
     /// row.

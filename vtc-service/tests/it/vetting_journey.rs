@@ -34,12 +34,12 @@
 //! needs the in-process DIDComm harness.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_tdk::secrets_resolver::secrets::Secret;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -398,13 +398,9 @@ async fn a_community_vets_applicants_through_members_it_names_vetters() {
     // Carol names the statement by id and digest; only its signer can
     // withdraw it.
     let resolver = TrustTaskVmResolver::did_key_only();
-    let carols_statement = verify_statement(
-        &from_carol,
-        std::time::SystemTime::from(Utc::now()),
-        &resolver,
-    )
-    .await
-    .unwrap();
+    let carols_statement = verify_statement(&from_carol, SystemTime::now(), &resolver)
+        .await
+        .unwrap();
     let (status, body) = c
         .post_document(
             CAROL_SEED,
@@ -860,15 +856,15 @@ impl Community {
         // Whole seconds, `Z`: the community verifies the proof over the
         // document as it parses it, and a timestamp that does not survive that
         // round trip unchanged (`+00:00`, sub-second digits) breaks the proof.
-        let now = Utc::now();
-        let stamp = |t: chrono::DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let now = SystemTime::now();
+        let stamp = |t: SystemTime| vtc_service::clock::secs(t);
         let mut doc = json!({
             "type": typ,
             "id": format!("urn:uuid:{}", Uuid::new_v4()),
             "issuer": did,
             "recipient": self.did,
             "issuedAt": stamp(now),
-            "expiresAt": stamp(now + Duration::hours(1)),
+            "expiresAt": stamp(now + vtc_service::clock::hours(1)),
             "payload": payload,
         });
         let proof = DataIntegrityProof::sign(&doc, &secret, SignOptions::new())
@@ -936,7 +932,7 @@ impl Community {
                 role: "vetter",
                 challenge: &request_id,
                 domain: &applicant.did,
-                now: std::time::SystemTime::from(Utc::now()),
+                now: SystemTime::now(),
             },
             &resolver,
         )
@@ -995,7 +991,7 @@ impl Community {
             "threadId": session_id,
             "issuer": vetter.did,
             "recipient": applicant.did,
-            "issuedAt": Utc::now().to_rfc3339(),
+            "issuedAt": vtc_service::clock::rfc3339_offset(SystemTime::now()),
             "payload": { "method": method.to_string(), "challenge": challenge },
         });
 
@@ -1008,7 +1004,7 @@ impl Community {
                 community: self.did.clone(),
                 challenge: challenge.clone(),
                 domain: self.did.clone(),
-                issued_at: std::time::SystemTime::from(Utc::now()),
+                issued_at: SystemTime::now(),
                 validity: std::time::Duration::from_secs(15 * 60),
                 claims: vec![
                     VettingCardClaim::try_from(
@@ -1036,12 +1032,12 @@ impl Community {
             challenge: &challenge,
             domain: &self.did,
             required_claims: &required,
-            now: std::time::SystemTime::from(Utc::now()),
+            now: SystemTime::now(),
         };
         let checked: VerifiedVettingCard = verify_card(&card, &expectations, &resolver)
             .await
             .expect("the vetter accepts the card");
-        let now = Utc::now();
+        let now = SystemTime::now();
         let statement = sign_statement(
             StatementDraft {
                 id: format!("urn:uuid:{}", Uuid::new_v4()),
@@ -1061,8 +1057,8 @@ impl Community {
                     declared_relationship: Some(VettingRelationship::None),
                     attestation_text_digest: None,
                 },
-                valid_from: std::time::SystemTime::from(now),
-                valid_until: std::time::SystemTime::from(now + Duration::days(90)),
+                valid_from: now,
+                valid_until: (now + vtc_service::clock::days(90)),
                 session: session.clone(),
             },
             &vetter.key,
@@ -1072,24 +1068,16 @@ impl Community {
 
         // Applicant: the statement verifies and attests to the card she showed.
         let own_card = verify_card(&card, &expectations, &resolver).await.unwrap();
-        verify_statement(
-            &statement,
-            std::time::SystemTime::from(Utc::now()),
-            &resolver,
-        )
-        .await
-        .expect("the statement verifies")
-        .check_against_card(&own_card)
-        .expect("the statement is about the card the applicant showed");
-        verify_statement(
-            &statement,
-            std::time::SystemTime::from(Utc::now()),
-            &resolver,
-        )
-        .await
-        .unwrap()
-        .check_against_session(&session)
-        .expect("the statement cites the session it was made in");
+        verify_statement(&statement, SystemTime::now(), &resolver)
+            .await
+            .expect("the statement verifies")
+            .check_against_card(&own_card)
+            .expect("the statement is about the card the applicant showed");
+        verify_statement(&statement, SystemTime::now(), &resolver)
+            .await
+            .unwrap()
+            .check_against_session(&session)
+            .expect("the statement cites the session it was made in");
         statement
     }
 
@@ -1122,15 +1110,13 @@ fn did_key(seed: [u8; 32]) -> (String, Secret) {
 }
 
 fn day(offset: i64) -> String {
-    (Utc::now() + Duration::days(offset))
-        .format("%Y-%m-%d")
-        .to_string()
+    vtc_service::clock::date(vtc_service::clock::shift_days(SystemTime::now(), offset))
 }
 
 /// A member row and ACL entry for `did`, admitted `days_ago`.
 async fn seed_member_row(vtc: &TestVtc, did: &str, days_ago: i64) {
     let mut member = vtc_service::members::Member::fresh(did);
-    member.joined_at = Utc::now() - Duration::days(days_ago);
+    member.joined_at = vtc_service::clock::shift_days(SystemTime::now(), -days_ago);
     vtc_service::members::storage::store_member(&vtc.state.members_ks, &member)
         .await
         .expect("store member");
@@ -1169,15 +1155,15 @@ async fn admin_document(
     payload: Value,
 ) -> (StatusCode, Value) {
     let (did, secret) = did_key(seed);
-    let now = Utc::now();
-    let stamp = |t: chrono::DateTime<Utc>| t.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let now = SystemTime::now();
+    let stamp = |t: SystemTime| vtc_service::clock::secs(t);
     let mut doc = json!({
         "type": typ,
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "issuer": did,
         "recipient": vtc_did,
         "issuedAt": stamp(now),
-        "expiresAt": stamp(now + Duration::hours(1)),
+        "expiresAt": stamp(now + vtc_service::clock::hours(1)),
         "payload": payload,
     });
     let proof = DataIntegrityProof::sign(&doc, &secret, SignOptions::new())
@@ -1352,9 +1338,9 @@ async fn a_lapsed_grant_reads_expired_and_a_withdrawn_one_still_reads_revoked() 
         claim: json!({ "role": "vetter" }),
         status_list_index: 4001,
         credential_id: format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-        created_at: Utc::now() - chrono::Duration::days(400),
+        created_at: (SystemTime::now() - vtc_service::clock::days(400)),
         revoked_at: None,
-        valid_until: Some(Utc::now() - chrono::Duration::days(35)),
+        valid_until: Some(SystemTime::now() - vtc_service::clock::days(35)),
         auto_granted: false,
         credential: None,
     };
@@ -1381,9 +1367,9 @@ async fn a_lapsed_grant_reads_expired_and_a_withdrawn_one_still_reads_revoked() 
     // have ended, and the answer is the stronger statement.
     let withdrawn = Endorsement {
         id: uuid::Uuid::new_v4(),
-        created_at: Utc::now() - chrono::Duration::days(10),
-        valid_until: Some(Utc::now() - chrono::Duration::days(1)),
-        revoked_at: Some(Utc::now() - chrono::Duration::days(2)),
+        created_at: (SystemTime::now() - vtc_service::clock::days(10)),
+        valid_until: Some(SystemTime::now() - vtc_service::clock::days(1)),
+        revoked_at: Some(SystemTime::now() - vtc_service::clock::days(2)),
         status_list_index: 4002,
         credential_id: format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         ..lapsed.clone()

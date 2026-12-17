@@ -438,12 +438,8 @@ pub async fn submit_inner(
     // Evidence a wallet presented into a session the applicant opened without a
     // request is held for this submission (`wallet-session/start/0.1` consumer
     // rule 11); each credential counts only toward its session's criterion.
-    let held = crate::oid4vp::session::held_for(
-        &state.oid4vp_sessions_ks,
-        &applicant_did,
-        chrono::DateTime::<chrono::Utc>::from(now),
-    )
-    .await?;
+    let held =
+        crate::oid4vp::session::held_for(&state.oid4vp_sessions_ks, &applicant_did, now).await?;
     let mut credentials =
         criteria::verify_embedded_credentials(state, &applicant_did, &vp, now).await?;
     for session in &held {
@@ -546,7 +542,7 @@ async fn record_wallet_evidence(
         &state.oid4vp_sessions_ks,
         session_ids,
         request_id,
-        chrono::DateTime::<chrono::Utc>::from(now),
+        now,
     )
     .await
     {

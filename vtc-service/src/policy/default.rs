@@ -28,7 +28,7 @@
 //! observable signal — the `authorDid` field on the Policy row
 //! already tells the story.
 
-use chrono::Utc;
+use std::time::SystemTime;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 use vti_common::error::AppError;
@@ -184,7 +184,7 @@ pub async fn install_defaults(
             1,
         );
         policy.id = id;
-        policy.activated_at = Some(Utc::now());
+        policy.activated_at = Some(SystemTime::now());
 
         store_policy(policies_ks, &policy).await?;
         set_active_policy_id(active_policies_ks, *purpose, id).await?;
@@ -305,7 +305,7 @@ pub async fn upgrade_legacy_ceremony_defaults(
             version,
         );
         policy.id = id;
-        policy.activated_at = Some(Utc::now());
+        policy.activated_at = Some(SystemTime::now());
 
         store_policy(policies_ks, &policy).await?;
         set_active_policy_id(active_policies_ks, purpose, id).await?;
@@ -463,7 +463,7 @@ pub async fn upgrade_stale_personhood_default(
         version,
     );
     policy.id = id;
-    policy.activated_at = Some(Utc::now());
+    policy.activated_at = Some(SystemTime::now());
 
     store_policy(policies_ks, &policy).await?;
     set_active_policy_id(active_policies_ks, purpose, id).await?;
@@ -626,7 +626,7 @@ async fn upgrade_stale_default(
         version,
     );
     policy.id = id;
-    policy.activated_at = Some(Utc::now());
+    policy.activated_at = Some(SystemTime::now());
     store_policy(policies_ks, &policy).await?;
     set_active_policy_id(active_policies_ks, purpose, id).await?;
     warn!(
@@ -758,7 +758,7 @@ mod tests {
             1,
         );
         p.id = legacy_id;
-        p.activated_at = Some(Utc::now());
+        p.activated_at = Some(SystemTime::now());
         store_policy(&policies_ks, &p).await.unwrap();
         set_active_policy_id(&active_ks, PolicyPurpose::Join, legacy_id)
             .await
@@ -823,7 +823,7 @@ mod tests {
             1,
         );
         operator_policy.id = operator_id;
-        operator_policy.activated_at = Some(Utc::now());
+        operator_policy.activated_at = Some(SystemTime::now());
         store_policy(&policies_ks, &operator_policy).await.unwrap();
         set_active_policy_id(&active_ks, PolicyPurpose::Join, operator_id)
             .await
@@ -1350,7 +1350,7 @@ allow if {
             1,
         );
         p.id = id;
-        p.activated_at = Some(Utc::now());
+        p.activated_at = Some(SystemTime::now());
         store_policy(policies_ks, &p).await.unwrap();
         set_active_policy_id(active_ks, PolicyPurpose::Personhood, id)
             .await
@@ -2179,7 +2179,7 @@ else := {"effect": "allow"} if {
             1,
         );
         p.id = id;
-        p.activated_at = Some(Utc::now());
+        p.activated_at = Some(SystemTime::now());
         store_policy(policies_ks, &p).await.unwrap();
         set_active_policy_id(active_ks, PolicyPurpose::Rooms, id)
             .await

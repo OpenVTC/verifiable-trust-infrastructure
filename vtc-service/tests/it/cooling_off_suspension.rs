@@ -20,6 +20,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_audit::{AuditEvent, AuditSeverity};
 use vti_rooms_dtg::test_support::Party;
 
@@ -806,9 +807,9 @@ async fn allow_every_removal(fix: &Fixture) {
             purpose: PolicyPurpose::Removal,
             rego_source: src.into(),
             sha256: sha,
-            activated_at: Some(chrono::Utc::now()),
+            activated_at: Some(SystemTime::now()),
             author_did: "did:key:test".into(),
-            created_at: chrono::Utc::now(),
+            created_at: SystemTime::now(),
             version: 99,
             name: None,
             description: None,

@@ -9,8 +9,8 @@
 //! `did:key`, with the soft EdDSA harness producing the WebAuthn assertions.
 
 use axum::http::StatusCode;
-use chrono::Utc;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use uuid::Uuid;
 use vtc_audit::{AuditEnvelope, AuditEvent};
 use vtc_service::acl::{AdminAuthority, VtcAclEntry, VtcRole, store_acl_entry};
@@ -141,11 +141,11 @@ async fn build_fixture_with(with_audit: bool, ca: Option<&AttestationCa>) -> Fix
             credential_id: bootstrap_cred_id_hex.clone(),
             label: "install".into(),
             transports: Vec::new(),
-            registered_at: Utc::now(),
+            registered_at: SystemTime::now(),
             last_used_at: None,
         }],
         extensions: Value::Null,
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
     };
     store_admin_entry(&vtc.state.passkey_ks, &admin_entry)
         .await

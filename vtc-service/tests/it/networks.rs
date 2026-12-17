@@ -3,12 +3,13 @@
 //! and its code asserted (the error-code census names these tests).
 
 use std::sync::Arc;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use axum::extract::State as AxState;
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use vtc_service::credentials::LocalSigner;
@@ -86,7 +87,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
     let identity = Identity::generate();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    let at = Utc::now() - Duration::seconds(60);
+    let at = SystemTime::now() - clock::seconds(60);
     let mut listing = listing_vsc(
         identity.did(),
         community,
@@ -95,7 +96,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
             iri: format!("{url}/gf"),
             version: "1.0".into(),
         },
-        std::time::SystemTime::from(at),
+        at,
         credential_status(&url, 0),
     )
     .unwrap();
@@ -103,8 +104,8 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
     let offer = membership_offer(
         identity.did(),
         community,
-        std::time::SystemTime::from(at),
-        Some(std::time::SystemTime::from(at + Duration::days(30))),
+        at,
+        Some(at + clock::days(30)),
         json!([]),
     );
     let did = identity.did().to_string();
@@ -161,7 +162,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                     "issuer": me,
                     "recipient": issuer,
                     "threadId": doc["id"],
-                    "issuedAt": Utc::now(),
+                    "issuedAt": vtc_service::clock::rfc3339(SystemTime::now()),
                     "payload": payload,
                 })),
             )
@@ -236,7 +237,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                     &issuer,
                     &me,
                     &LocalDidKeyResolver,
-                    std::time::SystemTime::from(Utc::now()),
+                    SystemTime::now(),
                 )
                 .await
                 else {
@@ -246,7 +247,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                     &me,
                     &reg.group,
                     &doc,
-                    std::time::SystemTime::from(Utc::now() - Duration::seconds(30)),
+                    SystemTime::now() - clock::seconds(30),
                     json!([]),
                 )
                 .unwrap();
@@ -255,7 +256,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                 answer(json!({ "group": {
                     "member": issuer, "role": reg.role, "group": reg.group,
                     "endpoint": reg.endpoint, "registration": doc, "acceptance": acc,
-                    "registeredAt": Utc::now(),
+                    "registeredAt": vtc_service::clock::rfc3339(SystemTime::now()),
                 } }))
             }
             "vtn/membership/acknowledge" => {
@@ -267,7 +268,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                     &n.offer,
                     &issuer,
                     &LocalDidKeyResolver,
-                    std::time::SystemTime::from(Utc::now()),
+                    SystemTime::now(),
                 )
                 .await
                 .is_err()
@@ -290,7 +291,7 @@ async fn fake_network(community: &str, required: bool) -> (String, String, Share
                     &n.listing,
                     n.grant.as_ref(),
                     &LocalDidKeyResolver,
-                    std::time::SystemTime::from(Utc::now()),
+                    SystemTime::now(),
                 )
                 .await
                 .is_err()
@@ -332,11 +333,11 @@ async fn fixture() -> Fixture {
         .unwrap();
     let admin = GatedAdmin::new(&vtc).await;
     // A group with a DID of its own, to serve the network's admins.
-    let now = Utc::now();
+    let now = SystemTime::now();
     let group: vtc_service::groups::Group = serde_json::from_value(json!({
         "groupId": "admins", "groupDid": Identity::generate().did(), "signingKeyId": "k",
         "name": "Admins", "joinPolicy": "closed", "visibility": "members", "showMembers": "admins",
-        "issuesCredentials": true, "createdAt": now, "updatedAt": now,
+        "issuesCredentials": true, "createdAt": vtc_service::clock::rfc3339(now), "updatedAt": vtc_service::clock::rfc3339(now),
     }))
     .unwrap();
     vtc_service::groups::put(vtc.state.directory.ks(), &group)
@@ -570,8 +571,8 @@ async fn envelope(origin: &Identity, hop: &Identity, group: &str) -> Value {
             body: "09:00 UTC".into(),
             reply_to: None,
         },
-        (Duration::hours(1)).to_std().unwrap(),
-        std::time::SystemTime::from(Utc::now()),
+        clock::hours(1),
+        SystemTime::now(),
     )
     .await
     .unwrap();
@@ -587,7 +588,7 @@ async fn delivery(network: &Identity, to: &str, role: &str, envelope: &Value) ->
         "type": DELIVER,
         "issuer": network.did(),
         "recipient": to,
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": clock::rfc3339_offset(SystemTime::now()),
         "payload": { "role": role, "envelope": envelope },
     });
     network

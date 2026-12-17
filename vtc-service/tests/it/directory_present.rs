@@ -5,8 +5,9 @@
 //! what the error-code census reads.
 
 use axum::http::StatusCode;
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
+use vtc_service::clock;
 use vti_rooms_dtg::test_support::{Party, sign_as};
 
 use crate::common::second_party::GatedAdmin;
@@ -93,8 +94,8 @@ async fn credential(issuer: &Party, subject: &str, claims: Value, valid_days: i6
             "@context": ["https://www.w3.org/ns/credentials/v2"],
             "type": ["VerifiableCredential", TYPE],
             "issuer": issuer.did,
-            "validFrom": (Utc::now() - Duration::days(1)).to_rfc3339(),
-            "validUntil": (Utc::now() + Duration::days(valid_days)).to_rfc3339(),
+            "validFrom": clock::rfc3339_offset(SystemTime::now() - clock::days(1)),
+            "validUntil": clock::rfc3339_offset(SystemTime::now() + clock::days(valid_days)),
             "credentialSubject": subject_claims,
         }),
     )
@@ -349,7 +350,7 @@ async fn a_lapsed_verified_value_is_withdrawn() {
         .unwrap();
     let mut lapsed = before.clone();
     lapsed.values.get_mut(FIELD).unwrap()["validUntil"] =
-        json!((Utc::now() - Duration::minutes(1)).to_rfc3339());
+        json!(clock::rfc3339_offset(SystemTime::now() - clock::minutes(1)));
     let applied = vtc_service::directory::cards::Applied {
         card: lapsed,
         changed: vec![FIELD.into()],
