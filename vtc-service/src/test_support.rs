@@ -22,7 +22,9 @@
 
 pub mod response_conformance;
 
+use crate::clock;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
@@ -90,7 +92,7 @@ pub fn oid4vp_test_eudi_identity(id: &str, seed: u8) -> crate::oid4vp::VerifierI
     let checked = crate::oid4vp::x509::check_chain(
         &record,
         format!("{leaf}{ca}").as_bytes(),
-        chrono::Utc::now().timestamp(),
+        clock::unix_secs(SystemTime::now()),
     )
     .expect("the test chain is accepted");
     record.x5c = Some(checked.x5c);
@@ -1353,7 +1355,7 @@ mod transport_harness {
             "id": format!("urn:uuid:{}", Uuid::new_v4()),
             "issuer": issuer,
             "recipient": recipient,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": crate::clock::secs(std::time::SystemTime::now()),
             "expiresAt": "2099-01-01T00:00:00Z",
             "payload": payload,
         })
@@ -1740,7 +1742,7 @@ mod transport_harness {
             obj.insert("recipient".into(), json!(to));
             obj.insert(
                 "issuedAt".into(),
-                json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                json!(crate::clock::secs(std::time::SystemTime::now())),
             );
             obj.remove("proof");
             // `authentication`, not the `assertionMethod` of
@@ -1864,7 +1866,7 @@ mod transport_harness {
             let header = json!({ "typ": "openid4vci-proof+jwt", "alg": "EdDSA",
                                  "kid": self.signing_secret.id });
             let payload = json!({ "iss": self.did, "aud": issuer,
-                                  "iat": chrono::Utc::now().timestamp(),
+                                  "iat": crate::clock::unix_secs(std::time::SystemTime::now()),
                                   "nonce": pre_authorized_code });
             let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).expect("header"));
             let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("payload"));

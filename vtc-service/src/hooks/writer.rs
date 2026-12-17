@@ -183,6 +183,7 @@ impl DidcommCapabilityWriter {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use std::time::SystemTime;
 
     use super::*;
     use crate::hooks::reply::PendingReplies;
@@ -209,7 +210,7 @@ mod tests {
             "did:example:signer".into(),
             "openvtc".into(),
             None,
-            chrono::Utc::now(),
+            SystemTime::now(),
         )
     }
 

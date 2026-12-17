@@ -939,7 +939,7 @@ mod tests {
     /// which is what the minting half reads instead of a list of its own.
     async fn grant_vetter(state: &AppState, did: &str) {
         let mut member = Member::fresh(did);
-        member.joined_at = chrono::Utc::now() - chrono::Duration::days(1);
+        member.joined_at = crate::clock::sub(std::time::SystemTime::now(), crate::clock::days(1));
         store_member(&state.members_ks, &member).await.unwrap();
         let row = Endorsement {
             id: Uuid::new_v4(),
@@ -949,7 +949,7 @@ mod tests {
             claim: json!({ "role": "vetter" }),
             status_list_index: 0,
             credential_id: format!("urn:uuid:{}", Uuid::new_v4()),
-            created_at: chrono::Utc::now() - chrono::Duration::hours(1),
+            created_at: crate::clock::sub(std::time::SystemTime::now(), crate::clock::hours(1)),
             revoked_at: None,
             valid_until: None,
             auto_granted: false,
@@ -1039,7 +1039,8 @@ mod tests {
         // A member who is not a vetter is refused before any crypto happens.
         grant_vetter(&state, VETTER).await;
         let mut stranger_member = Member::fresh(STRANGER);
-        stranger_member.joined_at = chrono::Utc::now() - chrono::Duration::days(1);
+        stranger_member.joined_at =
+            crate::clock::sub(std::time::SystemTime::now(), crate::clock::days(1));
         store_member(&state.members_ks, &stranger_member)
             .await
             .unwrap();

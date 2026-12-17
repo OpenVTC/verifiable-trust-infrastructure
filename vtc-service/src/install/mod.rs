@@ -31,10 +31,12 @@ pub(crate) mod ops;
 pub mod state_machine;
 pub mod token;
 
+use crate::clock;
 pub use state_machine::{
     InstallTokenState, InstallTokenStore, InviteGrant, InvitedAuthority, PendingBreakGlassAcl,
     PendingEmergencyBootstrap, StartClaimOutcome,
 };
+use std::time::SystemTime;
 pub use token::{
     INSTALL_AUDIENCE, INSTALL_SESSION_AUDIENCE, INSTALL_SESSION_DEFAULT_TTL_SECS, INSTALL_SUBJECT,
     INSTALL_TOKEN_DEFAULT_TTL_SECS, InstallSessionClaims, InstallTokenClaims, InstallTokenSigner,
@@ -77,11 +79,11 @@ pub async fn write_invite_entry(
     install_store: &InstallTokenStore,
     jti: &uuid::Uuid,
     mut entry: crate::acl::VtcAclEntry,
-    invite_expires: chrono::DateTime<chrono::Utc>,
+    invite_expires: SystemTime,
     floor: Option<u64>,
     replacing: Option<Vec<u8>>,
 ) -> Result<(), vti_common::error::AppError> {
-    let expires_at = (invite_expires.timestamp().max(0) as u64).max(floor.unwrap_or(0));
+    let expires_at = (clock::unix_secs(invite_expires).max(0) as u64).max(floor.unwrap_or(0));
     entry.expires_at = Some(expires_at);
     // The record first: a crash before the entry leaves a record matching
     // nothing, never an entry no revocation can find.
@@ -151,7 +153,7 @@ pub async fn record_offline_acl_write(
             role: role.map(|r| r.to_string()).unwrap_or_default(),
             contexts: contexts.to_vec(),
             operator_hostname: gethostname::gethostname().to_string_lossy().into_owned(),
-            invoked_at: chrono::Utc::now(),
+            invoked_at: SystemTime::now(),
             admins,
         })
         .await

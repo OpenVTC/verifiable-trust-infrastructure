@@ -25,11 +25,12 @@
 //! The keyspace is encrypted at rest and excluded from backup; the sweeper
 //! closes sessions at `expiresAt` and drops records once nothing can read them.
 
+use crate::clock;
 use std::sync::LazyLock;
+use std::time::{Duration, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -42,7 +43,7 @@ use crate::store::KeyspaceHandle;
 /// How long a closed session's record is kept for the applicant's
 /// `wallet-session/status` poll when it holds no evidence still waiting for a
 /// submission (status consumer rule 8).
-pub const CLOSED_RECORD_RETENTION: Duration = Duration::hours(1);
+pub const CLOSED_RECORD_RETENTION: Duration = clock::hours(1);
 
 const KEY_PREFIX: &str = "session:";
 
@@ -175,14 +176,18 @@ pub struct WalletSession {
     pub reason: Option<RefusalReason>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<WalletEvidence>,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub closed_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub closed_at: Option<SystemTime>,
     /// When evidence not bound to a join request is discarded unclaimed
     /// (start consumer rule 11).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub held_until: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub held_until: Option<SystemTime>,
     /// Set on an event's **door session** (`vtc/events/checkin/ticket-session/start/0.1`,
     /// VTI-EVT-173): the session asks for that event's ticket, its opener (`applicant_did`)
     /// is the door, and it ends in a door outcome rather than join evidence. `None` on a join
@@ -269,18 +274,18 @@ impl WalletSession {
             requirements_digest: self.requirements_digest.clone(),
             holder: evidence.holder.clone(),
             credentials: evidence.credentials.clone(),
-            presented_at: std::time::SystemTime::from(self.closed_at.unwrap_or(self.created_at)),
+            presented_at: self.closed_at.unwrap_or(self.created_at),
         })
     }
 
     /// Whether the session is still open at `now`.
-    pub fn open_at(&self, now: DateTime<Utc>) -> bool {
+    pub fn open_at(&self, now: SystemTime) -> bool {
         self.phase.is_open() && now < self.expires_at
     }
 
     /// Close the session as `phase`, dropping the response key and the
     /// request object.
-    fn close(&mut self, phase: SessionPhase, now: DateTime<Utc>) {
+    fn close(&mut self, phase: SessionPhase, now: SystemTime) {
         self.phase = phase;
         self.response_key = None;
         self.request_object = None;
@@ -289,7 +294,7 @@ impl WalletSession {
 
     /// When the record may be dropped: a while after it closed, or when its
     /// held evidence lapses, whichever is later.
-    fn drop_after(&self) -> Option<DateTime<Utc>> {
+    fn drop_after(&self) -> Option<SystemTime> {
         let closed = self.closed_at? + CLOSED_RECORD_RETENTION;
         Some(match self.held_until {
             Some(held) if held > closed => held,
@@ -336,7 +341,7 @@ pub async fn list(ks: &KeyspaceHandle) -> Result<Vec<WalletSession>, AppError> {
 pub async fn open_count(
     ks: &KeyspaceHandle,
     applicant_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<usize, AppError> {
     Ok(list(ks)
         .await?
@@ -351,7 +356,7 @@ pub async fn open_count(
 pub async fn take_request_object(
     ks: &KeyspaceHandle,
     id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<String>, AppError> {
     let _guard = SESSION_LOCK.lock().await;
     let Some(mut session) = get(ks, id).await? else {
@@ -374,7 +379,7 @@ pub async fn take_request_object(
 pub async fn claim_for_response(
     ks: &KeyspaceHandle,
     id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<WalletSession>, AppError> {
     let _guard = SESSION_LOCK.lock().await;
     let Some(mut session) = get(ks, id).await? else {
@@ -398,7 +403,7 @@ pub async fn finish(
     id: &str,
     outcome: Result<WalletEvidence, RefusalReason>,
     hold: Duration,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<WalletSession, AppError> {
     let _guard = SESSION_LOCK.lock().await;
     let mut session = get(ks, id)
@@ -428,7 +433,7 @@ pub async fn finish_door(
     ks: &KeyspaceHandle,
     id: &str,
     outcome: DoorOutcome,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<WalletSession, AppError> {
     let _guard = SESSION_LOCK.lock().await;
     let mut session = get(ks, id)
@@ -452,7 +457,7 @@ pub async fn finish_door(
 pub async fn held_for(
     ks: &KeyspaceHandle,
     applicant_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<WalletSession>, AppError> {
     Ok(list(ks)
         .await?
@@ -476,7 +481,7 @@ pub async fn bind_to_request(
     ks: &KeyspaceHandle,
     ids: &[String],
     request_id: Uuid,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<WalletSession>, AppError> {
     let _guard = SESSION_LOCK.lock().await;
     let mut bound = Vec::new();
@@ -501,7 +506,7 @@ pub async fn bind_to_request(
 /// A session left `verifying` by a process that died mid-check is closed as
 /// `refused` once it is past `expiresAt`: its response key is already gone,
 /// so it cannot be finished, and `presentationInvalid` is the honest account.
-pub async fn sweep(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<(usize, usize), AppError> {
+pub async fn sweep(ks: &KeyspaceHandle, now: SystemTime) -> Result<(usize, usize), AppError> {
     let _guard = SESSION_LOCK.lock().await;
     let (mut expired, mut dropped) = (0, 0);
     for mut session in list(ks).await? {
@@ -530,7 +535,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn session(id: &str, applicant: &str, now: DateTime<Utc>) -> WalletSession {
+    fn session(id: &str, applicant: &str, now: SystemTime) -> WalletSession {
         WalletSession {
             id: id.into(),
             applicant_did: applicant.into(),
@@ -551,7 +556,7 @@ mod tests {
             reason: None,
             evidence: None,
             created_at: now,
-            expires_at: now + Duration::minutes(10),
+            expires_at: now + clock::minutes(10),
             closed_at: None,
             held_until: None,
             door: None,
@@ -583,7 +588,7 @@ mod tests {
     #[tokio::test]
     async fn the_request_object_is_handed_out_once() {
         let (_dir, ks) = ks().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         insert(&ks, &session("s1", "did:key:a", now)).await.unwrap();
         assert_eq!(
             take_request_object(&ks, "s1", now)
@@ -602,7 +607,7 @@ mod tests {
     #[tokio::test]
     async fn only_one_response_can_claim_a_session() {
         let (_dir, ks) = ks().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         insert(&ks, &session("s1", "did:key:a", now)).await.unwrap();
         let claimed = claim_for_response(&ks, "s1", now).await.unwrap().unwrap();
         assert_eq!(claimed.response_key.as_deref(), Some("scalar"));
@@ -619,9 +624,9 @@ mod tests {
     #[tokio::test]
     async fn an_expired_session_answers_nothing() {
         let (_dir, ks) = ks().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         insert(&ks, &session("s1", "did:key:a", now)).await.unwrap();
-        let later = now + Duration::minutes(11);
+        let later = now + clock::minutes(11);
         assert_eq!(take_request_object(&ks, "s1", later).await.unwrap(), None);
         assert!(
             claim_for_response(&ks, "s1", later)
@@ -636,7 +641,7 @@ mod tests {
     #[tokio::test]
     async fn only_unbound_evidence_is_held() {
         let (_dir, ks) = ks().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         insert(&ks, &session("s1", "did:key:a", now)).await.unwrap();
         let mut bound = session("s2", "did:key:a", now);
         bound.request_id = Some(Uuid::new_v4());
@@ -644,7 +649,7 @@ mod tests {
         for id in ["s1", "s2"] {
             claim_for_response(&ks, id, now).await.unwrap().unwrap();
         }
-        let hold = Duration::hours(6);
+        let hold = clock::hours(6);
         let s1 = finish(&ks, "s1", Ok(evidence()), hold, now).await.unwrap();
         assert_eq!(s1.held_until, Some(now + hold));
         assert_eq!(s1.phase, SessionPhase::Presented);
@@ -658,7 +663,7 @@ mod tests {
     #[tokio::test]
     async fn the_sweeper_closes_and_then_drops() {
         let (_dir, ks) = ks().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         insert(&ks, &session("open", "did:key:a", now))
             .await
             .unwrap();
@@ -671,7 +676,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(sweep(&ks, now).await.unwrap(), (0, 0));
-        let past = now + Duration::minutes(11);
+        let past = now + clock::minutes(11);
         assert_eq!(sweep(&ks, past).await.unwrap(), (2, 0));
         let open = get(&ks, "open").await.unwrap().unwrap();
         assert_eq!(open.phase, SessionPhase::Expired);
@@ -690,19 +695,19 @@ mod tests {
     #[tokio::test]
     async fn held_evidence_outlives_the_closed_record_retention() {
         let (_dir, ks) = ks().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         insert(&ks, &session("s1", "did:key:a", now)).await.unwrap();
         claim_for_response(&ks, "s1", now).await.unwrap().unwrap();
-        finish(&ks, "s1", Ok(evidence()), Duration::hours(6), now)
+        finish(&ks, "s1", Ok(evidence()), clock::hours(6), now)
             .await
             .unwrap();
-        assert_eq!(sweep(&ks, now + Duration::hours(2)).await.unwrap(), (0, 0));
-        assert_eq!(sweep(&ks, now + Duration::hours(6)).await.unwrap(), (0, 1));
+        assert_eq!(sweep(&ks, now + clock::hours(2)).await.unwrap(), (0, 0));
+        assert_eq!(sweep(&ks, now + clock::hours(6)).await.unwrap(), (0, 1));
     }
 
     #[test]
     fn open_counts_only_this_applicants_open_sessions() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let mut closed = session("c", "did:key:a", now);
         closed.close(SessionPhase::Expired, now);
         assert!(!closed.open_at(now));

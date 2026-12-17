@@ -29,8 +29,8 @@
 //! shape for the same reason.
 
 use std::path::PathBuf;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use uuid::Uuid;
 use vti_common::store::KeyspaceHandle;
 
@@ -79,10 +79,10 @@ fn state_label(state: SyncJobState) -> &'static str {
 /// scheduled when it was, and the RTBF timer identifies its own jobs by it.
 /// Clearing it would hide an erasure-batched removal from the timer that is
 /// meant to be holding it.
-pub fn requeue(job: &mut SyncJob, now: DateTime<Utc>) {
+pub fn requeue(job: &mut SyncJob, now: SystemTime) {
     job.state = SyncJobState::Pending;
     job.attempts = 0;
-    job.next_attempt_at = std::time::SystemTime::from(now);
+    job.next_attempt_at = now;
     job.last_error = None;
 }
 
@@ -128,10 +128,7 @@ pub async fn run_list(config_path: Option<PathBuf>, all: bool) -> CliResult {
             println!("    error:  {err}");
         }
         if let Some(at) = j.last_attempted_at {
-            println!(
-                "    last attempt: {}",
-                chrono::DateTime::<chrono::Utc>::from(at)
-            );
+            println!("    last attempt: {}", crate::clock::display(at));
         }
     }
 
@@ -194,7 +191,7 @@ pub async fn run_retry(
         return Ok(());
     }
 
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut requeued = 0usize;
     for mut job in targets {
         // Only `Failed` rows are eligible. A pending or in-flight row belongs
@@ -267,6 +264,7 @@ pub async fn run_discard(config_path: Option<PathBuf>, job_id: String) -> CliRes
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
+    use crate::clock;
 
     use super::*;
     use crate::registry::SyncJobKind;
@@ -291,7 +289,7 @@ mod tests {
             "permanent registry failure: registry rejected registry/record/put: unsupportedType"
                 .into(),
         );
-        job.next_attempt_at = std::time::SystemTime::from(Utc::now() + chrono::Duration::days(1));
+        job.next_attempt_at = SystemTime::now() + clock::days(1);
         job
     }
 
@@ -304,14 +302,14 @@ mod tests {
         let mut job = failed(SyncJobKind::PublishMember, "did:key:zMember");
         store_sync_job(&ks, &job).await.unwrap();
 
-        requeue(&mut job, Utc::now());
+        requeue(&mut job, SystemTime::now());
         store_sync_job(&ks, &job).await.unwrap();
 
         let back = get_sync_job(&ks, job.id).await.unwrap().unwrap();
         assert_eq!(back.state, SyncJobState::Pending);
         assert_eq!(back.attempts, 0);
         assert!(back.last_error.is_none());
-        assert!(back.is_dispatchable(std::time::SystemTime::from(Utc::now())));
+        assert!(back.is_dispatchable(SystemTime::now()));
     }
 
     /// `rtbf_batched` survives a requeue. It is how the RTBF timer recognises
@@ -322,7 +320,7 @@ mod tests {
         let mut job = failed(SyncJobKind::MarkDeparted, "did:key:zGone");
         job.rtbf_batched = true;
 
-        requeue(&mut job, Utc::now());
+        requeue(&mut job, SystemTime::now());
 
         assert!(job.rtbf_batched, "RTBF marker must survive a retry");
     }

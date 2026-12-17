@@ -21,6 +21,8 @@
 
 use reqwest::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use vtc_service::acl::{VtcAclEntry, VtcRole, store_acl_entry};
 use vtc_service::test_support::MockVtc;
@@ -276,7 +278,7 @@ async fn unsigned_authenticate_document_is_not_claimed_by_the_di_path() {
     let unsigned = json!({
         "id": "urn:uuid:unsigned-1",
         "type": AUTHENTICATE_TASK,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": clock::secs(SystemTime::now()),
         "issuer": did,
         "recipient": vta_did,
         "payload": { "challenge": challenge, "sessionId": session_id },
@@ -397,7 +399,7 @@ fn sign_received(doc: &mut Value, seed: u8, vm: &str, purpose: &str, created: &s
 
 /// Now, on a whole second, as JavaScript's `toISOString()` writes it.
 fn javascript_whole_second_now() -> String {
-    format!("{}.000Z", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S"))
+    format!("{}.000Z", clock::local_secs(SystemTime::now()))
 }
 
 /// VTI-45, over HTTP: a login document as a JavaScript producer signs it on a

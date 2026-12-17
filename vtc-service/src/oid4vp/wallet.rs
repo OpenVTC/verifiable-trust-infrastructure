@@ -21,7 +21,9 @@
 //!
 //! and then records the evidence on the session.
 
+use crate::clock;
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 use affinidi_oid4vc_core::jwe::{ContentEncryption, EcdhEsDecryptionKey};
 use affinidi_openid4vp::dcql::CandidateCredential;
@@ -32,7 +34,6 @@ use affinidi_openid4vp::response::{DirectPostJwt, receive_direct_post_jwt};
 use affinidi_openid4vp::{ClientId, DcqlQuery};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Map, Value, json};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -174,7 +175,7 @@ pub async fn start(
     criterion_digest: &str,
     request_id: Option<&str>,
     prefix: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Started, StartRefusal> {
     let (cfg, public_url, community_name) = {
         let config = state.config.read().await;
@@ -186,13 +187,9 @@ pub async fn start(
     };
 
     // Rule 1: a criterion the community publishes, or still honours.
-    let served = crate::join::criteria::served_by_digest(
-        state,
-        criterion_digest,
-        std::time::SystemTime::from(now),
-    )
-    .await?
-    .ok_or(StartRefusal::CriterionNotFound)?;
+    let served = crate::join::criteria::served_by_digest(state, criterion_digest, now)
+        .await?
+        .ok_or(StartRefusal::CriterionNotFound)?;
     let query = served.stored.dcql()?;
     let published_query = served
         .json
@@ -313,7 +310,7 @@ pub(crate) async fn open_request(
     opener_did: &str,
     query: DcqlQuery,
     published_query: Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(WalletSession, String), StartRefusal> {
     let identity = &verifier.identity;
     let public_url = verifier.public_url.as_str();
@@ -325,7 +322,7 @@ pub(crate) async fn open_request(
         .public_jwk()
         .map_err(|e| AppError::Internal(format!("response key: {e}")))?;
     let encs = enc_values_of(identity.kind);
-    let expires_at = now + Duration::seconds(cfg.session_ttl_secs as i64);
+    let expires_at = now + clock::seconds(cfg.session_ttl_secs as i64);
 
     let client_id = identity
         .client_id()
@@ -362,7 +359,7 @@ pub(crate) async fn open_request(
     // swiyu trust statements. One that has expired is left out: the wallet
     // would refuse it, and it says nothing a missing one does not.
     request.verifier_info = identity.verifier_info.as_deref().and_then(|entries| {
-        let (kept, expired) = super::trust_statement::current(entries, now.timestamp());
+        let (kept, expired) = super::trust_statement::current(entries, clock::unix_secs(now));
         for s in &expired {
             warn!(identity = %identity.id, expired_at = %super::trust_statement::timestamp(s.exp),
                 "verifier identity's {} has expired and is left out of the request; install a \
@@ -370,8 +367,8 @@ pub(crate) async fn open_request(
         }
         (!kept.is_empty()).then_some(kept)
     });
-    request.iat = Some(now.timestamp());
-    request.exp = Some(expires_at.timestamp());
+    request.iat = Some(clock::unix_secs(now));
+    request.exp = Some(clock::unix_secs(expires_at));
     let jar = sign_request_object(&request, identity, verifier.signer.as_ref()).await?;
 
     let wallet_uri = RequestObject::wallet_invocation_uri(
@@ -453,7 +450,7 @@ pub async fn receive(
     state: &AppState,
     id: &str,
     form_body: &[u8],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<WalletAnswer, AppError> {
     let Some(claimed) = session::claim_for_response(&state.oid4vp_sessions_ks, id, now).await?
     else {
@@ -473,7 +470,7 @@ pub async fn receive(
             WalletAnswer::Refused(RefusalReason::PresentationInvalid)
         });
     }
-    let hold = Duration::seconds(state.config.read().await.oid4vp.evidence_hold_secs as i64);
+    let hold = clock::seconds(state.config.read().await.oid4vp.evidence_hold_secs as i64);
     let outcome = verify_answer(state, &claimed, form_body, now).await;
     let answer = match &outcome {
         Ok(_) => WalletAnswer::Presented,
@@ -573,7 +570,7 @@ async fn verify_answer(
     state: &AppState,
     session: &WalletSession,
     form_body: &[u8],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<WalletEvidence, RefusalReason> {
     let invalid = |what: &str, detail: &dyn std::fmt::Display| {
         warn!(session = %session.id, %detail, "wallet response refused: {what}");
@@ -594,7 +591,7 @@ async fn verify_answer(
                 &session.nonce,
                 state.did_resolver.as_ref(),
                 &state.x509_trust_anchors,
-                std::time::SystemTime::from(now),
+                now,
             )
             .await
             .map_err(|e| invalid("presentation", &e))?;

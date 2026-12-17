@@ -2,9 +2,10 @@
 //! the registrar key and the link to the ballot box. The task handlers
 //! (`trust_tasks::election_tasks`) map these errors to each task's declared codes.
 
+use crate::clock;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
 use hkdf::Hkdf;
 use serde_json::{Value, json};
 use sha2::Sha256;
@@ -279,17 +280,14 @@ pub struct CheckedManifest {
 pub async fn check_create(
     state: &AppState,
     manifest: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<CheckedManifest, CreateError> {
     // What needs only the manifest and the clock; `cnm elections manifest check` runs the same.
-    let m =
-        rules::check_new_manifest(manifest, std::time::SystemTime::from(now)).map_err(
-            |e| match e {
-                RuleError::UnsupportedSecrecy(_) => CreateError::UnsupportedSecrecy,
-                RuleError::InvalidManifest(why) => CreateError::InvalidManifest(why),
-                other => CreateError::InvalidManifest(other.to_string()),
-            },
-        )?;
+    let m = rules::check_new_manifest(manifest, now).map_err(|e| match e {
+        RuleError::UnsupportedSecrecy(_) => CreateError::UnsupportedSecrecy,
+        RuleError::InvalidManifest(why) => CreateError::InvalidManifest(why),
+        other => CreateError::InvalidManifest(other.to_string()),
+    })?;
     if m.community.as_str() != community_did(state).await {
         return Err(CreateError::CommunityMismatch);
     }
@@ -340,7 +338,7 @@ pub async fn create(
     manifest: &Value,
     checked: CheckedManifest,
     action_id: Option<String>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<ElectionRecord, CreateError> {
     let m = &checked.manifest;
     let rec = ElectionRecord {
@@ -351,11 +349,9 @@ pub async fn create(
         binding: m.binding,
         ballot_box: m.ballot_box.as_str().to_string(),
         // The record keeps instants; the manifest's own text is in `manifest`.
-        registration_opens: chrono::DateTime::<chrono::Utc>::from(
-            m.registration_opens_at.system_time(),
-        ),
-        voting_opens: chrono::DateTime::<chrono::Utc>::from(m.voting_opens_at.system_time()),
-        voting_closes: chrono::DateTime::<chrono::Utc>::from(m.voting_closes_at.system_time()),
+        registration_opens: m.registration_opens_at.system_time(),
+        voting_opens: m.voting_opens_at.system_time(),
+        voting_closes: m.voting_closes_at.system_time(),
         created_by: requester.to_string(),
         created_at: now,
         action_id,
@@ -410,9 +406,9 @@ pub enum Delivered {
 const DELIVERY_BASE_SECS: i64 = 30;
 const DELIVERY_CAP_SECS: i64 = 3600;
 
-fn delivery_backoff(attempts: u32) -> chrono::Duration {
+fn delivery_backoff(attempts: u32) -> Duration {
     let factor = 1i64.checked_shl(attempts.min(16)).unwrap_or(i64::MAX);
-    chrono::Duration::seconds(
+    clock::seconds(
         DELIVERY_BASE_SECS
             .saturating_mul(factor)
             .min(DELIVERY_CAP_SECS),
@@ -428,7 +424,7 @@ fn delivery_backoff(attempts: u32) -> chrono::Duration {
 pub async fn deliver_registration(
     state: &AppState,
     mut rec: ElectionRecord,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Delivered, AppError> {
     let payload = json!({
         "community": community_did(state).await,
@@ -589,7 +585,7 @@ async fn credential_eligible(
     rec: &ElectionRecord,
     signer: &str,
     outcome: Option<&Outcome>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, IssueError> {
     // 6.1.
     let Some(outcome) = outcome else {
@@ -657,7 +653,7 @@ async fn credential_eligible(
 pub async fn issue_ticket(
     state: &AppState,
     ask: TicketAsk<'_>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Issued, IssueError> {
     let ks = state.elections.ks();
     // Item 9: one critical section for items 7 – 11.
@@ -813,7 +809,7 @@ pub async fn close(
     state: &AppState,
     election_id: &str,
     reason: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, EndError> {
     let ks = state.elections.ks();
     let Some(rec) = store::get(ks, election_id).await? else {
@@ -864,7 +860,7 @@ pub async fn cancel(
     state: &AppState,
     election_id: &str,
     reason: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, EndError> {
     let ks = state.elections.ks();
     let Some(rec) = store::get(ks, election_id).await? else {
@@ -930,7 +926,7 @@ pub async fn record_end(
     election_id: &str,
     kind: store::EndKind,
     reason: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     let ks = state.elections.ks();
     let recorded = store::update(ks, election_id, |rec| {
@@ -965,7 +961,7 @@ pub async fn request_end(
     election_id: &str,
     kind: store::EndKind,
     reason: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<EndAttempt, AppError> {
     let ks = state.elections.ks();
     let started = store::update(ks, election_id, |rec| {
@@ -1031,7 +1027,7 @@ pub async fn checkpoint(state: &AppState, election_id: &str, final_head: bool) {
         return;
     };
     let payload = json!({ "community": community_did(state).await, "electionId": election_id });
-    let asked = Utc::now();
+    let asked = SystemTime::now();
     let Ok(BoxAnswer::Success { payload, document }) =
         exchange(state, &rec.ballot_box, "voting/board/head", &payload).await
     else {
@@ -1285,7 +1281,7 @@ impl From<AppError> for CertifyError {
 pub struct Certified {
     pub result: Value,
     pub head: Value,
-    pub certified_at: DateTime<Utc>,
+    pub certified_at: SystemTime,
     pub attestations: Vec<Value>,
     pub attestation_issuers: Vec<String>,
 }
@@ -1392,7 +1388,7 @@ pub async fn verify(
 pub async fn verify_and_keep(
     state: &AppState,
     election_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, CertifyError> {
     let ks = state.elections.ks();
     let Some(rec) = store::get(ks, election_id).await? else {
@@ -1412,7 +1408,7 @@ pub async fn verify_and_keep(
             rec.verified = Some(json!({
                 "result": result,
                 "head": result["head"],
-                "verifiedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "verifiedAt": clock::secs(now),
             }));
         }
     })
@@ -1431,7 +1427,7 @@ pub async fn certify(
     state: &AppState,
     election_id: &str,
     attestations: &[Value],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Certified, CertifyError> {
     let ks = state.elections.ks();
     let Some(rec) = store::get(ks, election_id).await? else {
@@ -1492,7 +1488,7 @@ pub async fn certify(
         }
         rec.certified = Some(json!({
             "result": result,
-            "certifiedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "certifiedAt": clock::secs(now),
             "auditAttestations": attestations,
         }));
         rec.standing = Standing::Tallied;
@@ -1579,8 +1575,8 @@ mod tests {
 
     #[test]
     fn the_delivery_backoff_grows_to_its_cap() {
-        assert_eq!(delivery_backoff(0).num_seconds(), DELIVERY_BASE_SECS);
-        assert_eq!(delivery_backoff(1).num_seconds(), DELIVERY_BASE_SECS * 2);
-        assert_eq!(delivery_backoff(40).num_seconds(), DELIVERY_CAP_SECS);
+        assert_eq!(delivery_backoff(0).as_secs() as i64, DELIVERY_BASE_SECS);
+        assert_eq!(delivery_backoff(1).as_secs() as i64, DELIVERY_BASE_SECS * 2);
+        assert_eq!(delivery_backoff(40).as_secs() as i64, DELIVERY_CAP_SECS);
     }
 }

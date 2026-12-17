@@ -44,10 +44,11 @@
 //! expires when its clamped TTL elapses; the caller mints a
 //! fresh one with the latest credentials.
 
+use crate::clock;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::Json;
-use chrono::{DateTime, Utc};
 use dtg_credentials::DTGCredentialType;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
@@ -91,7 +92,9 @@ pub struct RecogniseData {
     pub access_token: String,
     /// The access token's expiry: RFC 3339 on the wire (`vtc/auth/recognise/0.3`;
     /// 0.2 sent Unix seconds).
-    pub access_expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub access_expires_at: SystemTime,
     /// Foreign issuer DID, surfaced so the caller can correlate
     /// the response with their request (the route doesn't echo
     /// the credentials).
@@ -120,7 +123,7 @@ pub(crate) async fn recognise_challenge(
     state: &AppState,
 ) -> Result<RecogniseChallengeResponse, AppError> {
     let vtc_did = vtc_did(state).await?;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let nonce = challenge::issue(
         &state.join_requests_ks,
         &vtc_did,
@@ -175,7 +178,7 @@ pub(crate) async fn recognise(
         .as_ref()
         .ok_or_else(|| AppError::Authentication("JWT keys not configured".into()))?;
 
-    let now = Utc::now();
+    let now = SystemTime::now();
 
     // 1. Consume the challenge the holder bound into the VP. The nonce is read
     //    from the *unverified* VP purely to look it up; the holder signature
@@ -205,7 +208,7 @@ pub(crate) async fn recognise(
         &consumed.aud,
         &nonce,
         state.did_resolver.as_ref(),
-        std::time::SystemTime::from(now),
+        now,
     )
     .await?;
     let holder_did = verified_vp.holder;
@@ -413,8 +416,8 @@ pub async fn mint_recognised_session(
     let jwt_default = config.auth.access_token_expiry;
     drop(config);
 
-    let now = Utc::now();
-    let creds_window_secs = (verified.earliest_valid_until - now).num_seconds().max(0) as u64;
+    let now = SystemTime::now();
+    let creds_window_secs = clock::secs_between(verified.earliest_valid_until, now).max(0) as u64;
     let access_expiry = jwt_default.min(creds_window_secs);
     if access_expiry == 0 {
         // Credentials expire before the next clock tick. Treat
@@ -475,8 +478,7 @@ pub async fn mint_recognised_session(
             false,
         )
         .with_aal(vec!["did".to_string()], "aal1");
-    let access_expires_at =
-        DateTime::from_timestamp(claims.exp as i64, 0).unwrap_or(DateTime::UNIX_EPOCH);
+    let access_expires_at = clock::from_unix_secs(claims.exp as i64).unwrap_or(UNIX_EPOCH);
     let access_token = jwt_keys.encode(&claims)?;
 
     // Audit: minted.
@@ -723,14 +725,14 @@ mod classify_tests {
                 .collect()
         }
 
-        let now = chrono::Utc::now();
+        let now = SystemTime::now();
         let vac = DTGCredential::new_community_role_vac(
             "did:web:issuer.example".into(),
             dtg_credentials::IssuerScope::Public,
             "did:key:zSubject".into(),
             "moderator",
-            now.into(),
-            (now + chrono::Duration::days(30)).into(),
+            now,
+            now + clock::days(30),
         )
         .unwrap();
         assert!(
@@ -743,7 +745,7 @@ mod classify_tests {
             "did:web:community.example".into(),
             dtg_credentials::IssuerScope::Public,
             "did:key:zMember".into(),
-            now.into(),
+            now,
             None,
             false,
         );
@@ -759,7 +761,7 @@ mod classify_tests {
             "did:peer:2.zR1".into(),
             IssuerScope::Pairwise,
             "did:peer:2.zR2".into(),
-            now.into(),
+            now,
             None,
         );
         let vrc_types = types_of(&vrc);

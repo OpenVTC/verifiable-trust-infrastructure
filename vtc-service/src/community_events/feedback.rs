@@ -30,9 +30,10 @@
 //! but the form is deleted on the retention schedule after the form closes, and the counts kept
 //! (VTI-EVT-298).
 
+use crate::clock;
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -125,14 +126,18 @@ pub struct Form {
     /// Fixed for the form's life (VTI-EVT-292).
     pub mode: Mode,
     /// The end of its event or occurrence (VTI-EVT-293).
-    pub opens_at: DateTime<Utc>,
-    pub closes_at: DateTime<Utc>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub opens_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub closes_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     /// The host who made it.
     pub created_by: String,
     /// When it opened, with enough check-ins (VTI-EVT-296).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub opened_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub opened_at: Option<SystemTime>,
     /// An `anonymous` form whose event had fewer check-ins than the floor: never opened.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub below_floor: bool,
@@ -141,7 +146,8 @@ pub struct Form {
     pub checked_in: Option<u64>,
     /// When its hosts closed it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub closed_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub closed_at: Option<SystemTime>,
     /// The form's identity in the PCS, for an `anonymous` form (VTI-EVT-295).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pcs_identity: Option<String>,
@@ -166,14 +172,14 @@ pub struct Kept {
 impl Form {
     /// When it stopped, or stops, taking answers.
     #[must_use]
-    pub fn closed_when(&self) -> DateTime<Utc> {
+    pub fn closed_when(&self) -> SystemTime {
         self.closed_at.unwrap_or(self.closes_at)
     }
 
     /// Its state at `now`. A form past its opening that [`ensure_opened`] has not yet looked at
     /// reads `waiting`: every reader opens it first.
     #[must_use]
-    pub fn state(&self, now: DateTime<Utc>) -> State {
+    pub fn state(&self, now: SystemTime) -> State {
         if self.closed_at.is_some() || now >= self.closes_at {
             State::Closed
         } else if self.below_floor {
@@ -291,7 +297,8 @@ pub struct Answer {
     pub respondent: String,
     /// `questionId → FeedbackAnswerValue`.
     pub answers: Map<String, Value>,
-    pub answered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub answered_at: SystemTime,
 }
 
 /// The `eventFeedback` notification to one respondent (VTI-NTF-076).
@@ -429,10 +436,13 @@ pub async fn record_issued(
     ks: &KeyspaceHandle,
     form: &str,
     respondent: &Respondent,
-    at: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<bool, AppError> {
-    ks.insert_if_absent(issued_key(form, &respondent.key()), &at.to_rfc3339())
-        .await
+    ks.insert_if_absent(
+        issued_key(form, &respondent.key()),
+        &clock::rfc3339_offset(at),
+    )
+    .await
 }
 
 /// Open `form` if its event has ended (VTI-EVT-293): with at least the floor of check-ins for an
@@ -445,7 +455,7 @@ pub async fn record_issued(
 pub async fn ensure_opened(
     state: &AppState,
     form: &mut Form,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     if form.state(now) != State::Waiting || now < form.opens_at {
         return Ok(false);
@@ -562,7 +572,7 @@ pub fn notice_payload(community: &str, n: &Notice) -> Value {
 /// A store failure.
 pub async fn settle(state: &AppState) -> Result<(), AppError> {
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     {
         let _guard = super::WRITE_LOCK.lock().await;
         for mut form in all(ks).await? {
@@ -741,7 +751,7 @@ pub fn results(
     form: &Form,
     answers: &[Answer],
     respondents: Option<u64>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Value {
     let mut questions = Vec::new();
     for q in &form.questions {
@@ -829,7 +839,7 @@ pub struct Reader {
 
 /// `FeedbackForm` as `reader` is shown it (VTI-EVT-294).
 #[must_use]
-pub fn wire(form: &Form, reader: &Reader, suite: Option<&str>, now: DateTime<Utc>) -> Value {
+pub fn wire(form: &Form, reader: &Reader, suite: Option<&str>, now: SystemTime) -> Value {
     let state = form.state(now);
     let mut o = Map::new();
     o.insert("formId".into(), json!(form.form_id));
@@ -884,8 +894,8 @@ pub fn wire(form: &Form, reader: &Reader, suite: Option<&str>, now: DateTime<Utc
     Value::Object(o)
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// The end of `ev`, or of its occurrence `occ`: when a form for it opens (VTI-EVT-293). A series
@@ -896,7 +906,7 @@ fn stamp(t: DateTime<Utc>) -> String {
 pub fn end_of(
     ev: &EventRecord,
     occ: Option<&super::series::Occurrence>,
-) -> Result<DateTime<Utc>, AppError> {
+) -> Result<SystemTime, AppError> {
     if let Some(o) = occ {
         return Ok(o.end);
     }
@@ -920,13 +930,13 @@ pub fn end_of(
 /// A store failure.
 pub async fn sweep(state: &AppState, retention_days: u32) -> Result<usize, AppError> {
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut cleared = 0;
     for form in all(ks).await? {
         if form.kept.is_some() || form.state(now) != State::Closed {
             continue;
         }
-        if form.closed_when() + Duration::days(i64::from(retention_days)) > now {
+        if form.closed_when() + clock::days(i64::from(retention_days)) > now {
             continue;
         }
         let _guard = super::WRITE_LOCK.lock().await;
@@ -971,7 +981,7 @@ mod tests {
     use super::*;
 
     fn form(mode: Mode) -> Form {
-        let now = Utc::now();
+        let now = SystemTime::now();
         Form {
             form_id: "fbk_BuildNightDec10Form01".into(),
             event_id: "evt_x".into(),
@@ -984,8 +994,8 @@ mod tests {
                 json!({"questionId": "track", "label": "Track", "kind": "choice", "choices": ["a", "b"]}),
             ],
             mode,
-            opens_at: now - Duration::hours(1),
-            closes_at: now + Duration::days(7),
+            opens_at: now - clock::hours(1),
+            closes_at: now + clock::days(7),
             created_at: now,
             created_by: "did:example:host".into(),
             opened_at: Some(now),
@@ -1006,7 +1016,7 @@ mod tests {
             form_id: "fbk_BuildNightDec10Form01".into(),
             respondent: r.into(),
             answers: m,
-            answered_at: Utc::now() + Duration::seconds(at),
+            answered_at: clock::add_secs(SystemTime::now(), at),
         }
     }
 
@@ -1054,7 +1064,7 @@ mod tests {
             answer("e:dir_a", 5, "the talks", 0),
             answer("d:did:key:zGuest", 3, "the food", 1),
         ];
-        let id = results(&form(Mode::Identified), &a, Some(12), Utc::now());
+        let id = results(&form(Mode::Identified), &a, Some(12), SystemTime::now());
         let texts = id["questions"][2]["texts"].as_array().unwrap();
         assert_eq!(texts[0]["respondent"]["entryId"], "dir_a", "arrival order");
         assert_eq!(texts[1]["respondent"]["did"], "did:key:zGuest");
@@ -1062,7 +1072,7 @@ mod tests {
         assert_eq!(id["questions"][0]["answered"], 2);
         assert_eq!(id["respondents"], 12);
         for mode in [Mode::HostsOnly, Mode::Anonymous] {
-            let r = results(&form(mode), &a, None, Utc::now());
+            let r = results(&form(mode), &a, None, SystemTime::now());
             for t in r["questions"][2]["texts"].as_array().unwrap() {
                 assert!(t.get("respondent").is_none(), "{mode:?}");
             }
@@ -1081,7 +1091,7 @@ mod tests {
             .into_iter()
             .collect(),
         });
-        let r = results(&f, &[], None, Utc::now());
+        let r = results(&f, &[], None, SystemTime::now());
         assert_eq!(r["answersDeleted"], true);
         assert_eq!(r["answers"], 4);
         assert_eq!(r["questions"][0]["counts"]["5"], 4);
@@ -1090,7 +1100,7 @@ mod tests {
 
     #[test]
     fn vti_evt_293_state_follows_the_clock_and_the_hosts() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let mut f = form(Mode::Anonymous);
         assert_eq!(f.state(now), State::Open);
         f.opened_at = None;
@@ -1100,7 +1110,7 @@ mod tests {
         f.closed_at = Some(now);
         assert_eq!(f.state(now), State::Closed);
         let mut g = form(Mode::Identified);
-        g.closes_at = now - Duration::seconds(1);
+        g.closes_at = now - clock::seconds(1);
         assert_eq!(g.state(now), State::Closed);
     }
 
@@ -1115,13 +1125,13 @@ mod tests {
                 ..Reader::default()
             },
             None,
-            Utc::now(),
+            SystemTime::now(),
         );
         assert_eq!(w["answered"], true);
         assert_eq!(w["myAnswers"]["overall"], 4);
         assert!(w.get("answers").is_none() && w.get("respondents").is_none());
         let mut closed = f.clone();
-        closed.closed_at = Some(Utc::now());
+        closed.closed_at = Some(SystemTime::now());
         let w = wire(
             &closed,
             &Reader {
@@ -1129,7 +1139,7 @@ mod tests {
                 ..Reader::default()
             },
             None,
-            Utc::now(),
+            SystemTime::now(),
         );
         assert!(w.get("myAnswers").is_none());
         let anon = wire(
@@ -1139,7 +1149,7 @@ mod tests {
                 ..Reader::default()
             },
             None,
-            Utc::now(),
+            SystemTime::now(),
         );
         assert!(
             anon.get("answered").is_none(),

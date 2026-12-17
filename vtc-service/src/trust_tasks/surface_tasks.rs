@@ -448,7 +448,7 @@ async fn handle_theme_show(state: &AppState, doc: TrustTask<Value>) -> TrustTask
     match crate::community::theme::shown_stylesheet(&state.community_ks).await {
         Ok(Some(t)) => success_response(
             &doc,
-            json!({ "stylesheet": t.stylesheet, "updatedAt": t.updated_at }),
+            json!({ "stylesheet": t.stylesheet, "updatedAt": crate::clock::rfc3339(t.updated_at) }),
         ),
         Ok(None) => success_response(&doc, json!({ "stylesheet": "" })),
         Err(e) => app_error_to_reject(&doc, &e),
@@ -489,7 +489,7 @@ async fn handle_theme_update(
         Ok(u) => {
             let mut body = json!({ "stylesheet": u.stylesheet, "stored": u.stored });
             if let Some(at) = u.updated_at {
-                body["updatedAt"] = json!(at);
+                body["updatedAt"] = json!(crate::clock::rfc3339(at));
             }
             success_response(&doc, body)
         }
@@ -842,7 +842,7 @@ async fn handle_schemas_list(
             dtg_type: e.dtg_type,
             kind: e.kind,
             description: e.description,
-            created_at: SystemTime::from(e.created_at),
+            created_at: e.created_at,
             created_by_did: e.created_by_did,
         })
         .collect();

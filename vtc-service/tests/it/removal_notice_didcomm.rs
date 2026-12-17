@@ -18,6 +18,7 @@
 #![cfg(feature = "transport-harness")]
 
 use std::time::Duration;
+use vtc_service::clock;
 
 use serde_json::Value;
 
@@ -129,12 +130,12 @@ async fn an_admin_removal_reaches_the_member_signed() {
     let at = |member: &str| {
         doc.get(member)
             .and_then(Value::as_str)
-            .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
+            .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
             .unwrap_or_else(|| panic!("the notice states its {member}"))
     };
     assert_eq!(
-        at("expiresAt") - at("issuedAt"),
-        chrono::TimeDelta::days(30),
+        clock::since(at("expiresAt"), at("issuedAt")),
+        clock::days(30),
         "the expiry is the close of the thirty-day delivery window"
     );
 

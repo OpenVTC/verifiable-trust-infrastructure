@@ -282,7 +282,7 @@ pub(crate) async fn sync_jobs_retry(
         };
         // The same mutation `vtc sync-jobs retry` applies: attempts reset,
         // due now, `rtbf_batched` left as it is.
-        requeue(&mut job, chrono::DateTime::<chrono::Utc>::from(now));
+        requeue(&mut job, now);
         store_sync_job(&state.sync_queue_ks, &job).await?;
         info!(
             job_id = %job.id,

@@ -22,8 +22,8 @@
 //! `members/{add,remove}` refuse it, `leave` opts out and `join` undoes that.
 
 use super::routing::{Routes, on};
-use chrono::Utc;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::{Payload, RejectReason, TrustTask};
 use vtc_audit::{AuditEvent, GroupChangedData, GroupMembershipChangedData};
 use vti_common::error::AppError;
@@ -608,7 +608,7 @@ async fn handle_create(
         .or(who.active_member.then_some("member"));
     let facts = Facts {
         operation: "create",
-        now: Utc::now(),
+        now: SystemTime::now(),
         actor_did: &who.did,
         actor_role: role,
         actor_member: who.active_member,
@@ -646,7 +646,7 @@ async fn handle_create(
             );
         }
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let (authority, authority_credential) = match minted.authority {
         Some((a, c)) => (Some(a), Some(c)),
         None => (None, None),
@@ -843,7 +843,8 @@ async fn handle_update(
                     );
                 }
             };
-            match identity::issue_authority(state, &setup, &next.group_did, Utc::now(), None).await
+            match identity::issue_authority(state, &setup, &next.group_did, SystemTime::now(), None)
+                .await
             {
                 Ok((a, c)) => {
                     next.authority = Some(a);
@@ -874,7 +875,7 @@ async fn handle_update(
             Err(e) => app_error_to_reject(&doc, &e),
         };
     }
-    next.updated_at = Utc::now();
+    next.updated_at = SystemTime::now();
     if let Err(e) = audit(
         state,
         &who.did,
@@ -1253,7 +1254,7 @@ async fn admit(
         group_id: group.group_id.clone(),
         entry_id: entry_id.to_string(),
         source: source.to_string(),
-        since: Utc::now(),
+        since: SystemTime::now(),
         state: "active".into(),
         credential_id: issued.as_ref().map(|i| i.credential_id.clone()),
         credential_valid_until: issued.as_ref().map(|i| i.valid_until),
@@ -1355,7 +1356,7 @@ async fn handle_members_add(
     // A request the manager has now answered by adding them is settled.
     if let Ok(Some(mut r)) = groups::pending_request(ks, &group.group_id, entry_id).await {
         r.state = "approved".into();
-        r.decided_at = Some(Utc::now());
+        r.decided_at = Some(SystemTime::now());
         r.decided_by = Some(who.did.clone());
         let _ = groups::put_request(ks, &r).await;
     }
@@ -1410,7 +1411,7 @@ async fn authority_admission_gate(
     else {
         return Ok(());
     };
-    let rows = groups::authority::rows_for(state, &entry, group, Utc::now())
+    let rows = groups::authority::rows_for(state, &entry, group, SystemTime::now())
         .await
         .map_err(|e| app_error_to_reject(doc, &e))?;
     let mut outside: Vec<String> = Vec::new();
@@ -1680,7 +1681,7 @@ async fn end_membership(
         body = json!({ "groupId": group.group_id, "state": state_word });
     }
     if let Some(u) = m.credential_valid_until {
-        body["credentialValidUntil"] = json!(u);
+        body["credentialValidUntil"] = json!(crate::clock::rfc3339(u));
     }
     success_response(doc, body)
 }
@@ -1895,7 +1896,7 @@ async fn handle_join(
         .unwrap_or(0);
     let facts = Facts {
         operation,
-        now: Utc::now(),
+        now: SystemTime::now(),
         actor_did: &who.did,
         actor_role: Some("member"),
         actor_member: true,
@@ -1925,7 +1926,7 @@ async fn handle_join(
                 .get("message")
                 .and_then(Value::as_str)
                 .map(str::to_string),
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             state: "pending".into(),
             decided_at: None,
             decided_by: None,
@@ -2032,7 +2033,7 @@ async fn join_dynamic(
         Ok(a) => a,
         Err(e) => return app_error_to_reject(doc, &e),
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     // Remote first: the credential before the opt-out goes, so a VTA that does
     // not answer leaves the member as they were.
     if admitted && let Err(e) = dynamic::admit(state, group, &who.did, entry_id, now).await {
@@ -2144,7 +2145,7 @@ async fn leave_dynamic(
     groups::bindings::kick();
     let mut body = json!({ "groupId": group.group_id, "state": "optedOut" });
     if let Some(u) = held.and_then(|m| m.credential_valid_until) {
-        body["credentialValidUntil"] = json!(u);
+        body["credentialValidUntil"] = json!(crate::clock::rfc3339(u));
     }
     success_response(doc, body)
 }
@@ -2193,7 +2194,7 @@ async fn handle_leave(
     }
     if let Ok(Some(mut r)) = groups::pending_request(ks, &group.group_id, &entry_id).await {
         r.state = "withdrawn".into();
-        r.decided_at = Some(Utc::now());
+        r.decided_at = Some(SystemTime::now());
         if let Err(e) = audit_membership(
             state,
             &who.did,
@@ -2421,7 +2422,7 @@ async fn handle_requests_decide(
         "declined"
     }
     .into();
-    r.decided_at = Some(Utc::now());
+    r.decided_at = Some(SystemTime::now());
     r.decided_by = Some(who.did.clone());
     r.reason = reason_of(&doc);
     if let Err(e) = audit_membership(
@@ -2690,7 +2691,7 @@ async fn handle_bindings_add(
         group_id: group.group_id.clone(),
         binding: spec,
         state: Binding::ACTIVE.into(),
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
         created_by: who.did.clone(),
         reason: reason.clone(),
         delegated_by: None,
@@ -2879,7 +2880,7 @@ async fn bindings_add_authority(
         group_id: group.group_id.clone(),
         binding: spec,
         state: Binding::ACTIVE.into(),
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
         created_by: who.did.clone(),
         reason: reason.clone(),
         delegated_by: None,

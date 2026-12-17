@@ -19,8 +19,8 @@
 //! | `macti:<actionId>` | the event an action item belongs to |
 
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vti_common::error::AppError;
@@ -261,7 +261,7 @@ pub async fn roles_wire(state: &AppState, event: &str) -> Result<Value, AppError
 /// What the meeting is about now: on a series, the occurrence running at `now`, else the next
 /// one not yet ended; `None` on an event that is no series, or a series with nothing left.
 #[must_use]
-pub fn current_occurrence(ev: &EventRecord, now: DateTime<Utc>) -> Option<Occurrence> {
+pub fn current_occurrence(ev: &EventRecord, now: SystemTime) -> Option<Occurrence> {
     ev.recurrence.as_ref()?;
     super::series::all(ev)
         .ok()?
@@ -273,7 +273,7 @@ pub fn current_occurrence(ev: &EventRecord, now: DateTime<Utc>) -> Option<Occurr
 /// The start and end of the meeting as it stands now: the occurrence [`current_occurrence`]
 /// names on a series, else the event's own time.
 #[must_use]
-pub fn window(ev: &EventRecord, now: DateTime<Utc>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+pub fn window(ev: &EventRecord, now: SystemTime) -> Option<(SystemTime, SystemTime)> {
     if ev.recurrence.is_some() {
         return current_occurrence(ev, now).map(|o| (o.start, o.end));
     }
@@ -282,13 +282,13 @@ pub fn window(ev: &EventRecord, now: DateTime<Utc>) -> Option<(DateTime<Utc>, Da
 
 /// Whether the meeting is running at `now` (VTI-EVT-262).
 #[must_use]
-pub fn running(ev: &EventRecord, now: DateTime<Utc>) -> bool {
+pub fn running(ev: &EventRecord, now: SystemTime) -> bool {
     window(ev, now).is_some_and(|(start, end)| start <= now && now < end)
 }
 
 /// Whether the meeting has started at `now` (VTI-EVT-260): its first start is past.
 #[must_use]
-pub fn started(ev: &EventRecord, now: DateTime<Utc>) -> bool {
+pub fn started(ev: &EventRecord, now: SystemTime) -> bool {
     if ev.recurrence.is_some() {
         return super::series::all(ev)
             .ok()
@@ -343,7 +343,7 @@ impl Quorum {
 
 /// The occurrence a registration's check-in is read for: on a series, the occurrence the
 /// meeting is about now (VTI-EVT-195).
-fn occurrence_now(ev: &EventRecord, now: DateTime<Utc>) -> Option<String> {
+fn occurrence_now(ev: &EventRecord, now: SystemTime) -> Option<String> {
     current_occurrence(ev, now).map(|o| o.original)
 }
 
@@ -352,7 +352,7 @@ fn occurrence_now(ev: &EventRecord, now: DateTime<Utc>) -> Option<String> {
 fn going_and_present(
     ev: &EventRecord,
     regs: &[Registration],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> (Vec<Registration>, Vec<Registration>) {
     let occ = occurrence_now(ev, now);
     let going: Vec<Registration> = super::regs_for(regs, occ.as_deref())
@@ -392,7 +392,7 @@ fn anonymous(_reg: &Registration) -> bool {
 pub async fn present_members(
     state: &AppState,
     ev: &EventRecord,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<String>, AppError> {
     let regs = super::registrations_of(&state.events_ks, &ev.event_id).await?;
     let (_, present) = going_and_present(ev, &regs, now);
@@ -433,7 +433,7 @@ pub async fn quorum(
     state: &AppState,
     ev: &EventRecord,
     rule: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Quorum, AppError> {
     let regs = super::registrations_of(&state.events_ks, &ev.event_id).await?;
     let (going, present) = going_and_present(ev, &regs, now);
@@ -514,7 +514,7 @@ mod tests {
     }
 
     fn reg(id: &str, status: RegStatus) -> Registration {
-        let t = Utc::now();
+        let t = SystemTime::now();
         Registration {
             registration_id: format!("reg_{id}"),
             event_id: "evt_x".into(),

@@ -8,8 +8,8 @@
 //! `AdminAuth` REST endpoints before the spine took over admin verbs).
 
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -39,7 +39,9 @@ pub struct FileEntry {
     /// a type mismatch, not merely a format one: the schema says `string`.
     /// `updatedAt` from `files/list/0.3`, the registry's one name for "when this
     /// was last changed" (`modifiedAt` before it).
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub updated_at: SystemTime,
 }
 
 #[derive(Debug, Serialize, utoipa::ToSchema)]
@@ -117,7 +119,7 @@ struct FileMeta {
     /// Absolute path, for reading the file when its etag is finally computed.
     abs: PathBuf,
     size: u64,
-    modified_at: DateTime<Utc>,
+    modified_at: SystemTime,
 }
 
 /// Walk `root` and collect metadata for every servable file. Blocking (one
@@ -170,8 +172,8 @@ fn collect_file_meta(root: &Path, blocklist: &[String]) -> Result<Vec<FileMeta>,
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .and_then(|d| DateTime::from_timestamp(d.as_secs() as i64, 0))
-                .unwrap_or(DateTime::UNIX_EPOCH);
+                .map(|d| UNIX_EPOCH + Duration::from_secs(d.as_secs()))
+                .unwrap_or(UNIX_EPOCH);
             out.push(FileMeta {
                 rel: rel_str,
                 abs: path,

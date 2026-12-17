@@ -4,6 +4,8 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use crate::common::signed::{
     admin, assert_conforms, call, error_code, party_with_role, payload, post, unsigned,
@@ -41,7 +43,7 @@ async fn anonymous_show(vtc: &TestVtc) -> (StatusCode, Value) {
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": SHOW,
             "recipient": recipient,
-            "issuedAt": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "issuedAt": clock::secs(SystemTime::now()),
             "payload": {},
         }),
     )

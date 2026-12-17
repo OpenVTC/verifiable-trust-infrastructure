@@ -30,9 +30,10 @@
 //! it. Until it does, these tasks are gated by the ACL alone (`vtc.config.admin`, plus the
 //! requester's bound step-up for every write).
 
+use crate::clock;
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use trust_tasks_rs::RequestPayload;
@@ -83,7 +84,8 @@ pub struct RegisteredGroup {
     pub endpoint: String,
     pub registration: Value,
     pub acceptance: Value,
-    pub registered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub registered_at: SystemTime,
 }
 
 /// The community's membership of one network. Serialises as the shared
@@ -106,8 +108,10 @@ pub struct Membership {
     #[serde(default)]
     pub groups: Vec<RegisteredGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub joined_at: Option<DateTime<Utc>>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub joined_at: Option<SystemTime>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 /// Why a network operation was refused.
@@ -183,8 +187,8 @@ where
 }
 
 /// Allow for clock skew between the community and the network on what we sign.
-fn signing_time() -> DateTime<Utc> {
-    Utc::now() - Duration::seconds(30)
+fn signing_time() -> SystemTime {
+    SystemTime::now() - clock::seconds(30)
 }
 
 // ------------------------------------------------------------- the community
@@ -613,7 +617,7 @@ async fn register_with(
         endpoint,
         registration,
         acceptance,
-        registered_at: Utc::now(),
+        registered_at: SystemTime::now(),
     })
 }
 
@@ -730,13 +734,7 @@ pub async fn join(
             "the network's offer is not a membership of this community".into(),
         ));
     }
-    let ack = member::acknowledge_as(
-        &offer,
-        &community,
-        std::time::SystemTime::from(signing_time()),
-        None,
-    )
-    .await?;
+    let ack = member::acknowledge_as(&offer, &community, signing_time(), None).await?;
     let answer = ask::<acknowledge::Payload>(
         &client,
         &community,
@@ -763,7 +761,7 @@ pub async fn join(
         ));
     }
 
-    let now = Utc::now();
+    let now = SystemTime::now();
     let membership = Membership {
         network: network.to_string(),
         url: url.to_string(),
@@ -800,12 +798,7 @@ pub async fn repudiate(
     let url = url.trim_end_matches('/');
     let (client, profile) = session(state, url, network).await?;
     let listing = own_listing(&client, network, &community, &resolver(state)).await?;
-    let repudiation = member::repudiate_as(
-        &listing,
-        &community,
-        std::time::SystemTime::from(signing_time()),
-    )
-    .await?;
+    let repudiation = member::repudiate_as(&listing, &community, signing_time()).await?;
     ask::<repudiate_task::Payload>(
         &client,
         &community,
@@ -824,7 +817,7 @@ pub async fn repudiate(
         repudiation: Some(repudiation),
         groups: Vec::new(),
         joined_at: None,
-        updated_at: Utc::now(),
+        updated_at: SystemTime::now(),
     };
     save(state, &membership).await?;
     let mut data = audit_data(network, "repudiated");
@@ -846,12 +839,7 @@ pub async fn leave(
         .filter(|m| m.state == State::Acknowledged)
         .ok_or(NetError::NotMember)?;
     let grant = membership.grant.clone().ok_or(NetError::NotMember)?;
-    let repudiation = member::repudiate_as(
-        &grant,
-        &community,
-        std::time::SystemTime::from(signing_time()),
-    )
-    .await?;
+    let repudiation = member::repudiate_as(&grant, &community, signing_time()).await?;
     ask::<repudiate_task::Payload>(
         &client(state, &membership.url)?,
         &community,
@@ -861,7 +849,7 @@ pub async fn leave(
     .await?;
     membership.state = State::Departed;
     membership.repudiation = Some(repudiation);
-    membership.updated_at = Utc::now();
+    membership.updated_at = SystemTime::now();
     save(state, &membership).await?;
     let mut data = audit_data(network, "left");
     data.reason = reason;
@@ -897,7 +885,7 @@ pub async fn register_group(
     membership.groups.retain(|r| r.role != role);
     membership.groups.push(registered);
     membership.groups.sort_by(|a, b| a.role.cmp(&b.role));
-    membership.updated_at = Utc::now();
+    membership.updated_at = SystemTime::now();
     save(state, &membership).await?;
     let mut data = audit_data(network, "groupRegistered");
     data.role = Some(role.to_string());
@@ -954,7 +942,7 @@ pub async fn deliver(
     }
     let first = state
         .community_ks
-        .insert_if_absent(format!("{SEEN_PREFIX}{}", verified.id), &Utc::now())
+        .insert_if_absent(format!("{SEEN_PREFIX}{}", verified.id), &SystemTime::now())
         .await?;
     if !first {
         return Ok(json!({ "status": "duplicate" }));

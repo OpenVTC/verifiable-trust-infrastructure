@@ -99,10 +99,8 @@ impl VetterGrant {
 pub fn grant_covers(grant: &Endorsement, role: &str, at: SystemTime) -> bool {
     grant.endorsement_type == VETTER_GRANT_ROW_TYPE
         && grant.revoked_at.is_none()
-        && SystemTime::from(grant.created_at) <= at
-        && grant
-            .valid_until
-            .is_none_or(|until| SystemTime::from(until) >= at)
+        && grant.created_at <= at
+        && grant.valid_until.is_none_or(|until| until >= at)
         && grant
             .claim
             .get("role")
@@ -128,12 +126,12 @@ pub fn origin_of(row: &Endorsement) -> GrantOrigin {
 /// Every comparison of membership start against a credential timestamp goes
 /// through this.
 pub(crate) fn joined_at_second(member: &Member) -> SystemTime {
-    vta_sdk::tt_time::truncate_to_seconds(SystemTime::from(member.joined_at))
+    vta_sdk::tt_time::truncate_to_seconds(member.joined_at)
 }
 
 /// Was `grant` recorded during `member`'s current membership?
 pub(crate) fn recorded_during_membership(grant: &Endorsement, member: &Member) -> bool {
-    SystemTime::from(grant.created_at) >= joined_at_second(member)
+    grant.created_at >= joined_at_second(member)
 }
 
 /// A live vetter grant for `member`, now: recorded during this membership and
@@ -231,10 +229,10 @@ pub async fn grant_rows(state: &AppState) -> Result<Vec<VetterGrantRow>, AppErro
                 profile: profiles.get(&row.subject_did).map(|p| p.summary()),
                 member_did: row.subject_did,
                 credential_id: row.credential_id,
-                valid_from: std::time::SystemTime::from(row.created_at),
-                valid_until: row.valid_until.map(std::time::SystemTime::from),
+                valid_from: row.created_at,
+                valid_until: row.valid_until,
                 revoked: row.revoked_at.is_some(),
-                revoked_at: row.revoked_at.map(std::time::SystemTime::from),
+                revoked_at: row.revoked_at,
             })
             .collect();
     rows.sort_by_key(|row| std::cmp::Reverse(row.valid_from));
@@ -419,9 +417,9 @@ pub(crate) async fn grant_locked(
         claim: json!({ "role": VETTER_ROLE }),
         status_list_index: slot,
         credential_id: credential_id.clone(),
-        created_at: chrono::DateTime::<chrono::Utc>::from(valid_from),
+        created_at: valid_from,
         revoked_at: None,
-        valid_until: Some(chrono::DateTime::<chrono::Utc>::from(valid_until)),
+        valid_until: Some(valid_until),
         auto_granted: origin == GrantOrigin::Auto,
         credential: Some(credential.clone()),
     };
@@ -634,8 +632,8 @@ async fn reissue_if_stale(
         VETTER_ROLE,
         Some(&row.credential_id),
         Some(&status_ref),
-        SystemTime::from(row.created_at),
-        SystemTime::from(valid_until),
+        row.created_at,
+        valid_until,
     )
     .await?;
     let mut fresh = row.clone();
@@ -652,8 +650,8 @@ async fn reissue_if_stale(
                 AuditEvent::VecIssued(CredentialIssuedData {
                     credential_id: row.credential_id.clone(),
                     credential_type: AUTHORITY_CREDENTIAL_TYPE.into(),
-                    valid_from: rfc3339(SystemTime::from(row.created_at)),
-                    valid_until: rfc3339(SystemTime::from(valid_until)),
+                    valid_from: rfc3339(row.created_at),
+                    valid_until: rfc3339(valid_until),
                     status_list_index: Some(row.status_list_index),
                 }),
             )
@@ -868,9 +866,9 @@ mod tests {
             claim: json!({ "role": role }),
             status_list_index: 1,
             credential_id: format!("urn:uuid:{id}"),
-            created_at: chrono::DateTime::<chrono::Utc>::from(created),
+            created_at: created,
             revoked_at: None,
-            valid_until: until.map(chrono::DateTime::<chrono::Utc>::from),
+            valid_until: until,
             auto_granted: false,
             credential: None,
         }
@@ -934,7 +932,7 @@ mod tests {
             None,
         );
         assert!(grant_covers(&g, "vetter", now));
-        g.revoked_at = Some(chrono::DateTime::<chrono::Utc>::from(now));
+        g.revoked_at = Some(now);
         assert!(
             !grant_covers(
                 &g,
@@ -961,10 +959,7 @@ mod tests {
     fn a_grant_from_before_this_membership_is_not_live() {
         let now = vti_rooms::clock::now();
         let mut member = Member::fresh("did:key:zCarol");
-        member.joined_at = chrono::DateTime::<chrono::Utc>::from(vti_rooms::clock::sub(
-            now,
-            std::time::Duration::from_secs(432000),
-        ));
+        member.joined_at = vti_rooms::clock::sub(now, std::time::Duration::from_secs(432000));
         let old = grant_row(
             "vetter",
             vti_rooms::clock::sub(now, std::time::Duration::from_secs(2592000)),
@@ -986,7 +981,7 @@ mod tests {
     fn a_grant_made_in_the_second_the_member_joined_is_live() {
         let now = vta_sdk::tt_time::truncate_to_seconds(vti_rooms::clock::now());
         let mut member = Member::fresh("did:key:zCarol");
-        member.joined_at = chrono::DateTime::<chrono::Utc>::from(now + Duration::from_millis(900));
+        member.joined_at = now + Duration::from_millis(900);
         let same_second = grant_row("vetter", now, None);
         assert!(
             same_second.created_at < member.joined_at,

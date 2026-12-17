@@ -3,6 +3,7 @@
 use super::*;
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::time::SystemTime;
 use vtc_audit::{AuditKeyStore, AuditWriter, MemberAddedData, MemberRemovedData, RoleChangedData};
 use vti_common::config::StoreConfig;
 use vti_common::store::Store;
@@ -244,7 +245,7 @@ async fn revokes_retry_past_the_grant_budget_grants_do_not() {
         ALICE.into(),
         "openvtc".into(),
         None,
-        Utc::now(),
+        SystemTime::now(),
     );
     revoke.attempts = GRANT_MAX_ATTEMPTS + 5;
     store_job(&ks.queue, &revoke).await.unwrap();
@@ -255,7 +256,7 @@ async fn revokes_retry_past_the_grant_budget_grants_do_not() {
         ALICE.into(),
         "openvtc".into(),
         None,
-        Utc::now(),
+        SystemTime::now(),
     );
     grant.attempts = GRANT_MAX_ATTEMPTS - 1;
     store_job(&ks.queue, &grant).await.unwrap();
@@ -274,7 +275,7 @@ async fn revokes_retry_past_the_grant_budget_grants_do_not() {
         HookJobState::Pending,
         "revocation is delivery-critical: it retries indefinitely"
     );
-    assert!(revoke_after.next_attempt_at > Utc::now());
+    assert!(revoke_after.next_attempt_at > SystemTime::now());
     assert_eq!(
         grant_after.state,
         HookJobState::Failed,
@@ -291,7 +292,7 @@ async fn boot_recovery_flips_in_flight_back_to_pending() {
         ALICE.into(),
         "openvtc".into(),
         None,
-        Utc::now(),
+        SystemTime::now(),
     );
     job.state = HookJobState::InFlight;
     store_job(&ks.queue, &job).await.unwrap();
@@ -328,8 +329,8 @@ async fn a_resource_inside_a_bound_git_namespace_is_left_to_the_projection() {
             bridge_did: None,
             bind_job_id: None,
             bound_by: VTC.into(),
-            requested_at: vti_rooms::clock::now(),
-            bound_at: Some(vti_rooms::clock::now()),
+            requested_at: SystemTime::now(),
+            bound_at: Some(SystemTime::now()),
             roles_digest: None,
             installation_removed: false,
             forge_status: None,
@@ -361,7 +362,7 @@ async fn a_resource_inside_a_bound_git_namespace_is_left_to_the_projection() {
                 ALICE.into(),
                 resource.into(),
                 None,
-                Utc::now(),
+                SystemTime::now(),
             ),
         )
         .await

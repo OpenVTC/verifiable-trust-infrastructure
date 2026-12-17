@@ -170,7 +170,7 @@ pub async fn list_members_filtered(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use std::time::SystemTime;
     use vtc_audit::AuditKeyStore;
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
@@ -265,7 +265,7 @@ mod tests {
     fn member_round_trips_through_json_with_camel_case_fields() {
         let m = Member {
             did: "did:key:zX".into(),
-            joined_at: Utc::now(),
+            joined_at: SystemTime::now(),
             status_list_index: Some(42),
             publish_consent: true,
             departure_preference: Disposition::Historical,
@@ -300,7 +300,7 @@ mod tests {
 
     #[test]
     fn member_round_trips_with_personhood_asserted() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let m = Member {
             did: "did:key:zPerson".into(),
             joined_at: now,

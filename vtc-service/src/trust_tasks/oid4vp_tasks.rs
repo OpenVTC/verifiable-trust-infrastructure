@@ -9,6 +9,7 @@
 
 use super::routing::{Routes, on};
 use serde_json::Value;
+use std::time::SystemTime;
 use trust_tasks_rs::TrustTask;
 use vti_specs::vtc::oid4vp::identities::list::v0_1 as list;
 
@@ -34,7 +35,7 @@ async fn handle_identities_list(
     if let Err(reject) = parse_spec_payload::<list::Payload>(&doc) {
         return reject;
     }
-    match crate::oid4vp::status::read(state, chrono::Utc::now()).await {
+    match crate::oid4vp::status::read(state, SystemTime::now()).await {
         Ok(response) => success_response::<_, list::Response>(&doc, response),
         Err(e) => app_error_to_reject(&doc, &e),
     }

@@ -12,9 +12,9 @@
 use affinidi_status_list::StatusPurpose;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tower::ServiceExt;
 use uuid::Uuid;
 use vtc_audit::{AuditEnvelope, AuditEvent};
@@ -1316,7 +1316,7 @@ async fn a_type_with_a_corrupt_stored_claim_schema_names_the_type_not_the_claim(
             type_uri: uri.into(),
             claim_schema: Some(json!({ "type": "intiger" })),
             description: None,
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             created_by_did: ADMIN_DID.into(),
         },
     )

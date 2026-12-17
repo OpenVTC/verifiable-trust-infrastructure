@@ -1,7 +1,7 @@
 //! CRUD helpers for [`super::Relationship`] over the
 //! `relationships:` + `relationships_by_did:` keyspaces.
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 use uuid::Uuid;
 use vtc_audit::AuditKey;
 use vti_common::error::AppError;
@@ -235,11 +235,10 @@ pub async fn record_lifecycle_event(
     _index: &KeyspaceHandle,
     id: Uuid,
     kind: LifecycleEventKind,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Relationship, LifecycleRecordError> {
     update_relationship_with(primary, id, |rel| {
-        rel.lifecycle
-            .record(kind.clone(), std::time::SystemTime::from(now))?;
+        rel.lifecycle.record(kind.clone(), now)?;
         Ok::<_, LifecycleRecordError>(true)
     })
     .await?
@@ -275,7 +274,7 @@ pub async fn supersede_prior_edges(
     subject_did: &str,
     except_id: Uuid,
     by_digest: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<Uuid>, AppError> {
     let mut superseded = Vec::new();
     // Only the issuer's own edges, through the by-DID index — never a decode
@@ -292,7 +291,7 @@ pub async fn supersede_prior_edges(
                     LifecycleEventKind::Superseded {
                         by: by_digest.to_string(),
                     },
-                    std::time::SystemTime::from(now),
+                    now,
                 )?;
             }
             Ok(recorded)
@@ -532,7 +531,7 @@ pub async fn counterparties_in_force(
     primary: &KeyspaceHandle,
     index: &KeyspaceHandle,
     did: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: SystemTime,
 ) -> Result<std::collections::BTreeSet<String>, AppError> {
     let mut index_prefix = RELATIONSHIPS_BY_DID_PREFIX.to_vec();
     index_prefix.extend_from_slice(did.as_bytes());
@@ -571,7 +570,7 @@ pub async fn counterparties_in_force(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use crate::clock;
     use vtc_audit::AuditKeyStore;
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
@@ -604,7 +603,7 @@ mod tests {
                 "credentialSubject": { "id": subject }
             }),
             vrc_digest_multibase: format!("{:x}", id.as_u128()),
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             persona: None,
             lifecycle: Default::default(),
         }
@@ -619,7 +618,7 @@ mod tests {
         for _ in 0..40 {
             let rel = fresh("did:key:zA", "did:key:zB");
             store_relationship(&primary, &index, &rel).await.unwrap();
-            let now = Utc::now();
+            let now = SystemTime::now();
             let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(8));
             let mut tasks = Vec::new();
             for i in 0..8 {
@@ -891,7 +890,7 @@ mod tests {
         let rel = fresh("did:key:zA", "did:key:zB");
         store_relationship(&primary, &index, &rel).await.unwrap();
 
-        let now = Utc::now();
+        let now = SystemTime::now();
         let updated = record_lifecycle_event(
             &primary,
             &index,
@@ -920,7 +919,7 @@ mod tests {
         let (primary, index, _audit, _dir) = temp_kss().await;
         let rel = fresh("did:key:zA", "did:key:zB");
         store_relationship(&primary, &index, &rel).await.unwrap();
-        let now = Utc::now();
+        let now = SystemTime::now();
 
         let err = record_lifecycle_event(
             &primary,
@@ -953,7 +952,7 @@ mod tests {
             &index,
             Uuid::new_v4(),
             LifecycleEventKind::Suspended { reason: None },
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect_err("no such edge");
@@ -980,7 +979,7 @@ mod tests {
             store_relationship(&primary, &index, r).await.unwrap();
         }
 
-        let now = Utc::now();
+        let now = SystemTime::now();
         let displaced = supersede_prior_edges(
             &primary,
             &index,
@@ -1016,14 +1015,14 @@ mod tests {
     async fn supersession_skips_an_edge_that_is_already_terminal() {
         let (primary, index, _audit, _dir) = temp_kss().await;
         let mut already = fresh("did:key:zA", "did:key:zB");
-        let earlier = Utc::now() - chrono::Duration::days(1);
+        let earlier = SystemTime::now() - clock::days(1);
         already
             .lifecycle
             .record(
                 LifecycleEventKind::Superseded {
                     by: "zFirstReplacement".into(),
                 },
-                std::time::SystemTime::from(earlier),
+                earlier,
             )
             .unwrap();
         store_relationship(&primary, &index, &already)
@@ -1037,7 +1036,7 @@ mod tests {
             "did:key:zB",
             Uuid::new_v4(),
             "zSecondReplacement",
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect("a terminal row must not fail the publish");

@@ -5,9 +5,10 @@
 //! error-code census names these tests).
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_service::acl::VtcRole;
+use vtc_service::clock;
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
 
@@ -83,19 +84,18 @@ fn tt_error_code(doc: &Value) -> &str {
     error_code(doc).unwrap_or_default()
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// Midnight UTC `days` from today.
-fn day(days: i64) -> DateTime<Utc> {
-    let d = (Utc::now() + Duration::days(days)).date_naive();
-    d.and_hms_opt(0, 0, 0).unwrap().and_utc()
+fn day(days: i64) -> SystemTime {
+    clock::start_of_day(clock::utc_day(clock::shift_days(SystemTime::now(), days)))
 }
 
 /// `hh:mm` UTC on the day `days` from today.
-fn at(days: i64, h: i64, m: i64) -> DateTime<Utc> {
-    day(days) + Duration::hours(h) + Duration::minutes(m)
+fn at(days: i64, h: i64, m: i64) -> SystemTime {
+    day(days) + clock::hours(h) + clock::minutes(m)
 }
 
 // ─── fixtures ────────────────────────────────────────────────────────────
@@ -198,7 +198,7 @@ async fn create_page(tv: &TestVtc, host: &Party) -> (String, String) {
     (page["pageId"].as_str().unwrap().to_string(), code)
 }
 
-async fn book(tv: &TestVtc, who: &Party, page: &str, mt: &str, start: DateTime<Utc>) -> Value {
+async fn book(tv: &TestVtc, who: &Party, page: &str, mt: &str, start: SystemTime) -> Value {
     call(
         tv,
         who,
@@ -233,7 +233,7 @@ async fn activate_events_policy(tv: &TestVtc, source: &str) {
     use sha2::{Digest, Sha256};
     use vtc_service::policy::{Policy, PolicyPurpose, set_active_policy_id, store_policy};
     let id = uuid::Uuid::new_v4();
-    let now = Utc::now();
+    let now = SystemTime::now();
     store_policy(
         &tv.state.policies_ks,
         &Policy {
@@ -743,7 +743,7 @@ async fn vti_bkg_052_reschedule_and_cancel() {
     let doc = book(&tv, &rival, &page, "intro", at(3, 11, 0)).await;
     assert!(error_code(&doc).is_none(), "{doc}");
 
-    let resched = |start: DateTime<Utc>| json!({ "bookingId": booking, "start": stamp(start) });
+    let resched = |start: SystemTime| json!({ "bookingId": booking, "start": stamp(start) });
     let (status, doc) = call(&tv, &m, &uri("bookings/reschedule"), resched(at(3, 14, 0))).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
     assert_eq!(payload(&doc)["booking"]["start"], stamp(at(3, 14, 0)));

@@ -24,10 +24,11 @@
 //! `taskFailed` code, discriminated by `payload.details.reason`).
 
 use std::sync::Arc;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{Duration as ChronoDuration, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -121,7 +122,7 @@ async fn mint_token_and_record(fix: &Fixture, ttl_seconds: u64) -> String {
         ttl_seconds,
     )
     .expect("mint install token");
-    let exp = Utc::now() + ChronoDuration::seconds(ttl_seconds as i64);
+    let exp = SystemTime::now() + clock::seconds(ttl_seconds as i64);
     fix.install_store
         .record_issued_passkey(
             &minted.jti,
@@ -142,7 +143,7 @@ async fn post_json(fix: &Fixture, type_uri: &str, payload: Value) -> (StatusCode
     let doc = json!({
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": clock::secs(SystemTime::now()),
         "recipient": fix.recipient,
         "issuer": "did:key:z6MkAnonymousInstallCaller",
         "payload": payload,

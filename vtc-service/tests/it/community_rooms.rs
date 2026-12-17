@@ -13,11 +13,11 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::Utc;
 use dtg_credentials::{DTGCredential, IssuerScope};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -163,24 +163,23 @@ impl FakeVta {
         payload: &Value,
         from_now: bool,
     ) -> String {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let from = if from_now {
             now
         } else {
-            now - chrono::Duration::minutes(1)
+            now - vtc_service::clock::minutes(1)
         };
         let until = payload["validUntil"]
             .as_str()
-            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-            .map(|v| v.with_timezone(&Utc))
-            .unwrap_or(now + chrono::Duration::days(30));
+            .and_then(|v| affinidi_time::parse_rfc3339(v).ok())
+            .unwrap_or(now + vtc_service::clock::days(30));
         let mut c = match kind {
             "membership" => DTGCredential::new_vmc(
                 room.did.clone(),
                 dtg_credentials::IssuerScope::Public,
                 subject.to_string(),
-                from.into(),
-                Some(until.into()),
+                from,
+                Some(until),
                 false,
             ),
             "authority" => DTGCredential::new_vac(
@@ -194,16 +193,16 @@ impl FakeVta {
                     .iter()
                     .map(|a| a.as_str().unwrap().to_string())
                     .collect(),
-                from.into(),
-                until.into(),
+                from,
+                until,
             )
             .expect("a VAC"),
             _ => DTGCredential::new_vic(
                 room.did.clone(),
                 IssuerScope::Public,
                 subject.to_string(),
-                from.into(),
-                Some(until.into()),
+                from,
+                Some(until),
             ),
         };
         c.sign(&room.secret, None).await.expect("sign");
@@ -305,7 +304,7 @@ impl FakeVta {
                     "roomId": room, "list": list, "head": head,
                     "deliveries": [{
                         "host": p["hosts"][0], "outcome": "accepted", "head": head,
-                        "inForceAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        "inForceAt": vtc_service::clock::secs(SystemTime::now()),
                     }],
                 }))
             }
@@ -362,7 +361,7 @@ impl FakeVta {
                     "signingKeyId": format!("{did}#key-1"),
                     "kaKeyId": format!("{did}#key-2"),
                     "preRotationKeyCount": 0,
-                    "createdAt": Utc::now().to_rfc3339(),
+                    "createdAt": vtc_service::clock::rfc3339_offset(SystemTime::now()),
                 });
                 match &st.serverless_log {
                     Some(log) if p.get("url").is_some() => {
@@ -480,7 +479,7 @@ fn reply(type_uri: &str, payload: Value) -> TrustTask<Value> {
         "threadId": "urn:uuid:00000000-0000-4000-8000-000000000001",
         "issuer": "did:example:community-vta",
         "recipient": TEST_VTC_DID,
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": vtc_service::clock::rfc3339_offset(SystemTime::now()),
         "payload": payload,
     }))
     .unwrap()
@@ -648,7 +647,7 @@ async fn add_member(fix: &mut Fixture, room: &str, member: &str, valid_until: &s
 }
 
 fn in_a_year() -> String {
-    (Utc::now() + chrono::Duration::days(365)).to_rfc3339()
+    vtc_service::clock::rfc3339_offset(SystemTime::now() + vtc_service::clock::days(365))
 }
 
 async fn audit_rows(fix: &Fixture) -> String {
@@ -982,9 +981,11 @@ async fn every_surface_reads_one_record_of_a_members_rooms() {
     assert_eq!(rooms[&sealed]["state"], "admitted");
     let until = rooms[&sealed]["repeatAcceptUntil"].as_str().unwrap();
     let admitted = rooms[&sealed]["admittedAt"].as_str().unwrap();
-    let span = chrono::DateTime::parse_from_rfc3339(until).unwrap()
-        - chrono::DateTime::parse_from_rfc3339(admitted).unwrap();
-    assert_eq!(span, chrono::Duration::days(7), "{list}");
+    let span = vtc_service::clock::since(
+        affinidi_time::parse_rfc3339(until).unwrap(),
+        affinidi_time::parse_rfc3339(admitted).unwrap(),
+    );
+    assert_eq!(span, vtc_service::clock::days(7), "{list}");
 
     // A second surface finishing the acceptance with the same KeyPackage changes nothing.
     let again = call_as(
@@ -1547,7 +1548,8 @@ async fn vtc_rooms_offers_refuse_with_their_declared_codes() {
 
     // An offer past its expiry.
     let bob = member(&fix).await;
-    let soon = (Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+    let soon =
+        vtc_service::clock::rfc3339_offset(SystemTime::now() + vtc_service::clock::seconds(1));
     add_member(&mut fix, &open, &bob.did, &soon).await;
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let r = call_as(&fix, &bob, ACCEPT, json!({ "roomId": open })).await;
@@ -2416,10 +2418,7 @@ async fn vtc_rooms_community_reads_carry_the_details_and_rfc3339_instants() {
         let at = got["payload"]["room"]["room"][instant]
             .as_str()
             .unwrap_or_else(|| panic!("{instant} is a string: {got}"));
-        assert!(
-            chrono::DateTime::parse_from_rfc3339(at).is_ok(),
-            "{instant}: {got}"
-        );
+        assert!(affinidi_time::parse_rfc3339(at).is_ok(), "{instant}: {got}");
     }
     let got = call_as(&fix, &fix.admin, GET, json!({ "roomId": board })).await;
     assert_eq!(got["payload"]["room"]["tags"], json!(["board"]), "{got}");
@@ -3269,7 +3268,7 @@ async fn join_group(fix: &Fixture, group_id: &str, who: &Party) {
             group_id: group_id.to_string(),
             entry_id: card.entry_id,
             source: "added".into(),
-            since: Utc::now(),
+            since: SystemTime::now(),
             state: "active".into(),
             credential_id: None,
             credential_valid_until: None,
@@ -3295,7 +3294,7 @@ async fn bind(fix: &mut Fixture, group: &str, room: &str) -> Value {
 }
 
 async fn reconcile(fix: &Fixture) -> vtc_service::groups::bindings::Report {
-    vtc_service::groups::bindings::reconcile(&fix.vtc.state, Utc::now())
+    vtc_service::groups::bindings::reconcile(&fix.vtc.state, SystemTime::now())
         .await
         .unwrap()
 }
@@ -3332,8 +3331,7 @@ async fn a_room_binding_admits_renews_and_withdraws_a_groups_members() {
     let rooms = &fix.vtc.state.community_rooms;
     let mut record = rooms.member(&room, &alice.did).await.unwrap().unwrap();
     assert_eq!(record.sources, vec![id.clone()]);
-    let old_until =
-        (Utc::now() + chrono::Duration::days(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let old_until = vtc_service::clock::secs(SystemTime::now() + vtc_service::clock::days(5));
     record.valid_until = old_until.clone();
     rooms.put_member(&record).await.unwrap();
     fix.vta.clear_calls();
@@ -3387,7 +3385,7 @@ const DETACH: &str = "https://trusttasks.org/spec/vtc/events/attachments/remove/
 
 /// A published event with a visible roster, run by the community's administrator.
 async fn visible_event(fix: &Fixture) -> String {
-    let start = (Utc::now() + chrono::Duration::days(7)).format("%Y-%m-%dT%H:%M:%S");
+    let start = vtc_service::clock::local_secs(SystemTime::now() + vtc_service::clock::days(7));
     let created = call_as(
         fix,
         &fix.admin,
@@ -3515,7 +3513,7 @@ async fn vti_evt_241_an_event_rooms_binding_ends_with_its_retention() {
         .await
         .events
         .room_retention_days = 0;
-    let later = Utc::now() + chrono::Duration::days(8);
+    let later = SystemTime::now() + vtc_service::clock::days(8);
     let report = vtc_service::groups::bindings::reconcile(&fix.vtc.state, later)
         .await
         .unwrap();
@@ -3547,7 +3545,7 @@ const ATT_LEAVE_ERR_NOT_OPT_IN: &str = ea::leave::v0_1::error_codes::NOT_OPT_IN.
 
 /// A published event with a hidden roster, run by the community's administrator.
 async fn hidden_event(fix: &Fixture) -> String {
-    let start = (Utc::now() + chrono::Duration::days(7)).format("%Y-%m-%dT%H:%M:%S");
+    let start = vtc_service::clock::local_secs(SystemTime::now() + vtc_service::clock::days(7));
     let created = call_as(
         fix,
         &fix.admin,
@@ -3947,7 +3945,7 @@ async fn vtc_groups_bindings_add_refuses_what_its_specification_declares() {
                 group_id: group.clone(),
                 binding: spec,
                 state: "active".into(),
-                created_at: Utc::now(),
+                created_at: SystemTime::now(),
                 created_by: fix.admin.did.clone(),
                 reason: "filler".into(),
                 delegated_by: None,
@@ -4351,8 +4349,8 @@ async fn a_removal_is_scheduled_from_archived_and_can_be_cancelled() {
     let st = &removed["payload"]["room"]["status"];
     assert_eq!(st["state"], "removalScheduled", "{removed}");
     assert_eq!(st["access"], "noAccess");
-    let purge_at = chrono::DateTime::parse_from_rfc3339(st["purgeAt"].as_str().unwrap()).unwrap();
-    assert!(purge_at.with_timezone(&Utc) > Utc::now() + chrono::Duration::days(29));
+    let purge_at = affinidi_time::parse_rfc3339(st["purgeAt"].as_str().unwrap()).unwrap();
+    assert!(purge_at > SystemTime::now() + vtc_service::clock::days(29));
     // A read-only room is reset as it is scheduled.
     assert_eq!(fix.vta.types_called()[0], OWNER_REVOKE);
 

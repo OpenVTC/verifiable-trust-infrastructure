@@ -45,9 +45,13 @@
 
 pub mod notices;
 
+use std::time::{Duration, SystemTime};
+
+use crate::clock;
+use jiff::civil::{Date as NaiveDate, Time as NaiveTime, Weekday};
+use jiff::tz::TimeZone;
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Datelike, Duration, LocalResult, NaiveDate, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vti_common::error::AppError;
@@ -142,11 +146,13 @@ pub struct TeamHost {
     /// Their directory entry; their identifier is read from it when it is needed, so a rotation
     /// moves with them.
     pub entry_id: String,
-    pub named_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub named_at: SystemTime,
     /// When they accepted. `None`: invited — offered nothing, read for nothing and booked for
     /// nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accepted_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub accepted_at: Option<SystemTime>,
 }
 
 /// A team page's mode and its hosts besides the owner, in the order they were named
@@ -189,8 +195,10 @@ pub struct Page {
     /// one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub team: Option<Team>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 impl Page {
@@ -224,9 +232,9 @@ impl Page {
     /// The page's hosts who may be booked, with when each accepted — the owner first, at the
     /// page's creation, then the accepted hosts in the order they accepted (VTI-BKG-061, 063).
     #[must_use]
-    pub fn bookable_hosts(&self) -> Vec<(String, DateTime<Utc>)> {
+    pub fn bookable_hosts(&self) -> Vec<(String, SystemTime)> {
         let mut out = vec![(self.host_entry.clone(), self.created_at)];
-        let mut accepted: Vec<(String, DateTime<Utc>)> = self
+        let mut accepted: Vec<(String, SystemTime)> = self
             .team
             .iter()
             .flat_map(|t| &t.hosts)
@@ -248,8 +256,10 @@ impl Page {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Interval {
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub start: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub end: SystemTime,
 }
 
 /// The busy time one host's agent last supplied for a page: the whole set, replacing that
@@ -263,7 +273,8 @@ pub struct Busy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_entry: Option<String>,
     pub intervals: Vec<Interval>,
-    pub supplied_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub supplied_at: SystemTime,
 }
 
 /// One booking (VTI-BKG-050). Its time is its event's and its status its booker's
@@ -289,8 +300,10 @@ pub struct Booking {
     /// team pages: the owner.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub booked: Vec<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 impl Booking {
@@ -555,7 +568,7 @@ pub struct Held {
 impl Held {
     /// When it starts and ends: its event's.
     #[must_use]
-    pub fn interval(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    pub fn interval(&self) -> Option<(SystemTime, SystemTime)> {
         self.event.interval().ok()
     }
 
@@ -617,19 +630,19 @@ fn u64_of(v: &Value, key: &str) -> Option<u64> {
 }
 
 fn local_time(s: &str) -> Option<NaiveTime> {
-    NaiveTime::parse_from_str(s, "%H:%M").ok()
+    clock::parse_hm(s)
 }
 
-fn weekday(s: &str) -> Option<chrono::Weekday> {
-    use chrono::Weekday::*;
+fn weekday(s: &str) -> Option<Weekday> {
+    use Weekday::*;
     Some(match s {
-        "monday" => Mon,
-        "tuesday" => Tue,
-        "wednesday" => Wed,
-        "thursday" => Thu,
-        "friday" => Fri,
-        "saturday" => Sat,
-        "sunday" => Sun,
+        "monday" => Monday,
+        "tuesday" => Tuesday,
+        "wednesday" => Wednesday,
+        "thursday" => Thursday,
+        "friday" => Friday,
+        "saturday" => Saturday,
+        "sunday" => Sunday,
         _ => return None,
     })
 }
@@ -637,8 +650,8 @@ fn weekday(s: &str) -> Option<chrono::Weekday> {
 /// A `BookingAvailability`, read for computing with.
 #[derive(Debug, Clone)]
 pub struct Availability {
-    pub tz: chrono_tz::Tz,
-    weekly: Vec<(chrono::Weekday, NaiveTime, NaiveTime)>,
+    pub tz: TimeZone,
+    weekly: Vec<(Weekday, NaiveTime, NaiveTime)>,
     exceptions: BTreeMap<NaiveDate, Vec<(NaiveTime, NaiveTime)>>,
 }
 
@@ -656,7 +669,7 @@ fn bad(field: &str, reason: impl Into<String>) -> Problem {
 /// The member at fault, prefixed with `at`, and the reason.
 pub fn read_availability(v: &Value, at: &str) -> Result<Availability, Problem> {
     let zone = str_of(v, "timeZone").unwrap_or_default();
-    let tz: chrono_tz::Tz = zone.parse().map_err(|_| {
+    let tz = clock::zone(zone).ok_or_else(|| {
         bad(
             &format!("{at}timeZone"),
             format!("{zone} is not an IANA time zone"),
@@ -699,7 +712,7 @@ pub fn read_availability(v: &Value, at: &str) -> Result<Availability, Problem> {
     {
         let field = format!("{at}exceptions[{i}]");
         let date = str_of(x, "date")
-            .and_then(|d| NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+            .and_then(clock::parse_date)
             .ok_or_else(|| bad(&field, "not a date"))?;
         let mut ranges = Vec::new();
         for r in x
@@ -836,12 +849,9 @@ pub fn tiers_offered(meeting_types: &[Value]) -> Vec<Tier> {
 ///
 /// # Errors
 /// The reason.
-pub fn check_busy(
-    mut intervals: Vec<Interval>,
-    now: DateTime<Utc>,
-) -> Result<Vec<Interval>, String> {
-    let quarter = |t: DateTime<Utc>| t.timestamp() % 900 == 0 && t.timestamp_subsec_nanos() == 0;
-    let horizon = now + Duration::days(BUSY_HORIZON_DAYS);
+pub fn check_busy(mut intervals: Vec<Interval>, now: SystemTime) -> Result<Vec<Interval>, String> {
+    let quarter = |t: SystemTime| clock::unix_secs(t) % 900 == 0 && clock::whole_seconds(t) == t;
+    let horizon = now + clock::days(BUSY_HORIZON_DAYS);
     for i in &intervals {
         if !quarter(i.start) || !quarter(i.end) {
             return Err("every interval starts and ends on a quarter hour".into());
@@ -985,18 +995,8 @@ pub fn notice_minutes(m: &Value, rule: &Value) -> i64 {
 
 /// A local time in `tz` as an instant: the first of two where the zone repeats it, the first
 /// time that exists after a gap where it skips it.
-fn instant(tz: &chrono_tz::Tz, date: NaiveDate, t: NaiveTime) -> Option<DateTime<Utc>> {
-    let local = date.and_time(t);
-    for step in 0..=16 {
-        let candidate = local + Duration::minutes(15 * step);
-        match tz.from_local_datetime(&candidate) {
-            LocalResult::Single(x) | LocalResult::Ambiguous(x, _) => {
-                return Some(x.with_timezone(&Utc));
-            }
-            LocalResult::None => continue,
-        }
-    }
-    None
+fn instant(tz: &TimeZone, date: NaiveDate, t: NaiveTime) -> Option<SystemTime> {
+    clock::resolve_local(tz, date.to_datetime(t))
 }
 
 impl Availability {
@@ -1015,9 +1015,13 @@ impl Availability {
 
     /// The instants offered in `[from, to)`, merged and in order.
     #[must_use]
-    pub fn intervals(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<Interval> {
-        let first = from.with_timezone(&self.tz).date_naive() - Duration::days(1);
-        let last = to.with_timezone(&self.tz).date_naive() + Duration::days(1);
+    pub fn intervals(&self, from: SystemTime, to: SystemTime) -> Vec<Interval> {
+        let (Some(first), Some(last)) = (
+            clock::add_days(clock::day_in(from, &self.tz), -1),
+            clock::add_days(clock::day_in(to, &self.tz), 1),
+        ) else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         let mut d = first;
         while d <= last {
@@ -1030,7 +1034,10 @@ impl Availability {
                     out.push(Interval { start: a, end: b });
                 }
             }
-            d += Duration::days(1);
+            let Some(next) = clock::add_days(d, 1) else {
+                break;
+            };
+            d = next;
         }
         merge(out)
     }
@@ -1118,7 +1125,7 @@ pub struct Offer<'a> {
     /// own way.
     pub booker_id: Option<&'a str>,
     pub moving: Option<&'a str>,
-    pub now: DateTime<Utc>,
+    pub now: SystemTime,
 }
 
 impl<'a> Offer<'a> {
@@ -1132,7 +1139,7 @@ impl<'a> Offer<'a> {
         rule: &'a Value,
         booker_id: Option<&'a str>,
         moving: Option<&'a str>,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Self, Problem> {
         Ok(Self {
             page,
@@ -1150,30 +1157,30 @@ impl<'a> Offer<'a> {
     }
 
     fn length(&self) -> Duration {
-        Duration::minutes(u64_of(self.meeting_type, "lengthMinutes").unwrap_or(30) as i64)
+        clock::minutes(u64_of(self.meeting_type, "lengthMinutes").unwrap_or(30) as i64)
     }
 
     fn buffers(&self) -> (Duration, Duration) {
         (
-            Duration::minutes(u64_of(self.meeting_type, "bufferBeforeMinutes").unwrap_or(0) as i64),
-            Duration::minutes(u64_of(self.meeting_type, "bufferAfterMinutes").unwrap_or(0) as i64),
+            clock::minutes(u64_of(self.meeting_type, "bufferBeforeMinutes").unwrap_or(0) as i64),
+            clock::minutes(u64_of(self.meeting_type, "bufferAfterMinutes").unwrap_or(0) as i64),
         )
     }
 
-    fn earliest(&self) -> DateTime<Utc> {
-        self.now + Duration::minutes(notice_minutes(self.meeting_type, self.rule))
+    fn earliest(&self) -> SystemTime {
+        self.now + clock::minutes(notice_minutes(self.meeting_type, self.rule))
     }
 
-    fn horizon(&self) -> DateTime<Utc> {
+    fn horizon(&self) -> SystemTime {
         let days =
             u64_of(self.meeting_type, "horizonDays").map_or(DEFAULT_HORIZON_DAYS, |d| d as i64);
-        self.now + Duration::days(days)
+        self.now + clock::days(days)
     }
 
     /// The candidate starts in `[from, to)` that fit the availability (the tier's within the
     /// page's), the notice and the horizon, stepping by the meeting's length from each window's
     /// start.
-    fn candidates(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<DateTime<Utc>> {
+    fn candidates(&self, from: SystemTime, to: SystemTime) -> Vec<SystemTime> {
         let len = self.length();
         let lo = from.max(self.earliest());
         let hi = to.min(self.horizon());
@@ -1200,9 +1207,9 @@ impl<'a> Offer<'a> {
 
     /// Judge one start (VTI-BKG-021, 022, 051).
     #[must_use]
-    pub fn judge(&self, start: DateTime<Utc>, clear: &Clear) -> Verdict {
+    pub fn judge(&self, start: SystemTime, clear: &Clear) -> Verdict {
         if !self
-            .candidates(start, start + Duration::seconds(1))
+            .candidates(start, start + clock::seconds(1))
             .contains(&start)
         {
             return Verdict::NotOffered;
@@ -1210,7 +1217,7 @@ impl<'a> Offer<'a> {
         self.judge_candidate(start, clear)
     }
 
-    fn judge_candidate(&self, start: DateTime<Utc>, clear: &Clear) -> Verdict {
+    fn judge_candidate(&self, start: SystemTime, clear: &Clear) -> Verdict {
         let len = self.length();
         let slot = Interval {
             start,
@@ -1247,11 +1254,11 @@ impl<'a> Offer<'a> {
             .filter(|b| b.page_id == self.page.page_id && b.meeting_type_id == mt_id)
             .collect();
         if let Some(cap) = u64_of(self.meeting_type, "dailyCap") {
-            let tz = self.page_availability.tz;
-            let day = start.with_timezone(&tz).date_naive();
+            let tz = &self.page_availability.tz;
+            let day = clock::day_in(start, tz);
             let that_day = same_type
                 .iter()
-                .filter(|b| b.interval.start.with_timezone(&tz).date_naive() == day)
+                .filter(|b| clock::day_in(b.interval.start, tz) == day)
                 .count() as u64;
             if that_day >= cap {
                 return Verdict::Limit;
@@ -1259,12 +1266,12 @@ impl<'a> Offer<'a> {
         }
         if let (Some(limit), Some(key)) = (self.rule.get("bookerLimit"), self.booker_id) {
             let count = u64_of(limit, "count").unwrap_or(u64::MAX);
-            let period = Duration::days(u64_of(limit, "periodDays").unwrap_or(1) as i64);
+            let period = clock::days(u64_of(limit, "periodDays").unwrap_or(1) as i64);
             // Every window of `period` days holding this start: those within a period of it.
             let near = same_type
                 .iter()
                 .filter(|b| b.booker_id == key)
-                .filter(|b| (b.interval.start - start).abs() < period)
+                .filter(|b| clock::abs_diff(b.interval.start, start) < period)
                 .count() as u64;
             if near >= count {
                 return Verdict::Limit;
@@ -1276,7 +1283,7 @@ impl<'a> Offer<'a> {
     /// The free slots starting in `[from, to)`, earliest first, at most [`MAX_SLOTS`]
     /// (VTI-BKG-022).
     #[must_use]
-    pub fn slots(&self, from: DateTime<Utc>, to: DateTime<Utc>, clear: &Clear) -> Vec<Interval> {
+    pub fn slots(&self, from: SystemTime, to: SystemTime, clear: &Clear) -> Vec<Interval> {
         let team = [Clearing {
             entry: String::new(),
             clear: clear.clone(),
@@ -1290,12 +1297,12 @@ impl<'a> Offer<'a> {
     #[must_use]
     pub fn team_judge(
         &self,
-        start: DateTime<Utc>,
+        start: SystemTime,
         hosts: &[Clearing],
         mode: TeamMode,
     ) -> (Verdict, Vec<String>) {
         if !self
-            .candidates(start, start + Duration::seconds(1))
+            .candidates(start, start + clock::seconds(1))
             .contains(&start)
         {
             return (Verdict::NotOffered, Vec::new());
@@ -1305,7 +1312,7 @@ impl<'a> Offer<'a> {
 
     fn team_judge_candidate(
         &self,
-        start: DateTime<Utc>,
+        start: SystemTime,
         hosts: &[Clearing],
         mode: TeamMode,
     ) -> (Verdict, Vec<String>) {
@@ -1342,8 +1349,8 @@ impl<'a> Offer<'a> {
     #[must_use]
     pub fn team_slots(
         &self,
-        from: DateTime<Utc>,
-        to: DateTime<Utc>,
+        from: SystemTime,
+        to: SystemTime,
         hosts: &[Clearing],
         mode: TeamMode,
     ) -> Vec<Interval> {
@@ -1375,7 +1382,7 @@ pub struct Clearing {
 #[must_use]
 pub fn round_robin_choice(
     free: &[String],
-    hosts: &[(String, DateTime<Utc>)],
+    hosts: &[(String, SystemTime)],
     upcoming: &BTreeMap<String, usize>,
 ) -> Option<String> {
     hosts
@@ -1396,8 +1403,8 @@ pub fn round_robin_choice(
 
 // ─── what is answered ────────────────────────────────────────────────────
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// `BookingSlot` / `BookingBusyInterval` as the wire states them.
@@ -1413,8 +1420,8 @@ pub enum View<'a> {
     /// their agent last supplied theirs.
     Host {
         link: Option<String>,
-        busy_supplied_at: Option<DateTime<Utc>>,
-        team_busy: BTreeMap<String, DateTime<Utc>>,
+        busy_supplied_at: Option<SystemTime>,
+        team_busy: BTreeMap<String, SystemTime>,
     },
     /// A booker in `tier`: the meeting types they may book (by id), each without its place
     /// and with only their own tier's rule (VTI-BKG-030, show item 4).
@@ -1570,8 +1577,8 @@ fn taken_of(page: &Page, h: &Held) -> Option<Taken> {
         meeting_type_id: h.booking.meeting_type_id.clone(),
         booker_id: h.booking.booker_id.clone(),
         interval: Interval { start, end },
-        before: Duration::minutes(mins("bufferBeforeMinutes")),
-        after: Duration::minutes(mins("bufferAfterMinutes")),
+        before: clock::minutes(mins("bufferBeforeMinutes")),
+        after: clock::minutes(mins("bufferAfterMinutes")),
     })
 }
 
@@ -1706,7 +1713,7 @@ pub fn mode_of(page: &Page) -> TeamMode {
 pub async fn upcoming_by_host(
     ks: &KeyspaceHandle,
     page: &Page,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<BTreeMap<String, usize>, AppError> {
     let mut out = BTreeMap::new();
     for h in held_all(ks, bookings_on(ks, &page.page_id).await?).await? {
@@ -1753,7 +1760,7 @@ pub async fn add_host_registration(
     ks: &KeyspaceHandle,
     ev: &EventRecord,
     entry: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     if let Some(mut r) = ce::get_registration(ks, &ev.event_id, entry).await? {
         if r.status != RegStatus::Going {
@@ -1770,7 +1777,7 @@ pub async fn add_host_registration(
 
 /// A host's registration on a booking: `going`, hidden, answering nothing.
 #[must_use]
-pub fn host_registration(ev: &EventRecord, entry: &str, now: DateTime<Utc>) -> Registration {
+pub fn host_registration(ev: &EventRecord, entry: &str, now: SystemTime) -> Registration {
     Registration {
         registration_id: ce::new_registration_id(),
         event_id: ev.event_id.clone(),
@@ -1800,7 +1807,7 @@ async fn drop_host_registration(
     ks: &KeyspaceHandle,
     ev: &EventRecord,
     entry: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     if let Some(mut r) = ce::get_registration(ks, &ev.event_id, entry).await?
         && r.status.is_live()
@@ -1826,7 +1833,7 @@ pub async fn set_booked(
     page: &Page,
     h: &mut Held,
     hosts: Vec<String>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     let before = h.booking.booked_hosts(&page.host_entry);
     for e in &before {
@@ -1865,7 +1872,7 @@ pub async fn remove_host(
     state: &AppState,
     page: &mut Page,
     entry: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<Departed>, AppError> {
     let ks = &state.events_ks;
     let Some(team) = page.team.as_mut() else {
@@ -1934,11 +1941,7 @@ pub async fn remove_host(
 }
 
 /// The booker's registration follows its event's `sequence`.
-async fn sync_booker(
-    ks: &KeyspaceHandle,
-    h: &mut Held,
-    now: DateTime<Utc>,
-) -> Result<(), AppError> {
+async fn sync_booker(ks: &KeyspaceHandle, h: &mut Held, now: SystemTime) -> Result<(), AppError> {
     if let Some(r) = h.registration.as_mut() {
         r.event_sequence = h.event.sequence;
         r.updated_at = now;
@@ -1963,8 +1966,8 @@ async fn reassignment(
     state: &AppState,
     page: &Page,
     h: &Held,
-    start: DateTime<Utc>,
-    now: DateTime<Utc>,
+    start: SystemTime,
+    now: SystemTime,
 ) -> Result<Option<String>, AppError> {
     let Some(mt) = page.meeting_type(&h.booking.meeting_type_id) else {
         return Ok(None);
@@ -2001,7 +2004,7 @@ pub async fn cancel(
     h: &mut Held,
     reason: Option<String>,
     by_host: bool,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     if h.cancelled() {
         return Ok(false);
@@ -2045,7 +2048,7 @@ pub async fn delete_page(
     ks: &KeyspaceHandle,
     page: &Page,
     reason: Option<String>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<Held>, AppError> {
     // VTI-BKG-068: each invitee who had not accepted has their notification withdrawn.
     notices::withdraw_page(ks, page).await?;
@@ -2072,7 +2075,7 @@ pub async fn delete_page(
 pub async fn on_departure(state: &AppState, entry_id: &str) -> Result<usize, AppError> {
     let _guard = ce::WRITE_LOCK.lock().await;
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut cancelled = 0;
     for page in pages_of(ks, entry_id).await? {
         cancelled += delete_page(ks, &page, Some("The host left the community.".into()), now)
@@ -2095,8 +2098,8 @@ pub async fn on_departure(state: &AppState, entry_id: &str) -> Result<usize, App
 mod tests {
     use super::*;
 
-    fn at(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn at(s: &str) -> SystemTime {
+        affinidi_time::parse_rfc3339(s).unwrap()
     }
 
     fn page(availability: Value, mt: Value) -> Page {
@@ -2110,8 +2113,8 @@ mod tests {
             meeting_types: vec![mt],
             link_code: new_link_code(),
             team: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: SystemTime::now(),
+            updated_at: SystemTime::now(),
         }
     }
 
@@ -2171,8 +2174,8 @@ mod tests {
                 start: at("2026-12-01T09:30:00Z"),
                 end: at("2026-12-01T10:00:00Z"),
             },
-            before: Duration::zero(),
-            after: Duration::minutes(15),
+            before: Duration::ZERO,
+            after: clock::minutes(15),
         };
         let clear = Clear {
             bookings: vec![taken.clone()],

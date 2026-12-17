@@ -41,12 +41,13 @@
 //!    D7, VRCs carry no `credentialStatus`; revocation is row
 //!    deletion, not a status-list bit flip.
 
+use crate::clock;
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+use std::time::SystemTime;
 
 use crate::credentials::vm_resolver::DidVmResolver;
 use crate::routing::rate_limit::{RELATIONSHIPS_LIMITER, RateLimited};
 use axum::http::StatusCode;
-use chrono::Utc;
 use dtg_credentials::IssuerScope;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
@@ -178,7 +179,7 @@ pub(crate) async fn publish_inner(
     state: &AppState,
     doc: &TrustTaskDoc<JsonValue>,
     signer_did: &str,
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(StatusCode, PublishResponse), PublishError> {
     let signer_did = signer_did.to_string();
 
@@ -473,7 +474,7 @@ pub(crate) async fn publish_inner(
         subject_did: subject_did.clone(),
         vrc_jsonld: vrc.clone(),
         vrc_digest_multibase: vrc_digest_multibase.clone(),
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
         // A persona would be asserted separately, against an edge that
         // already exists; nothing does yet (vpc-persona-annotation.md).
         persona: None,
@@ -772,7 +773,7 @@ pub(crate) async fn record_lifecycle_as(
     verb: EdgeLifecycleVerb,
     reason: Option<String>,
 ) -> Result<LifecycleResponse, crate::relationships::LifecycleRecordError> {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let id = rel.id;
     let updated = crate::relationships::record_lifecycle_event(
         &state.relationships_ks,
@@ -852,11 +853,11 @@ fn extract_subject_id(vrc: &JsonValue) -> Result<String, AppError> {
 /// graph is read without re-checking dates, and because per D7 a VRC has no
 /// `credentialStatus` to retract it with. The only removal is the issuer (or an
 /// admin) calling `DELETE /v1/relationships/{id}`.
-fn check_vrc_shape(vrc: &JsonValue, now: chrono::DateTime<Utc>) -> Result<(), AppError> {
+fn check_vrc_shape(vrc: &JsonValue, now: SystemTime) -> Result<(), AppError> {
     crate::credentials::ingress::require_dtg_type(
         vrc,
         dtg_credentials::DTGCredentialType::Relationship,
-        std::time::SystemTime::from(now),
+        now,
         "this endpoint publishes relationship edges",
     )
 }
@@ -881,7 +882,7 @@ fn vrc_issuer_scope(vrc: &JsonValue) -> Result<IssuerScope, AppError> {
 async fn enforce_publish_rate_limit(state: &AppState, did: &str) -> Result<(), RateLimited> {
     state
         .publish_rate_limiter
-        .check_and_record(did, Utc::now())
+        .check_and_record(did, SystemTime::now())
         .await
         .map_err(|retry_after_secs| {
             RateLimited::new(
@@ -1054,11 +1055,11 @@ async fn is_complete_member(state: &AppState, did: &str) -> Result<bool, AppErro
     let Some(member) = get_member(&state.members_ks, did).await? else {
         return Ok(false);
     };
-    Ok(member_complete_at(&member, Utc::now()))
+    Ok(member_complete_at(&member, SystemTime::now()))
 }
 
 /// The pure part of [`is_complete_member`].
-fn member_complete_at(member: &crate::members::Member, now: chrono::DateTime<Utc>) -> bool {
+fn member_complete_at(member: &crate::members::Member, now: SystemTime) -> bool {
     // The community DID only labels the halves; completeness does not read it.
     !member.is_removed()
         && member.membership_edge_complete()
@@ -1200,7 +1201,7 @@ pub struct MembershipHalf {
     pub id: String,
     pub issuer_did: String,
     pub subject_did: String,
-    pub created_at: chrono::DateTime<Utc>,
+    pub created_at: SystemTime,
     /// Whether this half currently stands. For the community's grant that is
     /// its validity window; for the member's acknowledgement it is the window
     /// **and** that its digest was verified against the grant — an unbound
@@ -1226,18 +1227,18 @@ pub struct MembershipHalf {
 pub fn membership_halves(
     community_did: &str,
     member: &crate::members::Member,
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> Vec<MembershipHalf> {
     /// Is a stored credential body inside its validity window? Absent body →
     /// `true`, per the doc comment above. Unreadable body → `false`: a document
     /// we cannot parse is not evidence of anything.
-    fn window_stands(body: Option<&JsonValue>, now: chrono::DateTime<Utc>) -> bool {
+    fn window_stands(body: Option<&JsonValue>, now: SystemTime) -> bool {
         let Some(body) = body else {
             return true;
         };
         match crate::credentials::ingress::validity_window(body, "MembershipCredential") {
             Ok(window) => matches!(
-                window.state_at(std::time::SystemTime::from(now)),
+                window.state_at(now),
                 crate::credentials::lifecycle::InForce::Yes
             ),
             Err(_) => false,
@@ -1286,7 +1287,7 @@ pub fn membership_halves(
 fn build_graph(
     mut rels: Vec<Relationship>,
     memberships: Vec<MembershipHalf>,
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> RelationshipsGraph {
     // Oldest first, id-tiebroken, so `halves` ordering is stable across calls
     // rather than inheriting whatever order the keyspace scan produced.
@@ -1319,7 +1320,7 @@ fn build_graph(
                 id: r.id.to_string(),
                 issuer_did: r.issuer_did,
                 subject_did: r.subject_did,
-                created_at: r.created_at.to_rfc3339(),
+                created_at: clock::rfc3339_offset(r.created_at),
                 persona_did,
             },
             in_force,
@@ -1345,7 +1346,7 @@ fn build_graph(
                 id: half.id,
                 issuer_did: half.issuer_did,
                 subject_did: half.subject_did,
-                created_at: half.created_at.to_rfc3339(),
+                created_at: clock::rfc3339_offset(half.created_at),
                 // A VPC annotates a relationship edge; membership is not
                 // pseudonymous, so there is nothing to correlate here.
                 persona_did: None,
@@ -1401,7 +1402,7 @@ fn build_graph(
 /// between its two endpoints and a `complete` flag saying whether both
 /// directions are present. See the module comment above for why.
 pub(crate) async fn graph(state: &AppState) -> Result<RelationshipsGraph, AppError> {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let rels = crate::relationships::list_all(&state.relationships_ks).await?;
 
     // Membership halves come from the member rows, where they already sit
@@ -1468,12 +1469,12 @@ mod tests {
 
         use crate::test_support::dtg_json as body;
 
-        let now = Utc::now();
+        let now = SystemTime::now();
         let vrc = DTGCredential::new_vrc(
             "did:peer:2.zR1".into(),
             IssuerScope::Pairwise,
             "did:peer:2.zR2".into(),
-            now.into(),
+            now,
             None,
         );
         check_vrc_shape(&body(&vrc), now).expect("a catalog-minted VRC must be publishable");
@@ -1485,7 +1486,7 @@ mod tests {
             "did:web:community.example".into(),
             dtg_credentials::IssuerScope::Public,
             "did:key:zMember".into(),
-            now.into(),
+            now,
             None,
             false,
         );
@@ -1505,18 +1506,17 @@ mod tests {
     /// the check, not the check being wrong.
     #[test]
     fn refuses_a_vrc_whose_validity_window_has_passed() {
-        use chrono::Duration;
         use dtg_credentials::DTGCredential;
 
         use crate::test_support::dtg_json as body;
 
-        let now = Utc::now();
+        let now = SystemTime::now();
         let expired = DTGCredential::new_vrc(
             "did:peer:2.zR1".into(),
             IssuerScope::Pairwise,
             "did:peer:2.zR2".into(),
-            (now - Duration::days(30)).into(),
-            Some((now - Duration::days(1)).into()),
+            now - clock::days(30),
+            Some(now - clock::days(1)),
         );
         let err = check_vrc_shape(&body(&expired), now)
             .expect_err("an expired VRC must not enter the graph");
@@ -1528,7 +1528,7 @@ mod tests {
         // Same credential, evaluated while it was still in date: publishable.
         // Without this, a check that rejected everything would pass the test
         // above.
-        check_vrc_shape(&body(&expired), now - Duration::days(2))
+        check_vrc_shape(&body(&expired), now - clock::days(2))
             .expect("the same VRC inside its window is publishable");
     }
 
@@ -1547,13 +1547,12 @@ mod tests {
     /// hand-rolled JSON — a hand-rolled fixture agrees with the test that wrote
     /// it and with nothing that ships.
     fn row(issuer: &str, subject: &str, minute: u32) -> Relationship {
-        use chrono::TimeZone;
-        let valid_from = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let valid_from = crate::clock::utc(2026, 1, 1, 0, 0, 0).unwrap();
         let vrc = dtg_credentials::DTGCredential::new_vrc(
             issuer.to_string(),
             IssuerScope::Public,
             subject.to_string(),
-            valid_from.into(),
+            valid_from,
             None,
         );
         let vrc_jsonld = serde_json::to_value(vrc.credential()).expect("VRC serialises");
@@ -1565,7 +1564,7 @@ mod tests {
             subject_did: subject.into(),
             vrc_jsonld,
             vrc_digest_multibase,
-            created_at: Utc.with_ymd_and_hms(2026, 1, 1, 0, minute, 0).unwrap(),
+            created_at: crate::clock::utc(2026, 1, 1, 0, minute, 0).unwrap(),
             // These fixtures exercise the half/complete grouping, which is
             // independent of whether a persona was asserted. The persona
             // rendering has its own tests.
@@ -1575,25 +1574,23 @@ mod tests {
     }
 
     /// The instant the grouping tests resolve at: inside every `row`'s window
-    /// and after every event they record. Fixed rather than `Utc::now()` so a
+    /// and after every event they record. Fixed rather than `SystemTime::now()` so a
     /// test about grouping cannot start failing on a clock, and so the
     /// lifecycle tests below can name an instant on either side of an event.
-    fn at(day: u32) -> chrono::DateTime<Utc> {
-        use chrono::TimeZone;
-        Utc.with_ymd_and_hms(2026, 2, day, 0, 0, 0).unwrap()
+    fn at(day: u32) -> SystemTime {
+        crate::clock::utc(2026, 2, day, 0, 0, 0).unwrap()
     }
 
     /// A member row with both halves of its membership pair, digest verified.
     fn member_row(did: &str, ack: Option<bool>) -> crate::members::Member {
-        use chrono::TimeZone;
         let mut m = crate::members::Member::fresh(did);
-        m.joined_at = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        m.joined_at = crate::clock::utc(2026, 1, 1, 0, 0, 0).unwrap();
 
         let grant = dtg_credentials::DTGCredential::new_vmc(
             COMMUNITY.to_string(),
             dtg_credentials::IssuerScope::Public,
             did.to_string(),
-            m.joined_at.into(),
+            m.joined_at,
             None,
             false,
         )
@@ -1612,14 +1609,14 @@ mod tests {
                 &grant_json,
                 did,
                 IssuerScope::Directed,
-                m.joined_at.into(),
+                m.joined_at,
                 None,
             )
             .expect("acknowledgement builds")
             .with_id("urn:uuid:ack-1");
             let ack_json = serde_json::to_value(ack.credential()).expect("ack serialises");
             m.record_member_vmc("urn:uuid:ack-1", ack_json, bound);
-            m.member_vmc_received_at = Some(Utc.with_ymd_and_hms(2026, 1, 1, 0, 5, 0).unwrap());
+            m.member_vmc_received_at = Some(crate::clock::utc(2026, 1, 1, 0, 5, 0).unwrap());
         }
 
         m
@@ -1738,16 +1735,13 @@ mod tests {
     /// expired VRC stops completing a relationship edge (#1079).
     #[test]
     fn an_expired_grant_does_not_complete_the_edge() {
-        use chrono::TimeZone;
         let mut member = member_row(A, Some(true));
 
         // Re-issue the stored grant with a window that has already closed.
         if let Some(grant) = member.current_vmc.as_mut() {
-            grant["validUntil"] = serde_json::Value::String(
-                Utc.with_ymd_and_hms(2026, 1, 2, 0, 0, 0)
-                    .unwrap()
-                    .to_rfc3339(),
-            );
+            grant["validUntil"] = serde_json::Value::String(clock::rfc3339_offset(
+                crate::clock::utc(2026, 1, 2, 0, 0, 0).unwrap(),
+            ));
         }
 
         let g = build_graph(vec![], membership_halves(COMMUNITY, &member, at(9)), at(9));
@@ -1857,10 +1851,9 @@ mod tests {
     /// A row whose VRC states an upper bound, so the window can be crossed
     /// inside a test.
     fn row_expiring(issuer: &str, subject: &str, minute: u32, until_day: u32) -> Relationship {
-        use chrono::TimeZone;
         let mut rel = row(issuer, subject, minute);
-        let until = Utc.with_ymd_and_hms(2026, 2, until_day, 0, 0, 0).unwrap();
-        rel.vrc_jsonld["validUntil"] = json!(until.to_rfc3339());
+        let until = crate::clock::utc(2026, 2, until_day, 0, 0, 0).unwrap();
+        rel.vrc_jsonld["validUntil"] = json!(clock::rfc3339_offset(until));
         rel
     }
 
@@ -1902,7 +1895,7 @@ mod tests {
             .lifecycle
             .record(
                 crate::relationships::LifecycleEventKind::Suspended { reason: None },
-                std::time::SystemTime::from(at(5)),
+                at(5),
             )
             .expect("first event on a fresh log");
 
@@ -1924,13 +1917,11 @@ mod tests {
     fn a_restored_half_completes_the_edge_again() {
         let mut half = row(B, A, 1);
         let kinds = crate::relationships::LifecycleEventKind::Suspended { reason: None };
-        half.lifecycle
-            .record(kinds, std::time::SystemTime::from(at(5)))
-            .unwrap();
+        half.lifecycle.record(kinds, at(5)).unwrap();
         half.lifecycle
             .record(
                 crate::relationships::LifecycleEventKind::Restored { reason: None },
-                std::time::SystemTime::from(at(7)),
+                at(7),
             )
             .unwrap();
 
@@ -1950,7 +1941,7 @@ mod tests {
                 crate::relationships::LifecycleEventKind::Superseded {
                     by: "zReplacement".into(),
                 },
-                std::time::SystemTime::from(at(5)),
+                at(5),
             )
             .unwrap();
         let replacement = row(A, B, 2);

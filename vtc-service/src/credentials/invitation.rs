@@ -218,7 +218,7 @@ mod tests {
                 })),
                 kind: SchemaKind::Issues,
                 description: None,
-                created_at: chrono::Utc::now(),
+                created_at: std::time::SystemTime::now(),
                 created_by_did: "did:key:zAdmin".into(),
             },
         )

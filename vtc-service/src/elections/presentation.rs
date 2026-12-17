@@ -24,9 +24,9 @@
 //! the issuance record (or nothing at all) is what survives (VTI-CRD-042).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use affinidi_data_integrity::{DataIntegrityError, ResolvedKey};
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use vti_common::auth::{ProofPurpose, PurposeVmResolver};
 
@@ -193,7 +193,7 @@ pub async fn check(
     document_id: &str,
     community: &str,
     signer: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Outcome {
     match presentation {
         Value::Object(_) => {
@@ -240,7 +240,7 @@ async fn check_di(
     document_id: &str,
     community: &str,
     signer: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Outcome {
     let mut steps: Vec<(Check, Step)> = Vec::with_capacity(5);
     let resolver = Noting::new(state);
@@ -333,14 +333,12 @@ async fn check_di(
     steps.push((Check::Proof, proof));
 
     // validity: the credential's window includes now.
-    let validity = match crate::credentials::ingress::check_validity_window(
-        &vc,
-        std::time::SystemTime::from(now),
-        "membership credential",
-    ) {
-        Ok(()) if vc.is_object() => Step::Pass,
-        _ => Step::Fail,
-    };
+    let validity =
+        match crate::credentials::ingress::check_validity_window(&vc, now, "membership credential")
+        {
+            Ok(()) if vc.is_object() => Step::Pass,
+            _ => Step::Fail,
+        };
     steps.push((Check::Validity, validity));
 
     // revoked: its status, where it carries one.
@@ -422,7 +420,7 @@ async fn check_sd_jwt(
     document_id: &str,
     community: &str,
     signer: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Outcome {
     let mut steps: Vec<(Check, Step)> = Vec::with_capacity(5);
     let kb = compact.rsplit('~').next().filter(|s| !s.is_empty());
@@ -446,7 +444,7 @@ async fn check_sd_jwt(
             document_id,
             state.did_resolver.as_ref(),
             &state.x509_trust_anchors,
-            std::time::SystemTime::from(now),
+            now,
         )
         .await
         .ok()

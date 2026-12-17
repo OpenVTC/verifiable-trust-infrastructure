@@ -10,6 +10,7 @@
 //! [`crate::oid4vp::wallet`]; this module maps the wire to it.
 
 use serde_json::Value;
+use std::time::SystemTime;
 use trust_tasks_rs::TrustTask;
 use vti_specs::vtc::join_requests::wallet_session::{start::v0_1 as start, status::v0_1 as status};
 
@@ -50,7 +51,7 @@ pub(super) async fn handle_start(
         body.criterion.as_str(),
         body.request_id.as_deref().map(String::as_str),
         prefix.as_deref(),
-        chrono::Utc::now(),
+        SystemTime::now(),
     )
     .await;
     let started = match started {
@@ -155,7 +156,7 @@ pub(super) async fn handle_status(
 
     // A session past `expiresAt` reads as expired even before the sweeper has
     // closed it.
-    let now = chrono::Utc::now();
+    let now = SystemTime::now();
     let phase = if s.phase.is_open() && now >= s.expires_at {
         SessionPhase::Expired
     } else {

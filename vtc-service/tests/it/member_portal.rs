@@ -18,7 +18,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use ed25519_dalek::{Signer, SigningKey};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tower::ServiceExt;
+use vtc_service::clock;
 
 use vti_common::auth::session::now_epoch;
 
@@ -254,7 +256,7 @@ async fn member_refresh_token_cannot_be_spent_at_the_console() {
     let doc = json!({
         "id": "urn:uuid:5b3c1f0e-8d1e-4d7e-9a43-2f1d6c0b7a11",
         "type": REFRESH_TYPE,
-        "issuedAt": chrono::Utc::now().to_rfc3339(),
+        "issuedAt": clock::rfc3339_offset(SystemTime::now()),
         "payload": { "refreshToken": refresh },
     });
 

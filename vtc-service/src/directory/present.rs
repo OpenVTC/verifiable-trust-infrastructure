@@ -11,10 +11,10 @@
 //! thing that stops it landing on this member's card.
 
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use super::model::{FieldDef, FieldSource, FieldState, FieldType};
@@ -96,7 +96,7 @@ pub struct Presented {
     /// `credentialSubject` (DI) or the disclosed claims (SD-JWT): what a
     /// `claimPath` points into.
     pub subject: Value,
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<SystemTime>,
 }
 
 /// The `kid` of an SD-JWT presentation's key-binding JWT: the last `~`
@@ -178,7 +178,7 @@ pub async fn verify(
     document_id: &str,
     community: &str,
     member: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<Presented>, PresentError> {
     let invalid = |why: String| PresentError::PresentationInvalid(why);
     // `verify_vp_token` reads an object as a map of presentations, so a DI
@@ -197,7 +197,7 @@ pub async fn verify(
         document_id,
         state.did_resolver.as_ref(),
         &state.x509_trust_anchors,
-        std::time::SystemTime::from(now),
+        now,
     )
     .await
     .map_err(|e| invalid(e.to_string()))?;
@@ -250,7 +250,7 @@ async fn presented(
         types: p.types,
         concrete_type: p.vct,
         subject: p.claims,
-        valid_until: p.valid_until.map(chrono::DateTime::<chrono::Utc>::from),
+        valid_until: p.valid_until,
     })
 }
 
@@ -294,7 +294,7 @@ pub async fn answer(
     selectors: &[(String, Selector)],
     presented: &[Presented],
     clear: bool,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<BTreeMap<String, Option<Value>>, PresentError> {
     let mut out = BTreeMap::new();
     for (key, s) in selectors {
@@ -325,10 +325,10 @@ pub async fn answer(
                     "value": value,
                     "issuer": p.issuer,
                     "credentialType": credential_type,
-                    "verifiedAt": now,
+                    "verifiedAt": crate::clock::rfc3339(now),
                 });
                 if let Some(until) = p.valid_until {
-                    v["validUntil"] = json!(until);
+                    v["validUntil"] = json!(crate::clock::rfc3339(until));
                 }
                 out.insert(key.clone(), Some(v));
             }
@@ -342,17 +342,18 @@ pub async fn answer(
 }
 
 /// Whether a stored verified value's `validUntil` has passed (item 7).
-pub fn lapsed(value: &Value, now: DateTime<Utc>) -> bool {
+pub fn lapsed(value: &Value, now: SystemTime) -> bool {
     value
         .get("validUntil")
         .and_then(Value::as_str)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .is_some_and(|t| t.with_timezone(&Utc) <= now)
+        .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
+        .is_some_and(|t| t <= now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock;
 
     #[test]
     fn a_claim_is_a_short_string_a_boolean_or_a_number() {
@@ -396,9 +397,9 @@ mod tests {
 
     #[test]
     fn a_value_lapses_at_its_valid_until() {
-        let now = Utc::now();
-        let past = json!({ "validUntil": (now - chrono::Duration::seconds(1)).to_rfc3339() });
-        let future = json!({ "validUntil": (now + chrono::Duration::days(1)).to_rfc3339() });
+        let now = SystemTime::now();
+        let past = json!({ "validUntil": clock::rfc3339_offset(now - clock::seconds(1)) });
+        let future = json!({ "validUntil": clock::rfc3339_offset(now + clock::days(1)) });
         assert!(lapsed(&past, now));
         assert!(!lapsed(&future, now));
         assert!(!lapsed(&json!({}), now));

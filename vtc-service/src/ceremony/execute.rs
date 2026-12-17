@@ -875,7 +875,7 @@ async fn depart(
             &entry_id,
             disposition == Disposition::Purge,
             state.directory.settings().retention_days,
-            chrono::Utc::now(),
+            std::time::SystemTime::now(),
         )
         .await?;
     }

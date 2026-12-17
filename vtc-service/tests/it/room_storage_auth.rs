@@ -11,6 +11,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_sdk::sealed_transfer::{
     AssertionProof, InMemoryNonceStore, ProducerAssertion, SealedPayloadV1,
     StorageCredentialPayload, armor, bundle_digest_multibase, seal_payload,
@@ -147,7 +148,7 @@ async fn stored(fix: &Fixture, id: &str, settings: Value, auth: Value) {
         "auth": auth,
         "state": "active",
         "createdBy": "did:key:zAdmin",
-        "createdAt": chrono::Utc::now().to_rfc3339(),
+        "createdAt": vtc_service::clock::rfc3339_offset(SystemTime::now()),
     });
     let _guard = fix.vtc.state.room_storage.lock().await;
     fix.vtc.state.room_storage.put_config(record).await.unwrap();

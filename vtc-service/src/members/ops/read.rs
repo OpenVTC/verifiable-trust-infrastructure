@@ -7,9 +7,9 @@
 //! privacy gating beyond `AdminAuth`; spec §12.3's PMF lands in
 //! Phase 2+.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 
 use vti_common::pagination::{Cursor, MAX_LIMIT, Paginated};
 
@@ -28,7 +28,9 @@ pub struct MemberResponse {
     pub did: String,
     pub role: VtcRole,
     pub label: Option<String>,
-    pub joined_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub joined_at: SystemTime,
     pub publish_consent: bool,
     pub departure_preference: Disposition,
     pub status_list_index: Option<u32>,
@@ -57,7 +59,9 @@ pub struct MemberResponse {
     /// public member-facing renewal response carries only the
     /// `personhood` flag.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub personhood_asserted_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub personhood_asserted_at: Option<SystemTime>,
     /// Whether the member auto-joined by presenting a verified
     /// Invitation Credential (VIC). Surfaced so the admin UI can
     /// badge invitation-joined members.
@@ -71,7 +75,9 @@ pub struct MemberResponse {
     /// When the member VMC was received + stored. Paired with
     /// [`Self::member_vmc_id`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub member_vmc_received_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub member_vmc_received_at: Option<SystemTime>,
 }
 
 /// Serialise `JsonValue::Null` as `{}`.
@@ -315,7 +321,9 @@ async fn count_listed(state: &AppState, role: Option<&str>) -> Result<u64, AppEr
 pub struct RemovedMember {
     pub did: String,
     /// When the member departed.
-    pub removed_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub removed_at: SystemTime,
     /// Revocation slot the member held (for audit / re-flip), if any.
     pub status_list_index: Option<u32>,
     /// Always `"removed"` — present so the UI can render a uniform status.

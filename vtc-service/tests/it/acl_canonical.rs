@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
+use vtc_service::clock;
 
 use vti_common::auth::session::now_epoch;
 use vti_rooms_dtg::test_support::Party;
@@ -867,9 +868,7 @@ async fn re_granting_an_admin_at_the_same_scopes_needs_no_step_up() {
         Some(expires),
     )
     .await;
-    let at = chrono::DateTime::from_timestamp(expires as i64, 0)
-        .unwrap()
-        .to_rfc3339();
+    let at = clock::rfc3339_offset(clock::from_unix_secs(expires as i64).unwrap());
 
     // Same role, same scopes, new label — with no gesture.
     let plain = admin_token(&fix).await;
@@ -1026,11 +1025,7 @@ async fn vti_acl_053_an_expiring_admin_cannot_grant_past_its_own_expiry() {
     let token = fix
         .signer(vtc_service::acl::VtcRole::Admin, vec![], Some(expires))
         .await;
-    let at = |secs: u64| {
-        chrono::DateTime::from_timestamp(secs as i64, 0)
-            .unwrap()
-            .to_rfc3339()
-    };
+    let at = |secs: u64| clock::rfc3339_offset(clock::from_unix_secs(secs as i64).unwrap());
 
     for (what, entry) in [
         ("permanent", community_entry("did:key:z6MkSib1", "member")),

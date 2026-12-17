@@ -31,8 +31,8 @@
 //! it lasts and leaves the entry exactly as it was for when it is cancelled.
 
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
-use chrono::Utc;
 use serde_json::Value;
 use vtc_audit::{AuditEvent, GroupGrantsChangedData};
 use vti_common::error::AppError;
@@ -185,7 +185,7 @@ async fn desired(state: &AppState, entry: &VtcAclEntry) -> Result<Vec<GroupGrant
     let Some(entry_id) = crate::directory::cards::entry_of(ks, &entry.did).await? else {
         return Ok(Vec::new());
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut out: Vec<GroupGrant> = Vec::new();
     for m in super::groups_of(ks, &entry_id).await? {
         if m.state != "active" {
@@ -205,7 +205,7 @@ pub(crate) async fn rows_for(
     state: &AppState,
     entry: &VtcAclEntry,
     group: &Group,
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<GroupGrant>, AppError> {
     if group.kind == super::GroupKind::Dynamic || group.join_policy != JoinPolicy::Closed {
         return Ok(Vec::new());
@@ -509,7 +509,7 @@ mod tests {
             group_id: "grp_a".into(),
             binding_id: "gb_a".into(),
             delegated_by: "did:key:zB".into(),
-            granted_at: Utc::now(),
+            granted_at: SystemTime::now(),
         }];
         assert!(binder.holds(&invite));
         assert!(!binder_holds(&binder, &invite));

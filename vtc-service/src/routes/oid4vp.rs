@@ -15,6 +15,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
+use std::time::SystemTime;
 
 use crate::oid4vp::session;
 use crate::oid4vp::wallet::{self, WalletAnswer};
@@ -73,7 +74,7 @@ pub async fn request_object(
     if !plausible_session_id(&session_id) {
         return not_found();
     }
-    match session::take_request_object(&state.oid4vp_sessions_ks, &session_id, chrono::Utc::now())
+    match session::take_request_object(&state.oid4vp_sessions_ks, &session_id, SystemTime::now())
         .await
     {
         Ok(Some(jar)) => no_store(
@@ -137,7 +138,7 @@ pub async fn response(
             );
         }
     };
-    match wallet::receive(&state, &session_id, &bytes, chrono::Utc::now()).await {
+    match wallet::receive(&state, &session_id, &bytes, SystemTime::now()).await {
         Ok(WalletAnswer::Presented | WalletAnswer::Declined) => {
             no_store((StatusCode::OK, axum::Json(json!({}))).into_response())
         }

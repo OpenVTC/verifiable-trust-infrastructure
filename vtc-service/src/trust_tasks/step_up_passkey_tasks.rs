@@ -1936,7 +1936,7 @@ mod tests {
             );
 
             let mut departed = crate::members::Member::fresh(&fix.other.did);
-            departed.removed_at = Some(chrono::Utc::now());
+            departed.removed_at = Some(std::time::SystemTime::now());
             crate::members::store_member(&fix.vtc.state.members_ks, &departed)
                 .await
                 .unwrap();

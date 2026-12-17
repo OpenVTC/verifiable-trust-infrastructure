@@ -27,9 +27,11 @@
 //! 5. Update the Member row with the new VMC + VAC ids.
 //! 6. Emit `MembershipRenewed` audit.
 
+use crate::clock;
 use affinidi_status_list::StatusPurpose;
 use serde::Serialize;
 use serde_json::{Value as JsonValue, json};
+use std::time::SystemTime;
 use tracing::info;
 use uuid::Uuid;
 
@@ -317,7 +319,7 @@ async fn evaluate_personhood(
         .ok_or_else(|| AppError::Internal(format!("active personhood policy {id} not found")))?;
     let compiled = compile_policy(&policy.rego_source, policy.id)?;
     let asserted_at_seconds_ago: JsonValue = match member.personhood_asserted_at {
-        Some(t) => json!((chrono::Utc::now() - t).num_seconds().max(0)),
+        Some(t) => json!(clock::secs_between(SystemTime::now(), t).max(0)),
         None => JsonValue::Null,
     };
     // `community_did` is carried here too, even though renewal presents

@@ -7,9 +7,10 @@
 //! allow: a policy answer naming a field the host withheld changes nothing.
 //! Which audiences a viewer is in is the host's to decide, never the policy's.
 
+use crate::clock;
 use std::collections::BTreeSet;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
 use vti_common::error::AppError;
 
@@ -81,7 +82,7 @@ pub struct Subject {
     pub card: Card,
     /// The community role, from the live ACL entry.
     pub role: String,
-    pub joined_at: DateTime<Utc>,
+    pub joined_at: SystemTime,
     pub personhood: bool,
     /// Active per VTI-MEM-001: a live, unsuspended, non-`application` entry
     /// and a member record not removed.
@@ -98,7 +99,7 @@ impl Subject {
     ) -> Self {
         // A verified value whose credential lapsed is shown to nobody, even
         // before the sweeper withdraws it (`card/present` item 7).
-        let at = Utc::now();
+        let at = SystemTime::now();
         card.values.retain(|_, v| !super::present::lapsed(v, at));
         let now = vti_common::auth::session::now_epoch();
         let active = matches!(
@@ -111,7 +112,7 @@ impl Subject {
         );
         Subject {
             role: entry.map(|e| e.role.to_string()).unwrap_or_default(),
-            joined_at: member.map(|m| m.joined_at).unwrap_or_else(Utc::now),
+            joined_at: member.map(|m| m.joined_at).unwrap_or_else(SystemTime::now),
             personhood: member.is_some_and(|m| m.personhood),
             active,
             groups: BTreeSet::new(),
@@ -122,7 +123,7 @@ impl Subject {
     fn derived(&self, key: &str) -> Option<Value> {
         match key {
             "role" => Some(Value::String(self.role.clone())),
-            "joinedAt" => Some(Value::String(self.joined_at.format("%Y-%m-%d").to_string())),
+            "joinedAt" => Some(Value::String(clock::date(self.joined_at))),
             "did" => Some(Value::String(self.card.did.clone())),
             "personhood" => Some(Value::Bool(self.personhood)),
             _ => None,
@@ -201,7 +202,7 @@ pub struct ProjectionContext<'a> {
     pub policy: &'a CompiledPolicy,
     pub community_did: &'a str,
     pub member_count: u64,
-    pub now: DateTime<Utc>,
+    pub now: SystemTime,
 }
 
 /// Legacy `directory` policy field names, from before the card model.
@@ -331,7 +332,7 @@ fn narrow_by_policy(
 ) -> Result<Narrowing, AppError> {
     let facts = Facts {
         purpose: Purpose::Directory,
-        now: std::time::SystemTime::from(ctx.now),
+        now: ctx.now,
         actor: Actor {
             did: viewer.did.clone(),
             role: viewer.role.clone(),
@@ -369,7 +370,7 @@ fn narrow_by_policy(
             subject_member: Some(MemberState {
                 role: subject.role.clone(),
                 status: if subject.active { "active" } else { "removed" }.to_string(),
-                joined_at: std::time::SystemTime::from(subject.joined_at),
+                joined_at: subject.joined_at,
                 personhood: None,
             }),
         },
@@ -431,14 +432,14 @@ decision := {"effect": "allow", "with": {}} if input.actor.authenticated == true
             "did:example:carol",
             &Settings::default(),
             Some("Carol"),
-            Utc::now(),
+            SystemTime::now(),
         );
         card.discoverability.listing = listing;
         card.values.insert("pronouns".into(), json!("she/her"));
         Subject {
             card,
             role: "member".into(),
-            joined_at: Utc::now(),
+            joined_at: SystemTime::now(),
             personhood: true,
             active: true,
             groups: BTreeSet::new(),
@@ -461,7 +462,7 @@ decision := {"effect": "allow", "with": {}} if input.actor.authenticated == true
             policy: p,
             community_did: "did:example:community",
             member_count: 2,
-            now: Utc::now(),
+            now: SystemTime::now(),
         };
         project(&ctx, v, s, how).unwrap()
     }
@@ -526,7 +527,7 @@ decision := {"effect": "allow", "with": {}} if input.actor.authenticated == true
             policy: &p,
             community_did: "did:example:community",
             member_count: 2,
-            now: Utc::now(),
+            now: SystemTime::now(),
         };
         let got = project(&ctx, &member("did:example:dave"), &s, Reached::Browse).unwrap();
         assert!(!keys(&got).contains(&"pronouns".to_string()));

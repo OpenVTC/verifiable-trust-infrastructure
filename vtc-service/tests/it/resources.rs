@@ -5,12 +5,13 @@
 //! gained — is driven here and asserted by its code (the error-code census names these tests).
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration, NaiveDateTime, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_service::acl::{
     AdminAuthority, AdminRole, Capability, CapabilityGrant, CapabilityScope, ResourceQualifier,
     VtcRole, store_acl_entry,
 };
+use vtc_service::clock;
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
 
@@ -101,22 +102,18 @@ fn tt_error_code(doc: &Value) -> &str {
     error_code(doc).unwrap_or_default()
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// `hh:00` UTC on the day `days` from today.
-fn at(days: i64, h: i64) -> DateTime<Utc> {
-    let d = (Utc::now() + Duration::days(days)).date_naive();
-    d.and_hms_opt(0, 0, 0).unwrap().and_utc() + Duration::hours(h)
+fn at(days: i64, h: i64) -> SystemTime {
+    clock::start_of_day(clock::utc_day(clock::shift_days(SystemTime::now(), days)))
+        + clock::hours(h)
 }
 
-fn local(t: DateTime<Utc>) -> String {
-    t.naive_utc().format("%Y-%m-%dT%H:%M:%S").to_string()
-}
-
-fn local_naive(t: NaiveDateTime) -> String {
-    t.format("%Y-%m-%dT%H:%M:%S").to_string()
+fn local(t: SystemTime) -> String {
+    clock::local_secs(t)
 }
 
 // ─── fixtures ────────────────────────────────────────────────────────────
@@ -215,7 +212,7 @@ async fn create(tv: &TestVtc, who: &Party, body: Value) -> String {
         .to_string()
 }
 
-async fn event(tv: &TestVtc, who: &Party, start: DateTime<Utc>, extra: Value) -> String {
+async fn event(tv: &TestVtc, who: &Party, start: SystemTime, extra: Value) -> String {
     let mut body = json!({
         "title": "Intro to soldering",
         "when": { "start": local(start), "timeZone": "Etc/UTC", "duration": "PT2H" },
@@ -524,7 +521,7 @@ async fn vti_res_010_slots_and_booked_time() {
     assert_eq!(p["tier"], "members");
     assert_eq!(
         p["booked"],
-        json!([{ "start": stamp(at(4, 10)), "end": stamp(at(4, 12) + Duration::minutes(30)) }])
+        json!([{ "start": stamp(at(4, 10)), "end": stamp(at(4, 12) + clock::minutes(30)) }])
     );
     let slots = p["slots"].as_array().unwrap();
     assert!(
@@ -586,14 +583,14 @@ async fn vti_res_021_booking_refusals() {
     let doc = book(
         &tv,
         &alice,
-        json!({ "resourceId": id, "start": stamp(at(4, 10)), "end": stamp(at(4, 10) + Duration::minutes(5)) }),
+        json!({ "resourceId": id, "start": stamp(at(4, 10)), "end": stamp(at(4, 10) + clock::minutes(5)) }),
     )
     .await;
     assert_eq!(tt_error_code(&doc), BOOK_ERR_LENGTH_INVALID, "{doc}");
     let doc = book(
         &tv,
         &alice,
-        json!({ "resourceId": id, "start": stamp(at(4, 10) + Duration::minutes(7)), "end": stamp(at(4, 11) + Duration::minutes(7)) }),
+        json!({ "resourceId": id, "start": stamp(at(4, 10) + clock::minutes(7)), "end": stamp(at(4, 11) + clock::minutes(7)) }),
     )
     .await;
     assert_eq!(tt_error_code(&doc), BOOK_ERR_LENGTH_INVALID, "{doc}");
@@ -601,7 +598,7 @@ async fn vti_res_021_booking_refusals() {
     let doc = book(
         &tv,
         &alice,
-        json!({ "resourceId": id, "start": stamp(at(4, 23) + Duration::minutes(30)), "end": stamp(at(5, 0) + Duration::minutes(30)) }),
+        json!({ "resourceId": id, "start": stamp(at(4, 23) + clock::minutes(30)), "end": stamp(at(5, 0) + clock::minutes(30)) }),
     )
     .await;
     assert_eq!(tt_error_code(&doc), BOOK_ERR_SLOT_NOT_OFFERED, "{doc}");
@@ -927,12 +924,12 @@ async fn vti_res_022_decisions_and_cancellations() {
     assert_eq!(status, StatusCode::OK, "{doc}");
 
     // A booking that has started stands.
-    let now = Utc::now();
+    let now = SystemTime::now();
     let started = vtc_service::resources::Booking {
         booking_id: vtc_service::resources::new_booking_id(),
         resource_id: id.clone(),
-        start: now - Duration::minutes(30),
-        end: now + Duration::minutes(30),
+        start: now - clock::minutes(30),
+        end: now + clock::minutes(30),
         event_id: None,
         occurrence: None,
         standalone: true,
@@ -1147,7 +1144,7 @@ fn weekly(days: i64, count: u32) -> Value {
 }
 
 fn nth(days: i64, k: i64) -> String {
-    local_naive((at(days, 18) + Duration::weeks(k)).naive_utc())
+    local(at(days, 18) + 7 * clock::days(k))
 }
 
 /// VTI-RES-012, 040, 041: a series is booked one occurrence at a time; a booking moves with its
@@ -1179,11 +1176,11 @@ async fn vti_res_040_a_booking_follows_its_occurrence() {
         booking_id(&doc);
     }
     // Something else holds the workshop the evening after the second occurrence.
-    let other = event(&tv, &host, at(3 + 7, 18) + Duration::days(1), json!({})).await;
+    let other = event(&tv, &host, at(3 + 7, 18) + clock::days(1), json!({})).await;
     let doc = book(&tv, &host, json!({ "resourceId": id, "eventId": other })).await;
     booking_id(&doc);
 
-    let clash = local(at(3 + 7, 18) + Duration::days(1));
+    let clash = local(at(3 + 7, 18) + clock::days(1));
     let doc = call(
         &tv,
         &host,
@@ -1210,7 +1207,7 @@ async fn vti_res_040_a_booking_follows_its_occurrence() {
     assert_eq!(tt_error_code(&doc), SPLIT_ERR_RESOURCE_TAKEN, "{doc}");
 
     // Two days later is free: carried, renamed to the continuation's occurrences.
-    let moved = local(at(3 + 7, 18) + Duration::days(2));
+    let moved = local(at(3 + 7, 18) + clock::days(2));
     let (status, doc) = call(
         &tv,
         &host,
@@ -1232,7 +1229,7 @@ async fn vti_res_040_a_booking_follows_its_occurrence() {
         .unwrap();
     assert_eq!(carried.len(), 3, "{carried:?}");
     assert_eq!(carried[0].occurrence.as_deref(), Some(moved.as_str()));
-    assert_eq!(carried[0].start, at(3 + 7, 18) + Duration::days(2));
+    assert_eq!(carried[0].start, at(3 + 7, 18) + clock::days(2));
 
     // A cancelled occurrence releases its booking.
     let (status, doc) = call(

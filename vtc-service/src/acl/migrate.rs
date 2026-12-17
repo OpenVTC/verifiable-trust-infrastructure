@@ -27,6 +27,7 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use super::{AdminAuthority, VtcAclEntry, VtcRole, replace_acl_entry_if_unchanged};
@@ -236,7 +237,7 @@ pub async fn migrate_on_boot(state: &AppState) -> Result<BootMigration, AppError
             action: "aclMigration".into(),
             dids: out.lost_admin_authority.clone(),
             operator_host: gethostname::gethostname().to_string_lossy().into_owned(),
-            invoked_at: chrono::Utc::now(),
+            invoked_at: SystemTime::now(),
             acknowledgers: (!acknowledgers.is_empty()).then_some(acknowledgers),
         };
         crate::admin_actions::raise_operator_item(state, &write).await?;

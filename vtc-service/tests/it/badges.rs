@@ -6,11 +6,12 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use base64::Engine as _;
-use chrono::Utc;
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 use vtc_service::acl::VtcRole;
@@ -191,7 +192,7 @@ fn reply(type_uri: &str, payload: Value) -> TrustTask<Value> {
         "threadId": "urn:uuid:00000000-0000-4000-8000-000000000001",
         "issuer": "did:example:community-vta",
         "recipient": TEST_VTC_DID,
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": clock::rfc3339_offset(SystemTime::now()),
         "payload": payload,
     }))
     .unwrap()
@@ -233,7 +234,7 @@ impl VtaChannel for FakeVta {
                     "signingKeyId": format!("{did}#key-1"),
                     "kaKeyId": format!("{did}#key-2"),
                     "preRotationKeyCount": 0,
-                    "createdAt": Utc::now().to_rfc3339(),
+                    "createdAt": clock::rfc3339_offset(SystemTime::now()),
                     "serverId": payload["serverId"],
                 });
                 if payload.get("url").is_some() {
@@ -250,7 +251,7 @@ impl VtaChannel for FakeVta {
                     "cryptosuite": "eddsa-jcs-2022",
                     "verificationMethod": payload["keyId"],
                     "proofPurpose": "assertionMethod",
-                    "created": Utc::now().to_rfc3339(),
+                    "created": clock::rfc3339_offset(SystemTime::now()),
                     "proofValue": "z3a4b5c6d7e8f9",
                 });
                 json!({
@@ -1088,10 +1089,8 @@ async fn a_badge_shown_outside_carries_a_status_in_the_communitys_list_and_is_re
     assert_eq!(vc["credentialStatus"]["type"], "BitstringStatusListEntry");
     assert_eq!(vc["credentialStatus"]["statusPurpose"], "revocation");
     let slot = slot_of(vc);
-    let valid_until = chrono::DateTime::parse_from_rfc3339(vc["validUntil"].as_str().unwrap())
-        .unwrap()
-        .with_timezone(&Utc);
-    let days = (valid_until - Utc::now()).num_days();
+    let valid_until = affinidi_time::parse_rfc3339(vc["validUntil"].as_str().unwrap()).unwrap();
+    let days = clock::secs_between(valid_until, SystemTime::now()) / 86400;
     assert!(
         (398..=400).contains(&days),
         "the community's own life: {days} days"
@@ -2718,7 +2717,7 @@ async fn an_automatic_badge_is_held_by_its_rule_and_declined_by_opting_out() {
         .await
         .unwrap()
         .unwrap();
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(holding(&fix, &badge_id).await, 1);
@@ -2729,7 +2728,7 @@ async fn an_automatic_badge_is_held_by_its_rule_and_declined_by_opting_out() {
     assert_eq!(awards.len(), 1);
     assert!(awards[0].given_by.is_none(), "an award the rule made");
     // A second pass gives nothing more.
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(holding(&fix, &badge_id).await, 1);
@@ -2752,7 +2751,7 @@ async fn an_automatic_badge_is_held_by_its_rule_and_declined_by_opting_out() {
 }
 
 fn soon(hours: i64) -> String {
-    (Utc::now() + chrono::Duration::hours(hours)).to_rfc3339()
+    clock::rfc3339_offset(clock::add_secs(SystemTime::now(), hours * 3600))
 }
 
 async fn holding_of(fix: &Fixture, who: &Party, badge_id: &str) -> u64 {
@@ -3028,7 +3027,7 @@ async fn an_automatic_badge_counts_accepted_kudos_and_only_a_badge_may() {
     .await
     .unwrap()
     .unwrap();
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(holding_of(&fix, &fix.member, &badge_id).await, 0);
@@ -3051,7 +3050,7 @@ async fn an_automatic_badge_counts_accepted_kudos_and_only_a_badge_may() {
         .as_member("mine/accept", json!({ "awardId": award }))
         .await;
     assert_eq!(status, StatusCode::OK, "{doc}");
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(holding_of(&fix, &fix.member, &badge_id).await, 1);
@@ -3093,7 +3092,7 @@ async fn vti_evt_184_an_automatic_badge_counts_events_attended() {
     .await
     .unwrap()
     .unwrap();
-    let month = vtc_service::community_events::door::month_of(Utc::now());
+    let month = vtc_service::community_events::door::month_of(SystemTime::now());
     let tally = |cal: &str, n: u64| {
         (
             format!("att:{}:{cal}:{month}", fix.member_entry),
@@ -3103,21 +3102,21 @@ async fn vti_evt_184_an_automatic_badge_counts_events_attended() {
     // Two events attended, but in another calendar: not this badge.
     let (k, v) = tally("cal_SomewhereElse000001", 2);
     fix.vtc.state.events_ks.insert_raw(k, v).await.unwrap();
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(holding_of(&fix, &fix.member, &badge_id).await, 0);
     // One in this calendar: not yet.
     let (k, v) = tally("cal_ElectronicsCal00001", 1);
     fix.vtc.state.events_ks.insert_raw(k, v).await.unwrap();
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(holding_of(&fix, &fix.member, &badge_id).await, 0);
     // Two: the rule admits them.
     let (k, v) = tally("cal_ElectronicsCal00001", 2);
     fix.vtc.state.events_ks.insert_raw(k, v).await.unwrap();
-    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, Utc::now())
+    vtc_service::groups::dynamic::recompute(&fix.vtc.state, &group, SystemTime::now())
         .await
         .unwrap();
     assert_eq!(holding_of(&fix, &fix.member, &badge_id).await, 1);

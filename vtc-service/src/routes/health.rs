@@ -1,7 +1,8 @@
+use crate::clock;
 use axum::Json;
 use axum::extract::State;
-use chrono::{DateTime, Utc};
 use serde::Serialize;
+use std::time::SystemTime;
 use tracing::debug;
 use vti_common::error::AppError;
 
@@ -99,9 +100,13 @@ pub struct DiagnosticsResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oldest_pending_age_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_success_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_success_at: Option<SystemTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_failure_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_failure_at: Option<SystemTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     /// DID of the VTA the VTC was provisioned against. Moved here
@@ -270,25 +275,24 @@ pub struct BackingOff {
     pub count: u64,
     /// When the soonest of them is next attempted. Absent when `count` is 0.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_attempt_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub next_attempt_at: Option<SystemTime>,
 }
 
 impl BackingOff {
-    fn of(jobs: &[crate::registry::SyncJob], now: DateTime<Utc>) -> Self {
+    fn of(jobs: &[crate::registry::SyncJob], now: SystemTime) -> Self {
         let waiting: Vec<_> = jobs
             .iter()
             .filter(|j| {
                 j.state == crate::registry::SyncJobState::Pending
                     && !j.rtbf_batched
-                    && chrono::DateTime::<chrono::Utc>::from(j.next_attempt_at) > now
+                    && j.next_attempt_at > now
             })
             .collect();
         Self {
             count: waiting.len() as u64,
-            next_attempt_at: waiting
-                .iter()
-                .map(|j| chrono::DateTime::<chrono::Utc>::from(j.next_attempt_at))
-                .min(),
+            next_attempt_at: waiting.iter().map(|j| j.next_attempt_at).min(),
         }
     }
 }
@@ -330,14 +334,20 @@ pub struct FailedSyncJob {
     /// The registry's last answer, verbatim.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: SystemTime,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_attempted_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_attempted_at: Option<SystemTime>,
     /// When the retention sweeper will purge this row
     /// (`last_attempted_at` — or `created_at` — plus the configured
     /// `join_requests` retention window). After that the failure is gone
     /// and the member is still unpublished, so it is a deadline, not a fix.
-    pub purge_due_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub purge_due_at: SystemTime,
 }
 
 /// `vtc/registry/diagnostics/0.1` — the reconciler's health, for an
@@ -345,7 +355,7 @@ pub struct FailedSyncJob {
 /// (`trust_tasks::admin_tasks`); there is no REST route.
 pub(crate) async fn diagnostics(state: &AppState) -> Result<DiagnosticsResponse, AppError> {
     let jobs = list_sync_jobs(&state.sync_queue_ks).await?;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let queue_depth = jobs
         .iter()
         .filter(|j| {
@@ -375,19 +385,16 @@ pub(crate) async fn diagnostics(state: &AppState) -> Result<DiagnosticsResponse,
         .into_iter()
         .take(MAX_REPORTED_FAILED_JOBS)
         .map(|j| {
-            let gave_up_at =
-                chrono::DateTime::<chrono::Utc>::from(j.last_attempted_at.unwrap_or(j.created_at));
+            let gave_up_at = j.last_attempted_at.unwrap_or(j.created_at);
             FailedSyncJob {
                 job_id: j.id.to_string(),
                 kind: j.kind.as_str().to_string(),
                 member_did: j.member_did.clone(),
                 attempts: j.attempts,
                 last_error: j.last_error.clone(),
-                created_at: chrono::DateTime::<chrono::Utc>::from(j.created_at),
-                last_attempted_at: j
-                    .last_attempted_at
-                    .map(chrono::DateTime::<chrono::Utc>::from),
-                purge_due_at: gave_up_at + chrono::Duration::days(retention_days as i64),
+                created_at: j.created_at,
+                last_attempted_at: j.last_attempted_at,
+                purge_due_at: gave_up_at + clock::days(retention_days as i64),
             }
         })
         .collect();
@@ -396,11 +403,8 @@ pub(crate) async fn diagnostics(state: &AppState) -> Result<DiagnosticsResponse,
     // against the "stuck" SLI.
     let oldest_pending_age_seconds = jobs
         .iter()
-        .filter(|j| {
-            j.state == crate::registry::SyncJobState::Pending
-                && chrono::DateTime::<chrono::Utc>::from(j.next_attempt_at) <= now
-        })
-        .map(|j| (now - chrono::DateTime::<chrono::Utc>::from(j.created_at)).num_seconds())
+        .filter(|j| j.state == crate::registry::SyncJobState::Pending && j.next_attempt_at <= now)
+        .map(|j| clock::secs_between(now, j.created_at))
         .max();
 
     let backing_off = BackingOff::of(&jobs, now);
@@ -482,12 +486,8 @@ pub(crate) async fn diagnostics(state: &AppState) -> Result<DiagnosticsResponse,
         rtbf_batched_count,
         failed_count,
         oldest_pending_age_seconds,
-        last_success_at: snapshot
-            .last_success_at
-            .map(chrono::DateTime::<chrono::Utc>::from),
-        last_failure_at: snapshot
-            .last_failure_at
-            .map(chrono::DateTime::<chrono::Utc>::from),
+        last_success_at: snapshot.last_success_at,
+        last_failure_at: snapshot.last_failure_at,
         last_error: snapshot.last_error,
         vta_did,
         mediator_url,

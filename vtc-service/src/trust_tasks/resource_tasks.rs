@@ -17,9 +17,10 @@
 //! before any of this runs (VTI-RES-011, 062, VTI-TRN-029). A member booking standalone may use
 //! the member portal's delegated key; a manager's or a host's act takes the signer's own key only.
 
+use crate::clock;
 use std::collections::BTreeSet;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use vtc_audit::EventChangedData;
 use vti_common::error::AppError;
@@ -130,10 +131,8 @@ async fn resources_on(state: &AppState) -> bool {
     cfg.events.enabled && cfg.events.resources
 }
 
-fn instant(v: &Value, key: &str) -> Option<DateTime<Utc>> {
-    str_of(v, key)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+fn instant(v: &Value, key: &str) -> Option<SystemTime> {
+    str_of(v, key).and_then(|s| affinidi_time::parse_rfc3339(s).ok())
 }
 
 fn resource_change(id: &str, what: &str, extra: Vec<String>) -> EventChangedData {
@@ -200,7 +199,7 @@ async fn proven_for(
                 &state.relationships_ks,
                 &state.relationships_by_did_ks,
                 &community,
-                Utc::now(),
+                SystemTime::now(),
             )
             .await?
             .contains(&who.did),
@@ -404,7 +403,7 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         );
     }
     let p = doc.payload.clone();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut r = Resource {
         resource_id: rs::new_resource_id(),
         name: String::new(),
@@ -545,7 +544,7 @@ async fn handle_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             changed.push("linkRevoked".into());
         }
     }
-    r.updated_at = Utc::now();
+    r.updated_at = SystemTime::now();
     tri!(&doc, rs::put_resource(&state.events_ks, &r).await);
     drop(_guard);
     // Item 5.
@@ -589,7 +588,7 @@ async fn handle_retire(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             "This resource is already retired.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     // Item 3.
     r.status = rs::Status::Retired;
     r.retired_at = Some(now);
@@ -725,10 +724,10 @@ async fn handle_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
 }
 
 /// `from` and `to` as a range no wider than `max_days`, or `None` where it is not one.
-fn range(p: &Value, max_days: i64) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+fn range(p: &Value, max_days: i64) -> Option<(SystemTime, SystemTime)> {
     let from = instant(p, "from")?;
     let to = instant(p, "to")?;
-    (to > from && to - from <= Duration::days(max_days)).then_some((from, to))
+    (to > from && clock::since(to, from) <= clock::days(max_days)).then_some((from, to))
 }
 
 async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
@@ -798,7 +797,7 @@ async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
                 "This resource is booked for events only; it offers no standalone slots.",
             );
         }
-        let length = Duration::minutes(minutes as i64);
+        let length = clock::minutes(minutes as i64);
         if !r.takes(length) {
             return declared(
                 &doc,
@@ -812,7 +811,7 @@ async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         }
         let key = tri!(&doc, booker_id_of(state, &who).await);
         let rule = booker.as_ref().map(|(_, rule)| rule);
-        let offer = match Offer::new(&r, rule, Utc::now()) {
+        let offer = match Offer::new(&r, rule, SystemTime::now()) {
             Ok(o) => o,
             Err((_, why)) => return event_reject(&doc, &AppError::Internal(why)),
         };
@@ -831,19 +830,13 @@ async fn handle_slots(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
 /// `details.nextSlots` for `slotTaken`: the next free slots of the same length, at most five.
 fn next_slots(
     offer: &Offer<'_>,
-    start: DateTime<Utc>,
+    start: SystemTime,
     length: Duration,
     key: &str,
     bookings: &[Booking],
 ) -> Value {
     let next: Vec<Value> = offer
-        .slots(
-            start,
-            start + Duration::days(14),
-            length,
-            Some(key),
-            bookings,
-        )
+        .slots(start, start + clock::days(14), length, Some(key), bookings)
         .iter()
         .take(5)
         .map(bk::interval_wire)
@@ -949,7 +942,7 @@ async fn book_for_event(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
     if !who.hosts(&ev, cal.as_ref()) {
         return not_found(&doc, "event");
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if ev.status == Lifecycle::Cancelled || ev.ended(now) {
         return declared(
             &doc,
@@ -967,7 +960,7 @@ async fn book_for_event(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
         );
     };
     // VTI-RES-012.
-    if !r.takes(end - start) {
+    if !r.takes(end.duration_since(start).unwrap_or_default()) {
         return declared(
             &doc,
             BOOK_ERR_LENGTH_INVALID,
@@ -1087,13 +1080,13 @@ async fn book_standalone(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
             "This resource is booked for events only.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     let offer = match Offer::new(&r, Some(&rule), now) {
         Ok(o) => o,
         Err((_, why)) => return event_reject(&doc, &AppError::Internal(why)),
     };
     // Item 4, VTI-RES-012.
-    let length = end - start;
+    let length = end.duration_since(start).unwrap_or_default();
     if !r.takes(length) || !offer.on_step(start) {
         return declared(
             &doc,
@@ -1143,7 +1136,7 @@ async fn book_standalone(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Trust
     let event = if member {
         let entry = tri!(&doc, super::own_entry(state, &who).await);
         let cal = tri!(&doc, ce::community_calendar(ks).await);
-        let minutes = length.num_minutes().max(1) as u64;
+        let minutes = (length.as_secs() / 60).max(1);
         let ev = EventRecord {
             event_id: ce::new_event_id(),
             calendar_id: cal.calendar_id.clone(),
@@ -1260,7 +1253,7 @@ async fn handle_decide(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         return declared(&doc, DECIDE_ERR_NOT_PENDING, "This booking is not pending.");
     }
     let ks = &state.events_ks;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let approve = str_of(&doc.payload, "decision") == Some("approve");
     if approve {
         // Item 3, VTI-RES-030.
@@ -1363,7 +1356,7 @@ async fn handle_cancel(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             "This booking is already declined, cancelled or released.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if b.start <= now {
         return declared(
             &doc,

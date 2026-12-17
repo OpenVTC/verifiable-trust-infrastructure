@@ -12,8 +12,9 @@
 //! members out (VTI-CRD-014). The credential is short-lived and renewed while
 //! the member stays; leaving stops renewal, and expiry is the revocation.
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use super::Group;
@@ -26,7 +27,7 @@ use crate::server::AppState;
 #[derive(Debug, Clone)]
 pub struct Issued {
     pub credential_id: String,
-    pub valid_until: DateTime<Utc>,
+    pub valid_until: SystemTime,
     pub credential: Value,
 }
 
@@ -71,14 +72,14 @@ pub async fn issue(state: &AppState, group: &Group, member_did: &str) -> Result<
         .as_ref()
         .map(|g| g.credential_valid_days())
         .unwrap_or(30);
-    let valid_from = Utc::now();
-    let valid_until = valid_from + Duration::days(i64::from(days));
+    let valid_from = SystemTime::now();
+    let valid_until = valid_from + clock::days(i64::from(days));
     let dtg = dtg_credentials::DTGCredential::new_vmc(
         group.group_did.clone(),
         dtg_credentials::IssuerScope::Public,
         member_did.to_string(),
-        valid_from.into(),
-        Some(valid_until.into()),
+        valid_from,
+        Some(valid_until),
         false,
     );
     dtg.validate().map_err(|e| {

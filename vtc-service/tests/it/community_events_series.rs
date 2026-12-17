@@ -6,9 +6,10 @@
 //! per occurrence, and "this and following" carrying registrations into the continuation.
 
 use axum::http::StatusCode;
-use chrono::{Duration, NaiveDateTime, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_service::acl::VtcRole;
+use vtc_service::clock;
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
 
@@ -151,15 +152,13 @@ async fn member(tv: &TestVtc) -> Party {
 }
 
 /// 18:00 UTC on the day `days` from today, as a local date-time.
-fn local_on(days: i64) -> NaiveDateTime {
-    (Utc::now() + Duration::days(days))
-        .date_naive()
-        .and_hms_opt(18, 0, 0)
-        .unwrap()
+fn local_on(days: i64) -> SystemTime {
+    clock::start_of_day(clock::utc_day(clock::shift_days(SystemTime::now(), days)))
+        + clock::hours(18)
 }
 
-fn text(t: NaiveDateTime) -> String {
-    t.format("%Y-%m-%dT%H:%M:%S").to_string()
+fn text(t: SystemTime) -> String {
+    clock::local_secs(t)
 }
 
 /// A weekly series of `count` from `days` from today, two hours long, in UTC.
@@ -174,7 +173,7 @@ fn weekly(days: i64, count: u32, scope: &str) -> Value {
 
 /// The `k`-th occurrence's name in a weekly series from `days` from today.
 fn nth(days: i64, k: i64) -> String {
-    text(local_on(days) + Duration::weeks(k))
+    text(local_on(days) + 7 * clock::days(k))
 }
 
 async fn create(tv: &TestVtc, who: &Party, body: Value) -> String {
@@ -217,8 +216,8 @@ async fn vti_evt_190_a_series_expands_on_read_within_a_bounded_window() {
     assert_eq!(doc["payload"]["details"]["member"], "recurrence", "{doc}");
 
     let id = published(&tv, &chair, weekly(3, 4, "series")).await;
-    let from = Utc::now().to_rfc3339();
-    let to = (Utc::now() + Duration::days(60)).to_rfc3339();
+    let from = clock::rfc3339_offset(SystemTime::now());
+    let to = clock::rfc3339_offset(SystemTime::now() + clock::days(60));
     let (status, doc) = call(
         &tv,
         &chair,
@@ -252,7 +251,7 @@ async fn vti_evt_190_a_series_expands_on_read_within_a_bounded_window() {
     for range in [
         json!({ "eventId": id, "from": from }),
         json!({ "eventId": id, "from": to, "to": from }),
-        json!({ "eventId": id, "from": from, "to": (Utc::now() + Duration::days(401)).to_rfc3339() }),
+        json!({ "eventId": id, "from": from, "to": clock::rfc3339_offset(SystemTime::now() + clock::days(401)) }),
     ] {
         let (_, doc) = call(&tv, &chair, &uri("show"), range).await;
         assert_eq!(tt_error_code(&doc), SHOW_ERR_RANGE_INVALID, "{doc}");
@@ -621,20 +620,18 @@ async fn vti_evt_195_check_in_is_per_occurrence() {
     let chair = admin(&tv).await;
     let alice = member(&tv).await;
     // Running now: started an hour ago today, daily.
-    let start = Utc::now() - Duration::hours(1);
+    let start = SystemTime::now() - clock::hours(1);
     let body = json!({
         "title": "Daily stand-up",
-        "when": { "start": start.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "Etc/UTC", "duration": "PT2H" },
+        "when": { "start": clock::local_secs(start), "timeZone": "Etc/UTC", "duration": "PT2H" },
         "recurrence": { "recurrenceRules": [{ "frequency": "daily", "count": 5 }] },
         "registrationScope": "occurrence",
         // Registrations stay open past the running occurrence's start (VTI-EVT-038).
-        "registration": { "mode": "open", "closesAt": (Utc::now() + Duration::days(3)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true) },
+        "registration": { "mode": "open", "closesAt": clock::secs(SystemTime::now() + clock::days(3)) },
     });
     let id = published(&tv, &chair, body).await;
-    let first = start.format("%Y-%m-%dT%H:%M:%S").to_string();
-    let third = (start + Duration::days(2))
-        .format("%Y-%m-%dT%H:%M:%S")
-        .to_string();
+    let first = clock::local_secs(start);
+    let third = clock::local_secs(start + clock::days(2)).to_string();
 
     let (_, doc) = call(
         &tv,

@@ -6,6 +6,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_rooms_dtg::test_support::Party;
 
 use vtc_service::acl::{AdminAuthority, AdminRole, VtcAclEntry, VtcRole, store_acl_entry};
@@ -125,7 +126,7 @@ async fn stored(fix: &Fixture, id: &str, state: &str) {
         "settings": local(&r),
         "state": state,
         "createdBy": "did:key:zAdmin",
-        "createdAt": chrono::Utc::now().to_rfc3339(),
+        "createdAt": vtc_service::clock::rfc3339_offset(SystemTime::now()),
     });
     let _guard = fix.vtc.state.room_storage.lock().await;
     fix.vtc.state.room_storage.put_config(record).await.unwrap();
@@ -915,7 +916,7 @@ async fn vtc_rooms_storage_migrate_refuses_with_its_declared_codes() {
                 "state": "active",
                 "capacityBytes": 1_000,
                 "createdBy": "did:key:zAdmin",
-                "createdAt": chrono::Utc::now().to_rfc3339(),
+                "createdAt": vtc_service::clock::rfc3339_offset(SystemTime::now()),
             }))
             .await
             .unwrap();
@@ -1214,7 +1215,9 @@ mod vta_account {
                 presign["prefix"].as_str().unwrap(),
                 presign["objectKey"].as_str().unwrap()
             );
-            let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+            let expires_at = vtc_service::clock::rfc3339_offset(
+                SystemTime::now() + vtc_service::clock::minutes(5),
+            );
             let requests = presign["requests"]
                 .as_array()
                 .unwrap()
@@ -1315,7 +1318,7 @@ mod vta_account {
             "auth": through_vta("eu-r2"),
             "state": "active",
             "createdBy": "did:key:zAdmin",
-            "createdAt": chrono::Utc::now().to_rfc3339(),
+            "createdAt": vtc_service::clock::rfc3339_offset(SystemTime::now()),
         });
         let _guard = fix.vtc.state.room_storage.lock().await;
         fix.vtc.state.room_storage.put_config(record).await.unwrap();

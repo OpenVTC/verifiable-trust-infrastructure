@@ -13,8 +13,9 @@
 //! `going` or whose event was cancelled (VTI-EVT-172). A registration may land before its
 //! ticket; it never waits on the community's VTA.
 
-use chrono::{DateTime, Utc};
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use super::{EventRecord, Lifecycle, RegStatus, Registration, Ticket};
@@ -48,11 +49,11 @@ pub fn document(
     community: &str,
     subject: &str,
     credential_id: &str,
-    valid_from: DateTime<Utc>,
-    valid_until: DateTime<Utc>,
+    valid_from: SystemTime,
+    valid_until: SystemTime,
     status: &CredentialStatusRef,
 ) -> Value {
-    let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let stamp = |t: SystemTime| clock::secs(t);
     json!({
         "@context": ["https://www.w3.org/ns/credentials/v2"],
         "id": credential_id,
@@ -79,7 +80,7 @@ pub async fn issue(
     state: &AppState,
     ev: &EventRecord,
     reg: &Registration,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Ticket, String> {
     let setup = identity::setup(state).await?;
     let subject = subject_did(state, reg)
@@ -160,7 +161,7 @@ pub async fn revoke(state: &AppState, ticket: &mut Ticket) -> Result<bool, AppEr
 ///
 /// # Errors
 /// A store failure; a failure to issue one ticket is logged and retried next pass.
-pub async fn sweep(state: &AppState, now: DateTime<Utc>) -> Result<(usize, usize), AppError> {
+pub async fn sweep(state: &AppState, now: SystemTime) -> Result<(usize, usize), AppError> {
     let ks = &state.events_ks;
     let (mut issued, mut revoked) = (0, 0);
     for ev in super::events(ks).await? {

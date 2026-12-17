@@ -13,14 +13,15 @@
 
 /// The operations its Trust Tasks run, over their generated payloads (#2574).
 pub(crate) mod ops;
+use crate::clock;
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use argon2::Argon2;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
-use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
@@ -85,7 +86,9 @@ const IMPORT_IN_PROGRESS_KEY: &[u8] = b"backup:import_in_progress";
 pub struct BackupEnvelope {
     pub version: u32,
     pub format: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: SystemTime,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_did: Option<String>,
     pub source_version: String,
@@ -334,7 +337,7 @@ pub async fn import_backup(
         .config_ks
         .insert_raw(
             IMPORT_IN_PROGRESS_KEY.to_vec(),
-            Utc::now().to_rfc3339().into_bytes(),
+            clock::rfc3339_offset(SystemTime::now()).into_bytes(),
         )
         .await?;
     state.config_ks.persist().await?;
@@ -468,7 +471,7 @@ async fn close_issuance_after_restore(state: &AppState) -> Result<(), AppError> 
     use vtc_audit::{AuditEvent, ElectionChangedData};
     let closed = state
         .elections
-        .close_issuance_after_restore(Utc::now())
+        .close_issuance_after_restore(SystemTime::now())
         .await?;
     for election_id in closed {
         tracing::warn!(
@@ -635,12 +638,12 @@ pub async fn discard_interrupted_import(store: &Store) -> Result<Option<String>,
 #[cfg(feature = "test-support")]
 pub async fn stamp_import_in_progress_for_test(
     config_ks: &KeyspaceHandle,
-    at: DateTime<Utc>,
+    at: SystemTime,
 ) -> Result<(), AppError> {
     config_ks
         .insert_raw(
             IMPORT_IN_PROGRESS_KEY.to_vec(),
-            at.to_rfc3339().into_bytes(),
+            clock::rfc3339_offset(at).into_bytes(),
         )
         .await?;
     config_ks.persist().await?;
@@ -816,7 +819,7 @@ fn encrypt_payload_inner(
     Ok(BackupEnvelope {
         version: VERSION,
         format: FORMAT.into(),
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
         source_did,
         source_version: env!("CARGO_PKG_VERSION").into(),
         kdf: KdfParams {
