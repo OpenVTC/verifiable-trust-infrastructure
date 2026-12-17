@@ -46,6 +46,29 @@ can be enrolled or paid. `simulated = true` runs a simulated rail and seller
 for development; no money moves and nothing it records is evidence of a
 payment.
 
+## Which sellers it pays
+
+What the agent names in `payments/pay`'s `target` decides how the VTA reaches
+the seller:
+
+- **A seller's DID**, such as
+  `did:webvh:…:pay.example?surface=forecasts&point=mpp:stripe:stripe`: the
+  VTA asks the seller with the `payments/seller/*` Trust Tasks (drafted with
+  Agent Pay): what the surface sells, a quote under the payment's reference,
+  then payment with a Shared Payment Token. `surface` and `point` name what is
+  bought and how; `request=<id>` names a charge request the seller opened.
+  The requests are signed by the VTA and go over TSP or DIDComm only, never
+  plain HTTPS, because `pay` carries the token. The seller is verified by the
+  DID that signs its answers, so such a payment does not need
+  `allow_unverified_sellers`. If the answer to `pay` is lost, the payment is
+  in doubt and the VTA asks the seller (`status`) and the rail; it never
+  sends a second token.
+- **An HTTPS address**: plain MPP. The seller is unverified (see
+  `allow_unverified_sellers`).
+
+The VTA needs a mediator (DIDComm) or TSP for the first kind; without one such
+a payment answers "try later".
+
 ## The Stripe key
 
 The rail's key is **not** in the configuration. It is the secret of an

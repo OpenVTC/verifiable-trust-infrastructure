@@ -50,6 +50,12 @@ Rules to keep:
 - **`mpp` echoes a challenge exactly as it arrived.** The seller checks its
   binding over the wire strings, so never re-encode `request` or `opaque`,
   and never build a credential from anything but a `spt_` token.
+- **A Trust-Task seller is verified by its signature, which the host
+  checks.** `trust_task_checkout` marks a quote verified because a
+  `SellerMessenger` returns only an answer signed by the DID addressed; a
+  messenger that cannot promise that must not be used with it. After `pay`
+  is sent, a lost answer, `NoAnswer` or a refusal other than
+  `sellerQuoteNotUsable` / `sellerCredentialRefused` is `Unknown`.
 - **A plain MPP seller is unverified.** Do not mark a quote verified from
   anything the challenge itself says.
 - **A payment's step is written with `PaymentStores::commit`**, never as two

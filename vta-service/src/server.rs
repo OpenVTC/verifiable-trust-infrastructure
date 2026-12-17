@@ -1887,6 +1887,14 @@ pub async fn run_with(
                     _ = crate::operations::payments::sweep_loop(state) => {}
                 }
             });
+            let state = app_state.clone();
+            let mut stop = shutdown_rx.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = stop.changed() => {}
+                    _ = crate::operations::payments::seller_loop(state) => {}
+                }
+            });
         }
 
         // Signed audit checkpoints: a commitment to the log's head and entry

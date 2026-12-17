@@ -2073,6 +2073,14 @@ When adding a flow, add it here and a line to the root index.
   `operations::payments::carry_identity` at both sites in `trust_tasks/acl.rs`
   (swap-key and the hand-off rollover). A new path that moves an entry to a
   successor DID must call it, or the successor owns no card.
+  A seller named by its DID is paid over `payments/seller/*`
+  (`vta_payments::trust_task_checkout`, chosen by `ByTarget`), carried by
+  `operations::payments::seller_loop`: signed as the VTA, sent
+  `Outbound::end_to_end_only` (never the HTTPS binding: `pay` carries a token)
+  with `send_once`, the reply read only when signed by the seller on the
+  request's thread. A request that may have gone out and got no answer is
+  `NoAnswer`, which the adapter reads after `pay` as `Unknown`: never send
+  such a request again from here, and never retry it in the loop.
   Deletions bind at the payment: `operations::payments::VtaDirectory` answers
   from the contexts and the access list, so no deletion path calls into
   payments, and none needs to.

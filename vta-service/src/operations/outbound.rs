@@ -693,6 +693,20 @@ pub struct Outbound<'a> {
     endpoint_policy: vta_sdk::http::EndpointPolicy,
     /// Send over the Trust-Task HTTPS binding only ([`Outbound::rest_only`]).
     rest_only: bool,
+    /// Never send over the Trust-Task HTTPS binding
+    /// ([`Outbound::end_to_end_only`]).
+    end_to_end_only: bool,
+}
+
+/// Why [`Outbound::send_once`] has no reply.
+#[derive(Debug)]
+pub enum SendFailure {
+    /// Nothing was put on the wire: the peer did not resolve, no transport is
+    /// shared, or the document could not be prepared.
+    NotSent(AppError),
+    /// The document may have reached the peer, and no reply that holds came
+    /// back. The caller acts as if it arrived.
+    MaybeSent(AppError),
 }
 
 impl<'a> Outbound<'a> {
@@ -728,6 +742,15 @@ impl<'a> Outbound<'a> {
         self
     }
 
+    /// Reach the peer over TSP or DIDComm only, never the Trust-Task HTTPS
+    /// binding: for a document carrying a secret that must be encrypted end
+    /// to end to the peer's DID, which TLS to a host does not do.
+    #[must_use]
+    pub fn end_to_end_only(mut self) -> Self {
+        self.end_to_end_only = true;
+        self
+    }
+
     /// A seam assembled from borrowed parts rather than from an `AppState`.
     ///
     /// For a caller whose own dependencies were threaded to it — today that is
@@ -757,6 +780,7 @@ impl<'a> Outbound<'a> {
             https_base: None,
             endpoint_policy: vta_sdk::http::EndpointPolicy::process_default(),
             rest_only: false,
+            end_to_end_only: false,
         }
     }
 
@@ -783,6 +807,7 @@ impl<'a> Outbound<'a> {
             https_base: None,
             endpoint_policy: state.endpoint_policy,
             rest_only: false,
+            end_to_end_only: false,
         }
     }
 }
@@ -1054,13 +1079,17 @@ impl Outbound<'_> {
             return vec![Protocol::Rest];
         }
         let (tsp, didcomm) = self.wired_senders();
-        initiable_for(
+        let mut protocols = initiable_for(
             WiredSenders {
                 tsp: tsp.as_deref(),
                 didcomm: didcomm.as_deref(),
             },
             issuer,
-        )
+        );
+        if self.end_to_end_only {
+            protocols.retain(|protocol| *protocol != Protocol::Rest);
+        }
+        protocols
     }
 
     /// Send an already-signed Trust-Task `document` to `recipient` and return
@@ -1095,6 +1124,22 @@ impl Outbound<'_> {
         // function's, not its callers'. A caller cannot know it has become too
         // large to inline, and the next one added would rediscover this the
         // same expensive way.
+        Box::pin(self.send_inner(recipient, document, trust))
+            .await
+            .map_err(|failure| match failure {
+                SendFailure::NotSent(e) | SendFailure::MaybeSent(e) => e,
+            })
+    }
+
+    /// As [`Outbound::send`], saying whether a failed document could have
+    /// reached the peer: for a caller that must never send it twice when it
+    /// may have arrived.
+    pub async fn send_once(
+        &self,
+        recipient: &str,
+        document: Value,
+        trust: ReplyTrust,
+    ) -> Result<Value, SendFailure> {
         Box::pin(self.send_inner(recipient, document, trust)).await
     }
 
@@ -1103,7 +1148,28 @@ impl Outbound<'_> {
         recipient: &str,
         document: Value,
         trust: ReplyTrust,
-    ) -> Result<Value, AppError> {
+    ) -> Result<Value, SendFailure> {
+        let (protocol, endpoint) = self
+            .choose(recipient, &document)
+            .await
+            .map_err(SendFailure::NotSent)?;
+        let reply = self
+            .transmit(protocol, recipient, &endpoint, document)
+            .await
+            .map_err(SendFailure::MaybeSent)?;
+        verify_reply(self.resolver, &reply, recipient, trust)
+            .await
+            .map_err(SendFailure::MaybeSent)?;
+        Ok(reply)
+    }
+
+    /// The transport and endpoint `document` goes to `recipient` on. Nothing
+    /// is sent.
+    async fn choose(
+        &self,
+        recipient: &str,
+        document: &Value,
+    ) -> Result<(Protocol, String), AppError> {
         let resolved = self.resolver.resolve(recipient).await.map_err(|e| {
             AppError::Validation(format!(
                 "`{recipient}` does not resolve, so there is nothing to send to: {e}"
@@ -1141,14 +1207,24 @@ impl Outbound<'_> {
                 }
                 (e, _) => e,
             })?;
+        Ok((protocol, endpoint))
+    }
 
-        let reply = match protocol {
-            Protocol::Rest => self.send_rest(recipient, &endpoint, &document).await?,
+    /// Puts `document` on the wire and returns the reply, unverified.
+    async fn transmit(
+        &self,
+        protocol: Protocol,
+        recipient: &str,
+        endpoint: &str,
+        document: Value,
+    ) -> Result<Value, AppError> {
+        Ok(match protocol {
+            Protocol::Rest => self.send_rest(recipient, endpoint, &document).await?,
             // `endpoint` for TSP is the peer's advertised mediator DID (its
             // `#tsp` service endpoint) — the second hop for a metadata-private
             // nested route when it differs from ours.
             #[cfg(feature = "tsp")]
-            Protocol::Tsp => self.send_tsp(recipient, &endpoint, document).await?,
+            Protocol::Tsp => self.send_tsp(recipient, endpoint, document).await?,
             #[cfg(not(feature = "tsp"))]
             Protocol::Tsp => {
                 return Err(AppError::Internal(
@@ -1165,10 +1241,7 @@ impl Outbound<'_> {
                     "DIDComm was selected in a build without the `didcomm` feature".into(),
                 ));
             }
-        };
-
-        verify_reply(self.resolver, &reply, recipient, trust).await?;
-        Ok(reply)
+        })
     }
 
     async fn send_rest(

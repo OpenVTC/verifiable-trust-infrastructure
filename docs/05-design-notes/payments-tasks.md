@@ -76,8 +76,11 @@ growing an allowlist.
 - [ ] **S4a — The seller's tasks** (decided 2026-12-16: Agent Pay and the
   VTA speak Trust Tasks over DIDComm; no MCP or HTTP client for it). Drafted
   and pinned: `payments/seller/{describe,quote,pay,status}/0.1`, sent by the
-  VTA and never served. Open: Agent Pay's review; the `CheckoutProtocol`
-  adapter that sends them; a delegation-chain member if a surface needs one.
+  VTA and never served. The adapter is built
+  (`vta_payments::trust_task_checkout`, passing `checkout_conformance::run`)
+  and wired: a DID target goes to it, carried end to end only by
+  `operations::payments::seller_loop`. Open: Agent Pay's review; a run
+  against their gateway; a delegation-chain member if a surface needs one.
 - [ ] **S4 — The seller interface note.**
   - Acceptance: one note, agreed with the seller gateway team: the challenge,
     the credential, the status lookup, the signed seller identity, the

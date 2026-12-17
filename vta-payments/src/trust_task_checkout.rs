@@ -344,6 +344,80 @@ impl<M: SellerMessenger> CheckoutProtocol for TrustTaskCheckout<M> {
     }
 }
 
+/// Chooses the checkout by target: a seller's DID goes to the Trust-Task
+/// checkout, anything else to `other` (MPP over HTTPS).
+pub struct ByTarget {
+    trust_tasks: std::sync::Arc<dyn CheckoutProtocol>,
+    other: std::sync::Arc<dyn CheckoutProtocol>,
+}
+
+impl ByTarget {
+    /// A router over the two.
+    pub fn new(
+        trust_tasks: std::sync::Arc<dyn CheckoutProtocol>,
+        other: std::sync::Arc<dyn CheckoutProtocol>,
+    ) -> Self {
+        Self { trust_tasks, other }
+    }
+
+    fn pick(&self, target: &str) -> &dyn CheckoutProtocol {
+        if is_target(target) {
+            self.trust_tasks.as_ref()
+        } else {
+            self.other.as_ref()
+        }
+    }
+}
+
+#[async_trait]
+impl CheckoutProtocol for ByTarget {
+    /// Either may verify sellers and answer a status lookup; one that cannot
+    /// answers `NoStatusLookup`, which the engine reads as no answer.
+    fn describe(&self) -> CheckoutDescriptor {
+        let (a, b) = (self.trust_tasks.describe(), self.other.describe());
+        CheckoutDescriptor {
+            id: a.id,
+            version: format!("{}+{}", a.version, b.version),
+            verifies_seller: a.verifies_seller || b.verifies_seller,
+            has_status_lookup: a.has_status_lookup || b.has_status_lookup,
+        }
+    }
+
+    async fn quote(
+        &self,
+        target: &str,
+        reference: &PaymentReference,
+    ) -> Result<Quote, CheckoutError> {
+        self.pick(target).quote(target, reference).await
+    }
+
+    async fn complete(
+        &self,
+        target: &str,
+        quote: &Quote,
+        credential: &Credential,
+        reference: &PaymentReference,
+    ) -> Result<CheckoutOutcome, CheckoutError> {
+        self.pick(target)
+            .complete(target, quote, credential, reference)
+            .await
+    }
+
+    async fn status(
+        &self,
+        target: &str,
+        reference: &PaymentReference,
+    ) -> Result<SellerStatus, CheckoutError> {
+        self.pick(target).status(target, reference).await
+    }
+
+    fn take_delivery(&self, reference: &PaymentReference) -> Option<crate::checkout::Delivery> {
+        self.other
+            .take_delivery(reference)
+            .or_else(|| self.trust_tasks.take_delivery(reference))
+    }
+}
+
 #[cfg(test)]
 #[path = "trust_task_checkout_tests.rs"]
 mod tests;

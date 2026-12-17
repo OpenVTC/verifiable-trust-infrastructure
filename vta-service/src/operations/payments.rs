@@ -8,6 +8,11 @@
 //! holding its restricted key ([`StripeAccountRail`]). The key is read from
 //! that account each time the rail is used and never kept in config. With no
 //! rail configured the tasks are served and nothing can be enrolled.
+//!
+//! A seller named by its DID is paid over the `payments/seller/*` Trust Tasks
+//! ([`vta_payments::trust_task_checkout`]); this module carries them
+//! ([`ChannelMessenger`], answered by [`seller_loop`]), end to end only, since
+//! `pay` carries a payment token. Any other target is plain MPP over HTTPS.
 
 use std::sync::Arc;
 
@@ -27,6 +32,9 @@ use vta_payments::simulated::SimulatedRail;
 use vta_payments::simulated_seller::SimulatedSeller;
 use vta_payments::store::PaymentStores;
 use vta_payments::stripe::{StripeConfig, StripeRail};
+use vta_payments::trust_task_checkout::{
+    ByTarget, SellerMessageError, SellerMessenger, TrustTaskCheckout,
+};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -41,6 +49,49 @@ pub struct PaymentsState {
     /// The simulated seller, when `[payments] simulated = true`: a test
     /// prices an address through it.
     pub simulated_seller: Option<Arc<SimulatedSeller>>,
+    /// The requests to sellers waiting for [`seller_loop`], taken by it once.
+    seller_asks: Arc<std::sync::Mutex<Option<tokio::sync::mpsc::Receiver<SellerAsk>>>>,
+}
+
+/// How many requests to sellers may wait for [`seller_loop`]. A full queue is
+/// "not sent", never a wait.
+const SELLER_QUEUE: usize = 64;
+
+/// One request to a seller and where its answer goes.
+pub struct SellerAsk {
+    seller: String,
+    type_uri: String,
+    payload: serde_json::Value,
+    answer: tokio::sync::oneshot::Sender<Result<serde_json::Value, SellerMessageError>>,
+}
+
+/// The payments subsystem's way to a seller: requests handed to
+/// [`seller_loop`], which holds the VTA's keys and transports.
+#[derive(Clone)]
+pub struct ChannelMessenger {
+    asks: tokio::sync::mpsc::Sender<SellerAsk>,
+}
+
+#[async_trait]
+impl SellerMessenger for ChannelMessenger {
+    async fn ask(
+        &self,
+        seller: &str,
+        type_uri: &str,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value, SellerMessageError> {
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        self.asks
+            .try_send(SellerAsk {
+                seller: seller.to_owned(),
+                type_uri: type_uri.to_owned(),
+                payload,
+                answer,
+            })
+            .map_err(|_| SellerMessageError::NotSent)?;
+        // Taken and dropped unanswered: it may have been sent.
+        answered.await.unwrap_or(Err(SellerMessageError::NoAnswer))
+    }
 }
 
 impl PaymentsState {
@@ -62,6 +113,7 @@ impl PaymentsState {
         let stores = PaymentStores::open_with(open)
             .map_err(|e| AppError::Internal(format!("payments keyspaces: {e}")))?;
         let mut simulated_seller = None;
+        let (asks, seller_asks) = tokio::sync::mpsc::channel(SELLER_QUEUE);
         let (rails, checkout): (Vec<Arc<dyn Rail>>, Arc<dyn CheckoutProtocol>) = if config.simulated
         {
             tracing::warn!(
@@ -91,10 +143,12 @@ impl PaymentsState {
                      sellers in test mode are used. No money moves."
                 );
             }
-            (
-                rails,
+            // A seller's DID: the seller Trust Tasks; anything else: MPP.
+            let checkout = ByTarget::new(
+                Arc::new(TrustTaskCheckout::new(ChannelMessenger { asks })),
                 Arc::new(MppCheckout::new(ForeignFetch, chrono::Utc::now, !test_mode)),
-            )
+            );
+            (rails, Arc::new(checkout) as Arc<dyn CheckoutProtocol>)
         };
         let engine = EngineConfig {
             allow_unverified_sellers: config.allow_unverified_sellers,
@@ -102,6 +156,7 @@ impl PaymentsState {
         };
         Ok(Self {
             simulated_seller,
+            seller_asks: Arc::new(std::sync::Mutex::new(Some(seller_asks))),
             service: Payments::new(
                 stores,
                 rails,
@@ -422,6 +477,114 @@ pub async fn carry_identity(state: &crate::server::AppState, from: &str, to: &st
 /// for at least one a day.
 const RETENTION_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
+/// Carries the payments subsystem's requests to sellers for as long as the
+/// VTA runs. Started once, beside [`sweep_loop`]; a second start finds the
+/// queue taken and returns.
+pub async fn seller_loop(state: crate::server::AppState) {
+    let taken = state
+        .payments
+        .seller_asks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    let Some(mut asks) = taken else {
+        return;
+    };
+    while let Some(ask) = asks.recv().await {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let answer = ask_seller(&state, &ask.seller, &ask.type_uri, ask.payload).await;
+            let _ = ask.answer.send(answer);
+        });
+    }
+}
+
+/// One signed request to `seller` and its answer, read only from a reply the
+/// seller signed on this request's thread.
+async fn ask_seller(
+    state: &crate::server::AppState,
+    seller: &str,
+    type_uri: &str,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value, SellerMessageError> {
+    use crate::operations::outbound::{Outbound, ReplyTrust, SendFailure};
+    let Some(resolver) = state.did_resolver.as_ref() else {
+        return Err(SellerMessageError::NotSent);
+    };
+    let Some(vta_did) = state.config.read().await.vta_did.clone() else {
+        return Err(SellerMessageError::NotSent);
+    };
+    let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
+    let mut doc = serde_json::json!({
+        "id": id,
+        "type": type_uri,
+        "issuer": vta_did,
+        "recipient": seller,
+        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "payload": payload,
+    });
+    if !crate::trust_tasks::sign_outbound_request(state, &mut doc).await {
+        return Err(SellerMessageError::NotSent);
+    }
+    // `pay` carries a payment token: encrypted to the seller's DID, never TLS
+    // to a host.
+    let out = Outbound::from_app_state(state, resolver).end_to_end_only();
+    let reply = match out
+        .send_once(seller, doc, ReplyTrust::SignedByRecipient)
+        .await
+    {
+        Ok(reply) => reply,
+        Err(SendFailure::NotSent(error)) => {
+            tracing::warn!(%error, seller, "a request to a seller was not sent");
+            return Err(SellerMessageError::NotSent);
+        }
+        Err(SendFailure::MaybeSent(error)) => {
+            tracing::warn!(%error, seller, "a seller's answer did not come back or did not hold");
+            return Err(SellerMessageError::NoAnswer);
+        }
+    };
+    read_seller_reply(&reply, &id, type_uri)
+}
+
+/// The answer in a seller's verified reply to request `id` of `type_uri`.
+fn read_seller_reply(
+    reply: &serde_json::Value,
+    id: &str,
+    type_uri: &str,
+) -> Result<serde_json::Value, SellerMessageError> {
+    use serde_json::Value;
+    if reply.get("threadId").and_then(Value::as_str) != Some(id) {
+        return Err(SellerMessageError::NoAnswer);
+    }
+    let kind = reply
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if kind == format!("{type_uri}#response") {
+        return reply
+            .get("payload")
+            .cloned()
+            .ok_or(SellerMessageError::NoAnswer);
+    }
+    if kind.starts_with("https://trusttasks.org/spec/trust-task-error/") {
+        // Only a code's shape is kept: it is matched, and may be shown.
+        let code = reply
+            .pointer("/payload/code")
+            .and_then(Value::as_str)
+            .filter(|code| {
+                code.len() <= 128
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b':' || b == b'-' || b == b'.')
+            })
+            .unwrap_or("unknown");
+        return Err(SellerMessageError::Refused {
+            code: code.to_owned(),
+        });
+    }
+    Err(SellerMessageError::NoAnswer)
+}
+
 /// Make a retention pass every [`RETENTION_SWEEP_INTERVAL`] for the life of
 /// the process: receipt documents past their instrument's retention are
 /// removed (`payments/retention/set`). Spawned once at startup, off the
@@ -451,6 +614,84 @@ mod tests {
     use serde_json::json;
     use vta_external::model::{AccountRecord, SecretInfo};
     use vta_external::static_secret::{STRIPE_BASE_URL, STRIPE_DRIVER};
+
+    const QUOTE: &str = "https://trust-tasks.affinidi.com/spec/payments/seller/quote/0.1";
+
+    #[test]
+    fn a_sellers_answer_is_read_only_from_its_reply_on_the_thread() {
+        let reply = |thread: &str, kind: &str, payload: serde_json::Value| json!({"threadId": thread, "type": kind, "payload": payload});
+        let answer = json!({"quoteId": "q"});
+        assert_eq!(
+            read_seller_reply(
+                &reply("urn:uuid:1", &format!("{QUOTE}#response"), answer.clone()),
+                "urn:uuid:1",
+                QUOTE
+            ),
+            Ok(answer.clone())
+        );
+        // Another thread, or another task's answer, is no answer.
+        assert_eq!(
+            read_seller_reply(
+                &reply("urn:uuid:2", &format!("{QUOTE}#response"), answer.clone()),
+                "urn:uuid:1",
+                QUOTE
+            ),
+            Err(SellerMessageError::NoAnswer)
+        );
+        assert_eq!(
+            read_seller_reply(
+                &reply("urn:uuid:1", "https://x.example/other#response", answer),
+                "urn:uuid:1",
+                QUOTE
+            ),
+            Err(SellerMessageError::NoAnswer)
+        );
+        let error = "https://trusttasks.org/spec/trust-task-error/0.1";
+        assert_eq!(
+            read_seller_reply(
+                &reply(
+                    "urn:uuid:1",
+                    error,
+                    json!({"code": "payments:sellerQuoteNotUsable"})
+                ),
+                "urn:uuid:1",
+                QUOTE
+            ),
+            Err(SellerMessageError::Refused {
+                code: "payments:sellerQuoteNotUsable".to_owned()
+            })
+        );
+        // A code that is not a code's shape is not repeated.
+        assert_eq!(
+            read_seller_reply(
+                &reply("urn:uuid:1", error, json!({"code": "4111 1111 1111 1111"})),
+                "urn:uuid:1",
+                QUOTE
+            ),
+            Err(SellerMessageError::Refused {
+                code: "unknown".to_owned()
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_nobody_carries_is_not_sent_and_one_dropped_may_have_been() {
+        let (asks, carried) = tokio::sync::mpsc::channel(1);
+        drop(carried);
+        let messenger = ChannelMessenger { asks };
+        assert_eq!(
+            messenger.ask("did:example:s", QUOTE, json!({})).await,
+            Err(SellerMessageError::NotSent)
+        );
+        let (asks, mut carried) = tokio::sync::mpsc::channel::<SellerAsk>(1);
+        let messenger = ChannelMessenger { asks };
+        let dropper = tokio::spawn(async move { drop(carried.recv().await) });
+        assert_eq!(
+            messenger.ask("did:example:s", QUOTE, json!({})).await,
+            Err(SellerMessageError::NoAnswer)
+        );
+        dropper.await.unwrap();
+    }
 
     fn rail(state: &crate::server::AppState) -> StripeAccountRail {
         rail_in(state, true)
