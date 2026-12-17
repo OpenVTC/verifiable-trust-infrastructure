@@ -1667,3 +1667,153 @@ async fn an_owner_cannot_hand_a_card_to_administrators_they_are_not_among() {
     let card = ok(&handle_instruments_get(&state, &claims(&owner, Role::Admin), get).await);
     assert!(card["instrument"].get("governance").is_none(), "{card:#}");
 }
+
+// A seller named by its DID, paid over the seller Trust Tasks
+// (`vta_payments::trust_task_checkout`, carried by `seller_loop`).
+
+const SELLER_DID: &str = "did:example:agent-pay-gateway";
+
+fn seller_target(seller: &str) -> String {
+    format!("{seller}?surface=forecasts&point=mpp:stripe:stripe")
+}
+
+/// What a seller answers to each signed request: its `#response`, threaded
+/// to the request. `pay` answers `pay_answer`.
+fn seller_reply(request: &Value, pay_answer: &Value) -> Result<Value, ()> {
+    let kind = request["type"].as_str().unwrap();
+    let task = kind
+        .rsplit("/seller/")
+        .next()
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    let payload = match task {
+        "describe" => json!({
+            "surfaceId": "forecasts", "name": "Forecasts",
+            "price": {"kind": "fixed", "amount": {"amount": 1250, "currency": "USD"}},
+            "paymentPoints": [{"pointId": "mpp:stripe:stripe", "label": "Card",
+                "credentialKinds": ["sharedPaymentToken"]}],
+        }),
+        "quote" => json!({
+            "quoteId": format!("q-{}", request["payload"]["reference"].as_str().unwrap()),
+            "amount": {"amount": 1250, "currency": "USD"},
+            "payee": "acct_seller", "description": "one forecast",
+            "expiresAt": "2099-01-01T00:00:00Z",
+        }),
+        "pay" => {
+            if pay_answer.is_null() {
+                return Err(());
+            }
+            pay_answer.clone()
+        }
+        "status" => json!({"status": "quoted"}),
+        other => panic!("not a seller task: {other}"),
+    };
+    Ok(json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": format!("{kind}#response"),
+        "threadId": request["id"],
+        "issuer": request["recipient"],
+        "recipient": request["issuer"],
+        "payload": payload,
+    }))
+}
+
+/// A world whose agent may pay any verified seller, with the seller loop
+/// running and every request to `seller` recorded.
+async fn seller_world(
+    seller: &'static str,
+    pay_answer: Value,
+) -> (
+    AppState,
+    tempfile::TempDir,
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+) {
+    let (state, dir) = world().await;
+    let id = enrolled(&state).await;
+    let mandate = json!({"instrumentId": id, "agent": AGENT, "terms": {
+        "kind": "open", "notAfter": "2099-01-01T00:00:00Z",
+        "policy": limits(), "sellers": {"kind": "anyVerified"},
+    }});
+    let owner = claims(OWNER, Role::Admin);
+    ok(&handle_mandates_create(&state, &owner, doc(uris::MANDATES_CREATE, mandate)).await);
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    crate::operations::payments::test_seam::stand_in(seller, move |request| {
+        seen.lock().unwrap().push(request.clone());
+        seller_reply(request, &pay_answer)
+    });
+    tokio::spawn(crate::operations::payments::seller_loop(state.clone()));
+    (state, dir, id, sent)
+}
+
+#[tokio::test]
+async fn a_seller_named_by_its_did_is_paid_over_the_seller_trust_tasks() {
+    let paid_answer = json!({"status": "paid", "receipt": {
+        "id": "ch_1", "amount": {"amount": 1250, "currency": "USD"},
+        "at": "2026-12-17T10:00:00Z",
+    }});
+    let (state, _dir, id, sent) = seller_world(SELLER_DID, paid_answer).await;
+    let pay = json!({"reference": "order-tt-1", "instrumentId": id, "context": "home",
+        "target": seller_target(SELLER_DID)});
+    let agent = claims(AGENT, Role::Application);
+    let paid = ok(&handle_pay(&state, &agent, doc(uris::PAY, pay)).await);
+    // Verified by the DID that signs: paid under `anyVerified` without asking.
+    assert_eq!(paid["next"], "paid", "{paid}");
+    assert_eq!(paid["payment"]["amount"]["amount"], 1_250);
+
+    let sent = sent.lock().unwrap().clone();
+    let tasks: Vec<&str> = sent
+        .iter()
+        .map(|r| {
+            r["type"]
+                .as_str()
+                .unwrap()
+                .rsplit("/seller/")
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(tasks, ["describe/0.1", "quote/0.1", "pay/0.1"]);
+    for request in &sent {
+        assert_eq!(request["recipient"], SELLER_DID);
+        assert!(request["proof"].is_object(), "signed as the VTA: {request}");
+    }
+    // The token went to the seller and nowhere else.
+    let token = sent[2]["payload"]["credential"]["token"].as_str().unwrap();
+    assert!(!token.is_empty());
+    assert!(!paid.to_string().contains(token));
+}
+
+#[tokio::test]
+async fn a_lost_answer_to_pay_is_resolved_by_the_seller_and_the_rail_never_by_a_second_token() {
+    const SILENT: &str = "did:example:silent-gateway";
+    let (state, _dir, id, sent) = seller_world(SILENT, Value::Null).await;
+    let pay = json!({"reference": "order-tt-2", "instrumentId": id, "context": "home",
+        "target": seller_target(SILENT)});
+    let agent = claims(AGENT, Role::Application);
+    let first = ok(&handle_pay(&state, &agent, doc(uris::PAY, pay.clone())).await);
+    // Not declined on the lost answer: the seller says it never saw a
+    // payment, and only the rail's word that the token was never charged
+    // ends it.
+    assert_eq!(first["payment"]["state"], "failed", "{first}");
+    assert_eq!(first["payment"]["reason"], "neverCharged", "{first}");
+    let tasks = |sent: &[Value]| -> Vec<String> {
+        sent.iter()
+            .map(|r| {
+                let kind = r["type"].as_str().unwrap();
+                kind.rsplit("/seller/").next().unwrap().to_owned()
+            })
+            .collect()
+    };
+    assert_eq!(
+        tasks(&sent.lock().unwrap()),
+        ["describe/0.1", "quote/0.1", "pay/0.1", "status/0.1"]
+    );
+    // Asked again, the same payment answers; nothing more is sent.
+    let again = ok(&handle_pay(&state, &agent, doc(uris::PAY, pay)).await);
+    assert_eq!(again["payment"]["state"], "failed");
+    assert_eq!(sent.lock().unwrap().len(), 4);
+}

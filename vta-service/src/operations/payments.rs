@@ -124,7 +124,15 @@ impl PaymentsState {
             let rail = Arc::new(SimulatedRail::new());
             let seller = Arc::new(SimulatedSeller::new(rail.clone(), chrono::Utc::now()));
             simulated_seller = Some(seller.clone());
-            (vec![rail as Arc<dyn Rail>], seller)
+            // A seller's DID still goes over the seller Trust Tasks.
+            let checkout = ByTarget::new(
+                Arc::new(TrustTaskCheckout::new(ChannelMessenger { asks })),
+                seller,
+            );
+            (
+                vec![rail as Arc<dyn Rail>],
+                Arc::new(checkout) as Arc<dyn CheckoutProtocol>,
+            )
         } else {
             let mut rails: Vec<Arc<dyn Rail>> = Vec::new();
             if let Some(stripe) = &config.stripe {
@@ -526,6 +534,12 @@ async fn ask_seller(
     if !crate::trust_tasks::sign_outbound_request(state, &mut doc).await {
         return Err(SellerMessageError::NotSent);
     }
+    #[cfg(test)]
+    if let Some(reply) = test_seam::answer(seller, &doc) {
+        return reply.map_or(Err(SellerMessageError::NoAnswer), |reply| {
+            read_seller_reply(&reply, &id, type_uri)
+        });
+    }
     // `pay` carries a payment token: encrypted to the seller's DID, never TLS
     // to a host.
     let out = Outbound::from_app_state(state, resolver).end_to_end_only();
@@ -544,6 +558,37 @@ async fn ask_seller(
         }
     };
     read_seller_reply(&reply, &id, type_uri)
+}
+
+/// Stands in for a seller in tests: what would have been sent over TSP or
+/// DIDComm is answered by a function, after it was built and signed.
+#[cfg(test)]
+pub(crate) mod test_seam {
+    use serde_json::Value;
+    use std::collections::HashMap;
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    type Answer = Arc<dyn Fn(&Value) -> Result<Value, ()> + Send + Sync>;
+
+    static SELLERS: LazyLock<Mutex<HashMap<String, Answer>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    /// Stand in for `seller`: `answer` answers each signed request sent to
+    /// it with the reply document, or `Err` for an answer that never came.
+    pub(crate) fn stand_in(
+        seller: &str,
+        answer: impl Fn(&Value) -> Result<Value, ()> + Send + Sync + 'static,
+    ) {
+        SELLERS
+            .lock()
+            .unwrap()
+            .insert(seller.to_owned(), Arc::new(answer));
+    }
+
+    pub(super) fn answer(seller: &str, request: &Value) -> Option<Result<Value, ()>> {
+        let answer = SELLERS.lock().unwrap().get(seller).cloned()?;
+        Some(answer(request))
+    }
 }
 
 /// The answer in a seller's verified reply to request `id` of `type_uri`.

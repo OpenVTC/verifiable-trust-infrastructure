@@ -17,7 +17,7 @@ source = "affinidi"
 slug = "payments/cancel"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/cancel/0.1"
-digest = "sha256:4c6ca524eead7244ca102280ca3c7438e1120e4f4d919a5a48e271232786614c"
+digest = "sha256:b0557cfc919eb7a5f0cfa1a885e21a40cd684d663a5e6be37b660d223e3ca9b3"
 
 [[task]]
 source = "affinidi"
@@ -31,7 +31,7 @@ source = "affinidi"
 slug = "payments/credentials/revoke"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/credentials/revoke/0.1"
-digest = "sha256:f6acae4a83a1d3a1fd31b53d2355ecca0e9c0b7382d61af52096f5157ff6da70"
+digest = "sha256:10032a2a9a35d5a6bd8d8243a24c7f880306bad262249b9af18f96fd527ae936"
 
 [[task]]
 source = "affinidi"
@@ -122,7 +122,7 @@ source = "affinidi"
 slug = "payments/pay"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/pay/0.1"
-digest = "sha256:1d6f6e473b0da5ece6596488abb64effcfeb5860ddcde607a1295a1aff1ed2d1"
+digest = "sha256:123e19522e5d26c7a94fcbe58b40537996670dea7372c033d780ed3454e1e670"
 
 [[task]]
 source = "affinidi"
@@ -199,7 +199,7 @@ source = "affinidi"
 slug = "payments/status"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/status/0.1"
-digest = "sha256:1ae924c9eb8a9933402c4c1c1b9f4f66a5752139047b04505b3ea532b12d282d"
+digest = "sha256:b0f429937608dd715112c787fdb699b5fe3a9daabd9511617a957b030f862de7"
 
 [[task]]
 source = "affinidi"
@@ -213,7 +213,7 @@ source = "affinidi"
 slug = "payments/transactions/export"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/transactions/export/0.1"
-digest = "sha256:646792a81a62468c883d805cc6590ce620a0cf9dd908750c998a7d55a09e23df"
+digest = "sha256:f066ad154a0ae3858905684e26227ec723092462012ed4fc7d2eed450a1267a2"
 
 [[task]]
 source = "affinidi"
@@ -227,7 +227,7 @@ source = "affinidi"
 slug = "payments/transactions/list"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/transactions/list/0.1"
-digest = "sha256:0957b39f449367de94b540d7f95aa4ad0371c48c393aa09bb57fc56dc95937dc"
+digest = "sha256:d1e2250b0a6cef3cf94dda3225319c38871b6e326d2e86db81cdcbebab21485f"
 
 [[task]]
 source = "affinidi"

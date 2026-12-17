@@ -488,8 +488,8 @@
           "type": "string",
           "minLength": 9,
           "maxLength": 2048,
-          "pattern": "^https://",
-          "description": "Where the seller's request was fetched from."
+          "pattern": "^(https://|did:)",
+          "description": "What was bought, as the agent named it: the HTTPS address the seller's request was fetched from, or the DID URL of a seller asked with the `payments/seller/*` tasks."
         },
         "state": {
           "$ref": "#/$defs/PaymentState"

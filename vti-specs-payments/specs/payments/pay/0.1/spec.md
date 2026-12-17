@@ -169,7 +169,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 
 ## Rules
 
-1. The Wallet MUST take the seller and the amount from the request it fetched from `target`, and MUST NOT take either from the agent.
+1. The Wallet MUST take the seller and the amount from the request it fetched from `target`, and MUST NOT take either from the agent. A `target` that is a DID URL names a seller that speaks the `payments/seller/*` tasks: `did:…?surface=<surfaceId>&point=<pointId>[&request=<requestId>]`. The Wallet asks that DID for a quote and pays it; the seller is verified by the DID that signs its answers, and the Wallet sends those tasks only over a transport encrypted to that DID.
 2. The Wallet MUST check every limit and place the hold in one step, so that two payments cannot both pass a limit that only one fits.
 3. With no mandate covering the payment, the Wallet MUST NOT pay; it answers `awaitingApproval` and asks the owner.
 4. The Wallet MUST NOT pay a seller whose identity did not verify unless the Wallet's operator has allowed unverified sellers; and an unverified seller is never covered by an open mandate for `anyVerified`.
