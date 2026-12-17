@@ -2,6 +2,148 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.52.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.52.0...vtc-service-v0.52.1) — 2026-12-17
+
+
+### Added
+
+- **vta-sdk**: Verify Trust Task proof sets, all or nothing (trust-tasks-rs 0.47, messaging-sdk 0.57) ([#3377](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3377))
+
+* chore(deps): trust-tasks-rs 0.47 / trust-tasks-proof 0.49 and did-common 0.6.6
+
+  TrustTask.proof is now a ProofOrSet (framework SPEC §4.7.4). Signers wrap
+  their one proof with .into(); the messaging/account/update document is
+  built as JSON, since its payload type is the messaging SDK's and is
+  generated for that SDK's own trust-tasks-rs.
+
+  affinidi-did-common 0.6.6 brings posture::crypto_posture, which the
+  proof-set verifier reads.
+
+
+
+### Changed
+
+- **vtc-service**: Keep time with SystemTime and jiff outside the spine modules ([#3380](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3380))
+
+Wave 3 (part B) of the chrono removal. Every module of vtc-service outside
+  the trust_tasks spine, rooms, git_ns, vetting, registry, join, credentials
+  and ceremony now keeps instants as std SystemTime and spans as std Duration,
+  together with the trust_tasks handler files that operate on these modules'
+  types (community_event_*, booking, resource, badge, board, board_anonymous,
+  election, directory, group, notification, member, signing_key,
+  wallet_session, oid4vp and event tasks). On top of part A ([#3373](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3373)) the
+  conversions at the boundary between the two halves are gone, and the last
+  chrono in part A's test code (conformance fixtures, the vetting, ceremony,
+  registry and git_ns test rows, and the community rooms, authority renewal,
+  join, vetting journey, room storage and usage report integration tests)
+  moves to SystemTime, so vtc-service no longer depends on chrono or
+  chrono-tz. The endorsement issuer hands its std validity straight to the
+  chrono-free DTG statement builders.
+
+  A crate-local `clock` module writes every instant exactly as chrono wrote it:
+  RFC 3339 with `Z` and automatic fraction digits (serde and json!), the
+  `+00:00` form `to_rfc3339` gave, whole-second stamps, `YYYY-MM-DD` dates,
+  iCal `YYYYMMDDTHHMMSSZ`, chrono's Display form in operator text, and signed
+  spans truncated toward zero. Arithmetic saturates and never panics on skew
+  or remote input. Persisted and wire fields use affinidi-time's serde_rfc3339
+  (and the `_option` form), and every json! value that was a DateTime is now
+  written through `clock::rfc3339`, so no SystemTime struct form reaches
+  storage, a response or a policy input.
+
+  Civil dates and IANA zones (booking pages, events and series, resources,
+  administrators' notes' followUp, dynamic-group dates, field values, the
+  anonymous period) are jiff 1.1 with its zone database bundled, as chrono-tz
+  bundled one. Local times resolve as chrono-tz did: an ambiguous time takes
+  the earlier instant and a skipped one moves forward a quarter hour at a
+  time. Zone names stay case-sensitive. vtc-service turns on jiff's std and
+  tzdb-bundle-always features on the workspace entry; the deny skips main
+  already has cover jiff-tzdb 0.1.
+
+  Fixture tests (old chrono-written JSON round-trips to the same JSON, every
+  timestamp byte for byte, at 0/3/6/9 fraction digits):
+  - chrono_wire_fixtures::a_member_record_round_trips
+  - chrono_wire_fixtures::an_endorsement_row_round_trips
+  - chrono_wire_fixtures::an_approver_round_trips
+  - chrono_wire_fixtures::a_resource_grant_round_trips
+  - chrono_wire_fixtures::a_group_and_a_membership_round_trip
+  - chrono_wire_fixtures::an_administrators_note_round_trips_with_its_follow_up_date
+  - chrono_wire_fixtures::a_badge_and_an_award_round_trip
+  - chrono_wire_fixtures::bookings_round_trip (resources and booking pages)
+  - chrono_wire_fixtures::an_event_registration_round_trips
+  - chrono_wire_fixtures::a_console_key_delegation_round_trips
+  and the formats and calendar rules in clock::tests: writes_as_chrono_did
+  (RFC 3339, +00:00, dates, Display, iCal), signed_spans_truncate_toward_zero,
+  arithmetic_saturates, resolves_local_times_as_chrono_tz_did (New York gap
+  and fold), reads_zones_as_chrono_tz_did, parses_local_times_as_chrono_did,
+  parses_dates_as_chrono_did. The existing openapi snapshot (every time field
+  still `string`/`date-time`) and publication iCal tests pass unchanged.
+
+  Text changes:
+  - A timestamp that does not parse is now described in affinidi-time's words
+    rather than chrono's (acl expiresAt, recognition's RFC 3339 checks, the
+    hooks cursor, feedback and poll closesAt). closesAt now takes RFC 3339
+    only; chrono's FromStr also took a space or lowercase separator.
+  - A local time with a leap second (`:60`) is refused.
+  - An event duration reaching past year 9999 is "`duration` is too long"
+    (chrono allowed instants up to year 262143); a huge recurrence interval
+    is refused instead of panicking.
+  - A room record's unix time past year 9999 is written 9999-12-31T23:59:59Z
+    (chrono wrote its own maximum, year 262142).
+
+- **vtc-service**: Move trust_tasks, rooms, git_ns, vetting, registry, join, credentials and ceremony off chrono ([#3373](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3373))
+
+* refactor(vtc-service): move trust_tasks, rooms, git_ns, vetting, registry, join, credentials and ceremony off chrono
+
+  Replace chrono with std SystemTime/Duration, affinidi-time and the
+  vti-rooms clock helpers (incl. Day) in these modules, their unit tests
+  and the tests/it files that exercise them. Stored, wire and signed forms
+  are unchanged: SystemTime fields use affinidi_time::serde_rfc3339(_option)
+  (RFC 3339, Z, 0/3/6/9 fraction digits), dates use Day (YYYY-MM-DD), and
+  offset forms chrono wrote with to_rfc3339() keep +00:00 through the new
+  vta_sdk::tt_time::stamp_offset. EnrolmentRecord.labels gets a small serde
+  module so its (label, instant) pairs keep their string form. Windows,
+  backoffs and expiries use saturating clock arithmetic; earlier-than cases
+  are handled explicitly, and a negative GCS expires_in is treated as
+  already expired rather than wrapping.
+
+  Trust-task handlers for community events, bookings, badges, boards,
+  elections, directory, groups, notifications, resources, members,
+  signing keys, wallet sessions, oid4vp and events stay on chrono because
+  they work on types in modules owned by the parallel change; calls into
+  those modules convert at the call site only.
+
+  Fixture tests (old chrono-written JSON round-trips byte-identically):
+  - git_ns::model::tests::stored_git_ns_records_written_by_chrono_round_trip
+  - git_ns::bridge::tests::stored_job_and_mirror_records_written_by_chrono_round_trip
+  - git_ns::role_map::tests::a_stored_report_written_by_chrono_round_trips
+  - git_ns::pr_gate::chrono_fixtures::an_unenforced_notice_written_by_chrono_round_trips
+  - registry::model::tests::stored_records_written_by_chrono_round_trip
+  - registry::health::chrono_fixtures::a_stored_health_snapshot_written_by_chrono_round_trips
+  - join::chrono_fixtures::a_stored_join_request_written_by_chrono_round_trips
+  - join::storage::chrono_fixtures::stored_join_records_written_by_chrono_round_trip
+  - credentials::invitation_registry::chrono_fixtures::a_stored_invitation_written_by_chrono_round_trips
+  - credentials::invitation_verify::chrono_fixtures::a_consumed_invitation_written_by_chrono_round_trips
+  - credentials::present_challenge::chrono_fixtures::a_stored_challenge_written_by_chrono_round_trips
+  - credentials::lifecycle::chrono_fixtures::lifecycle_records_written_by_chrono_round_trip
+  - vetting::pcs::chrono_fixtures::stored_pcs_records_written_by_chrono_round_trip
+  - vetting::pcs_challenge::chrono_fixtures::a_stored_challenge_written_by_chrono_round_trips
+  - vetting::pcs_event::chrono_fixtures::a_stored_event_request_written_by_chrono_round_trips
+  - vetting::pcs_issue::chrono_fixtures::stored_enrolment_records_written_by_chrono_round_trip
+  - vetting::revocation::chrono_fixtures::a_stored_revocation_notice_written_by_chrono_round_trips
+  - tt_dates::tests::a_full_date_reads_and_writes_back_unchanged
+  - vta_sdk::tt_time writes_the_forms_chrono_wrote (stamp_offset)
+
+  Text changes:
+  - Error and log messages that printed a chrono DateTime with Display
+    (credentials lifecycle, ingress, invitation_verify, present_challenge,
+    pcs_issue, git_ns bridge, rooms storage_auth) now use display_utc,
+    which drops fractional seconds.
+  - RFC 3339 parse error details come from affinidi-time, and remote
+    timestamps are parsed strictly as RFC 3339.
+  - vetting pcs tick lengths refuse negative components.
+
+
+
 ## [0.52.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.51.0...vtc-service-v0.52.0) — 2026-12-16
 
 

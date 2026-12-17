@@ -2,6 +2,25 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.31.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-oob-server-v0.31.0...vti-oob-server-v0.31.1) — 2026-12-17
+
+
+### Added
+
+- **vta-sdk**: Verify Trust Task proof sets, all or nothing (trust-tasks-rs 0.47, messaging-sdk 0.57) ([#3377](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3377))
+
+* chore(deps): trust-tasks-rs 0.47 / trust-tasks-proof 0.49 and did-common 0.6.6
+
+  TrustTask.proof is now a ProofOrSet (framework SPEC §4.7.4). Signers wrap
+  their one proof with .into(); the messaging/account/update document is
+  built as JSON, since its payload type is the messaging SDK's and is
+  generated for that SDK's own trust-tasks-rs.
+
+  affinidi-did-common 0.6.6 brings posture::crypto_posture, which the
+  proof-set verifier reads.
+
+
+
 ## [0.31.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-oob-server-v0.30.0...vti-oob-server-v0.31.0) — 2026-12-16
 
 
