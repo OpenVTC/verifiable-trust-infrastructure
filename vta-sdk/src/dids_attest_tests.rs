@@ -49,6 +49,11 @@ fn document_of(id: &Identity, attestation: &[&Secret]) -> Document {
 /// Resolves through the published document: a method resolves for a purpose
 /// only when that relationship lists it (`authorised_method`), and the
 /// published algorithms are read off the same document.
+///
+/// It holds one fixed document and caches nothing, so it reports
+/// `can_refresh() == true` and keeps the default `refresh_document`, which
+/// drops nothing: honest for a resolver whose copy is the current one by
+/// construction.
 struct Published {
     doc: Document,
     keys: Vec<(String, ResolvedKey)>,
@@ -95,6 +100,10 @@ impl PurposeVmResolver for Published {
             &self.doc, did, purpose,
         ))
     }
+
+    fn can_refresh(&self) -> bool {
+        true
+    }
 }
 
 fn credential() -> Map<String, Value> {
@@ -113,6 +122,11 @@ fn credential() -> Map<String, Value> {
 /// What the VTA answers: the document with the proof set added, and the
 /// summary of each member.
 async fn answer(submitted: &Payload, signers: &[&Secret], purpose: &str) -> Value {
+    answer_as(DID, submitted, signers, purpose).await
+}
+
+/// [`answer`], as the identity `did`.
+async fn answer_as(did: &str, submitted: &Payload, signers: &[&Secret], purpose: &str) -> Value {
     let doc = Value::Object(submitted.document.clone());
     let signers: Vec<&dyn affinidi_data_integrity::signer::Signer> = signers
         .iter()
@@ -147,7 +161,7 @@ async fn answer(submitted: &Payload, signers: &[&Secret], purpose: &str) -> Valu
         })
         .collect();
     json!({
-        "did": DID,
+        "did": did,
         "kind": "credential",
         "document": document,
         "proofs": summary,
@@ -422,6 +436,10 @@ impl PurposeVmResolver for Cached {
             .refreshed
             .swap(true, std::sync::atomic::Ordering::SeqCst)
     }
+
+    fn can_refresh(&self) -> bool {
+        true
+    }
 }
 
 /// A cached document from before the identity retired its Ed25519 attestation
@@ -480,4 +498,69 @@ async fn a_stale_cached_document_does_not_waive_the_ml_dsa_member() {
     verify_attest_reply(&p, &whole, &cached)
         .await
         .expect("the set the current document asks for");
+}
+
+/// A resolver that keeps the trait's defaults: it cannot refresh, so whatever
+/// copy it holds is what it judges against (#3368 review L1).
+struct NoRefresh(Published);
+
+#[async_trait::async_trait]
+impl PurposeVmResolver for NoRefresh {
+    async fn resolve_vm_for_purpose(
+        &self,
+        vm: &str,
+        purpose: ProofPurpose,
+    ) -> Result<ResolvedKey, DataIntegrityError> {
+        self.0.resolve_vm_for_purpose(vm, purpose).await
+    }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<KeyType>, DataIntegrityError> {
+        self.0.published_key_types(did, purpose).await
+    }
+}
+
+/// A resolver that cannot refresh is refused for a `did:webvh` identity, even
+/// when the copy it holds would pass: fail closed, since the verifier cannot
+/// tell a fixed copy from a stale one. A `did:key` identity, whose document
+/// never changes, is accepted through a resolver that cannot refresh.
+#[tokio::test]
+async fn a_resolver_that_cannot_refresh_is_refused_unless_the_identity_is_self_certifying() {
+    let _policy = crate::data_integrity_suites::TEST_SUITE_POLICY.lock().await;
+    let id = identity();
+    let p = submitted();
+    let reply = answer(&p, &[&id.ed, &id.pq], "assertionMethod").await;
+
+    // The same answer passes through a resolver that can refresh.
+    verify_attest_reply(&p, &reply, &Published::new(&id, &[&id.ed, &id.pq]))
+        .await
+        .expect("a resolver that can refresh");
+
+    let frozen = NoRefresh(Published::new(&id, &[&id.ed, &id.pq]));
+    assert!(!frozen.can_refresh());
+    assert_eq!(
+        verify_attest_reply(&p, &reply, &frozen).await.unwrap_err(),
+        AttestError::ResolverCannotRefresh(DID.to_string())
+    );
+
+    // A did:key identity through the did:key-only resolver, which cannot
+    // refresh (it resolves nothing over the network) and need not.
+    let probe = Secret::generate_ed25519(None, Some(&[0x54; 32]));
+    let multibase = probe.get_public_keymultibase().expect("multibase");
+    let key_did = format!("did:key:{multibase}");
+    let signer =
+        Secret::generate_ed25519(Some(&format!("{key_did}#{multibase}")), Some(&[0x54; 32]));
+    let mut document = credential();
+    document.insert("issuer".into(), json!(key_did));
+    let p = attest_payload(&key_did, ArtefactKind::Credential, document).expect("payload builds");
+    let reply = answer_as(&key_did, &p, &[&signer], "assertionMethod").await;
+    let resolver = crate::trust_task_proof::TrustTaskVmResolver::did_key_only();
+    assert!(!resolver.can_refresh());
+    let verified = verify_attest_reply(&p, &reply, &resolver)
+        .await
+        .expect("a did:key identity needs no refresh");
+    assert_eq!(verified.did(), key_did);
 }

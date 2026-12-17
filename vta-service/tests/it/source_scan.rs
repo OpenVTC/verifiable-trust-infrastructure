@@ -273,7 +273,7 @@ pub(crate) fn block_len(text: &str) -> usize {
 /// When a comment, string, raw string or character literal starts at `i`,
 /// the offset just past it (the end of the text if it never closes); `None`
 /// when `i` starts none of them. A lifetime is not a literal.
-fn literal_end(text: &str, i: usize) -> Option<usize> {
+pub(crate) fn literal_end(text: &str, i: usize) -> Option<usize> {
     let b = text.as_bytes();
     match b[i] {
         b'/' if b.get(i + 1) == Some(&b'/') => {

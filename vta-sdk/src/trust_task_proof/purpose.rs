@@ -216,10 +216,12 @@ pub trait PurposeVmResolver: Send + Sync {
     ///
     /// The default is `false`, so a resolver that predates the method reads
     /// as unable to refresh rather than as fresh.
-    /// [`verify_attest_reply`](crate::dids_attest::verify_attest_reply) logs a
-    /// warning when it is `false`; it does not refuse, because a fixed-key
-    /// resolver (a test's, or a caller that pinned the identity's keys itself)
-    /// holds nothing stale and is a legitimate caller.
+    /// [`verify_attest_reply`](crate::dids_attest::verify_attest_reply)
+    /// refuses a `did:webvh` / `did:scid` identity when it is `false`
+    /// (only a `did:key` / `did:peer`, whose documents never change, passes).
+    /// A fixed-key resolver (a test's, or a caller that pinned the identity's
+    /// keys itself) holds nothing stale: it reports `true`, and its
+    /// [`Self::refresh_document`] honestly drops nothing.
     ///
     /// `true` is about this process's cache only: with a remote resolver
     /// (`resolver_url`, the cache's network mode) an eviction clears only the

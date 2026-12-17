@@ -89,6 +89,16 @@ pub enum AttestError {
     /// The answer's `proofs` summary does not describe the document's proofs.
     #[error("the answer's proofs summary does not match the document's proof")]
     SummaryMismatch,
+    /// The resolver cannot refresh DID documents
+    /// ([`PurposeVmResolver::can_refresh`] is `false`) and the identity is not
+    /// a `did:key` / `did:peer`, whose documents never change. Its attestation
+    /// methods would be judged against whatever copy the resolver holds, which
+    /// may predate a key change (#3368 review L1).
+    #[error(
+        "the resolver cannot refresh DID documents, so {0}'s attestation methods cannot be judged \
+         against its current document"
+    )]
+    ResolverCannotRefresh(String),
 }
 
 /// The `vta/dids/attest/0.1` request payload: attest `document`, an unsigned
@@ -193,8 +203,12 @@ impl VerifiedAttestation {
 /// now publishes, through. A resolver that caches documents must implement
 /// that method (the default refreshes nothing), and a wrapper must forward it
 /// and [`PurposeVmResolver::can_refresh`]. A resolver reporting it cannot
-/// refresh is logged as a warning and not refused: a fixed-key resolver holds
-/// nothing stale.
+/// refresh is refused with [`AttestError::ResolverCannotRefresh`] unless the
+/// identity is a `did:key` or `did:peer`, whose documents never change: a
+/// resolver that keeps the trait's no-op default would otherwise judge a
+/// `did:webvh` / `did:scid` identity against a copy that may be stale. A
+/// resolver holding fixed keys for such an identity holds nothing stale, and
+/// says so by reporting `true` with a refresh that drops nothing.
 ///
 /// How fresh "fresh" is:
 ///
@@ -272,15 +286,14 @@ pub async fn verify_attest_reply(
             to_refresh.push(base);
         }
     }
-    if !resolver.can_refresh() {
-        // Not refused: a fixed-key resolver is a legitimate caller. A caching
-        // resolver that forgot to implement (or forward) the refresh is the
-        // case this names.
-        tracing::warn!(
-            did = %bare_did,
-            "verify_attest_reply: the resolver cannot refresh DID documents, so the attestation \
-             methods are judged against whatever copy it holds"
-        );
+    // Fail closed (#3368 review L1): a resolver that cannot refresh judges a
+    // network-resolved identity against whatever copy it holds. Every identity
+    // this task serves is a key-role identity (`did:webvh` / `did:scid`,
+    // VTI-KEY-170), so only a self-certifying DID, whose document cannot
+    // change, is exempt. A caching resolver outside the workspace that kept
+    // the trait's no-op default is the case this refuses.
+    if !resolver.can_refresh() && !is_self_certifying(&bare_did) {
+        return Err(AttestError::ResolverCannotRefresh(bare_did.to_string()));
     }
     for d in to_refresh {
         resolver.refresh_document(d).await;
@@ -346,6 +359,13 @@ pub async fn verify_attest_reply(
         document: document.clone(),
         proofs: verified.proofs().to_vec(),
     })
+}
+
+/// A DID whose document is derived from the identifier itself and so never
+/// changes: `did:key` and `did:peer`.
+#[cfg(feature = "proof-verify")]
+fn is_self_certifying(did: &str) -> bool {
+    did.starts_with("did:key:") || did.starts_with("did:peer:")
 }
 
 #[cfg(all(test, feature = "proof-verify"))]
