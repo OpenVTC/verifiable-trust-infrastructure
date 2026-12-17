@@ -2,7 +2,7 @@
 name = "vta-tee"
 description = "VTA TEE bootstrap — Nitro/SEV-SNP attestation providers, KMS attest/decrypt + storage-key derivation, the anchor MAC, and first-boot DID autogen"
 readme = "README.md"
-version = "0.66.0"
+version = "0.66.1"
 edition.workspace = true
 # Published, because `vta-service` is — and a crate cannot go to crates.io
 # without its whole dependency closure there too. Not published for its own
@@ -28,10 +28,10 @@ tenant-overlay = ["dep:tokio-vsock"]
 
 [dependencies]
 vti-common = { path = "../vti-common", version = "0.89", features = ["encryption", "openapi"] }
-vta-keyspaces = { path = "../vta-keyspaces", version = "0.63" }
+vta-keyspaces = { path = "../vta-keyspaces", version = "0.64" }
 vta-config = { path = "../vta-config", version = "0.66", features = ["tee"] }
 vta-keys = { path = "../vta-keys", version = "0.67" }
-vta-support = { path = "../vta-support", version = "0.64" }
+vta-support = { path = "../vta-support", version = "0.65" }
 # `webvh_store::own_raised`: whether the `vta` context's DID was minted at key
 # assurance level 2, which decides an interrupted first boot (`did_autogen`).
 vta-webvh = { path = "../vta-webvh", version = "0.63" }

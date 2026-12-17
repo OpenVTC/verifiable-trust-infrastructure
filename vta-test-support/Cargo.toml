@@ -1,7 +1,7 @@
 [package]
 name = "vta-test-support"
 description = "A mock Verifiable Trust Agent for tests: a real VTA on a loopback port, an optional stub DID hosting service, and DIDComm/TSP through an embedded mediator"
-version = "0.25.0"
+version = "0.25.1"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -24,14 +24,14 @@ transport-harness = [
 
 [dependencies]
 # The VTA itself, with its in-crate fixtures (`test_support`) on.
-vta-service = { path = "../vta-service", version = "0.106", default-features = false, features = [
+vta-service = { path = "../vta-service", version = "0.107", default-features = false, features = [
     "test-support",
     "rest",
     "didcomm",
 ] }
 # `proof-verify`: the stub host verifies a request's proof against the
 # issuer's document as it serves it, as the real control plane does.
-vta-sdk = { path = "../vta-sdk", version = "0.113", features = ["proof-verify"] }
+vta-sdk = { path = "../vta-sdk", version = "0.114", features = ["proof-verify"] }
 vti-common = { path = "../vti-common", version = "0.89" }
 vti-specs = { path = "../vti-specs", version = "0.33" }
 affinidi-did-resolver-cache-sdk = { workspace = true }

@@ -2,6 +2,104 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.63.0...vta-keyspaces-v0.64.0) — 2026-12-17
+
+
+### Added
+
+- **vta-service**: Provision-integration mints key-role templates at level 2 ([#3378](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3378))
+
+provision-integration accepts a schemaVersion 3 key-role template and
+  mints a level-2 did:webvh integration through the VTA's own key-role
+  creation (preview, claim, publish, commit). Authority is unchanged: an
+  admin of the target context.
+
+  The operator's out-of-band context grant stands as the step-up (decision
+  D5, VTI-KEY-180 SHOULD) only when the caller is the holder the signed
+  request names: a ProvisioningGrant made by ProvisioningGrant::for_holder,
+  constructible only in provision-integration. A relayed request, by a
+  super-admin or a context admin, is refused before anything is minted, as
+  is a key-role template through the offline `vta bootstrap
+  provision-integration`.
+
+  The creation is recorded (dids_plans, provision:<holder>\0<nonce>) before
+  its claim, so a resubmission of the same signed request resumes it -
+  claims, re-publishes, commits or returns the committed identity - and
+  never mints twice (R2.1). The record goes when the bundle is sealed; a
+  spent nonce is refused before the mint. A failure between commit and
+  seal is audited.
+
+  The bundle is a new additive SealedPayloadV1 variant,
+  template_bootstrap_key_roles, carrying only the operational and
+  messaging keys (ML-KEM-1024 when the template has one), sealed at the
+  version the request names. It never carries an attestation key, the
+  update key or its successor (VTI-VTA-033, VTI-KEY-110/111/115); the
+  producer and both openers check it (check_deliverable), and the bootstrap
+  printers run the check before printing. The readback checks the published
+  publicKeyMultibase against the key. The vta-sdk opener and the VTC setup
+  accept it; the VTC default template is not switched. Level-1 templates
+  are untouched.
+
+
+
+### Fixed
+
+- **vta-service**: Destroy a creation's keys only on proof of absence; hand off after the sealed answer is recorded ([#3388](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3388))
+
+#3387 merged before its review fixes; this carries them.
+
+  - M1: a hosted creation is abandoned (and its keys destroyed) only on
+    positive evidence of absence: did/info names no head AND the log URL
+    answers exactly 404 (no-cache, no redirects), on two reads at least
+    CREATION_GRACE_SECS apart, the first kept as an `absent:<previewId>`
+    row in dids_plans. Any other reading (a head, served content, an
+    error, a missing URL) resets the evidence and the plan waits with its
+    keys. A host omitting latestVersionId/logSummary is unknown, never
+    absent.
+  - S1: on the key-role path the hand-off (VTI-ACL-055/056) is checked in
+    full before the seal (acl::check_handoff) and performed only after the
+    answer is recorded, from a `rollover:` row written in the same batch;
+    a resubmission (answer_again) settles it at most once, so a lost
+    response can be fetched again under a --expires --handoff grant.
+  - L1: a failed rollover is alerted, audited, recorded and retried by the
+    reconciler.
+  - L2: hosted publish attempts are counted before they are made; a lapsed
+    or aborted creation with an attempt keeps its keys until the reconciler
+    has read its host (vta/dids/create and provisioning alike).
+  - L3: the sweep spends the nonce before dropping an expired sealed
+    answer, so a late resubmission cannot mint a second identity.
+  - Racing copies of one request no longer supersede each other's preview
+    (PROVISION_CREATION_LOCK around record-through-claim).
+
+- **vta-tee**: Refuse a level-1 mint over an interrupted level-2 first boot; state the level-2 grant's risk ([#3385](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3385))
+
+Follow-up to #3382's review.
+
+  - vta_tee::did_autogen's level-1 path refuses (security_alert) only when
+    the vta context's DID carries the own-raise marker, read through
+    vta_webvh::webvh_store::own_raised: an interrupted level-2 first boot
+    is never re-minted at level 1, and is adopted at level 2. An interrupted
+    level-1 first boot (no marker) mints again with a plain warning; nothing
+    is published before tee:vta_did commits. tee:vta_did and the KEYS copy
+    of tee:did_log are written in one batch (the context lives in another
+    keyspace, so it is written first, as commented). vta-tee now depends on
+    vta-webvh (layer 4); the crate map and the keyspace owner census are
+    updated.
+  - The printed level-2 provisioning grant stays a full super-admin
+    (`pnm acl create --did <did> --role admin --expires 1h --handoff`):
+    the hand-off successor is capped at the setup key's capabilities
+    (VTI-ACL-055), so narrowing it would starve the integration's long-term
+    admin, and super-admin authority is role plus scope, not capabilities.
+    Every place that prints it now adds a one-line risk note
+    (vta_sdk::provision_client::grant::SUPER_ADMIN_GRANT_RISK).
+  - A vta-service test pins provisioning_refusal's text to the SDK's
+    is_attestation_refusal recogniser.
+  - The SDK's delete-then-create fix names its scope ("for a setup DID
+    scoped to one context"), and vtc setup says first, at level 2, that the
+    VTC does not support a level-2 VTA yet and recommends a level-1 VTA.
+
+
+
 ## [0.63.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.61.0...vta-keyspaces-v0.63.0) — 2026-12-16
 
 
