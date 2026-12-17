@@ -260,13 +260,19 @@ async fn governor(vtc: &TestVtc) -> Party {
 }
 
 async fn fixture_with(payments: bool) -> Fixture {
+    fixture_on(payments, None).await
+}
+
+/// The community, its wallet the stand-in unless `wallet` names another (a real VTA,
+/// in `end_to_end`).
+async fn fixture_on(payments: bool, wallet: Option<Arc<dyn VtaChannel>>) -> Fixture {
     let vta = FakeVta::default();
     let mut builder = TestVtc::builder()
         .vtc_did(TEST_VTC_DID)
         .with_public_url(RP_ORIGIN)
         .with_signers(true)
         .with_audit(true)
-        .with_payments_wallet(Arc::new(vta.clone()));
+        .with_payments_wallet(wallet.unwrap_or_else(|| Arc::new(vta.clone())));
     if payments {
         builder = builder.with_payments(PaymentsConfig {
             context: Some("community".into()),
@@ -325,7 +331,7 @@ impl Fixture {
         let (status, doc) = self
             .through(
                 "cards/enrol",
-                json!({ "label": "Team card", "railId": "dev.simulated", "policy": policy() }),
+                json!({ "label": "Team card", "railId": "org.openvtc.payments.simulated", "policy": policy() }),
             )
             .await;
         assert_eq!(status, StatusCode::OK, "{doc}");
@@ -417,7 +423,7 @@ async fn enrolling_a_card_waits_for_another_governor_and_sends_nothing_before() 
     let doc = signed(
         &fix.alice,
         &task("cards/enrol"),
-        json!({ "label": "Team card", "railId": "dev.simulated", "policy": policy() }),
+        json!({ "label": "Team card", "railId": "org.openvtc.payments.simulated", "policy": policy() }),
     )
     .await;
     let (_, first) = post(&fix.vtc, &doc).await;
@@ -839,4 +845,332 @@ async fn the_portal_key_pays_only_with_a_ceiling_and_the_members_own_step_up() {
         .await;
     assert_eq!(status, StatusCode::OK, "{got}");
     assert_eq!(got["payload"]["payment"]["reference"], "portal-1");
+}
+
+// ─── end to end: a real VTA, its simulated rail and seller ──────────────
+
+/// The community and its own VTA (V6): every request the community makes goes to a real
+/// VTA's Trust Task door, signed as the community, and the VTA pays a simulated seller on
+/// its simulated rail. What the stand-in above asserts about what is *sent*, this asserts
+/// about what *happens*: the VTA holds the card under the community, a group's open
+/// mandate covers what it should and nothing more, a governor's decision pays exactly the
+/// payment waiting, a member's ceiling holds, and a freeze stops the next payment.
+mod end_to_end {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+    use vta_payments::money::{Currency, Money};
+    use vta_service::acl::{AclEntry, Capability, Role};
+    use vta_test_support::MockVta;
+
+    /// The community's signing key at its VTA: a fixed test seed.
+    const COMMUNITY_SEED: [u8; 32] = [0x5c; 32];
+    const SHOP: &str = "https://shop.example.com";
+    const SIMULATED_RAIL: &str = "org.openvtc.payments.simulated";
+
+    /// The card's own limits: dollars and euros.
+    fn card_policy() -> Value {
+        let line = |currency: &str| {
+            json!({
+                "currency": currency,
+                "perPayment": 5000,
+                "day": { "amount": 10000, "count": 10 },
+                "week": { "amount": 20000, "count": 20 },
+                "month": { "amount": 50000, "count": 50 },
+            })
+        };
+        json!({ "lines": [line("USD"), line("EUR")] })
+    }
+
+    /// The VTA reached as the community: the same channel a running community's
+    /// `VtaLink` is, carried over the VTA's HTTPS door.
+    struct RealVta(vta_sdk::client::VtaClient);
+
+    #[async_trait]
+    impl VtaChannel for RealVta {
+        async fn exchange(
+            &self,
+            type_uri: &str,
+            payload: &Value,
+            timeout: Duration,
+        ) -> Result<TrustTask<Value>, PeerError> {
+            let doc = self
+                .0
+                .dispatch_trust_task_document(type_uri, payload.clone(), timeout.as_secs().max(1))
+                .await
+                .map_err(|e| PeerError::Transient(e.to_string()))?;
+            serde_json::from_value(doc).map_err(|e| PeerError::Transient(e.to_string()))
+        }
+    }
+
+    fn multikey(sk: &SigningKey) -> String {
+        let mut mc = vec![0xed, 0x01];
+        mc.extend_from_slice(sk.verifying_key().as_bytes());
+        multibase::encode(multibase::Base::Base58Btc, mc)
+    }
+
+    /// The community's VTA: it resolves the community's DID to the test key, holds the
+    /// `community` context, grants the community what an owner and its own agent need,
+    /// and prices the seller's items.
+    async fn community_vta() -> (MockVta, RealVta) {
+        let vta = MockVta::start().await;
+        let sk = SigningKey::from_bytes(&COMMUNITY_SEED);
+        let vm = format!("{TEST_VTC_DID}#key-0");
+        vta.seed_did_document(
+            TEST_VTC_DID,
+            json!({
+                "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"],
+                "id": TEST_VTC_DID,
+                "verificationMethod": [{
+                    "id": vm, "type": "Multikey", "controller": TEST_VTC_DID,
+                    "publicKeyMultibase": multikey(&sk),
+                }],
+                "authentication": [vm],
+                "assertionMethod": [vm],
+            }),
+        )
+        .await;
+        vta_service::contexts::create_context(&vta.ctx.contexts_ks, "community", "Community")
+            .await
+            .unwrap();
+        let mut entry = AclEntry::new(TEST_VTC_DID, Role::Admin, "did:key:z6MkOperator");
+        entry.allowed_contexts = vec!["community".into()];
+        entry.capabilities = vec![
+            Capability::PaymentInstrumentRead,
+            Capability::PaymentInstrumentManage,
+            Capability::PaymentPolicyManage,
+            Capability::PaymentPay,
+            Capability::PaymentRequest,
+            Capability::PaymentHistoryRead,
+        ];
+        vta_service::acl::store_acl_entry(&vta.ctx.acl_ks, &entry)
+            .await
+            .unwrap();
+        let seller = vta
+            .ctx
+            .state
+            .payments
+            .simulated_seller
+            .as_ref()
+            .expect("a test VTA runs the simulated seller");
+        let usd = |n| Money::new(n, Currency::new("USD").unwrap());
+        seller.set_price(&format!("{SHOP}/pens"), usd(800), "pens");
+        seller.set_price(&format!("{SHOP}/chair"), usd(1_250), "a chair");
+        seller.set_price(&format!("{SHOP}/paper"), usd(900), "paper");
+        seller.set_price(
+            &format!("{SHOP}/train"),
+            Money::new(1_500, Currency::new("EUR").unwrap()),
+            "a train ticket",
+        );
+
+        let token = vta
+            .ctx
+            .mint_token(TEST_VTC_DID, "admin", vec!["community".into()])
+            .await;
+        let client = vta_sdk::client::VtaClient::new(vta.base_url()).with_identity(
+            vta_sdk::client::ClientIdentity {
+                client_did: TEST_VTC_DID.into(),
+                private_key_multibase: multibase::encode(
+                    multibase::Base::Base58Btc,
+                    sk.to_bytes().as_slice(),
+                ),
+                vta_did: vta.vta_did().to_string(),
+                verification_method: Some(vm),
+            },
+        );
+        client.set_token_async(token).await;
+        (vta, RealVta(client))
+    }
+
+    /// A group policy narrower than the card's: 10.00 a payment.
+    fn group_policy() -> Value {
+        json!({ "lines": [{
+            "currency": "USD",
+            "perPayment": 1000,
+            "day": { "amount": 5000, "count": 10 },
+            "week": { "amount": 10000, "count": 20 },
+            "month": { "amount": 20000, "count": 50 },
+        }] })
+    }
+
+    fn order(card: &str, reference: &str, item: &str) -> Value {
+        json!({
+            "cardId": card, "groupId": GROUP, "reference": reference,
+            "target": format!("{SHOP}/{item}"),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_member_pays_a_seller_through_the_communitys_own_vta() {
+        let (vta, wallet) = community_vta().await;
+        let mut fix = fixture_on(true, Some(Arc::new(wallet))).await;
+
+        // Enrolled at the VTA by the community, after a second governor approved: the card
+        // spends dollars and euros, the group (below) dollars only.
+        let (status, enrolled) = fix
+            .through(
+                "cards/enrol",
+                json!({ "label": "Team card", "railId": SIMULATED_RAIL, "policy": card_policy() }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{enrolled}");
+        let card = enrolled["payload"]["card"]["cardId"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (status, listed) = fix.send(&fix.alice, "cards/list", json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let shown = &listed["payload"]["cards"][0];
+        assert_eq!(shown["cardId"], json!(card));
+        assert_eq!(
+            shown["lastFour"], "0000",
+            "the simulated rail's card: {shown}"
+        );
+        assert!(
+            !listed.to_string().contains("sim_pm_"),
+            "no provider reference: {listed}"
+        );
+
+        // Opened to the group: one open mandate at the VTA, given to the community.
+        fix.group_with_member().await;
+        let (status, opened) = fix
+            .through(
+                "groups/open",
+                json!({
+                    "cardId": card, "groupId": GROUP, "policy": group_policy(),
+                    "sellers": { "kind": "anyVerified" }, "notAfter": "2027-12-31T00:00:00Z",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+
+        // Within the group's mandate: paid at once, the seller's price.
+        let (status, paid) = fix
+            .send(&fix.member, "pay", order(&card, "m-1", "pens"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{paid}");
+        assert_eq!(paid["payload"]["next"], "paid", "{paid}");
+        assert_eq!(paid["payload"]["payment"]["state"], "captured");
+        assert_eq!(
+            paid["payload"]["payment"]["amount"],
+            json!({ "amount": 800, "currency": "USD" })
+        );
+        assert_eq!(paid["payload"]["payment"]["reference"], "m-1");
+        assert!(
+            !paid.to_string().contains("sim_cred_"),
+            "no credential reaches a member: {paid}"
+        );
+        // Asked again: the same payment, never a second.
+        let (_, again) = fix
+            .send(&fix.member, "pay", order(&card, "m-1", "pens"))
+            .await;
+        assert_eq!(again["payload"]["payment"]["state"], "captured", "{again}");
+
+        // Over the group's own limit (12.50 > 10.00): denied at the VTA, though the card
+        // would allow it. A group's mandate narrows the card and never widens it.
+        let (_, over) = fix
+            .send(&fix.member, "pay", order(&card, "m-2", "chair"))
+            .await;
+        assert_eq!(over["payload"]["payment"]["state"], "denied", "{over}");
+        assert_eq!(over["payload"]["payment"]["reason"], "overBudget");
+
+        // In euros, which the group's mandate does not cover and the card does: waits for
+        // a governor.
+        let (status, waiting) = fix
+            .send(&fix.member, "pay", order(&card, "m-5", "train"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{waiting}");
+        assert_eq!(
+            waiting["payload"]["payment"]["state"], "awaitingApproval",
+            "{waiting}"
+        );
+        let (_, history) = fix
+            .send(&fix.alice, "transactions/list", json!({ "cardId": card }))
+            .await;
+        let held = history["payload"]["payments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["memberReference"] == "m-5")
+            .unwrap_or_else(|| panic!("the waiting payment, with its member: {history}"))
+            .clone();
+        assert_eq!(held["member"], json!(fix.member.did));
+        let community_ref = held["payment"]["reference"].as_str().unwrap().to_string();
+        assert_ne!(
+            community_ref, "m-5",
+            "the VTA sees the community's reference"
+        );
+
+        // One governor approves (bound step-up); the member carries it on and it is paid.
+        let decide = signed(
+            &fix.bob,
+            &task("approvals/decide"),
+            json!({ "cardId": card, "reference": community_ref, "decision": "approve" }),
+        )
+        .await;
+        let (_, first) = post(&fix.vtc, &decide).await;
+        fix.gesturer.gesture(&fix.vtc, &fix.bob, &first).await;
+        let (status, decided) = post(&fix.vtc, &decide).await;
+        assert_eq!(status, StatusCode::OK, "{decided}");
+        let (_, carried) = fix
+            .send(&fix.member, "pay", order(&card, "m-5", "train"))
+            .await;
+        assert_eq!(
+            carried["payload"]["payment"]["state"], "captured",
+            "{carried}"
+        );
+        assert_eq!(
+            carried["payload"]["payment"]["amount"],
+            json!({ "amount": 1500, "currency": "EUR" })
+        );
+
+        // The member's ceiling below the seller's price: denied, nothing held.
+        let mut capped = order(&card, "m-3", "paper");
+        capped["maxAmount"] = json!({ "amount": 500, "currency": "USD" });
+        let (_, denied) = fix.send(&fix.member, "pay", capped).await;
+        assert_eq!(denied["payload"]["payment"]["state"], "denied", "{denied}");
+        assert_eq!(denied["payload"]["payment"]["reason"], "overMaxAmount");
+
+        // A freeze holds here and at the VTA: the next payment is refused.
+        let (status, frozen) = fix
+            .send(&fix.alice, "cards/freeze", json!({ "cardId": card }))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{frozen}");
+        let (_, refused) = fix
+            .send(&fix.member, "pay", order(&card, "m-4", "pens"))
+            .await;
+        assert_ne!(
+            refused["payload"]["payment"]["state"], "captured",
+            "{refused}"
+        );
+
+        // The VTA's own record, read through the community: two payments captured, at the
+        // seller's prices; the denied ones held nothing.
+        let (_, history) = fix
+            .send(&fix.alice, "transactions/list", json!({ "cardId": card }))
+            .await;
+        let mut captured: Vec<(String, u64)> = history["payload"]["payments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["payment"]["state"] == "captured")
+            .map(|p| {
+                (
+                    p["memberReference"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    p["payment"]["amount"]["amount"]
+                        .as_u64()
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        captured.sort();
+        assert_eq!(
+            captured,
+            vec![("m-1".into(), 800), ("m-5".into(), 1500)],
+            "{history}"
+        );
+        vta.shutdown().await;
+    }
 }

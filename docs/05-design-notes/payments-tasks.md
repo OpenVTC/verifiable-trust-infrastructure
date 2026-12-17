@@ -79,8 +79,12 @@ growing an allowlist.
   VTA and never served. The adapter is built
   (`vta_payments::trust_task_checkout`, passing `checkout_conformance::run`)
   and wired: a DID target goes to it, carried end to end only by
-  `operations::payments::seller_loop`. Open: Agent Pay's review; a run
-  against their gateway; a delegation-chain member if a surface needs one.
+  `operations::payments::seller_loop`. The seller test kit
+  (`vta-payments/test-kit/seller/`: the signed requests the VTA sends, 24
+  answer cases with what the VTA does on each, held to the adapter by
+  `seller_test_kit_tests`) is ready to hand to Agent Pay. Open: Agent Pay's
+  review; a run against their gateway; a delegation-chain member if a surface
+  needs one.
 - [ ] **S4 — The seller interface note.**
   - Acceptance: one note, agreed with the seller gateway team: the challenge,
     the credential, the status lookup, the signed seller identity, the
@@ -438,4 +442,11 @@ Design: payments.md §10, *Community cards in a VTC* (decided 2026-12-17).
   for Keyring / the browser plugin). `payments/pay` gained `maxAmount` (`overMaxAmount`).
   Open: Keyring's screen for a payment step-up, and members enrolling an approver
   without an administrator's invitation.
-- [ ] **V6 — End to end**: a VTC and its VTA with a simulated seller.
+- [x] **V6 — End to end**: a VTC and its VTA with a simulated seller.
+  `vtc-service/tests/it/community_payments.rs` `end_to_end`: the community signs to a real
+  VTA (`MockVta`, payments on) as its own DID; enrol, open a group, a payment captured at the
+  seller's price, one over the group's limits denied (`overBudget`), one in a currency the
+  group's mandate does not cover waiting for a governor and captured after the decision, a
+  member's `maxAmount` below the price denied, and a freeze refusing the next payment. It
+  found the guides saying an over-limit payment waits for approval; the VTA denies it
+  (`mandates/create` rule 1), and the guides and portal now say so.

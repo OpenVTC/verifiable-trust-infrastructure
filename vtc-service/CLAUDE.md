@@ -1624,7 +1624,11 @@ When adding a flow, add it here and a line to the root index.
   group or target is `payments:referenceReused`. Members see their own reference and
   themselves as the agent, never the community's.
 - **Code**: `vtc-service/src/community_payments.rs`,
-  `vtc-service/src/trust_tasks/payment_tasks.rs`, `vtc-service/tests/it/community_payments.rs`.
+  `vtc-service/src/trust_tasks/payment_tasks.rs`, `vtc-service/tests/it/community_payments.rs`
+  (a stand-in VTA, and `end_to_end` against a real one with a simulated seller). A payment
+  over a group's limits is **denied** at the VTA (the mandate narrows the card); only one
+  the mandate does not cover (currency, seller, date) waits for a governor — say so
+  wherever either is described.
 - **Screens**: console `admin-ui/src/plugins/payments.tsx` over `lib/payments-api.ts`,
   shown only when discovery lists `payments/community/*` (`vti_common` discovery reads a
   slug under any authority) and always under the liability warning — keep it first. The

@@ -56,6 +56,11 @@ Rules to keep:
   messenger that cannot promise that must not be used with it. After `pay`
   is sent, a lost answer, `NoAnswer` or a refusal other than
   `sellerQuoteNotUsable` / `sellerCredentialRefused` is `Unknown`.
+- **The seller test kit follows the adapter.** `test-kit/seller/` is what a
+  seller is told the VTA sends and does; `seller_test_kit_tests` fails when
+  either drifts. A change to `trust_task_checkout`'s requests or its reading
+  of an answer changes the kit's case (and, for a request,
+  `UPDATE_SELLER_TEST_KIT=1`) in the same commit. Never weaken a case to pass.
 - **A plain MPP seller is unverified.** Do not mark a quote verified from
   anything the challenge itself says.
 - **A payment's step is written with `PaymentStores::commit`**, never as two

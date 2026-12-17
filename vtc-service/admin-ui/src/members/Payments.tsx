@@ -226,7 +226,7 @@ export function PaymentsHome() {
               The community's wallet reads the price from the seller and pays the seller directly; nobody here sees a card
               number.
             </li>
-            <li>A payment over your group's limits waits for one of the card's administrators to approve it.</li>
+            <li>A payment over your group's limits is refused. One your group was not opened for (another currency or seller) waits for one of the card's administrators to approve it.</li>
             <li>
               You can also pay from your own agent (for example one connected through <code>vtc-mcp</code>). It sends:
             </li>

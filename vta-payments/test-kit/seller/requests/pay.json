@@ -1,0 +1,23 @@
+{
+  "id": "urn:uuid:65f73a57-8b10-43c4-9ea5-ac1683bd23c6",
+  "type": "https://trust-tasks.affinidi.com/spec/payments/seller/pay/0.1",
+  "issuer": "did:key:z6MknyZhxYKizGbyKw4ZhfNgock231itYRvj3xcyCT6Pqj6A",
+  "recipient": "did:example:agent-pay-gateway",
+  "issuedAt": "2026-12-17T17:41:18.661719Z",
+  "payload": {
+    "credential": {
+      "kind": "sharedPaymentToken",
+      "token": "spt_kit_placeholder_not_a_real_token"
+    },
+    "quoteId": "q_kit_1",
+    "reference": "kit-payment-1"
+  },
+  "proof": {
+    "type": "DataIntegrityProof",
+    "cryptosuite": "eddsa-jcs-2022",
+    "verificationMethod": "did:key:z6MknyZhxYKizGbyKw4ZhfNgock231itYRvj3xcyCT6Pqj6A#z6MknyZhxYKizGbyKw4ZhfNgock231itYRvj3xcyCT6Pqj6A",
+    "created": "2026-12-17T17:41:18Z",
+    "proofPurpose": "authentication",
+    "proofValue": "z4dxDmkqpqzNib8iVX6kYY8PvqHhtzVkt968JTNqji2ebkEWSkHBm9TkWanzvpGjX3vNuW41RNwcGmfNAea8VcnQY"
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "id": "urn:uuid:49b947f3-7733-4fb6-97bb-220533559dcc",
+  "type": "https://trust-tasks.affinidi.com/spec/payments/seller/status/0.1",
+  "issuer": "did:key:z6MknyZhxYKizGbyKw4ZhfNgock231itYRvj3xcyCT6Pqj6A",
+  "recipient": "did:example:agent-pay-gateway",
+  "issuedAt": "2026-12-17T17:41:18.698653Z",
+  "payload": {
+    "reference": "kit-payment-1",
+    "surfaceId": "shop"
+  },
+  "proof": {
+    "type": "DataIntegrityProof",
+    "cryptosuite": "eddsa-jcs-2022",
+    "verificationMethod": "did:key:z6MknyZhxYKizGbyKw4ZhfNgock231itYRvj3xcyCT6Pqj6A#z6MknyZhxYKizGbyKw4ZhfNgock231itYRvj3xcyCT6Pqj6A",
+    "created": "2026-12-17T17:41:18Z",
+    "proofPurpose": "authentication",
+    "proofValue": "z9ZcW8LGwCPJGQn1PwXrwNFsDbbHMvBkoDPyThBgmXbQZxyjpVTYPWP9qdT2AdqrdeFAUGQfUiwHg6wTJVWhWQAK"
+  }
+}

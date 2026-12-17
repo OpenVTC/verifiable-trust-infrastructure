@@ -46,9 +46,13 @@ zeroize = { workspace = true }
 [dev-dependencies]
 # `store::test_fixture`, which opens a test store from a template.
 vti-common = { path = "../vti-common", version = "0.88", features = ["test-support"] }
-# The audit entry type, to stand in an audit sink a test can take down.
-vta-sdk = { path = "../vta-sdk", version = "0.112" }
+# The audit entry type, to stand in an audit sink a test can take down; and (`client`) the
+# Trust Task signer and verifier the seller test kit is signed and checked with.
+vta-sdk = { path = "../vta-sdk", version = "0.112", features = ["client"] }
 tempfile = { workspace = true }
+# The seller test kit (`test-kit/seller/`): its wallet's test key.
+ed25519-dalek = { workspace = true }
+multibase = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt"] }
 
 [lints]

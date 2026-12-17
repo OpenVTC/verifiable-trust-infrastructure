@@ -489,6 +489,11 @@ vti-voting-service = { path = "../vti-voting-service" }
 # its documents to this community over HTTP and the cast to the ballot box. Dev-only, path-only;
 # `vta-test-support` brings `vta-service` with it (#2570).
 vta-test-support = { path = "../vta-test-support" }
+# The community's own VTA with its payments subsystem, for `tests/it/community_payments.rs`'s
+# end-to-end test (a real VTA paying a simulated seller). Dev-only, path-only, so the feature
+# is set here, never from this crate's `payments` feature (publishing strips these).
+vta-service = { path = "../vta-service", default-features = false, features = ["payments"] }
+vta-payments = { path = "../vta-payments" }
 vta-cli-common = { path = "../vta-cli-common" }
 # A key-role did:webs document for the VTC's own keys-by-role tests
 # (`setup::bundle` key_role_tests): the VTA mints a did:webs VTC this way, and

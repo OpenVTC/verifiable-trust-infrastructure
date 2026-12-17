@@ -425,3 +425,7 @@ impl CheckoutProtocol for ByTarget {
 #[cfg(test)]
 #[path = "trust_task_checkout_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "seller_test_kit_tests.rs"]
+mod seller_test_kit_tests;

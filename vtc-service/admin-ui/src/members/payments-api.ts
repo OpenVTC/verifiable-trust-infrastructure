@@ -80,7 +80,7 @@ export function targetProblem(target: string): string | null {
 /** A payment's outcome in plain words. */
 export function outcomeWords(payment: MemberPayment, next: string | undefined): string {
   if (payment.state === "captured" || next === "paid") return "Paid.";
-  if (payment.state === "awaitingApproval") return "Over your group's limits: waiting for one of the card's administrators.";
+  if (payment.state === "awaitingApproval") return "Not covered by your group's card: waiting for one of the card's administrators.";
   if (payment.reason === "overMaxAmount") return "Not paid: the seller asked more than your limit, or in another currency.";
   if (payment.reason === "overBudget") return "Not paid: your group's limits do not allow it.";
   if (payment.state === "denied" || payment.state === "failed" || next === "ended")

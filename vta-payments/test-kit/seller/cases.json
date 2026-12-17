@@ -1,0 +1,619 @@
+{
+  "$comment": "The cases of the Agent Pay test kit. Each lists what the wallet sends (a file in requests/), what the seller answers, and what the wallet then does. vta-payments' seller_test_kit test runs every case through the wallet's own adapter; see README.md.",
+  "seller": "did:example:agent-pay-gateway",
+  "reference": "kit-payment-1",
+  "cases": [
+    {
+      "id": "quote-fixed-price",
+      "operation": "quote",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "describe",
+          "request": "describe.json",
+          "answer": {
+            "response": {
+              "surfaceId": "shop",
+              "name": "Weather reports",
+              "price": {
+                "kind": "fixed",
+                "amount": {
+                  "amount": 1250,
+                  "currency": "USD"
+                }
+              },
+              "paymentPoints": [
+                {
+                  "pointId": "card",
+                  "label": "Card",
+                  "credentialKinds": [
+                    "sharedPaymentToken"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "task": "quote",
+          "request": "quote.json",
+          "answer": {
+            "response": {
+              "quoteId": "q_kit_1",
+              "amount": {
+                "amount": 1250,
+                "currency": "USD"
+              },
+              "payee": "acct_kit_seller",
+              "description": "one forecast",
+              "expiresAt": "2026-12-17T12:05:00Z"
+            }
+          }
+        }
+      ],
+      "expect": "quoted 1250 USD",
+      "wallet": "Checks the amount against the card's limits and the agent's mandate, holds it, mints a token limited to 1250 USD, payee acct_kit_seller and the quote's expiry, then sends pay."
+    },
+    {
+      "id": "quote-per-charge",
+      "operation": "quote",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card&request=req_kit_1",
+      "exchanges": [
+        {
+          "task": "describe",
+          "request": "describe.json",
+          "answer": {
+            "response": {
+              "surfaceId": "shop",
+              "name": "Weather reports",
+              "price": {
+                "kind": "perCharge",
+                "currencies": [
+                  "USD"
+                ]
+              },
+              "paymentPoints": [
+                {
+                  "pointId": "card",
+                  "label": "Card",
+                  "credentialKinds": [
+                    "sharedPaymentToken"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "task": "quote",
+          "request": "quote-per-charge.json",
+          "answer": {
+            "response": {
+              "quoteId": "q_kit_1",
+              "amount": {
+                "amount": 1250,
+                "currency": "USD"
+              },
+              "payee": "acct_kit_seller",
+              "description": "one forecast",
+              "expiresAt": "2026-12-17T12:05:00Z"
+            }
+          }
+        }
+      ],
+      "expect": "quoted 1250 USD",
+      "wallet": "As above. The charge request's id travels as requestId, taken from the target the agent gave."
+    },
+    {
+      "id": "describe-surface-not-found",
+      "operation": "quote",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "describe",
+          "request": "describe.json",
+          "answer": {
+            "error": "payments:sellerSurfaceNotFound"
+          }
+        }
+      ],
+      "expect": "unavailable",
+      "wallet": "Sends no quote. Nothing is held; the payment does not go ahead."
+    },
+    {
+      "id": "describe-no-such-point",
+      "operation": "quote",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "describe",
+          "request": "describe.json",
+          "answer": {
+            "response": {
+              "surfaceId": "shop",
+              "name": "Weather reports",
+              "price": {
+                "kind": "fixed",
+                "amount": {
+                  "amount": 1250,
+                  "currency": "USD"
+                }
+              },
+              "paymentPoints": [
+                {
+                  "pointId": "other",
+                  "label": "Other",
+                  "credentialKinds": [
+                    "sharedPaymentToken"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "expect": "unsupported",
+      "wallet": "Sends no quote: the point the target names is not offered."
+    },
+    {
+      "id": "describe-point-takes-no-token",
+      "operation": "quote",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "describe",
+          "request": "describe.json",
+          "answer": {
+            "response": {
+              "surfaceId": "shop",
+              "name": "Weather reports",
+              "price": {
+                "kind": "fixed",
+                "amount": {
+                  "amount": 1250,
+                  "currency": "USD"
+                }
+              },
+              "paymentPoints": [
+                {
+                  "pointId": "card",
+                  "label": "Card",
+                  "credentialKinds": [
+                    "networkToken"
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "expect": "unsupported",
+      "wallet": "Sends no quote: the point takes no credential this wallet issues (sharedPaymentToken)."
+    },
+    {
+      "id": "quote-request-required",
+      "operation": "quote",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "describe",
+          "request": "describe.json",
+          "answer": {
+            "response": {
+              "surfaceId": "shop",
+              "name": "Weather reports",
+              "price": {
+                "kind": "perCharge",
+                "currencies": [
+                  "USD"
+                ]
+              },
+              "paymentPoints": [
+                {
+                  "pointId": "card",
+                  "label": "Card",
+                  "credentialKinds": [
+                    "sharedPaymentToken"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "task": "quote",
+          "request": "quote.json",
+          "answer": {
+            "error": "payments:sellerRequestRequired"
+          }
+        }
+      ],
+      "expect": "unsupported",
+      "wallet": "The payment ends refused; the agent must give a target naming the charge request."
+    },
+    {
+      "id": "quote-request-not-open",
+      "operation": "quote",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card&request=req_kit_1",
+      "exchanges": [
+        {
+          "task": "describe",
+          "request": "describe.json",
+          "answer": {
+            "response": {
+              "surfaceId": "shop",
+              "name": "Weather reports",
+              "price": {
+                "kind": "perCharge",
+                "currencies": [
+                  "USD"
+                ]
+              },
+              "paymentPoints": [
+                {
+                  "pointId": "card",
+                  "label": "Card",
+                  "credentialKinds": [
+                    "sharedPaymentToken"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "task": "quote",
+          "request": "quote-per-charge.json",
+          "answer": {
+            "error": "payments:sellerRequestNotOpen"
+          }
+        }
+      ],
+      "expect": "unsupported",
+      "wallet": "The payment ends refused; nothing is held."
+    },
+    {
+      "id": "quote-outside-the-schema",
+      "operation": "quote",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "describe",
+          "request": "describe.json",
+          "answer": {
+            "response": {
+              "surfaceId": "shop",
+              "name": "Weather reports",
+              "price": {
+                "kind": "fixed",
+                "amount": {
+                  "amount": 1250,
+                  "currency": "USD"
+                }
+              },
+              "paymentPoints": [
+                {
+                  "pointId": "card",
+                  "label": "Card",
+                  "credentialKinds": [
+                    "sharedPaymentToken"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "task": "quote",
+          "request": "quote.json",
+          "answer": {
+            "response": {
+              "quoteId": "q_kit_1",
+              "amount": {
+                "amount": 1250,
+                "currency": "USD"
+              },
+              "payee": "acct_kit_seller",
+              "description": "one forecast"
+            }
+          }
+        }
+      ],
+      "expect": "unavailable",
+      "wallet": "An answer that is not the specification's shape (here, no expiresAt) is read as no answer. Nothing is held or minted."
+    },
+    {
+      "id": "pay-paid",
+      "operation": "pay",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "pay",
+          "request": "pay.json",
+          "answer": {
+            "response": {
+              "status": "paid",
+              "receipt": {
+                "id": "ch_kit_1",
+                "amount": {
+                  "amount": 1250,
+                  "currency": "USD"
+                },
+                "at": "2026-12-17T12:00:01Z"
+              }
+            }
+          }
+        }
+      ],
+      "expect": "paid",
+      "wallet": "Records the payment captured, keeps your signed answer as the receipt, and spends the held budget."
+    },
+    {
+      "id": "pay-declined",
+      "operation": "pay",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "pay",
+          "request": "pay.json",
+          "answer": {
+            "response": {
+              "status": "declined",
+              "reason": "card declined"
+            }
+          }
+        }
+      ],
+      "expect": "declined",
+      "wallet": "Releases the held budget and revokes the token. Only answer declined when nothing was or can be charged."
+    },
+    {
+      "id": "pay-held",
+      "operation": "pay",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "pay",
+          "request": "pay.json",
+          "answer": {
+            "response": {
+              "status": "held",
+              "caseId": "case_kit_1"
+            }
+          }
+        }
+      ],
+      "expect": "sellerReview",
+      "wallet": "Keeps the budget held and asks status later. Sends no second token."
+    },
+    {
+      "id": "pay-paid-without-receipt",
+      "operation": "pay",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "pay",
+          "request": "pay.json",
+          "answer": {
+            "response": {
+              "status": "paid"
+            }
+          }
+        }
+      ],
+      "expect": "unknown",
+      "wallet": "paid without a receipt is not taken as paid: the wallet keeps the budget held and asks its provider and status."
+    },
+    {
+      "id": "pay-quote-not-usable",
+      "operation": "pay",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "pay",
+          "request": "pay.json",
+          "answer": {
+            "error": "payments:sellerQuoteNotUsable"
+          }
+        }
+      ],
+      "expect": "alreadyUsed",
+      "wallet": "Treats the quote as spent: asks status before anything else, and never sends another token for it."
+    },
+    {
+      "id": "pay-credential-refused",
+      "operation": "pay",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "pay",
+          "request": "pay.json",
+          "answer": {
+            "error": "payments:sellerCredentialRefused"
+          }
+        }
+      ],
+      "expect": "declined",
+      "wallet": "Releases the held budget and revokes the token."
+    },
+    {
+      "id": "pay-outcome-unconfirmed",
+      "operation": "pay",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "pay",
+          "request": "pay.json",
+          "answer": {
+            "error": "payments:sellerOutcomeUnconfirmed"
+          }
+        }
+      ],
+      "expect": "unknown",
+      "wallet": "Keeps the budget held, asks its own provider whether the token was used, and asks status. Never pays again."
+    },
+    {
+      "id": "pay-no-answer",
+      "operation": "pay",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "pay",
+          "request": "pay.json",
+          "answer": "noAnswer"
+        }
+      ],
+      "expect": "unknown",
+      "wallet": "The token may have arrived: as for unconfirmed. A seller that answers late must still answer status truthfully."
+    },
+    {
+      "id": "status-paid",
+      "operation": "status",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "status",
+          "request": "status.json",
+          "answer": {
+            "response": {
+              "status": "paid",
+              "receipt": {
+                "id": "ch_kit_1",
+                "amount": {
+                  "amount": 1250,
+                  "currency": "USD"
+                },
+                "at": "2026-12-17T12:00:01Z"
+              }
+            }
+          }
+        }
+      ],
+      "expect": "paid",
+      "wallet": "Records the payment captured with this receipt; it must be the receipt pay answered."
+    },
+    {
+      "id": "status-quoted",
+      "operation": "status",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "status",
+          "request": "status.json",
+          "answer": {
+            "response": {
+              "status": "quoted"
+            }
+          }
+        }
+      ],
+      "expect": "notSeen",
+      "wallet": "The token never arrived: the wallet may revoke it and release the budget."
+    },
+    {
+      "id": "status-held",
+      "operation": "status",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "status",
+          "request": "status.json",
+          "answer": {
+            "response": {
+              "status": "held",
+              "caseId": "case_kit_1"
+            }
+          }
+        }
+      ],
+      "expect": "held",
+      "wallet": "Keeps waiting, budget held."
+    },
+    {
+      "id": "status-unconfirmed",
+      "operation": "status",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "status",
+          "request": "status.json",
+          "answer": {
+            "response": {
+              "status": "unconfirmed"
+            }
+          }
+        }
+      ],
+      "expect": "held",
+      "wallet": "Keeps waiting, budget held; its provider's answer decides."
+    },
+    {
+      "id": "status-declined",
+      "operation": "status",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "status",
+          "request": "status.json",
+          "answer": {
+            "response": {
+              "status": "declined"
+            }
+          }
+        }
+      ],
+      "expect": "failed",
+      "wallet": "Ends the payment and releases the budget. Answer declined only when no charge can still be made."
+    },
+    {
+      "id": "status-expired",
+      "operation": "status",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "status",
+          "request": "status.json",
+          "answer": {
+            "response": {
+              "status": "expired"
+            }
+          }
+        }
+      ],
+      "expect": "failed",
+      "wallet": "Ends the payment and releases the budget."
+    },
+    {
+      "id": "status-never-quoted",
+      "operation": "status",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "status",
+          "request": "status.json",
+          "answer": {
+            "error": "payments:sellerSurfaceNotFound"
+          }
+        }
+      ],
+      "expect": "notSeen",
+      "wallet": "Read as: this seller never took a token under this reference."
+    },
+    {
+      "id": "status-not-served",
+      "operation": "status",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "status",
+          "request": "status.json",
+          "answer": {
+            "error": "permissionDenied"
+          }
+        }
+      ],
+      "expect": "noStatusLookup",
+      "wallet": "Any other refusal means the seller cannot say; the wallet's provider decides alone."
+    }
+  ]
+}

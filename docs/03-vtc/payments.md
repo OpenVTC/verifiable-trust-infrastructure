@@ -94,8 +94,13 @@ pays nothing more with that card (or for that group); send the command again
 once the VTA answers. A mandate the VTA did not revoke is retried at the next
 change to the card.
 
-**A payment outside a group's limits waits for one administrator.** It shows in
-`transactions` as *waiting for a governor*:
+**A payment over a group's limits is refused; one the group's mandate does not
+cover waits for one administrator.** The group's limits narrow the card's and
+never widen them, so a payment over them ends `denied` (`overBudget`) even when
+the card would allow it: raise the group's limits to allow more. A payment the
+mandate does not cover at all — in a currency the group was not opened for, at
+a seller outside its list, or after its end date — shows in `transactions` as
+*waiting for a governor*:
 
 ```bash
 cnm payments decide <card-id> <reference> approve
