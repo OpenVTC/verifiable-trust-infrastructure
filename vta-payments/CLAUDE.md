@@ -76,7 +76,10 @@ Rules to keep:
   `InstrumentRecord::governance`, `owned` asks the `Directory` who administers
   the scope's context now: one administrator decides alone; several need
   `approvals` of them for a `Change::Widens` (`ServiceError::NeedsApprovals`),
-  and any one makes a `Change::Stops`. Never copy the administrators onto the
+  and any one makes a `Change::Stops`. Approving one waiting payment (a closed
+  mandate) is `Change::Pays` and takes `payment_approvals` instead; an open
+  mandate is `Widens`. `decides` is who acts for an instrument (owner, or
+  its administrators now), and `waiting_of` / `standing_freezes_of` follow it. Never copy the administrators onto the
   record, never read none or an unreadable directory as "anyone", and class a
   new changing method `Widens` unless it can only stop. Only the host sets
   `Caller::co_approvals`, from approvals it verified and spent.
@@ -84,7 +87,8 @@ Rules to keep:
   `InstrumentRecord::freeze`; the suspension is the status. `resume` lifts
   only the suspension (a recorded freeze then makes the status `Frozen`) and
   `unfreeze` only the freeze. Never let one clear the other, and show the
-  freeze record to the owner alone (`record_to_wire`).
+  freeze record only to those who decide for the instrument (`shown`: its
+  owner, or a community instrument's administrators now).
 - **A stopped instrument issues nothing.** `decide` and `choose_rail` both
   check `usable_in`: a held payment is let go, a waiting one answers
   `Wait::InstrumentStopped` without ending, and a closed mandate is refused

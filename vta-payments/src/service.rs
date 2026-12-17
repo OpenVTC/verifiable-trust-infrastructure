@@ -118,6 +118,9 @@ pub struct Waiting {
     pub seller_verified: bool,
     /// What the seller asks for.
     pub amount: crate::money::Money,
+    /// How many deciders must approve: 1, or a community instrument's
+    /// `paymentApprovals`.
+    pub approvals: u32,
     /// When the seller's request lapses.
     pub expires_at: DateTime<Utc>,
     /// Whether the instrument's rules, as they stand, ask for a proof that
@@ -162,6 +165,9 @@ enum Change {
     Widens,
     /// Only stops, or touches nothing that can be spent (a note, a flag).
     Stops,
+    /// Approves one waiting payment, within the limits already set: a
+    /// community instrument's `payment_approvals` of its administrators.
+    Pays,
 }
 
 /// The directory could not be read. Nothing is decided without it.
@@ -556,12 +562,13 @@ fn instrument_to_wire(instrument: &Instrument) -> Value {
     wire
 }
 
-/// An instrument as `reader` is shown it: the freeze that stands on it is
-/// its owner's to see, and nobody else's.
-fn record_to_wire(record: &InstrumentRecord, reader: &str) -> Value {
+/// An instrument as a reader is shown it: the freeze that stands on it is
+/// shown only to one who `decides` for it (its owner, or an administrator of
+/// a community instrument).
+fn record_to_wire(record: &InstrumentRecord, decides: bool) -> Value {
     let mut wire = instrument_to_wire(&record.instrument);
     if let Some(freeze) = &record.freeze
-        && record.instrument.owner == reader
+        && decides
     {
         wire["freeze"] = json!(freeze);
     }
@@ -811,6 +818,7 @@ impl Payments {
             seller_name: quote.seller.display_name.clone(),
             seller_verified: matches!(quote.seller.identity, SellerIdentity::Verified { .. }),
             needs_proof: record.approval.needs_proof(&quote.amount),
+            approvals: record.governance.map_or(1, |g| g.payment_approvals),
             amount: quote.amount.clone(),
             expires_at: quote.expires_at,
         })
@@ -856,22 +864,22 @@ impl Payments {
         }))
     }
 
-    /// Every freeze standing on an instrument `owner` owns.
+    /// Every freeze standing on an instrument `owner` decides for.
     pub async fn standing_freezes_of(&self, owner: &str) -> Result<Vec<Standing>, ServiceError> {
         let mut standing = Vec::new();
         for record in self.stores.instruments().await? {
-            if record.instrument.owner == owner {
+            if self.decides(&record, owner).await {
                 standing.extend(self.standing_freeze(&record.instrument.id).await?);
             }
         }
         Ok(standing)
     }
 
-    /// Every payment waiting for `owner`, on the instruments they own.
+    /// Every payment waiting for `owner`, on the instruments they decide for.
     pub async fn waiting_of(&self, owner: &str) -> Result<Vec<Waiting>, ServiceError> {
         let mut waiting = Vec::new();
         for record in self.stores.instruments().await? {
-            if record.instrument.owner != owner {
+            if !self.decides(&record, owner).await {
                 continue;
             }
             for payment in self.stores.payments(&record.instrument.id).await? {
@@ -1019,14 +1027,33 @@ impl Payments {
         if administrators.len() == 1 || change == Change::Stops {
             return Ok(record);
         }
+        let needed = match change {
+            Change::Pays => governance.payment_approvals,
+            _ => governance.approvals,
+        };
         let have = caller.co_approvals.saturating_add(1);
-        if have >= governance.approvals {
+        if have >= needed {
             return Ok(record);
         }
         Err(ServiceError::NeedsApprovals {
             instrument: id.to_owned(),
-            still_needed: governance.approvals - have,
+            still_needed: needed - have,
         })
+    }
+
+    /// An instrument as `reader` is shown it.
+    async fn shown(&self, record: &InstrumentRecord, reader: &str) -> Value {
+        record_to_wire(record, self.decides(record, reader).await)
+    }
+
+    /// Whether `did` decides for this instrument: its owner, or for a
+    /// community instrument one of its administrators now (the recorded
+    /// owner has no say of its own there).
+    pub async fn decides(&self, record: &InstrumentRecord, did: &str) -> bool {
+        match record.governance {
+            None => record.instrument.owner == did,
+            Some(_) => self.governors(record).await.iter().any(|a| a == did),
+        }
     }
 
     /// The administrators of `context` now (`None`: of the whole VTA), as
@@ -1208,7 +1235,7 @@ impl Payments {
         // answers and a VTA that then stops still agree there is one.
         self.stores.put_instrument(&record).await?;
         let owner_action = self.settle_enrolment(caller, &mut record).await?;
-        let mut response = json!({ "instrument": record_to_wire(&record, caller.did) });
+        let mut response = json!({ "instrument": self.shown(&record, caller.did).await });
         if let Some(url) = owner_action.filter(|url| url.starts_with("https://")) {
             response["ownerActionUrl"] = json!(url);
         }
@@ -1226,7 +1253,7 @@ impl Payments {
         }
         let payload = from_wire(payload)?;
         let context = payload.get("context").and_then(Value::as_str);
-        let instruments: Vec<Value> = self
+        let instruments: Vec<InstrumentRecord> = self
             .stores
             .instruments()
             .await?
@@ -1234,9 +1261,13 @@ impl Payments {
             .filter(|record| Self::sees(caller, &record.instrument, context))
             .filter(|record| context.is_none_or(|context| record.instrument.scope.covers(context)))
             .take(256)
-            .map(|record| record_to_wire(record, caller.did))
+            .cloned()
             .collect();
-        to_wire(json!({ "instruments": instruments }))
+        let mut shown = Vec::with_capacity(instruments.len());
+        for record in &instruments {
+            shown.push(self.shown(record, caller.did).await);
+        }
+        to_wire(json!({ "instruments": shown }))
     }
 
     /// `payments/instruments/get`. For a pending instrument, asks the rail
@@ -1257,7 +1288,7 @@ impl Payments {
             self.settle_enrolment(caller, &mut record).await?;
         }
         to_wire(json!({
-            "instrument": record_to_wire(&record, caller.did),
+            "instrument": self.shown(&record, caller.did).await,
             "policy": policy_to_wire(&record.policy),
             "approval": approval_to_wire(&record.approval),
         }))
@@ -1292,7 +1323,7 @@ impl Payments {
             // Not the owner's to change this way: frozen, pending or removed.
             return Err(self.refused(caller, action, id).await);
         }
-        Ok(json!({ "instrument": record_to_wire(&record, caller.did) }))
+        Ok(json!({ "instrument": self.shown(&record, caller.did).await }))
     }
 
     /// `payments/freeze`: the stop button for a party that is not the owner.
@@ -1352,7 +1383,7 @@ impl Payments {
         // revoke whatever is still unused.
         let revoked = self.revoke_under_freeze(caller, id, now).await;
         to_wire(json!({
-            "instrument": record_to_wire(&record, caller.did),
+            "instrument": self.shown(&record, caller.did).await,
             "credentialsRevoked": revoked,
         }))
     }
@@ -1394,7 +1425,7 @@ impl Payments {
         };
         if lifted.is_some() && !proven && record.approval.unfreeze_needs_proof() {
             return to_wire(json!({
-                "instrument": record_to_wire(&record, caller.did),
+                "instrument": self.shown(&record, caller.did).await,
                 "next": "ownerVerification",
             }));
         }
@@ -1405,7 +1436,7 @@ impl Payments {
             record.freeze = None;
             self.stores.put_instrument(&record).await?;
         }
-        to_wire(json!({ "instrument": record_to_wire(&record, caller.did) }))
+        to_wire(json!({ "instrument": self.shown(&record, caller.did).await }))
     }
 
     /// `payments/instruments/suspend`.
@@ -1463,7 +1494,7 @@ impl Payments {
             // Frozen, pending or removed: not the owner's to restart this way.
             _ => return Err(self.refused(caller, action, id).await),
         }
-        to_wire(json!({ "instrument": record_to_wire(&record, caller.did) }))
+        to_wire(json!({ "instrument": self.shown(&record, caller.did).await }))
     }
 
     /// `payments/instruments/delete`.
@@ -1584,7 +1615,7 @@ impl Payments {
         // longer stands (its context was deleted and made again) is set
         // afresh: that is how its owner takes the new context.
         if scope == record.instrument.scope && self.stands(&record).await? {
-            return to_wire(json!({ "instrument": record_to_wire(&record, caller.did) }));
+            return to_wire(json!({ "instrument": self.shown(&record, caller.did).await }));
         }
         let before = record.instrument.scope.clone();
         record.instrument.scope = scope;
@@ -1601,7 +1632,7 @@ impl Payments {
         )
         .await?;
         self.stores.put_instrument(&record).await?;
-        to_wire(json!({ "instrument": record_to_wire(&record, caller.did) }))
+        to_wire(json!({ "instrument": self.shown(&record, caller.did).await }))
     }
 
     /// `payments/mandates/create`. A closed mandate is how an owner approves
@@ -1615,8 +1646,14 @@ impl Payments {
         let payload = from_wire(payload)?;
         let id = text(&payload, "instrumentId")?;
         let action = actions::MANDATE_CREATE;
+        // Approving one waiting payment is a lesser change than an open
+        // budget; which it is decides how many administrators it takes.
+        let change = match payload["terms"]["kind"].as_str() {
+            Some("closed") => Change::Pays,
+            _ => Change::Widens,
+        };
         let record = self
-            .owned(caller, id, caller.capabilities.pay, action, Change::Widens)
+            .owned(caller, id, caller.capabilities.pay, action, change)
             .await?;
         if record.instrument.status == InstrumentStatus::Deleted {
             return Err(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND));
@@ -2543,7 +2580,7 @@ impl Payments {
         let action = actions::PAYMENT_CANCEL;
         for _ in 0..=MAX_CONTENTION {
             let (instrument, mut payment) = self.visible_payment(caller, id, &reference).await?;
-            let as_owner = instrument.instrument.owner == caller.did && caller.capabilities.pay;
+            let as_owner = caller.capabilities.pay && self.decides(&instrument, caller.did).await;
             let as_agent = payment.agent == caller.did && caller.capabilities.request;
             if !as_owner && !as_agent {
                 return Err(self.refused(caller, action, id).await);

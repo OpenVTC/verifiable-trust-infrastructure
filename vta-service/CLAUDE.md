@@ -2037,6 +2037,11 @@ When adding a flow, add it here and a line to the root index.
   `approval::Quorum` sets `Caller::co_approvals`, from a consent grant it
   took for exactly this request and counted against who governs now; a
   change not made hands the grant back. Never count the requester.
+  A waiting payment on a community instrument is put to every administrator
+  in one request (`raise_to_administrators`, `min_approvals` =
+  `paymentApprovals`); `consent_decided` applies it as the deciding
+  administrator, seeing the card through that administrator's live entry,
+  with the other approvers who still administer it as `co_approvals`.
   `freeze` is the one change to an instrument that is not its owner's: whoever
   may see it and holds `PaymentInstrumentManage` or `PaymentRequest` may stop
   it, and only the owner unfreezes. Keep it that way round: a freeze may only

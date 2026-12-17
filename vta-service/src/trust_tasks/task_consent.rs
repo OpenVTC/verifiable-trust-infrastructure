@@ -354,7 +354,7 @@ pub(super) async fn handle_decision(
     // the payments spine verifies the kinds it accepts
     // (`payments::approval::check_proof`).
     #[cfg(feature = "payments")]
-    let payment_proof = if pending.approver_set == super::payments::approval::APPROVER_SET {
+    let payment_proof = if super::payments::approval::checks_proof(&pending) {
         use super::payments::approval::{ProofRefusal, check_proof};
         let approving = payload.decision != decision::Decision::Deny;
         match check_proof(state, &pending, &approver, &doc, approving).await {

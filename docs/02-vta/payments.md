@@ -353,9 +353,15 @@ request again once enough have approved. An approval is for that exact
 request and is used once. Only an administrator of that context can enrol
 such a card.
 
-Not built yet for community cards: a waiting payment and the freeze notice
-still go to the administrator who enrolled the card, not to all of them, and
-no wallet app shows these requests yet.
+A payment waiting for approval on a community card is put to every
+administrator, and `paymentApprovals` of them (default 1) decide it; any one
+of them can decline it. A freeze is told to every administrator. Lifting a
+freeze takes the card's `approvals`, and where the card's rules want the
+owner proven present, the administrator who asked proves it on their device.
+
+Every administrator sees who froze the card, when and why.
+
+Not built yet for community cards: no wallet app shows these requests yet.
 
 ## Not built yet
 

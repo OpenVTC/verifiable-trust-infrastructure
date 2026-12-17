@@ -296,6 +296,15 @@ pub(super) async fn holds_capability(state: &AppState, auth: &AuthClaims, cap: C
     crate::operations::acl::caller_has_capability(&state.acl_ks, auth, cap).await
 }
 
+/// The ACL entry `did` holds now, if any; an unreadable store is none.
+#[cfg_attr(not(feature = "payments"), allow(dead_code))]
+pub(super) async fn acl_entry_of(state: &AppState, did: &str) -> Option<vti_common::acl::AclEntry> {
+    vti_common::acl::get_acl_entry(&state.acl_ks, did)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Whether `did` holds a live ACL entry carrying `cap`: for a party that is
 /// not the caller, such as the owner whose signed decision is acted on. No
 /// entry, an expired one or an unreadable store is "no".

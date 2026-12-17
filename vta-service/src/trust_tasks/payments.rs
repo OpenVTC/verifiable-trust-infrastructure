@@ -286,8 +286,12 @@ pub(super) async fn handle_unfreeze(
             if answer["next"] == "ownerVerification"
                 && let Some(instrument) = answer["instrument"]["instrumentId"].as_str()
             {
+                // Not lifted yet: other administrators' approvals stay
+                // unspent until the proof arrives.
                 approval::ask_unfreeze(state, instrument, &auth.did, doc.thread_id.as_deref())
                     .await;
+                quorum.put_back(state).await;
+                return success_response(&doc, response);
             }
             success_response(&doc, response)
         }

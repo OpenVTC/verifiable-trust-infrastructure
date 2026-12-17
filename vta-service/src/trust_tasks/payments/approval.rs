@@ -143,6 +143,18 @@ async fn raise(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
+    // A community instrument: every administrator is asked, and
+    // `paymentApprovals` of them (as many as there are, at most) decide.
+    let governed = state
+        .payments
+        .service
+        .governed(&waiting.instrument_id)
+        .await
+        .map_err(|error| crate::error::AppError::Internal(error.to_string()))?;
+    if let Some(governed) = governed {
+        return raise_to_administrators(state, waiting, governed, task_payload, challenge, thread)
+            .await;
+    }
     let pending = PendingTaskConsent {
         digest: consent::payload_digest(uris::PAY, &task_payload)?,
         wire_digest: consent::wire_digest(uris::PAY, &task_payload, &challenge)?,
@@ -204,6 +216,74 @@ async fn raise(
     }
 }
 
+/// A waiting payment on a community instrument, put to all its
+/// administrators. Raised once while it is pending.
+async fn raise_to_administrators(
+    state: &AppState,
+    waiting: &Waiting,
+    governed: vta_payments::service::Governed,
+    task_payload: Value,
+    challenge: String,
+    thread: Option<&str>,
+) -> Result<(), crate::error::AppError> {
+    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let digest = consent::payload_digest(uris::PAY, &task_payload)?;
+    if governed.governors.is_empty()
+        || consent::get_pending(&state.task_consent_ks, &digest, now)
+            .await?
+            .is_some()
+    {
+        return Ok(());
+    }
+    let everyone = u32::try_from(governed.governors.len()).unwrap_or(u32::MAX);
+    let pending = PendingTaskConsent {
+        wire_digest: consent::wire_digest(uris::PAY, &task_payload, &challenge)?,
+        digest,
+        correlator: format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        type_uri: uris::PAY.to_owned(),
+        requester_did: waiting.agent.clone(),
+        approver_set: ADMINISTRATORS_SET.to_owned(),
+        min_approvals: waiting.approvals.min(everyone).max(1),
+        exclude_requester: false,
+        challenge,
+        approvals: Vec::new(),
+        state_pin: None,
+        guards: Default::default(),
+        subject_context: governed.context,
+        requester_authorized: true,
+        bound_approver: None,
+        created_at: now,
+        expires_at: u64::try_from(waiting.expires_at.timestamp()).unwrap_or(0),
+    };
+    consent::store_pending(&state.task_consent_ks, &pending).await?;
+    let class = super::super::class_for(uris::PAY)
+        .ok_or_else(|| crate::error::AppError::Internal("payments/pay is unclassified".into()))?;
+    let requests = super::super::consent_request::mint_signed_requests(
+        state,
+        &pending,
+        &governed.governors,
+        class,
+        &[effect(waiting)],
+        None,
+        None,
+        thread,
+        None,
+    )
+    .await?;
+    super::super::boxed_task(|| {
+        super::super::consent_request::push_signed_requests(state, &requests)
+    })
+    .await;
+    Ok(())
+}
+
+/// Whether a decision on `pending` is one whose proof of user verification
+/// this module checks: a waiting payment or an unfreeze.
+pub(crate) fn checks_proof(pending: &PendingTaskConsent) -> bool {
+    pending.approver_set == APPROVER_SET
+        || (pending.approver_set == ADMINISTRATORS_SET && pending.type_uri == uris::PAY)
+}
+
 /// The approver set of a change to a community instrument. Its members are
 /// not configured: they are the administrators of the instrument's context
 /// when each decision arrives (`administrators_now`).
@@ -245,21 +325,36 @@ impl Quorum {
         requester: &str,
         doc: &trust_tasks_rs::TrustTask<Value>,
     ) -> Self {
+        Self::take_for(
+            state,
+            requester,
+            &doc.type_uri.for_routing().to_string(),
+            &doc.payload,
+        )
+        .await
+    }
+
+    /// Takes the approvals collected for `payload` of `type_uri` as sent by
+    /// `requester`.
+    pub(super) async fn take_for(
+        state: &AppState,
+        requester: &str,
+        type_uri: &str,
+        payload: &Value,
+    ) -> Self {
         let none = Self {
             count: 0,
             grant: None,
         };
-        let Some(instrument) = doc.payload.get("instrumentId").and_then(Value::as_str) else {
+        let Some(instrument) = payload.get("instrumentId").and_then(Value::as_str) else {
             return none;
         };
-        let type_uri = doc.type_uri.for_routing().to_string();
-        let Ok(digest) = consent::payload_digest(&type_uri, &doc.payload) else {
+        let Ok(digest) = consent::payload_digest(type_uri, payload) else {
             return none;
         };
         let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
         let Ok(Some(grant)) =
-            consent::consume_grant(&state.task_consent_ks, requester, &type_uri, &digest, now)
-                .await
+            consent::consume_grant(&state.task_consent_ks, requester, type_uri, &digest, now).await
         else {
             return none;
         };
@@ -435,38 +530,47 @@ pub(super) async fn notify_frozen(
         tracing::error!(%error, "a freeze notice is not its specification's shape; not sent");
         return;
     }
+    // A community instrument's freeze is told to every administrator.
+    let recipients = match state.payments.service.governed(instrument).await {
+        Ok(Some(governed)) => governed.governors,
+        _ => vec![standing.owner.clone()],
+    };
     let vta_did = state.config.read().await.vta_did.clone();
-    let mut doc = json!({
-        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-        "type": uris::INSTRUMENTS_FROZEN,
-        "recipient": standing.owner,
-        "issuedAt": rfc3339(chrono::Utc::now()),
-        "payload": payload,
-    });
-    if let Some(did) = vta_did {
-        doc["issuer"] = json!(did);
-    }
-    if !super::super::sign_outbound_request(state, &mut doc).await {
-        tracing::warn!("a freeze notice could not be signed; its owner was not told");
-        return;
-    }
-    #[cfg(any(feature = "didcomm", feature = "tsp"))]
-    match super::super::step_up::push_to_device(
-        state,
-        &standing.owner,
-        &doc,
-        vti_common::trust_task_push::ATTEMPT_WINDOW,
-    )
-    .await
-    {
-        // Queued for the owner; whether it arrived is the delivery layer's.
-        super::super::step_up::DevicePush::Queued { .. } => {
-            tracing::debug!("a freeze notice was queued for the instrument's owner")
+    for recipient in recipients {
+        let mut doc = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": uris::INSTRUMENTS_FROZEN,
+            "recipient": recipient,
+            "issuedAt": rfc3339(chrono::Utc::now()),
+            "payload": payload,
+        });
+        if let Some(did) = &vta_did {
+            doc["issuer"] = json!(did);
         }
-        super::super::step_up::DevicePush::NoRoute { .. } => {
-            tracing::warn!("no route to an instrument's owner; they were not told of its freeze")
+        if !super::super::sign_outbound_request(state, &mut doc).await {
+            tracing::warn!("a freeze notice could not be signed; its owner was not told");
+            return;
         }
-        super::super::step_up::DevicePush::Refused => {}
+        #[cfg(any(feature = "didcomm", feature = "tsp"))]
+        match super::super::step_up::push_to_device(
+            state,
+            &recipient,
+            &doc,
+            vti_common::trust_task_push::ATTEMPT_WINDOW,
+        )
+        .await
+        {
+            // Queued; whether it arrived is the delivery layer's.
+            super::super::step_up::DevicePush::Queued { .. } => {
+                tracing::debug!("a freeze notice was queued for the instrument's owner")
+            }
+            super::super::step_up::DevicePush::NoRoute { .. } => {
+                tracing::warn!(
+                    "no route to an instrument's owner; they were not told of its freeze"
+                )
+            }
+            super::super::step_up::DevicePush::Refused => {}
+        }
     }
 }
 
@@ -496,16 +600,19 @@ pub(super) async fn ask_unfreeze(
     asked_by: &str,
     thread: Option<&str>,
 ) {
-    let standing = match state.payments.service.standing_freeze(instrument).await {
-        // Only ever put to the owner, and only at the owner's own asking.
-        Ok(Some(standing)) if standing.owner == asked_by => standing,
-        Ok(_) => return,
+    // Only ever put to one who decides for the instrument (its owner, or an
+    // administrator of a community instrument), and only at their own asking.
+    let standing = match state.payments.service.standing_freezes_of(asked_by).await {
+        Ok(standing) => match standing.into_iter().find(|s| s.instrument_id == instrument) {
+            Some(standing) => standing,
+            None => return,
+        },
         Err(error) => {
             tracing::warn!(%error, "freeze not read; its lifting was not put to the owner");
             return;
         }
     };
-    if let Err(error) = raise_unfreeze(state, &standing, thread).await {
+    if let Err(error) = raise_unfreeze(state, &standing, asked_by, thread).await {
         tracing::warn!(%error, "an unfreeze was not put to the owner's device");
     }
 }
@@ -513,6 +620,7 @@ pub(super) async fn ask_unfreeze(
 async fn raise_unfreeze(
     state: &AppState,
     standing: &Standing,
+    asked_by: &str,
     thread: Option<&str>,
 ) -> Result<(), crate::error::AppError> {
     let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
@@ -528,10 +636,10 @@ async fn raise_unfreeze(
         wire_digest: consent::wire_digest(uris::UNFREEZE, &task_payload, &challenge)?,
         correlator: format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         type_uri: uris::UNFREEZE.to_owned(),
-        requester_did: standing.owner.clone(),
+        requester_did: asked_by.to_owned(),
         approver_set: APPROVER_SET.to_owned(),
         min_approvals: 1,
-        // The owner asked; the owner, proven present, decides.
+        // Whoever asked, proven present, decides.
         exclude_requester: false,
         challenge,
         approvals: Vec::new(),
@@ -539,7 +647,7 @@ async fn raise_unfreeze(
         guards: Default::default(),
         subject_context: None,
         requester_authorized: true,
-        bound_approver: Some(standing.owner.clone()),
+        bound_approver: Some(asked_by.to_owned()),
         created_at: now,
         expires_at,
     };
@@ -584,7 +692,7 @@ async fn raise_unfreeze(
         super::super::consent_request::mint_signed_requests(
             state,
             &pending,
-            std::slice::from_ref(&standing.owner),
+            &[asked_by.to_owned()],
             class,
             &[effect],
             None,
@@ -657,7 +765,10 @@ async fn unfreeze_decided(
             return;
         }
     };
-    let nowhere = |_: &str| false;
+    // Where the decider acts, from their live entry: an administrator of a
+    // community instrument sees it through its context, not as its owner.
+    let entry = super::super::helpers::acl_entry_of(state, approver).await;
+    let acts_in = |context: &str| entry.as_ref().is_some_and(|e| e.can_act_in(context));
     let manage = super::super::helpers::did_holds_capability(
         state,
         approver,
@@ -670,11 +781,19 @@ async fn unfreeze_decided(
             instrument_manage: manage,
             ..Capabilities::default()
         },
-        acts_in: &nowhere,
+        acts_in: &acts_in,
         channel: proof.channel(),
         co_approvals: 0,
     };
-    let payload = match serde_json::from_value(json!({ "instrumentId": standing.instrument_id })) {
+    let request = json!({ "instrumentId": standing.instrument_id });
+    // A community instrument: the other administrators' approvals of this
+    // administrator's unfreeze request, which the request left unspent.
+    let quorum = Quorum::take_for(state, approver, uris::UNFREEZE, &request).await;
+    let owner = Caller {
+        co_approvals: quorum.count,
+        ..owner
+    };
+    let payload = match serde_json::from_value(request) {
         Ok(payload) => payload,
         Err(error) => {
             tracing::error!(%error, "approval is not an unfreeze payload");
@@ -687,6 +806,7 @@ async fn unfreeze_decided(
         .unfreeze(&owner, &payload, true)
         .await
     {
+        quorum.put_back(state).await;
         tracing::warn!(%error, "the owner's approval to unfreeze could not be applied");
     }
 }
@@ -976,7 +1096,10 @@ pub(crate) async fn consent_decided(
     approved: bool,
     proof: Option<Proof>,
 ) {
-    if pending.approver_set != APPROVER_SET {
+    // A waiting payment on a community instrument is decided by its
+    // administrators (membership was checked as each decided).
+    let community = pending.approver_set == ADMINISTRATORS_SET && pending.type_uri == uris::PAY;
+    if pending.approver_set != APPROVER_SET && !community {
         return;
     }
     if pending.type_uri == uris::UNFREEZE {
@@ -989,10 +1112,11 @@ pub(crate) async fn consent_decided(
     if pending.type_uri != uris::PAY {
         return;
     }
-    if pending.bound_approver.as_deref() != Some(approver) {
+    if !community && pending.bound_approver.as_deref() != Some(approver) {
         tracing::warn!("payment consent decided by a party it was not put to; ignored");
         return;
     }
+    let mut others = 0;
     let service = &state.payments.service;
     let now = chrono::Utc::now();
     // The approval is spent here, whatever comes of it: one decision, one use.
@@ -1005,9 +1129,19 @@ pub(crate) async fn consent_decided(
             u64::try_from(now.timestamp()).unwrap_or(0),
         )
         .await;
-        if !matches!(spent, Ok(Some(_))) {
+        let Ok(Some(grant)) = spent else {
             tracing::warn!("payment approval had no unspent grant; ignored");
             return;
+        };
+        if community {
+            // Counted against who administers the context now.
+            let now_admins = administrators_now(state, pending).await;
+            let distinct: std::collections::BTreeSet<_> = grant
+                .approvers
+                .iter()
+                .filter(|did| did.as_str() != approver && now_admins.contains(did))
+                .collect();
+            others = u32::try_from(distinct.len()).unwrap_or(u32::MAX);
         }
     }
     let waiting = match waiting_for(state, pending, approver).await {
@@ -1028,7 +1162,10 @@ pub(crate) async fn consent_decided(
         tracing::warn!("payment approval without the proof its instrument asks for; ignored");
         return;
     }
-    let nowhere = |_: &str| false;
+    // Where the decider acts, from their live entry: an administrator of a
+    // community instrument sees it through its context, not as its owner.
+    let entry = super::super::helpers::acl_entry_of(state, approver).await;
+    let acts_in = |context: &str| entry.as_ref().is_some_and(|e| e.can_act_in(context));
     let pay =
         super::super::helpers::did_holds_capability(state, approver, Capability::PaymentPay).await;
     let owner = Caller {
@@ -1037,9 +1174,9 @@ pub(crate) async fn consent_decided(
             pay,
             ..Capabilities::default()
         },
-        acts_in: &nowhere,
+        acts_in: &acts_in,
         channel: proof.map_or(CHANNEL, Proof::channel),
-        co_approvals: 0,
+        co_approvals: others,
     };
     let applied = if approved {
         let payload = serde_json::from_value(json!({

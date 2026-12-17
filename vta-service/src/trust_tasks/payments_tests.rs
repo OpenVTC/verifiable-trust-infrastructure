@@ -1411,3 +1411,175 @@ async fn a_community_card_follows_the_contexts_administrators() {
         ok(&handle_instruments_suspend(&state, &claims(&second, Role::Admin), pause).await);
     assert_eq!(paused["instrument"]["status"], "suspended");
 }
+
+/// A community card on `home` with two administrators (`OWNER_SEED`, who
+/// enrolled it, and `OTHER_OWNER_SEED`) and these approval rules.
+async fn community_world(approval: Option<Value>) -> (AppState, tempfile::TempDir, String) {
+    let (state, dir) = world().await;
+    state.config.write().await.messaging = Some(vti_common::config::MessagingConfig {
+        mediator_url: String::new(),
+        mediator_did: "did:example:mediator".into(),
+        mediator_host: None,
+        setup_acl: false,
+        drain_inbox_on_start: false,
+    });
+    for entry in vti_common::acl::list_acl_entries(&state.acl_ks)
+        .await
+        .unwrap()
+    {
+        if entry.role == Role::Admin {
+            vti_common::acl::delete_acl_entry(&state.acl_ks, &entry.did)
+                .await
+                .unwrap();
+        }
+    }
+    for seed in [OWNER_SEED, OTHER_OWNER_SEED] {
+        grant(
+            &state,
+            &did_for_seed(seed).0,
+            Role::Admin,
+            &[
+                Capability::PaymentInstrumentRead,
+                Capability::PaymentInstrumentManage,
+                Capability::PaymentPolicyManage,
+                Capability::PaymentPay,
+            ],
+        )
+        .await;
+    }
+    let mut enrol = enrol_payload();
+    enrol["governance"] = json!({"kind": "administrators"});
+    if let Some(approval) = approval {
+        enrol["approval"] = approval;
+    }
+    let card = ok(&handle_instruments_enrol(
+        &state,
+        &claims(&did_for_seed(OWNER_SEED).0, Role::Admin),
+        doc(uris::INSTRUMENTS_ENROL, enrol),
+    )
+    .await);
+    let id = card["instrument"]["instrumentId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    crate::messaging::push::take_pushes(&state);
+    (state, dir, id)
+}
+
+#[tokio::test]
+async fn a_community_cards_payment_and_freeze_go_to_every_administrator() {
+    let (state, _dir, id) = community_world(Some(
+        json!({"lines": [{"currency": "USD", "proof": "never"}]}),
+    ))
+    .await;
+    let (first, second) = (did_for_seed(OWNER_SEED).0, did_for_seed(OTHER_OWNER_SEED).0);
+
+    // A waiting payment is put to both, and either decides it.
+    assert_eq!(
+        pay(&state, &id).await["payment"]["state"],
+        "awaitingApproval"
+    );
+    let asked = consent_requests(&state);
+    let mut to: Vec<_> = asked.iter().map(|(did, _)| did.clone()).collect();
+    to.sort();
+    let mut both = vec![first.clone(), second.clone()];
+    both.sort();
+    assert_eq!(to, both, "every administrator is asked");
+    // Asked again while it waits: nobody is rung again.
+    pay(&state, &id).await;
+    assert!(consent_requests(&state).is_empty());
+    let theirs = &asked.iter().find(|(did, _)| did == &second).unwrap().1;
+    let decided = decide(&state, OTHER_OWNER_SEED, theirs, "approve").await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided:#}");
+    let paid = pay(&state, &id).await;
+    assert_eq!(paid["payment"]["state"], "captured", "{paid:#}");
+
+    // A freeze is told to both.
+    let agent = claims(AGENT, Role::Application);
+    let by_card = |uri| doc(uri, json!({"instrumentId": id}));
+    ok(&handle_freeze(&state, &agent, by_card(uris::FREEZE)).await);
+    let mut told: Vec<_> = crate::messaging::push::take_pushes(&state)
+        .into_iter()
+        .filter(|push| push.body["type"] == uris::INSTRUMENTS_FROZEN)
+        .map(|push| push.recipient_did)
+        .collect();
+    told.sort();
+    assert_eq!(told, both);
+    // And both see who froze it: the record is not the enrolling one's alone.
+    for admin in [&first, &second] {
+        let get = doc(uris::INSTRUMENTS_GET, json!({"instrumentId": id}));
+        let card = ok(&handle_instruments_get(&state, &claims(admin, Role::Admin), get).await);
+        assert_eq!(card["instrument"]["freeze"]["by"], AGENT, "{card:#}");
+    }
+
+    // Lifting it takes both: the other is asked, then the same request lifts it.
+    let admin = claims(&second, Role::Admin);
+    let request = by_card(uris::UNFREEZE);
+    let held = handle_unfreeze(&state, &admin, request.clone()).await;
+    assert_eq!(
+        held.status,
+        axum::http::StatusCode::ACCEPTED,
+        "{}",
+        body(&held)
+    );
+    let asked = consent_requests(&state);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, first);
+    let decided = decide(&state, OWNER_SEED, &asked[0].1, "approve").await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided:#}");
+    let lifted = ok(&handle_unfreeze(&state, &admin, request).await);
+    assert_eq!(lifted["instrument"]["status"], "active", "{lifted:#}");
+}
+
+#[tokio::test]
+async fn unfreezing_a_community_card_needs_its_quorum_and_the_asker_proven_present() {
+    // No approval rules: lifting a freeze needs a proof.
+    let (state, _dir, id) = community_world(None).await;
+    enrol_uv_key(
+        &state,
+        json!({"kind": "hardwareKey", "did": did_for_seed(UV_SEED).0}),
+    )
+    .await;
+    let (first, second) = (did_for_seed(OWNER_SEED).0, did_for_seed(OTHER_OWNER_SEED).0);
+    let agent = claims(AGENT, Role::Application);
+    let by_card = |uri| doc(uri, json!({"instrumentId": id}));
+    ok(&handle_freeze(&state, &agent, by_card(uris::FREEZE)).await);
+    crate::messaging::push::take_pushes(&state);
+
+    // Held for the other administrator first.
+    let admin = claims(&first, Role::Admin);
+    let request = by_card(uris::UNFREEZE);
+    let held = handle_unfreeze(&state, &admin, request.clone()).await;
+    assert_eq!(
+        held.status,
+        axum::http::StatusCode::ACCEPTED,
+        "{}",
+        body(&held)
+    );
+    let asked = consent_requests(&state);
+    assert_eq!(asked[0].0, second);
+    decide(&state, OTHER_OWNER_SEED, &asked[0].1, "approve").await;
+
+    // Approved by the other: now the asker must be proven present.
+    let next = ok(&handle_unfreeze(&state, &admin, request).await);
+    assert_eq!(next["next"], "ownerVerification", "{next:#}");
+    assert_eq!(next["instrument"]["status"], "frozen");
+    let asked = consent_requests(&state);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, first, "put to the administrator who asked");
+    let ask = &asked[0].1;
+    let refused = decide(&state, OWNER_SEED, ask, "approve").await;
+    assert!(refused_as(&refused, "evidenceRequired"), "{refused:#}");
+    let proof = device_key_decision(
+        &state,
+        UV_SEED,
+        &ask["payload"]["challenge"],
+        &ask["payload"]["payloadDigest"],
+    )
+    .await;
+    let decided = decide_with(&state, OWNER_SEED, ask, "approve", proof).await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided:#}");
+    let get = doc(uris::INSTRUMENTS_GET, json!({"instrumentId": id}));
+    let card = ok(&handle_instruments_get(&state, &admin, get).await);
+    assert_eq!(card["instrument"]["status"], "active", "{card:#}");
+}

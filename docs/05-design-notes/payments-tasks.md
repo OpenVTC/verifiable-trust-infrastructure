@@ -384,9 +384,17 @@ Design: payments.md §10, *Who governs a community instrument*.
   context's administrators when each decision arrives; effect
   `payment.instrument.change`). The same request sent again spends the
   approvals, counted against who governs then; a change not made hands them
-  back. Open: unfreezing a card that also needs proof asks only the recorded
-  owner for it (C5).
-- [ ] **C4 — A waiting payment** put to every administrator.
-- [ ] **C5 — What every governor sees**: the freeze record, history, the
-  frozen notice.
+  back. Unfreezing a card that also needs proof: C5.
+- [x] **C4 — A waiting payment** put to every administrator: one consent
+  request to all of them (approver set `…instrument-administrators`,
+  `min_approvals` = `paymentApprovals`, at most as many as there are);
+  applied as a closed mandate under `Change::Pays`, which takes
+  `paymentApprovals` rather than `approvals`; a decline from any one denies
+  it, as an administrator may `cancel`.
+- [ ] **C5 — What every governor sees.** Done: the frozen notice goes to
+  every administrator; an unfreeze needing proof is put to the administrator
+  who asked, once the quorum approved (the approvals stay unspent until the
+  proof arrives). The freeze record is shown to every administrator
+  (`Payments::shown`). Open: what history and receipts each administrator
+  reads (today: as any party that may see the instrument).
 - [ ] **C6 — `pnm payments cards enrol --community <context>`** and the guide.
