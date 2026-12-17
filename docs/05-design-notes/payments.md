@@ -253,6 +253,32 @@ decision in the VTA is: the request is answered as held, the other
 administrators are asked on their devices, and the administrator who asked
 sends it again once enough have approved.
 
+### Community cards in a VTC
+
+Decided 2026-12-17. A VTC's community card is held at the community's VTA
+like any card, with one difference in who owns it: **the VTC's own DID is the
+card's single owner** at its VTA. Everything the community decides is decided
+in the VTC, by its administrators, through its action list; the VTA sees one
+owner and enforces the money.
+
+| Question | Answer |
+|---|---|
+| Who governs a card | The VTC's administrators who hold `vtc.payments.manage` for it (unqualified, or `card:<cardId>`). A change that starts or widens spending (enrol, limits, opening a card to a group, unfreeze, resume, delete) is a VTC consent-gated act: the requester's step-up, then the community's consent threshold of the other governors, or the requester alone in single-administrator mode. Any one governor stops (freeze, close a group, cancel). |
+| Who spends | A group the card is opened to. Each such group has its own open mandate at the VTA, given to the VTC's DID, with that group's limits and sellers, so the VTA's ledger counts the group's spending against the group's budget and the card's. A member of the group asks the VTC to pay (`payments/community/pay`); the VTC checks the member's live membership and sends `payments/pay` as itself with the group's `mandateId`. |
+| A payment outside the group's mandate | Waits. Any one governor decides it (`payments/community/approvals/decide`, step-up bound to it): approving sends the closed `mandates/create` for exactly that payment, declining sends `cancel`. The member's agent sends the same request again to carry it on. |
+| What a member sees | The cards open to their groups (label, brand, last four), and their own payments. Never another member's. |
+| What a governor sees | The card, its groups and their mandates, and every payment with the member and group it was made for. |
+| What the VTA holds | The card, its limits, one mandate per open group, and the payments under the VTC's DID. The VTA does not know the VTC's members: the member and group of a payment are the VTC's records, kept beside the reference it sent. |
+| Approval rules at the VTA | `never` for each currency: the VTC's owner is a service that cannot prove presence on a device. The governors' step-up in the VTC is the presence proof, and it is bound to the operation before the VTC sends anything. |
+
+The VTC needs, at its VTA, an entry holding the seven `payment-*`
+capabilities in the context its cards are scoped to (`[payments] context`,
+default the VTC's own context). It never holds a VTA administrator entry: its
+authority over a card is that of the card's owner and nothing more.
+
+A group's budget is shared by its members. A per-member limit would need a
+mandate per member, which is left for later.
+
 ## 11. Decisions
 
 1. Tokens only in version 1, in every mode.

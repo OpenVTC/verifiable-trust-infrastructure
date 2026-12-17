@@ -409,3 +409,21 @@ Design: payments.md §10, *Who governs a community instrument*.
   `--payment-approvals`; the context is `--scope`'s) and the guide; every
   `pnm payments` command answers a held change with what to do next
   (`held_for_approval`), not an error.
+
+### P3b: community cards in a VTC
+
+Design: payments.md §10, *Community cards in a VTC* (decided 2026-12-17).
+
+- [x] **V1 — Per-mandate budgets at the VTA, and `mandateId` on `pay`.** An
+  open mandate's limits count only its own payments; `pay` names the mandate
+  it draws on.
+- [ ] **V2 — The VTC's draft tasks** (`payments/community/*` in
+  `vti-specs-payments`): governors' `cards/{enrol,list,limits,freeze,unfreeze,delete}`,
+  `groups/{open,close}`, `transactions/list`, `approvals/decide`; members'
+  `mine`, `pay`, `status`.
+- [ ] **V3 — The VTC's side.** Feature `payments` in `vtc-service`;
+  capability `vtc.payments.manage` with qualifier `card:<id>`; keyspace
+  `payments`; the consent-gated acts; the VTA calls through `VtaLink`.
+- [ ] **V4 — `cnm payments …` and `vtc-mcp` tools.**
+- [ ] **V5 — The admin console and member portal pages.**
+- [ ] **V6 — End to end**: a VTC and its VTA with a simulated seller.
