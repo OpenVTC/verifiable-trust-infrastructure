@@ -142,7 +142,10 @@ When adding a flow, add it here and a line to the root index.
   2026-12-17, anything else refuses the boot; baked only, never in the fleet
   tenant overlay — a parent must not change it):
   `vta_tee::did_autogen` keeps the store-wins, baked-DID and both-configured
-  checks and mints level 1 only; at level 2 it returns and
+  checks and mints level 1 only, refusing (`Config`, `security_alert`) when
+  the `vta` context already names a DID the store does not record — an
+  interrupted earlier first boot, never minted over (#3382 review, L1); at
+  level 2 it returns and
   `tee_webvh::maybe_generate_key_role_vta_did` (after `tee_webs`) mints
   through the same `create_own_identity` setup calls, its
   `CreateDidWebvhDeps` built by hand before `AppState` exists, with setup's

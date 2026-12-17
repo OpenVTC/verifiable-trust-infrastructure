@@ -981,6 +981,81 @@ mod tests {
         );
     }
 
+    /// #3382 review, L1: a level-2 first boot that died after the commit but
+    /// before `tee:vta_did` was written, then boots with the level left out
+    /// (the default, 1), is refused: `did_autogen` does not mint a level-1
+    /// identity over the one the `vta` context names, and the refusal names
+    /// both recoveries. Setting the level back to 2 adopts what was minted.
+    #[tokio::test]
+    async fn an_interrupted_level_two_first_boot_is_not_reminted_at_level_one() {
+        let level_two = Enclave::new(Some(2));
+        let did = level_two.boot().await.unwrap().vta_did.unwrap();
+        let keys = level_two.keyspace(crate::keyspaces::KEYS);
+        keys.remove(VTA_DID_STORE_KEY).await.unwrap();
+        keys.remove(TEE_DID_LOG_STORE_KEY).await.unwrap();
+
+        // The same store, booted under the level-1 default (what an absent
+        // `key_assurance_level` reads as).
+        let mut level_one = level_two;
+        level_one
+            .config
+            .tee
+            .kms
+            .as_mut()
+            .unwrap()
+            .key_assurance_level = Enclave::new(None)
+            .config
+            .tee
+            .kms
+            .unwrap()
+            .key_assurance_level;
+        assert_eq!(
+            level_one
+                .config
+                .tee
+                .kms
+                .as_ref()
+                .unwrap()
+                .key_assurance_level,
+            1
+        );
+        let refused = level_one.boot().await.expect_err("refused, not re-minted");
+        assert!(matches!(refused, AppError::Config(_)), "{refused:?}");
+        let text = refused.to_string();
+        assert!(text.contains(&did), "{text}");
+        assert!(text.contains("key_assurance_level = 2"), "{text}");
+        assert!(text.contains("backup"), "{text}");
+        assert_eq!(level_one.raw(&keys, VTA_DID_STORE_KEY).await, None);
+        assert_eq!(
+            crate::contexts::get_context(&level_one.keyspace(crate::keyspaces::CONTEXTS), "vta")
+                .await
+                .unwrap()
+                .and_then(|c| c.did)
+                .as_deref(),
+            Some(did.as_str()),
+            "the vta context still names the level-2 identity"
+        );
+        assert_eq!(
+            webvh_store::list_dids(&level_one.keyspace(crate::keyspaces::WEBVH))
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "no second identity"
+        );
+
+        // The named recovery: back at level 2, the boot adopts it.
+        level_one
+            .config
+            .tee
+            .kms
+            .as_mut()
+            .unwrap()
+            .key_assurance_level = 2;
+        let config = level_one.boot().await.expect("resumed at level 2");
+        assert_eq!(config.vta_did.as_deref(), Some(did.as_str()));
+    }
+
     /// #3364 review, S1: a parent that deletes both the log and the raise
     /// marker of a level-2 enclave does not get the first entry restored from
     /// `tee:did_log` in their place: the backfill refuses (`Forbidden`, which

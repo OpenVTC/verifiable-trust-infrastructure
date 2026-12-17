@@ -2125,10 +2125,12 @@ fn provision_failed(msg: &str) -> AppError {
         // A level-2 VTA's refusal (VTI-VTA-009): the SDK's message already
         // carries the corrected commands; the scoped hint below would
         // contradict them.
-        "This VTA's own identity is at key assurance level 2: the ephemeral DID needs the \
-         super-admin grant (`pnm acl create --did <did> --role admin --expires 1h --handoff`, \
-         no --contexts), not one scoped to the context. Alternatively, provision against a VTA \
-         at key assurance level 1."
+        "This VTA's own identity is at key assurance level 2, and the VTC does not support \
+         running against a level-2 VTA yet: set it up against a VTA at key assurance level 1 \
+         instead. To go on against this one anyway, the ephemeral DID needs the super-admin \
+         grant (`pnm acl create --did <did> --role admin --expires 1h --handoff`, no \
+         --contexts), not one scoped to the context; until it hands off or expires, that key \
+         is a super-admin of the whole VTA."
     } else if TRANSPORT_MARKERS.iter().any(|m| lower.contains(m)) {
         "The VTA accepted the request but could not complete it — this is a transport failure \
          between the VTA and one of its peers (its DID-hosting server or mediator), not an \
@@ -2194,6 +2196,10 @@ mod provision_failed_tests {
             "{rendered}"
         );
         assert!(!rendered.contains("pnm contexts create"), "{rendered}");
+        assert!(
+            rendered.contains("the VTC does not support running against a level-2 VTA yet"),
+            "{rendered}"
+        );
     }
 
     /// A genuine permission failure keeps the ACL hint too — "forbidden" is
@@ -2444,6 +2450,15 @@ fn print_acl_step(inputs: &WizardInputs, setup_key: &EphemeralSetupKey, needs_su
     );
 }
 
+/// What the wizard says first about a level-2 VTA, before any grant: the VTC
+/// does not support running against one yet, as `vta setup` and the enclave
+/// warn of the same VTA (`LEVEL_TWO_PEER_WARNING`).
+const LEVEL_TWO_VTC_UNSUPPORTED: [&str; 3] = [
+    "This VTA's own identity is at key assurance level 2. The VTC does not support running",
+    "against a level-2 VTA yet: set it up against a VTA at key assurance level 1 (vta setup's",
+    "default) instead.",
+];
+
 /// What the operator runs at the VTA to authorize the ephemeral setup DID.
 ///
 /// At level 1 that is the context-scoped grant. At level 2 the VTA signs the
@@ -2471,9 +2486,17 @@ fn acl_step_text(context: &str, vta_did: &str, setup_did: &str, needs_super_admi
     );
     let _ = writeln!(out);
     if needs_super_admin {
+        // Said first, before any command (#3382 review, L4): the same release
+        // calls a level-2 VTA unsupported for a VTC (`vta setup`'s and the
+        // enclave's level-2 warning), so the operator must not be walked into
+        // a super-admin grant without hearing that.
+        for line in LEVEL_TWO_VTC_UNSUPPORTED {
+            let _ = writeln!(out, "  {line}");
+        }
+        let _ = writeln!(out);
         let _ = writeln!(
             out,
-            "  This VTA's own identity is at key assurance level 2, so the ephemeral DID needs a"
+            "  To go on against this VTA anyway, the ephemeral DID needs a"
         );
         let _ = writeln!(
             out,
@@ -2491,7 +2514,7 @@ fn acl_step_text(context: &str, vta_did: &str, setup_did: &str, needs_super_admi
         );
         let _ = writeln!(out);
         let _ = writeln!(out, "  Why: {}.", grant::SUPER_ADMIN_GRANT_WHY);
-        let _ = writeln!(out, "  {}", grant::LEVEL_ONE_ALTERNATIVE);
+        let _ = writeln!(out, "  {}", grant::SUPER_ADMIN_GRANT_RISK);
     } else {
         let _ = writeln!(
             out,
@@ -2554,6 +2577,16 @@ mod acl_step_tests {
         );
         assert!(text.contains("VTI-VTA-009"), "{text}");
         assert!(text.contains("key assurance level 1"), "{text}");
+        assert!(
+            text.contains(vta_sdk::provision_client::grant::SUPER_ADMIN_GRANT_RISK),
+            "{text}"
+        );
+        // #3382 review, L4: unsupported is said before any command.
+        let unsupported = text
+            .find("The VTC does not support running")
+            .expect("says the VTC does not support a level-2 VTA");
+        let first_command = text.find("  pnm ").expect("a command");
+        assert!(unsupported < first_command, "{text}");
     }
 }
 

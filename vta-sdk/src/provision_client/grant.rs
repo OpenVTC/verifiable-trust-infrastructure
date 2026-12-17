@@ -27,6 +27,21 @@ pub const SUPER_ADMIN_GRANT_WHY: &str = "this VTA's own identity is at key assur
     (VTI-VTA-009), which needs sign-attestation for it: only a super-admin grant (no \
     --contexts) carries that, and a grant scoped to one context is refused";
 
+/// The risk a super-admin grant carries, in one line an operator reads beside
+/// the command (#3382 review, S1).
+///
+/// Why the grant is not narrowed with `--capabilities` to what provisioning
+/// itself checks (`key-export`, `sign-attestation`, and `persona-holder` for
+/// a holder): a capability narrowing does not bound a super-admin's
+/// role-and-scope powers, and the hand-off carries it to the successor
+/// (VTI-ACL-055, never wider than the marked entry), so the integration's
+/// long-term administrator would keep only that set and lose what it uses
+/// afterwards (a VTC's `keys/sign-jws`, for one). Without the hand-off the
+/// long-term grant is refused instead (VTI-ACL-053). So the grant stays whole,
+/// and the operator is told plainly what it is.
+pub const SUPER_ADMIN_GRANT_RISK: &str = "Until it hands off or expires, this setup key \
+    is a super-admin of the whole VTA: run the setup promptly, on a trusted host.";
+
 /// The alternative to a super-admin grant, for the same operator.
 pub const LEVEL_ONE_ALTERNATIVE: &str = "Alternatively, provision against a VTA at key \
     assurance level 1 (vta setup's default), where a grant scoped to the context is enough.";
@@ -88,11 +103,17 @@ pub fn is_attestation_refusal(err: &VtaError) -> bool {
 /// already holds a grant (the scoped one the VTA refused), and `pnm acl
 /// create` refuses a DID that has an entry, so the entry is replaced. Plain
 /// text, the commands verbatim, one per line.
+///
+/// The delete drops the whole entry, so the fix is stated for a setup DID
+/// scoped to one context (the runners' ephemeral key), as the VTA's own
+/// refusal states it: a standing administrator that followed it would lose
+/// its narrowings (#3382 review, L3).
 #[must_use]
 pub fn attestation_refusal_fix(setup_did: &str, rolls_over: bool, holder: bool) -> String {
     format!(
-        "Why: {SUPER_ADMIN_GRANT_WHY}. Fix: replace {setup_did}'s grant with the super-admin \
-         form, then re-run:\n  pnm acl delete {setup_did}\n  {}\n{LEVEL_ONE_ALTERNATIVE}",
+        "Why: {SUPER_ADMIN_GRANT_WHY}. Fix, for a setup DID scoped to one context: replace \
+         {setup_did}'s grant with the super-admin form, then re-run:\n  pnm acl delete \
+         {setup_did}\n  {}\n{SUPER_ADMIN_GRANT_RISK}\n{LEVEL_ONE_ALTERNATIVE}",
         super_admin_grant_command(setup_did, rolls_over, holder)
     )
 }
@@ -188,5 +209,10 @@ mod tests {
             "{fix}"
         );
         assert!(fix.contains("key assurance level 1"), "{fix}");
+        assert!(
+            fix.contains("Fix, for a setup DID scoped to one context:"),
+            "{fix}"
+        );
+        assert!(fix.contains(SUPER_ADMIN_GRANT_RISK), "{fix}");
     }
 }

@@ -150,8 +150,9 @@ pub(super) async fn verify_authorization(
                     (
                         super::grant::super_admin_grant_command(setup_did, rolls_over, ask.holder),
                         format!(
-                            " Why no --contexts: {}. {}",
+                            " Why no --contexts: {}. {} {}",
                             super::grant::SUPER_ADMIN_GRANT_WHY,
+                            super::grant::SUPER_ADMIN_GRANT_RISK,
                             super::grant::LEVEL_ONE_ALTERNATIVE
                         ),
                     )
