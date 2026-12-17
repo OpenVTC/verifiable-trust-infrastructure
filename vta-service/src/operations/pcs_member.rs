@@ -27,10 +27,10 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use trust_tasks_rs::TrustTask;
 use zeroize::Zeroizing;
 
@@ -93,7 +93,8 @@ pub struct MemberRecord {
     pub seed_id: u32,
     /// The member's PCS identifier for events — public, and what the community binds.
     pub id: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
 }
 
 /// The engine's secret state. No derived `Debug`: it carries credentials and blinding state.
@@ -130,8 +131,8 @@ struct FormHold {
     /// The community's key the credential is issued under.
     verification_key: String,
     /// When the form closes; the credential is dropped then.
-    #[serde(default)]
-    closes_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    closes_at: Option<SystemTime>,
     /// The blinding state of the enrolment in flight, dropped once the community answers.
     #[serde(default)]
     blinding: Option<String>,
@@ -142,7 +143,7 @@ struct FormHold {
 
 impl MemberState {
     /// Drop every form's credential whose form has closed (VTI-EVT-295).
-    fn forget_closed_forms(&mut self, now: DateTime<Utc>) {
+    fn forget_closed_forms(&mut self, now: SystemTime) {
         self.forms
             .retain(|_, f| f.closes_at.is_none_or(|closes| closes > now));
     }
@@ -229,8 +230,8 @@ async fn save_state(state: &AppState, record: &MemberRecord, st: &MemberState) -
     .await
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    crate::clock::rfc3339_secs(t)
 }
 
 fn labels(v: &Value) -> Vec<String> {
@@ -248,7 +249,7 @@ fn labels(v: &Value) -> Vec<String> {
 struct Parameters {
     verification_key: String,
     period: String,
-    period_ends: DateTime<Utc>,
+    period_ends: SystemTime,
     classes: Vec<String>,
 }
 
@@ -259,8 +260,7 @@ fn parameters(published: &Value) -> Result<Parameters> {
     }
     let key = s("verificationKey");
     let period = s("period");
-    let ends = DateTime::parse_from_rfc3339(s("periodEndsAt"))
-        .map(|d| d.with_timezone(&Utc))
+    let ends = affinidi_time::parse_rfc3339(s("periodEndsAt"))
         .map_err(|_| PcsError::ParametersInvalid("periodEndsAt is not an instant".into()))?;
     if key.is_empty() || period.is_empty() {
         return Err(PcsError::ParametersInvalid(
@@ -302,7 +302,7 @@ async fn ensure_record(
                 path,
                 seed_id,
                 id: engine.identity().map_err(proto)?,
-                created_at: Utc::now(),
+                created_at: crate::clock::now(),
             };
             state
                 .pcs_engine_ks
@@ -328,7 +328,7 @@ struct AnonymousForm {
     form_id: String,
     label: String,
     identity: String,
-    closes_at: Option<DateTime<Utc>>,
+    closes_at: Option<SystemTime>,
 }
 
 fn anonymous_form(form: &Value) -> Result<AnonymousForm> {
@@ -351,10 +351,7 @@ fn anonymous_form(form: &Value) -> Result<AnonymousForm> {
             "the form's anonymity names no identity, or a class that is not this form's".into(),
         ));
     }
-    let closes_at = form["closesAt"]
-        .as_str()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&Utc));
+    let closes_at = form["closesAt"].as_str().and_then(crate::clock::parse);
     Ok(AnonymousForm {
         form_id,
         label,
@@ -412,7 +409,7 @@ pub async fn enrol_request_form(
     let record = ensure_record(state, caller, context_id, community, member_did).await?;
     let engine = engine_of(state, caller, &record).await?;
     let mut st = state_or_new(state, &record).await?;
-    st.forget_closed_forms(Utc::now());
+    st.forget_closed_forms(crate::clock::now());
     let key = parameters
         .get("verificationKey")
         .and_then(Value::as_str)
@@ -437,7 +434,7 @@ pub async fn enrol_request_form(
         "pcsIdentity": record.id,
         "request": request,
     });
-    let now = Utc::now();
+    let now = crate::clock::now();
     let signed = if let Some(ev) = event {
         // On an anonymous event the respondent is the registration's tag (VTI-EVT-295): an
         // attestation to the event, bound to this enrolment, signed by a key made for it alone.
@@ -461,7 +458,7 @@ pub async fn enrol_request_form(
             "issuer": one_time.did,
             "recipient": community,
             "issuedAt": stamp(now),
-            "expiresAt": stamp(now + chrono::Duration::hours(1)),
+            "expiresAt": stamp(now + std::time::Duration::from_secs(3600)),
             "payload": payload,
         });
         one_time.sign(doc).await?
@@ -473,7 +470,7 @@ pub async fn enrol_request_form(
             "issuer": signer.did(),
             "recipient": community,
             "issuedAt": stamp(now),
-            "expiresAt": stamp(now + chrono::Duration::hours(1)),
+            "expiresAt": stamp(now + std::time::Duration::from_secs(3600)),
             "payload": payload,
         });
         signer.sign(&mut doc).await?;
@@ -588,10 +585,10 @@ pub async fn attest_feedback(
     if st
         .forms
         .values()
-        .any(|h| h.closes_at.is_some_and(|c| c <= Utc::now()))
+        .any(|h| h.closes_at.is_some_and(|c| c <= crate::clock::now()))
     {
         let _guard = write_lock().await;
-        st.forget_closed_forms(Utc::now());
+        st.forget_closed_forms(crate::clock::now());
         save_state(state, &record, &st).await?;
     }
     let hold = st.forms.get(&f.form_id).ok_or(PcsError::NoCredential)?;
@@ -623,14 +620,14 @@ pub async fn attest_feedback(
         "attestation".into(),
         serde_json::to_value(&att).map_err(proto)?,
     );
-    let now = Utc::now();
+    let now = crate::clock::now();
     let doc = json!({
         "id": document_id,
         "type": FEEDBACK_ANSWER_TYPE,
         "issuer": one_time.did,
         "recipient": community,
         "issuedAt": stamp(now),
-        "expiresAt": stamp(now + chrono::Duration::hours(1)),
+        "expiresAt": stamp(now + std::time::Duration::from_secs(3600)),
         "payload": payload,
     });
     Ok((one_time.sign(doc).await?, tag))
@@ -676,14 +673,14 @@ pub async fn enrol_request(
     st.verification_key = Some(params.verification_key.clone());
     st.period = Some(params.period.clone());
     save_state(state, &record, &st).await?;
-    let now = Utc::now();
+    let now = crate::clock::now();
     let mut doc = json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": CLASSES_ENROL_TYPE,
         "issuer": member_did,
         "recipient": community,
         "issuedAt": stamp(now),
-        "expiresAt": stamp((now + chrono::Duration::hours(1)).min(params.period_ends)),
+        "expiresAt": stamp((now + std::time::Duration::from_secs(3600)).min(params.period_ends)),
         "payload": {
             "period": params.period,
             "pcsIdentity": record.id,
@@ -721,7 +718,7 @@ pub async fn enrol_accept(
             .get("preCredential")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        st.forget_closed_forms(Utc::now());
+        st.forget_closed_forms(crate::clock::now());
         let engine = engine_of(state, caller, &record).await?;
         let Some(hold) = st.forms.get_mut(form_id) else {
             return Err(PcsError::NoEnrolmentPending);
@@ -1058,14 +1055,14 @@ pub async fn attest(
         "attestation".into(),
         serde_json::to_value(&att).map_err(proto)?,
     );
-    let now = Utc::now();
+    let now = crate::clock::now();
     let doc = json!({
         "id": document_id,
         "type": operation.type_uri(),
         "issuer": signer_did,
         "recipient": community,
         "issuedAt": stamp(now),
-        "expiresAt": stamp(now + chrono::Duration::hours(1)),
+        "expiresAt": stamp(now + std::time::Duration::from_secs(3600)),
         "payload": payload,
     });
     let signed = match (persona_signer, one_time) {
@@ -1126,5 +1123,18 @@ impl OneTimeKey {
             .await
             .map_err(|e| AppError::Internal(format!("signing with the one-time key: {e}")))?;
         Ok(serde_json::to_value(&typed).map_err(|e| AppError::Internal(e.to_string()))?)
+    }
+}
+
+#[cfg(test)]
+mod chrono_form_tests {
+    #[test]
+    fn form_holds_keep_their_chrono_form() {
+        crate::clock::assert_chrono_forms_round_trip::<super::FormHold>(
+            r#"{"label":"l","verificationKey":"k","closesAt":"{T}","blinding":null,"credential":"c"}"#,
+        );
+        crate::clock::assert_chrono_forms_round_trip::<super::MemberState>(
+            r#"{"verificationKey":null,"period":null,"enrolments":{},"credentials":{},"forms":{"f":{"label":"l","verificationKey":"k","closesAt":"{T}","blinding":null,"credential":null}}}"#,
+        );
     }
 }

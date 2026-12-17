@@ -72,9 +72,9 @@
 use std::collections::BTreeSet;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use vta_hcp::context_sources::{self, ContextSourcesRecord, Provenance};
 use vta_hcp::model::{EntryAuthorRecord, EntryId, EntryRecord, EntryStatus};
@@ -260,8 +260,12 @@ pub struct ErasedMarker {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     /// When the entry was erased.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub at: Option<SystemTime>,
     /// The source context its item was in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_id: Option<String>,
@@ -277,7 +281,7 @@ impl ErasedMarker {
     fn now(id: &EntryId) -> Self {
         Self {
             id: Some(id.as_str().to_owned()),
-            at: Some(Utc::now()),
+            at: Some(crate::clock::now()),
             ..Self::default()
         }
     }
@@ -477,9 +481,7 @@ fn hidden(entry: &EntryRecord) -> bool {
 }
 
 fn parse_at(s: &str) -> Option<std::time::SystemTime> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(std::time::SystemTime::from)
+    affinidi_time::parse_rfc3339(s).ok()
 }
 
 /// Who wrote a `vta/memory` write into a source, as the caller judged it from
@@ -720,7 +722,7 @@ impl OneStore {
         }
         Ok(ErasedMarker {
             id: Some(id.as_str().to_owned()),
-            at: Some(Utc::now()),
+            at: Some(crate::clock::now()),
             context_id: Some(ctx.to_owned()),
             key: Some(head.key.clone()),
             up_to,
@@ -1661,13 +1663,15 @@ impl OneStore {
             // The id in the value too: nothing decodes it from the key.
             batch.insert(
                 migrated_key(id),
-                &json!({ "id": id.as_str(), "at": Utc::now() }),
+                &json!({ "id": id.as_str(), "at": crate::clock::now() }),
             )?;
             self.memory.apply_batch(batch).await?;
             moved += 1;
         }
         if stayed == 0 {
-            self.memory.insert(MIGRATION_DONE, &Utc::now()).await?;
+            self.memory
+                .insert(MIGRATION_DONE, &crate::clock::now())
+                .await?;
         }
         Ok(moved)
     }
@@ -3146,7 +3150,7 @@ mod tests {
         assert!(legacy.insert_entry(&old).await.unwrap());
         one.memory
             // A marker as phase 2 first wrote it: a bare timestamp.
-            .insert(erased_key(&old.id), &Utc::now())
+            .insert(erased_key(&old.id), &crate::clock::now())
             .await
             .unwrap();
         assert!(stores.entry_managed(&old.id).await.unwrap().is_none());
@@ -3399,7 +3403,7 @@ mod tests {
     /// The issuer's verified VC Evidence entry about `subject`, as the
     /// provider stores it after verifying (`vc_evidence` stamps it).
     async fn vc_entry(name: &str) -> (EntryRecord, Value) {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let cred = signed(credential(ISSUER, "urn:x:s", name, None, now), ISSUER, now).await;
         (entry_with(&cred, "urn:x:s", true), cred)
     }
@@ -3449,7 +3453,7 @@ mod tests {
         assert_eq!(stores.entries().await.unwrap()[0].id, rec.id);
 
         // A revision by the issuer with a new credential.
-        let now = Utc::now();
+        let now = crate::clock::now();
         let cred2 = signed(
             credential(ISSUER, "urn:x:s", "Officer", None, now),
             ISSUER,
@@ -3460,7 +3464,7 @@ mod tests {
         let next = read.record.next_version(
             entry_with(&cred2, "urn:x:s", true).write,
             rec.author.clone(),
-            std::time::SystemTime::from(now),
+            now,
         );
         assert!(stores.revise_entry(&read, &next).await.unwrap());
         let got = stores.entry(&rec.id).await.unwrap().unwrap();
@@ -3495,7 +3499,7 @@ mod tests {
     async fn an_unverified_or_oversized_credential_is_never_stored() {
         let (_d, stores, one) = fixture();
         set(&stores, &[], &[]).await;
-        let now = Utc::now();
+        let now = crate::clock::now();
         let cred = signed(
             credential(ISSUER, "urn:x:s", "Member", None, now),
             ISSUER,
@@ -3517,11 +3521,9 @@ mod tests {
         let (rec, _) = vc_entry("Member").await;
         assert!(stores.insert_entry(&rec).await.unwrap());
         let read = stores.entry_for_update(&rec.id).await.unwrap().unwrap();
-        let next = read.record.next_version(
-            unverified.write.clone(),
-            rec.author.clone(),
-            std::time::SystemTime::from(now),
-        );
+        let next = read
+            .record
+            .next_version(unverified.write.clone(), rec.author.clone(), now);
         assert!(matches!(
             stores.revise_entry(&read, &next).await,
             Err(HcpError::Internal(_))
@@ -3565,7 +3567,7 @@ mod tests {
             "urn:x:s",
             "Administrator",
             None,
-            Utc::now(),
+            crate::clock::now(),
         ))
         .unwrap();
         for (did, person) in [
@@ -3677,7 +3679,7 @@ mod tests {
         use super::vc_fixtures::{Lists, STATUS_URL};
         let (_d, stores, _one) = fixture();
         set(&stores, &[], &[]).await;
-        let now = Utc::now();
+        let now = crate::clock::now();
         let status = json!({
             "id": format!("{STATUS_URL}#7"),
             "type": "BitstringStatusListEntry",
@@ -3707,22 +3709,11 @@ mod tests {
             )
             .with_cache(cache.clone());
             let stored = vc_evidence::content_credential(&w).unwrap();
-            vc_evidence::credential_state(
-                stored,
-                &issuer_did(),
-                &sources,
-                None,
-                std::time::SystemTime::from(now),
-            )
-            .await
-            .unwrap();
+            vc_evidence::credential_state(stored, &issuer_did(), &sources, None, now)
+                .await
+                .unwrap();
             assert_eq!(
-                vc_evidence::status_established(
-                    &w,
-                    Some(&cache),
-                    interval,
-                    std::time::SystemTime::from(now)
-                ),
+                vc_evidence::status_established(&w, Some(&cache), interval, now),
                 disclosed
             );
         }
@@ -3737,7 +3728,7 @@ mod tests {
         let legacy = stores.without_entry_backend();
         let (rec, cred) = vc_entry("Member").await;
         assert!(legacy.insert_entry(&rec).await.unwrap());
-        let now = Utc::now();
+        let now = crate::clock::now();
         let other = signed(
             credential(ISSUER, "urn:x:s", "Guest", None, now),
             ISSUER,
@@ -3787,8 +3778,8 @@ mod tests {
 pub(crate) mod vc_fixtures {
     use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
     use async_trait::async_trait;
-    use chrono::{DateTime, Duration, SecondsFormat, Utc};
     use serde_json::{Value, json};
+    use std::time::SystemTime;
     use vta_hcp::Vid;
     use vta_hcp::model::{EntryAuthorRecord, EntryId, EntryRecord, GrantId};
     use vta_hcp::vc_evidence::{self, StatusListDoc, StatusLists};
@@ -3803,8 +3794,8 @@ pub(crate) mod vc_fixtures {
         crate::test_support::did_for_seed(ISSUER).0
     }
 
-    fn ts(t: DateTime<Utc>) -> String {
-        t.to_rfc3339_opts(SecondsFormat::Secs, true)
+    fn ts(t: SystemTime) -> String {
+        crate::clock::rfc3339_secs(t)
     }
 
     /// An unsigned VC Data Model 2.0 credential by `seed`'s `did:key` about
@@ -3814,15 +3805,15 @@ pub(crate) mod vc_fixtures {
         subject: &str,
         name: &str,
         status: Option<Value>,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Value {
         let mut c = json!({
             "@context": ["https://www.w3.org/ns/credentials/v2"],
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": ["VerifiableCredential"],
             "issuer": crate::test_support::did_for_seed(seed).0,
-            "validFrom": ts(now - Duration::days(1)),
-            "validUntil": ts(now + Duration::days(30)),
+            "validFrom": ts(now - std::time::Duration::from_secs(86_400)),
+            "validUntil": ts(now + std::time::Duration::from_secs(30 * 86_400)),
             "credentialSubject": { "id": subject, "name": name },
         });
         if let Some(s) = status {
@@ -3833,7 +3824,7 @@ pub(crate) mod vc_fixtures {
 
     /// `cred` secured `eddsa-rdfc-2022` by `seed`'s key, for its
     /// `assertionMethod` (a `did:key` lists its one key there).
-    pub(crate) async fn signed(mut cred: Value, seed: u8, now: DateTime<Utc>) -> Value {
+    pub(crate) async fn signed(mut cred: Value, seed: u8, now: SystemTime) -> Value {
         let (_, vm) = crate::test_support::did_for_seed(seed);
         let sk = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         let mut prefixed = vec![0x80u8, 0x26];
@@ -3846,7 +3837,7 @@ pub(crate) mod vc_fixtures {
             &secret,
             SignOptions::new()
                 .with_cryptosuite(CryptoSuite::EddsaRdfc2022)
-                .with_created((now - Duration::hours(1)).into()),
+                .with_created(now - std::time::Duration::from_secs(3600)),
         )
         .await
         .unwrap();
@@ -3890,7 +3881,7 @@ pub(crate) mod vc_fixtures {
         let mut write = vc_write(cred, subject);
         if verified {
             write["evidence"][0]["verification"] =
-                json!({ "result": "verified", "at": ts(Utc::now()), "by": "provider" });
+                json!({ "result": "verified", "at": ts(crate::clock::now()), "by": "provider" });
         }
         let issuer = vc_evidence::credential_issuer(cred).unwrap().to_owned();
         EntryRecord::new(

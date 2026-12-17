@@ -16,9 +16,9 @@
 //! - `pevid:<eventId>` → the context it is held in, so an event is found by its identifier
 //!   alone and then refused to a caller without standing there (VTI-PEV-001)
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -41,8 +41,8 @@ fn index_key(event_id: &str) -> String {
     format!("pevid:{event_id}")
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    crate::clock::rfc3339_secs(t)
 }
 
 fn new_event_id() -> String {
@@ -81,12 +81,22 @@ pub struct HostedEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_reminder_minutes: Option<Value>,
     pub sequence: u64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub published_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cancelled_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub published_at: Option<SystemTime>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub cancelled_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<String>,
 }
@@ -94,13 +104,13 @@ pub struct HostedEvent {
 impl HostedEvent {
     /// The instants the event runs.
     #[must_use]
-    pub fn period(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    pub fn period(&self) -> Option<(SystemTime, SystemTime)> {
         period_of(&self.when)
     }
 
     /// Whether its end has passed — read from its time, never stored (VTI-EVT-004).
     #[must_use]
-    pub fn ended(&self, now: DateTime<Utc>) -> bool {
+    pub fn ended(&self, now: SystemTime) -> bool {
         self.period().is_some_and(|(_, end)| end <= now)
     }
 
@@ -163,7 +173,7 @@ pub enum WhenRefusal {
 /// The refusal the task declares for it.
 pub fn check_when(when: &Value, registration: &Value) -> Result<(), WhenRefusal> {
     let zone = when.get("timeZone").and_then(Value::as_str).unwrap_or("");
-    if zone.parse::<chrono_tz::Tz>().is_err() {
+    if !crate::operations::calendar_tz::zone_is_valid(zone) {
         return Err(WhenRefusal::TimeZoneUnknown);
     }
     let duration = when
@@ -171,10 +181,10 @@ pub fn check_when(when: &Value, registration: &Value) -> Result<(), WhenRefusal>
         .and_then(Value::as_str)
         .and_then(parse_duration)
         .ok_or_else(|| WhenRefusal::Invalid("`when.duration` cannot be read".into()))?;
-    if duration <= Duration::zero() {
+    if duration.is_zero() {
         return Err(WhenRefusal::Invalid("`when.duration` is zero".into()));
     }
-    if duration > Duration::days(MAX_DURATION_DAYS) {
+    if duration > Duration::from_secs(MAX_DURATION_DAYS.unsigned_abs() * 86_400) {
         return Err(WhenRefusal::Invalid(format!(
             "`when.duration` is longer than {MAX_DURATION_DAYS} days"
         )));
@@ -188,7 +198,7 @@ pub fn check_when(when: &Value, registration: &Value) -> Result<(), WhenRefusal>
         registration
             .get(k)
             .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .and_then(crate::clock::parse)
     };
     if let (Some(opens), Some(closes)) = (at("opensAt"), at("closesAt"))
         && closes <= opens
@@ -203,7 +213,7 @@ pub fn check_when(when: &Value, registration: &Value) -> Result<(), WhenRefusal>
 /// A new draft from `vta/events/create`'s payload, already checked (VTI-EVT-004: a draft at
 /// `sequence` 0).
 #[must_use]
-pub fn draft_from(payload: &Value, now: DateTime<Utc>) -> HostedEvent {
+pub fn draft_from(payload: &Value, now: SystemTime) -> HostedEvent {
     let s = |k: &str| payload.get(k).and_then(Value::as_str).map(str::to_string);
     HostedEvent {
         event_id: new_event_id(),
@@ -249,7 +259,7 @@ pub enum UpdateRefusal {
 pub fn apply_update(
     event: &mut HostedEvent,
     payload: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, UpdateRefusal> {
     if event.status == "cancelled" {
         return Err(UpdateRefusal::Cancelled);
@@ -381,6 +391,13 @@ pub async fn purge_context(ks: &KeyspaceHandle, ctx: &str) -> Result<usize, AppE
 mod tests {
     use super::*;
 
+    #[test]
+    fn hosted_event_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<HostedEvent>(
+            r#"{"eventId":"pev_1","contextId":"ctx","host":"did:example:h","kind":"meetup","status":"published","title":"T","when":{"duration":"PT1H","start":"2026-12-05T10:00:00","timeZone":"UTC"},"registration":{},"roster":"visible","sequence":1,"createdAt":"{T}","updatedAt":"{T}","publishedAt":"{T}","cancelledAt":"{T}"}"#,
+        );
+    }
+
     fn payload() -> Value {
         json!({
             "contextId": "friends",
@@ -425,7 +442,7 @@ mod tests {
 
     #[test]
     fn vti_evt_004_a_draft_starts_at_sequence_zero() {
-        let e = draft_from(&payload(), Utc::now());
+        let e = draft_from(&payload(), crate::clock::now());
         assert_eq!((e.status.as_str(), e.sequence), ("draft", 0));
         assert!(e.event_id.starts_with("evt_") && e.event_id.len() >= 20);
         assert_eq!(e.to_wire(false).get("access"), None);
@@ -434,7 +451,7 @@ mod tests {
 
     #[test]
     fn vti_evt_006_a_published_event_raises_its_sequence_on_time_access_or_kind() {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut e = draft_from(&payload(), now);
         // A draft changes freely and keeps sequence 0.
         assert_eq!(
@@ -460,7 +477,7 @@ mod tests {
 
     #[test]
     fn vti_evt_051_the_roster_is_fixed_once_published() {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut e = draft_from(&payload(), now);
         assert_eq!(
             apply_update(&mut e, &json!({ "roster": "hidden" }), now),

@@ -114,7 +114,7 @@ mod tests {
                 &PersistedDrainEntry {
                     mediator_did: "did:peer:2.M-DRAINING".into(),
                     endpoint: "https://m.example".into(),
-                    drains_until: deadline,
+                    drains_until: std::time::SystemTime::from(deadline),
                 },
             )
             .await

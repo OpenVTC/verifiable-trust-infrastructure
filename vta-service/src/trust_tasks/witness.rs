@@ -189,7 +189,7 @@ pub(super) async fn handle_open(
                 json!({
                     "sessionId": opened.session_id,
                     "document": opened.document,
-                    "expiresAt": opened.expires_at,
+                    "expiresAt": chrono::DateTime::<chrono::Utc>::from(opened.expires_at),
                 }),
             )
         }

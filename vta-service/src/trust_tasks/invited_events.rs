@@ -133,7 +133,7 @@ pub(super) async fn handle_list(state: &AppState, auth: &AuthClaims, doc: Doc) -
         })
         .filter(|v: &Vec<InvitedState>| !v.is_empty())
         .unwrap_or_else(|| vec![InvitedState::InForce]);
-    let all = match inv::invitations(state, &ctx, Utc::now()).await {
+    let all = match inv::invitations(state, &ctx, std::time::SystemTime::from(Utc::now())).await {
         Ok(v) => v,
         Err(e) => return app_error_to_reject(&doc, e),
     };

@@ -21,7 +21,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
@@ -68,7 +68,7 @@ impl DrainSweeper {
     /// Schedule a sweep for the named mediator at the given
     /// deadline. If a sweep was already scheduled for this mediator,
     /// it is aborted and replaced.
-    pub async fn arm(&self, mediator_did: &str, drains_until: DateTime<Utc>) {
+    pub async fn arm(&self, mediator_did: &str, drains_until: SystemTime) {
         let mut tasks = self.tasks.lock().await;
         if let Some(prev) = tasks.remove(mediator_did) {
             prev.abort();
@@ -111,14 +111,14 @@ impl DrainSweeper {
 
 fn spawn_sweeper_task(
     mediator_did: String,
-    drains_until: DateTime<Utc>,
+    drains_until: SystemTime,
     registry: Arc<MediatorListenerRegistry>,
     keyspace: KeyspaceHandle,
     teardown_tx: TeardownSender,
     tasks: Arc<Mutex<HashMap<String, JoinHandle<()>>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        sleep_until_chrono(drains_until).await;
+        sleep_until(drains_until).await;
         if let Err(e) = fire_expiry(&registry, &keyspace, &teardown_tx).await {
             tracing::warn!(
                 mediator = %mediator_did,
@@ -130,16 +130,14 @@ fn spawn_sweeper_task(
     })
 }
 
-async fn sleep_until_chrono(deadline: DateTime<Utc>) {
-    let now = Utc::now();
+async fn sleep_until(deadline: SystemTime) {
+    let now = crate::clock::now();
     if deadline <= now {
         return;
     }
-    let delta = deadline - now;
-    let std_dur = match delta.to_std() {
-        Ok(d) => d,
-        // delta is negative (we just checked it's > 0) — defensive fallback.
-        Err(_) => return,
+    let Ok(std_dur) = deadline.duration_since(now) else {
+        // Not after `now` (checked above) — defensive fallback.
+        return;
     };
     tokio::time::sleep(std_dur).await;
 }
@@ -154,7 +152,7 @@ async fn fire_expiry(
     // includes any other entries whose deadlines have also passed.
     // That's harmless and saves a separate code path.
     let dropped = registry
-        .record_expiries_persisted(keyspace, Utc::now())
+        .record_expiries_persisted(keyspace, crate::clock::now())
         .await
         .map_err(|e| AppError::Internal(format!("drain expire failed: {e}")))?;
 
@@ -172,7 +170,7 @@ mod tests {
     use super::*;
     use crate::messaging::drain_store::{self, PersistedDrainEntry};
     use crate::store::Store;
-    use chrono::Duration;
+
     use tempfile::tempdir;
     use vti_common::config::StoreConfig;
     use vti_common::telemetry::{
@@ -211,7 +209,7 @@ mod tests {
             endpoint: "wss://B".into(),
         })
         .await;
-        let deadline = Utc::now() + Duration::milliseconds(50);
+        let deadline = crate::clock::now() + std::time::Duration::from_millis(50);
         reg.record_drain("did:m:A", "wss://A".into(), deadline)
             .await
             .unwrap();
@@ -270,7 +268,7 @@ mod tests {
             endpoint: "wss://B".into(),
         })
         .await;
-        let deadline = Utc::now() + Duration::seconds(60);
+        let deadline = crate::clock::now() + std::time::Duration::from_secs(60);
         reg.record_drain("did:m:A", "wss://A".into(), deadline)
             .await
             .unwrap();
@@ -311,7 +309,7 @@ mod tests {
             endpoint: "wss://B".into(),
         })
         .await;
-        let far = Utc::now() + Duration::seconds(60);
+        let far = crate::clock::now() + std::time::Duration::from_secs(60);
         reg.record_drain("did:m:A", "wss://A".into(), far)
             .await
             .unwrap();
@@ -320,7 +318,10 @@ mod tests {
         let sweeper = DrainSweeper::new(Arc::clone(&reg), ks, tx);
         sweeper.arm("did:m:A", far).await;
         sweeper
-            .arm("did:m:A", Utc::now() + Duration::seconds(120))
+            .arm(
+                "did:m:A",
+                crate::clock::now() + std::time::Duration::from_secs(120),
+            )
             .await;
         assert_eq!(
             sweeper.armed_count().await,
@@ -339,13 +340,13 @@ mod tests {
             DrainEntry {
                 mediator_did: "did:m:A".into(),
                 endpoint: "wss://A".into(),
-                drains_until: Utc::now() + Duration::seconds(60),
+                drains_until: crate::clock::now() + std::time::Duration::from_secs(60),
                 generation: 1,
             },
             DrainEntry {
                 mediator_did: "did:m:B".into(),
                 endpoint: "wss://B".into(),
-                drains_until: Utc::now() + Duration::seconds(120),
+                drains_until: crate::clock::now() + std::time::Duration::from_secs(120),
                 generation: 2,
             },
         ];
@@ -371,7 +372,7 @@ mod tests {
             endpoint: "wss://B".into(),
         })
         .await;
-        let past = Utc::now() - Duration::seconds(10);
+        let past = crate::clock::now() - std::time::Duration::from_secs(10);
         reg.record_drain("did:m:A", "wss://A".into(), past)
             .await
             .unwrap();

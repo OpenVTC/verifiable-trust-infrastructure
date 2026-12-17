@@ -9,7 +9,10 @@
 //! [`Fault`] class, never the provider's message, which can carry an account name
 //! (VTI-CAL-106, 108).
 
-use chrono::{DateTime, Duration, Utc};
+use std::time::SystemTime;
+
+use crate::clock;
+use crate::operations::calendar_tz;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -113,8 +116,8 @@ impl Fault {
 /// is ever written (VTI-CAL-104).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Written {
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
+    pub start: SystemTime,
+    pub end: SystemTime,
     pub title: Option<String>,
 }
 
@@ -274,8 +277,8 @@ fn form(pairs: &[(&str, &str)]) -> String {
     s.finish()
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    clock::rfc3339_secs(t)
 }
 
 // ─── OAuth 2.0 (Google) ──────────────────────────────────────────────────
@@ -326,12 +329,12 @@ pub fn google_authorize_url(
 /// What a token endpoint answered.
 pub struct Tokens {
     pub access_token: Zeroizing<String>,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
     pub refresh_token: Option<Zeroizing<String>>,
     pub scopes: Vec<String>,
 }
 
-fn tokens_of(v: &Value, now: DateTime<Utc>) -> Result<Tokens, Fault> {
+fn tokens_of(v: &Value, now: SystemTime) -> Result<Tokens, Fault> {
     let access = v
         .get("access_token")
         .and_then(Value::as_str)
@@ -340,7 +343,7 @@ fn tokens_of(v: &Value, now: DateTime<Utc>) -> Result<Tokens, Fault> {
     Ok(Tokens {
         access_token: Zeroizing::new(access.to_string()),
         // A minute's margin, so a token is never used in its last seconds.
-        expires_at: now + Duration::seconds((secs - 60).max(0)),
+        expires_at: clock::add_secs(now, secs.saturating_sub(60).max(0)),
         refresh_token: v
             .get("refresh_token")
             .and_then(Value::as_str)
@@ -409,7 +412,7 @@ async fn redeem_at(
         return Err(RedeemError::Refused);
     }
     let v = json_body(resp).await.map_err(|_| RedeemError::Refused)?;
-    tokens_of(&v, Utc::now()).map_err(|_| RedeemError::Refused)
+    tokens_of(&v, clock::now()).map_err(|_| RedeemError::Refused)
 }
 
 /// A fresh access token from the refresh token at `token_endpoint`. A provider that rotates
@@ -449,7 +452,7 @@ async fn refresh_at(
     if !resp.status().is_success() {
         return Err(fault_of(&resp, false));
     }
-    tokens_of(&json_body(resp).await?, Utc::now())
+    tokens_of(&json_body(resp).await?, clock::now())
 }
 
 /// Redeem a Google authorization code (VTI-CAL-101).
@@ -705,9 +708,9 @@ pub async fn google_free_busy(
     token: &str,
     own: &[String],
     calendars: &[String],
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, Fault> {
+    from: SystemTime,
+    to: SystemTime,
+) -> Result<Vec<(SystemTime, SystemTime)>, Fault> {
     // The VTA's own calendars are never read back (VTI-CAL-112).
     let named: Vec<String> = calendars
         .iter()
@@ -743,12 +746,7 @@ pub async fn google_free_busy(
                 .into_iter()
                 .flatten()
             {
-                let at = |k: &str| {
-                    b.get(k)
-                        .and_then(Value::as_str)
-                        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                        .map(|t| t.with_timezone(&Utc))
-                };
+                let at = |k: &str| b.get(k).and_then(Value::as_str).and_then(clock::parse);
                 if let (Some(s), Some(e)) = (at("start"), at("end")) {
                     out.push((s, e));
                 }
@@ -996,7 +994,7 @@ pub async fn microsoft_device_poll(
         return DevicePoll::Unreachable;
     };
     if status.is_success() {
-        return match tokens_of(&v, Utc::now()) {
+        return match tokens_of(&v, clock::now()) {
             Ok(t) => DevicePoll::Granted(t),
             Err(_) => DevicePoll::Denied,
         };
@@ -1083,9 +1081,9 @@ pub async fn ics_fetch(address: &str) -> Result<Zeroizing<Vec<u8>>, Fault> {
 /// A [`Fault`] from [`ics_fetch`].
 pub async fn ics_free_busy(
     address: &str,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, Fault> {
+    from: SystemTime,
+    to: SystemTime,
+) -> Result<Vec<(SystemTime, SystemTime)>, Fault> {
     let bytes = ics_fetch(address).await?;
     let text = Zeroizing::new(String::from_utf8_lossy(&bytes).into_owned());
     Ok(super::ics::busy(&text, from, to))
@@ -1203,8 +1201,8 @@ pub async fn graph_delete_calendar(token: &str, calendar: &str) -> Result<(), Fa
     }
 }
 
-fn graph_time(t: DateTime<Utc>) -> Value {
-    json!({ "dateTime": t.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" })
+fn graph_time(t: SystemTime) -> Value {
+    json!({ "dateTime": calendar_tz::local_text(calendar_tz::utc_local(t)), "timeZone": "UTC" })
 }
 
 fn graph_event(w: &Written) -> Value {
@@ -1304,9 +1302,9 @@ pub async fn graph_free_busy(
     token: &str,
     own: &[String],
     calendars: &[String],
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, Fault> {
+    from: SystemTime,
+    to: SystemTime,
+) -> Result<Vec<(SystemTime, SystemTime)>, Fault> {
     let targets: Vec<String> = if calendars.is_empty() {
         let resp = send(
             client()
@@ -1331,14 +1329,8 @@ pub async fn graph_free_busy(
     let at = |v: &Value| {
         v.get("dateTime")
             .and_then(Value::as_str)
-            .and_then(|s| {
-                chrono::NaiveDateTime::parse_from_str(
-                    s.trim_end_matches('Z'),
-                    "%Y-%m-%dT%H:%M:%S%.f",
-                )
-                .ok()
-            })
-            .map(|n| n.and_utc())
+            .and_then(|s| calendar_tz::parse_local(s.trim_end_matches('Z'), "%Y-%m-%dT%H:%M:%S%.f"))
+            .map(calendar_tz::utc_instant)
     };
     let origin = endpoints().microsoft_graph;
     let mut out = Vec::new();
@@ -1600,7 +1592,7 @@ impl Caldav<'_> {
                 "PUT",
                 &Self::resource(calendar, uid),
                 None,
-                Some(vevent(uid, w, Utc::now())),
+                Some(vevent(uid, w, clock::now())),
                 "text/calendar; charset=utf-8",
             )
             .await?;
@@ -1678,9 +1670,9 @@ impl Caldav<'_> {
         home: &str,
         own: &[String],
         calendars: &[String],
-        from: DateTime<Utc>,
-        to: DateTime<Utc>,
-    ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, Fault> {
+        from: SystemTime,
+        to: SystemTime,
+    ) -> Result<Vec<(SystemTime, SystemTime)>, Fault> {
         let named: Vec<String> = calendars
             .iter()
             .filter_map(|c| absolute(home, c))
@@ -1755,8 +1747,8 @@ fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn ical_utc(t: DateTime<Utc>) -> String {
-    t.format("%Y%m%dT%H%M%SZ").to_string()
+fn ical_utc(t: SystemTime) -> String {
+    calendar_tz::ical_utc(t)
 }
 
 fn ical_escape(s: &str) -> String {
@@ -1769,7 +1761,7 @@ fn ical_escape(s: &str) -> String {
 /// One entry as an iCalendar object: its UID, times and — for `titles` — its title. No
 /// description, place, attendee or alarm (VTI-CAL-104).
 #[must_use]
-pub fn vevent(uid: &str, w: &Written, now: DateTime<Utc>) -> String {
+pub fn vevent(uid: &str, w: &Written, now: SystemTime) -> String {
     let mut s = String::from(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OpenVTC//VTI calendar connector//EN\r\nBEGIN:VEVENT\r\n",
     );
@@ -1801,30 +1793,27 @@ pub(super) fn unfold(text: &str) -> Vec<String> {
 }
 
 /// An iCalendar date or date-time, in UTC: `…Z`, a floating or `TZID=` local time, or a date.
-pub(super) fn ical_instant(params: &str, value: &str) -> Option<DateTime<Utc>> {
-    use chrono::{NaiveDate, NaiveDateTime, TimeZone as _};
+pub(super) fn ical_instant(params: &str, value: &str) -> Option<SystemTime> {
     let v = value.trim();
     if params.contains("VALUE=DATE") && !params.contains("DATE-TIME") || v.len() == 8 {
-        let d = NaiveDate::parse_from_str(v, "%Y%m%d").ok()?;
-        return Some(Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0)?));
+        let d = calendar_tz::parse_date(v, "%Y%m%d")?;
+        return Some(calendar_tz::utc_instant(d.midnight()));
     }
     if let Some(z) = v.strip_suffix('Z') {
-        let n = NaiveDateTime::parse_from_str(z, "%Y%m%dT%H%M%S").ok()?;
-        return Some(Utc.from_utc_datetime(&n));
+        let n = calendar_tz::parse_local(z, "%Y%m%dT%H%M%S")?;
+        return Some(calendar_tz::utc_instant(n));
     }
-    let n = NaiveDateTime::parse_from_str(v, "%Y%m%dT%H%M%S").ok()?;
+    let n = calendar_tz::parse_local(v, "%Y%m%dT%H%M%S")?;
     let tz = params
         .split(';')
         .find_map(|p| p.strip_prefix("TZID="))
-        .and_then(|t| t.trim_matches('"').parse::<chrono_tz::Tz>().ok())
-        .unwrap_or(chrono_tz::UTC);
-    tz.from_local_datetime(&n)
-        .earliest()
-        .map(|t| t.with_timezone(&Utc))
+        .and_then(|t| calendar_tz::Zone::parse(t.trim_matches('"')))
+        .unwrap_or(calendar_tz::Zone::UTC);
+    tz.local_to_instant(n)
 }
 
 /// `FREEBUSY:` periods marked busy, from a `free-busy-query` answer.
-fn freebusy_lines(text: &str) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+fn freebusy_lines(text: &str) -> Vec<(SystemTime, SystemTime)> {
     let mut out = Vec::new();
     for line in unfold(text) {
         let Some((name, value)) = line.split_once(':') else {
@@ -1841,7 +1830,7 @@ fn freebusy_lines(text: &str) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
                 continue;
             };
             let e = ical_instant("", b)
-                .or_else(|| super::super::calendar::parse_duration(b).map(|d| s + d));
+                .or_else(|| super::super::calendar::parse_duration(b).map(|d| clock::add(s, d)));
             if let Some(e) = e {
                 out.push((s, e));
             }
@@ -1852,7 +1841,7 @@ fn freebusy_lines(text: &str) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
 
 /// Each busy event's times from `calendar-data`, and nothing else: an event marked
 /// `TRANSPARENT` or `CANCELLED` is free (VTI-CAL-110).
-fn event_times(text: &str) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+fn event_times(text: &str) -> Vec<(SystemTime, SystemTime)> {
     let mut out = Vec::new();
     let (mut start, mut end, mut dur, mut free) = (None, None, None, false);
     for line in unfold(text) {
@@ -1864,7 +1853,7 @@ fn event_times(text: &str) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
             if let Some(s) = start
                 && !free
             {
-                let e = end.or_else(|| dur.map(|d| s + d)).unwrap_or(s);
+                let e = end.or_else(|| dur.map(|d| clock::add(s, d))).unwrap_or(s);
                 if e > s {
                     out.push((s, e));
                 }
@@ -1894,12 +1883,8 @@ mod tests {
     #[test]
     fn vti_cal_104_a_written_entry_carries_times_and_at_most_a_title() {
         let w = Written {
-            start: DateTime::parse_from_rfc3339("2026-12-01T09:00:00Z")
-                .unwrap()
-                .with_timezone(&Utc),
-            end: DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
-                .unwrap()
-                .with_timezone(&Utc),
+            start: clock::parse("2026-12-01T09:00:00Z").unwrap(),
+            end: clock::parse("2026-12-01T10:00:00Z").unwrap(),
             title: None,
         };
         let ics = vevent("abc", &w, w.start);
@@ -1925,6 +1910,52 @@ mod tests {
             "BEGIN:VFREEBUSY\r\nFREEBUSY;FBTYPE=BUSY:20261201T090000Z/20261201T100000Z,20261201T110000Z/PT1H\r\nFREEBUSY;FBTYPE=FREE:20261201T120000Z/20261201T130000Z\r\nEND:VFREEBUSY\r\n",
         );
         assert_eq!(fb.len(), 2);
+    }
+
+    /// The written forms are byte for byte what they were (`%Y%m%dT%H%M%SZ` and
+    /// `%Y-%m-%dT%H:%M:%S`), whatever fraction the instant carries.
+    #[test]
+    fn written_times_keep_their_exact_form() {
+        let w = Written {
+            start: clock::parse("2026-12-01T09:00:00.999Z").unwrap(),
+            end: clock::parse("2026-12-01T10:30:05Z").unwrap(),
+            title: Some("Stand-up, daily; team\\a".into()),
+        };
+        let now = clock::parse("2026-11-30T23:59:59.123456789Z").unwrap();
+        assert_eq!(
+            vevent("u1", &w, now),
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OpenVTC//VTI calendar connector//EN\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20261130T235959Z\r\nDTSTART:20261201T090000Z\r\nDTEND:20261201T103005Z\r\nSUMMARY:Stand-up\\, daily\\; team\\\\a\r\nTRANSP:OPAQUE\r\nCLASS:PRIVATE\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+        );
+        assert_eq!(
+            graph_time(w.start),
+            json!({ "dateTime": "2026-12-01T09:00:00", "timeZone": "UTC" })
+        );
+        assert_eq!(rfc3339(w.start), "2026-12-01T09:00:00Z");
+    }
+
+    #[test]
+    fn ical_instants_are_read_as_before() {
+        let at = |s: &str| clock::parse(s).unwrap();
+        assert_eq!(
+            ical_instant("", "20261201T090000Z"),
+            Some(at("2026-12-01T09:00:00Z"))
+        );
+        assert_eq!(
+            ical_instant("VALUE=DATE", "20261201"),
+            Some(at("2026-12-01T00:00:00Z"))
+        );
+        assert_eq!(
+            ical_instant("TZID=\"Europe/London\"", "20260701T090000"),
+            Some(at("2026-07-01T08:00:00Z"))
+        );
+        // An unknown zone is read as UTC; a local time in a gap names nothing.
+        assert_eq!(
+            ical_instant("TZID=Mars/Base", "20260701T090000"),
+            Some(at("2026-07-01T09:00:00Z"))
+        );
+        assert_eq!(ical_instant("TZID=Europe/London", "20260329T013000"), None);
+        assert_eq!(ical_instant("", "2026-12-01"), None);
+        assert_eq!(ical_instant("", "20261301T090000Z"), None);
     }
 
     #[test]

@@ -27,10 +27,10 @@
 //! | `secret:voter:…` | the wrapped [`VoterState`]: blinding state, ticket |
 //! | `secret:voter-casts:…` | the wrapped [`VoterCasts`]: the casts' leaf hashes, receipts |
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use trust_tasks_rs::TrustTask;
 use vti_specs::voting::{ballot::cast::v0_1 as cast, election::register::v0_4 as register};
 use vti_voting::{
@@ -62,7 +62,7 @@ const HEAD_TYPE: &str = "https://trusttasks.org/spec/voting/board/head/0.1#respo
 
 /// How long after voting closes a voter's casts and receipts are kept, so the member can still
 /// check their cast against the board the result is counted from. Then the record goes.
-pub const RECEIPT_RETENTION: chrono::TimeDelta = chrono::TimeDelta::days(30);
+pub const RECEIPT_RETENTION: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
 
 /// A voter engine's public record: one per (context, community, election).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,7 +75,8 @@ pub struct VoterRecord {
     pub manifest_digest: String,
     pub voting_key: String,
     pub ballot_box: String,
-    pub voting_closes: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub voting_closes: SystemTime,
     pub suite: String,
     /// The derivation path of this election's voter key, under the context's base.
     pub path: String,
@@ -92,7 +93,8 @@ pub struct VoterRecord {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub ticket_documents: std::collections::BTreeMap<String, Value>,
     pub ticket_held: bool,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
 }
 
 /// The wrapped state: as secret as the key. Discarded once voting closes.
@@ -389,7 +391,7 @@ impl<'a> MembershipPresenter<'a> {
             auth,
             credential_id,
             member,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .map_err(|e| match e {
@@ -418,7 +420,7 @@ impl<'a> MembershipPresenter<'a> {
             community,
             nonce,
             purpose,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .map(|p| p.presentation)
@@ -435,14 +437,14 @@ impl<'a> MembershipPresenter<'a> {
 async fn ticket_document(
     signer: &dyn TicketSigner,
     community: &str,
-    voting_closes: DateTime<Utc>,
+    voting_closes: SystemTime,
     answer: &Value,
     version: TicketVersion,
     presenter: Option<&MembershipPresenter<'_>>,
 ) -> Result<Value> {
-    let now = Utc::now();
-    let expires = (now + chrono::Duration::hours(1)).min(voting_closes);
-    let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = crate::clock::now();
+    let expires = (now + std::time::Duration::from_secs(3600)).min(voting_closes);
+    let stamp = |t: SystemTime| crate::clock::rfc3339_secs(t);
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let mut doc = json!({
         "id": id,
@@ -484,8 +486,8 @@ pub async fn sign_read(
     presenter: Option<&MembershipPresenter<'_>>,
 ) -> Result<Value> {
     let signer = PersonaTicketSigner::for_member(state, auth, member).await?;
-    let now = Utc::now();
-    let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = crate::clock::now();
+    let stamp = |t: SystemTime| crate::clock::rfc3339_secs(t);
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let mut doc = json!({
         "id": id,
@@ -493,7 +495,7 @@ pub async fn sign_read(
         "issuer": member,
         "recipient": community,
         "issuedAt": stamp(now),
-        "expiresAt": stamp(now + chrono::Duration::hours(1)),
+        "expiresAt": stamp(now + std::time::Duration::from_secs(3600)),
         "payload": payload,
     });
     if let Some(p) = presenter {
@@ -605,9 +607,7 @@ pub async fn register(
         manifest_digest: digest_text.clone(),
         voting_key,
         ballot_box: manifest.ballot_box.as_str().to_string(),
-        voting_closes: chrono::DateTime::<chrono::Utc>::from(
-            manifest.voting_closes_at.system_time(),
-        ),
+        voting_closes: manifest.voting_closes_at.system_time(),
         suite: SUITE.to_string(),
         path,
         seed_id,
@@ -615,7 +615,7 @@ pub async fn register(
         request: request.clone(),
         ticket_held: false,
         ticket_documents: Default::default(),
-        created_at: Utc::now(),
+        created_at: crate::clock::now(),
     };
     store_secret_json(
         &super::pcs::PcsDeps::of(state),
@@ -728,7 +728,7 @@ pub async fn vote(
     published: &Value,
     manifest_value: &Value,
     ballot_value: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value> {
     let (params, voting_key) = voting_params(community, published)?;
     let manifest: register::Manifest = serde_json::from_value(manifest_value.clone())
@@ -755,8 +755,8 @@ pub async fn vote(
             "a sealed or tallied-encrypted election is cast with vta/pcs/vote-encrypted",
         ));
     }
-    if now < chrono::DateTime::<chrono::Utc>::from(manifest.voting_opens_at.system_time())
-        || now >= chrono::DateTime::<chrono::Utc>::from(manifest.voting_closes_at.system_time())
+    if now < manifest.voting_opens_at.system_time()
+        || now >= manifest.voting_closes_at.system_time()
     {
         return Err(PcsError::NotOpen);
     }
@@ -822,7 +822,7 @@ pub async fn vote_encrypted(
     manifest_value: &Value,
     ceremony: &Value,
     ballot_value: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value> {
     let (params, voting_key) = voting_params(community, published)?;
     let manifest: register::Manifest = serde_json::from_value(manifest_value.clone())
@@ -856,8 +856,8 @@ pub async fn vote_encrypted(
         return Err(PcsError::ManifestMismatch);
     }
     rules::check_ballot(&manifest, &digest, &ballot).map_err(rule)?;
-    if now < chrono::DateTime::<chrono::Utc>::from(manifest.voting_opens_at.system_time())
-        || now >= chrono::DateTime::<chrono::Utc>::from(manifest.voting_closes_at.system_time())
+    if now < manifest.voting_opens_at.system_time()
+        || now >= manifest.voting_closes_at.system_time()
     {
         return Err(PcsError::NotOpen);
     }
@@ -896,7 +896,7 @@ pub async fn vote_encrypted(
         th,
         election.trustee_context(),
         &proven,
-        now >= chrono::DateTime::<chrono::Utc>::from(manifest.voting_opens_at.system_time()),
+        now >= manifest.voting_opens_at.system_time(),
     )
     .map_err(PcsError::ElectionKeyInvalid)?;
     let ek = c
@@ -927,7 +927,7 @@ async fn sign_as_one_time_key(
     rec: &VoterRecord,
     type_uri: &str,
     cast: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value> {
     let mut seed = Zeroizing::new([0u8; 32]);
     vti_voting::rand::RngCore::fill_bytes(&mut vti_voting::rand::rngs::OsRng, &mut *seed);
@@ -948,8 +948,8 @@ async fn sign_as_one_time_key(
         "type": type_uri,
         "issuer": did,
         "recipient": rec.ballot_box,
-        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "expiresAt": rec.voting_closes.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": crate::clock::rfc3339_secs(now),
+        "expiresAt": crate::clock::rfc3339_secs(rec.voting_closes),
         "payload": { "community": rec.community, "electionId": rec.election_id, "cast": cast },
     });
     let mut typed: TrustTask<Value> =
@@ -1120,7 +1120,7 @@ pub async fn receipts(
 ///
 /// Deleting needs no seed, so the storage thread runs this. Nothing is audited: a row naming the
 /// election would be the pairing VTI-VOT-100 forbids.
-pub async fn sweep(ks: &vti_common::store::KeyspaceHandle, now: DateTime<Utc>) -> Result<usize> {
+pub async fn sweep(ks: &vti_common::store::KeyspaceHandle, now: SystemTime) -> Result<usize> {
     let _guard = write_lock().await;
     let mut removed = 0;
     for (key, value) in ks.prefix_iter_raw("voter:").await? {

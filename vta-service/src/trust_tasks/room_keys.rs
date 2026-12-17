@@ -211,7 +211,7 @@ pub(super) async fn handle_present_v0_3(
         &auth.did,
         &req.room_id,
         &action,
-        requested_until,
+        requested_until.map(std::time::SystemTime::from),
     )
     .await
     {
@@ -231,7 +231,7 @@ pub(super) async fn handle_present_v0_3(
         "success",
         Some(TRANSPORT_TRUST_TASK),
         None,
-        Some(&minted.audit_detail_for(requested_until, grant_id)),
+        Some(&minted.audit_detail_for(requested_until.map(std::time::SystemTime::from), grant_id)),
     )
     .await
     {

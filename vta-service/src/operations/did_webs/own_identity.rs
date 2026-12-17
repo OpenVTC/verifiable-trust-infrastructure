@@ -108,15 +108,15 @@ pub async fn create_own_identity(
         .into());
     }
 
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     crate::webvh_store::store_server(
         deps.webvh_ks,
         &vta_sdk::webvh::WebvhServerRecord {
             id: spec.server_id.clone(),
             did: spec.server_did.clone(),
             label: Some("this VTA's did:webs host".into()),
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         },
     )
     .await?;

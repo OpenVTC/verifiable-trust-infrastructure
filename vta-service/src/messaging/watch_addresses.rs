@@ -85,7 +85,7 @@ async fn reconcile(
     retry: &mut HashMap<String, (Instant, u32)>,
 ) -> Result<(), vti_common::error::AppError> {
     let watches = &state.room_key_watches;
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let held: Vec<WatchRecord> = watches
         .all()
         .await?

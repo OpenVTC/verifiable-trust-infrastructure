@@ -269,8 +269,8 @@ pub(in crate::trust_tasks) async fn handle_agenda_add(
         session_id: session.clone(),
         session: session_now,
         seat,
-        added_at: now,
-        read_at: now,
+        added_at: std::time::SystemTime::from(now),
+        read_at: std::time::SystemTime::from(now),
         fired_for: None,
         fired: Vec::new(),
     };

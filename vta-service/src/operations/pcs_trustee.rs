@@ -30,10 +30,10 @@ use std::collections::BTreeSet;
 
 use vti_voting::{ceremony::Ceremony, steps};
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256, Sha512};
+use std::time::SystemTime;
 use vti_specs::voting::election::register::v0_4 as register;
 use vti_voting::{
     election::{Election, ElectionId},
@@ -101,14 +101,16 @@ pub struct TrusteeRecord {
     pub trustees: u32,
     pub manifest_digest: String,
     pub ballot_box: String,
-    pub voting_closes: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub voting_closes: SystemTime,
     pub path: String,
     pub seed_id: u32,
     /// The published transport key, as the wire carries it.
     pub transport_key: Value,
     pub dealt: bool,
     pub key_held: bool,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     /// A digest of the transport keys the first dealing was sealed to: no later dealing goes to
     /// any others (deal/0.2 item 5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,8 +191,8 @@ async fn document(
     task: &str,
     mut payload: Value,
 ) -> Result<Value> {
-    let now = Utc::now();
-    let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = crate::clock::now();
+    let stamp = |t: SystemTime| crate::clock::rfc3339_secs(t);
     payload["community"] = json!(r.community);
     payload["electionId"] = json!(r.election_id);
     let mut doc = json!({
@@ -199,7 +201,7 @@ async fn document(
         "issuer": r.trustee,
         "recipient": r.ballot_box,
         "issuedAt": stamp(now),
-        "expiresAt": stamp(now + chrono::Duration::hours(1)),
+        "expiresAt": stamp(now + std::time::Duration::from_secs(3600)),
         "payload": payload,
     });
     signer.sign(&mut doc).await?;
@@ -235,15 +237,15 @@ pub async fn sign_read(
         }
     };
     let signer = signer(state, auth, trustee).await?;
-    let now = Utc::now();
-    let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = crate::clock::now();
+    let stamp = |t: SystemTime| crate::clock::rfc3339_secs(t);
     let mut doc = json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
         "issuer": trustee,
         "recipient": ballot_box,
         "issuedAt": stamp(now),
-        "expiresAt": stamp(now + chrono::Duration::hours(1)),
+        "expiresAt": stamp(now + std::time::Duration::from_secs(3600)),
         "payload": { "community": community, "electionId": election_id },
     });
     signer.sign(&mut doc).await?;
@@ -345,15 +347,13 @@ pub async fn enrol(
                 trustees: n,
                 manifest_digest: digest_text,
                 ballot_box: manifest.ballot_box.as_str().to_string(),
-                voting_closes: chrono::DateTime::<chrono::Utc>::from(
-                    manifest.voting_closes_at.system_time(),
-                ),
+                voting_closes: manifest.voting_closes_at.system_time(),
                 path,
                 seed_id,
                 transport_key: Value::Null,
                 dealt: false,
                 key_held: false,
-                created_at: Utc::now(),
+                created_at: crate::clock::now(),
                 dealt_to: None,
                 decrypted: None,
             };
@@ -383,7 +383,7 @@ async fn ceremony_from(
     rec: &TrusteeRecord,
     manifest: &register::Manifest,
     requests: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Ceremony> {
     let requests = requests
         .as_array()
@@ -411,7 +411,7 @@ async fn ceremony_from(
         threshold(rec)?,
         election_ctx(rec)?,
         &proven,
-        now >= chrono::DateTime::<chrono::Utc>::from(manifest.voting_opens_at.system_time()),
+        now >= manifest.voting_opens_at.system_time(),
     )
     .map_err(PcsError::CeremonyInvalid)
 }
@@ -466,7 +466,7 @@ pub async fn deal_task(
     trustee: &str,
     manifest_value: &Value,
     ceremony: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value> {
     let signer = signer(state, auth, trustee).await?;
     let election_id = manifest_value["electionId"].as_str().unwrap_or_default();
@@ -529,7 +529,7 @@ pub async fn keys(
     trustee: &str,
     manifest_value: &Value,
     ceremony: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value> {
     let signer = signer(state, auth, trustee).await?;
     let election_id = manifest_value["electionId"].as_str().unwrap_or_default();
@@ -643,7 +643,7 @@ pub async fn justify(
     manifest_value: &Value,
     ceremony: &Value,
     recipient: u32,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value> {
     let signer = signer(state, auth, trustee).await?;
     let election_id = manifest_value["electionId"].as_str().unwrap_or_default();
@@ -688,7 +688,7 @@ async fn authorized(
     rec: &TrusteeRecord,
     authorization: &Value,
     targets: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String> {
     let bad = |why: &str| PcsError::AuthorizationInvalid(why.to_string());
     if authorization["type"].as_str() != Some(task_uri("authorize").as_str())
@@ -709,9 +709,9 @@ async fn authorized(
     {
         return Err(bad("another election's"));
     }
-    let closed_at: DateTime<Utc> = p["closedAt"]
+    let closed_at: SystemTime = p["closedAt"]
         .as_str()
-        .and_then(|t| t.parse().ok())
+        .and_then(crate::clock::parse)
         .ok_or_else(|| bad("closedAt"))?;
     if closed_at > now {
         return Err(bad("voting has not closed"));
@@ -738,7 +738,7 @@ pub async fn decrypt(
     trustee: &str,
     targets: &Value,
     authorization: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value> {
     let signer = signer(state, auth, trustee).await?;
     let key = trustee_key(context_id, community, election_id, trustee);

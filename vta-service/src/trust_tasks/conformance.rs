@@ -4776,7 +4776,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     invitee: PEV_INVITEE.into(),
                     revision: 2,
                     state: crate::operations::invited_events::InvitedState::InForce,
-                    received_at: chrono::Utc::now(),
+                    received_at: std::time::SystemTime::from(chrono::Utc::now()),
                     opened: true,
                     registration: Some("going".into()),
                 }.to_wire()] })
@@ -4864,7 +4864,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     request_id: ft_sample().request_id,
                     invited: PEV_INVITEE.into(),
                     status: "open",
-                    received_at: chrono::Utc::now(),
+                    received_at: std::time::SystemTime::from(chrono::Utc::now()),
                     answered_by: "agent".into(),
                 }.to_wire()] })
             ),
@@ -11726,8 +11726,8 @@ fn did_summaries() -> Vec<Value> {
         signing_key_id: None,
         key_agreement_key_id: None,
         also_known_as: Vec::new(),
-        created_at: at,
-        updated_at: at,
+        created_at: std::time::SystemTime::from(at),
+        updated_at: std::time::SystemTime::from(at),
         method_details: None,
     };
     let mut webvh = base("did:webvh:QmScid:example.com:personal", "webvh");
@@ -12450,16 +12450,16 @@ fn pev_event(status: &str) -> Value {
                  "when": pev_when(), "placeSummary": "Leeds",
                  "registration": { "mode": "open", "capacity": 6 }, "roster": "visible",
                  "access": { "notes": "Ring the top bell." }, "suggestedReminderMinutes": [1440] }),
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     );
     e.event_id = PEV_EVENT.into();
     e.status = status.into();
     if status != "draft" {
-        e.published_at = Some(chrono::Utc::now());
+        e.published_at = Some(std::time::SystemTime::from(chrono::Utc::now()));
     }
     if status == "cancelled" {
         e.sequence = 1;
-        e.cancelled_at = Some(chrono::Utc::now());
+        e.cancelled_at = Some(std::time::SystemTime::from(chrono::Utc::now()));
         e.cancel_reason = Some("Snowed in.".into());
     }
     e.to_wire(true)
@@ -12472,7 +12472,7 @@ fn pev_invitation() -> Value {
     let mut i = crate::operations::hosted_invitations::new_invitation(
         &serde_json::from_value(pev_record()).expect("a hosted event"),
         PEV_INVITEE,
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     );
     i.invitation_id = "inv_Gr4ceDinner000001".into();
     i.to_wire()
@@ -12483,7 +12483,7 @@ fn pev_record() -> Value {
         &json!({ "contextId": "friends", "host": PEV_HOST, "title": "Friday dinner",
                  "when": pev_when(), "registration": { "mode": "open", "capacity": 6 },
                  "roster": "visible" }),
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     );
     e.event_id = PEV_EVENT.into();
     e.status = "published".into();
@@ -12507,8 +12507,8 @@ fn pev_registration() -> Value {
         roster: "visible".into(),
         event_sequence: 1,
         note: None,
-        created_at: now,
-        updated_at: now,
+        created_at: std::time::SystemTime::from(now),
+        updated_at: std::time::SystemTime::from(now),
     }
     .to_wire(None)
 }
@@ -12533,7 +12533,10 @@ fn ft_create_payload() -> Value {
 /// A request with answers given, by the module's own projections.
 fn ft_sample() -> crate::operations::findtime::FindTime {
     use crate::operations::findtime as ft;
-    let mut r = ft::new_request(&ft_create_payload(), chrono::Utc::now());
+    let mut r = ft::new_request(
+        &ft_create_payload(),
+        std::time::SystemTime::from(chrono::Utc::now()),
+    );
     let ans = |a: &[(&str, &str)]| {
         Some(
             a.iter()
@@ -12547,7 +12550,7 @@ fn ft_sample() -> crate::operations::findtime::FindTime {
         ans(&[("sat-am", "yes"), ("sun-pm", "no")]),
         "agent",
         None,
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     )
     .unwrap();
     ft::take_answer(
@@ -12556,7 +12559,7 @@ fn ft_sample() -> crate::operations::findtime::FindTime {
         ans(&[("sat-am", "ifNeedBe")]),
         "invitee",
         Some("Alan".into()),
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     )
     .unwrap();
     r
@@ -12565,7 +12568,11 @@ fn ft_sample() -> crate::operations::findtime::FindTime {
 /// [`ft_sample`], closed on a chosen time with its draft named.
 fn ft_closed() -> crate::operations::findtime::FindTime {
     let mut r = ft_sample();
-    crate::operations::findtime::close(&mut r, Some("sat-am"), chrono::Utc::now());
+    crate::operations::findtime::close(
+        &mut r,
+        Some("sat-am"),
+        std::time::SystemTime::from(chrono::Utc::now()),
+    );
     r.event_id = Some(PEV_EVENT.into());
     r
 }
@@ -12577,7 +12584,7 @@ fn ft_setting() -> crate::operations::findtime::Setting {
         enabled: true,
         also_count: vec!["work".into()],
         updated_by: "did:key:z6MkPrincipalClient".into(),
-        updated_at: chrono::Utc::now(),
+        updated_at: std::time::SystemTime::from(chrono::Utc::now()),
     }
 }
 

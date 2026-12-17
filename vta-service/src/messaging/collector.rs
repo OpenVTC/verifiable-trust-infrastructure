@@ -162,7 +162,7 @@ async fn reconcile(
     shutdown: &CancellationToken,
     retry: &mut HashMap<String, (Instant, u32)>,
 ) -> Result<(), vti_common::error::AppError> {
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let plan = engine::current_plan(state, now).await?;
     let candidates: Vec<Candidate> = plan.iter().map(|(c, _)| c.clone()).collect();
     if let Err(e) = engine::sweep(state, &candidates, now).await {
@@ -185,7 +185,9 @@ async fn reconcile(
         let stale = match desired.get(&held) {
             None => true,
             Some(c) => {
-                let current = c.session_fingerprint(&state.keys_ks, now.timestamp()).await;
+                let current = c
+                    .session_fingerprint(&state.keys_ks, crate::clock::unix_secs(now))
+                    .await;
                 state.collection.session_fingerprint(&held).as_deref() != Some(current.as_str())
             }
         };
@@ -250,9 +252,8 @@ async fn may_open(state: &AppState, cand: &Candidate) -> Result<bool, vti_common
     {
         return Ok(false);
     }
-    let skew =
-        chrono::Duration::seconds(state.config.read().await.collection.clock_skew_secs as i64);
-    let now = chrono::Utc::now();
+    let skew = std::time::Duration::from_secs(state.config.read().await.collection.clock_skew_secs);
+    let now = crate::clock::now();
     if engine::get_claim(&state.collection_ks, &cand.context_id, &cand.log_did)
         .await?
         .is_some_and(|c| c.keeps_vta_off(now, skew))
@@ -273,7 +274,7 @@ async fn open_session(state: &AppState, cand: &Candidate) -> Result<Arc<PersonaS
     // leaves the session stale at the next pass, never current with the
     // wrong keys (VTI-KEY-122).
     let fingerprint = cand
-        .session_fingerprint(&state.keys_ks, chrono::Utc::now().timestamp())
+        .session_fingerprint(&state.keys_ks, crate::clock::now_secs())
         .await;
     let (secrets, signing_id) = engine::collection_secrets(state, cand)
         .await
@@ -648,7 +649,7 @@ pub(crate) async fn watch_key_force(
     atm: Option<Arc<ATM>>,
 ) {
     loop {
-        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now_ms = crate::clock::unix_millis(crate::clock::now());
         let boundary = cand
             .next_key_boundary(&state.keys_ks, now_ms.div_euclid(1000))
             .await;
@@ -659,7 +660,7 @@ pub(crate) async fn watch_key_force(
             _ = cancel.cancelled() => return,
             _ = tokio::time::sleep(wait) => {}
         }
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::clock::now_secs();
         if session_out_of_force(&state.keys_ks, &cand, &fingerprint, now).await {
             cancel.cancel();
             warn!(
@@ -725,7 +726,7 @@ async fn watch_for_conflict(
         let record = ConflictRecord {
             context_id: cand.context_id.clone(),
             log_did: cand.log_did.clone(),
-            since: chrono::Utc::now(),
+            since: crate::clock::now(),
             closures: CONFLICT_BOUND as u32,
         };
         if let Err(e) = engine::record_conflict(&state.collection_ks, &record).await {

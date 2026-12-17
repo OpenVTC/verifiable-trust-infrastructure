@@ -51,8 +51,8 @@
 //! code (CONVENTIONS §12), every refusal alerted — and a stored preview
 //! `did.keys.preview`.
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::plan::{
     DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanSubject, new_preview_id, request_digest,
@@ -210,7 +210,7 @@ pub async fn upgrade_identity(
     stores: DidStores<'_>,
     auth: &AuthClaims,
     type_uri: &str,
-    issued_at: Option<DateTime<Utc>>,
+    issued_at: Option<SystemTime>,
     raw: &Value,
 ) -> Result<KeyRoleUpgrade, KeyRoleUpgradeError> {
     let did = raw.get("did").and_then(Value::as_str).unwrap_or_default();
@@ -288,7 +288,7 @@ pub async fn upgrade_identity(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PreviousKeys {
     Retire,
-    Revoke(DateTime<Utc>),
+    Revoke(SystemTime),
     Keep,
 }
 
@@ -322,7 +322,7 @@ fn read_request<'a>(
     raw: &'a Value,
     type_uri: &'a str,
     did: &'a str,
-    issued_at: Option<DateTime<Utc>>,
+    issued_at: Option<SystemTime>,
 ) -> Result<Request<'a>, KeyRoleUpgradeError> {
     let s = |k: &str| raw.get(k).and_then(Value::as_str);
     let to_level = raw
@@ -333,9 +333,8 @@ fn read_request<'a>(
     let compromised = match s("compromisedSince") {
         None => None,
         Some(t) => Some(
-            DateTime::parse_from_rfc3339(t)
-                .map_err(|e| AppError::Validation(format!("compromisedSince: {e}")))?
-                .with_timezone(&Utc),
+            affinidi_time::parse_rfc3339(t)
+                .map_err(|e| AppError::Validation(format!("compromisedSince: {e}")))?,
         ),
     };
     let previous = match (s("previousKeys"), compromised) {
@@ -343,14 +342,14 @@ fn read_request<'a>(
         (Some("keep"), None) => PreviousKeys::Keep,
         (Some("revoke"), Some(at)) => {
             // VTI-KEY-121: never later than the request.
-            let now = issued_at.unwrap_or_else(Utc::now);
+            let now = issued_at.unwrap_or_else(crate::clock::now);
             if at > now {
                 return Err(refused(
                     COMPROMISE_TIME_IN_FUTURE,
                     format!(
                         "compromisedSince {} is later than the request ({})",
-                        at.to_rfc3339_opts(SecondsFormat::Secs, true),
-                        now.to_rfc3339_opts(SecondsFormat::Secs, true)
+                        crate::clock::rfc3339_secs(at),
+                        crate::clock::rfc3339_secs(now)
                     ),
                 ));
             }
@@ -444,7 +443,7 @@ async fn upgrade(
     stores: DidStores<'_>,
     auth: &AuthClaims,
     type_uri: &str,
-    issued_at: Option<DateTime<Utc>>,
+    issued_at: Option<SystemTime>,
     did: &str,
     raw: &Value,
 ) -> Result<KeyRoleUpgrade, KeyRoleUpgradeError> {
@@ -577,9 +576,7 @@ async fn upgrade(
 }
 
 fn rfc3339(secs: i64) -> String {
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
+    crate::clock::unix_rfc3339_secs(secs)
 }
 
 fn digest(request: &Request<'_>) -> Result<String, KeyRoleUpgradeError> {
@@ -997,7 +994,7 @@ async fn preview(
                         p.key_type,
                         &p.public_key_multibase,
                     )?,
-                    compromised_since: std::time::SystemTime::from(at),
+                    compromised_since: at,
                 })
             })
             .collect::<Result<_, vta_key_roles::RenderError>>()?,
@@ -1011,7 +1008,7 @@ async fn preview(
     )?;
     let commitment = commitment_of(&successor.public_key_multibase)?;
 
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let preview_id = new_preview_id();
     let expires_at = now.saturating_add(DEFAULT_PLAN_TTL_SECS);
     let protection = derived_protection(deps.config);

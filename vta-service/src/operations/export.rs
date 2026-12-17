@@ -630,7 +630,6 @@ mod tests {
     async fn seed_context_with_keys(env: &TestEnv, context_id: &str) -> String {
         use crate::keys::paths::allocate_path;
         use crate::keys::{KeyRecord, store_key};
-        use chrono::Utc;
         use vta_sdk::keys::{KeyOrigin, KeyStatus, KeyType};
 
         // Seed the external store so derived keys can be minted + read back.
@@ -668,7 +667,7 @@ mod tests {
             let path = allocate_path(&env.keys_ks, base_path)
                 .await
                 .expect("allocate path");
-            let now = Utc::now();
+            let now = crate::clock::now();
             let record = KeyRecord {
                 owner: None,
                 owner_handle: None,
@@ -683,8 +682,8 @@ mod tests {
                 seed_id: None,
                 origin: KeyOrigin::Derived,
                 purpose: None,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
             };
             env.keys_ks
                 .insert(store_key(kid), &record)

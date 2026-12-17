@@ -98,7 +98,7 @@ pub(super) async fn create_internal_key(
     let public = vta_keys::internal::generate(internal_ks, &key_id, key_type.clone()).await?;
     let public_key = encode_public_multibase(&key_type, &public);
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let record = KeyRecord {
         owner: None,
         owner_handle: params.owner_handle.clone(),
@@ -116,8 +116,8 @@ pub(super) async fn create_internal_key(
         seed_id: None,
         origin: keys::KeyOrigin::Internal,
         purpose: Some(vta_sdk::keys::KeyPurpose::FreeStanding),
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     // Conditional, as the derived path's write is: a plain insert let a
     // concurrent create of the same id overwrite this record (VTI-B083). The
@@ -154,7 +154,7 @@ pub(super) async fn create_internal_key(
         status: KeyStatus::Active,
         label,
         origin: keys::KeyOrigin::Internal,
-        created_at: std::time::SystemTime::from(now),
+        created_at: now,
     })
 }
 
@@ -272,7 +272,7 @@ pub async fn create_key(
         .public_key_at(keys_ks, active_id, &derivation_path, &params.key_type)
         .await?;
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let name = params.key_id.unwrap_or_else(|| derivation_path.clone());
     let (key_id, taken) = claim_slot(keys_ks, params.owner_handle.as_deref(), &name).await?;
     let taken_refusal = || {
@@ -299,8 +299,8 @@ pub async fn create_key(
         seed_id: Some(active_id),
         origin: keys::KeyOrigin::Derived,
         purpose: Some(vta_sdk::keys::KeyPurpose::FreeStanding),
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
 
     if !keys_ks
@@ -337,7 +337,7 @@ pub async fn create_key(
         status: KeyStatus::Active,
         label: params.label,
         origin: keys::KeyOrigin::Derived,
-        created_at: std::time::SystemTime::from(now),
+        created_at: now,
     })
 }
 
@@ -470,11 +470,15 @@ pub async fn import_key(
         return Err(e);
     }
 
-    let now = Utc::now();
-    let name = params
-        .label
-        .clone()
-        .unwrap_or_else(|| format!("imported-{}-{}", key_type_str, now.format("%Y%m%d%H%M%S")));
+    let now = crate::clock::now();
+    let name = params.label.clone().unwrap_or_else(|| {
+        // `%Y%m%d%H%M%S`: the digits of the whole-second RFC 3339 form.
+        let stamp: String = crate::clock::rfc3339_secs(now)
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        format!("imported-{key_type_str}-{stamp}")
+    });
 
     // A caller-supplied label becomes the key_id, so it must pass the
     // same identifier validation as create_key's key_id (the generated
@@ -518,8 +522,8 @@ pub async fn import_key(
         exportable: None,
         origin: KeyOrigin::Imported,
         purpose: Some(vta_sdk::keys::KeyPurpose::FreeStanding),
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     if !keys_ks
         .insert_if_absent(keys::store_key(&key_id), &record)
@@ -600,7 +604,7 @@ pub async fn import_key(
         status: KeyStatus::Active,
         label: params.label,
         origin: KeyOrigin::Imported,
-        created_at: std::time::SystemTime::from(now),
+        created_at: now,
     })
 }
 
@@ -701,7 +705,7 @@ async fn revoke_moved_import(keys_ks: &KeyspaceHandle, imported: &KeyRecord) {
             };
             let mut next = current.clone();
             next.status = KeyStatus::Revoked;
-            next.updated_at = std::time::SystemTime::from(Utc::now());
+            next.updated_at = crate::clock::now();
             if crate::operations::key_custody::rewrite_record_as_read(keys_ks, as_read, &next)
                 .await
                 .is_ok()
@@ -1101,7 +1105,7 @@ pub async fn rename_key_typed(
     };
     let new_store_key = keys::store_key(&new_storage_id);
     record.key_id = new_storage_id.clone();
-    record.updated_at = std::time::SystemTime::from(Utc::now());
+    record.updated_at = crate::clock::now();
 
     match keys_ks
         .move_if_unchanged(old_store_key, as_read, new_store_key, &record)
@@ -1197,7 +1201,7 @@ pub async fn revoke_key(
     let as_read = crate::operations::key_custody::record_as_read(keys_ks, &record).await?;
 
     record.status = KeyStatus::Revoked;
-    record.updated_at = std::time::SystemTime::from(Utc::now());
+    record.updated_at = crate::clock::now();
 
     // The revocation first, conditional on the record as read; then the
     // secret. The other order left, when the write lost its race, an `active`

@@ -280,7 +280,7 @@ fn build_request_document(type_uri: &str, issuer: &str, recipient: &str, payload
         "type": type_uri,
         "issuer": issuer,
         "recipient": recipient,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     })
 }

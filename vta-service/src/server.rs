@@ -1922,7 +1922,7 @@ pub async fn run_with(
             // has no policy yet. Idempotent; never clobbers an operator upload.
             crate::policy::install_default_policy(
                 &app_state.policy_ks,
-                &chrono::Utc::now().to_rfc3339(),
+                &vta_sdk::tt_time::now_rfc3339_offset(),
             )
             .await?;
 
@@ -1945,7 +1945,7 @@ pub async fn run_with(
                     &app_state.policy_ks,
                     &cfg.policy.approvals,
                     &cfg.policy.approver_sets,
-                    &chrono::Utc::now().to_rfc3339(),
+                    &vta_sdk::tt_time::now_rfc3339_offset(),
                 )
                 .await?;
             }
@@ -1958,7 +1958,7 @@ pub async fn run_with(
             // online way to fix the rules.
             match vta_policy::approvals::migrate_retired_task_types(
                 &app_state.policy_ks,
-                &chrono::Utc::now().to_rfc3339(),
+                &vta_sdk::tt_time::now_rfc3339_offset(),
             )
             .await
             {
@@ -2632,7 +2632,7 @@ fn run_storage_thread(
                         // is the steady-state size.
                         match vti_trust_task_server::accepted_store::sweep_expired(
                             &accepted_ids_ks,
-                            std::time::SystemTime::from(chrono::Utc::now()),
+                            crate::clock::now(),
                         )
                         .await
                         {
@@ -2672,7 +2672,7 @@ fn run_storage_thread(
                         // query writes one.
                         match crate::operations::credential_exchange::pending::sweep(
                             &vault_ks,
-                            chrono::Utc::now(),
+                            crate::clock::now(),
                         )
                         .await
                         {
@@ -2732,7 +2732,7 @@ fn run_storage_thread(
                         // session documents name both relationship DIDs.
                         match crate::operations::witness::sweep_expired(
                             &witness_sessions_ks,
-                            chrono::Utc::now(),
+                            crate::clock::now(),
                         )
                         .await
                         {
@@ -2748,7 +2748,7 @@ fn run_storage_thread(
                             &dids_plans_ks,
                             &keys_ks,
                             &audit_sink,
-                            chrono::Utc::now().timestamp(),
+                            crate::clock::now_secs(),
                         )
                         .await
                         {
@@ -2783,7 +2783,7 @@ fn run_storage_thread(
                         match crate::operations::notifications::sweep_lapsed(
                             &notifications_ks,
                             notifications_retain_days,
-                            chrono::Utc::now(),
+                            crate::clock::now(),
                         )
                         .await
                         {
@@ -2797,7 +2797,7 @@ fn run_storage_thread(
                         // when nobody asks again.
                         match crate::operations::room_groups::sweep_retained_admissions(
                             &room_groups_ks,
-                            u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0),
+                            u64::try_from(crate::clock::now_secs()).unwrap_or(0),
                         )
                         .await
                         {
@@ -2810,7 +2810,7 @@ fn run_storage_thread(
                         // (`voting/_shared/0.1` CONVENTIONS §5 item 3).
                         match crate::operations::pcs_voter::sweep(
                             &pcs_engine_ks,
-                            chrono::Utc::now(),
+                            crate::clock::now(),
                         )
                         .await
                         {
@@ -5600,8 +5600,8 @@ mod tests {
                     parent: None,
                     base_path: "m/26'/2'/0'".into(),
                     index: 0,
-                    created_at: std::time::SystemTime::from(chrono::Utc::now()),
-                    updated_at: std::time::SystemTime::from(chrono::Utc::now()),
+                    created_at: crate::clock::now(),
+                    updated_at: crate::clock::now(),
                     context_policy: None,
                 },
             )
