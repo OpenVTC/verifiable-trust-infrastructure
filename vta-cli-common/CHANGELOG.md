@@ -2,6 +2,9 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.86.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.85.0...vta-cli-common-v0.86.0) — 2026-12-17
+
+
 ## [0.85.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-cli-common-v0.84.0...vta-cli-common-v0.85.0) — 2026-12-16
 
 

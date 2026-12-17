@@ -2,6 +2,110 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.106.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.105.0...vta-service-v0.106.0) — 2026-12-17
+
+
+### Added
+
+- **vta-sdk**: Verify Trust Task proof sets, all or nothing (trust-tasks-rs 0.47, messaging-sdk 0.57) ([#3377](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3377))
+
+* chore(deps): trust-tasks-rs 0.47 / trust-tasks-proof 0.49 and did-common 0.6.6
+
+  TrustTask.proof is now a ProofOrSet (framework SPEC §4.7.4). Signers wrap
+  their one proof with .into(); the messaging/account/update document is
+  built as JSON, since its payload type is the messaging SDK's and is
+  generated for that SDK's own trust-tasks-rs.
+
+  affinidi-did-common 0.6.6 brings posture::crypto_posture, which the
+  proof-set verifier reads.
+
+
+
+### Changed
+
+- **vta-service**: Move trust_tasks and tests off chrono ([#3379](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3379))
+
+The Trust Task handlers in vta-service/src/trust_tasks and the
+  vta-service integration tests now keep time as std SystemTime and
+  Duration, through crate::clock, affinidi-time and vta_sdk::tt_time.
+  They write the forms they wrote with chrono: RFC 3339 with Z and auto
+  fraction, whole-second Z, +00:00 offset, and chrono's Display and
+  Debug forms (kept for cursor bindings and audit detail strings).
+  Arithmetic saturates and never panics on remote input or clock skew.
+  Freshness, expiry, approval, consent and step-up windows compare the
+  same instants as before and still fail closed; an earlier-than case
+  is handled explicitly instead of through a negative duration.
+
+  With operations, messaging and test_support on SystemTime ([#3374](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3374)),
+  the call-site conversions between the two are gone; no chrono type is
+  named in trust_tasks or tests.
+
+- **vta-service**: Replace chrono with SystemTime outside trust_tasks ([#3374](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3374))
+
+Every instant in vta-service's operations, messaging, routes, server, setup,
+  restore, hosting-account, webvh and CLI modules is now a std
+  `SystemTime` (durations `std::time::Duration`), through a crate-local
+  `clock` module (saturating arithmetic, never a panic on skew or remote
+  input; chrono's text forms) and `affinidi_time` / `vta_sdk::tt_time`.
+  Stored, wire, signed and hashed forms are unchanged: every serde field uses
+  `affinidi_time::serde_rfc3339{,_option}` (`Z`, 0/3/6/9 fraction digits, as
+  chrono's serde wrote), and every `to_rfc3339()` site keeps `+00:00`.
+
+  Breaking (public API): pub fields and function arguments of the changed
+  modules are `SystemTime` instead of `DateTime<Utc>`;
+  `PRESENTATION_LIFETIME`, `MAX_DRAIN_TTL`, `RECEIPT_RETENTION` and
+  `LAST_SEEN_WRITE_INTERVAL` are `std::time::Duration`;
+  `RegistryError::DrainDeadlineInPast` and `RaceDetected::UpdatedAtChanged`
+  carry `SystemTime`; `calendar::parse_duration` returns
+  `Option<std::time::Duration>`.
+
+  Calendar time zones: `operations::calendar_tz` is the one adapter left on
+  chrono / chrono-tz (zone rules need a bundled tz database; no approved
+  replacement yet). `time` 0.3 is added for civil dates and fixed layouts.
+  Local-time display in the offline CLIs (`keys_cli`, `webvh_cli`,
+  `acl_cli`, `main`) still uses `chrono::Local`.
+
+  Stored-form fixture tests (old chrono JSON with 0, 3, 6 and 9 fraction
+  digits reads and re-serialises byte for byte):
+  - chrono_forms_tests: hosting_account_records_keep_their_form,
+    witness_session_records_keep_their_form (SessionRecord, AcceptedStub),
+    erased_markers_keep_their_form (hcp), pcs_records_keep_their_form
+    (TrusteeRecord, VoterRecord, VetterRecord, ApplicationRecord,
+    MemberRecord), held_notifications_keep_their_form,
+    collection_records_keep_their_form (ClaimRecord, ConflictRecord,
+    ContextSetting, BackfillRecord), drain_entries_keep_their_form,
+    webvh_key_handles_keep_their_form, mediator_reports_keep_their_form
+  - credential_exchange: pending_presentations_keep_their_chrono_form
+  - pcs_member: form_holds_keep_their_chrono_form (FormHold, MemberState)
+  - notifications: list_cursors_keep_their_chrono_form
+  - room_groups::personal: personal_labels_keep_their_chrono_form
+  - calendar, calendar_connectors, hosted_events, findtime, poll_answering,
+    invited_events, hosted_invitations, agenda: *_chrono_form_round_trips,
+    wire_stamps_keep_their_form, a_feed_line_keeps_its_form,
+    provider::written_times_keep_their_exact_form,
+    provider::ical_instants_are_read_as_before
+  - clock: writes_as_chrono_did, reads_seconds_as_chrono_did,
+    arithmetic_saturates_and_never_goes_negative
+
+  Operator-visible text: instants in errors keep chrono's Display form
+  (`2026-12-13 05:00:00.500 UTC`), pinned by
+  errors_show_instants_as_chrono_did and
+  a_moved_updated_at_reads_as_chrono_showed_it. Changed:
+  - a malformed `created` (keys/sign-document) or `--since/--until`
+    (`vta services report`) now reports affinidi-time's parse error
+    (`not an RFC 3339 ...`) in place of chrono's;
+  - an out-of-range drain TTL reports `drain TTL out of range: <duration>`;
+  - acl/0.3 renders an epoch past year 9999 as 9999-12-31T23:59:59Z rather
+    than leaving `expiresAt` out (fail closed: never reads as no expiry).
+  Behaviour: ICS dates outside years -9999..=9999 are refused, a `:60` leap
+  second reads as :59.999999999, and oversized remote ICS/token numbers no
+  longer panic.
+
+  trust_tasks/ and tests: only call-site conversions
+  (`SystemTime::from` / `DateTime::<Utc>::from`) where this change broke them.
+
+
+
 ## [0.105.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.104.0...vta-service-v0.105.0) — 2026-12-16
 
 

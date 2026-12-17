@@ -2,6 +2,81 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.113.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.112.0...vta-sdk-v0.113.0) — 2026-12-17
+
+
+### Added
+
+- **vta-sdk**: Verify Trust Task proof sets, all or nothing (trust-tasks-rs 0.47, messaging-sdk 0.57) ([#3377](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3377))
+
+* chore(deps): trust-tasks-rs 0.47 / trust-tasks-proof 0.49 and did-common 0.6.6
+
+  TrustTask.proof is now a ProofOrSet (framework SPEC §4.7.4). Signers wrap
+  their one proof with .into(); the messaging/account/update document is
+  built as JSON, since its payload type is the messaging SDK's and is
+  generated for that SDK's own trust-tasks-rs.
+
+  affinidi-did-common 0.6.6 brings posture::crypto_posture, which the
+  proof-set verifier reads.
+
+
+
+### Changed
+
+- **vtc-service**: Move trust_tasks, rooms, git_ns, vetting, registry, join, credentials and ceremony off chrono ([#3373](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3373))
+
+* refactor(vtc-service): move trust_tasks, rooms, git_ns, vetting, registry, join, credentials and ceremony off chrono
+
+  Replace chrono with std SystemTime/Duration, affinidi-time and the
+  vti-rooms clock helpers (incl. Day) in these modules, their unit tests
+  and the tests/it files that exercise them. Stored, wire and signed forms
+  are unchanged: SystemTime fields use affinidi_time::serde_rfc3339(_option)
+  (RFC 3339, Z, 0/3/6/9 fraction digits), dates use Day (YYYY-MM-DD), and
+  offset forms chrono wrote with to_rfc3339() keep +00:00 through the new
+  vta_sdk::tt_time::stamp_offset. EnrolmentRecord.labels gets a small serde
+  module so its (label, instant) pairs keep their string form. Windows,
+  backoffs and expiries use saturating clock arithmetic; earlier-than cases
+  are handled explicitly, and a negative GCS expires_in is treated as
+  already expired rather than wrapping.
+
+  Trust-task handlers for community events, bookings, badges, boards,
+  elections, directory, groups, notifications, resources, members,
+  signing keys, wallet sessions, oid4vp and events stay on chrono because
+  they work on types in modules owned by the parallel change; calls into
+  those modules convert at the call site only.
+
+  Fixture tests (old chrono-written JSON round-trips byte-identically):
+  - git_ns::model::tests::stored_git_ns_records_written_by_chrono_round_trip
+  - git_ns::bridge::tests::stored_job_and_mirror_records_written_by_chrono_round_trip
+  - git_ns::role_map::tests::a_stored_report_written_by_chrono_round_trips
+  - git_ns::pr_gate::chrono_fixtures::an_unenforced_notice_written_by_chrono_round_trips
+  - registry::model::tests::stored_records_written_by_chrono_round_trip
+  - registry::health::chrono_fixtures::a_stored_health_snapshot_written_by_chrono_round_trips
+  - join::chrono_fixtures::a_stored_join_request_written_by_chrono_round_trips
+  - join::storage::chrono_fixtures::stored_join_records_written_by_chrono_round_trip
+  - credentials::invitation_registry::chrono_fixtures::a_stored_invitation_written_by_chrono_round_trips
+  - credentials::invitation_verify::chrono_fixtures::a_consumed_invitation_written_by_chrono_round_trips
+  - credentials::present_challenge::chrono_fixtures::a_stored_challenge_written_by_chrono_round_trips
+  - credentials::lifecycle::chrono_fixtures::lifecycle_records_written_by_chrono_round_trip
+  - vetting::pcs::chrono_fixtures::stored_pcs_records_written_by_chrono_round_trip
+  - vetting::pcs_challenge::chrono_fixtures::a_stored_challenge_written_by_chrono_round_trips
+  - vetting::pcs_event::chrono_fixtures::a_stored_event_request_written_by_chrono_round_trips
+  - vetting::pcs_issue::chrono_fixtures::stored_enrolment_records_written_by_chrono_round_trip
+  - vetting::revocation::chrono_fixtures::a_stored_revocation_notice_written_by_chrono_round_trips
+  - tt_dates::tests::a_full_date_reads_and_writes_back_unchanged
+  - vta_sdk::tt_time writes_the_forms_chrono_wrote (stamp_offset)
+
+  Text changes:
+  - Error and log messages that printed a chrono DateTime with Display
+    (credentials lifecycle, ingress, invitation_verify, present_challenge,
+    pcs_issue, git_ns bridge, rooms storage_auth) now use display_utc,
+    which drops fractional seconds.
+  - RFC 3339 parse error details come from affinidi-time, and remote
+    timestamps are parsed strictly as RFC 3339.
+  - vetting pcs tick lengths refuse negative components.
+
+
+
 ## [0.112.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-sdk-v0.111.0...vta-sdk-v0.112.0) — 2026-12-16
 
 
