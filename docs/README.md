@@ -493,6 +493,10 @@ Others:
 - **[Trigger links](05-design-notes/trigger-link-design.md)** —
   why a trigger link is an `https` URL with its parameters in the fragment,
   not a DIDComm out-of-band or VCALM interaction URL.
+- **[OIDC provider (proposal)](05-design-notes/oidc-provider.md)** —
+  a proposed optional sidecar that lets an existing web app offer wallet
+  sign-in (`auth/oob`) by configuration alone, as an ordinary OpenID Connect
+  provider; with its step-by-step [plan](05-design-notes/oidc-provider-plan.md).
 
 ### Part VI — Host services
 
