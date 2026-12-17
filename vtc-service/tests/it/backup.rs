@@ -9,6 +9,8 @@
 //! configured secret backend (deterministic + keyring-free in CI).
 
 use std::path::PathBuf;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use vtc_service::backup::{export_backup, import_backup};
 use vtc_service::keys::seed_store::{PlaintextSecretStore, SecretStore};
@@ -184,7 +186,6 @@ async fn preview_does_not_mutate() {
 /// recovery (`vtc admin discard-interrupted-import`) clears it.
 #[tokio::test]
 async fn a_set_sentinel_blocks_boot_regardless_of_age() {
-    use chrono::{Duration as ChronoDuration, Utc};
     use vtc_service::backup::{import_in_progress, stamp_import_in_progress_for_test};
 
     let v = TestVtc::builder().vtc_did(VTC_DID).build().await;
@@ -193,7 +194,7 @@ async fn a_set_sentinel_blocks_boot_regardless_of_age() {
     assert!(!import_in_progress(&v.state.config_ks).await.unwrap());
 
     // A crash *just now* blocks boot.
-    stamp_import_in_progress_for_test(&v.state.config_ks, Utc::now())
+    stamp_import_in_progress_for_test(&v.state.config_ks, SystemTime::now())
         .await
         .unwrap();
     assert!(
@@ -204,7 +205,7 @@ async fn a_set_sentinel_blocks_boot_regardless_of_age() {
     // A crash from a week ago blocks boot exactly the same way — there is
     // no TTL that quietly lets the daemon serve a half-restored keyspace
     // set just because nobody has looked at it in a while.
-    stamp_import_in_progress_for_test(&v.state.config_ks, Utc::now() - ChronoDuration::days(7))
+    stamp_import_in_progress_for_test(&v.state.config_ks, SystemTime::now() - clock::days(7))
         .await
         .unwrap();
     assert!(
@@ -241,7 +242,7 @@ async fn discard_interrupted_import_resets_and_clears_the_sentinel_so_a_new_impo
         .insert_raw(b"acl:half-written".to_vec(), b"partial".to_vec())
         .await
         .unwrap();
-    vtc_service::backup::stamp_import_in_progress_for_test(&v.state.config_ks, chrono::Utc::now())
+    vtc_service::backup::stamp_import_in_progress_for_test(&v.state.config_ks, SystemTime::now())
         .await
         .unwrap();
     assert!(import_in_progress(&v.state.config_ks).await.unwrap());

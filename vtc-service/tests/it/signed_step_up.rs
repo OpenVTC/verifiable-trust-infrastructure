@@ -18,8 +18,10 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tower::ServiceExt;
 use uuid::Uuid;
+use vtc_service::clock;
 use vti_passkey::build_webauthn;
 use vti_passkey::store::{PasskeyUser, store_credential_mapping, store_passkey_user};
 use vti_passkey::webauthn::{PublicKeyCredential, RequestChallengeResponse};
@@ -975,9 +977,8 @@ async fn a_signing_key_is_enrolled_by_the_identitys_bound_gesture() {
     assert_eq!(enrolled["scope"], "console");
     assert_eq!(enrolled["active"], true);
     // Always an expiry, and never more than 30 days out (item 6).
-    let expires: chrono::DateTime<chrono::Utc> =
-        serde_json::from_value(enrolled["expiresAt"].clone()).unwrap();
-    assert!(expires <= chrono::Utc::now() + chrono::Duration::days(30));
+    let expires = affinidi_time::parse_rfc3339(enrolled["expiresAt"].as_str().unwrap()).unwrap();
+    assert!(expires <= SystemTime::now() + clock::days(30));
 
     // The key now signs as the admin, and lists the admin's keys.
     let (status, listed) = post(&fix, &signed(&key, ACL_LIST, json!({})).await).await;
@@ -997,7 +998,7 @@ async fn a_requested_lifetime_is_capped() {
     let admin = admin_with_passkey(&mut fix).await;
     let key = Party::new();
     let mut body = enrolment(&key, &admin.did, "Laptop");
-    body["expiresAt"] = json!((chrono::Utc::now() + chrono::Duration::days(365)).to_rfc3339());
+    body["expiresAt"] = json!(clock::rfc3339_offset(SystemTime::now() + clock::days(365)));
     let doc = signed(&key, ENROLL, body).await;
     let (_, refusal) = post(&fix, &doc).await;
     let request = step_up_request(&refusal);
@@ -1007,12 +1008,9 @@ async fn a_requested_lifetime_is_capped() {
     approve_unsigned(&fix, &request, &cred).await;
     let (status, reply) = post(&fix, &doc).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
-    let expires: chrono::DateTime<chrono::Utc> =
-        serde_json::from_value(reply["signingKey"]["expiresAt"].clone()).unwrap();
-    assert!(
-        expires <= chrono::Utc::now() + chrono::Duration::days(30),
-        "{reply}"
-    );
+    let expires =
+        affinidi_time::parse_rfc3339(reply["signingKey"]["expiresAt"].as_str().unwrap()).unwrap();
+    assert!(expires <= SystemTime::now() + clock::days(30), "{reply}");
 }
 
 /// The first answer is the same whoever the identity is (item 5, *not an
@@ -1313,7 +1311,7 @@ async fn at_the_cap_an_enrolment_can_replace_a_listed_key() {
     let replaced = get_delegation(ks, &old).await.unwrap().unwrap();
     assert!(replaced.revoked_at.is_some(), "the replaced key is revoked");
     assert_eq!(
-        active_count(ks, &admin.did, chrono::Utc::now())
+        active_count(ks, &admin.did, SystemTime::now())
             .await
             .unwrap(),
         MAX_ACTIVE_PER_IDENTITY

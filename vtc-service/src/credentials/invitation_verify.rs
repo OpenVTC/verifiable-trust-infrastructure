@@ -26,9 +26,9 @@
 use std::sync::Arc;
 
 use affinidi_vc::{SubjectValue, VerifiableCredential};
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 use tracing::warn;
 use vti_common::auth::PurposeVmResolver;
 
@@ -70,7 +70,7 @@ pub struct VerifiedInvitation {
     /// `credentialSubject.scopes` array. Empty otherwise.
     pub scopes: Vec<String>,
     /// The VIC's `validUntil`, surfaced for the policy / audit.
-    pub valid_until: DateTime<Utc>,
+    pub valid_until: SystemTime,
 }
 
 impl VerifiedInvitation {
@@ -98,7 +98,8 @@ pub struct ConsumedInvitation {
     /// The applicant that redeemed the invitation.
     pub applicant: String,
     /// When it was consumed.
-    pub consumed_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub consumed_at: SystemTime,
     /// The join request that consumed it (audit trail).
     pub via_join_request_id: String,
 }
@@ -236,7 +237,7 @@ pub async fn verify_presented_invitation(
         state.registry_client.as_deref(),
         &resolver,
         &fetcher,
-        Utc::now(),
+        vti_rooms::clock::now(),
         linkage_authorized,
     )
     .await?;
@@ -348,7 +349,7 @@ async fn verify_invitation_inner(
     registry: Option<&dyn TrustRegistryClient>,
     resolver: &dyn PurposeVmResolver,
     fetcher: &dyn StatusListFetcher,
-    now: DateTime<Utc>,
+    now: SystemTime,
     // True when the presenter is not the VIC subject but a verified subject
     // linkage proof authorized them (the dual-control / fresh-DID path, #1b).
     linkage_authorized: bool,
@@ -387,12 +388,16 @@ async fn verify_invitation_inner(
         let valid_from = parse_required_time(Some(vf), "validFrom")?;
         if valid_from > now {
             return Err(forbidden(format!(
-                "invitation validFrom {valid_from} is in the future"
+                "invitation validFrom {} is in the future",
+                vta_sdk::tt_time::display_utc(valid_from)
             )));
         }
     }
     if valid_until <= now {
-        return Err(forbidden(format!("invitation expired at {valid_until}")));
+        return Err(forbidden(format!(
+            "invitation expired at {}",
+            vta_sdk::tt_time::display_utc(valid_until)
+        )));
     }
 
     // 3. Issuer Data-Integrity proof: the verificationMethod must sit under the
@@ -537,10 +542,9 @@ fn extract_scopes(vic: &VerifiableCredential) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn parse_required_time(raw: Option<&str>, field: &str) -> Result<DateTime<Utc>, AppError> {
+fn parse_required_time(raw: Option<&str>, field: &str) -> Result<SystemTime, AppError> {
     let raw = raw.ok_or_else(|| forbidden(format!("invitation has no {field}")))?;
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
+    affinidi_time::parse_rfc3339(raw)
         .map_err(|e| forbidden(format!("invitation {field} `{raw}`: {e}")))
 }
 
@@ -558,8 +562,8 @@ mod tests {
     use crate::credentials::vmc::CredentialStatusRef;
     use crate::recognition::{RecognitionError, StatusListFetcher};
     use async_trait::async_trait;
-    use chrono::Duration;
     use ed25519_dalek::SigningKey;
+    use std::time::Duration;
 
     const APPLICANT_SEED: [u8; 32] = [0x11; 32];
     const ISSUER_SEED: [u8; 32] = [0x22; 32];
@@ -689,7 +693,7 @@ mod tests {
     async fn self_issued_vic_verifies_and_is_trusted() {
         let issuer = signer(&ISSUER_SEED);
         let applicant = did_key(&APPLICANT_SEED);
-        let vic = issue_vic(&issuer, &applicant, None, Duration::days(7)).await;
+        let vic = issue_vic(&issuer, &applicant, None, Duration::from_secs(604800)).await;
 
         let v = verify_invitation_inner(
             &vic,
@@ -698,7 +702,7 @@ mod tests {
             None,
             &resolver(),
             &StubFetcher { revoked: false },
-            Utc::now(),
+            vti_rooms::clock::now(),
             false,
         )
         .await
@@ -718,7 +722,7 @@ mod tests {
         // policy (has_valid_invitation) will refuse it.
         let issuer = signer(&ISSUER_SEED);
         let applicant = did_key(&APPLICANT_SEED);
-        let vic = issue_vic(&issuer, &applicant, None, Duration::days(7)).await;
+        let vic = issue_vic(&issuer, &applicant, None, Duration::from_secs(604800)).await;
 
         let v = verify_invitation_inner(
             &vic,
@@ -727,7 +731,7 @@ mod tests {
             None,                        // no registry → untrusted
             &resolver(),
             &StubFetcher { revoked: false },
-            Utc::now(),
+            vti_rooms::clock::now(),
             false,
         )
         .await
@@ -747,7 +751,7 @@ mod tests {
 
         let issuer = signer(&ISSUER_SEED);
         let applicant = did_key(&APPLICANT_SEED);
-        let vic = issue_vic(&issuer, &applicant, None, Duration::days(7)).await;
+        let vic = issue_vic(&issuer, &applicant, None, Duration::from_secs(604800)).await;
 
         let registry = MockRegistryClient::new();
         registry.set_recognised(issuer.issuer_did()).await;
@@ -760,7 +764,7 @@ mod tests {
             Some(registry),              // …but the registry recognises the issuer
             &resolver(),
             &StubFetcher { revoked: false },
-            Utc::now(),
+            vti_rooms::clock::now(),
             false,
         )
         .await
@@ -774,7 +778,13 @@ mod tests {
     #[tokio::test]
     async fn rejects_wrong_subject_binding() {
         let issuer = signer(&ISSUER_SEED);
-        let vic = issue_vic(&issuer, &did_key(&APPLICANT_SEED), None, Duration::days(7)).await;
+        let vic = issue_vic(
+            &issuer,
+            &did_key(&APPLICANT_SEED),
+            None,
+            Duration::from_secs(604800),
+        )
+        .await;
         // A different applicant presents a VIC minted for someone else.
         let err = verify_invitation_inner(
             &vic,
@@ -783,7 +793,7 @@ mod tests {
             None,
             &resolver(),
             &StubFetcher { revoked: false },
-            Utc::now(),
+            vti_rooms::clock::now(),
             false,
         )
         .await
@@ -795,7 +805,7 @@ mod tests {
     async fn rejects_expired_vic() {
         let issuer = signer(&ISSUER_SEED);
         let applicant = did_key(&APPLICANT_SEED);
-        let vic = issue_vic(&issuer, &applicant, None, Duration::days(7)).await;
+        let vic = issue_vic(&issuer, &applicant, None, Duration::from_secs(604800)).await;
         // Evaluate "now" 8 days in the future → expired.
         let err = verify_invitation_inner(
             &vic,
@@ -804,7 +814,10 @@ mod tests {
             None,
             &resolver(),
             &StubFetcher { revoked: false },
-            Utc::now() + Duration::days(8),
+            vti_rooms::clock::add(
+                vti_rooms::clock::now(),
+                std::time::Duration::from_secs(691200),
+            ),
             false,
         )
         .await
@@ -816,7 +829,7 @@ mod tests {
     async fn rejects_tampered_signature() {
         let issuer = signer(&ISSUER_SEED);
         let applicant = did_key(&APPLICANT_SEED);
-        let mut vic = issue_vic(&issuer, &applicant, None, Duration::days(7)).await;
+        let mut vic = issue_vic(&issuer, &applicant, None, Duration::from_secs(604800)).await;
         // Tamper with a signed field after signing → proof must fail.
         vic["credentialSubject"]["id"] = serde_json::json!(applicant); // keep subject
         vic["validUntil"] = serde_json::json!("2099-01-01T00:00:00Z"); // covered by proof
@@ -827,7 +840,7 @@ mod tests {
             None,
             &resolver(),
             &StubFetcher { revoked: false },
-            Utc::now(),
+            vti_rooms::clock::now(),
             false,
         )
         .await
@@ -840,7 +853,13 @@ mod tests {
         let issuer = signer(&ISSUER_SEED);
         let applicant = did_key(&APPLICANT_SEED);
         let status = CredentialStatusRef::revocation("https://vtc.example/status/revocation", 7);
-        let vic = issue_vic(&issuer, &applicant, Some(&status), Duration::days(7)).await;
+        let vic = issue_vic(
+            &issuer,
+            &applicant,
+            Some(&status),
+            Duration::from_secs(604800),
+        )
+        .await;
         let err = verify_invitation_inner(
             &vic,
             &applicant,
@@ -848,7 +867,7 @@ mod tests {
             None,
             &resolver(),
             &StubFetcher { revoked: true },
-            Utc::now(),
+            vti_rooms::clock::now(),
             false,
         )
         .await
@@ -861,7 +880,13 @@ mod tests {
         let issuer = signer(&ISSUER_SEED);
         let applicant = did_key(&APPLICANT_SEED);
         let status = CredentialStatusRef::revocation("https://vtc.example/status/revocation", 7);
-        let vic = issue_vic(&issuer, &applicant, Some(&status), Duration::days(7)).await;
+        let vic = issue_vic(
+            &issuer,
+            &applicant,
+            Some(&status),
+            Duration::from_secs(604800),
+        )
+        .await;
         let err = verify_invitation_inner(
             &vic,
             &applicant,
@@ -869,7 +894,7 @@ mod tests {
             None,
             &resolver(),
             &ErrFetcher,
-            Utc::now(),
+            vti_rooms::clock::now(),
             false,
         )
         .await
@@ -938,5 +963,23 @@ mod tests {
         .await
         .expect_err("missing subjectLinkage must fail");
         assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+    }
+}
+
+#[cfg(test)]
+mod chrono_fixtures {
+    use super::*;
+
+    /// Reads `json` as chrono wrote it and writes it back: it must come out unchanged.
+    fn round_trips<T: serde::Serialize + serde::de::DeserializeOwned>(json: &str) {
+        let parsed: T = serde_json::from_str(json).expect(json);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn a_consumed_invitation_written_by_chrono_round_trips() {
+        round_trips::<ConsumedInvitation>(
+            r#"{"applicant":"did:key:zApplicant","consumed_at":"2026-03-04T05:06:07.000001Z","via_join_request_id":"6f1c2b9e-1d2a-4c55-9a7e-3a1f0e5b7c11"}"#,
+        );
     }
 }

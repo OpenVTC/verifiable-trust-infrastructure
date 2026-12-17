@@ -277,7 +277,7 @@ async fn govern_creation(
         })?;
 
     let verified = room_policy::VerifiedRoomCreation::assemble(room_policy::RoomCreationFacts {
-        now: chrono::Utc::now(),
+        now: vti_rooms::clock::now(),
         actor: room_policy::Actor {
             did: authorized.owner_did().to_string(),
             role,

@@ -17,8 +17,8 @@
 //! ([`crate::member_push`]), best-effort: the action list is the record, and
 //! a delivery problem neither blocks parking nor delays the landing.
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tracing::{info, warn};
 use vti_common::capability_client::build_document;
 use vti_specs::vtc::members::authority_reduction_pending_notice::v0_1 as notice;
@@ -102,8 +102,8 @@ pub async fn send(
     type_uri: &str,
     payload: &Value,
     decided_by: &str,
-    requested_at: DateTime<Utc>,
-    lands_at: DateTime<Utc>,
+    requested_at: SystemTime,
+    lands_at: SystemTime,
 ) {
     if let Err(e) = try_send(
         state,
@@ -134,8 +134,8 @@ async fn try_send(
     type_uri: &str,
     payload: &Value,
     decided_by: &str,
-    requested_at: DateTime<Utc>,
-    lands_at: DateTime<Utc>,
+    requested_at: SystemTime,
+    lands_at: SystemTime,
 ) -> Result<(), AppError> {
     let body = notice_payload(
         action_id,
@@ -167,16 +167,13 @@ async fn try_send(
 
     // Deliverable until the reduction lands, and a little past it: after the
     // landing the reduced notice is what is true.
-    let window = lands_at
-        .signed_duration_since(Utc::now())
-        .to_std()
-        .unwrap_or_default()
+    let window = vti_rooms::clock::since(lands_at, vti_rooms::clock::now())
         .max(std::time::Duration::from_secs(3600))
         .saturating_add(std::time::Duration::from_secs(3600));
     vti_common::trust_task_push::state_delivery_expiry(
         &mut doc_value,
         window,
-        std::time::SystemTime::from(chrono::Utc::now()),
+        vti_rooms::clock::now(),
     )?;
     signer.sign_operational_doc(&mut doc_value).await?;
     crate::member_push::push_trust_task(state, &prior.did, doc_value, window).await?;
@@ -221,8 +218,8 @@ pub(crate) fn notice_payload(
     type_uri: &str,
     payload: &Value,
     decided_by: &str,
-    requested_at: DateTime<Utc>,
-    lands_at: DateTime<Utc>,
+    requested_at: SystemTime,
+    lands_at: SystemTime,
 ) -> Result<Value, AppError> {
     use trust_tasks_rs::validate::ValidatedPayload as _;
     let (code, resulting) = pending_outcome(type_uri, payload, prior);
@@ -232,8 +229,8 @@ pub(crate) fn notice_payload(
         "code": code,
         "previousRole": prior.role.to_string(),
         "decidedBy": decided_by,
-        "requestedAt": requested_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "landsAt": lands_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "requestedAt": vti_rooms::clock::rfc3339_secs(requested_at),
+        "landsAt": vti_rooms::clock::rfc3339_secs(lands_at),
     });
     // Absent exactly when revoked.
     if let Some(r) = resulting {
@@ -275,8 +272,8 @@ mod tests {
         }
     }
 
-    fn at(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn at(s: &str) -> SystemTime {
+        vti_rooms::clock::parse_rfc3339(s).unwrap()
     }
 
     const SPEC: &str = "https://trusttasks.org/spec";

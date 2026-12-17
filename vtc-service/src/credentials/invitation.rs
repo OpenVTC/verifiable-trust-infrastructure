@@ -9,8 +9,8 @@
 //! builds — so a build failure never permanently burns a slot.
 
 use affinidi_status_list::StatusPurpose;
-use chrono::Duration;
 use serde_json::Value;
+use std::time::Duration;
 use uuid::Uuid;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -23,7 +23,7 @@ use super::vmc::CredentialStatusRef;
 
 /// Default validity for an invitation — short-lived, since an invite is a
 /// one-shot onboarding artifact.
-pub const DEFAULT_INVITATION_VALIDITY: Duration = Duration::days(7);
+pub const DEFAULT_INVITATION_VALIDITY: Duration = Duration::from_secs(604800);
 
 /// Issue a revocable Invitation credential to `subject_did` (a non-member).
 ///
@@ -141,7 +141,7 @@ mod tests {
             &ks,
             &schemas_ks,
             "did:key:zInvitee",
-            Duration::days(7),
+            Duration::from_secs(604800),
             None,
         )
         .await
@@ -189,7 +189,7 @@ mod tests {
             &ks,
             &schemas_ks,
             "did:key:zInvitee",
-            Duration::days(7),
+            Duration::from_secs(604800),
             None,
         )
         .await
@@ -218,7 +218,7 @@ mod tests {
                 })),
                 kind: SchemaKind::Issues,
                 description: None,
-                created_at: chrono::Utc::now(),
+                created_at: std::time::SystemTime::now(),
                 created_by_did: "did:key:zAdmin".into(),
             },
         )
@@ -236,7 +236,7 @@ mod tests {
             &ks,
             &schemas_ks,
             "did:key:zInvitee",
-            Duration::days(7),
+            Duration::from_secs(604800),
             None,
         )
         .await

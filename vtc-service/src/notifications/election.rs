@@ -25,9 +25,10 @@
 //! every document issued (VTI-NTF-005); a withdrawal is sent whatever the party's standing, and
 //! keeps the voting period of the revision it replaces (VTI-NTF-025).
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use crate::clock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_sdk::notifications::{ELECTION_OPEN_WITH, KIND_ELECTION};
 use vta_sdk::trust_tasks::TASK_NOTIFICATIONS_NOTIFY_0_1;
 
@@ -70,7 +71,7 @@ pub async fn get(state: &AppState, election_id: &str) -> Result<Option<PartyNoti
 /// voting period — and nothing else of the election.
 #[must_use]
 pub fn payload(community: &str, rec: &ElectionRecord, notice: &PartyNotice) -> Value {
-    let at = |t: DateTime<Utc>| t.to_rfc3339_opts(SecondsFormat::Secs, true);
+    let at = |t: SystemTime| clock::secs(t);
     json!({
         "notification": {
             "notificationId": notice.notification_id,
@@ -97,7 +98,7 @@ pub fn payload(community: &str, rec: &ElectionRecord, notice: &PartyNotice) -> V
 pub async fn settle(
     state: &AppState,
     rec: &ElectionRecord,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     if !rec.is_member_party_election() || now >= rec.voting_closes {
         return Ok(());
@@ -189,7 +190,7 @@ mod tests {
     /// election (VTI-NTF-003).
     #[test]
     fn vti_ntf_060_the_payload_carries_only_the_reference() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let mut rec = crate::elections::store::test_record(now);
         rec.manifest["title"] = json!("Board 2027");
         let notice = PartyNotice {
@@ -216,7 +217,7 @@ mod tests {
     /// VTI-NTF-025: a withdrawal states the same period as the revision it replaces.
     #[test]
     fn vti_ntf_025_a_withdrawal_keeps_the_period_it_replaces() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let rec = crate::elections::store::test_record(now);
         let mut notice = PartyNotice {
             election_id: rec.election_id.clone(),
@@ -254,7 +255,7 @@ mod tests {
             .build()
             .await;
         let state = &tv.state;
-        let now = Utc::now();
+        let now = SystemTime::now();
         let mut rec = crate::elections::store::test_record(now);
         rec.manifest = json!({ "roll": { "rule": "credential", "memberOf": party } });
         rec.roll_party = Some(crate::elections::store::RollParty::MemberParty);
@@ -271,7 +272,8 @@ mod tests {
             .await
             .unwrap();
         let m: crate::members::Member =
-            serde_json::from_value(json!({ "did": party, "joinedAt": now.to_rfc3339() })).unwrap();
+            serde_json::from_value(json!({ "did": party, "joinedAt": clock::rfc3339_offset(now) }))
+                .unwrap();
         crate::members::storage::store_member(&state.members_ks, &m)
             .await
             .unwrap();

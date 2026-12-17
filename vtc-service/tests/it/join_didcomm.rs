@@ -31,6 +31,7 @@
 //! assertion. [`init_tracing`] installs the subscriber so they don't.
 
 use std::time::Duration;
+use std::time::SystemTime;
 
 /// Install a `RUST_LOG`-driven subscriber once per test binary.
 ///
@@ -180,7 +181,7 @@ async fn seed_join_ceremony(mock: &MockVtcTransport) -> String {
             description: Some("Join evidence".into()),
             vetting: None,
             hidden_vetting: None,
-            created_at: chrono::Utc::now(),
+            created_at: SystemTime::now(),
             created_by_did: ADMIN_DID.into(),
         },
     )

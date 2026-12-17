@@ -222,6 +222,7 @@ pub(crate) mod test_fixtures;
 mod vetting_tasks;
 use config_tasks::refuse_hop_by_hop_backup;
 use join_tasks::{caller_is_identified, discovery_refusal};
+use std::time::{Duration, SystemTime};
 
 // The integration tests' soft WebAuthn authenticator, for the spine tests that
 // drive a real passkey ceremony.
@@ -377,8 +378,10 @@ async fn rate_limited_outcome(
     state: &AppState,
     limited: &crate::routing::rate_limit::RateLimited,
 ) -> TrustTaskOutcome {
-    let retry_after = chrono::Utc::now()
-        + chrono::Duration::seconds(i64::try_from(limited.retry_after_secs()).unwrap_or(i64::MAX));
+    let retry_after = vti_rooms::clock::add(
+        vti_rooms::clock::now(),
+        Duration::from_secs(limited.retry_after_secs()),
+    );
     let payload: trust_tasks_rs::ErrorPayload = RejectReason::Unavailable {
         retry_after: Some(vta_sdk::tt_time::stamp(retry_after)),
     }
@@ -732,12 +735,8 @@ pub(super) fn freshness_policy() -> trust_tasks_rs::FreshnessPolicy {
 /// (VTI-OPS-028), so this is up to thirty days and never the ten-minute window
 /// alone: a record dropped while its document is still acceptable lets a
 /// replay execute twice.
-fn retain_until(
-    doc: &TrustTask<Value>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<chrono::DateTime<chrono::Utc>> {
-    vti_trust_task_server::retain_until(&freshness_policy(), doc, std::time::SystemTime::from(now))
-        .map(chrono::DateTime::<chrono::Utc>::from)
+fn retain_until(doc: &TrustTask<Value>, now: SystemTime) -> Option<SystemTime> {
+    vti_trust_task_server::retain_until(&freshness_policy(), doc, now)
 }
 
 /// Attach this community's Data-Integrity proof to a success response.

@@ -17,9 +17,10 @@
 //! - **Accepted presentations** (show/0.6 item 8.6): the `id` of a read whose presentation was
 //!   accepted is forgotten once its acceptance window has passed.
 
+use crate::clock;
 use std::time::Duration;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use tracing::{info, warn};
 use vtc_audit::{AuditEvent, ElectionChangedData};
 
@@ -31,21 +32,21 @@ use crate::server::AppState;
 const PASS_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How often a head is kept while voting is open.
-pub const CHECKPOINT_EVERY: chrono::Duration = chrono::Duration::hours(6);
+pub const CHECKPOINT_EVERY: Duration = clock::hours(6);
 
 /// How often, at most, a head is kept for a board's election while voting is open: a board
 /// shows the ballot count of the latest kept head (VTI-BRD-033), so it is read more often.
-pub const BOARD_CHECKPOINT_EVERY: chrono::Duration = chrono::Duration::minutes(30);
+pub const BOARD_CHECKPOINT_EVERY: Duration = clock::minutes(30);
 
 /// The checkpoints a board's election spreads over its voting period, leaving room under the
 /// 256 an election keeps for the first head and the final one. Past 256 none is kept but the
 /// final, so a fixed 30-minute pace would freeze a board's ballot count after about five days.
-const BOARD_CHECKPOINTS_PER_PERIOD: i32 = 240;
+const BOARD_CHECKPOINTS_PER_PERIOD: u32 = 240;
 
 /// The pace of a board election's checkpoints: every 30 minutes, or slower where its voting
 /// period would otherwise outrun the checkpoints it may keep.
-fn board_checkpoint_every(rec: &store::ElectionRecord) -> chrono::Duration {
-    let spread = (rec.voting_closes - rec.voting_opens) / BOARD_CHECKPOINTS_PER_PERIOD;
+fn board_checkpoint_every(rec: &store::ElectionRecord) -> Duration {
+    let spread = clock::since(rec.voting_closes, rec.voting_opens) / BOARD_CHECKPOINTS_PER_PERIOD;
     spread.max(BOARD_CHECKPOINT_EVERY)
 }
 
@@ -56,7 +57,7 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            if let Err(e) = pass(&state, Utc::now()).await {
+            if let Err(e) = pass(&state, SystemTime::now()).await {
                 warn!(error = %e, "election pass failed; it runs again within the minute");
             }
             tokio::select! {
@@ -72,7 +73,7 @@ pub fn spawn(
 /// # Errors
 /// A store failure reading the elections; a failure on one election is logged and the pass
 /// goes on.
-pub async fn pass(state: &AppState, now: DateTime<Utc>) -> Result<(), AppError> {
+pub async fn pass(state: &AppState, now: SystemTime) -> Result<(), AppError> {
     if let Err(e) = store::prune_presentations(state.elections.ks(), now).await {
         warn!(error = %e, "could not forget expired presentation acceptances this pass");
     }
@@ -112,7 +113,7 @@ pub async fn pass(state: &AppState, now: DateTime<Utc>) -> Result<(), AppError> 
 async fn settle(
     state: &AppState,
     rec: store::ElectionRecord,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     let ks = state.elections.ks();
     // A close or cancellation its board's closing asked for and the ballot box has not yet
@@ -216,14 +217,14 @@ async fn settle(
 /// by its own clock. Never by a head's `issuedAt`: that is the ballot box's clock, and a box
 /// that dated its heads ahead would put every later checkpoint off, leaving it free to show
 /// different boards in between.
-fn checkpoint_due(rec: &store::ElectionRecord, now: DateTime<Utc>) -> bool {
+fn checkpoint_due(rec: &store::ElectionRecord, now: SystemTime) -> bool {
     let every = if crate::boards::is_board_election(&rec.election_id) {
         board_checkpoint_every(rec)
     } else {
         CHECKPOINT_EVERY
     };
     rec.checkpoint_asked_at
-        .is_none_or(|at| now - at >= every || now < at)
+        .is_none_or(|at| clock::since(now, at) >= every || now < at)
 }
 
 async fn discard_pre_credentials(state: &AppState, election_id: &str) -> Result<(), AppError> {
@@ -266,34 +267,37 @@ mod tests {
 
     #[test]
     fn a_checkpoint_is_paced_by_the_communitys_clock_not_the_boxs() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let mut rec = store::test_record(now);
         // A head the box dated a year ahead puts nothing off.
         rec.checkpoints.push(serde_json::json!({
-            "head": { "issuedAt": (now + chrono::Duration::days(365)).to_rfc3339() }
+            "head": { "issuedAt": clock::rfc3339_offset(now + clock::days(365)) }
         }));
         assert!(checkpoint_due(&rec, now));
         rec.checkpoint_asked_at = Some(now);
-        assert!(!checkpoint_due(&rec, now + chrono::Duration::hours(1)));
+        assert!(!checkpoint_due(&rec, now + clock::hours(1)));
         assert!(checkpoint_due(&rec, now + CHECKPOINT_EVERY));
         // Its own clock set back: due again, rather than never.
-        assert!(checkpoint_due(&rec, now - chrono::Duration::hours(1)));
+        assert!(checkpoint_due(&rec, now - clock::hours(1)));
     }
 
     #[test]
     fn vti_brd_033_a_long_boards_ballot_count_keeps_moving_to_the_end() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let mut rec = store::test_record(now);
         rec.election_id = "board.brd_Uc7N2qLm4Rt8Vx1Z00.ida_Pk3Wq9Ls2Dn6Hy4B00".into();
         // A short period is read every 30 minutes.
         rec.voting_opens = now;
-        rec.voting_closes = now + chrono::Duration::days(2);
+        rec.voting_closes = now + clock::days(2);
         assert_eq!(board_checkpoint_every(&rec), BOARD_CHECKPOINT_EVERY);
         // A long one is spread so its checkpoints never run out before it closes.
-        rec.voting_closes = now + chrono::Duration::days(30);
+        rec.voting_closes = now + clock::days(30);
         let every = board_checkpoint_every(&rec);
         assert!(every > BOARD_CHECKPOINT_EVERY);
-        assert!((rec.voting_closes - rec.voting_opens).num_seconds() / every.num_seconds() <= 240);
+        assert!(
+            clock::secs_between(rec.voting_closes, rec.voting_opens) / every.as_secs() as i64
+                <= 240
+        );
         rec.checkpoint_asked_at = Some(now);
         assert!(!checkpoint_due(&rec, now + BOARD_CHECKPOINT_EVERY));
         assert!(checkpoint_due(&rec, now + every));

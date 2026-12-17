@@ -161,7 +161,7 @@ impl Derived {
             assurance_level: self.level.number(),
             export: ExportPolicy::of(role, self.level),
             preview_id: preview_id(&self.did),
-            bound_at: chrono::Utc::now().timestamp(),
+            bound_at: crate::clock::now_secs(),
         }
     }
 }
@@ -180,7 +180,7 @@ fn refusing(did: &str, key_id: &str) -> RoleBinding {
             in_backups: false,
         },
         preview_id: refusing_preview_id(did),
-        bound_at: chrono::Utc::now().timestamp(),
+        bound_at: crate::clock::now_secs(),
     }
 }
 

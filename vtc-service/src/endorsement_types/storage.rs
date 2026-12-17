@@ -96,7 +96,7 @@ pub async fn list_types(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use std::time::SystemTime;
     use vtc_audit::AuditKeyStore;
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
@@ -119,7 +119,7 @@ mod tests {
             type_uri: uri.into(),
             claim_schema: None,
             description: None,
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             created_by_did: "did:key:zAdmin".into(),
         }
     }

@@ -14,8 +14,9 @@
 //! `hostsOnly` or `anonymous` answer is audited by the form alone, with the community as the
 //! actor: never its respondent or tag (VTI-EVT-299).
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde_json::{Map, Value, json};
+use std::time::SystemTime;
 use vtc_audit::EventChangedData;
 use vti_specs::vtc::events::feedback::{
     answer::v0_1 as fb_answer, close::v0_1 as fb_close, create::v0_1 as fb_create,
@@ -196,7 +197,7 @@ async fn standing(
         {
             *form = fresh;
         }
-        fb::ensure_opened(state, form, Utc::now())
+        fb::ensure_opened(state, form, SystemTime::now())
             .await
             .map_err(fail)?;
     }
@@ -233,7 +234,7 @@ async fn wire_for(
     {
         reader.own = Some(fb::answer_by(ks, &form.form_id, r).await.map_err(fail)?);
     }
-    Ok(fb::wire(form, &reader, suite(), Utc::now()))
+    Ok(fb::wire(form, &reader, suite(), SystemTime::now()))
 }
 
 // ─── create ──────────────────────────────────────────────────────────────
@@ -313,10 +314,10 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
              `hostsOnly` or `identified`.",
         );
     }
-    let opens_at = tri!(&doc, fb::end_of(&seen.ev, occurrence.as_ref()));
+    let opens_at: SystemTime = tri!(&doc, fb::end_of(&seen.ev, occurrence.as_ref()));
     let closes_at = match str_of(p, "closesAt") {
-        Some(t) => match t.parse::<DateTime<Utc>>() {
-            Ok(t) if t > opens_at && t <= opens_at + Duration::days(fb::MAX_OPEN_DAYS) => t,
+        Some(t) => match affinidi_time::parse_rfc3339(t) {
+            Ok(t) if t > opens_at && t <= opens_at + clock::days(fb::MAX_OPEN_DAYS) => t,
             _ => {
                 return declared(
                     &doc,
@@ -328,7 +329,7 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
                 );
             }
         },
-        None => opens_at + Duration::days(fb::DEFAULT_OPEN_DAYS),
+        None => opens_at + clock::days(fb::DEFAULT_OPEN_DAYS),
     };
     let form_id = fb::new_form_id();
     // Item 4: an identity of its own (VTI-EVT-295).
@@ -337,7 +338,7 @@ async fn handle_create(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     } else {
         None
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let floor = state.config.read().await.events.floor();
     // Item 5.
     let mut form = Form {
@@ -553,7 +554,7 @@ async fn handle_answer(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         );
     };
     let _guard = ce::WRITE_LOCK.lock().await;
-    let now = Utc::now();
+    let now = SystemTime::now();
     if st.form.state(now) != State::Open {
         return declared(
             &doc,
@@ -602,7 +603,7 @@ async fn handle_answer(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
         json!({
             "formId": held.form_id,
             "answered": true,
-            "answeredAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "answeredAt": clock::secs(now),
         })
     };
     drop(_guard);
@@ -665,7 +666,7 @@ async fn handle_close(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         Some(f) => f,
         None => return not_found(&doc, "feedback form"),
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     if form.state(now) == State::Closed {
         return declared(
             &doc,
@@ -724,7 +725,7 @@ async fn handle_results(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
     if !st.host {
         return denied(&doc, "a form's results are shown to the event's hosts");
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     // Item 2 (VTI-EVT-297).
     if st.form.mode != Mode::Identified && st.form.state(now) != State::Closed {
         return declared(
@@ -754,8 +755,8 @@ fn answers_of(p: &Value) -> Map<String, Value> {
 /// experimental, on the predicate credential system, built only with `vetting-pcs`.
 #[cfg(feature = "vetting-pcs")]
 pub(crate) mod anonymous {
-    use chrono::Utc;
     use serde_json::{Value, json};
+    use std::time::SystemTime;
     use vti_specs::vtc::events::feedback::{
         anonymous::answer::v0_1 as fb_anon_answer, enrol::v0_1 as fb_enrol,
     };
@@ -845,7 +846,7 @@ pub(crate) mod anonymous {
         let Some(ev) = ce::get_event(ks, &form.event_id).await.map_err(fail)? else {
             return Ok(None);
         };
-        fb::ensure_opened(state, &mut form, Utc::now())
+        fb::ensure_opened(state, &mut form, SystemTime::now())
             .await
             .map_err(fail)?;
         Ok(Some((form, ev)))
@@ -885,7 +886,7 @@ pub(crate) mod anonymous {
                 "This form is not anonymous: answer it with vtc/events/feedback/answer.",
             );
         }
-        if form.state(Utc::now()) != State::Open {
+        if form.state(SystemTime::now()) != State::Open {
             return declared(
                 &doc,
                 FB_ENROL_ERR_FORM_NOT_OPEN,
@@ -971,7 +972,7 @@ pub(crate) mod anonymous {
         // Recorded before answering: an answer lost in transit is not a second credential.
         if !tri!(
             &doc,
-            fb::record_issued(ks, &form.form_id, &respondent, Utc::now()).await
+            fb::record_issued(ks, &form.form_id, &respondent, SystemTime::now()).await
         ) {
             return declared(
                 &doc,
@@ -1031,7 +1032,7 @@ pub(crate) mod anonymous {
             );
         }
         let _guard = ce::WRITE_LOCK.lock().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         if form.state(now) != State::Open {
             return declared(
                 &doc,

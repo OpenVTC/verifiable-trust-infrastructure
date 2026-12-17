@@ -58,7 +58,7 @@ fn doc_with(caller: &str, type_uri: &str, payload: Value) -> TrustTask<Value> {
     serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": caller,
         "recipient": "did:web:vta.example",
         "payload": payload,
@@ -94,7 +94,11 @@ fn answer_doc(sk: &SigningKey, payload: Value) -> TrustTask<Value> {
         Base::Base58Btc,
         sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
     doc
 }
 
@@ -547,8 +551,7 @@ async fn revoke_marks_the_replaced_keys_revoked() {
     let sa = Caller::super_admin();
     let did = h.level_one(1).await;
 
-    let future = (chrono::Utc::now() + chrono::Duration::days(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let future = crate::clock::rfc3339_secs(crate::clock::now() + crate::clock::days(1));
     let b = h
         .call(
             &sa,
@@ -733,7 +736,7 @@ async fn an_ineligible_method_is_method_not_eligible() {
     let sa = Caller::super_admin();
     let mb = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
     let did = format!("did:key:{mb}");
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let record = vta_sdk::keys::KeyRecord {
         owner: None,
         owner_handle: None,
@@ -748,8 +751,8 @@ async fn an_ineligible_method_is_method_not_eligible() {
         exportable: None,
         origin: vta_sdk::keys::KeyOrigin::Derived,
         purpose: None,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     h.state
         .keys_ks
@@ -1014,7 +1017,7 @@ async fn claimed_upgrade_plan(h: &H, did: &str) -> String {
     let head = read_head(&h.state.webvh_ks, did).await.unwrap().unwrap();
     let caller = Caller::super_admin().auth.did;
     let plans = crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks);
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
     let plan = plans
         .preview(
             PlanDraft {
@@ -1098,7 +1101,7 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
     // An approved compromise raise, claimed, admitted, marked — and stopped.
     let caller = Caller::super_admin().auth.did;
     let plans = crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks);
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
     let plan = plans
         .preview(
             PlanDraft {
@@ -1163,7 +1166,7 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
     let config = h.state.config.read().await.clone();
     let resolver = h.state.did_resolver.as_ref().unwrap();
     let deps = AppendDeps::from_app_state(&h.state, &config, resolver);
-    let later = || chrono::Utc::now().timestamp() + 86_400;
+    let later = || affinidi_time::unix_seconds(crate::clock::now()) + 86_400;
     let r = reconcile_one(&deps, &preview_id, &later).await.unwrap();
     assert!(matches!(r, Some(Reconciled::SetAside)), "{r:?}");
     let swept = crate::operations::dids::plans::sweep(
@@ -3007,7 +3010,7 @@ mod own_identity {
                 keys_ks: &h.state.keys_ks,
                 audit: &h.state.audit_sink,
             };
-            let later = chrono::Utc::now().timestamp() + 100_000;
+            let later = affinidi_time::unix_seconds(crate::clock::now()) + 100_000;
 
             // No read of the host yet: refused, the marks kept.
             let refused = discard(&stores, &preview_id, "test", "test", later, false).await;

@@ -6,9 +6,9 @@
 //! repository's rights stay keyed by an internal identifier — and so survive a
 //! rename on the forge — while every task still speaks in resources.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 
 /// One of the five git rights (`git-ns/right/grant/0.3`, *The rights model*).
 ///
@@ -334,9 +334,11 @@ pub struct Namespace {
     /// The administrator who asked to bind, who receives the first
     /// `git.ns.admin` when the binding completes.
     pub bound_by: String,
-    pub requested_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub requested_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bound_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub bound_at: Option<SystemTime>,
     /// Digest of the last namespace-level role set sent to the bridge. No
     /// longer written: `git.ns.admin` projects to no forge role, so no
     /// namespace-level set is sent. Kept so stored records still read.
@@ -394,7 +396,8 @@ pub struct NamespaceForgeStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bridge_posted_check: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reported_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub reported_at: Option<SystemTime>,
 }
 
 /// The `ext` key a bridge reports forge status under, in
@@ -537,7 +540,8 @@ impl SyncState {
 pub struct SyncStatus {
     pub state: SyncState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checked_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub checked_at: Option<SystemTime>,
     #[serde(default)]
     pub drift: Vec<Value>,
 }
@@ -573,7 +577,8 @@ pub struct Repo {
     pub state: RepoState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     pub bootstrap: Bootstrap,
     pub sync: SyncStatus,
     /// The bootstrap step that failed on the last create or bootstrap job.
@@ -606,9 +611,11 @@ pub struct RightRow {
     pub subject: String,
     pub right: Right,
     pub granted_by: String,
-    pub granted_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub granted_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub expires_at: Option<SystemTime>,
     /// The granter's free text. Shown only to owners and namespace admins of
     /// the resource (`git-ns/view`), never published, never audited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -654,7 +661,8 @@ pub struct RightRow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SingleAdminMark {
-    pub at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub at: SystemTime,
     /// The Trust Task type URI of the operation that recorded it.
     pub task: String,
 }
@@ -669,32 +677,35 @@ pub struct SingleAdminMark {
 pub struct BreakGlassMark {
     /// Always the row's subject.
     pub by: String,
-    pub at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub at: SystemTime,
     pub justification: String,
     /// When the right takes effect, where the community's policy deferred it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub effective_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ratified_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ratified_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub ratified_at: Option<SystemTime>,
 }
 
 impl RightRow {
     /// The row has passed its `expiresAt`. A lapsed row is swept.
-    pub fn is_lapsed(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_lapsed(&self, now: SystemTime) -> bool {
         self.expires_at.is_some_and(|e| e <= now)
     }
 
     /// The row is still on record: not lapsed. A break-glass row still waiting
     /// for its `effectiveAt` is recorded — revocable and ratifiable — while
     /// conferring nothing.
-    pub fn is_recorded(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_recorded(&self, now: SystemTime) -> bool {
         !self.is_lapsed(now)
     }
 
     /// A break-glass row whose policy-imposed delay has not yet run out.
-    pub fn is_pending(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_pending(&self, now: SystemTime) -> bool {
         self.break_glass
             .as_ref()
             .and_then(|b| b.effective_at)
@@ -702,7 +713,7 @@ impl RightRow {
     }
 
     /// The row confers its right now: recorded, and in effect.
-    pub fn is_live(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_live(&self, now: SystemTime) -> bool {
         self.is_recorded(now) && !self.is_pending(now)
     }
 
@@ -716,7 +727,7 @@ impl RightRow {
     /// Whether the row counts toward the last-owner and last-admin invariants
     /// (fixed rules 3 and 4 of `git-ns/right/grant/0.3`): no `expiresAt`, and
     /// not an unratified break-glass record.
-    pub fn counts_for_invariants(&self, now: DateTime<Utc>) -> bool {
+    pub fn counts_for_invariants(&self, now: SystemTime) -> bool {
         self.is_live(now) && self.expires_at.is_none() && !self.is_unratified_break_glass()
     }
 }
@@ -787,12 +798,15 @@ pub struct LinkAttempt {
     pub namespace_id: String,
     pub job_id: String,
     pub state: LinkState,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<ForgeAccount>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub finished_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub finished_at: Option<SystemTime>,
 }
 
 /// A fresh opaque identifier with a readable prefix (`ns_…`, `repo_…`).
@@ -812,6 +826,29 @@ pub fn new_id(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A record chrono wrote (RFC 3339, `Z`, as many fraction digits as the
+    /// instant had) reads back and writes out byte for byte.
+    fn chrono_fixture_round_trips<T: Serialize + serde::de::DeserializeOwned>(fixture: &str) {
+        let parsed: T = serde_json::from_str(fixture).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), fixture);
+    }
+
+    #[test]
+    fn stored_git_ns_records_written_by_chrono_round_trip() {
+        chrono_fixture_round_trips::<Namespace>(
+            r#"{"id":"ns1","forge":"github.com","owner":"acme","mode":"bridge","state":"bound","boundBy":"did:key:zA","requestedAt":"2026-09-23T12:00:00.123456Z","boundAt":"2026-09-23T12:00:05Z","installationRemoved":false}"#,
+        );
+        chrono_fixture_round_trips::<Repo>(
+            r#"{"id":"r1","namespaceId":"ns1","resource":"github.com/acme/widgets","visibility":"private","state":"active","createdAt":"2026-09-23T12:00:00Z","bootstrap":{"workflow":true,"keyring":true,"variables":false,"requiredCheck":false},"sync":{"state":"inSync","checkedAt":"2026-09-23T12:00:00.250Z","drift":[]},"forgeReport":{}}"#,
+        );
+        chrono_fixture_round_trips::<RightRow>(
+            r#"{"subject":"did:key:zB","right":"git.ns.admin","grantedBy":"did:key:zA","grantedAt":"2026-09-23T12:00:00Z","expiresAt":"2026-10-23T12:00:00.000000001Z","subjectWasMember":true,"granterWasMember":true,"breakGlass":{"by":"did:key:zB","at":"2026-09-23T12:00:00.500Z","justification":"outage","effectiveAt":"2026-09-24T12:00:00Z","ratifiedBy":"did:key:zA","ratifiedAt":"2026-09-25T12:00:00.123Z"},"singleAdmin":{"at":"2026-09-23T12:00:00Z","task":"https://trusttasks.org/x"}}"#,
+        );
+        chrono_fixture_round_trips::<LinkAttempt>(
+            r#"{"id":"l1","member":"did:key:zB","forge":"github.com","namespaceId":"ns1","jobId":"j1","state":"linked","createdAt":"2026-09-23T12:00:00.987654321Z","expiresAt":"2026-09-23T12:10:00Z","finishedAt":"2026-09-23T12:01:00Z"}"#,
+        );
+    }
 
     #[test]
     fn a_resource_names_its_forge() {

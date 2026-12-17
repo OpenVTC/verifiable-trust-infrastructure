@@ -25,7 +25,6 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use trust_tasks_rs::{RejectReason, TrustTask};
@@ -136,7 +135,7 @@ pub(super) async fn handle_receive(
         Err(e) => return app_error_to_reject(&doc, e),
     };
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let provenance = Some("vault/credentials/receive/0.1".to_string());
 
     // Two wire shapes, one per credential family. The format tag decides;
@@ -182,15 +181,8 @@ pub(super) async fn handle_receive(
                 }
             };
 
-            match receive::receive_di_vc(
-                &state.vault_ks,
-                &id,
-                &body,
-                &resolver,
-                provenance,
-                std::time::SystemTime::from(now),
-            )
-            .await
+            match receive::receive_di_vc(&state.vault_ks, &id, &body, &resolver, provenance, now)
+                .await
             {
                 Ok(s) => s,
                 Err(e) => return app_error_to_reject(&doc, e),
@@ -250,7 +242,7 @@ pub(super) async fn handle_receive(
 
             let issuer_pub = match state
                 .mdoc_trust
-                .resolve_issuer_key(&issued.issuer_auth, std::time::SystemTime::from(now))
+                .resolve_issuer_key(&issued.issuer_auth, now)
             {
                 Ok(k) => k,
                 Err(e) => return app_error_to_reject(&doc, e),
@@ -315,7 +307,7 @@ pub(super) async fn handle_receive(
                 &issuer_pub,
                 &device_key.key_id,
                 provenance,
-                std::time::SystemTime::from(now),
+                now,
             )
             .await
             {
@@ -537,7 +529,7 @@ pub(super) async fn handle_present(
         &req.nonce,
         &claims,
         req.purpose.as_deref().map(|p| p.as_str()),
-        Utc::now(),
+        crate::clock::now(),
     )
     .await
     {
@@ -695,7 +687,7 @@ pub(super) async fn handle_archive(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let now = Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     cred_transition(state, auth, doc, "archive", move |cred| cred.archive(&now)).await
 }
 
@@ -714,7 +706,7 @@ pub(super) async fn handle_restore(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let now = Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     cred_transition(state, auth, doc, "restore", move |cred| cred.restore(&now)).await
 }
 
@@ -822,10 +814,13 @@ pub(super) async fn handle_delete(
     ) {
         return cred_not_found(&doc, "delete", &req.id);
     }
-    let now = Utc::now();
+    let now = crate::clock::now();
     let grace_days = state.config.read().await.vault.grace_days;
-    let grace_until = (now + chrono::Duration::days(grace_days as i64)).to_rfc3339();
-    if let Err(e) = cred.soft_delete(&now.to_rfc3339(), &grace_until) {
+    let grace_until = crate::clock::rfc3339_offset(crate::clock::add(
+        now,
+        crate::clock::days(grace_days.into()),
+    ));
+    if let Err(e) = cred.soft_delete(&crate::clock::rfc3339_offset(now), &grace_until) {
         return cred_lifecycle_reject(&doc, "delete", &req.id, e);
     }
     if let Err(e) = storage::put(&state.vault_ks, &cred).await {

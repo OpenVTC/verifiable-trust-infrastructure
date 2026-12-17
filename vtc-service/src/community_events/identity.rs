@@ -7,7 +7,8 @@
 //! list. The VTC never holds its keys. Remote first: an event is stored with an identity only
 //! after the identity and its authority exist (VTI-EVT-141); a failure stores nothing.
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use super::EventIdentity;
@@ -81,7 +82,7 @@ pub async fn mint(state: &AppState) -> Result<EventIdentity, MintFailure> {
 pub async fn revoke(
     state: &AppState,
     id: &mut EventIdentity,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     if id.revoked_at.is_some() {
         return Ok(false);
@@ -99,14 +100,14 @@ pub async fn revoke(
 pub async fn renew_if_due(
     state: &AppState,
     id: &mut EventIdentity,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, String> {
     if id.revoked_at.is_some() {
         return Ok(false);
     }
     let setup = identity::setup(state).await?;
-    let half = Duration::days(i64::from(setup.authority_days) / 2);
-    if id.authority.valid_until - now > half {
+    let half = clock::days(i64::from(setup.authority_days) / 2);
+    if clock::since(id.authority.valid_until, now) > half {
         return Ok(false);
     }
     let (authority, _) = identity::issue_authority_as(

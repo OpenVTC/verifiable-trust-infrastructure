@@ -36,9 +36,10 @@
 //!   issuer. Flips the status-list bit + emits both `CustomEndorsementRevoked`
 //!   and `StatusListFlipped`.
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 use vta_sdk::protocols::members::STATEMENT_CREDENTIAL_TYPE;
@@ -178,7 +179,9 @@ pub struct EndorsementRow {
     pub status_list_index: u32,
     pub claim: JsonValue,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub revoked_at: Option<SystemTime>,
 }
 
 /// A pointer to the issued credential: its identifier and lifetime, not its
@@ -199,9 +202,13 @@ pub struct EndorsementRow {
 pub struct CredentialReference {
     pub credential_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub issued_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub issued_at: Option<SystemTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub expires_at: Option<SystemTime>,
 }
 
 impl From<Endorsement> for EndorsementRow {
@@ -499,8 +506,8 @@ async fn mint_and_record(
     let credential_id = format!("urn:uuid:{id}");
     let validity = body
         .validity_seconds
-        .map(|s| Duration::seconds(i64::try_from(s.get()).unwrap_or(i64::MAX)))
-        .unwrap_or(DEFAULT_STATEMENT_VALIDITY);
+        .map(|s| clock::seconds(i64::try_from(s.get()).unwrap_or(i64::MAX)))
+        .unwrap_or_else(|| DEFAULT_STATEMENT_VALIDITY);
     let credential_value = if community_check {
         crate::credentials::dtg::issue_vetted_statement(
             signer,
@@ -527,7 +534,7 @@ async fn mint_and_record(
     crate::schemas::validate_issued(&state.schemas_ks, &credential_value).await?;
 
     // 7. Persist the Endorsement row.
-    let now = Utc::now();
+    let now = SystemTime::now();
     let valid_until = now + validity;
     let end = Endorsement {
         id,
@@ -840,14 +847,14 @@ pub(crate) async fn revoke_inner(
         endorsement_id: id.to_string(),
         revocation: RevocationDetail {
             credential_id: row.credential_id.clone(),
-            revoked_at: rfc3339(updated.revoked_at.unwrap_or_else(Utc::now)),
+            revoked_at: rfc3339(updated.revoked_at.unwrap_or_else(SystemTime::now)),
         },
         status_list_index: row.status_list_index,
     })
 }
 
-fn rfc3339(t: chrono::DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// `{ endorsement: … }` — the shape `vtc/endorsements/show/0.1` publishes.

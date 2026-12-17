@@ -188,8 +188,8 @@ mod external_ref_tests {
 mod tests {
     use super::super::{SchemaEntry, SchemaKind, store_schema};
     use super::*;
-    use chrono::Utc;
     use serde_json::json;
+    use std::time::SystemTime;
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
 
@@ -281,7 +281,7 @@ mod tests {
             credential_schema: schema,
             kind: SchemaKind::Issues,
             description: None,
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             created_by_did: "did:key:zAdmin".into(),
         };
         store_schema(&ks, &entry).await.unwrap();

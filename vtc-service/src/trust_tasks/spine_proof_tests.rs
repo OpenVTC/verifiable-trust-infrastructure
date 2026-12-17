@@ -165,9 +165,10 @@ async fn vti_ops_024_an_issued_at_older_than_the_window_is_refused() {
     let tv = build_test_vtc().await;
     let h = holder();
     let mut doc = unsigned(&h, UNDER_TEST, json!({}));
-    doc.issued_at = Some(vta_sdk::tt_time::stamp(
-        chrono::Utc::now() - chrono::TimeDelta::hours(2),
-    ));
+    doc.issued_at = Some(vta_sdk::tt_time::stamp(vti_rooms::clock::sub(
+        vti_rooms::clock::now(),
+        std::time::Duration::from_secs(7200),
+    )));
     let doc = signed(&h, doc).await;
 
     assert_eq!(
@@ -185,9 +186,10 @@ async fn vti_ops_024_a_future_dated_issued_at_is_malformed_not_expired() {
     let tv = build_test_vtc().await;
     let h = holder();
     let mut doc = unsigned(&h, UNDER_TEST, json!({}));
-    doc.issued_at = Some(vta_sdk::tt_time::stamp(
-        chrono::Utc::now() + chrono::TimeDelta::minutes(30),
-    ));
+    doc.issued_at = Some(vta_sdk::tt_time::stamp(vti_rooms::clock::add(
+        vti_rooms::clock::now(),
+        std::time::Duration::from_secs(1800),
+    )));
     let doc = signed(&h, doc).await;
 
     assert_eq!(
@@ -204,9 +206,10 @@ async fn vti_ops_024_a_document_inside_the_skew_tolerance_is_accepted() {
     let tv = build_test_vtc().await;
     let h = holder();
     let mut doc = unsigned(&h, UNDER_TEST, json!({}));
-    doc.issued_at = Some(vta_sdk::tt_time::stamp(
-        chrono::Utc::now() + chrono::TimeDelta::seconds(30),
-    ));
+    doc.issued_at = Some(vta_sdk::tt_time::stamp(vti_rooms::clock::add(
+        vti_rooms::clock::now(),
+        std::time::Duration::from_secs(30),
+    )));
     let doc = signed(&h, doc).await;
     let out = dispatch(&tv.state, &doc).await;
 
@@ -290,9 +293,10 @@ async fn vti_ops_025_a_different_document_reusing_an_id_is_a_conflict() {
     // Same `id`, different content: a different document, not a retry.
     let mut second = unsigned(&h, UNDER_TEST, json!({}));
     second.id = first.id.clone();
-    second.issued_at = Some(vta_sdk::tt_time::stamp(
-        chrono::Utc::now() - chrono::TimeDelta::seconds(1),
-    ));
+    second.issued_at = Some(vta_sdk::tt_time::stamp(vti_rooms::clock::sub(
+        vti_rooms::clock::now(),
+        std::time::Duration::from_secs(1),
+    )));
     let second = signed(&h, second).await;
 
     assert_eq!(
@@ -308,10 +312,13 @@ async fn vti_ops_025_a_different_document_reusing_an_id_is_a_conflict() {
 #[test]
 fn vti_ops_029_a_far_expiry_is_retained_to_the_horizon() {
     let h = holder();
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     let mut doc = unsigned(&h, UNDER_TEST, json!({}));
     doc.issued_at = Some(vta_sdk::tt_time::stamp(now));
-    doc.expires_at = Some(vta_sdk::tt_time::stamp(now + chrono::TimeDelta::days(3650)));
+    doc.expires_at = Some(vta_sdk::tt_time::stamp(vti_rooms::clock::add(
+        now,
+        std::time::Duration::from_secs(315360000),
+    )));
 
     let policy = freshness_policy();
     let until = retain_until(&doc, now).expect("a document with an issuedAt is boundable");
@@ -328,14 +335,17 @@ fn vti_ops_029_a_far_expiry_is_retained_to_the_horizon() {
 #[test]
 fn vti_ops_029_a_stated_expiry_is_retained_past_the_maximum_age() {
     let h = holder();
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     let mut doc = unsigned(&h, UNDER_TEST, json!({}));
     doc.issued_at = Some(vta_sdk::tt_time::stamp(now));
-    doc.expires_at = Some(vta_sdk::tt_time::stamp(now + chrono::TimeDelta::days(1)));
+    doc.expires_at = Some(vta_sdk::tt_time::stamp(vti_rooms::clock::add(
+        now,
+        std::time::Duration::from_secs(86400),
+    )));
 
     assert!(
         doc.validate_freshness(
-            std::time::SystemTime::from(now + chrono::TimeDelta::hours(1)),
+            vti_rooms::clock::add(now, std::time::Duration::from_secs(3600)),
             &freshness_policy()
         )
         .is_ok(),
@@ -344,7 +354,7 @@ fn vti_ops_029_a_stated_expiry_is_retained_past_the_maximum_age() {
     let until = retain_until(&doc, now).expect("boundable");
     assert_eq!(
         until,
-        now + chrono::TimeDelta::days(1) + freshness_policy().skew
+        vti_rooms::clock::add(now, std::time::Duration::from_secs(86400)) + freshness_policy().skew
     );
 }
 
@@ -1084,7 +1094,10 @@ fn sign_received(doc: &mut Value, seed: u8, vm: &str, purpose: &str, created: &s
 
 /// Now, on a whole second, as JavaScript's `toISOString()` writes it.
 fn javascript_whole_second_now() -> String {
-    format!("{}.000Z", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S"))
+    format!(
+        "{}.000Z",
+        &vti_rooms::clock::rfc3339_secs(vti_rooms::clock::now())[..19]
+    )
 }
 
 /// `uri` from `issuer` as a JavaScript producer sends it on a whole second

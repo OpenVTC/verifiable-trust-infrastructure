@@ -67,10 +67,10 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::Payload;
 use vtc_audit::{AuditEvent, CommunityRoomChangedData};
 use vti_common::error::AppError;
@@ -115,14 +115,12 @@ fn record_key(room_id: &str) -> Vec<u8> {
     format!("authority-renewal:{room_id}").into_bytes()
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    vti_rooms::clock::rfc3339_secs(t)
 }
 
-fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
+fn parse_time(s: &str) -> Option<SystemTime> {
+    vti_rooms::clock::parse_rfc3339(s)
 }
 
 /// What this community knows about renewing one room: where the VTA keeps the community's
@@ -224,7 +222,7 @@ pub async fn room_ext(state: &AppState, room_id: &str) -> Result<Option<Value>, 
         .await?
         .map(|r| r.status())
         .unwrap_or_else(|| json!({ "state": "ok" }));
-    v["renewWithinDays"] = json!(community.authority_renew_within().num_days());
+    v["renewWithinDays"] = json!(community.authority_renew_within().as_secs() / 86_400);
     Ok(Some(v))
 }
 
@@ -241,14 +239,14 @@ pub async fn list_ext(state: &AppState, room_ids: &[String]) -> Result<Option<Va
         }
     }
     Ok(Some(json!({
-        "renewWithinDays": community.authority_renew_within().num_days(),
+        "renewWithinDays": community.authority_renew_within().as_secs() / 86_400,
         "rooms": rooms,
     })))
 }
 
 /// The wait after `attempts` consecutive failures: half the capped exponential ceiling,
 /// plus up to the other half at random, so rooms that failed together do not retry together.
-fn backoff(attempts: u32) -> chrono::Duration {
+fn backoff(attempts: u32) -> Duration {
     use rand::RngExt as _;
     let factor = 1u32
         .checked_shl(attempts.saturating_sub(1))
@@ -256,7 +254,7 @@ fn backoff(attempts: u32) -> chrono::Duration {
     let ceiling = RETRY_BASE.saturating_mul(factor).min(RETRY_CAP).as_secs();
     let half = ceiling / 2;
     let secs = half + rand::rng().random_range(0..=ceiling - half);
-    chrono::Duration::seconds(secs as i64)
+    Duration::from_secs(secs)
 }
 
 /// What a pass did.
@@ -278,7 +276,7 @@ pub fn spawn(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) 
                 _ = tokio::time::sleep(wait) => {}
             }
             wait = TICK;
-            if let Err(e) = sweep(&state, Utc::now()).await {
+            if let Err(e) = sweep(&state, vti_rooms::clock::now()).await {
                 tracing::warn!(error = %e, "community room authority renewal pass failed");
             }
         }
@@ -286,7 +284,7 @@ pub fn spawn(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) 
 }
 
 /// One pass at `now`: renew every room that is due and not waiting out a failure.
-pub async fn sweep(state: &AppState, now: DateTime<Utc>) -> Result<SweepReport, AppError> {
+pub async fn sweep(state: &AppState, now: SystemTime) -> Result<SweepReport, AppError> {
     let mut report = SweepReport::default();
     // Read and released before anything awaits on the VTA.
     let (community, vtc_did) = {
@@ -301,6 +299,7 @@ pub async fn sweep(state: &AppState, now: DateTime<Utc>) -> Result<SweepReport, 
     let Some(holder) = state.community_rooms.key_holder() else {
         return Ok(report);
     };
+    // Never negative: it is derived from the configured validity.
     let window = community.authority_renew_within();
 
     for room in state.community_rooms.rooms().await? {
@@ -309,7 +308,8 @@ pub async fn sweep(state: &AppState, now: DateTime<Utc>) -> Result<SweepReport, 
                 "a community room's authority expiry is unreadable; not renewing it");
             continue;
         };
-        if until - now > window {
+        // Not yet inside the renewal window. An expiry already past is inside it.
+        if until.duration_since(now).is_ok_and(|left| left > window) {
             continue;
         }
         if !renewable(state, &room, &vtc_did, now).await {
@@ -328,7 +328,10 @@ pub async fn sweep(state: &AppState, now: DateTime<Utc>) -> Result<SweepReport, 
         }
 
         rec.last_attempt_at = Some(rfc3339(now));
-        let new_until = now + chrono::Duration::days(i64::from(community.authority_valid_days()));
+        let new_until = vti_rooms::clock::add(
+            now,
+            Duration::from_secs(u64::from(community.authority_valid_days()) * 86_400),
+        );
         match renew(&holder, &community, &vtc_did, &room, &mut rec, new_until).await {
             Ok(()) => {
                 // The one local write, now that the VTA holds both credentials. Re-read under
@@ -401,12 +404,15 @@ pub(crate) async fn reissue_after_reset(
     let (Some(community), Some(vtc_did)) = (community, vtc_did) else {
         return Err("`[rooms.community]` or `vtc_did` is not configured".into());
     };
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let mut rec = record(&state.community_rooms, &room.room_id)
         .await
         .map_err(|e| e.to_string())?
         .unwrap_or_else(|| RenewalRecord::new(&room.room_id));
-    let new_until = now + chrono::Duration::days(i64::from(community.authority_valid_days()));
+    let new_until = vti_rooms::clock::add(
+        now,
+        Duration::from_secs(u64::from(community.authority_valid_days()) * 86_400),
+    );
     renew(holder, &community, &vtc_did, room, &mut rec, new_until).await?;
     rec.attempts = 0;
     rec.next_attempt_at = None;
@@ -431,7 +437,7 @@ pub(crate) async fn reissue_after_reset(
 }
 
 /// Whether `room` is still one this community hosts and owns, and not past its retention.
-async fn renewable(state: &AppState, room: &OwnedRoom, vtc_did: &str, now: DateTime<Utc>) -> bool {
+async fn renewable(state: &AppState, room: &OwnedRoom, vtc_did: &str, now: SystemTime) -> bool {
     // An archived room, and one scheduled for removal, keep the community's authority: it is
     // what unarchives, removes members and cancels. A room being purged needs none.
     if room.status.state.purged_or_purging() {
@@ -440,7 +446,7 @@ async fn renewable(state: &AppState, room: &OwnedRoom, vtc_did: &str, now: DateT
     match vti_rooms::storage::get_room(&state.rooms_ks, &room.room_id).await {
         Ok(hosted) => {
             hosted.owner_did == vtc_did
-                && hosted.lifecycle(now.timestamp().max(0) as u64)
+                && hosted.lifecycle(affinidi_time::unix_seconds(now).max(0) as u64)
                     != vti_rooms::lifecycle::Lifecycle::Reclaimable
         }
         Err(AppError::NotFound(_)) => false,
@@ -517,7 +523,7 @@ async fn renew(
     vtc_did: &str,
     room: &OwnedRoom,
     rec: &mut RenewalRecord,
-    new_until: DateTime<Utc>,
+    new_until: SystemTime,
 ) -> Result<(), String> {
     let until = rfc3339(new_until);
     if rec.membership_vault_id.is_none() {
@@ -648,7 +654,7 @@ async fn held(
             mine.push(Candidate::from_credential(id, credential));
         }
     }
-    match choose(mine, Utc::now()) {
+    match choose(mine, vti_rooms::clock::now()) {
         Ok(chosen) => Ok(chosen),
         Err(Tied { valid_from, ids }) => Err(format!(
             "the community's VTA holds {} {type_tag}s issued by room `{}` to this community \
@@ -667,8 +673,8 @@ async fn held(
 #[derive(Debug, Clone)]
 struct Candidate {
     id: String,
-    valid_from: Option<DateTime<Utc>>,
-    valid_until: Option<DateTime<Utc>>,
+    valid_from: Option<SystemTime>,
+    valid_until: Option<SystemTime>,
 }
 
 impl Candidate {
@@ -677,8 +683,7 @@ impl Candidate {
             credential
                 .get(field)
                 .and_then(Value::as_str)
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| t.with_timezone(&Utc))
+                .and_then(vti_rooms::clock::parse_rfc3339)
         };
         Self {
             id,
@@ -687,7 +692,7 @@ impl Candidate {
         }
     }
 
-    fn in_force(&self, now: DateTime<Utc>) -> bool {
+    fn in_force(&self, now: SystemTime) -> bool {
         self.valid_from.is_some_and(|from| from <= now)
             && self.valid_until.is_none_or(|until| now < until)
     }
@@ -696,7 +701,7 @@ impl Candidate {
 /// Two or more credentials [`choose`] cannot tell apart: the same latest `validFrom`.
 #[derive(Debug, PartialEq, Eq)]
 struct Tied {
-    valid_from: Option<DateTime<Utc>>,
+    valid_from: Option<SystemTime>,
     ids: Vec<String>,
 }
 
@@ -705,7 +710,7 @@ struct Tied {
 /// renewal replaces the credential the VTA presents and never another: the latest
 /// `validFrom` among those in force at `now`, or among all of them where none is. Two with
 /// that same `validFrom` are a choice the rule does not make, answered with their vault ids.
-fn choose(mut held: Vec<Candidate>, now: DateTime<Utc>) -> Result<Option<String>, Tied> {
+fn choose(mut held: Vec<Candidate>, now: SystemTime) -> Result<Option<String>, Tied> {
     if held.iter().any(|c| c.in_force(now)) {
         held.retain(|c| c.in_force(now));
     }
@@ -738,14 +743,14 @@ mod tests {
             let ceiling = RETRY_BASE
                 .saturating_mul(1u32.checked_shl(attempts - 1).unwrap_or(u32::MAX))
                 .min(RETRY_CAP)
-                .as_secs() as i64;
+                .as_secs();
             assert!(
-                b.num_seconds() >= ceiling / 2 && b.num_seconds() <= ceiling,
-                "{attempts}: {b}"
+                b.as_secs() >= ceiling / 2 && b.as_secs() <= ceiling,
+                "{attempts}: {b:?}"
             );
         }
-        assert!(backoff(1).num_seconds() <= 60);
-        assert!(backoff(30).num_seconds() >= 3 * 60 * 60);
+        assert!(backoff(1).as_secs() <= 60);
+        assert!(backoff(30).as_secs() >= 3 * 60 * 60);
     }
 
     #[test]
@@ -758,11 +763,11 @@ mod tests {
             authority_renew_within_days: None,
             removal_grace_days: None,
         };
-        assert_eq!(c.authority_renew_within(), chrono::Duration::days(30));
+        assert_eq!(c.authority_renew_within(), crate::clock::days(30));
         c.authority_renew_within_days = Some(400);
-        assert_eq!(c.authority_renew_within(), chrono::Duration::days(365) / 2);
+        assert_eq!(c.authority_renew_within(), crate::clock::days(365) / 2);
         c.authority_valid_days = Some(1);
-        assert_eq!(c.authority_renew_within(), chrono::Duration::hours(12));
+        assert_eq!(c.authority_renew_within(), crate::clock::hours(12));
     }
 
     fn candidate(id: &str, from: &str, until: Option<&str>) -> Candidate {
@@ -774,8 +779,8 @@ mod tests {
         Candidate::from_credential(id.into(), &credential)
     }
 
-    fn at(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn at(s: &str) -> SystemTime {
+        vti_rooms::clock::parse_rfc3339(s).unwrap()
     }
 
     /// The rule `room_oracle::current` applies (#2424): of several, the latest `validFrom`

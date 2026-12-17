@@ -30,8 +30,8 @@
 //! - M2.17 — audit variants `PolicyUploaded` + `PolicyActivated`
 //!   reference [`Policy::id`] / [`Policy::sha256`].
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use uuid::Uuid;
 
 /// One uploaded Rego policy.
@@ -65,7 +65,9 @@ pub struct Policy {
     /// endpoint stamps this on every flip; archived rows retain
     /// the last activation time for audit context.
     #[serde(default)]
-    pub activated_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub activated_at: Option<SystemTime>,
     /// DID of the operator who uploaded this revision. Recorded
     /// for audit + the `PolicyUploaded` envelope's actor field
     /// (the audit envelope's `actor` is already this DID; this
@@ -73,7 +75,9 @@ pub struct Policy {
     /// when read in isolation).
     pub author_did: String,
     /// Wall-clock time the row hit fjall.
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: SystemTime,
     /// Monotone per-`purpose` counter. The first upload for any
     /// purpose is `1`. Audit + the operator UX use this to label
     /// historical revisions ("removal.rego v3 archived").
@@ -403,7 +407,7 @@ mod tests {
             sha256,
             activated_at: None,
             author_did: "did:key:zAdmin".into(),
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             version: 7,
             name: None,
             description: None,

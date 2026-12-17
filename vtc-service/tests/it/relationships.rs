@@ -14,6 +14,8 @@
 //! - list: pagination + §12.3 strip on Purge-removed party
 
 use affinidi_status_list::StatusPurpose;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -227,7 +229,7 @@ async fn seed_relationship(fix: &Fixture, issuer: &str, subject: &str) -> Uuid {
             mh.extend_from_slice(&Sha256::digest(&canonical));
             multibase::encode(multibase::Base::Base58Btc, mh)
         },
-        created_at: chrono::Utc::now(),
+        created_at: SystemTime::now(),
         persona: None,
         lifecycle: Default::default(),
     };
@@ -973,7 +975,7 @@ mod pairwise {
             "type": type_uri,
             "issuer": did_for(signer),
             "recipient": TEST_VTC_DID,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": clock::secs(SystemTime::now()),
             "payload": payload,
         });
         let parsed: trust_tasks_rs::TrustTask<Value> =
@@ -1078,7 +1080,7 @@ mod pairwise {
         use vtc_service::relationships::rate_limit::MAX_PER_WINDOW;
 
         let fix = fixture().await;
-        let now = chrono::Utc::now();
+        let now = SystemTime::now();
         for _ in 0..MAX_PER_WINDOW {
             fix.publish_rate_limiter
                 .check_and_record(&did_for(MEMBER), now)
@@ -1304,7 +1306,7 @@ mod pairwise {
             json!({ "vrc": v, "pop": pop }),
         )
         .await;
-        doc["expiresAt"] = json!((chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339());
+        doc["expiresAt"] = json!(clock::rfc3339_offset(SystemTime::now() - clock::hours(1)));
         let doc = sign(MEMBER, {
             let mut d = doc;
             d.as_object_mut().unwrap().remove("proof");
@@ -1487,7 +1489,7 @@ mod pairwise {
                 .await
                 .unwrap()
                 .expect("the displaced edge is still stored");
-        assert!(!displaced.in_force_at(chrono::Utc::now()).is_in_force());
+        assert!(!displaced.in_force_at(SystemTime::now()).is_in_force());
 
         // And it names *which* credential displaced it, by the digest the
         // publish response returned for the replacement — not by a row id,
@@ -1527,7 +1529,7 @@ mod pairwise {
             .unwrap()
             .unwrap();
         assert!(row.lifecycle.is_empty(), "a retry displaces nothing");
-        assert!(row.in_force_at(chrono::Utc::now()).is_in_force());
+        assert!(row.in_force_at(SystemTime::now()).is_in_force());
     }
 
     /// The public-community case. In an open-source community everyone is

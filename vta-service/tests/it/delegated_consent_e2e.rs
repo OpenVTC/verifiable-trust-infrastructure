@@ -126,7 +126,11 @@ fn sign_as(who: &Approver, doc_json: Value) -> Value {
         Base::Base58Btc,
         who.sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
     serde_json::to_value(&doc).unwrap()
 }
 
@@ -146,7 +150,7 @@ fn envelope(type_uri: &str, issuer: &Approver, recipient: &str, payload: Value) 
             "type": type_uri,
             "issuer": issuer.did,
             "recipient": recipient,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         }),
     )
@@ -1183,15 +1187,10 @@ async fn a_relayed_request_is_answered_through_the_sdk() {
     let requests = extract_requests(&rejected["payload"]);
     assert_eq!(requests.len(), 1, "{rejected}");
     let resolver = vta_sdk::trust_task_proof::TrustTaskVmResolver::did_key_only();
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
 
     let wrong = ConsentRequest::new(requests[0].clone())
-        .verify(
-            &ctx.vta_did,
-            &requester.did,
-            &resolver,
-            std::time::SystemTime::from(now),
-        )
+        .verify(&ctx.vta_did, &requester.did, &resolver, now)
         .await;
     assert!(
         matches!(wrong, Err(TaskConsentError::WrongRecipient { .. })),
@@ -1200,12 +1199,7 @@ async fn a_relayed_request_is_answered_through_the_sdk() {
     let mut tampered = requests[0].clone();
     tampered["payload"]["requester"] = json!(approver(0x32).did);
     let wrong = ConsentRequest::new(tampered)
-        .verify(
-            &ctx.vta_did,
-            &ops.did,
-            &resolver,
-            std::time::SystemTime::from(now),
-        )
+        .verify(&ctx.vta_did, &ops.did, &resolver, now)
         .await;
     assert!(
         matches!(wrong, Err(TaskConsentError::ProofInvalid)),
@@ -1213,12 +1207,7 @@ async fn a_relayed_request_is_answered_through_the_sdk() {
     );
 
     let verified = ConsentRequest::new(requests[0].clone())
-        .verify(
-            &ctx.vta_did,
-            &ops.did,
-            &resolver,
-            std::time::SystemTime::from(now),
-        )
+        .verify(&ctx.vta_did, &ops.did, &resolver, now)
         .await
         .expect("the VTA's own request verifies");
     assert_eq!(verified.payload().requester, requester.did);

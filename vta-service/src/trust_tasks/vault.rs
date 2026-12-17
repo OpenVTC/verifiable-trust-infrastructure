@@ -1216,7 +1216,7 @@ pub(super) async fn handle_upsert(
 
     // Build the resulting VaultEntry. Some fields come from `existing`
     // (immutable / sticky), some from the request, some are computed.
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     let is_create = existing.is_none();
     let secret_rotated_password =
         req.sealed_secret.is_some() && matches!(req.secret_kind, SecretKind::Password);
@@ -1370,8 +1370,8 @@ pub(super) async fn handle_delete(
         return r;
     }
 
-    let now = chrono::Utc::now();
-    let now_str = now.to_rfc3339();
+    let now = crate::clock::now();
+    let now_str = crate::clock::rfc3339_offset(now);
 
     // Forced hard delete (== purge): irreversible, zeroises the secret.
     if req.force {
@@ -1390,7 +1390,10 @@ pub(super) async fn handle_delete(
 
     // Recoverable soft delete (tombstone with a real grace window).
     let grace_days = state.config.read().await.vault.grace_days;
-    let grace_until = (now + chrono::Duration::days(grace_days as i64)).to_rfc3339();
+    let grace_until = crate::clock::rfc3339_offset(crate::clock::add(
+        now,
+        crate::clock::days(grace_days.into()),
+    ));
     if let Err(e) = existing
         .entry
         .soft_delete(&now_str, &grace_until, Some(&auth.did))
@@ -1483,7 +1486,7 @@ async fn handle_lifecycle_transition(
     {
         return r;
     }
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     if let Err(e) = transition(&mut existing.entry, &now, Some(&auth.did)) {
         return lifecycle_reject(&doc, verb, &req.id, e);
     }
@@ -1954,7 +1957,7 @@ impl crate::operations::vault::oob_sign_in::RemoteApproval for StateRemoteApprov
         approver: &str,
     ) -> Result<bool, crate::error::AppError> {
         let named = super::policy_gate::all_named_approvers(self.state).await?;
-        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+        let now = crate::clock::now_secs_u64();
         crate::operations::device::uv_approver_permitted(
             &self.state.acl_ks,
             device_did,
@@ -1978,8 +1981,14 @@ impl crate::operations::vault::oob_sign_in::RemoteApproval for StateRemoteApprov
         };
         let until = i64::try_from(ask.not_after)
             .ok()
-            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-            .map(|t| t.format("%Y-%m-%d %H:%M UTC").to_string())
+            .and_then(crate::clock::from_unix_secs)
+            // `%Y-%m-%d %H:%M UTC`
+            .map(|t| {
+                format!(
+                    "{} UTC",
+                    crate::clock::rfc3339_secs(t)[..16].replacen('T', " ", 1)
+                )
+            })
             .unwrap_or_else(|| "the grant expires".into());
         let mut detail = serde_json::Map::new();
         detail.insert("origin".into(), serde_json::json!(ask.origin));
@@ -2116,7 +2125,7 @@ pub(super) async fn handle_sign_trust_task(
             &stored.secret,
             &req.unsigned_envelope,
             req.ext.as_ref(),
-            chrono::Utc::now(),
+            crate::clock::now(),
         )
         .await
         {
@@ -2611,7 +2620,7 @@ mod remote_approval_tests {
             serde_json::json!({ "grantDigest": "zQmX", "device": BROWSER, "approver": PHONE });
         let type_uri = "https://trusttasks.org/spec/auth/oob/grant/0.3";
         let challenge = "0123456789abcdef0123456789abcdef".to_string();
-        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+        let now = u64::try_from(crate::clock::now_secs()).unwrap();
         let pending = PendingTaskConsent {
             digest: consent::payload_digest(type_uri, &task).unwrap(),
             wire_digest: consent::wire_digest(type_uri, &task, &challenge).unwrap(),
@@ -2651,7 +2660,7 @@ mod remote_approval_tests {
                 &vta_did,
                 PHONE,
                 &state.trust_task_vm_resolver(),
-                std::time::SystemTime::from(chrono::Utc::now()),
+                affinidi_time::now(),
             )
             .await
             .expect("the phone verifies the request");

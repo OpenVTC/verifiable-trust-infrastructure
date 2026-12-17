@@ -333,7 +333,7 @@ mod tests {
 
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use chrono::{Duration, Utc};
+
     use sha2::{Digest, Sha256};
     use tower::ServiceExt;
     use uuid::Uuid;
@@ -369,8 +369,8 @@ mod tests {
             bundle_id,
             kind: BundleKind::Export,
             state: BundleState::ExportReady,
-            created_at: std::time::SystemTime::from(Utc::now()),
-            expires_at: std::time::SystemTime::from(Utc::now() + Duration::minutes(5)),
+            created_at: crate::clock::now(),
+            expires_at: crate::clock::now() + std::time::Duration::from_secs(5 * 60),
             created_by: "did:example:admin".into(),
             algorithm: "stream".into(),
             expected_sha256: sha256_hex_local(bytes),
@@ -398,8 +398,8 @@ mod tests {
             bundle_id,
             kind: BundleKind::Import,
             state: BundleState::ImportPending,
-            created_at: std::time::SystemTime::from(Utc::now()),
-            expires_at: std::time::SystemTime::from(Utc::now() + Duration::minutes(5)),
+            created_at: crate::clock::now(),
+            expires_at: crate::clock::now() + std::time::Duration::from_secs(5 * 60),
             created_by: "did:example:admin".into(),
             algorithm: "stream".into(),
             expected_sha256: sha.clone(),

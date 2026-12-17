@@ -35,6 +35,7 @@ pub mod roll;
 pub mod sweeper;
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
@@ -130,7 +131,7 @@ impl Elections {
     /// A store failure; the elections closed before it stay closed.
     pub async fn close_issuance_after_restore(
         &self,
-        now: chrono::DateTime<chrono::Utc>,
+        now: SystemTime,
     ) -> Result<Vec<String>, crate::error::AppError> {
         let _guard = self.issue_lock.lock().await;
         let mut closed = Vec::new();

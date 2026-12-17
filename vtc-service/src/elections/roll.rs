@@ -3,11 +3,10 @@
 //! that party for it — read from the community's own records alone, so nothing here can be
 //! indeterminate (tickets/issue/0.3 Conformance item 6.2).
 
-use chrono::{DateTime, Utc};
-
 use super::store::{ElectionRecord, RollParty};
 use crate::error::AppError;
 use crate::server::AppState;
+use std::time::SystemTime;
 
 /// What `did` is to this community, for a credential roll naming it (create/0.5 Conformance
 /// item 6, VTI-VOT-026): the community itself, one of its groups, or a party that is itself an
@@ -104,7 +103,7 @@ pub async fn group(
 pub async fn group_authorized(
     state: &AppState,
     group: &crate::groups::Group,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     let Some(a) = &group.authority else {
         return Ok(false);

@@ -855,6 +855,7 @@ pub async fn list_acl_entries_paginated(
 mod tests {
     use super::*;
     use crate::acl::{AdminAuthority, VtcRole};
+    use std::time::SystemTime;
     use vtc_audit::AuditKeyStore;
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
@@ -920,7 +921,7 @@ mod tests {
             resource: "git-ns:github.com/acme".parse().unwrap(),
             grade,
             delegated_by: "did:key:zG".into(),
-            granted_at: chrono::Utc::now(),
+            granted_at: SystemTime::now(),
             expires_at: None,
             reason: None,
             subject_was_member: true,

@@ -34,6 +34,8 @@ pub static MALLOC_CONF: &[u8; 63] =
 // Module tree is declared in lib.rs (so integration tests under
 // `tests/` can pull the same modules the binary uses). Re-import the
 // pieces this binary needs at the top level.
+use std::time::SystemTime;
+use vtc_service::clock;
 use vtc_service::store::keyspaces;
 use vtc_service::{acl_cli, config, did_key, keys, server, status, store, sync_jobs_cli};
 #[cfg(feature = "setup")]
@@ -932,7 +934,6 @@ async fn run_invite_cli(
     admin_did: Option<String>,
     ttl_seconds: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use chrono::{Duration as ChronoDuration, Utc};
     use vtc_service::acl::{VtcAclEntry, VtcRole, get_acl_entry};
     use vtc_service::auth::session::now_epoch;
     use vtc_service::install::{
@@ -1005,7 +1006,7 @@ async fn run_invite_cli(
 
     let claim_code = vtc_service::install::claim_secret::generate();
     let claim_code_hash = vtc_service::install::claim_secret::hash(&claim_code)?;
-    let exp = Utc::now() + ChronoDuration::seconds(ttl_seconds as i64);
+    let exp = SystemTime::now() + clock::seconds(ttl_seconds as i64);
     let issued_via = format!("vtc-cli/{}", env!("CARGO_PKG_VERSION"));
 
     // What the operator is told the invitation does to the ACL.
@@ -1193,8 +1194,8 @@ async fn run_enrol_approver_cli(
     // Flush the invite and the break-glass marker before handing out the URL.
     store.persist().await?;
 
-    let expires = chrono::DateTime::<chrono::Utc>::from_timestamp(minted.expires_at as i64, 0)
-        .map(|t| t.to_rfc3339())
+    let expires = clock::from_unix_secs(minted.expires_at as i64)
+        .map(clock::rfc3339_offset)
         .unwrap_or_default();
     eprintln!();
     eprintln!("✅ step-up approver invite minted");

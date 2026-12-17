@@ -266,7 +266,7 @@ pub(super) async fn answer(
             issuer,
             approved,
             &[&vta_did],
-            chrono::Utc::now().timestamp(),
+            crate::clock::now_secs(),
         )
         .await;
     match outcome {

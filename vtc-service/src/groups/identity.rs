@@ -11,12 +11,13 @@
 //! list, flipped when the group is deleted (`vtc/groups/delete` item 3), and an
 //! expiry, renewed well before it lapses (create item 5).
 
+use crate::clock;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use super::{Authority, GROUP_DID_PATH, did_log_key};
@@ -239,7 +240,7 @@ pub async fn mint_as(
     }
 
     let authority = if let Some(action) = authority_action {
-        match issue_authority_as(state, setup, &group_did, action, Utc::now(), None).await {
+        match issue_authority_as(state, setup, &group_did, action, SystemTime::now(), None).await {
             Ok(a) => Some(a),
             Err(e) => {
                 if let Some(path) = &did_path {
@@ -275,7 +276,7 @@ pub async fn issue_authority(
     state: &AppState,
     setup: &Setup,
     group_did: &str,
-    valid_from: DateTime<Utc>,
+    valid_from: SystemTime,
     slot: Option<u32>,
 ) -> Result<(Authority, Value), Failure> {
     issue_authority_as(
@@ -296,10 +297,10 @@ pub async fn issue_authority_as(
     setup: &Setup,
     group_did: &str,
     action: &str,
-    valid_from: DateTime<Utc>,
+    valid_from: SystemTime,
     slot: Option<u32>,
 ) -> Result<(Authority, Value), Failure> {
-    let valid_until = valid_from + Duration::days(i64::from(setup.authority_days));
+    let valid_until = valid_from + clock::days(i64::from(setup.authority_days));
     let slot = status_list::with_locked(
         &state.status_lists_ks,
         affinidi_status_list::StatusPurpose::Revocation,
@@ -325,8 +326,8 @@ pub async fn issue_authority_as(
         group_did.to_string(),
         setup.community_did.clone(),
         vec![action.to_string()],
-        valid_from.into(),
-        valid_until.into(),
+        valid_from,
+        valid_until,
     )
     .map_err(|e| Failure::Local(AppError::Validation(format!("group authority: {e}"))))?;
     dtg.validate().map_err(|e| {

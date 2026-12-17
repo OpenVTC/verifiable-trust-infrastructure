@@ -165,7 +165,7 @@ pub fn validate_presentation_lifetime(secs: Option<u64>) -> Result<(), AppError>
     let Some(secs) = secs else {
         return Ok(());
     };
-    let max = crate::operations::room_oracle::PRESENTATION_LIFETIME.num_seconds() as u64;
+    let max = crate::operations::room_oracle::PRESENTATION_LIFETIME.as_secs();
     if (MIN_PRESENTATION_LIFETIME_SECS..=max).contains(&secs) {
         Ok(())
     } else {
@@ -2282,9 +2282,8 @@ mod tests {
     /// existence check only looks at presence.
     async fn seed_contexts(contexts_ks: &KeyspaceHandle, ids: &[&str]) {
         use crate::contexts::{ContextRecord, store_context};
-        use chrono::Utc;
         for (i, id) in ids.iter().enumerate() {
-            let now = Utc::now();
+            let now = crate::clock::now();
             store_context(
                 contexts_ks,
                 &ContextRecord {
@@ -2295,8 +2294,8 @@ mod tests {
                     parent: None,
                     base_path: format!("m/26'/2'/{i}'"),
                     index: i as u32,
-                    created_at: std::time::SystemTime::from(now),
-                    updated_at: std::time::SystemTime::from(now),
+                    created_at: now,
+                    updated_at: now,
                     context_policy: None,
                 },
             )
@@ -5500,7 +5499,7 @@ mod tests {
         public_key: &str,
         purpose: vta_sdk::keys::KeyPurpose,
     ) {
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         let record = crate::keys::KeyRecord {
             owner: None,
             owner_handle: None,
@@ -5515,8 +5514,8 @@ mod tests {
             exportable: None,
             origin: vta_sdk::keys::KeyOrigin::Derived,
             purpose: Some(purpose),
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         keys_ks
             .insert(crate::keys::store_key(key_id), &record)

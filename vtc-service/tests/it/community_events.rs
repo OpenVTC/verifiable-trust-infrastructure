@@ -6,12 +6,13 @@
 //! by appointment, reports and the member's own registrations.
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_service::acl::{
     AdminAuthority, AdminRole, Capability, CapabilityGrant, CapabilityScope, ResourceQualifier,
     VtcRole, store_acl_entry,
 };
+use vtc_service::clock;
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
 
@@ -172,8 +173,8 @@ fn assert_not_found(doc: &Value) {
     assert_eq!(tt_error_code(doc), format!("{slug}:notFound"), "{doc}");
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 // ─── fixtures ────────────────────────────────────────────────────────────
@@ -242,7 +243,7 @@ async fn runner(tv: &TestVtc, at: Option<ResourceQualifier>) -> Party {
 /// A static group `GROUP` with `who` as its member.
 async fn group_with(tv: &TestVtc, who: &[&Party]) {
     let ks = tv.state.directory.ks();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let g: vtc_service::groups::Group = serde_json::from_value(json!({
         "groupId": GROUP,
         "groupDid": Party::new().did,
@@ -252,8 +253,8 @@ async fn group_with(tv: &TestVtc, who: &[&Party]) {
         "visibility": "members",
         "showMembers": "members",
         "issuesCredentials": false,
-        "createdAt": now,
-        "updatedAt": now,
+        "createdAt": vtc_service::clock::rfc3339(now),
+        "updatedAt": vtc_service::clock::rfc3339(now),
     }))
     .unwrap();
     vtc_service::groups::put(ks, &g).await.unwrap();
@@ -280,7 +281,7 @@ async fn activate_events_policy(tv: &TestVtc, source: &str) {
     use sha2::{Digest, Sha256};
     use vtc_service::policy::{Policy, PolicyPurpose, set_active_policy_id, store_policy};
     let id = uuid::Uuid::new_v4();
-    let now = Utc::now();
+    let now = SystemTime::now();
     store_policy(
         &tv.state.policies_ks,
         &Policy {
@@ -313,7 +314,7 @@ decision := {"effect": "deny", "with": {"code": "no", "reason": "not this week"}
 
 /// A `when` starting `days` from now, an hour long, in UTC.
 fn when_in(days: i64) -> Value {
-    let start = (Utc::now() + Duration::days(days)).format("%Y-%m-%dT%H:%M:%S");
+    let start = clock::local_secs(clock::shift_days(SystemTime::now(), days));
     json!({ "start": start.to_string(), "timeZone": "Etc/UTC", "duration": "PT1H" })
 }
 
@@ -1027,8 +1028,8 @@ async fn vti_evt_022_list_ranges_filters_and_order() {
         .collect();
     assert_eq!(ids, vec![sooner.clone(), meeting.clone(), later.clone()]);
 
-    let from = stamp(Utc::now() + Duration::days(5));
-    let to = stamp(Utc::now() + Duration::days(15));
+    let from = stamp(SystemTime::now() + clock::days(5));
+    let to = stamp(SystemTime::now() + clock::days(15));
     let (_, doc) = call(&tv, &alice, &uri("list"), json!({ "from": from, "to": to })).await;
     let items = payload(&doc)["items"].as_array().unwrap().clone();
     assert_eq!(items.len(), 1);
@@ -1045,8 +1046,8 @@ async fn vti_evt_022_list_ranges_filters_and_order() {
 
     let (_, doc) = call(&tv, &alice, &uri("list"), json!({ "from": to, "to": from })).await;
     assert_eq!(tt_error_code(&doc), LIST_ERR_RANGE_INVALID, "{doc}");
-    let far = stamp(Utc::now() + Duration::days(500));
-    let now = stamp(Utc::now());
+    let far = stamp(SystemTime::now() + clock::days(500));
+    let now = stamp(SystemTime::now());
     let (_, doc) = call(&tv, &alice, &uri("list"), json!({ "from": now, "to": far })).await;
     assert_eq!(tt_error_code(&doc), LIST_ERR_RANGE_INVALID, "{doc}");
 
@@ -1168,7 +1169,7 @@ async fn vti_evt_031_register_refusals() {
     let (_, doc) = register(&tv, &alice, &closed, json!({})).await;
     assert_eq!(tt_error_code(&doc), REGISTER_ERR_NOT_OPEN, "{doc}");
 
-    let later = stamp(Utc::now() + Duration::days(1));
+    let later = stamp(SystemTime::now() + clock::days(1));
     let not_yet = published(
         &tv,
         &chair,
@@ -1520,7 +1521,7 @@ async fn vti_evt_060_access_details_are_released() {
     let (status, _) = call(&tv, &chair, &uri("access/show"), json!({ "eventId": id })).await;
     assert_eq!(status, StatusCode::OK);
 
-    let reveal = stamp(Utc::now() + Duration::days(2));
+    let reveal = stamp(SystemTime::now() + clock::days(2));
     let later = published(
         &tv,
         &chair,
@@ -1725,7 +1726,7 @@ async fn vti_evt_092_mine_lists_the_callers_registrations() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["event"]["eventId"], b.as_str());
 
-    let mark = stamp(Utc::now() + Duration::seconds(1));
+    let mark = stamp(SystemTime::now() + clock::seconds(1));
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     call(
         &tv,
@@ -1892,7 +1893,7 @@ async fn vti_evt_101_the_sweeper_invites_the_audience_and_keeps_notifications_in
     )
     .await;
     // Nothing is invited while it is a draft.
-    inv::settle(&tv.state, Utc::now()).await.unwrap();
+    inv::settle(&tv.state, SystemTime::now()).await.unwrap();
     assert!(
         inv::invitations_of(&tv.state.events_ks, &id)
             .await
@@ -1914,8 +1915,8 @@ async fn vti_evt_101_the_sweeper_invites_the_audience_and_keeps_notifications_in
     let (_, doc) = call(&tv, &carol, &uri("optouts/list"), json!({})).await;
     assert_eq!(payload(&doc)["items"][0]["eventId"], json!(id));
 
-    inv::settle(&tv.state, Utc::now()).await.unwrap();
-    inv::settle(&tv.state, Utc::now()).await.unwrap();
+    inv::settle(&tv.state, SystemTime::now()).await.unwrap();
+    inv::settle(&tv.state, SystemTime::now()).await.unwrap();
     let a = invitation(&tv, &id, &entry_of(&tv, &alice).await)
         .await
         .expect("alice is invited");
@@ -1969,12 +1970,12 @@ async fn vti_evt_101_the_sweeper_invites_the_audience_and_keeps_notifications_in
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{doc}");
-    inv::settle(&tv.state, Utc::now()).await.unwrap();
+    inv::settle(&tv.state, SystemTime::now()).await.unwrap();
     let a = invitation(&tv, &id, &a.entry_id).await.unwrap();
     assert_eq!((a.notice.revision, a.notice.sequence), (2, 1));
     let (status, _) = call(&tv, &chair, &uri("cancel"), json!({ "eventId": id })).await;
     assert_eq!(status, StatusCode::OK);
-    inv::settle(&tv.state, Utc::now()).await.unwrap();
+    inv::settle(&tv.state, SystemTime::now()).await.unwrap();
     let a = invitation(&tv, &id, &a.entry_id).await.unwrap();
     assert!(a.notice.withdrawn);
     assert_eq!(a.notice.revision, 3);
@@ -2181,7 +2182,7 @@ async fn vti_evt_104_answering_an_invitation() {
             RESPOND_ERR_CODE_OF_CONDUCT_REQUIRED,
         ),
         (
-            json!({ "mode": "open", "closesAt": stamp(Utc::now() + Duration::hours(1)) }),
+            json!({ "mode": "open", "closesAt": stamp(SystemTime::now() + clock::hours(1)) }),
             json!({}),
             "window",
         ),
@@ -2194,7 +2195,7 @@ async fn vti_evt_104_answering_an_invitation() {
                 .await
                 .unwrap()
                 .unwrap();
-            ev.registration["closesAt"] = json!(stamp(Utc::now() - Duration::hours(1)));
+            ev.registration["closesAt"] = json!(stamp(SystemTime::now() - clock::hours(1)));
             vtc_service::community_events::put_event(ks, &ev)
                 .await
                 .unwrap();
@@ -2245,13 +2246,13 @@ async fn vti_evt_107_invitation_links() {
     group_with(&tv, &[&bob]).await;
     let id = published(&tv, &chair, json!({ "title": "Secret supper", "when": when_in(7), "audience": { "scope": "groups", "groups": [GROUP] } })).await;
 
-    let (_, doc) = call(&tv, &chair, &uri("invitations/links/create"), json!({ "eventId": id, "maxRedemptions": 1, "expiresAt": stamp(Utc::now() - Duration::hours(1)) })).await;
+    let (_, doc) = call(&tv, &chair, &uri("invitations/links/create"), json!({ "eventId": id, "maxRedemptions": 1, "expiresAt": stamp(SystemTime::now() - clock::hours(1)) })).await;
     assert_eq!(
         tt_error_code(&doc),
         LINKS_CREATE_ERR_EXPIRY_INVALID,
         "{doc}"
     );
-    let (status, doc) = call(&tv, &chair, &uri("invitations/links/create"), json!({ "eventId": id, "label": "Flyer", "maxRedemptions": 1, "expiresAt": stamp(Utc::now() + Duration::days(2)) })).await;
+    let (status, doc) = call(&tv, &chair, &uri("invitations/links/create"), json!({ "eventId": id, "label": "Flyer", "maxRedemptions": 1, "expiresAt": stamp(SystemTime::now() + clock::days(2)) })).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
     let code = payload(&doc)["code"].as_str().unwrap().to_string();
     let link_id = payload(&doc)["link"]["linkId"]
@@ -2333,7 +2334,7 @@ async fn vti_evt_107_invitation_links() {
     );
 
     call(&tv, &chair, &uri("cancel"), json!({ "eventId": id })).await;
-    let (_, doc) = call(&tv, &chair, &uri("invitations/links/create"), json!({ "eventId": id, "maxRedemptions": 1, "expiresAt": stamp(Utc::now() + Duration::days(1)) })).await;
+    let (_, doc) = call(&tv, &chair, &uri("invitations/links/create"), json!({ "eventId": id, "maxRedemptions": 1, "expiresAt": stamp(SystemTime::now() + clock::days(1)) })).await;
     assert_eq!(
         tt_error_code(&doc),
         LINKS_CREATE_ERR_EVENT_CANCELLED,
@@ -2441,7 +2442,7 @@ async fn vti_evt_130_partners_are_checked() {
     assert_eq!(tt_error_code(&doc), UPDATE_ERR_PARTNER_INVALID, "{doc}");
 
     // VTI-EVT-131: one notification to the partner, at its own DID.
-    vtc_service::community_events::invitations::settle(&tv.state, Utc::now())
+    vtc_service::community_events::invitations::settle(&tv.state, SystemTime::now())
         .await
         .unwrap();
     let notices =
@@ -2490,7 +2491,7 @@ async fn vti_evt_103_a_host_revokes_an_invitation() {
     )
     .await;
     invite_by_name(&tv, &chair, &id, &bob).await;
-    inv::settle(&tv.state, Utc::now()).await.unwrap();
+    inv::settle(&tv.state, SystemTime::now()).await.unwrap();
     let bob_entry = entry_of(&tv, &bob).await;
     let invited = invitation(&tv, &id, &bob_entry)
         .await
@@ -2525,8 +2526,8 @@ async fn vti_evt_103_a_host_revokes_an_invitation() {
     );
 
     // VTI-NTF-065: the sweeper withdraws the notification, and never invites him again.
-    inv::settle(&tv.state, Utc::now()).await.unwrap();
-    inv::settle(&tv.state, Utc::now()).await.unwrap();
+    inv::settle(&tv.state, SystemTime::now()).await.unwrap();
+    inv::settle(&tv.state, SystemTime::now()).await.unwrap();
     let revoked = invitation(&tv, &id, &bob_entry).await.unwrap();
     assert!(revoked.revoked);
     assert!(revoked.notice.withdrawn);
@@ -2569,14 +2570,14 @@ async fn vti_evt_103_a_host_revokes_an_invitation() {
 /// A membership credential `issuer` issues `subject`, valid for a day.
 async fn membership_credential(issuer: &Party, subject: &str) -> Value {
     use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut vc = json!({
         "@context": ["https://www.w3.org/ns/credentials/v2"],
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": ["VerifiableCredential", "MembershipCredential"],
         "issuer": issuer.did,
-        "validFrom": stamp(now - Duration::hours(1)),
-        "validUntil": stamp(now + Duration::days(1)),
+        "validFrom": stamp(now - clock::hours(1)),
+        "validUntil": stamp(now + clock::days(1)),
         "credentialSubject": { "id": subject },
     });
     let proof = DataIntegrityProof::sign(

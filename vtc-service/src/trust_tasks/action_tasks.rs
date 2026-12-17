@@ -119,11 +119,10 @@ async fn handle_list(
             "`since` is accepted only with `view: history`",
         );
     }
-    let since = payload.since.as_ref().map(|s| {
-        chrono::DateTime::<chrono::Utc>::from(s.system_time())
-            .timestamp()
-            .max(0) as u64
-    });
+    let since = payload
+        .since
+        .as_ref()
+        .map(|s| vti_rooms::clock::unix_secs(s.system_time()));
     let offset = match payload.cursor.as_ref() {
         None => 0,
         Some(c) => {

@@ -276,7 +276,7 @@ impl Transcript {
             Some("ref") => return self.numbered("ref", s),
             _ => {}
         }
-        if chrono::DateTime::parse_from_rfc3339(s).is_ok() {
+        if affinidi_time::parse_rfc3339(s).is_ok() {
             return "<time>".into();
         }
         if let Some(rest) = s.strip_prefix("urn:uuid:") {

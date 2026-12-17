@@ -240,7 +240,7 @@ pub(crate) async fn audit(state: &AppState, actor: &str, data: RoomStorageChange
 }
 
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339()
+    vta_sdk::tt_time::stamp_offset(vti_rooms::clock::now())
 }
 
 // ─── reads ───────────────────────────────────────────────────────────────
@@ -1186,7 +1186,7 @@ fn scrub(error: &str) -> String {
 /// Put, read back and delete a canary under `probe/` with the config's own store,
 /// stopping at the first failure; record the outcome as the config's last probe.
 async fn run_probe(state: &AppState, id: &str) -> Result<Value, vti_common::error::AppError> {
-    let probed_at = chrono::Utc::now();
+    let probed_at = vti_rooms::clock::now();
     let mut steps = Vec::new();
     let mut ok = true;
     let step = |name: &str, started: std::time::Instant, result: Result<(), String>| {
@@ -1285,7 +1285,7 @@ async fn run_probe(state: &AppState, id: &str) -> Result<Value, vti_common::erro
     Ok(json!({
         "configId": id,
         "ok": ok,
-        "probedAt": probed_at.to_rfc3339(),
+        "probedAt": vta_sdk::tt_time::stamp_offset(probed_at),
         "prefix": format!("{config_prefix}{PROBE_PREFIX}"),
         "steps": steps,
     }))

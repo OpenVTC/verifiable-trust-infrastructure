@@ -1715,7 +1715,7 @@ mod key_export_tests {
             ("k-locked", KeyOrigin::Derived, Some(false)),
             ("k-inside", KeyOrigin::Internal, None),
         ] {
-            let now = chrono::Utc::now();
+            let now = crate::clock::now();
             state
                 .keys_ks
                 .insert(
@@ -1734,8 +1734,8 @@ mod key_export_tests {
                         exportable,
                         origin,
                         purpose: None,
-                        created_at: std::time::SystemTime::from(now),
-                        updated_at: std::time::SystemTime::from(now),
+                        created_at: now,
+                        updated_at: now,
                     },
                 )
                 .await
@@ -1846,7 +1846,7 @@ mod import_wrapping_key_tests {
             "type": type_uri,
             "issuer": did,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         }))
         .unwrap();

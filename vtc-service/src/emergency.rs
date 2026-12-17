@@ -35,14 +35,15 @@
 //! - The `VtcKeyBundle` — the VTC's DID + integration keys stay
 //!   put, only the admin ACL state resets.
 
+use crate::clock;
 use crate::store::keyspaces;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use crate::acl::{delete_acl_entry, list_acl_entries};
 use async_trait::async_trait;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
@@ -279,7 +280,7 @@ pub async fn run_emergency_bootstrap_with_store(
     install_store
         .mark_emergency_pending(PendingEmergencyBootstrap {
             operator_hostname: operator_hostname.clone(),
-            invoked_at: Utc::now(),
+            invoked_at: SystemTime::now(),
             dids,
         })
         .await?;
@@ -347,7 +348,7 @@ pub async fn run_emergency_bootstrap_with_store(
     let minted = mint_passkey_install_token(&signer, &issuer, INSTALL_TOKEN_DEFAULT_TTL_SECS)?;
     let claim_code = crate::install::claim_secret::generate();
     let claim_code_hash = crate::install::claim_secret::hash(&claim_code)?;
-    let exp = Utc::now() + chrono::Duration::seconds(INSTALL_TOKEN_DEFAULT_TTL_SECS as i64);
+    let exp = SystemTime::now() + clock::seconds(INSTALL_TOKEN_DEFAULT_TTL_SECS as i64);
     install_store
         .record_issued_passkey(
             &minted.jti,

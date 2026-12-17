@@ -80,7 +80,7 @@ fn signed_authenticate_doc(
     let doc_json = json!({
         "id": "urn:uuid:authn-itest-1",
         "type": "https://trusttasks.org/spec/auth/authenticate/0.3",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": did,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": { "challenge": challenge, "sessionId": session_id },
@@ -101,7 +101,11 @@ fn signed_authenticate_doc(
         Base::Base58Btc,
         sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
     doc
 }
 
@@ -112,7 +116,7 @@ async fn obtain_challenge(router: &axum::Router, did: &str) -> (String, String) 
     let doc = json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": "https://trusttasks.org/spec/auth/challenge/0.1",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": did,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": { "subject": did },
@@ -318,7 +322,7 @@ async fn tt_challenge_returns_tt_response_doc() {
     let doc = json!({
         "id": "urn:uuid:challenge-itest-1",
         "type": "https://trusttasks.org/spec/auth/challenge/0.1",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": did,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": { "subject": did },

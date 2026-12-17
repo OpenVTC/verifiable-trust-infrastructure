@@ -55,7 +55,6 @@
 //! is in any response, plan or audit row: public keys, commitments and
 //! identifiers only.
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::plan::{
@@ -350,8 +349,8 @@ struct Request<'a> {
 fn time(raw: &Value, member: &str) -> Result<Option<i64>, KeyRoleRotateError> {
     match raw.get(member).and_then(Value::as_str) {
         None => Ok(None),
-        Some(s) => DateTime::parse_from_rfc3339(s)
-            .map(|t| Some(t.timestamp()))
+        Some(s) => affinidi_time::parse_rfc3339(s)
+            .map(|t| Some(crate::clock::unix_secs(t)))
             .map_err(|e| malformed(format!("{member}: {e}"))),
     }
 }
@@ -610,9 +609,7 @@ async fn rotate(
 }
 
 fn rfc3339(secs: i64) -> String {
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
+    crate::clock::unix_rfc3339_secs(secs)
 }
 
 fn digest(request: &Request<'_>) -> Result<String, KeyRoleRotateError> {
@@ -673,7 +670,7 @@ async fn preview(
 ) -> Result<Value, KeyRoleRotateError> {
     let did = &head.record.did;
     let plans = PlanStore::new(deps.plans_ks);
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     // CONVENTIONS §6.4: a pending plan holds the role; a claimed one may
     // already have revealed the key this entry would.
     refuse_in_flight(&plans, did, &auth.did, None)
@@ -987,7 +984,7 @@ async fn apply(
             })?;
             view["publishedInVersionId"] = json!(version);
             view["rotationId"] = json!(plan.preview_id);
-            view["state"] = json!(scheduled.state_at(Utc::now().timestamp()).as_str());
+            view["state"] = json!(scheduled.state_at(crate::clock::now_secs()).as_str());
             view["activatesAt"] = json!(rfc3339(scheduled.switch_at));
             keys.push(view);
             successors.push(key_id);
@@ -1000,7 +997,7 @@ async fn apply(
             "rotationId": plan.preview_id,
             "role": request.role,
             "kind": "planned",
-            "state": if Utc::now().timestamp() < s.switch_at { "staged" } else { "overlapping" },
+            "state": if crate::clock::now_secs() < s.switch_at { "staged" } else { "overlapping" },
             "startedInVersionId": version,
             "cacheHorizonAt": rfc3339(s.cache_horizon_at),
             "activatesAt": rfc3339(s.switch_at),

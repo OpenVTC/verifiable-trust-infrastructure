@@ -6,8 +6,9 @@
 //! Break-glass ratification is held in `git_ns::tests::break_glass_queue`,
 //! beside the fixtures that make a break-glass.
 
-use chrono::Utc;
+use crate::clock;
 use serde_json::json;
+use std::time::SystemTime;
 use uuid::Uuid;
 use vti_rooms_dtg::test_support::Party;
 
@@ -326,7 +327,7 @@ async fn withdrawn(state: &AppState) -> Withdrawal {
         satisfied: true,
         needs: Vec::new(),
     };
-    crate::join::store_vetting_facts(&state.join_requests_ks, req.id, &facts, Utc::now())
+    crate::join::store_vetting_facts(&state.join_requests_ks, req.id, &facts, SystemTime::now())
         .await
         .unwrap();
     let body: vta_sdk::protocols::vetting::revoke_statement::v0_1::Payload =
@@ -473,7 +474,7 @@ async fn a_member_removed_elsewhere_closes_the_review() {
         .await
         .unwrap()
         .unwrap();
-    m.removed_at = Some(Utc::now());
+    m.removed_at = Some(SystemTime::now());
     store_member(&vtc.state.members_ks, &m).await.unwrap();
     super::refresh_all(&vtc.state).await.unwrap();
     assert_eq!(item(&vtc.state, &rec.id).await.status, Status::Cancelled);
@@ -566,7 +567,7 @@ async fn members_filter_before_paging_and_count_the_matches() {
     admin(&vtc.state).await;
     // A departed member's tombstone: a row, no ACL entry — never listed.
     let mut gone = Member::fresh("did:key:zDeparted");
-    gone.removed_at = Some(Utc::now());
+    gone.removed_at = Some(SystemTime::now());
     store_member(&vtc.state.members_ks, &gone).await.unwrap();
 
     let all = list_members_inner(
@@ -610,8 +611,8 @@ async fn members_filter_before_paging_and_count_the_matches() {
 /// of it, raised on the action list.
 async fn reported_event(state: &AppState) -> (String, String) {
     use crate::community_events as ce;
-    let now = Utc::now();
-    let start = (now + chrono::Duration::days(7)).format("%Y-%m-%dT%H:%M:%S");
+    let now = SystemTime::now();
+    let start = clock::local_secs(now + clock::days(7));
     let cal = ce::community_calendar(&state.events_ks).await.unwrap();
     let ev = ce::EventRecord {
         event_id: ce::new_event_id(),

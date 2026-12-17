@@ -73,9 +73,10 @@
 // 0.6 differs only in its framework version, and moves with the approvers.
 #![allow(deprecated)]
 
-use chrono::{DateTime, Utc};
+use crate::clock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::{info, warn};
 use vtc_audit::{AuditEvent, OperationStepUpApprovedData, OperationStepUpData};
 use vti_common::error::AppError;
@@ -986,9 +987,9 @@ fn handoff_details(handoff: &StepUpHandoff) -> Value {
 
 /// Epoch seconds as a whole-second RFC 3339 instant in UTC.
 pub fn rfc3339(epoch: u64) -> String {
-    DateTime::<Utc>::from_timestamp(i64::try_from(epoch).unwrap_or(i64::MAX), 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    clock::secs(
+        clock::from_unix_secs(i64::try_from(epoch).unwrap_or(i64::MAX)).unwrap_or(UNIX_EPOCH),
+    )
 }
 
 /// Why an approve-response was refused. Each maps onto a code
@@ -1229,9 +1230,7 @@ pub async fn approve(
                     task: pending.type_uri.clone(),
                     bound_to: pending.bound_to.clone(),
                     credential_id: cred_id_hex,
-                    expires_at: DateTime::<Utc>::from_timestamp(expires_at as i64, 0)
-                        .unwrap_or_default()
-                        .into(),
+                    expires_at: clock::from_unix_secs(expires_at as i64).unwrap_or(UNIX_EPOCH),
                 }),
             )
             .await?;
@@ -1284,7 +1283,7 @@ pub async fn approve_with_statement(
     if pending.approvers.is_empty() || pending.requester.is_some() {
         return Err(ApproveError::NoGate);
     }
-    let ts = |t: u64| DateTime::<Utc>::from_timestamp(t as i64, 0).unwrap_or_default();
+    let ts = |t: u64| clock::from_unix_secs(t as i64).unwrap_or(UNIX_EPOCH);
     let expected = super::approver::ExpectedStatement {
         purpose: attest::PayloadPurpose::StepUp,
         subject: &pending.admin_did,
@@ -1328,7 +1327,7 @@ pub async fn approve_with_statement(
                     bound_to: pending.bound_to.clone(),
                     evidence_kind: EVIDENCE_APPROVER_SIGNED.into(),
                     approver_did: approver_did.clone(),
-                    expires_at: ts(expires_at).into(),
+                    expires_at: ts(expires_at),
                 }),
             )
             .await?;
@@ -1509,8 +1508,8 @@ pub(crate) async fn verify_assertion_over_challenge(
 
 /// Remove every mark, pending or redeemable, whose life has ended. A storage
 /// bound only: both reads above already treat an expired mark as absent.
-pub async fn sweep_expired(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
-    let now = now.timestamp().max(0) as u64;
+pub async fn sweep_expired(ks: &KeyspaceHandle, now: SystemTime) -> Result<usize, AppError> {
+    let now = clock::unix_secs(now).max(0) as u64;
     let mut removed = 0;
     for (prefix, expiry) in [
         (

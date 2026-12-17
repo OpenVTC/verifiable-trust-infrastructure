@@ -48,7 +48,7 @@ fn doc_with(caller: &str, type_uri: &str, payload: Value) -> TrustTask<Value> {
     serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": caller,
         "recipient": "did:web:vta.example",
         "payload": payload,
@@ -84,7 +84,11 @@ fn answer_doc(sk: &SigningKey, payload: Value) -> TrustTask<Value> {
         Base::Base58Btc,
         sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
     doc
 }
 
@@ -349,7 +353,7 @@ async fn level_one(state: &AppState) -> String {
         .unwrap();
     let created = create_did(config).await.unwrap();
     let did = created.did().to_string();
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     vta_webvh::webvh_store::store_did(
         &state.webvh_ks,
         &vta_sdk::webvh::WebvhDidRecord {
@@ -366,8 +370,8 @@ async fn level_one(state: &AppState) -> String {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 1,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         },
     )
     .await
@@ -402,7 +406,7 @@ async fn an_identity_under_an_ineligible_method_is_refused_vti_key_171() {
     // (CONVENTIONS §3.2: criteria 1 – 6).
     let mb = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
     let did = format!("did:key:{mb}");
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let record = vta_sdk::keys::KeyRecord {
         owner: None,
         owner_handle: None,
@@ -417,8 +421,8 @@ async fn an_identity_under_an_ineligible_method_is_refused_vti_key_171() {
         exportable: None,
         origin: vta_sdk::keys::KeyOrigin::Derived,
         purpose: None,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     h.state
         .keys_ks

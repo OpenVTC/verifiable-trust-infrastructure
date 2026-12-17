@@ -16,8 +16,9 @@
 //!   invitation in force names, for the event it names — every other request is answered as an
 //!   event that does not exist (VTI-PEV-020, VTI-PEV-040).
 
-use chrono::{DateTime, Utc};
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::{DeclaredErrorCode, RejectReason, TrustTask};
 use vta_sdk::notifications::identity;
 use vti_specs::vta::events as spec;
@@ -117,7 +118,7 @@ pub(super) async fn handle_invitations_send(
                 .collect()
         })
         .unwrap_or_default();
-    let now = Utc::now();
+    let now = clock::now();
     let event = {
         let _g = ev::lock().await;
         let event = match find(state, auth, &doc, t::error_codes::NOT_FOUND).await {
@@ -220,7 +221,7 @@ pub(super) async fn handle_invitations_revoke(
         };
         if inv.active() {
             inv.status = "revoked".into();
-            inv.updated_at = Utc::now();
+            inv.updated_at = clock::now();
             if let Err(e) = hi::put_invitation(&state.calendar_ks, &inv).await {
                 return app_error_to_reject(&doc, e);
             }
@@ -324,7 +325,7 @@ pub(super) async fn handle_registrations_decide(
     let reg_id = str_of(p, "registrationId").unwrap_or_default();
     let decision = str_of(p, "decision").unwrap_or_default();
     let note = str_of(p, "note").map(str::to_string);
-    let now = Utc::now();
+    let now = clock::now();
     let _g = ev::lock().await;
     let event = match find(state, auth, &doc, t::error_codes::NOT_FOUND).await {
         Ok(e) => e,
@@ -586,10 +587,8 @@ fn answers_ok(e: &HostedEvent, answers: Option<&Value>) -> Result<(), String> {
     Ok(())
 }
 
-fn instant(v: &Value) -> Option<DateTime<Utc>> {
-    v.as_str()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+fn instant(v: &Value) -> Option<SystemTime> {
+    v.as_str().and_then(clock::parse)
 }
 
 pub(crate) async fn handle_invitee_register(
@@ -602,7 +601,7 @@ pub(crate) async fn handle_invitee_register(
         return r;
     }
     let p = &doc.payload;
-    let now = Utc::now();
+    let now = clock::now();
     let _g = ev::lock().await;
     let e = match invited(state, call, &doc, t::error_codes::NOT_FOUND).await {
         Ok(e) => e,
@@ -626,7 +625,8 @@ pub(crate) async fn handle_invitee_register(
     }
     let opens = instant(&settings["opensAt"]).or(e.published_at);
     let closes = instant(&settings["closesAt"]).or_else(|| e.period().map(|(s, _)| s));
-    if opens.is_some_and(|o| now < o) || closes.is_some_and(|c| now >= c) {
+    let now_at = now;
+    if opens.is_some_and(|o| now_at < o) || closes.is_some_and(|c| now_at >= c) {
         return reject_declared(
             &doc,
             t::error_codes::WINDOW_CLOSED,
@@ -803,7 +803,7 @@ pub(crate) async fn handle_invitee_withdraw(
     if let Err(r) = parse_payload::<t::Payload>(&doc) {
         return r;
     }
-    let now = Utc::now();
+    let now = clock::now();
     let _g = ev::lock().await;
     // VTI-PEV-023: the registrant, whatever became of the invitation or the event.
     let e = match invitee_event(state, call, &doc).await {
@@ -891,7 +891,7 @@ pub(crate) async fn handle_invitee_access_show(
     }
     let access = e.access.clone().unwrap_or_else(|| json!({}));
     if let Some(at) = instant(&access["revealAt"])
-        && Utc::now() < at
+        && clock::now() < at
     {
         return reject_declared(
             &doc,
@@ -914,9 +914,9 @@ pub(crate) async fn handle_invitee_mine_list(
     // VTI-PEV-031: only the signer's registrations, for the host addressed — events still
     // running at or after `from` (now) and starting before `to` (sixty days later).
     let p = &doc.payload;
-    let from = instant(&p["from"]).unwrap_or_else(Utc::now);
-    let to = instant(&p["to"]).unwrap_or(from + chrono::Duration::days(60));
-    if to <= from || to - from > chrono::Duration::days(400) {
+    let from = instant(&p["from"]).unwrap_or_else(clock::now);
+    let to = instant(&p["to"]).unwrap_or_else(|| clock::add(from, clock::days(60)));
+    if to <= from || clock::since(to, from) > clock::days(400) {
         return reject_declared(
             &doc,
             t::error_codes::RANGE_INVALID,
@@ -977,7 +977,13 @@ pub(crate) async fn handle_invitee_mine_list(
         }
     }
     items.sort_by_key(|a| a.0);
-    let binding = format!("mine|{}|{from:?}|{to:?}", call.host);
+    // chrono's `Debug` for a UTC instant, which earlier cursors were bound to.
+    let binding = format!(
+        "mine|{}|{}|{}",
+        call.host,
+        clock::rfc3339(from),
+        clock::rfc3339(to)
+    );
     let Some(offset) =
         super::hosted_events::cursor_offset(call.sender, &binding, str_of(p, "cursor"))
     else {

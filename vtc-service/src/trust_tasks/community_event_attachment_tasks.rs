@@ -13,8 +13,8 @@
 //! attachment, never who entered (VTI-EVT-246, VTI-EVT-091). Its admission is offered by the
 //! room bindings' reconciler ([`crate::groups::bindings`]), which the entry wakes.
 
-use chrono::Utc;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_audit::EventChangedData;
 use vti_specs::vtc::events::attachments::{
     add::v0_1 as att_add, enter::v0_1 as att_enter, leave::v0_1 as att_leave,
@@ -240,7 +240,7 @@ async fn handle_add(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskO
         board_id,
         election_id,
         material: p.get("material").cloned(),
-        attached_at: Utc::now(),
+        attached_at: SystemTime::now(),
         attached_by: who.did.clone(),
         removing: false,
     };
@@ -461,7 +461,7 @@ async fn handle_enter(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         Ok(r) => r,
         Err(e) => return super::event_reject(&doc, &e),
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let member_entry = match &who.member {
         Some(_) => match who.entry() {
             Some(e) => Some(e),

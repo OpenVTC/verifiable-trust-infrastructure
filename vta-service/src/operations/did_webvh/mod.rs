@@ -72,7 +72,6 @@ pub(crate) use update::{ml_kem_1024_report, publishes_xwing_key_agreement};
 use std::sync::Arc;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use chrono::Utc;
 use didwebvh_rs::create::{CreateDIDConfig, create_did};
 use didwebvh_rs::log_entry::{LogEntry, LogEntryMethods};
 use didwebvh_rs::parameters::Parameters as WebVHParameters;
@@ -1183,7 +1182,7 @@ pub async fn create_did_webvh(
         .await?
         .ok_or_else(|| AppError::NotFound(format!("context not found: {}", params.context_id)))?;
 
-    let now = Utc::now();
+    let now = crate::clock::now();
 
     // ── Final mode: client-provided pre-signed log entry ────────────
     if let Some(ref did_log) = params.did_log {
@@ -1233,7 +1232,7 @@ pub async fn create_did_webvh(
         // Optionally set as primary DID
         if params.set_primary {
             ctx.did = Some(identity.context_did());
-            ctx.updated_at = std::time::SystemTime::from(now);
+            ctx.updated_at = now;
             crate::contexts::store_context(contexts_ks, &ctx)
                 .await
                 .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -1259,8 +1258,8 @@ pub async fn create_did_webvh(
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 1,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, did_log).await?;
@@ -1289,7 +1288,7 @@ pub async fn create_did_webvh(
             // keys it already holds — nothing was minted here to report.
             additional_key_ids: std::collections::BTreeMap::new(),
             pre_rotation_key_count: 0,
-            created_at: std::time::SystemTime::from(now),
+            created_at: now,
             did_document: Some(final_did_document),
             log_entry: Some(did_log.clone()),
             did_method: Some(applied.method),
@@ -1713,7 +1712,7 @@ pub async fn create_did_webvh(
         if let Some(ref did) = ctx.did {
             vars.insert_string("CONTEXT_DID", did.clone());
         }
-        vars.insert_string("NOW", Utc::now().to_rfc3339());
+        vars.insert_string("NOW", vta_sdk::tt_time::now_rfc3339_offset());
         // The ML-KEM-1024 key-agreement key this VTA minted.
         if let Some(key) = &ml_kem_key {
             vars.insert_string(
@@ -2031,7 +2030,7 @@ pub async fn create_did_webvh(
 
     let signing_hash = Secret::base58_hash_string(&derived.signing_pub)
         .map_err(|e| AppError::Internal(format!("hash genesis signing pubkey: {e}")))?;
-    let now_ts = Utc::now();
+    let now_ts = crate::clock::now();
     let signing_handle = webvh_keys::WebvhKeyHandle {
         scid: scid.clone(),
         version_id: genesis_version_id.clone(),
@@ -2076,7 +2075,7 @@ pub async fn create_did_webvh(
     // Optionally set as primary DID
     if params.set_primary {
         ctx.did = Some(identity.context_did());
-        ctx.updated_at = std::time::SystemTime::from(now);
+        ctx.updated_at = now;
         crate::contexts::store_context(contexts_ks, &ctx)
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -2108,8 +2107,8 @@ pub async fn create_did_webvh(
             log_entry_count: 1,
             pre_rotation_count: pre_rotation_keys.len() as u32,
             next_fragment_id: vm_ids.next_fragment_id,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, &log_content).await?;
@@ -2136,7 +2135,7 @@ pub async fn create_did_webvh(
             ka_key_id: ka_vm_id.clone(),
             additional_key_ids: vm_ids.additional_signing.clone(),
             pre_rotation_key_count: pre_rotation_keys.len() as u32,
-            created_at: std::time::SystemTime::from(now),
+            created_at: now,
             did_document: Some(final_did_document),
             log_entry: Some(log_content),
             did_method: Some(applied.method),
@@ -2182,8 +2181,8 @@ pub async fn create_did_webvh(
             log_entry_count: 1,
             pre_rotation_count: pre_rotation_keys.len() as u32,
             next_fragment_id: vm_ids.next_fragment_id,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, &log_content).await?;
@@ -2221,7 +2220,7 @@ pub async fn create_did_webvh(
             ka_key_id: ka_vm_id.clone(),
             additional_key_ids: vm_ids.additional_signing.clone(),
             pre_rotation_key_count: pre_rotation_keys.len() as u32,
-            created_at: std::time::SystemTime::from(now),
+            created_at: now,
             did_document: Some(final_did_document),
             log_entry: Some(log_content),
             did_method: Some(applied.method),
@@ -2970,7 +2969,7 @@ async fn revoke_credentials_for_did(
         if record.holder != did || record.revoked_at.is_some() {
             continue;
         }
-        record.revoked_at = Some(chrono::Utc::now().to_rfc3339());
+        record.revoked_at = Some(vta_sdk::tt_time::now_rfc3339_offset());
         record.revocation_reason = Some("holder DID deleted".to_string());
         let bytes = serde_json::to_vec(&record)
             .map_err(|e| AppError::Internal(format!("re-encode credential record: {e}")))?;
@@ -3084,7 +3083,7 @@ mod tests {
         .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).expect("keyspace");
 
-        let now = Utc::now();
+        let now = crate::clock::now();
         let did = "did:webvh:QmTest:example.com:abc";
         webvh_store::store_did(
             &webvh_ks,
@@ -3098,8 +3097,8 @@ mod tests {
                 log_entry_count: 1,
                 pre_rotation_count: 0,
                 next_fragment_id: 1,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
             },
         )
         .await
@@ -3744,7 +3743,7 @@ mod reserved_template_vars_tests {
                     id: 0,
                     seed_hex: None,
                     seed_enc: None,
-                    created_at: Utc::now().into(),
+                    created_at: crate::clock::now(),
                     retired_at: None,
                 },
             )

@@ -57,11 +57,12 @@ pub(crate) fn kick() {
 }
 
 fn rfc3339(secs: u64) -> Option<String> {
-    chrono::DateTime::from_timestamp(secs as i64, 0).map(|t| t.to_rfc3339())
+    let t = affinidi_time::from_unix_seconds(i64::try_from(secs).ok()?)?;
+    vta_sdk::tt_time::rfc3339_offset(t).ok()
 }
 
 fn now_secs() -> u64 {
-    chrono::Utc::now().timestamp().max(0) as u64
+    vti_rooms::clock::unix_secs(vti_rooms::clock::now())
 }
 
 /// The members `migrate` and `rooms/get` share: the state and why it is paused or

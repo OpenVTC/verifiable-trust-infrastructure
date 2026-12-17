@@ -27,10 +27,11 @@
 //! }
 //! ```
 
+use crate::clock;
 use affinidi_status_list::BitstringStatusList;
 use affinidi_vc::{CredentialBuilder, VerifiableCredential};
-use chrono::Utc;
 use serde_json::{Map, Value as JsonValue};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use crate::credentials::LocalSigner;
@@ -76,7 +77,7 @@ pub async fn build_status_list_credential(
     );
     subject.insert("encodedList".into(), JsonValue::String(encoded));
 
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut vc = CredentialBuilder::v2()
         .issuer_uri(signer.issuer_did().to_string())
         .add_type(BITSTRING_STATUS_LIST_VC_TYPE)
@@ -110,8 +111,8 @@ fn encode_bits(state: &StatusListState) -> Result<String, affinidi_status_list::
     bsl.encode()
 }
 
-fn rfc3339(t: chrono::DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 fn attach_top_level_id(vc: &mut VerifiableCredential, id: &str) -> Result<(), AppError> {

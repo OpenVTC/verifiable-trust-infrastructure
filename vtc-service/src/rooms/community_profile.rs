@@ -50,9 +50,9 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::Payload;
 use vti_common::error::AppError;
 use vti_specs::rooms::keys::profile::{read::v0_1 as profile_read, write::v0_1 as profile_write};
@@ -124,14 +124,12 @@ async fn put_members_record(
     Ok(())
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    vti_rooms::clock::rfc3339_secs(t)
 }
 
-fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
+fn parse_time(s: &str) -> Option<SystemTime> {
+    vti_rooms::clock::parse_rfc3339(s)
 }
 
 /// `roomProfile` in create 0.3's and update 0.2's response.
@@ -309,7 +307,7 @@ pub async fn update_needs_write(
 /// Write `room`'s profile now — one attempt — and record what happened. `Pending` on any
 /// failure, which the sweeper then owns. Never an error for the caller's request: a store
 /// failure is logged and answered `pending`.
-pub async fn write_now(state: &AppState, room: &OwnedRoom, now: DateTime<Utc>) -> ProfileOutcome {
+pub async fn write_now(state: &AppState, room: &OwnedRoom, now: SystemTime) -> ProfileOutcome {
     match attempt(state, room, now).await {
         Ok(outcome) => outcome,
         Err(e) => {
@@ -324,7 +322,7 @@ pub async fn write_now(state: &AppState, room: &OwnedRoom, now: DateTime<Utc>) -
 async fn attempt(
     state: &AppState,
     room: &OwnedRoom,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<ProfileOutcome, AppError> {
     let mut rec = record(&state.community_rooms, &room.room_id)
         .await?
@@ -520,7 +518,7 @@ fn holder_error(e: &HolderError) -> String {
 
 /// The wait after `attempts` consecutive failures: half the capped exponential ceiling,
 /// plus up to the other half at random.
-fn backoff(attempts: u32) -> chrono::Duration {
+fn backoff(attempts: u32) -> Duration {
     use rand::RngExt as _;
     let factor = 1u32
         .checked_shl(attempts.saturating_sub(1))
@@ -528,7 +526,7 @@ fn backoff(attempts: u32) -> chrono::Duration {
     let ceiling = RETRY_BASE.saturating_mul(factor).min(RETRY_CAP).as_secs();
     let half = ceiling / 2;
     let secs = half + rand::rng().random_range(0..=ceiling - half);
-    chrono::Duration::seconds(secs as i64)
+    Duration::from_secs(secs)
 }
 
 /// Run the sweeper until shutdown.
@@ -541,7 +539,7 @@ pub fn spawn(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) 
                 _ = tokio::time::sleep(wait) => {}
             }
             wait = TICK;
-            if let Err(e) = sweep(&state, Utc::now()).await {
+            if let Err(e) = sweep(&state, vti_rooms::clock::now()).await {
                 tracing::warn!(error = %e, "community room profile pass failed");
             }
         }
@@ -557,7 +555,7 @@ pub struct SweepReport {
 
 /// One pass at `now`: write every pending profile that is due, for a room this community
 /// still hosts and owns.
-pub async fn sweep(state: &AppState, now: DateTime<Utc>) -> Result<SweepReport, AppError> {
+pub async fn sweep(state: &AppState, now: SystemTime) -> Result<SweepReport, AppError> {
     let mut report = SweepReport::default();
     let vtc_did = state.config.read().await.vtc_did.clone();
     let Some(vtc_did) = vtc_did else {

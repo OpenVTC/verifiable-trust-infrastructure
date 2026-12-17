@@ -127,6 +127,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tracing::warn;
 use vtc_audit::AuditEvent;
 use vti_common::error::AppError;
@@ -1448,7 +1449,7 @@ pub async fn after_reduction(
             after,
             agreement,
             decided_by,
-            chrono::Utc::now(),
+            SystemTime::now(),
             reason,
         )
         .await;

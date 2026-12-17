@@ -1,7 +1,8 @@
+use crate::clock;
 use axum::Json;
 use axum::extract::State;
-use chrono::{DateTime, Utc};
 use serde::Serialize;
+use std::time::SystemTime;
 use tracing::debug;
 use vti_common::error::AppError;
 
@@ -99,9 +100,13 @@ pub struct DiagnosticsResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oldest_pending_age_seconds: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_success_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_success_at: Option<SystemTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_failure_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_failure_at: Option<SystemTime>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     /// DID of the VTA the VTC was provisioned against. Moved here
@@ -270,11 +275,13 @@ pub struct BackingOff {
     pub count: u64,
     /// When the soonest of them is next attempted. Absent when `count` is 0.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_attempt_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub next_attempt_at: Option<SystemTime>,
 }
 
 impl BackingOff {
-    fn of(jobs: &[crate::registry::SyncJob], now: DateTime<Utc>) -> Self {
+    fn of(jobs: &[crate::registry::SyncJob], now: SystemTime) -> Self {
         let waiting: Vec<_> = jobs
             .iter()
             .filter(|j| {
@@ -327,14 +334,20 @@ pub struct FailedSyncJob {
     /// The registry's last answer, verbatim.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: SystemTime,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_attempted_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_attempted_at: Option<SystemTime>,
     /// When the retention sweeper will purge this row
     /// (`last_attempted_at` — or `created_at` — plus the configured
     /// `join_requests` retention window). After that the failure is gone
     /// and the member is still unpublished, so it is a deadline, not a fix.
-    pub purge_due_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub purge_due_at: SystemTime,
 }
 
 /// `vtc/registry/diagnostics/0.1` — the reconciler's health, for an
@@ -342,7 +355,7 @@ pub struct FailedSyncJob {
 /// (`trust_tasks::admin_tasks`); there is no REST route.
 pub(crate) async fn diagnostics(state: &AppState) -> Result<DiagnosticsResponse, AppError> {
     let jobs = list_sync_jobs(&state.sync_queue_ks).await?;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let queue_depth = jobs
         .iter()
         .filter(|j| {
@@ -381,7 +394,7 @@ pub(crate) async fn diagnostics(state: &AppState) -> Result<DiagnosticsResponse,
                 last_error: j.last_error.clone(),
                 created_at: j.created_at,
                 last_attempted_at: j.last_attempted_at,
-                purge_due_at: gave_up_at + chrono::Duration::days(retention_days as i64),
+                purge_due_at: gave_up_at + clock::days(retention_days as i64),
             }
         })
         .collect();
@@ -391,7 +404,7 @@ pub(crate) async fn diagnostics(state: &AppState) -> Result<DiagnosticsResponse,
     let oldest_pending_age_seconds = jobs
         .iter()
         .filter(|j| j.state == crate::registry::SyncJobState::Pending && j.next_attempt_at <= now)
-        .map(|j| (now - j.created_at).num_seconds())
+        .map(|j| clock::secs_between(now, j.created_at))
         .max();
 
     let backing_off = BackingOff::of(&jobs, now);

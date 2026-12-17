@@ -61,7 +61,7 @@ async fn waived_rows(f: &Fixture) -> Vec<SingleAdminModeData> {
 }
 
 /// Every audit event, oldest first, with its timestamp.
-async fn audit_events(f: &Fixture) -> Vec<(chrono::DateTime<chrono::Utc>, AuditEvent)> {
+async fn audit_events(f: &Fixture) -> Vec<(std::time::SystemTime, AuditEvent)> {
     let mut out: Vec<_> = f
         .vtc
         .state
@@ -71,12 +71,7 @@ async fn audit_events(f: &Fixture) -> Vec<(chrono::DateTime<chrono::Utc>, AuditE
         .unwrap()
         .into_iter()
         .filter_map(|(_, v)| serde_json::from_slice::<vtc_audit::AuditEnvelope>(&v).ok())
-        .map(|env| {
-            (
-                chrono::DateTime::<chrono::Utc>::from(env.timestamp),
-                env.event,
-            )
-        })
+        .map(|env| (env.timestamp, env.event))
         .collect();
     out.sort_by_key(|(t, _)| *t);
     out

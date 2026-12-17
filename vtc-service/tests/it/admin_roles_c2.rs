@@ -9,6 +9,8 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
+use vtc_service::clock;
 use vti_rooms_dtg::test_support::Party;
 
 use vtc_service::acl::roles::codes::*;
@@ -622,7 +624,7 @@ fn signing_key(p: &Party) -> ed25519_dalek::SigningKey {
 }
 
 fn link_proof(new: &Party, aud: &str, ttl: u64) -> String {
-    let now = chrono::Utc::now().timestamp() as u64;
+    let now = clock::unix_secs(SystemTime::now()) as u64;
     vta_sdk::protocols::acl_management::swap::build_swap_presentation(
         &signing_key(new),
         &new.did,

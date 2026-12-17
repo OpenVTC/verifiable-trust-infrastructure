@@ -15,8 +15,8 @@
 
 use affinidi_status_list::StatusPurpose;
 use axum::http::StatusCode;
-use chrono::Utc;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_audit::AuditEvent;
 use vti_rooms_dtg::test_support::Party;
 
@@ -87,9 +87,9 @@ async fn activate_admission_policy(fix: &Fixture, src: &str) {
             purpose: PolicyPurpose::Admission,
             rego_source: src.into(),
             sha256: Sha256::digest(src.as_bytes()).into(),
-            activated_at: Some(Utc::now()),
+            activated_at: Some(SystemTime::now()),
             author_did: "did:key:test".into(),
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             version: 2,
             name: None,
             description: None,

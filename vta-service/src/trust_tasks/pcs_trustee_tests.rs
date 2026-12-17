@@ -100,8 +100,8 @@ fn key_from_seed(seed: u8) -> (String, HolderKey) {
 }
 
 fn manifest(trustees: &[String], ballot_box: &str) -> Value {
-    let now = chrono::Utc::now();
-    let t = |d: chrono::DateTime<chrono::Utc>| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = crate::clock::now();
+    let t = |d: std::time::SystemTime| crate::clock::rfc3339_secs(d);
     json!({
         "electionId": "sealed-2027", "community": community(),
         "questions": [{ "key": "chair", "type": "choice",
@@ -110,9 +110,9 @@ fn manifest(trustees: &[String], ballot_box: &str) -> Value {
         "secrecy": "sealed",
         "trustees": { "dids": trustees, "threshold": 2 },
         "roll": { "rule": "members" },
-        "registrationOpensAt": t(now - chrono::Duration::days(2)),
-        "votingOpensAt": t(now - chrono::Duration::hours(1)),
-        "votingClosesAt": t(now + chrono::Duration::days(1)),
+        "registrationOpensAt": t(now - crate::clock::days(2)),
+        "votingOpensAt": t(now - std::time::Duration::from_hours(1)),
+        "votingClosesAt": t(now + crate::clock::days(1)),
         "revote": "replace",
         "board": { "visibility": "public", "auditors": [] }, "ballotBox": ballot_box,
         "binding": false, "allowEarlyClose": true, "resultsBeforeClose": false,
@@ -140,7 +140,7 @@ async fn signed_by(key: &HolderKey, issuer: &str, task: &str, to: &str, payload:
         "type": format!("https://trusttasks.org/spec/voting/{task}/0.1"),
         "issuer": issuer,
         "recipient": to,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     }))
     .unwrap();
@@ -157,18 +157,14 @@ async fn authorize(
     reg: &Registrar,
     m: &Value,
     box_did: &str,
-    at: chrono::DateTime<chrono::Utc>,
+    at: std::time::SystemTime,
 ) -> Value {
     let sel = json!({ "community": community(), "electionId": m["electionId"] });
     let mut read = sel.clone();
     read["from"] = json!(0);
     read["limit"] = json!(1000);
     let entries: Vec<Value> = bb
-        .board_read(
-            BoxCaller::Did(community()),
-            &read,
-            std::time::SystemTime::from(at),
-        )
+        .board_read(BoxCaller::Did(community()), &read, at)
         .unwrap()["entries"]
         .as_array()
         .unwrap()
@@ -207,8 +203,7 @@ async fn authorize(
         payload,
     )
     .await;
-    bb.trustees_authorize(community(), &doc, std::time::SystemTime::from(at))
-        .unwrap();
+    bb.trustees_authorize(community(), &doc, at).unwrap();
     doc
 }
 
@@ -252,12 +247,12 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
     let reg = Registrar::generate(community(), &mut rng).unwrap();
     let params = params_for(&reg, &m);
     let mut bb = BallotBox::new(&box_did);
-    let now = chrono::Utc::now;
+    let now = crate::clock::now;
     bb.register(
         community(),
         &json!({ "community": community(), "manifest": m,
                  "manifestDigest": digest_multibase(&digest), "parameters": params }),
-        std::time::SystemTime::from(now() - chrono::Duration::hours(2)),
+        now() - std::time::Duration::from_hours(2),
     )
     .unwrap();
     let sel = json!({ "community": community(), "electionId": "sealed-2027" });
@@ -277,9 +272,8 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
             .clone();
         let signer = proven(&d).await;
         assert_eq!(d["recipient"], box_did.as_str());
-        let before = now() - chrono::Duration::hours(2);
-        bb.trustees_enrol(&signer, &d, std::time::SystemTime::from(before))
-            .unwrap();
+        let before = now() - std::time::Duration::from_hours(2);
+        bb.trustees_enrol(&signer, &d, before).unwrap();
         // A repeat is the same transport key, which the box answers as the first.
         let again = ok(&handle_trustee_enrol(
             &state,
@@ -297,13 +291,9 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
             d["payload"]["transportKey"]
         );
     }
-    let before = || now() - chrono::Duration::hours(2);
+    let before = || now() - std::time::Duration::from_hours(2);
     let status = bb
-        .trustees_status(
-            BoxCaller::Anonymous,
-            &sel,
-            std::time::SystemTime::from(before()),
-        )
+        .trustees_status(BoxCaller::Anonymous, &sel, before())
         .unwrap();
     assert_eq!(status["phase"], "dealing");
     for p in &personas {
@@ -318,15 +308,10 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
         )
         .await)["document"]
             .clone();
-        bb.trustees_deal(&proven(&d).await, &d, std::time::SystemTime::from(before()))
-            .unwrap();
+        bb.trustees_deal(&proven(&d).await, &d, before()).unwrap();
     }
     let status = bb
-        .trustees_status(
-            BoxCaller::Anonymous,
-            &sel,
-            std::time::SystemTime::from(before()),
-        )
+        .trustees_status(BoxCaller::Anonymous, &sel, before())
         .unwrap();
     for p in &personas {
         let out = ok(&handle_trustee_keys(
@@ -341,15 +326,11 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
         .await);
         assert_eq!(out["complaints"], json!([]));
         let d = out["document"].clone();
-        bb.trustees_confirm(&proven(&d).await, &d, std::time::SystemTime::from(before()))
+        bb.trustees_confirm(&proven(&d).await, &d, before())
             .unwrap();
     }
     let status = bb
-        .trustees_status(
-            BoxCaller::Anonymous,
-            &sel,
-            std::time::SystemTime::from(before()),
-        )
+        .trustees_status(BoxCaller::Anonymous, &sel, before())
         .unwrap();
     assert_eq!(status["phase"], "keyed");
     for p in &personas {
@@ -432,9 +413,7 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
         !cast_doc.to_string().contains("\"ben\""),
         "the plaintext ballot never leaves"
     );
-    let receipt_payload = bb
-        .cast_encrypted(&cast_doc["payload"], std::time::SystemTime::from(now()))
-        .unwrap();
+    let receipt_payload = bb.cast_encrypted(&cast_doc["payload"], now()).unwrap();
     // The cleartext task refuses a sealed election's ballot.
     assert_eq!(
         code(
@@ -456,7 +435,7 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1#response",
         "issuer": box_did,
-        "issuedAt": now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": crate::clock::rfc3339_secs(now()),
         "payload": receipt_payload,
     }))
     .unwrap();
@@ -478,24 +457,15 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
     // The community closes and authorizes exactly the decryption the board calls for; two
     // trustees decrypt that, and the box publishes the result.
     let closed = now();
-    bb.close(community(), &sel, std::time::SystemTime::from(closed))
-        .unwrap();
+    bb.close(community(), &sel, closed).unwrap();
     let status = bb
-        .trustees_status(
-            BoxCaller::Anonymous,
-            &sel,
-            std::time::SystemTime::from(now()),
-        )
+        .trustees_status(BoxCaller::Anonymous, &sel, now())
         .unwrap();
     assert_eq!(status["phase"], "decrypting");
     assert!(status.get("authorization").is_none());
     authorize(&mut bb, &reg, &m, &box_did, now()).await;
     let status = bb
-        .trustees_status(
-            BoxCaller::Anonymous,
-            &sel,
-            std::time::SystemTime::from(now()),
-        )
+        .trustees_status(BoxCaller::Anonymous, &sel, now())
         .unwrap();
     for p in &personas[1..] {
         let d = ok(&handle_trustee_decrypt(
@@ -509,8 +479,7 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
         )
         .await)["document"]
             .clone();
-        bb.trustees_decrypt(&proven(&d).await, &d, std::time::SystemTime::from(now()))
-            .unwrap();
+        bb.trustees_decrypt(&proven(&d).await, &d, now()).unwrap();
     }
     // A trustee's VTA decrypts nothing the community did not authorize, and one set only
     // (CONVENTIONS §9.7): not an authorization the ballot box signed, not targets other than the
@@ -564,13 +533,7 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
     let out = handle_trustee_decrypt(&state, &auth, decrypt_with(one, second)).await;
     assert_eq!(code(&out), "vta/pcs/trustee/decrypt:alreadyDecrypted");
 
-    let result = bb
-        .result(
-            BoxCaller::Anonymous,
-            &sel,
-            std::time::SystemTime::from(now()),
-        )
-        .unwrap();
+    let result = bb.result(BoxCaller::Anonymous, &sel, now()).unwrap();
     assert_eq!(
         result["result"]["questions"][0]["choice"],
         json!({ "ana": 0, "ben": 1 })
@@ -827,11 +790,9 @@ async fn the_trustee_tasks_refuse_with_the_codes_their_specifications_declare() 
     );
     let mut later = m.clone();
     later["electionId"] = json!("later-2027");
-    let soon = chrono::Utc::now() + chrono::Duration::days(1);
-    later["votingOpensAt"] = json!(soon.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-    later["votingClosesAt"] = json!(
-        (soon + chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    );
+    let soon = crate::clock::now() + crate::clock::days(1);
+    later["votingOpensAt"] = json!(crate::clock::rfc3339_secs(soon));
+    later["votingClosesAt"] = json!(crate::clock::rfc3339_secs(soon + crate::clock::days(1)));
     ok(&handle_voter_register(
         &state,
         &auth,
@@ -890,15 +851,12 @@ async fn a_trustee_reads_its_election_on_a_private_board_through_the_vta() {
         &json!({ "community": community(), "manifest": m,
                  "manifestDigest": digest_multibase(&digest),
                  "parameters": params_for(&reg, &m) }),
-        std::time::SystemTime::from(chrono::Utc::now() - chrono::Duration::hours(2)),
+        crate::clock::now() - std::time::Duration::from_hours(2),
     )
     .unwrap();
-    let now = chrono::Utc::now() - chrono::Duration::hours(2);
+    let now = crate::clock::now() - std::time::Duration::from_hours(2);
     let sel = json!({ "community": community(), "electionId": "sealed-2027" });
-    assert!(
-        bb.show(BoxCaller::Anonymous, &sel, std::time::SystemTime::from(now))
-            .is_err()
-    );
+    assert!(bb.show(BoxCaller::Anonymous, &sel, now).is_err());
 
     let read_at = |uri: &'static str, which: &str, trustee: &str| {
         trustee_doc(uri, trustee, json!({ "ballotBox": box_did, "read": which }))
@@ -945,12 +903,8 @@ async fn a_trustee_reads_its_election_on_a_private_board_through_the_vta() {
     assert_eq!(d["payload"], sel);
     let signer = proven(d).await;
     assert_eq!(
-        bb.show(
-            BoxCaller::Did(&signer),
-            &d["payload"],
-            std::time::SystemTime::from(now)
-        )
-        .unwrap()["manifest"],
+        bb.show(BoxCaller::Did(&signer), &d["payload"], now)
+            .unwrap()["manifest"],
         m
     );
     let status = ok(&handle_trustee_read(&state, &auth, read("status", &personas[0])).await);
@@ -961,12 +915,8 @@ async fn a_trustee_reads_its_election_on_a_private_board_through_the_vta() {
     );
     let signer = proven(d).await;
     assert_eq!(
-        bb.trustees_status(
-            BoxCaller::Did(&signer),
-            &d["payload"],
-            std::time::SystemTime::from(now)
-        )
-        .unwrap()["phase"],
+        bb.trustees_status(BoxCaller::Did(&signer), &d["payload"], now)
+            .unwrap()["phase"],
         "enrolling"
     );
 
@@ -1009,13 +959,13 @@ async fn a_trustee_vta_acts_on_signed_steps_only() {
     let mut rng = StdRng::seed_from_u64(0xC5);
     let reg = Registrar::generate(community(), &mut rng).unwrap();
     let mut bb = BallotBox::new(&box_did);
-    let before = chrono::Utc::now() - chrono::Duration::hours(2);
+    let before = crate::clock::now() - std::time::Duration::from_hours(2);
     bb.register(
         community(),
         &json!({ "community": community(), "manifest": m,
                  "manifestDigest": digest_multibase(&digest),
                  "parameters": params_for(&reg, &m) }),
-        std::time::SystemTime::from(before),
+        before,
     )
     .unwrap();
     let sel = json!({ "community": community(), "electionId": "sealed-2027" });
@@ -1042,8 +992,7 @@ async fn a_trustee_vta_acts_on_signed_steps_only() {
     )
     .await)["document"]
         .clone();
-    bb.trustees_enrol(&held, &d, std::time::SystemTime::from(before))
-        .unwrap();
+    bb.trustees_enrol(&held, &d, before).unwrap();
     let secrets: Vec<TransportSecret> = (2..=3)
         .map(|j| TransportSecret::generate(j, &mut rng))
         .collect();
@@ -1058,17 +1007,12 @@ async fn a_trustee_vta_acts_on_signed_steps_only() {
             with(json!({ "transportKey": vti_voting::wire::transport_key_value(&tk) })),
         )
         .await;
-        bb.trustees_enrol(did, &doc, std::time::SystemTime::from(before))
-            .unwrap();
+        bb.trustees_enrol(did, &doc, before).unwrap();
         enrolments.push(doc);
     }
     let steps = |bb: &mut BallotBox| {
-        bb.trustees_status(
-            BoxCaller::Did(community()),
-            &sel,
-            std::time::SystemTime::from(before),
-        )
-        .unwrap()["steps"]
+        bb.trustees_status(BoxCaller::Did(community()), &sel, before)
+            .unwrap()["steps"]
             .clone()
     };
     let enrolled = steps(&mut bb);
@@ -1083,8 +1027,7 @@ async fn a_trustee_vta_acts_on_signed_steps_only() {
     };
     let d = ok(&handle_trustee_deal(&state, &auth, deal_doc(enrolled.clone())).await)["document"]
         .clone();
-    bb.trustees_deal(&held, &d, std::time::SystemTime::from(before))
-        .unwrap();
+    bb.trustees_deal(&held, &d, before).unwrap();
     // A ceremony with another transport key for trustee 2 — one its holder could open — gets
     // no dealing: the VTA deals to the keys it first dealt to, and no others.
     let other = TransportSecret::generate(2, &mut rng).publish(&ctx, &mut rng);
@@ -1130,8 +1073,7 @@ async fn a_trustee_vta_acts_on_signed_steps_only() {
             with(json!({ "dealing": vti_voting::wire::dealing_value(&sd) })),
         )
         .await;
-        bb.trustees_deal(did, &doc, std::time::SystemTime::from(before))
-            .unwrap();
+        bb.trustees_deal(did, &doc, before).unwrap();
     }
 
     // No share is revealed to a complaint nobody signed — the ballot box saying so is nothing.
@@ -1161,17 +1103,12 @@ async fn a_trustee_vta_acts_on_signed_steps_only() {
         with(json!({ "trustee": 2, "complaints": [1] })),
     )
     .await;
-    bb.trustees_confirm(&t2, &complaint, std::time::SystemTime::from(before))
-        .unwrap();
+    bb.trustees_confirm(&t2, &complaint, before).unwrap();
     let answered = ok(&handle_trustee_justify(&state, &auth, justify(steps(&mut bb))).await);
     assert_eq!(answered["document"]["payload"]["recipient"], 2);
     assert!(
-        bb.trustees_justify(
-            &held,
-            &answered["document"],
-            std::time::SystemTime::from(before)
-        )
-        .is_ok()
+        bb.trustees_justify(&held, &answered["document"], before)
+            .is_ok()
     );
 
     // The key forms: trustee 1 (this VTA) and trustee 3 confirm, and the VTA keeps its share.
@@ -1184,7 +1121,7 @@ async fn a_trustee_vta_acts_on_signed_steps_only() {
     };
     let out = ok(&handle_trustee_keys(&state, &auth, keys(steps(&mut bb))).await);
     assert_eq!(out["complaints"], json!([]));
-    bb.trustees_confirm(&held, &out["document"], std::time::SystemTime::from(before))
+    bb.trustees_confirm(&held, &out["document"], before)
         .unwrap();
     let confirm3 = signed_by(
         &k3,
@@ -1194,8 +1131,7 @@ async fn a_trustee_vta_acts_on_signed_steps_only() {
         with(json!({ "trustee": 3, "complaints": [] })),
     )
     .await;
-    bb.trustees_confirm(&t3, &confirm3, std::time::SystemTime::from(before))
-        .unwrap();
+    bb.trustees_confirm(&t3, &confirm3, before).unwrap();
     let formed = steps(&mut bb);
     let out = ok(&handle_trustee_keys(&state, &auth, keys(formed.clone())).await);
     assert_eq!(out["keyHeld"], true);

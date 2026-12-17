@@ -46,7 +46,9 @@ pub mod provider;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Duration, Utc};
+use std::time::{Duration, SystemTime};
+
+use crate::clock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
@@ -86,15 +88,19 @@ pub static CLOCK_OFFSET_MINUTES: std::sync::atomic::AtomicI64 =
 
 /// The time the connector tasks run at.
 #[must_use]
-pub fn now() -> DateTime<Utc> {
+pub fn now() -> SystemTime {
     #[cfg(test)]
     {
-        Utc::now()
-            + Duration::minutes(CLOCK_OFFSET_MINUTES.load(std::sync::atomic::Ordering::SeqCst))
+        clock::add_secs(
+            clock::now(),
+            CLOCK_OFFSET_MINUTES
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .saturating_mul(60),
+        )
     }
     #[cfg(not(test))]
     {
-        Utc::now()
+        clock::now()
     }
 }
 
@@ -116,7 +122,7 @@ fn pass_lock(id: &str) -> std::sync::Arc<Mutex<()>> {
 }
 
 /// Access tokens, held in memory only and never written anywhere.
-static ACCESS: LazyLock<Mutex<HashMap<String, (Zeroizing<String>, DateTime<Utc>)>>> =
+static ACCESS: LazyLock<Mutex<HashMap<String, (Zeroizing<String>, SystemTime)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Drop a connector's access token held in memory, so its next pass refreshes.
@@ -377,7 +383,8 @@ pub struct BusyChoice {
 #[serde(rename_all = "camelCase")]
 pub struct LastFault {
     pub code: String,
-    pub occurred_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub occurred_at: SystemTime,
 }
 
 /// An open device authorization, as the record keeps it: never the user code (VTI-CAL-121), and
@@ -387,10 +394,12 @@ pub struct LastFault {
 pub struct DevicePending {
     /// The client it was opened with: the grant becomes the connector's with it.
     pub client_id: String,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
     /// The provider's interval, grown by each `slow_down` (RFC 8628 §3.5).
     pub interval_secs: i64,
-    pub next_poll_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub next_poll_at: SystemTime,
     /// Opened to renew a grant the connector already holds: a refused or expired one leaves
     /// that grant in use (VTI-CAL-122).
     pub renewal: bool,
@@ -452,18 +461,32 @@ pub struct Connector {
     pub auth_seed_id: Option<u32>,
     /// The party that configured it, whose standing each written context needs (VTI-CAL-100).
     pub created_by: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_write_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_read_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub last_write_at: Option<SystemTime>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub last_read_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_fault: Option<LastFault>,
     #[serde(default)]
     pub attempts: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_attempt_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub next_attempt_at: Option<SystemTime>,
     #[serde(default)]
     pub pending_writes: u64,
     /// `remove` asked to keep the provider calendar.
@@ -614,8 +637,13 @@ fn busy_wire(b: &BusyChoice) -> Value {
     v
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::rfc3339_secs(t)
+}
+
+/// `n` minutes, for the constants here (none negative).
+fn minutes(n: i64) -> Duration {
+    Duration::from_secs(n.unsigned_abs().saturating_mul(60))
 }
 
 fn random_token(bytes: usize) -> String {
@@ -813,7 +841,8 @@ struct PendingGrant {
     state_digest: String,
     verifier: String,
     redirect_uri: String,
-    expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    expires_at: SystemTime,
     /// The id of the operator's client the grant was asked for with: the code is redeemed
     /// with it, and it becomes the connector's client only once redeemed — an abandoned
     /// reauthorization leaves the connector on the client its credential was issued to.
@@ -842,7 +871,7 @@ async fn pending_grant(state: &AppState, c: &Connector) -> Result<Option<Pending
 pub struct Authorization {
     pub url: String,
     pub state: String,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
 }
 
 impl Authorization {
@@ -860,11 +889,11 @@ async fn begin_grant(
     c: &mut Connector,
     client: &vta_config::OAuthClientConfig,
     redirect_uri: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Authorization, AppError> {
     let st = random_token(32);
     let verifier = Zeroizing::new(random_token(32));
-    let expires_at = now + Duration::minutes(AUTHORIZATION_TTL_MINUTES);
+    let expires_at = clock::add_secs(now, AUTHORIZATION_TTL_MINUTES * 60);
     let grant = PendingGrant {
         state_digest: digest(&st),
         verifier: verifier.to_string(),
@@ -911,7 +940,7 @@ pub struct DeviceStart {
     pub user_code: Zeroizing<String>,
     pub verification_uri: String,
     pub verification_uri_complete: Option<String>,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
     pub check_after_seconds: i64,
 }
 
@@ -956,7 +985,7 @@ async fn begin_device(
     state: &AppState,
     c: &mut Connector,
     client: &vta_config::OAuthClientConfig,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<DeviceStart, Refusal> {
     let d = provider::microsoft_device_authorize(&client.client_id, client.tenant.as_deref())
         .await
@@ -979,12 +1008,12 @@ async fn begin_device(
         (None, s) => s,
     };
     let interval = d.interval.max(DEVICE_MIN_INTERVAL_SECONDS);
-    let expires_at = now + Duration::seconds(d.expires_in);
+    let expires_at = clock::add_secs(now, d.expires_in);
     c.device = Some(DevicePending {
         client_id: client.client_id.clone(),
         expires_at,
         interval_secs: interval,
-        next_poll_at: now + Duration::seconds(interval),
+        next_poll_at: clock::add_secs(now, interval),
         renewal: c.seed_id.is_some(),
         previous_state,
         seed_id,
@@ -1018,11 +1047,7 @@ async fn cancel_device(state: &AppState, c: &mut Connector) -> Result<(), AppErr
 ///
 /// # Errors
 /// A store failure.
-pub async fn poll_device(
-    state: &AppState,
-    c: &Connector,
-    now: DateTime<Utc>,
-) -> Result<(), AppError> {
+pub async fn poll_device(state: &AppState, c: &Connector, now: SystemTime) -> Result<(), AppError> {
     let Some(d) = c.device.clone() else {
         return Ok(());
     };
@@ -1057,7 +1082,7 @@ pub async fn poll_device(
             change(state, &id, |r| {
                 if let Some(rd) = r.device.as_mut() {
                     rd.interval_secs = secs;
-                    rd.next_poll_at = now + Duration::seconds(secs);
+                    rd.next_poll_at = clock::add_secs(now, secs);
                 }
             })
             .await
@@ -1091,7 +1116,7 @@ async fn grant_device(
     cfg: &vta_config::CalendarConnectorsConfig,
     client: &vta_config::OAuthClientConfig,
     tokens: &provider::Tokens,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     let id = c.connector_id.as_str();
     let Some(refresh) = tokens.refresh_token.as_ref() else {
@@ -1173,7 +1198,7 @@ async fn finish_device(
     state: &AppState,
     c: &Connector,
     code: FaultCode,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     erase(state, &device_key(&c.connector_id)).await?;
     let updated = change(state, &c.connector_id, |r| {
@@ -1226,12 +1251,10 @@ fn watch_device(state: &AppState, id: &str) {
             let Some(d) = c.device else {
                 return;
             };
-            let wait = (d.next_poll_at - Utc::now())
-                .to_std()
-                .unwrap_or_default()
-                .max(std::time::Duration::from_secs(1));
+            let wait =
+                clock::since(d.next_poll_at, clock::now()).max(std::time::Duration::from_secs(1));
             tokio::time::sleep(wait).await;
-            if let Err(e) = settle_one(&state, &id, Utc::now()).await {
+            if let Err(e) = settle_one(&state, &id, clock::now()).await {
                 tracing::warn!(error = %e, "polling a device authorization failed; trying again");
                 tokio::time::sleep(std::time::Duration::from_secs(
                     u64::try_from(d.interval_secs).unwrap_or(5),
@@ -1537,7 +1560,7 @@ pub async fn create(
     state: &AppState,
     auth: &AuthClaims,
     p: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(Connector, Option<Grant>), Refusal> {
     let ctx = str_of(p, "contextId").unwrap_or_default().to_string();
     if !auth.has_context_access(&ctx) {
@@ -2032,7 +2055,7 @@ pub async fn complete(
     state: &AppState,
     auth: &AuthClaims,
     p: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Connector, Refusal> {
     let id = str_of(p, "connectorId").unwrap_or_default();
     let mut c = visible_one(state, auth, id).await?;
@@ -2165,7 +2188,7 @@ pub async fn update(
     state: &AppState,
     auth: &AuthClaims,
     p: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(Connector, Option<Grant>), Refusal> {
     let id = str_of(p, "connectorId").unwrap_or_default();
     let mut c = visible_one(state, auth, id).await?;
@@ -2386,7 +2409,7 @@ pub async fn begin_remove(
     state: &AppState,
     auth: &AuthClaims,
     p: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Connector, Refusal> {
     let id = str_of(p, "connectorId").unwrap_or_default();
     let mut c = visible_one(state, auth, id).await?;
@@ -2421,7 +2444,7 @@ pub fn kick(state: &AppState, id: &str) {
     let state = state.clone();
     let id = id.to_string();
     tokio::spawn(async move {
-        if let Err(e) = settle_one(&state, &id, Utc::now()).await {
+        if let Err(e) = settle_one(&state, &id, clock::now()).await {
             tracing::warn!(error = %e, "a calendar connector pass failed; the sweeper tries again");
         }
     });
@@ -2466,10 +2489,10 @@ fn written_digest(w: &Written) -> String {
 
 /// Whether `did` may still act in `ctx`: an ACL entry, live, whose scope covers it
 /// (VTI-CAL-100).
-async fn standing(state: &AppState, did: &str, ctx: &str, now: DateTime<Utc>) -> bool {
+async fn standing(state: &AppState, did: &str, ctx: &str, now: SystemTime) -> bool {
     match vti_common::acl::get_acl_entry(&state.acl_ks, did).await {
         Ok(Some(e)) => {
-            !e.is_expired(u64::try_from(now.timestamp()).unwrap_or(0)) && e.can_act_in(ctx)
+            !e.is_expired(u64::try_from(clock::unix_secs(now)).unwrap_or(0)) && e.can_act_in(ctx)
         }
         _ => false,
     }
@@ -2487,7 +2510,7 @@ pub async fn desired(
     state: &AppState,
     c: &Connector,
     cov: &Coverage,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<Desired>, AppError> {
     let mut out: BTreeMap<String, Desired> = BTreeMap::new();
     if !cov.writes() {
@@ -2496,8 +2519,8 @@ pub async fn desired(
     let listed = crate::operations::calendar::list(
         state,
         std::slice::from_ref(&cov.context_id),
-        now - Duration::days(WRITE_PAST_DAYS),
-        now + Duration::days(WRITE_AHEAD_DAYS),
+        clock::add_secs(now, -WRITE_PAST_DAYS * 86_400),
+        clock::add_secs(now, WRITE_AHEAD_DAYS * 86_400),
         &[],
         true,
         false,
@@ -2664,7 +2687,7 @@ async fn open(state: &AppState, c: &Connector) -> Result<Option<Session>, Fault>
                 _ => Session::Google(t),
             };
             if let Some((t, exp)) = ACCESS.lock().await.get(&c.connector_id)
-                && *exp > Utc::now()
+                && *exp > clock::now()
             {
                 return Ok(Some(wrap_token(t.clone())));
             }
@@ -2850,7 +2873,10 @@ fn backoff(attempts: u32, asked: Option<std::time::Duration>) -> Duration {
     let asked = asked.map_or(0, |d| {
         i64::try_from(d.as_secs()).unwrap_or(MAX_BACKOFF_SECONDS)
     });
-    Duration::seconds(base.max(asked) + rand::rng().random_range(0..30))
+    let secs = base
+        .max(asked)
+        .saturating_add(rand::rng().random_range(0..30));
+    Duration::from_secs(u64::try_from(secs).unwrap_or(0))
 }
 
 /// Re-read and change one connector's record under the lock, if it still exists and is in
@@ -2876,7 +2902,7 @@ async fn record_fault(
     state: &AppState,
     c: &Connector,
     f: Fault,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     let entering = if f.code.needs_reauthorization() {
         ConnectorState::ReauthorizationRequired
@@ -2887,7 +2913,7 @@ async fn record_fault(
     let updated = change(state, &c.connector_id, |r| {
         if r.state == ConnectorState::Removing {
             r.attempts = r.attempts.saturating_add(1);
-            r.next_attempt_at = Some(now + backoff(r.attempts, f.retry_after));
+            r.next_attempt_at = Some(clock::add(now, backoff(r.attempts, f.retry_after)));
             return;
         }
         r.state = entering;
@@ -2896,7 +2922,7 @@ async fn record_fault(
             occurred_at: now,
         });
         r.attempts = r.attempts.saturating_add(1);
-        r.next_attempt_at = Some(now + backoff(r.attempts, f.retry_after));
+        r.next_attempt_at = Some(clock::add(now, backoff(r.attempts, f.retry_after)));
     })
     .await?;
     if let Some(u) = updated
@@ -2922,7 +2948,7 @@ async fn record_fault(
 ///
 /// # Errors
 /// A store failure.
-pub async fn settle_one(state: &AppState, id: &str, now: DateTime<Utc>) -> Result<(), AppError> {
+pub async fn settle_one(state: &AppState, id: &str, now: SystemTime) -> Result<(), AppError> {
     let lock = pass_lock(id);
     let _pass = lock.lock().await;
     let Some(c) = get(&state.calendar_ks, id).await? else {
@@ -2941,7 +2967,7 @@ pub async fn settle_one(state: &AppState, id: &str, now: DateTime<Utc>) -> Resul
         // than any creation takes (VTI-CAL-108).
         ConnectorState::Authorizing
             if c.provisioning
-                && now - c.created_at > Duration::minutes(AUTHORIZATION_TTL_MINUTES) =>
+                && clock::since(now, c.created_at) > minutes(AUTHORIZATION_TTL_MINUTES) =>
         {
             let Some(c) = change(state, id, |r| {
                 r.state = ConnectorState::Removing;
@@ -2966,10 +2992,10 @@ pub async fn settle_one(state: &AppState, id: &str, now: DateTime<Utc>) -> Resul
 
 /// An `icsBusy` connector's pass: read the address when due and keep its busy intervals —
 /// nothing is ever written (VTI-CAL-123, 124).
-async fn ics_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Result<(), AppError> {
+async fn ics_pass(state: &AppState, c: Connector, now: SystemTime) -> Result<(), AppError> {
     let due = c.state == ConnectorState::Failing
         || c.last_read_at
-            .is_none_or(|t| now - t >= Duration::minutes(BUSY_READ_EVERY_MINUTES));
+            .is_none_or(|t| clock::since(now, t) >= minutes(BUSY_READ_EVERY_MINUTES));
     if !due {
         return Ok(());
     }
@@ -2980,7 +3006,7 @@ async fn ics_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Result<
             return record_fault(state, &c, Fault::of(FaultCode::AddressRejected), now).await;
         }
     };
-    let to = now + Duration::days(crate::operations::calendar::BUSY_HORIZON_DAYS);
+    let to = clock::add_secs(now, crate::operations::calendar::BUSY_HORIZON_DAYS * 86_400);
     let periods = match provider::ics_free_busy(&address, now, to).await {
         Ok(p) => p,
         Err(f) => return record_fault(state, &c, f, now).await,
@@ -3084,7 +3110,7 @@ async fn mark_missing(state: &AppState, c: &Connector, ctx: &str) -> Result<(), 
     Ok(())
 }
 
-async fn write_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Result<(), AppError> {
+async fn write_pass(state: &AppState, c: Connector, now: SystemTime) -> Result<(), AppError> {
     let ks = &state.calendar_ks;
     let session = match open(state, &c).await {
         Ok(Some(s)) => s,
@@ -3272,10 +3298,10 @@ async fn write_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Resul
     let mut read_at = c.last_read_at;
     if c.busy.enabled
         && c.last_read_at
-            .is_none_or(|t| now - t >= Duration::minutes(BUSY_READ_EVERY_MINUTES))
+            .is_none_or(|t| clock::since(now, t) >= minutes(BUSY_READ_EVERY_MINUTES))
     {
         let from = now;
-        let to = now + Duration::days(crate::operations::calendar::BUSY_HORIZON_DAYS);
+        let to = clock::add_secs(now, crate::operations::calendar::BUSY_HORIZON_DAYS * 86_400);
         let res = match &session {
             Session::Google(t) => {
                 provider::google_free_busy(t, &own, &c.busy.calendars, from, to).await
@@ -3338,8 +3364,34 @@ async fn write_pass(state: &AppState, c: Connector, now: DateTime<Utc>) -> Resul
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BusyRead {
-    intervals: Vec<(DateTime<Utc>, DateTime<Utc>)>,
-    read_at: DateTime<Utc>,
+    #[serde(with = "serde_intervals")]
+    intervals: Vec<(SystemTime, SystemTime)>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    read_at: SystemTime,
+}
+
+/// Intervals as `[start, end]` pairs of RFC 3339 strings, each written as a lone field is.
+mod serde_intervals {
+    use std::time::SystemTime;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct At(#[serde(with = "affinidi_time::serde_rfc3339")] SystemTime);
+
+    pub fn serialize<S: Serializer>(
+        v: &[(SystemTime, SystemTime)],
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.collect_seq(v.iter().map(|(a, b)| (At(*a), At(*b))))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Vec<(SystemTime, SystemTime)>, D::Error> {
+        let v: Vec<(At, At)> = Deserialize::deserialize(d)?;
+        Ok(v.into_iter().map(|(a, b)| (a.0, b.0)).collect())
+    }
 }
 
 /// The busy time read back that counts in `ctx` (VTI-CAL-113): from every connector reading
@@ -3352,7 +3404,7 @@ struct BusyRead {
 pub async fn busy_counted(
     state: &AppState,
     ctx: &str,
-) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>, AppError> {
+) -> Result<Vec<(SystemTime, SystemTime)>, AppError> {
     let ks = &state.calendar_ks;
     let mut out = Vec::new();
     for c in all(ks).await? {
@@ -3379,7 +3431,7 @@ pub async fn busy_counted(
 /// The removal (VTI-CAL-116, remove items 4 – 5): delete the calendar unless kept, retrying
 /// until the provider answers — giving up only when the grant or password is refused —
 /// then revoke the grant, erase the credential and what was written or read, and forget.
-async fn remove_pass(state: &AppState, c: &Connector, now: DateTime<Utc>) -> Result<(), AppError> {
+async fn remove_pass(state: &AppState, c: &Connector, now: SystemTime) -> Result<(), AppError> {
     let ks = &state.calendar_ks;
     let session = match open(state, c).await {
         Ok(s) => s,
@@ -3454,7 +3506,7 @@ async fn forget(secrets: &KeyspaceHandle, ks: &KeyspaceHandle, id: &str) -> Resu
 /// A store failure listing the connectors.
 pub async fn settle_all(state: &AppState) -> Result<(), AppError> {
     for c in all(&state.calendar_ks).await? {
-        if let Err(e) = settle_one(state, &c.connector_id, Utc::now()).await {
+        if let Err(e) = settle_one(state, &c.connector_id, clock::now()).await {
             tracing::warn!(connector = %c.connector_id, error = %e, "calendar connector pass failed; the next pass tries again");
         }
     }
@@ -3512,4 +3564,37 @@ pub async fn purge_context(
         removed += 1;
     }
     Ok(removed)
+}
+
+#[cfg(test)]
+mod chrono_form_tests {
+    use super::*;
+
+    #[test]
+    fn connector_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<Connector>(
+            r#"{"connectorId":"cc_1","contextId":"ctx","provider":"google","label":"Work","state":"active","coverage":[],"busy":{"enabled":true,"calendars":[],"contextIds":[]},"scopes":[],"createdBy":"did:example:me","createdAt":"{T}","updatedAt":"{T}","lastWriteAt":"{T}","lastReadAt":"{T}","lastFault":{"code":"providerUnreachable","occurredAt":"{T}"},"attempts":1,"nextAttemptAt":"{T}","pendingWrites":0,"keepCalendar":false,"device":{"clientId":"c","expiresAt":"{T}","intervalSecs":5,"nextPollAt":"{T}","renewal":false,"previousState":"active","seedId":1}}"#,
+        );
+    }
+
+    #[test]
+    fn pending_grant_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<PendingGrant>(
+            r#"{"stateDigest":"d","verifier":"v","redirectUri":"http://127.0.0.1/cb","expiresAt":"{T}","clientId":"c"}"#,
+        );
+    }
+
+    #[test]
+    fn busy_read_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<BusyRead>(
+            r#"{"intervals":[["{T}","{T}"],["{T}","{T}"]],"readAt":"{T}"}"#,
+        );
+    }
+
+    #[test]
+    fn busy_read_without_intervals_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<BusyRead>(
+            r#"{"intervals":[],"readAt":"{T}"}"#,
+        );
+    }
 }

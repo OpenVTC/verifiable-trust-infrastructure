@@ -126,29 +126,21 @@ mod tests {
         let horizon = w
             .expiry_horizon
             .expect("VTI-OPS-028: a horizon is advertised");
-        let issued = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0);
+        let issued = vta_sdk::tt_time::truncate_to_seconds(crate::clock::now());
         let mut doc = trust_tasks_rs::TrustTask::new(
             "urn:uuid:00000000-0000-4000-8000-000000000000".to_string(),
             "https://trusttasks.org/spec/acl/list/0.4".parse().unwrap(),
             serde_json::json!({}),
         );
         doc.issued_at = Some(vta_sdk::tt_time::stamp(issued));
-        doc.expires_at = Some(vta_sdk::tt_time::stamp(
-            issued + chrono::TimeDelta::days(365),
-        ));
+        doc.expires_at = Some(vta_sdk::tt_time::stamp(issued + crate::clock::days(365)));
         let policy = super::super::freshness_policy();
         let edge = issued + horizon + w.clock_skew;
         assert!(
-            doc.validate_freshness(
-                std::time::SystemTime::from(edge - chrono::TimeDelta::seconds(1)),
-                &policy
-            )
-            .is_ok()
+            doc.validate_freshness(edge - std::time::Duration::from_secs(1), &policy)
+                .is_ok()
         );
-        assert!(
-            doc.validate_freshness(std::time::SystemTime::from(edge), &policy)
-                .is_err()
-        );
+        assert!(doc.validate_freshness(edge, &policy).is_err());
     }
 
     /// The same property, measured the way a producer meets it: a document
@@ -159,7 +151,7 @@ mod tests {
     #[test]
     fn vti_trn_047_a_document_at_the_advertised_edge_is_accepted_and_one_past_it_refused() {
         let w = advertised();
-        let now = chrono::SubsecRound::trunc_subsecs(chrono::Utc::now(), 0);
+        let now = vta_sdk::tt_time::truncate_to_seconds(crate::clock::now());
         let doc = |issued| {
             let mut d = trust_tasks_rs::TrustTask::new(
                 "urn:uuid:00000000-0000-4000-8000-000000000000".to_string(),
@@ -173,14 +165,14 @@ mod tests {
         let edge = now - w.max_age - w.clock_skew;
         assert!(
             doc(vta_sdk::tt_time::stamp(
-                edge + chrono::TimeDelta::seconds(1)
+                edge + std::time::Duration::from_secs(1)
             ))
-            .validate_freshness(std::time::SystemTime::from(now), &policy)
+            .validate_freshness(now, &policy)
             .is_ok()
         );
         assert!(
             doc(vta_sdk::tt_time::stamp(edge))
-                .validate_freshness(std::time::SystemTime::from(now), &policy)
+                .validate_freshness(now, &policy)
                 .is_err()
         );
     }

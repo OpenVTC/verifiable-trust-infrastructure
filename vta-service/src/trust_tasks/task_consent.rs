@@ -628,7 +628,7 @@ mod tests {
                 "webvh-approvers".to_string(),
                 vec![approver.clone()],
             )]),
-            &chrono::Utc::now().to_rfc3339(),
+            &vta_sdk::tt_time::now_rfc3339_offset(),
         )
         .await
         .expect("seed the approver set into the declarative row");
@@ -676,7 +676,7 @@ mod tests {
             "type": vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2,
             "issuer": approver,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {
                 "challenge": challenge,
                 "payloadDigest": wire_digest,
@@ -758,8 +758,7 @@ mod tests {
                     "type": vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2,
                     "issuer": approver,
                     "recipient": vta_did,
-                    "issuedAt": chrono::Utc::now()
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                     "payload": {
                         "challenge": "9c1f4b7a2e6d80f35a4c9b1e7d2f6083",
                         "payloadDigest": "zQmSK9pGKFnmc77pqyNAPJyPKt8rMqctngfg3vwuMArwGYZ",
@@ -832,7 +831,7 @@ mod tests {
             &state.policy_ks,
             &[],
             &std::collections::HashMap::from([("ops".to_string(), vec![approver.clone()])]),
-            &chrono::Utc::now().to_rfc3339(),
+            &vta_sdk::tt_time::now_rfc3339_offset(),
         )
         .await
         .unwrap();
@@ -887,7 +886,7 @@ mod tests {
                 "type": vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2,
                 "issuer": approver,
                 "recipient": vta_did,
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                 "payload": payload,
             });
             let proof = DataIntegrityProof::sign(

@@ -28,12 +28,13 @@
 //! Refuses to re-run on an already-set-up daemon (config or seed
 //! present).
 
+use crate::clock;
 use crate::store::keyspaces;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use chrono::{Duration as ChronoDuration, Utc};
 use dialoguer::{Confirm, Input};
 use serde_json::Value as JsonValue;
 use tokio::sync::mpsc;
@@ -487,10 +488,7 @@ pub(crate) fn write_admin_key_file(
     match vti_common::secure_file::write_secret_file(&path, &json) {
         Ok(()) => Ok(path),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let path = dir.join(format!(
-                "admin-key.{}.json",
-                Utc::now().format("%Y%m%dT%H%M%SZ")
-            ));
+            let path = dir.join(format!("admin-key.{}.json", clock::ical(SystemTime::now())));
             vti_common::secure_file::write_secret_file(&path, &json)
                 .map_err(|e| io_err("write admin key", &path, e))?;
             Ok(path)
@@ -2354,7 +2352,7 @@ async fn mint_initial_install_token(
     })?;
     let install_ks = store.keyspace(keyspaces::INSTALL)?;
     let install_store = InstallTokenStore::new(install_ks);
-    let exp = Utc::now() + ChronoDuration::seconds(INSTALL_TOKEN_DEFAULT_TTL_SECS as i64);
+    let exp = SystemTime::now() + clock::seconds(INSTALL_TOKEN_DEFAULT_TTL_SECS as i64);
     install_store
         .record_issued_passkey(
             &minted.jti,

@@ -1,6 +1,7 @@
 //! CRUD helpers for [`super::Endorsement`] over the
 //! `endorsements:` keyspace.
 
+use std::time::SystemTime;
 use uuid::Uuid;
 use vtc_audit::AuditKey;
 use vti_common::error::AppError;
@@ -82,7 +83,7 @@ pub async fn mark_revoked(ks: &KeyspaceHandle, id: Uuid) -> Result<Option<Endors
         return Ok(None);
     };
     if row.revoked_at.is_none() {
-        row.revoked_at = Some(chrono::Utc::now());
+        row.revoked_at = Some(SystemTime::now());
         store_endorsement(ks, &row).await?;
     }
     Ok(Some(row))
@@ -187,7 +188,6 @@ pub async fn list_endorsements_matching(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use vtc_audit::AuditKeyStore;
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
@@ -216,7 +216,7 @@ mod tests {
             claim: serde_json::json!({ "level": "expert" }),
             status_list_index: 0,
             credential_id: format!("urn:uuid:{id}"),
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             revoked_at: None,
             valid_until: None,
             auto_granted: false,

@@ -308,7 +308,7 @@ pub async fn run_acl_remove(config_path: Option<PathBuf>, did: String) -> CliRes
     .record_departure(
         &did,
         crate::rooms::community::DepartureCause::AclRemoved,
-        chrono::Utc::now(),
+        SystemTime::now(),
     )
     .await?;
     crate::install::record_offline_acl_write(&store, "vtc acl remove", "remove", &did, None, &[])

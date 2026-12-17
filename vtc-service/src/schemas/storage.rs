@@ -88,8 +88,8 @@ pub async fn list_by_kind(
 mod tests {
     use super::super::{SchemaKind, is_issues_registered};
     use super::*;
-    use chrono::Utc;
     use serde_json::json;
+    use std::time::SystemTime;
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
 
@@ -114,7 +114,7 @@ mod tests {
             })),
             kind: SchemaKind::Issues,
             description: Some("Community membership".into()),
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             created_by_did: "did:key:zAdmin".into(),
         }
     }

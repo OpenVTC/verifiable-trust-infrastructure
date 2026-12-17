@@ -20,7 +20,7 @@
 //! to walk the active-pointer keyspace (9 entries max) — not the
 //! full revision history.
 
-use chrono::Utc;
+use std::time::SystemTime;
 use uuid::Uuid;
 use vtc_audit::AuditKey;
 use vti_common::error::AppError;
@@ -204,7 +204,7 @@ pub fn new_policy(
         sha256,
         activated_at: None,
         author_did,
-        created_at: Utc::now(),
+        created_at: SystemTime::now(),
         version,
         name: None,
         description: None,

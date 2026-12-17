@@ -132,9 +132,7 @@ pub(super) async fn handle_vetter_profile(
         state,
         &vetter_did,
         &body,
-        doc.issued_at
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
+        doc.issued_at.as_ref().map(|t| t.system_time()),
     )
     .await
     {
@@ -315,8 +313,8 @@ mod vetter_grant_console_key_tests {
                 admin_did: admin_did.to_string(),
                 scope: DelegationScope::Console,
                 label: None,
-                created_at: chrono::Utc::now(),
-                expires_at: chrono::Utc::now() + chrono::Duration::days(1),
+                created_at: std::time::SystemTime::now(),
+                expires_at: crate::clock::add(std::time::SystemTime::now(), crate::clock::days(1)),
                 last_used_at: None,
                 revoked_at: None,
                 revoked_by: None,

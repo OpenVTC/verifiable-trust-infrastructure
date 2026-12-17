@@ -582,7 +582,7 @@ async fn audit_list_round_trips_through_the_real_client() {
         "eventId must survive: {entry:?}"
     );
     assert!(
-        chrono::DateTime::parse_from_rfc3339(&entry.recorded_at).is_ok(),
+        affinidi_time::parse_rfc3339(&entry.recorded_at).is_ok(),
         "recordedAt must be RFC 3339, got {:?}",
         entry.recorded_at
     );
@@ -698,8 +698,8 @@ async fn webvh_get_did_round_trips_after_the_get_log_fold() {
         log_entry_count: 1,
         pre_rotation_count: 0,
         next_fragment_id: 1,
-        created_at: std::time::SystemTime::from(chrono::Utc::now()),
-        updated_at: std::time::SystemTime::from(chrono::Utc::now()),
+        created_at: affinidi_time::now(),
+        updated_at: affinidi_time::now(),
     };
     vta_service::webvh_store::store_did(&mock.ctx.webvh_ks, &record)
         .await
@@ -740,7 +740,7 @@ async fn webvh_get_did_round_trips_after_the_get_log_fold() {
                 serde_json::from_value(serde_json::json!({
                     "id": format!("urn:uuid:webvh-get-{include_log}"),
                     "type": vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0,
-                    "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                     "issuer": issuer,
                     "recipient": recipient,
                     "payload": { "did": did, "includeLog": include_log },

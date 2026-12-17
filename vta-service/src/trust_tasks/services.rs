@@ -477,7 +477,7 @@ fn mutation(
     log_entry_version_id: String,
     vta_did: String,
     serverless: bool,
-    drain_until: Option<chrono::DateTime<chrono::Utc>>,
+    drain_until: Option<std::time::SystemTime>,
     draining_mediator: Option<String>,
 ) -> Result<spec::enable::v1_1::ServiceMutationResult, AppError> {
     built(
@@ -490,7 +490,7 @@ fn mutation(
                     AppError::Internal("operation returned an empty log entry id".into())
                 })?,
             )
-            .effective_at(vta_sdk::tt_time::stamp(chrono::Utc::now()))
+            .effective_at(vta_sdk::tt_time::stamp(crate::clock::now()))
             .drain_ends_at(drain_until.map(vta_sdk::tt_time::stamp))
             .draining_mediator(draining_mediator)
             .vta_did((!vta_did.is_empty()).then_some(vta_did))
@@ -1056,7 +1056,7 @@ fn rollback_result(
     spec::rollback::v1_2::RollbackResult::builder()
         .kind(kind)
         .log_entry_version_id(new_version_id)
-        .effective_at(wrote_an_entry.then(|| vta_sdk::tt_time::stamp(chrono::Utc::now())))
+        .effective_at(wrote_an_entry.then(|| vta_sdk::tt_time::stamp(crate::clock::now())))
         .draining_mediator(draining_mediator)
         .vta_did((!vta_did.is_empty()).then_some(vta_did))
         .serverless(serverless)
@@ -1243,10 +1243,9 @@ pub(super) async fn handle_drain_list(
                             )
                             .endpoint(e.endpoint)
                             .drain_ends_at(
-                                e.drains_until
-                                    .parse::<chrono::DateTime<chrono::Utc>>()
+                                crate::clock::parse(&e.drains_until)
                                     .map(vta_sdk::tt_time::stamp)
-                                    .map_err(|_| {
+                                    .ok_or_else(|| {
                                         AppError::Internal(
                                             "drain entry has an unparseable deadline".into(),
                                         )
@@ -1330,14 +1329,8 @@ pub(super) async fn handle_report(
         Err(resp) => return resp,
     };
     // As instants: either may carry an offset.
-    let since = req
-        .since
-        .as_ref()
-        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()));
-    let until = req
-        .until
-        .as_ref()
-        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()));
+    let since = req.since.as_ref().map(|t| t.system_time());
+    let until = req.until.as_ref().map(|t| t.system_time());
     if let (Some(since), Some(until)) = (since, until)
         && since > until
     {
@@ -1357,8 +1350,10 @@ pub(super) async fn handle_report(
         Ok(r) => r,
         Err(e) => return app_error_to_reject(&doc, AppError::Internal(e.to_string())),
     };
-    let ts =
-        |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    // Whole seconds with `Z`; takes the report's instants as they are.
+    fn ts(t: impl Into<std::time::SystemTime>) -> String {
+        crate::clock::rfc3339_secs(t.into())
+    }
     let body = serde_json::json!({
         "since": report.since.map(ts),
         "until": ts(report.until),

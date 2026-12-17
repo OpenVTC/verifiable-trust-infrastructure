@@ -5,10 +5,10 @@
 //! (`acl::admin_consent::pin_for`), and that pin must be readable by every build that can hold
 //! the action.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 
 use crate::error::AppError;
 use crate::store::KeyspaceHandle;
@@ -37,7 +37,8 @@ pub enum Standing {
 #[serde(rename_all = "camelCase")]
 pub struct Delivery {
     pub attempts: u32,
-    pub next_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub next_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -50,7 +51,8 @@ pub struct PendingEnd {
     pub kind: EndKind,
     pub reason: String,
     pub attempts: u32,
-    pub next_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub next_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -77,19 +79,17 @@ pub struct Tombstone {
     pub ballot_box: String,
     #[serde(default)]
     pub checkpoints: Vec<Value>,
-    pub deleted_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub deleted_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remove_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub remove_at: Option<SystemTime>,
 }
 
 impl Tombstone {
     /// The tombstone of `rec`, removed at `remove_at` (none: kept for ever).
     #[must_use]
-    pub fn of(
-        rec: &ElectionRecord,
-        deleted_at: DateTime<Utc>,
-        remove_at: Option<DateTime<Utc>>,
-    ) -> Self {
+    pub fn of(rec: &ElectionRecord, deleted_at: SystemTime, remove_at: Option<SystemTime>) -> Self {
         Self {
             election_id: rec.election_id.clone(),
             manifest_digest: rec.manifest_digest.clone(),
@@ -149,11 +149,15 @@ pub struct ElectionRecord {
     pub standing: Standing,
     pub binding: bool,
     pub ballot_box: String,
-    pub registration_opens: DateTime<Utc>,
-    pub voting_opens: DateTime<Utc>,
-    pub voting_closes: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub registration_opens: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub voting_opens: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub voting_closes: SystemTime,
     pub created_by: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     /// The parked action a binding creation executed from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_id: Option<String>,
@@ -167,7 +171,8 @@ pub struct ElectionRecord {
     /// backup was taken is not in it, so its holder could take a second one (VTI-VOT-022): no
     /// ticket is issued after a restore, ever. Never cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub issuance_closed_by_restore: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub issuance_closed_by_restore: Option<SystemTime>,
     #[serde(default)]
     pub tickets_issued: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,7 +186,8 @@ pub struct ElectionRecord {
     /// When the community last asked for a head, by its own clock: what checkpoints are paced
     /// by, never a time the ballot box wrote into a head.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub checkpoint_asked_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub checkpoint_asked_at: Option<SystemTime>,
     /// Whether the head as it stood at close is among them.
     #[serde(default)]
     pub final_checkpoint: bool,
@@ -236,7 +242,7 @@ impl ElectionRecord {
     /// The state a reader is shown (`RegistrarState`): the record's standing, with the clock
     /// read for a registered election as the ballot box would.
     #[must_use]
-    pub fn state(&self, now: DateTime<Utc>) -> &'static str {
+    pub fn state(&self, now: SystemTime) -> &'static str {
         match self.standing {
             Standing::PendingRegistration => "pendingRegistration",
             Standing::RegistrationRefused => "registrationRefused",
@@ -267,7 +273,8 @@ impl ElectionRecord {
 pub struct TicketIssued {
     pub election_id: String,
     pub signer: String,
-    pub issued_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub issued_at: SystemTime,
     /// The request document's `id`, and a digest of its bytes as received.
     pub doc_id: String,
     pub doc_digest: String,
@@ -512,7 +519,8 @@ const PRESENTATION_PREFIX: &str = "presented:";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PresentationAccepted {
-    until: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    until: SystemTime,
 }
 
 fn presentation_key(doc_id: &str) -> String {
@@ -528,7 +536,7 @@ fn presentation_key(doc_id: &str) -> String {
 pub async fn presentation_accepted(
     ks: &KeyspaceHandle,
     doc_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     let seen: Option<PresentationAccepted> = ks.get(presentation_key(doc_id)).await?;
     Ok(seen.is_some_and(|s| s.until > now))
@@ -542,8 +550,8 @@ pub async fn presentation_accepted(
 pub async fn accept_presentation(
     ks: &KeyspaceHandle,
     doc_id: &str,
-    until: DateTime<Utc>,
-    now: DateTime<Utc>,
+    until: SystemTime,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     if presentation_accepted(ks, doc_id, now).await? {
         return Ok(false);
@@ -557,10 +565,7 @@ pub async fn accept_presentation(
 ///
 /// # Errors
 /// A store failure.
-pub async fn prune_presentations(
-    ks: &KeyspaceHandle,
-    now: DateTime<Utc>,
-) -> Result<usize, AppError> {
+pub async fn prune_presentations(ks: &KeyspaceHandle, now: SystemTime) -> Result<usize, AppError> {
     let mut gone = 0;
     for (key, raw) in ks
         .prefix_iter_raw(PRESENTATION_PREFIX.as_bytes().to_vec())
@@ -578,16 +583,16 @@ pub async fn prune_presentations(
 
 /// A registered election opening tomorrow, for tests.
 #[cfg(all(test, feature = "voting"))]
-pub(crate) fn test_record(now: DateTime<Utc>) -> ElectionRecord {
+pub(crate) fn test_record(now: SystemTime) -> ElectionRecord {
     tests::record(now)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use crate::clock;
 
-    pub(super) fn record(now: DateTime<Utc>) -> ElectionRecord {
+    pub(super) fn record(now: SystemTime) -> ElectionRecord {
         ElectionRecord {
             election_id: "agm".into(),
             manifest: Value::Null,
@@ -595,9 +600,9 @@ mod tests {
             standing: Standing::Registered,
             binding: false,
             ballot_box: "did:key:z6MkBox".into(),
-            registration_opens: now + Duration::days(1),
-            voting_opens: now + Duration::days(2),
-            voting_closes: now + Duration::days(3),
+            registration_opens: now + clock::days(1),
+            voting_opens: now + clock::days(2),
+            voting_closes: now + clock::days(3),
             created_by: "did:key:z6MkAdmin".into(),
             created_at: now,
             action_id: None,
@@ -622,17 +627,17 @@ mod tests {
 
     #[test]
     fn a_registered_election_reads_its_state_off_the_clock() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let r = record(now);
         assert_eq!(r.state(now), "registered");
-        assert_eq!(r.state(now + Duration::hours(25)), "registration");
-        assert_eq!(r.state(now + Duration::hours(49)), "voting");
-        assert_eq!(r.state(now + Duration::hours(73)), "closed");
+        assert_eq!(r.state(now + clock::hours(25)), "registration");
+        assert_eq!(r.state(now + clock::hours(49)), "voting");
+        assert_eq!(r.state(now + clock::hours(73)), "closed");
         let cancelled = ElectionRecord {
             standing: Standing::Cancelled,
             ..r
         };
-        assert_eq!(cancelled.state(now + Duration::hours(49)), "cancelled");
+        assert_eq!(cancelled.state(now + clock::hours(49)), "cancelled");
     }
 
     /// VTI-VOT-022: a rotation carries the party's tickets to its new DID, so the new DID is
@@ -650,7 +655,7 @@ mod tests {
         let ticket = |election: &str, signer: &str| TicketIssued {
             election_id: election.into(),
             signer: signer.into(),
-            issued_at: Utc::now(),
+            issued_at: SystemTime::now(),
             doc_id: "urn:uuid:1".into(),
             doc_digest: "z".into(),
             pre_credential: None,

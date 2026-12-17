@@ -42,9 +42,10 @@
 //! A certified result authorizes nothing by itself (item 12).
 
 use super::routing::{Routes, on};
-use chrono::{DateTime, Utc};
+use crate::clock;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::{Duration, SystemTime};
 use trust_tasks_rs::{RejectReason, TrustTask};
 use vtc_audit::{AuditEvent, ElectionChangedData, ElectionTicketIssuedData};
 use vti_specs::vtc::elections::{
@@ -347,7 +348,7 @@ async fn handle_create(
     }
     // The manifest as received: its digest is taken over these bytes, never a re-serialisation.
     let manifest = doc.payload["manifest"].clone();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let refuse = |e: CreateError| -> TrustTaskOutcome {
         match e {
             CreateError::InvalidManifest(reason) => reject_with_code(
@@ -572,7 +573,7 @@ async fn handle_list(
             }
         },
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let all = match store::all(state.elections.ks()).await {
         Ok(a) => a,
         Err(e) => return app_error_to_reject(&doc, &e),
@@ -622,16 +623,16 @@ async fn handle_list(
     success_response(&doc, body)
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 // ─── show ────────────────────────────────────────────────────────────────
 
 /// How long a read's presentation is accepted after the read's `issuedAt`, and how far ahead of
 /// this clock an `issuedAt` may be (show/0.6 Conformance item 8.1).
-const PRESENTATION_WINDOW: chrono::Duration = chrono::Duration::minutes(10);
-const PRESENTATION_SKEW: chrono::Duration = chrono::Duration::minutes(1);
+const PRESENTATION_WINDOW: Duration = clock::minutes(10);
+const PRESENTATION_SKEW: Duration = clock::minutes(1);
 
 /// The framework's `indeterminate` (SPEC §8.3, retryable): a presentation's check needed a
 /// reference that could not be obtained. Its `details` name only that reference's kind, never
@@ -687,7 +688,7 @@ async fn handle_tombstone_show(
         return unknown(&doc, TOMBSTONE_ERR_ELECTION_UNKNOWN);
     };
     // Items 3 – 4: as kept; a tombstone holds nothing else.
-    let stamp = |at: DateTime<Utc>| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let stamp = |at: SystemTime| clock::secs(at);
     let mut body = json!({
         "electionId": t.election_id,
         "manifestDigest": t.manifest_digest,
@@ -722,7 +723,7 @@ async fn handle_show(
         return reject;
     }
     let election_id = doc.payload["electionId"].as_str().unwrap_or_default();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let community = ops::community_did(state).await;
 
     // Item 8.1 – 8.2: a presentation in a signed, fresh document not already accepted is
@@ -733,8 +734,10 @@ async fn handle_show(
             let fresh = doc
                 .issued_at
                 .as_ref()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
-                .is_some_and(|t| t <= now + PRESENTATION_SKEW && now - t <= PRESENTATION_WINDOW);
+                .map(|t| t.system_time())
+                .is_some_and(|t| {
+                    t <= now + PRESENTATION_SKEW && clock::since(now, t) <= PRESENTATION_WINDOW
+                });
             let reused =
                 match store::presentation_accepted(state.elections.ks(), &doc.id, now).await {
                     Ok(r) => r,
@@ -904,7 +907,7 @@ async fn handle_close(
     }
     let election_id = doc.payload["electionId"].as_str().unwrap_or_default();
     let reason = doc.payload["reason"].as_str();
-    let out = ops::close(state, election_id, reason, Utc::now()).await;
+    let out = ops::close(state, election_id, reason, SystemTime::now()).await;
     let answer = match &out {
         Ok(_) => "success".to_string(),
         Err(EndError::BallotBoxRefused { code, .. }) => code.clone(),
@@ -953,7 +956,7 @@ async fn handle_cancel(
     }
     let election_id = doc.payload["electionId"].as_str().unwrap_or_default();
     let reason = doc.payload["reason"].as_str().unwrap_or_default();
-    let out = ops::cancel(state, election_id, reason, Utc::now()).await;
+    let out = ops::cancel(state, election_id, reason, SystemTime::now()).await;
     let answer = match &out {
         Ok(_) => "success".to_string(),
         Err(EndError::BallotBoxRefused { code, .. }) => code.clone(),
@@ -1016,7 +1019,7 @@ async fn handle_issue(
         Ok(bytes) => hex::encode(Sha256::digest(bytes)),
         Err(e) => return app_error_to_reject(&doc, &AppError::Internal(e.to_string())),
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let answered = |pre: String| {
         success_response(
             &doc,
@@ -1180,7 +1183,7 @@ async fn handle_certify(
     let declared = |code: &str, message: String, details: Option<Value>| {
         reject_with_code(&doc, extended_code(code), message, details)
     };
-    match ops::certify(state, election_id, &attestations, Utc::now()).await {
+    match ops::certify(state, election_id, &attestations, SystemTime::now()).await {
         Ok(c) => {
             let head_size = c.head["treeSize"].as_u64();
             let head_root = c.head["rootHash"].as_str().map(str::to_string);

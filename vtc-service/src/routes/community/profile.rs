@@ -5,8 +5,8 @@
 
 use axum::Json;
 use axum::extract::State;
-use chrono::{DateTime, Utc};
 use serde::Serialize;
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use crate::community::load_profile;
@@ -37,7 +37,9 @@ pub struct PublicCommunityProfile {
     pub public_url: Option<String>,
     pub contact_email: Option<String>,
     pub language: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub created_at: SystemTime,
     /// What this community's governance asserts about personhood.
     ///
     /// Published **unauthenticated, on purpose**. DTG Credentials puts PHC

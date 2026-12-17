@@ -1623,7 +1623,8 @@ pub async fn run_context_reprovision(
     }
     let created = match (existing, entry) {
         (None, Some(entry)) => {
-            let entry = entry.with_created_at(chrono::Utc::now().timestamp() as u64);
+            let entry =
+                entry.with_created_at(affinidi_time::unix_seconds(affinidi_time::now()) as u64);
             let written = serde_json::to_vec(&entry)?;
             crate::acl::create_acl_entry_if_absent(&state.acl_ks, &entry, None)
                 .await?

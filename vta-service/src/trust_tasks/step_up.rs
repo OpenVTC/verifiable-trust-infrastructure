@@ -697,13 +697,16 @@ pub(super) async fn handle_approve_response(
 
     // 8. Elevated ack with the updated session snapshot. The client refreshes
     //    to mint a new access token at the elevated acr (refresh preserves it).
-    let issued_at = chrono::DateTime::from_timestamp(session.created_at as i64, 0)
-        .map(|d| d.to_rfc3339())
+    let issued_at = i64::try_from(session.created_at)
+        .ok()
+        .and_then(crate::clock::from_unix_secs)
+        .map(crate::clock::rfc3339_offset)
         .unwrap_or_default();
     let expires_at = session
         .refresh_expires_at
-        .and_then(|e| chrono::DateTime::from_timestamp(e as i64, 0))
-        .map(|d| d.to_rfc3339())
+        .and_then(|e| i64::try_from(e).ok())
+        .and_then(crate::clock::from_unix_secs)
+        .map(crate::clock::rfc3339_offset)
         .unwrap_or_default();
     success_response(
         &doc,
@@ -912,7 +915,7 @@ async fn mint_pending_step_up(
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": STEP_UP_APPROVE_REQUEST_TYPE,
         "issuer": vta_did,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     });
     // Address the request to the approver for `self`/`delegated`; `delegated-any`
@@ -1262,7 +1265,7 @@ pub(crate) fn push_wake_document(
     json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": "https://trusttasks.org/spec/push/wake/0.2",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": vta_did,
         "recipient": gateway,
         "payload": {
@@ -1887,7 +1890,7 @@ mod tests {
         let doc_json = json!({
             "id": "approve-resp-1",
             "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "issuer": subject,
             "recipient": "did:web:vta.example",
             "payload": {
@@ -1912,7 +1915,7 @@ mod tests {
         let sig = sk.sign(&input);
         di.proof_value = Some(multibase::encode(Base::Base58Btc, sig.to_bytes()));
         let proof_json = serde_json::to_value(&di).unwrap();
-        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap());
+        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap().into());
         doc
     }
 
@@ -2000,6 +2003,7 @@ mod tests {
         resolver_fail_doc
             .proof
             .as_mut()
+            .and_then(|p| p.iter_mut().next())
             .unwrap()
             .verification_method = "did:webvh:QmScid:example.com:glenn#key-0".to_string();
 
@@ -2042,7 +2046,7 @@ mod tests {
         let doc_json = json!({
             "id": format!("urn:uuid:{}", Uuid::new_v4()),
             "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "issuer": issuer_did,
             "recipient": "did:web:vta.example",
             "payload": payload,
@@ -2060,7 +2064,7 @@ mod tests {
         let sig = sk.sign(&input);
         di.proof_value = Some(multibase::encode(Base::Base58Btc, sig.to_bytes()));
         let proof_json = serde_json::to_value(&di).unwrap();
-        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap());
+        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap().into());
         doc
     }
 
@@ -2674,7 +2678,7 @@ mod tests {
             serde_json::from_value(json!({
                 "id": format!("urn:uuid:{}", Uuid::new_v4()),
                 "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                 "issuer": subject_did,
                 "recipient": "did:web:vta.example",
                 "payload": payload,
@@ -2771,7 +2775,7 @@ mod tests {
         let approval: TrustTask<Value> = serde_json::from_value(json!({
             "id": format!("urn:uuid:{}", Uuid::new_v4()),
             "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "issuer": outsider,
             "recipient": "did:web:vta.example",
             "payload": {
@@ -2908,32 +2912,32 @@ mod tests {
         let approval =
             |challenge: &str, assertion: &crate::test_support::SoftAssertion| -> TrustTask<Value> {
                 serde_json::from_value(json!({
-                "id": format!("urn:uuid:{}", Uuid::new_v4()),
-                "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                "issuer": subject_did,
-                "recipient": "did:web:vta.example",
-                "payload": {
-                    "subject": subject_did,
-                    "sessionId": session_id,
-                    "challenge": challenge,
-                    "decision": "approved",
-                    "evidence": {
-                        "kind": "webauthn",
-                        "assertion": {
-                            "id": assertion.credential_id,
-                            "rawId": assertion.credential_id,
-                            "type": "public-key",
-                            "response": {
-                                "authenticatorData": assertion.authenticator_data,
-                                "clientDataJSON": assertion.client_data_json,
-                                "signature": assertion.signature,
+                    "id": format!("urn:uuid:{}", Uuid::new_v4()),
+                    "type": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7",
+                    "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+                    "issuer": subject_did,
+                    "recipient": "did:web:vta.example",
+                    "payload": {
+                        "subject": subject_did,
+                        "sessionId": session_id,
+                        "challenge": challenge,
+                        "decision": "approved",
+                        "evidence": {
+                            "kind": "webauthn",
+                            "assertion": {
+                                "id": assertion.credential_id,
+                                "rawId": assertion.credential_id,
+                                "type": "public-key",
+                                "response": {
+                                    "authenticatorData": assertion.authenticator_data,
+                                    "clientDataJSON": assertion.client_data_json,
+                                    "signature": assertion.signature,
+                                },
                             },
                         },
                     },
-                },
-            }))
-            .unwrap()
+                }))
+                .unwrap()
             };
         let b64 = |c: &str| general_purpose::URL_SAFE_NO_PAD.encode(c.as_bytes());
 
@@ -3033,7 +3037,7 @@ mod envelope_push_tests {
         let approve_request = json!({
             "id": "urn:uuid:11111111-1111-1111-1111-111111111111",
             "type": super::STEP_UP_APPROVE_REQUEST_TYPE,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "issuer": "did:key:zVta",
             "payload": { "subject": CALLER, "challenge": "c" },
         });

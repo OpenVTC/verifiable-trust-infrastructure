@@ -36,8 +36,8 @@
 //! - `claim` body fits the 8 KiB cap.
 
 use affinidi_vc::VerifiableCredential;
-use chrono::Duration;
 use serde_json::Value as JsonValue;
+use std::time::Duration;
 use vti_common::error::AppError;
 
 use super::LocalSigner;
@@ -53,7 +53,7 @@ pub const CLAIM_MAX_BYTES: usize = 8 * 1024;
 
 /// Default validity for a community statement. Mirrors the role VAC default
 /// (30d). Operators tighten via the route body's `validity_seconds`.
-pub const DEFAULT_STATEMENT_VALIDITY: Duration = Duration::days(30);
+pub const DEFAULT_STATEMENT_VALIDITY: Duration = Duration::from_secs(2592000);
 
 /// Parameters for [`build_statement`].
 #[derive(Debug, Clone)]

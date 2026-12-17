@@ -876,7 +876,7 @@ pub async fn sign_http_message(
         Some(k) => k.to_string(),
         None => default_keyid(request.named_key_id, &public),
     };
-    let created = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let created = u64::try_from(crate::clock::now_secs()).unwrap_or(0);
     let mut params = http_sig::SignatureParams::new(created, request.lifetime_secs, keyid)
         .with_label(request.label);
     if let Some(nonce) = request.nonce {
@@ -1057,7 +1057,8 @@ pub struct SignedDocument {
 
 /// How far a `created` the producer names may be from this VTA's clock
 /// (`keys/sign-document` item 10).
-pub(super) const DOCUMENT_CREATED_WINDOW: chrono::Duration = chrono::Duration::minutes(5);
+pub(super) const DOCUMENT_CREATED_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(5 * 60);
 
 /// The `maxLength` of `keys/sign-document/0.5`'s response `signerDid`: 4,096
 /// characters, which every `did:key` of a key type that signs a document fits
@@ -1271,12 +1272,13 @@ pub async fn sign_document(
 
     // Item 10: the key's signature dates the proof, so the producer cannot
     // back- or forward-date it beyond the window.
-    let now = Utc::now();
+    let now = crate::clock::now();
     let created = match created {
         Some(c) => {
-            let at = chrono::DateTime::parse_from_rfc3339(c)
+            let at = affinidi_time::parse_rfc3339(c)
                 .map_err(|e| FormatRefusal::InvalidArgument(format!("created: {e}")))?;
-            if (at.with_timezone(&Utc) - now).abs() > DOCUMENT_CREATED_WINDOW {
+            let offset = at.duration_since(now).unwrap_or_else(|e| e.duration());
+            if offset > DOCUMENT_CREATED_WINDOW {
                 return Err(FormatRefusal::InvalidArgument(format!(
                     "created {c} is more than five minutes from this VTA's clock"
                 ))
@@ -1284,7 +1286,7 @@ pub async fn sign_document(
             }
             c.to_string()
         }
-        None => now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        None => crate::clock::rfc3339_secs(now),
     };
 
     // Item 11: the proof is built here, and the suite's hash data is all that
@@ -1647,7 +1649,7 @@ mod tests {
         // Defence in depth (custody rule 6): a record already planted this way,
         // by a build before the fix or through a restore, is inert. It can be
         // neither exported nor used to sign, even by its own context's admin.
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         let planted = KeyRecord {
             owner: None,
             owner_handle: None,
@@ -1662,8 +1664,8 @@ mod tests {
             seed_id: None,
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         h.keys_ks
             .insert(keys::store_key("planted"), &planted)
@@ -1978,7 +1980,7 @@ mod tests {
         let admin = h.super_admin_auth();
 
         // A context whose policy only permits a *different* key id.
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         store_context(
             &h.contexts_ks,
             &ContextRecord {
@@ -1989,8 +1991,8 @@ mod tests {
                 parent: None,
                 base_path: "m/26'/2'/9'".into(),
                 index: 9,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
                 context_policy: Some(ContextPolicy {
                     signable_keys: Some(["allowed-key".to_string()].into_iter().collect()),
                     ..ContextPolicy::unrestricted()
@@ -2337,7 +2339,7 @@ mod tests {
         let admin = h.super_admin_auth();
 
         // A key in a context the caller does NOT hold.
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         store_context(
             &h.contexts_ks,
             &ContextRecord {
@@ -2348,8 +2350,8 @@ mod tests {
                 parent: None,
                 base_path: "m/26'/2'/31'".into(),
                 index: 31,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
                 context_policy: Some(ContextPolicy::unrestricted()),
             },
         )
@@ -2500,7 +2502,7 @@ mod tests {
         // Two tenant contexts, both with an unrestricted policy — so the only
         // thing that can refuse below is the caller's context scope, not the
         // `signable_keys` guardrail (which has its own test above).
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         for (idx, id) in [(21u32, "domain-a"), (22, "domain-b")] {
             store_context(
                 &h.contexts_ks,
@@ -2512,8 +2514,8 @@ mod tests {
                     parent: None,
                     base_path: format!("m/26'/2'/{idx}'"),
                     index: idx,
-                    created_at: std::time::SystemTime::from(now),
-                    updated_at: std::time::SystemTime::from(now),
+                    created_at: now,
+                    updated_at: now,
                     context_policy: Some(ContextPolicy::unrestricted()),
                 },
             )
@@ -3866,7 +3868,7 @@ pub async fn sign_raise_entry(
     )
     .await?;
     let key_id = format!("{}#raise-{}", head.did, key.public_key);
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     // Transient: names the handle's path for key custody, never stored.
     let record = KeyRecord {
         owner: None,
@@ -3882,8 +3884,8 @@ pub async fn sign_raise_entry(
         exportable: None,
         origin: KeyOrigin::Derived,
         purpose: None,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     let derived = crate::operations::key_custody::derive_record_key(
         contexts_ks,

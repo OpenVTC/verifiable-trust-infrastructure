@@ -33,8 +33,8 @@
 //! module is the canonical store; the migration story is the
 //! responsibility of the caller that owns the legacy fallback path.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 use vti_common::error::AppError;
 
@@ -81,7 +81,8 @@ pub struct WebvhKeyHandle {
     pub seed_id: Option<u32>,
     pub role: WebvhKeyRole,
     pub label: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
 }
 
 const ACTIVE_PREFIX: &str = "webvh:";
@@ -250,7 +251,7 @@ mod tests {
             seed_id: Some(1),
             role,
             label: "test".into(),
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
         }
     }
 

@@ -46,6 +46,7 @@
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -231,7 +232,7 @@ impl Backend {
 }
 
 fn now_secs() -> u64 {
-    chrono::Utc::now().timestamp().max(0) as u64
+    vti_rooms::clock::unix_secs(vti_rooms::clock::now())
 }
 
 /// Refuse a path with `.` or `..` in it: a root is named plainly or not at all. Read
@@ -397,7 +398,7 @@ impl RoomStorage {
             "state": "active",
             "isDefault": true,
             "createdBy": community_did,
-            "createdAt": chrono::Utc::now().to_rfc3339(),
+            "createdAt": vta_sdk::tt_time::stamp_offset(vti_rooms::clock::now()),
         });
         checked(&record)?;
         self.ks.insert(config_key(SEED_CONFIG_ID), &record).await?;
@@ -664,14 +665,9 @@ impl RoomStorage {
     }
 
     /// Record a probe's outcome as the config's last probe.
-    pub async fn record_probe(
-        &self,
-        id: &str,
-        ok: bool,
-        at: chrono::DateTime<chrono::Utc>,
-    ) -> Result<(), AppError> {
+    pub async fn record_probe(&self, id: &str, ok: bool, at: SystemTime) -> Result<(), AppError> {
         let mut health = self.health(id).await?;
-        health["lastProbeAt"] = json!(at.to_rfc3339());
+        health["lastProbeAt"] = json!(vta_sdk::tt_time::stamp_offset(at));
         health["lastProbeOk"] = json!(ok);
         self.ks.insert(health_key(id), &health).await
     }
@@ -1476,7 +1472,7 @@ mod tests {
             "auth": {"mode": "ambient", "roleArn": "arn:aws:iam::123456789012:role/r"},
             "state": "active",
             "createdBy": "did:key:zAdmin",
-            "createdAt": chrono::Utc::now().to_rfc3339(),
+            "createdAt": vta_sdk::tt_time::stamp_offset(vti_rooms::clock::now()),
         });
         reg.put_config(record.clone()).await.unwrap();
         assert!(reg.usable(&record));
@@ -1517,7 +1513,7 @@ mod tests {
             "settings": {"kind": "local", "root": root.to_string_lossy()},
             "state": "active",
             "createdBy": "did:key:zAdmin",
-            "createdAt": chrono::Utc::now().to_rfc3339(),
+            "createdAt": vta_sdk::tt_time::stamp_offset(vti_rooms::clock::now()),
         });
         reg.put_config(record).await.unwrap();
         let nested = json!({"kind": "local", "root": root.join("inner").to_string_lossy()});
@@ -1541,7 +1537,7 @@ mod tests {
             "state": "active",
             "isDefault": true,
             "createdBy": "did:key:zAdmin",
-            "createdAt": chrono::Utc::now().to_rfc3339(),
+            "createdAt": vta_sdk::tt_time::stamp_offset(vti_rooms::clock::now()),
         });
         reg.put_config(record).await.unwrap();
         assert_eq!(reg.default_id().await.unwrap().as_deref(), Some("eu"));

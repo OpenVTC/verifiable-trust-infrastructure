@@ -117,11 +117,8 @@ pub(crate) fn step_up_reason(
     let since = published
         .or_else(|| {
             requested_since
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .map(|t| {
-                    t.with_timezone(&chrono::Utc)
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                })
+                .and_then(crate::clock::parse)
+                .map(crate::clock::rfc3339_secs)
         })
         .unwrap_or_else(|| "the stated time".to_string());
     let base = plan.base_version_id.as_deref().unwrap_or("?");
@@ -187,9 +184,7 @@ pub(super) async fn handle_keys_revoke(
         DidStores::from_state(state),
         auth,
         &type_uri,
-        doc.issued_at
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
+        doc.issued_at.as_ref().map(|t| t.system_time()),
         &doc.payload,
     )
     .await;

@@ -895,9 +895,7 @@ mod tests {
 
         // An expiry on the successor is refused, not silently replaced.
         let mut with_expiry = successor(&long_term);
-        with_expiry.expires_at = Some(std::time::SystemTime::from(
-            chrono::Utc::now() + chrono::Duration::hours(1),
-        ));
+        with_expiry.expires_at = Some(crate::clock::now() + std::time::Duration::from_secs(3600));
         assert!(matches!(
             crate::operations::acl_v0_3::rollover(
                 &state.acl_ks,

@@ -178,7 +178,7 @@ fn signed_doc(ctx: &TestContext, seed: u8, id: &str, type_uri: &str, payload: Va
         "type": type_uri,
         "issuer": did,
         "recipient": ctx.inner.vta_did,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     }))
     .expect("envelope deserialises");

@@ -7,7 +7,7 @@
 
 use axum::http::StatusCode;
 use base64::Engine as _;
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 use tracing::info;
 use vtc_audit::{AuditEvent, CommunityLogoUpdatedData};
 use vti_common::error::AppError;
@@ -28,7 +28,7 @@ pub(crate) enum LogoChange<'a> {
 pub(crate) struct LogoUpdate {
     pub logo: Option<LogoMeta>,
     pub stored: bool,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<SystemTime>,
 }
 
 /// Why an update was refused, by the code the task declares.
@@ -179,7 +179,7 @@ pub(crate) async fn update_logo(
                 message: "the audit record could not be written; nothing was stored".into(),
             }
         })?;
-    let stored = store_logo(&state.community_ks, next, Utc::now()).await;
+    let stored = store_logo(&state.community_ks, next, SystemTime::now()).await;
     state.community_logo.invalidate();
     let record = stored.inspect_err(|e| {
         tracing::error!(

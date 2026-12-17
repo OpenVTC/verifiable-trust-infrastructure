@@ -10,6 +10,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_rooms_dtg::test_support::Party;
 
 use vtc_service::acl::{VtcAclEntry, VtcRole, get_acl_entry, store_acl_entry};
@@ -1465,12 +1466,7 @@ async fn vti_apv_014_a_signed_request_is_answered_through_the_sdk() {
 
     let resolver = resolver_knowing_the_vtc(&fix).await;
     let verified = ConsentRequest::new(requests[0].clone())
-        .verify(
-            TEST_VTC_DID,
-            &b.did,
-            &resolver,
-            std::time::SystemTime::from(chrono::Utc::now()),
-        )
+        .verify(TEST_VTC_DID, &b.did, &resolver, SystemTime::now())
         .await
         .expect("the VTC's own request verifies");
     let decision = verified.decision(true, Some("checked")).unwrap();

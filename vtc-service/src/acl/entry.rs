@@ -25,7 +25,9 @@
 //! nothing: rollout is net-new (`vtc-admin-roles.md` §9), and a backup brings
 //! its rows across through [`super::migrate`].
 
+use crate::clock;
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -118,8 +120,8 @@ pub struct Suspension {
 impl Suspension {
     /// When it lands, as RFC 3339.
     pub fn lands_at_rfc3339(&self) -> String {
-        chrono::DateTime::from_timestamp(self.lands_at as i64, 0)
-            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        clock::from_unix_secs(self.lands_at as i64)
+            .map(clock::secs)
             .unwrap_or_else(|| self.lands_at.to_string())
     }
 
@@ -218,7 +220,7 @@ impl VtcAclEntry {
         cap: Capability,
         resource: Option<&ResourceQualifier>,
     ) -> bool {
-        let now = chrono::Utc::now();
+        let now = SystemTime::now();
         self.resource_grants
             .iter()
             .any(|g| g.is_live(now) && g.confers(cap, resource))
@@ -234,7 +236,7 @@ impl VtcAclEntry {
     /// [`Self::can`] at any qualifier — the gate on a read that spans every
     /// resource of the capability's kind.
     pub fn can_any(&self, cap: Capability) -> bool {
-        let now = chrono::Utc::now();
+        let now = SystemTime::now();
         self.suspension.is_none()
             && !self.is_expired(vti_common::auth::session::now_epoch())
             && (self.admin.can_any(cap)
@@ -295,7 +297,7 @@ impl VtcAclEntry {
         } else {
             Vec::new()
         };
-        let now = chrono::Utc::now();
+        let now = SystemTime::now();
         out.extend(
             super::group_grant::effective(&self.admin, &self.group_grants)
                 .iter()

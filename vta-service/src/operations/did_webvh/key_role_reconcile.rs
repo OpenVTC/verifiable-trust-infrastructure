@@ -206,7 +206,7 @@ const ACTOR: &str = "system:dids-plan-reconciler";
 pub type Clock<'a> = &'a (dyn Fn() -> i64 + Send + Sync);
 
 fn system_clock() -> i64 {
-    chrono::Utc::now().timestamp()
+    crate::clock::now_secs()
 }
 
 /// What the reconciler did with one stalled or quarantined plan.

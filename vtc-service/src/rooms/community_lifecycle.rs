@@ -42,9 +42,8 @@
 //! background: finishing a pending change, starting a purge whose grace period ended,
 //! purging, and restoring suspended members once a room leaves `noAccess`.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Timelike as _, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use trust_tasks_rs::Payload;
@@ -68,8 +67,8 @@ pub const MAX_REMOVAL_GRACE_DAYS: u32 = 365;
 /// How often the worker looks for due work that nothing announces.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
-const BACKOFF_BASE_SECS: i64 = 30;
-const BACKOFF_CAP_SECS: i64 = 60 * 60;
+const BACKOFF_BASE_SECS: u64 = 30;
+const BACKOFF_CAP_SECS: u64 = 60 * 60;
 
 /// Where a room stands in its owner's lifecycle (`RoomState`).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -146,14 +145,14 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn due(&self, now: DateTime<Utc>) -> bool {
+    fn due(&self, now: SystemTime) -> bool {
         self.next_attempt_at
             .as_deref()
             .and_then(parse_time)
             .is_none_or(|next| next <= now)
     }
 
-    fn failed(&mut self, now: DateTime<Utc>, why: String) {
+    fn failed(&mut self, now: SystemTime, why: String) {
         self.attempts = self.attempts.saturating_add(1);
         self.last_attempt_at = Some(rfc3339(now));
         self.next_attempt_at = Some(rfc3339(now + backoff(self.attempts)));
@@ -365,7 +364,7 @@ pub async fn archive(
             ..Default::default()
         });
     }
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let offers: Vec<MemberRecord> = cr
         .members(room_id)
         .await?
@@ -418,7 +417,7 @@ pub async fn archive(
                 revocation = Some((answer["head"].clone(), at));
             }
             set_frozen(state, room_id, true).await?;
-            let now = Utc::now();
+            let now = vti_rooms::clock::now();
             for mut o in offers.iter().cloned() {
                 withdraw_offer(&mut o, now);
                 cr.settle_removal(&o).await?;
@@ -467,7 +466,7 @@ pub async fn unarchive(
     }
     let from = room.status.clone();
     set_frozen(state, room_id, false).await?;
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     room.status = OwnerStatus {
         state: RoomState::Active,
         changed_at: Some(rfc3339(now)),
@@ -495,7 +494,7 @@ pub async fn unarchive(
 pub async fn remove(
     state: &AppState,
     room_id: &str,
-    grace: chrono::Duration,
+    grace: Duration,
     actor: &str,
     reason: &str,
 ) -> Result<Outcome, Refusal> {
@@ -507,9 +506,9 @@ pub async fn remove(
         RoomState::Archived | RoomState::RemovalScheduled => {}
         other => return Err(Refusal::WrongState(other)),
     }
-    let now = Utc::now();
-    let purge_at = now + grace;
-    let target = if grace <= chrono::Duration::zero() {
+    let now = vti_rooms::clock::now();
+    let purge_at = vti_rooms::clock::add(now, grace);
+    let target = if grace.is_zero() {
         RoomState::Purging
     } else {
         RoomState::RemovalScheduled
@@ -527,7 +526,7 @@ pub async fn remove(
     };
     let out = if from.closed_to_members() {
         // Already reset: nothing to ask the VTA.
-        close(state, room, pending, Utc::now()).await?
+        close(state, room, pending, vti_rooms::clock::now()).await?
     } else {
         reset_and_close(state, room, pending).await?
     };
@@ -553,7 +552,7 @@ pub async fn cancel_removal(
     room.status = OwnerStatus {
         state: RoomState::Archived,
         access: Some(Access::NoAccess),
-        changed_at: Some(rfc3339(Utc::now())),
+        changed_at: Some(rfc3339(vti_rooms::clock::now())),
         changed_by: Some(actor.to_string()),
         ..Default::default()
     };
@@ -593,7 +592,7 @@ async fn drive_pending(state: &AppState, mut room: OwnedRoom) -> Result<Outcome,
         });
     };
     let cr = &*state.community_rooms;
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let holder = match cr.key_holder() {
         Some(h) => h,
         None => {
@@ -640,8 +639,11 @@ async fn drive_pending(state: &AppState, mut room: OwnedRoom) -> Result<Outcome,
         .as_deref()
         .and_then(parse_time)
         .unwrap_or(now);
-    let after = revoked_at.with_nanosecond(0).unwrap_or(revoked_at) + chrono::Duration::seconds(1);
-    if let Ok(wait) = (after - Utc::now()).to_std() {
+    let after = vti_rooms::clock::add(
+        vta_sdk::tt_time::truncate_to_seconds(revoked_at),
+        Duration::from_secs(1),
+    );
+    if let Ok(wait) = after.duration_since(vti_rooms::clock::now()) {
         tokio::time::sleep(wait).await;
     }
     match super::community_renewal::reissue_after_reset(state, &holder, &room).await {
@@ -651,7 +653,7 @@ async fn drive_pending(state: &AppState, mut room: OwnedRoom) -> Result<Outcome,
         }
     }
 
-    close(state, room, pending, Utc::now())
+    close(state, room, pending, vti_rooms::clock::now())
         .await
         .map_err(Refusal::from)
 }
@@ -664,7 +666,7 @@ async fn close(
     state: &AppState,
     mut room: OwnedRoom,
     pending: Pending,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Outcome, AppError> {
     let cr = &*state.community_rooms;
     let at = rfc3339(now);
@@ -741,7 +743,9 @@ async fn record_failure(
             format!("the community's VTA refused: {code} {message}")
         }
     };
-    pending.progress.failed(Utc::now(), why.clone());
+    pending
+        .progress
+        .failed(vti_rooms::clock::now(), why.clone());
     room.status.pending = Some(pending);
     if let Err(e) = put_room(state, &room).await {
         return Refusal::Internal(e);
@@ -793,7 +797,7 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            if let Err(e) = run_once(&state, Utc::now()).await {
+            if let Err(e) = run_once(&state, vti_rooms::clock::now()).await {
                 tracing::warn!(error = %e, "community room lifecycle pass failed");
             }
             tokio::select! {
@@ -806,7 +810,7 @@ pub fn spawn(
 }
 
 /// One pass at `now`.
-pub async fn run_once(state: &AppState, now: DateTime<Utc>) -> Result<Report, AppError> {
+pub async fn run_once(state: &AppState, now: SystemTime) -> Result<Report, AppError> {
     let mut report = Report::default();
     let cr = &*state.community_rooms;
     for room in cr.rooms().await? {
@@ -863,7 +867,7 @@ pub async fn run_once(state: &AppState, now: DateTime<Utc>) -> Result<Report, Ap
     Ok(report)
 }
 
-async fn begin_purge(state: &AppState, room_id: &str, now: DateTime<Utc>) -> Result<(), AppError> {
+async fn begin_purge(state: &AppState, room_id: &str, now: SystemTime) -> Result<(), AppError> {
     let cr = &*state.community_rooms;
     let _guard = cr.lock().await;
     let Some(mut room) = cr.room(room_id).await? else {
@@ -889,7 +893,7 @@ async fn begin_purge(state: &AppState, room_id: &str, now: DateTime<Utc>) -> Res
 pub async fn purge_pass(
     state: &AppState,
     room_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     let cr = &*state.community_rooms;
     let Some(room) = cr.room(room_id).await? else {
@@ -1044,11 +1048,7 @@ async fn retire_did(state: &AppState, room: &OwnedRoom) -> String {
 /// Restore every suspended member of a room that no longer withholds them: fresh membership
 /// and authority, the same actions and expiry, kept for the member to collect as a renewal
 /// (`unarchive/0.1`). An admission whose expiry has passed is recorded removed instead.
-async fn restore_pass(
-    state: &AppState,
-    room_id: &str,
-    now: DateTime<Utc>,
-) -> Result<u64, AppError> {
+async fn restore_pass(state: &AppState, room_id: &str, now: SystemTime) -> Result<u64, AppError> {
     let cr = &*state.community_rooms;
     let suspended: Vec<MemberRecord> = cr
         .members(room_id)
@@ -1185,7 +1185,7 @@ async fn put_room(state: &AppState, room: &OwnedRoom) -> Result<(), AppError> {
 
 /// Refuse (or accept again) every task on the room but a read, as its host.
 async fn set_frozen(state: &AppState, room_id: &str, frozen: bool) -> Result<(), AppError> {
-    let at = frozen.then(|| Utc::now().timestamp().max(0) as u64);
+    let at = frozen.then(|| vti_rooms::clock::unix_secs(vti_rooms::clock::now()));
     match vti_rooms::storage::set_frozen(&state.rooms_ks, room_id, at).await {
         Ok(()) | Err(AppError::NotFound(_)) => Ok(()),
         Err(e) => Err(e),
@@ -1201,7 +1201,7 @@ async fn snapshot(state: &AppState, room_id: &str) -> Result<Option<Value>, AppE
     }
 }
 
-fn withdraw_offer(m: &mut MemberRecord, now: DateTime<Utc>) {
+fn withdraw_offer(m: &mut MemberRecord, now: SystemTime) {
     m.state = MemberRecord::REMOVED.into();
     m.removed_at = Some(rfc3339(now));
     m.credentials = None;
@@ -1231,19 +1231,17 @@ async fn audit(state: &AppState, actor: &str, data: CommunityRoomChangedData) {
 
 /// The delay before the next attempt after `attempts` failures: 30 s doubling, at most an
 /// hour — the departure worker's.
-pub fn backoff(attempts: u32) -> chrono::Duration {
+pub fn backoff(attempts: u32) -> Duration {
     let shift = attempts.saturating_sub(1).min(16);
-    chrono::Duration::seconds((BACKOFF_BASE_SECS << shift).min(BACKOFF_CAP_SECS))
+    Duration::from_secs((BACKOFF_BASE_SECS << shift).min(BACKOFF_CAP_SECS))
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    vti_rooms::clock::rfc3339_secs(t)
 }
 
-fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
+fn parse_time(s: &str) -> Option<SystemTime> {
+    vti_rooms::clock::parse_rfc3339(s)
 }
 
 fn bounded(s: &str, max: usize) -> String {
@@ -1302,8 +1300,8 @@ mod tests {
 
     #[test]
     fn backoff_doubles_to_an_hour() {
-        assert_eq!(backoff(1), chrono::Duration::seconds(30));
-        assert_eq!(backoff(3), chrono::Duration::seconds(120));
-        assert_eq!(backoff(40), chrono::Duration::seconds(3600));
+        assert_eq!(backoff(1), Duration::from_secs(30));
+        assert_eq!(backoff(3), Duration::from_secs(120));
+        assert_eq!(backoff(40), Duration::from_secs(3600));
     }
 }

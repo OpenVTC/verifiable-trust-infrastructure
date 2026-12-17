@@ -48,8 +48,8 @@
 //! `git.commit.sign` throughout it; `own` implies `maintain` and
 //! `git.commit.sign` on its repository; `maintain` implies `git.commit.sign`.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 use super::capability::{CapRef, Capability, ResourceQualifier};
 use crate::git_ns::model::{BreakGlassMark, Right, SingleAdminMark};
@@ -73,9 +73,11 @@ pub enum RepoGrade {
 pub struct GrantReview {
     /// The granter who no longer stands behind it.
     pub granter: String,
-    pub raised_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub raised_at: SystemTime,
     /// Withdrawn at this instant unless re-affirmed.
-    pub deadline: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub deadline: SystemTime,
 }
 
 /// One qualified capability held on an entry (`resourceGrants`).
@@ -91,9 +93,11 @@ pub struct ResourceGrant {
     /// (**VTI-ACL-072**) — the granter, or the community's own DID for a grant
     /// it made as itself (the bridge's service grant).
     pub delegated_by: String,
-    pub granted_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub granted_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub expires_at: Option<SystemTime>,
     /// The granter's free text. Shown only to those who govern the resource;
     /// never published and never audited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,13 +162,13 @@ impl ResourceGrant {
     }
 
     /// Lapsed: past its own `expiresAt`.
-    pub fn is_lapsed(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_lapsed(&self, now: SystemTime) -> bool {
         self.expires_at.is_some_and(|e| e <= now)
     }
 
     /// In effect now: not lapsed, and not a break-glass still waiting for its
     /// `effectiveAt`.
-    pub fn is_live(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_live(&self, now: SystemTime) -> bool {
         !self.is_lapsed(now)
             && self
                 .break_glass
@@ -268,7 +272,7 @@ pub fn repo_id_of(q: &ResourceQualifier) -> Option<&str> {
 /// re-delegable); this is the floor under them, read from the ACL entry.
 pub fn granter_covers(granter: &super::VtcAclEntry, right: Right, at: &ResourceQualifier) -> bool {
     let (cap, grade) = capability_for(right);
-    let now = Utc::now();
+    let now = SystemTime::now();
     let epoch = vti_common::auth::session::now_epoch();
     if granter.is_expired(epoch) {
         return false;
@@ -422,7 +426,7 @@ mod tests {
             resource: q.parse().unwrap(),
             grade,
             delegated_by: "did:key:zG".into(),
-            granted_at: Utc::now(),
+            granted_at: SystemTime::now(),
             expires_at: None,
             reason: None,
             subject_was_member: true,

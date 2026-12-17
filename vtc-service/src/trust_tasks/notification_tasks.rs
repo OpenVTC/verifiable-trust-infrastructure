@@ -16,6 +16,7 @@
 
 use super::routing::{Routes, on};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::{RejectReason, TrustTask};
 use vta_sdk::notifications::{ChainError, verify_delivery};
 use vti_specs::notifications as wire;
@@ -58,7 +59,7 @@ async fn handle(state: &AppState, doc: TrustTask<Value>, relay: bool) -> TrustTa
         "notificationId": delivery.notification().notification_id.to_string(),
         "revision": delivery.notification().revision.get(),
     });
-    match crate::notifications::inbox::receive(state, &delivery, chrono::Utc::now()).await {
+    match crate::notifications::inbox::receive(state, &delivery, SystemTime::now()).await {
         Ok(disposition) => tracing::debug!(?disposition, relay, "notification received"),
         Err(e) => return app_error_to_reject(&doc, &e),
     }
@@ -191,7 +192,7 @@ async fn handle_list(
         include_lapsed: p["includeLapsed"].as_bool().unwrap_or(false),
     };
     let limit = p["limit"].as_u64().map(|n| n as usize);
-    let now = chrono::Utc::now();
+    let now = SystemTime::now();
     match inbox::list_page(state, &filter, p["cursor"].as_str(), limit, now).await {
         Ok((items, next)) => {
             let mut body = json!({
@@ -230,7 +231,7 @@ async fn handle_show(
     match inbox::get(state, &checked.record_id).await {
         Ok(Some(rec)) => respond::<show::Response>(
             &doc,
-            json!({ "item": rec.to_wire(chrono::Utc::now()), "document": rec.document }),
+            json!({ "item": rec.to_wire(SystemTime::now()), "document": rec.document }),
         ),
         Ok(None) => declared(
             &doc,
@@ -314,7 +315,7 @@ async fn handle_admin_relay(
     }
     let acknowledged = checked.disclosure_acknowledged.unwrap_or(false);
     // Refuse what the record itself rules out before asking for a gesture over it.
-    let now = chrono::Utc::now();
+    let now = SystemTime::now();
     match inbox::get(state, &checked.record_id).await {
         Ok(Some(rec)) => {
             if let Err(e) = precheck(&rec, acknowledged, now) {
@@ -370,7 +371,7 @@ async fn handle_admin_relay(
 fn precheck(
     rec: &inbox::ReceivedNotification,
     acknowledged: bool,
-    now: chrono::DateTime<chrono::Utc>,
+    now: SystemTime,
 ) -> Result<(), RelayError> {
     if !rec.chain_admits_relay() {
         return Err(RelayError::NotRelayable);

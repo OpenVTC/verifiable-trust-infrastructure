@@ -11,10 +11,12 @@
 //! It never reports key material, nor the id of a key the VTA keeps
 //! (consumer rule 2).
 
+use crate::clock;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
-use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::Value;
+use std::time::UNIX_EPOCH;
+use std::time::{Duration, SystemTime};
 use vti_common::error::AppError;
 use vti_specs::vtc::oid4vp::identities::list::v0_1 as list;
 
@@ -24,10 +26,10 @@ use crate::server::AppState;
 
 /// How long before a certificate or statement expires it is reported
 /// (consumer rule 6 recommends thirty days): enough to obtain a new one.
-pub const EXPIRY_WARNING: Duration = Duration::days(30);
+pub const EXPIRY_WARNING: Duration = clock::days(30);
 
 /// The report for a running VTC.
-pub async fn read(state: &AppState, now: DateTime<Utc>) -> Result<list::Response, AppError> {
+pub async fn read(state: &AppState, now: SystemTime) -> Result<list::Response, AppError> {
     let (default_identity, public_url) = {
         let config = state.config.read().await;
         (
@@ -76,8 +78,8 @@ fn truncate(mut s: String) -> String {
     s
 }
 
-fn at(secs: i64) -> Option<DateTime<Utc>> {
-    Utc.timestamp_opt(secs, 0).single()
+fn at(secs: i64) -> Option<SystemTime> {
+    clock::from_unix_secs(secs)
 }
 
 /// The `exp` of a compact JWT, read without verifying it — the expiry an
@@ -125,8 +127,8 @@ fn label(kind: list::AttestationKind) -> &'static str {
 struct Leaf {
     subject: String,
     issuer: String,
-    not_before: DateTime<Utc>,
-    not_after: DateTime<Utc>,
+    not_before: SystemTime,
+    not_after: SystemTime,
 }
 
 fn leaf_of(x5c: &[String]) -> Result<Leaf, String> {
@@ -148,7 +150,7 @@ fn leaf_of(x5c: &[String]) -> Result<Leaf, String> {
 fn identity(
     record: &VerifierIdentityRecord,
     signers: &VerifierSigners,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(list::builder::Identity, bool), String> {
     use list::ProblemCode as C;
     let id = &record.id;
@@ -209,17 +211,26 @@ fn identity(
                     if now < leaf.not_before {
                         problems.push(error(
                             C::CertificateNotYetValid,
-                            format!("the access certificate is valid from {}", leaf.not_before),
+                            format!(
+                                "the access certificate is valid from {}",
+                                clock::display(leaf.not_before)
+                            ),
                         )?);
                     } else if now >= leaf.not_after {
                         problems.push(error(
                             C::CertificateExpired,
-                            format!("the access certificate expired {}; {renew}", leaf.not_after),
+                            format!(
+                                "the access certificate expired {}; {renew}",
+                                clock::display(leaf.not_after)
+                            ),
                         )?);
-                    } else if leaf.not_after - now <= EXPIRY_WARNING {
+                    } else if clock::since(leaf.not_after, now) <= EXPIRY_WARNING {
                         problems.push(warning(
                             C::CertificateExpiresSoon,
-                            format!("the access certificate expires {}; {renew}", leaf.not_after),
+                            format!(
+                                "the access certificate expires {}; {renew}",
+                                clock::display(leaf.not_after)
+                            ),
                         )?);
                     }
                     let chain_length =
@@ -251,13 +262,14 @@ fn identity(
             Some(exp) if exp <= now => problems.push(warning(
                 C::StatementExpired,
                 format!(
-                    "its {} expired {exp} and is left out of every request; {fix}",
-                    label(kind)
+                    "its {} expired {} and is left out of every request; {fix}",
+                    label(kind),
+                    clock::display(exp)
                 ),
             )?),
-            Some(exp) if exp - now <= EXPIRY_WARNING => problems.push(warning(
+            Some(exp) if clock::since(exp, now) <= EXPIRY_WARNING => problems.push(warning(
                 C::StatementExpiresSoon,
-                format!("its {} expires {exp}; {fix}", label(kind)),
+                format!("its {} expires {}; {fix}", label(kind), clock::display(exp)),
             )?),
             _ => {}
         }
@@ -306,7 +318,7 @@ fn identity(
         .attestations(attestations)
         .problems(problems)
         .installed_at(vta_sdk::tt_time::stamp(
-            at(record.installed_at as i64).unwrap_or_default(),
+            at(record.installed_at as i64).unwrap_or(UNIX_EPOCH),
         ));
     Ok((builder, usable))
 }
@@ -318,7 +330,7 @@ pub fn report(
     signers: &VerifierSigners,
     default_identity: Option<&str>,
     public_url: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<list::Response, String> {
     use list::ProblemCode as C;
     let mut problems = Vec::new();
@@ -385,8 +397,8 @@ mod tests {
 
     const URL: Option<&str> = Some("https://community.example");
 
-    fn now() -> DateTime<Utc> {
-        Utc.timestamp_opt(1_800_000_000, 0).unwrap()
+    fn now() -> SystemTime {
+        crate::clock::from_unix_secs(1_800_000_000).unwrap()
     }
 
     fn loaded(records: &[&VerifierIdentityRecord]) -> VerifierSigners {
@@ -432,7 +444,7 @@ mod tests {
         record.verifier_info = Some(vec![statement(
             trust_statement::IDENTITY_TYP,
             &did,
-            now().timestamp() + 365 * 86_400,
+            clock::unix_secs(now()) + 365 * 86_400,
         )]);
         let v = as_json(&report(&[record.clone()], &loaded(&[&record]), None, URL, now()).unwrap());
         let id = &v["identities"][0];
@@ -458,13 +470,13 @@ mod tests {
         expired.verifier_info = Some(vec![statement(
             trust_statement::IDENTITY_TYP,
             &did,
-            now().timestamp() - 1,
+            clock::unix_secs(now()) - 1,
         )]);
         let mut soon = p256_record("soon", 0x33);
         soon.verifier_info = Some(vec![statement(
             trust_statement::IDENTITY_TYP,
             &did,
-            now().timestamp() + 86_400,
+            clock::unix_secs(now()) + 86_400,
         )]);
         let unloaded = p256_record("unloaded", 0x34);
         let v = as_json(
@@ -573,13 +585,13 @@ mod tests {
         let chain = crate::oid4vp::x509::check_chain(
             &eudi,
             format!("{leaf_pem}{ca_pem}").as_bytes(),
-            now().timestamp(),
+            clock::unix_secs(now()),
         )
         .unwrap();
         eudi.x5c = Some(chain.x5c);
         let leaf = leaf_of(eudi.x5c.as_deref().unwrap()).unwrap();
         // Read a day before it expires.
-        let late = leaf.not_after - Duration::days(1);
+        let late = leaf.not_after - clock::days(1);
         let v = as_json(&report(&[eudi.clone()], &signers, None, URL, late).unwrap());
         let id = &v["identities"][0];
         assert_eq!(codes(id), ["certificateExpiresSoon"]);
@@ -600,7 +612,7 @@ mod tests {
                 &signers,
                 None,
                 URL,
-                leaf.not_after + Duration::days(1),
+                leaf.not_after + clock::days(1),
             )
             .unwrap(),
         );

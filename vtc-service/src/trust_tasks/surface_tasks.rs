@@ -37,6 +37,7 @@
 use super::routing::{Routes, on};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::{Payload, RejectReason, TrustTask};
 use uuid::Uuid;
 use vti_specs::vtc::community::{
@@ -447,7 +448,7 @@ async fn handle_theme_show(state: &AppState, doc: TrustTask<Value>) -> TrustTask
     match crate::community::theme::shown_stylesheet(&state.community_ks).await {
         Ok(Some(t)) => success_response(
             &doc,
-            json!({ "stylesheet": t.stylesheet, "updatedAt": t.updated_at }),
+            json!({ "stylesheet": t.stylesheet, "updatedAt": crate::clock::rfc3339(t.updated_at) }),
         ),
         Ok(None) => success_response(&doc, json!({ "stylesheet": "" })),
         Err(e) => app_error_to_reject(&doc, &e),
@@ -488,7 +489,7 @@ async fn handle_theme_update(
         Ok(u) => {
             let mut body = json!({ "stylesheet": u.stylesheet, "stored": u.stored });
             if let Some(at) = u.updated_at {
-                body["updatedAt"] = json!(at);
+                body["updatedAt"] = json!(crate::clock::rfc3339(at));
             }
             success_response(&doc, body)
         }
@@ -810,7 +811,8 @@ pub(crate) struct SchemaSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) description: Option<String>,
     pub(crate) has_credential_schema: bool,
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub(crate) created_at: SystemTime,
     pub(crate) created_by_did: String,
 }
 

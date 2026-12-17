@@ -26,9 +26,10 @@
 //! | `seatr:<registrationId>:<sessionId>` | the seat's index by registration |
 //! | `spknote:<speakerId>` | the `eventSpeaker` notification of a request ([`notices`]) |
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -74,8 +75,10 @@ pub struct Session {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachment_ids: Vec<String>,
     pub status: Status,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 impl Session {
@@ -87,10 +90,10 @@ impl Session {
 
     /// The instants the session starts and ends, read from its event's start.
     #[must_use]
-    pub fn interval(&self, ev: &EventRecord) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    pub fn interval(&self, ev: &EventRecord) -> Option<(SystemTime, SystemTime)> {
         let (start, _) = ev.interval().ok()?;
-        let s = start + Duration::minutes(i64::from(self.starts_after_minutes));
-        Some((s, s + Duration::minutes(i64::from(self.duration_minutes))))
+        let s = start + clock::minutes(i64::from(self.starts_after_minutes));
+        Some((s, s + clock::minutes(i64::from(self.duration_minutes))))
     }
 
     /// Whether it overlaps `other` in time — both offsets from the same event's start.
@@ -121,9 +124,11 @@ pub struct Speaker {
     pub state: SpeakerState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
-    pub invited_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub invited_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accepted_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub accepted_at: Option<SystemTime>,
 }
 
 /// One seat held for one registration in one session (VTI-EVT-308).
@@ -132,7 +137,8 @@ pub struct Speaker {
 pub struct Seat {
     pub session_id: String,
     pub registration_id: String,
-    pub reserved_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub reserved_at: SystemTime,
 }
 
 // ─── identifiers and keys ────────────────────────────────────────────────
@@ -265,7 +271,7 @@ pub fn outside(ev: &EventRecord, starts_after: u32, duration: u32) -> bool {
     let Ok((start, end)) = ev.interval() else {
         return true;
     };
-    let span = (end - start).num_minutes();
+    let span = clock::secs_between(end, start) / 60;
     i64::from(starts_after) + i64::from(duration) > span
 }
 
@@ -276,7 +282,7 @@ pub fn when_leaves_session_outside(when: &super::When, scheduled: &[Session]) ->
     let Ok((start, end)) = when.interval() else {
         return false;
     };
-    let span = (end - start).num_minutes();
+    let span = clock::secs_between(end, start) / 60;
     scheduled
         .iter()
         .any(|s| i64::try_from(s.ends_after_minutes()).unwrap_or(i64::MAX) > span)
@@ -446,8 +452,8 @@ pub async fn release_all_seats(ks: &KeyspaceHandle, session: &str) -> Result<(),
 
 // ─── the wire ────────────────────────────────────────────────────────────
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// What a reader is to a session, for [`session_wire`].
@@ -571,7 +577,7 @@ mod tests {
     use super::*;
 
     fn session(start: u32, dur: u32) -> Session {
-        let now = Utc::now();
+        let now = SystemTime::now();
         Session {
             session_id: new_session_id(),
             event_id: "evt_x".into(),

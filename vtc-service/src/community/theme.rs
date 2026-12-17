@@ -12,9 +12,9 @@
 //! which the tests below read. A change to either checker without the other
 //! fails one of the two suites.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -30,7 +30,8 @@ pub const MAX_STYLESHEET_BYTES: usize = 32768;
 pub struct StoredTheme {
     /// In the theme profile, comments removed.
     pub stylesheet: String,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 /// Where a stylesheet leaves the theme profile — `outsideProfile`'s `details`.
@@ -87,7 +88,7 @@ pub async fn shown_stylesheet(ks: &KeyspaceHandle) -> Result<Option<StoredTheme>
 pub async fn store_theme(
     ks: &KeyspaceHandle,
     stylesheet: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<StoredTheme>, AppError> {
     if stylesheet.is_empty() {
         ks.remove(THEME_STORAGE_KEY.to_vec()).await?;
@@ -1057,7 +1058,7 @@ mod tests {
     async fn store_load_and_remove() {
         let (_d, _s, ks) = ks().await;
         assert_eq!(load_theme(&ks).await.unwrap(), None);
-        let now = Utc::now();
+        let now = SystemTime::now();
         let row = store_theme(&ks, ":root { --brand: #0a7f5c; }", now)
             .await
             .unwrap()
@@ -1070,7 +1071,7 @@ mod tests {
     #[tokio::test]
     async fn a_stored_theme_outside_the_profile_is_shown_as_none() {
         let (_d, _s, ks) = ks().await;
-        store_theme(&ks, ".a { display: none; }", Utc::now())
+        store_theme(&ks, ".a { display: none; }", SystemTime::now())
             .await
             .unwrap();
         assert_eq!(shown_stylesheet(&ks).await.unwrap(), None);

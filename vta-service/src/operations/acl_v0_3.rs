@@ -49,8 +49,8 @@
 //! would otherwise make it a super-administrator, exactly the inference 0.2
 //! exists to remove.
 
-use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use vta_sdk::protocols::acl_management::entry::StepUp;
 use vta_sdk::protocols::acl_management::entry::{
     RoomScope, RoomsInExt, presentation_lifetime_from_ext, presentation_lifetime_into_ext,
@@ -121,14 +121,19 @@ impl From<AppError> for V03Error {
 
 // ─── reading the stored entry out as 0.2 ─────────────────────────────────
 
-fn to_rfc3339(epoch: u64) -> Option<DateTime<Utc>> {
-    i64::try_from(epoch)
-        .ok()
-        .and_then(|s| Utc.timestamp_opt(s, 0).single())
+/// A stored epoch count as an instant. One past what RFC 3339 can state reads as the latest
+/// instant it can, never as absent: an absent `expiresAt` would read as no expiry.
+fn to_rfc3339(epoch: u64) -> Option<SystemTime> {
+    Some(
+        i64::try_from(epoch)
+            .ok()
+            .and_then(crate::clock::from_unix_secs)
+            .map_or_else(latest_rfc3339, |t| t.min(latest_rfc3339())),
+    )
 }
 
-fn to_epoch(ts: impl Into<DateTime<Utc>>) -> u64 {
-    u64::try_from(ts.into().timestamp()).unwrap_or(0)
+fn to_epoch(ts: SystemTime) -> u64 {
+    u64::try_from(crate::clock::unix_secs(ts)).unwrap_or(0)
 }
 
 fn cap_name(c: Capability) -> String {
@@ -244,7 +249,7 @@ pub(crate) fn render(e: &AclEntry) -> WireEntry {
         out.approve_capabilities = Some(ApproveCapabilityScope::Ceiling);
     }
     out.label = e.label.clone();
-    out.created_at = to_rfc3339(e.created_at).map(std::time::SystemTime::from);
+    out.created_at = to_rfc3339(e.created_at);
     out.created_by = Some(e.created_by.clone());
     // `created_by` is the granter (VTI-ACL-053 bounds every write by it);
     // a bootstrap row's creator is not a DID and is no delegator.
@@ -252,10 +257,7 @@ pub(crate) fn render(e: &AclEntry) -> WireEntry {
         .created_by
         .starts_with("did:")
         .then(|| e.created_by.clone());
-    out.expires_at = e
-        .expires_at
-        .and_then(to_rfc3339)
-        .map(std::time::SystemTime::from);
+    out.expires_at = e.expires_at.and_then(to_rfc3339);
     let step_up = StepUp {
         approver: e.step_up_approver.clone().filter(|a| !a.is_empty()),
         require: None,
@@ -282,20 +284,19 @@ fn stored_rooms(e: &AclEntry) -> Option<RoomScope> {
                 let until = e.presentation_room_until(r).map(|t| {
                     i64::try_from(t)
                         .ok()
-                        .and_then(|t| Utc.timestamp_opt(t, 0).single())
-                        .map_or(latest_rfc3339(), |t| t.min(latest_rfc3339()))
+                        .and_then(crate::clock::from_unix_secs)
+                        .map_or_else(latest_rfc3339, |t| t.min(latest_rfc3339()))
                 });
-                (r.clone(), until.map(std::time::SystemTime::from))
+                (r.clone(), until)
             })
             .collect()
     })
 }
 
 /// The latest instant RFC 3339 can state (a four-digit year).
-fn latest_rfc3339() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(9999, 12, 31, 23, 59, 59)
-        .single()
-        .expect("a valid date")
+fn latest_rfc3339() -> SystemTime {
+    // 9999-12-31T23:59:59Z
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(253_402_300_799)
 }
 
 /// The end times a wire room scope names, as the store keeps them.
@@ -303,14 +304,7 @@ fn room_until(rooms: &RoomsInExt) -> std::collections::BTreeMap<String, u64> {
     match rooms {
         RoomsInExt::Only(rooms) => rooms
             .iter()
-            .filter_map(|(r, until)| {
-                until.map(|t| {
-                    (
-                        r.clone(),
-                        to_epoch(chrono::DateTime::<chrono::Utc>::from(t)),
-                    )
-                })
-            })
+            .filter_map(|(r, until)| until.map(|t| (r.clone(), to_epoch(t))))
             .collect(),
         RoomsInExt::Absent | RoomsInExt::Clear => std::collections::BTreeMap::new(),
     }
@@ -760,8 +754,7 @@ pub async fn grant(
             approve_capabilities: entry.approve_capabilities.clone(),
             keys: Some(entry.keys.clone()),
             label: entry.label.clone().map(Some),
-            expires_at: (entry.expires_at != held.expires_at)
-                .then_some(entry.expires_at.map(chrono::DateTime::<chrono::Utc>::from)),
+            expires_at: (entry.expires_at != held.expires_at).then_some(entry.expires_at),
             step_up: entry.step_up.as_ref().map(|s| StepUpReplacement {
                 approver: s.approver.clone().map(Some),
                 require: None,
@@ -1173,7 +1166,7 @@ pub struct UpdateBody {
     pub approve_capabilities: Option<ApproveCapabilityScope>,
     pub keys: Option<KeyScope>,
     pub label: Option<Option<String>>,
-    pub expires_at: Option<Option<DateTime<Utc>>>,
+    pub expires_at: Option<Option<SystemTime>>,
     pub step_up: Option<StepUpReplacement>,
     /// Replace the purposes wholesale (`acl/update/0.3`).
     pub purposes: Option<PurposeScope>,
@@ -1190,6 +1183,11 @@ impl UpdateBody {
     /// Read the amendment out of a payload the dispatcher has already held to
     /// the published schema.
     pub fn from_payload(p: &Value) -> Result<Self, V03Error> {
+        /// `expiresAt` as chrono's serde read it: an RFC 3339 string, or `null`.
+        #[derive(serde::Deserialize)]
+        #[serde(transparent)]
+        struct Instant(#[serde(with = "affinidi_time::serde_rfc3339_option")] Option<SystemTime>);
+
         fn member<T: serde::de::DeserializeOwned>(
             p: &Value,
             k: &str,
@@ -1213,7 +1211,7 @@ impl UpdateBody {
             approve_capabilities: member(p, "approveCapabilities")?,
             keys: member(p, "keys")?,
             label: member::<Option<String>>(p, "label")?,
-            expires_at: member::<Option<DateTime<Utc>>>(p, "expiresAt")?,
+            expires_at: member::<Instant>(p, "expiresAt")?.map(|Instant(at)| at),
             step_up: member(p, "stepUp")?,
             purposes: member(p, "purposes")?,
             reason: member(p, "reason")?,
@@ -1451,14 +1449,8 @@ mod tests {
         ]
         .into();
         let rooms = stored_rooms(&e).unwrap();
-        assert_eq!(
-            rooms["did:key:zA"],
-            Some(std::time::SystemTime::from(latest_rfc3339()))
-        );
-        assert_eq!(
-            rooms["did:key:zB"],
-            (Utc.timestamp_opt(1_000, 0).single()).map(std::time::SystemTime::from)
-        );
+        assert_eq!(rooms["did:key:zA"], Some(latest_rfc3339()));
+        assert_eq!(rooms["did:key:zB"], crate::clock::from_unix_secs(1_000));
         let ext = rooms_into_ext(None, Some(&rooms)).unwrap();
         assert_eq!(
             ext["org.openvtc.rooms"][0]["until"],

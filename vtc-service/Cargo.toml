@@ -401,9 +401,10 @@ ed25519-dalek = { workspace = true }
 p256 = { workspace = true }
 hex = { workspace = true }
 uuid = { workspace = true }
-chrono = { workspace = true }
 affinidi-time = { workspace = true }
-chrono-tz = { workspace = true }
+# Calendar arithmetic and IANA zones for events, booking and resources, with
+# the zone database bundled (`tzdb-bundle-always`), as chrono-tz bundled it.
+jiff = { workspace = true, features = ["std", "tzdb-bundle-always"] }
 clap = { workspace = true }
 # Not only setup's: `did_log_install` verifies a delivered log in every build
 # (vtc/admin/did-log/install, Keyring VTI-35).

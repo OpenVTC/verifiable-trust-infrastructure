@@ -20,10 +20,10 @@
 //! `trust_tasks::install_tasks`, no REST route mounts it.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use crate::acl::{VtcAclEntry, VtcRole, create_acl_entry_if_absent, list_acl_entries};
 use axum::http::StatusCode;
-use chrono::Utc;
 use serde::Serialize;
 use tracing::info;
 use uuid::Uuid;
@@ -153,7 +153,7 @@ pub(crate) async fn bootstrap(
     // credential. Only fall back to building one here if it's
     // somehow missing — recovery against a partial install where
     // the AdminEntry write failed but the PasskeyUser succeeded.
-    let now = Utc::now();
+    let now = SystemTime::now();
     if crate::acl::admin::get_admin_entry(&state.passkey_ks, &admin_did)
         .await?
         .is_none()

@@ -9,7 +9,9 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tower::ServiceExt;
+use vtc_service::clock;
 
 use crate::common::signed::{admin, call, error_code, party_with_role};
 use vtc_service::acl::VtcRole;
@@ -86,7 +88,7 @@ async fn diagnostics_reports_pending_rtbf_and_failed_counts() {
 
     // RTBF-batched (future-dated next_attempt_at).
     let mut rtbf = SyncJob::fresh(SyncJobKind::DeleteMember, "did:key:zR");
-    rtbf.next_attempt_at = chrono::Utc::now() + chrono::Duration::hours(20);
+    rtbf.next_attempt_at = SystemTime::now() + clock::hours(20);
     rtbf.rtbf_batched = true;
     store_sync_job(&fix.state.sync_queue_ks, &rtbf)
         .await
@@ -213,7 +215,7 @@ async fn failed_jobs_ride_in_the_openvtc_ext_namespace() {
     let mut failed = SyncJob::fresh(SyncJobKind::PublishMember, "did:key:z6MkStranded");
     failed.state = SyncJobState::Failed;
     failed.attempts = 1;
-    failed.last_attempted_at = Some(chrono::Utc::now());
+    failed.last_attempted_at = Some(SystemTime::now());
     failed.last_error = Some(
         "permanent registry failure: registry rejected registry/record/put: unsupportedType".into(),
     );
@@ -307,16 +309,16 @@ async fn failed_jobs_is_an_empty_list_when_nothing_failed() {
 #[tokio::test]
 async fn backing_off_names_the_waiting_jobs_and_the_soonest_retry() {
     let fix = build().await;
-    let now = chrono::Utc::now();
+    let now = SystemTime::now();
 
     let mut soon = SyncJob::fresh(SyncJobKind::PublishMember, "did:key:zSoon");
     soon.record_failure("registry timed out");
-    soon.next_attempt_at = now + chrono::Duration::minutes(3);
+    soon.next_attempt_at = now + clock::minutes(3);
     let mut later = SyncJob::fresh(SyncJobKind::PublishMember, "did:key:zLater");
     later.record_failure("registry timed out");
-    later.next_attempt_at = now + chrono::Duration::minutes(40);
+    later.next_attempt_at = now + clock::minutes(40);
     let mut rtbf = SyncJob::fresh(SyncJobKind::DeleteMember, "did:key:zR");
-    rtbf.next_attempt_at = now + chrono::Duration::minutes(1);
+    rtbf.next_attempt_at = now + clock::minutes(1);
     rtbf.rtbf_batched = true;
     for job in [&soon, &later, &rtbf] {
         store_sync_job(&fix.state.sync_queue_ks, job).await.unwrap();
@@ -328,8 +330,8 @@ async fn backing_off_names_the_waiting_jobs_and_the_soonest_retry() {
     assert!(v.get("oldestPendingAgeSeconds").is_none_or(|x| x.is_null()));
     let backing_off = &v["ext"]["org.openvtc"]["backingOff"];
     assert_eq!(backing_off["count"], 2, "{v}");
-    let next: chrono::DateTime<chrono::Utc> =
-        serde_json::from_value(backing_off["nextAttemptAt"].clone()).unwrap();
+    let next =
+        affinidi_time::parse_rfc3339(backing_off["nextAttemptAt"].as_str().unwrap()).unwrap();
     assert_eq!(next, soon.next_attempt_at);
 }
 

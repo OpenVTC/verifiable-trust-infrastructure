@@ -2078,12 +2078,9 @@ async fn hcp_question_52_the_approval_registers_the_client_and_the_resubmission_
         payload["grant"]["client"]["name"].as_str(),
         Some(reg.name.as_str())
     );
-    let expires: chrono::DateTime<chrono::Utc> = payload["grant"]["expiresAt"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let span = (expires - chrono::Utc::now()).num_seconds();
+    let expires: std::time::SystemTime =
+        crate::clock::parse(payload["grant"]["expiresAt"].as_str().unwrap()).unwrap();
+    let span = crate::clock::since(expires, crate::clock::now()).as_secs();
     assert!((4 * 3600 - 30..=4 * 3600).contains(&span), "{span}");
     let issued: Vec<IndexRow> = index(&vta)
         .await
@@ -2965,10 +2962,10 @@ async fn hcp_6_2_4_a_clients_non_retryable_error_abandons_the_notice() {
 }
 
 /// Move a notice's first attempt `by` into the past, as if that long ago.
-async fn first_attempt_ago(vta: &Vta, notice: &Value, by: chrono::Duration) {
+async fn first_attempt_ago(vta: &Vta, notice: &Value, by: std::time::Duration) {
     let stores = &vta.state.hcp.stores;
     let mut record = stores.notice(&notice_id(notice)).await.unwrap().unwrap();
-    record.first_attempt_at -= by.to_std().unwrap();
+    record.first_attempt_at -= by;
     stores.put_notice(&record).await.unwrap();
 }
 
@@ -3003,7 +3000,7 @@ async fn hcp_6_2_3_a_notice_whose_first_attempt_was_not_queued_is_queued_again_a
         "not while the revoke's own attempt may still be queueing"
     );
 
-    first_attempt_ago(&vta, &first, chrono::Duration::minutes(5)).await;
+    first_attempt_ago(&vta, &first, std::time::Duration::from_mins(5)).await;
     hcp::requeue_notices(&vta.state).await;
     let again = pushed_notices(&vta);
     assert_eq!(again.len(), 1, "queued again");
@@ -3049,7 +3046,7 @@ async fn hcp_6_2_3_a_notice_whose_first_attempt_was_not_queued_is_queued_again_a
 async fn hcp_6_2_4_a_notice_never_queued_is_abandoned_after_24_hours() {
     let vta = vta().await;
     let (_, _, notice) = granted_queried_revoked(&vta, "urn:uuid:thread-requeue-24h").await;
-    first_attempt_ago(&vta, &notice, chrono::Duration::hours(24)).await;
+    first_attempt_ago(&vta, &notice, std::time::Duration::from_hours(24)).await;
     crate::messaging::push::sweep(&vta.state).await.unwrap();
     assert!(pushed_notices(&vta).is_empty(), "nothing after 24 hours");
     assert!(matches!(
@@ -3255,7 +3252,7 @@ async fn hcp_6_2_3_an_operator_policy_cannot_gate_a_revoke() {
             "ops".to_string(),
             vec!["did:key:zApprover".to_string()],
         )]),
-        &chrono::Utc::now().to_rfc3339(),
+        &vta_sdk::tt_time::now_rfc3339_offset(),
     )
     .await
     .unwrap();
@@ -4498,16 +4495,16 @@ async fn hcp_6_1_5_2_the_agents_0_3_write_is_checked_under_its_purpose() {
 /// before it; no other version's, and no response without a `useUntil`.
 #[test]
 fn hcp_question_71_a_saved_disclosure_is_not_replayed_at_or_after_use_until() {
-    let now = chrono::Utc::now();
-    let saved = |until: chrono::DateTime<chrono::Utc>| {
+    let now = crate::clock::now();
+    let saved = |until: std::time::SystemTime| {
         json!({ "payload": { "entry": {
             "ref": "hcp-ref-1",
-            "useUntil": until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "useUntil": crate::clock::rfc3339_secs(until),
         }}})
     };
-    let past = saved(now - chrono::Duration::seconds(1));
-    let at = saved(chrono::SubsecRound::trunc_subsecs(now, 0));
-    let future = saved(now + chrono::Duration::minutes(10));
+    let past = saved(now - std::time::Duration::from_secs(1));
+    let at = saved(vta_sdk::tt_time::truncate_to_seconds(now));
+    let future = saved(now + std::time::Duration::from_mins(10));
     for uri in [
         uris::TASK_HCP_ENTRIES_CREATE_0_2,
         uris::TASK_HCP_ENTRIES_REVISE_0_3,
@@ -4647,7 +4644,7 @@ async fn hcp_6_1_4_a_persistent_grant_is_elected_collected_and_renewed() {
         .pointer("/payload/ext/vnd.trusttasks.hcp-carriage/electBy")
         .and_then(Value::as_str)
         .expect("electBy in the consent request's ext");
-    assert!(chrono::DateTime::parse_from_rfc3339(elect_by).is_ok());
+    assert!(affinidi_time::parse_rfc3339(elect_by).is_ok());
 
     let decided = decide(&vta, &request, "approve").await;
     assert_eq!(
@@ -4870,8 +4867,8 @@ async fn hcp_management_client_get_reports_source_sightings_and_readiness() {
     assert_eq!(seen[0]["transport"], "tsp");
     assert_eq!(seen[1]["transport"], "didcomm");
     let at = seen[0]["lastSeenAt"].as_str().unwrap();
-    let at = chrono::DateTime::parse_from_rfc3339(at).unwrap();
-    assert!(at <= chrono::Utc::now(), "never later than the sighting");
+    let at = affinidi_time::parse_rfc3339(at).unwrap();
+    assert!(at <= crate::clock::now(), "never later than the sighting");
     assert_eq!(
         got["payload"]["readiness"],
         json!({ "ready": true, "reason": "ready" })
@@ -5157,7 +5154,7 @@ async fn hcp_request_0_3_names_elect_by_while_an_election_is_pending() {
         assert_eq!(elect_by.is_some(), names_elect_by, "{uri}: {waiting}");
         if let Some(t) = elect_by.and_then(Value::as_str) {
             assert!(reason.ends_with(&format!("{t}.")), "{reason}");
-            assert!(chrono::DateTime::parse_from_rfc3339(t).is_ok());
+            assert!(affinidi_time::parse_rfc3339(t).is_ok());
         }
     }
 }
@@ -5788,7 +5785,9 @@ async fn hcp_management_client_keys_add_primary_remove() {
 async fn settle_due(vta: &Vta) {
     crate::operations::hcp::apply_due_removals(
         &vta.state,
-        chrono::Utc::now() + chrono::Duration::hours(24) + chrono::Duration::minutes(1),
+        crate::clock::now()
+            + std::time::Duration::from_hours(24)
+            + std::time::Duration::from_mins(1),
     )
     .await;
 }
@@ -5824,18 +5823,18 @@ async fn hcp_management_client_removals_are_held_under_config() {
     );
 
     vta.state.config.write().await.hcp.management_client = None;
-    let released = chrono::Utc::now() + chrono::Duration::hours(48);
+    let released = crate::clock::now() + std::time::Duration::from_hours(48);
     crate::operations::hcp::apply_due_removals(&vta.state, released).await;
     let got = management_client_get(&vta, ADMIN).await;
     assert_eq!(got["payload"]["source"], "store", "{got}");
     assert_eq!(got["payload"]["keys"].as_array().unwrap().len(), 2, "{got}");
     assert_eq!(
         got["payload"]["pendingRemovals"][0]["effectiveAt"],
-        (released + chrono::Duration::hours(24)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        crate::clock::rfc3339_secs(released + std::time::Duration::from_hours(24))
     );
     crate::operations::hcp::apply_due_removals(
         &vta.state,
-        released + chrono::Duration::hours(24) + chrono::Duration::minutes(1),
+        released + std::time::Duration::from_hours(24) + std::time::Duration::from_mins(1),
     )
     .await;
     let got = management_client_get(&vta, SECOND_ADMIN).await;
@@ -6785,7 +6784,7 @@ async fn hcp_5_5_the_agent_is_refused_past_its_entry_cap_and_a_withdrawal_frees_
         .and_then(Value::as_str)
         .unwrap_or_else(|| panic!("retryAfter: {refused}"));
     assert!(
-        chrono::DateTime::parse_from_rfc3339(retry_after).unwrap() > chrono::Utc::now(),
+        affinidi_time::parse_rfc3339(retry_after).unwrap() > crate::clock::now(),
         "{retry_after}"
     );
     let row = denied_row(&vta, HcpEventKind::ContextCreated).await;
@@ -6885,7 +6884,7 @@ async fn hcp_14_a_vc_evidence_entry_lives_in_the_one_store() {
     )
     .await;
     let (token, subject) = grant_with_subject(&vta, "urn:uuid:thread-vc").await;
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let cred = signed(credential(AGENT, &subject, "Member", None, now), AGENT, now).await;
     let mut body = vc_write(&cred, &subject);
     body["accessToken"] = json!(token);
@@ -6920,7 +6919,7 @@ async fn hcp_14_a_vc_evidence_entry_lives_in_the_one_store() {
     assert!(verifies(&e["evidence"][0]["credential"]).await);
 
     // The issuer revises it with a new credential.
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let cred2 = signed(
         credential(AGENT, &subject, "Officer", None, now),
         AGENT,
@@ -7145,7 +7144,7 @@ async fn hcp_management_client_held_and_resumed_removals_are_told() {
     vta.state.config.write().await.hcp.management_client = None;
     crate::operations::hcp::apply_due_removals(
         &vta.state,
-        chrono::Utc::now() + chrono::Duration::hours(48),
+        crate::clock::now() + std::time::Duration::from_hours(48),
     )
     .await;
     one_event(

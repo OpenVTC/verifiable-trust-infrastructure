@@ -16,11 +16,12 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tower::ServiceExt;
 use uuid::Uuid;
+use vtc_service::clock;
 
 use vta_sdk::protocols::join_requests as jr;
 use vta_sdk::protocols::join_requests::{
@@ -93,7 +94,7 @@ async fn fixture_built_with(
             credential_schema: None,
             kind: vtc_service::schemas::SchemaKind::Accepts,
             description: None,
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             created_by_did: "did:key:zAdmin".into(),
         },
     )
@@ -136,7 +137,7 @@ async fn signed(seed: &[u8; 32], typ: &str, payload: Value) -> Value {
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "issuer": did,
         "recipient": vtc_service::test_support::TEST_VTC_DID,
-        "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": clock::secs(SystemTime::now()),
         "expiresAt": "2099-01-01T00:00:00Z",
         "payload": payload,
     });
@@ -272,14 +273,14 @@ fn presentation_by(
     x5c: Option<Vec<String>>,
 ) -> (String, String) {
     use affinidi_sd_jwt::holder::{KbJwtInput, present, select_disclosures};
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
+    let now = SystemTime::now();
+    let iat = clock::unix_secs(now) as u64;
     let (issuer_priv, _, _) = p256(0x51);
     let issuer_did = iss;
     let (holder_priv, holder_jwk, holder_did) = p256(0x52);
     let claims = json!({
         "iss": issuer_did, "vct": vct, "iat": iat,
-        "exp": (now + Duration::hours(1)).timestamp(), "givenName": "Alice"
+        "exp": clock::unix_secs(now + clock::hours(1)), "givenName": "Alice"
     });
     let hasher = Sha256Hasher;
     let sd = affinidi_sd_jwt::issuer::issue(
@@ -529,7 +530,7 @@ async fn a_swiyu_identity_carries_its_current_trust_statements() {
             enc(json!({ "sub": TEST_VERIFIER_DID, "exp": exp, "jti": typ }))
         )
     };
-    let now = Utc::now().timestamp();
+    let now = clock::unix_secs(SystemTime::now());
     let identity_ts = statement(IDENTITY_TYP, now + 3600);
     let mut swiyu = oid4vp_test_identity("swiyu", 0x31);
     swiyu.verifier_info = Some(vec![
@@ -1060,7 +1061,7 @@ async fn seed_lacking(f: &Fixture, status: JoinStatus) -> Uuid {
             cited: true,
             superseded: false,
         },
-        Utc::now(),
+        SystemTime::now(),
     )
     .await
     .unwrap();
@@ -1157,14 +1158,14 @@ async fn a_data_integrity_presentation_answers_a_wallet_session() {
 
     // A credential from an Ed25519 `did:key` issuer, about the holder.
     let (issuer, holder) = (Party::new(), Party::new());
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut vc = json!({
         "@context": ["https://www.w3.org/ns/credentials/v2"],
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": ["VerifiableCredential", "MembershipCredential"],
         "issuer": issuer.did,
-        "validFrom": (now - Duration::minutes(1)).to_rfc3339(),
-        "validUntil": (now + Duration::days(30)).to_rfc3339(),
+        "validFrom": clock::rfc3339_offset(now - clock::minutes(1)),
+        "validUntil": clock::rfc3339_offset(now + clock::days(30)),
         "credentialSubject": { "id": holder.did, "givenName": "Alice" },
     });
     let proof = DataIntegrityProof::sign(

@@ -16,8 +16,10 @@
 //! Each is invisible to a test that stubs the other side. So these run the real
 //! client against the real router: a regression in either direction fails here.
 
+use std::time::SystemTime;
 use vtc_client::VtcClient;
 use vtc_service::acl::{VtcAclEntry, VtcRole, store_acl_entry};
+use vtc_service::clock;
 use vtc_service::test_support::MockVtc;
 
 /// The mock VTC's own DID. A signed authenticate document must name it as
@@ -104,7 +106,7 @@ async fn vetting_admin_verbs_round_trip() {
     // admission, so a member and a grant made in the same instant would not
     // exercise the "already granted" path this test is about.
     let mut member = vtc_service::members::Member::fresh(&vetter);
-    member.joined_at = chrono::Utc::now() - chrono::Duration::days(1);
+    member.joined_at = SystemTime::now() - clock::days(1);
     vtc_service::members::storage::store_member(&state.members_ks, &member)
         .await
         .expect("seed member");

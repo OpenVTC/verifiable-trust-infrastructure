@@ -42,7 +42,7 @@ fn level_two(did: &str) -> Value {
 /// A webvh DID in `CTX` whose log's last entry is `document(did)`.
 async fn seed(state: &AppState, scid: &str, document: fn(&str) -> Value) -> String {
     let did = format!("did:webvh:{scid}:host.example:{CTX}");
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let record = vta_sdk::webvh::WebvhDidRecord {
         did: did.clone(),
         server_id: "serverless".into(),
@@ -53,8 +53,8 @@ async fn seed(state: &AppState, scid: &str, document: fn(&str) -> Value) -> Stri
         log_entry_count: 1,
         pre_rotation_count: 0,
         next_fragment_id: 1,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     vta_webvh::webvh_store::store_did(&state.webvh_ks, &record)
         .await

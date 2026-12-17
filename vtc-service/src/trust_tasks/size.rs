@@ -75,6 +75,7 @@
 //! many raised-limit documents run the parse-and-verify path per window,
 //! however many addresses — or freshly minted VIDs — a caller spreads across.
 
+use std::time::Duration;
 use trust_tasks_rs::{ErrorPayload, Payload, RejectReason};
 
 use super::helpers::{TrustTaskOutcome, unrouted_error_response};
@@ -389,9 +390,10 @@ pub(crate) async fn check_for_known_issuer_with(
     };
     if let Err(retry_after_secs) = state.large_document_budget.try_charge(address, now) {
         let payload: ErrorPayload = RejectReason::Unavailable {
-            retry_after: Some(vta_sdk::tt_time::stamp(
-                chrono::Utc::now() + chrono::Duration::seconds(retry_after_secs as i64),
-            )),
+            retry_after: Some(vta_sdk::tt_time::stamp(vti_rooms::clock::add(
+                vti_rooms::clock::now(),
+                Duration::from_secs(retry_after_secs),
+            ))),
         }
         .into();
         return Err(unrouted_error_response(payload));

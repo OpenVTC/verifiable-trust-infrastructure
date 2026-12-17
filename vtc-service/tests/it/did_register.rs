@@ -5,6 +5,8 @@
 //! `/.well-known/did.jsonl` then serves.
 
 use std::sync::Arc;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -41,13 +43,13 @@ async fn mint() -> (String, Vec<String>) {
         update_keys: Some(Arc::new(vec![Multibase::new(pk)])),
         ..Default::default()
     };
-    let then = chrono::Utc::now() - chrono::Duration::minutes(10);
+    let then = SystemTime::now() - clock::minutes(10);
     let config = CreateDIDConfig::builder()
         .address(format!("https://{HOST}/"))
         .authorization_key(key.clone())
         .did_document(document)
         .parameters(parameters)
-        .version_time(then.into())
+        .version_time(then)
         .build()
         .unwrap();
     let created = create_did(config).await.unwrap();

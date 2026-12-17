@@ -22,10 +22,11 @@
 //! never cached: a statement the registry withdraws stops counting at the next
 //! presentation.
 
+use crate::clock;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use tracing::warn;
 use vta_sdk::jws::{JwsKey, sd_jwt_issuer_method};
 use vti_common::auth::PurposeVmResolver;
@@ -46,7 +47,7 @@ pub async fn trusted(
     state: &AppState,
     config: &SwiyuTrustConfig,
     issuer: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> bool {
     if !issuer.starts_with("did:webvh:") {
         return false;
@@ -129,7 +130,7 @@ pub async fn check(
     anchor: &str,
     resolver: &dyn PurposeVmResolver,
     fetcher: &dyn StatusListFetcher,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), String> {
     let jwt = jwt.trim();
     let header = header_of(jwt)?;
@@ -156,7 +157,7 @@ pub async fn check(
         .get("exp")
         .and_then(Value::as_i64)
         .ok_or("it has no `exp`")?;
-    if exp <= now.timestamp() {
+    if exp <= clock::unix_secs(now) {
         return Err("it has expired".into());
     }
     let status = payload
@@ -255,8 +256,8 @@ mod tests {
     #[tokio::test]
     async fn a_current_statement_the_anchor_signed_admits_the_issuer() {
         let a = anchor(7);
-        let now = Utc::now();
-        let jwt = a.statement(ISSUER, now.timestamp() + 600, Some(status_entry()));
+        let now = SystemTime::now();
+        let jwt = a.statement(ISSUER, clock::unix_secs(now) + 600, Some(status_entry()));
         let lists = Lists {
             status: TokenStatus::Valid,
             signer: a.did.clone(),
@@ -270,8 +271,8 @@ mod tests {
     async fn a_statement_that_does_not_hold_is_refused() {
         let a = anchor(7);
         let other = anchor(8);
-        let now = Utc::now();
-        let exp = now.timestamp() + 600;
+        let now = SystemTime::now();
+        let exp = clock::unix_secs(now) + 600;
         let valid = Lists {
             status: TokenStatus::Valid,
             signer: a.did.clone(),
@@ -291,7 +292,7 @@ mod tests {
             ),
             // Expired.
             (
-                a.statement(ISSUER, now.timestamp() - 1, Some(status_entry())),
+                a.statement(ISSUER, clock::unix_secs(now) - 1, Some(status_entry())),
                 &valid,
                 "expired",
             ),

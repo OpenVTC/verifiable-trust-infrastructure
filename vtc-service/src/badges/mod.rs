@@ -33,8 +33,8 @@ pub mod registry;
 pub mod share;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vti_common::error::AppError;
@@ -144,7 +144,8 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_valid_days: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub updated_at: Option<SystemTime>,
 }
 
 impl Default for Settings {
@@ -181,7 +182,7 @@ impl Settings {
             out["credentialValidDays"] = json!(d);
         }
         if let Some(at) = self.updated_at {
-            out["updatedAt"] = json!(at);
+            out["updatedAt"] = json!(crate::clock::rfc3339(at));
         }
         out
     }
@@ -264,13 +265,16 @@ pub struct Badge {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
     pub state: BadgeState,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
     /// The maker's directory entry, where they have one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retired_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub retired_at: Option<SystemTime>,
 }
 
 fn yes() -> bool {
@@ -298,8 +302,8 @@ impl Badge {
             "repeatable": self.repeatable,
             "listed": self.listed,
             "state": self.state.as_str(),
-            "createdAt": self.created_at,
-            "updatedAt": self.updated_at,
+            "createdAt": crate::clock::rfc3339(self.created_at),
+            "updatedAt": crate::clock::rfc3339(self.updated_at),
         });
         if let Some(c) = &self.criteria {
             out["criteria"] = json!(c);
@@ -315,7 +319,7 @@ impl Badge {
             out["createdBy"] = json!(by);
         }
         if let Some(at) = self.retired_at {
-            out["retiredAt"] = json!(at);
+            out["retiredAt"] = json!(crate::clock::rfc3339(at));
         }
         out
     }
@@ -427,11 +431,14 @@ pub struct Award {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
     pub state: AwardState,
-    pub offered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub offered_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decided_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub decided_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub expires_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
     /// A take-back's reason: the owner's, kept for the audit trail, never shown to the
@@ -461,7 +468,7 @@ impl Award {
             "badgeId": self.badge_id,
             "entryId": self.entry_id,
             "state": self.state.as_str(),
-            "offeredAt": self.offered_at,
+            "offeredAt": crate::clock::rfc3339(self.offered_at),
         });
         if let Some(by) = &self.given_by {
             out["givenBy"] = json!(by);
@@ -470,10 +477,10 @@ impl Award {
             out["note"] = json!(n);
         }
         if let Some(at) = self.decided_at {
-            out["decidedAt"] = json!(at);
+            out["decidedAt"] = json!(crate::clock::rfc3339(at));
         }
         if let Some(at) = self.expires_at {
-            out["expiresAt"] = json!(at);
+            out["expiresAt"] = json!(crate::clock::rfc3339(at));
         }
         if let Some(c) = &self.credential_id {
             out["credentialId"] = json!(c);
@@ -570,8 +577,8 @@ pub async fn accepted_of(
 pub struct Holding {
     pub badge_id: String,
     pub count: usize,
-    pub since: DateTime<Utc>,
-    pub latest_at: DateTime<Utc>,
+    pub since: SystemTime,
+    pub latest_at: SystemTime,
     pub credential_id: Option<String>,
 }
 
@@ -609,7 +616,7 @@ pub async fn holdings_of(
 pub async fn withdraw_open_offers(
     ks: &KeyspaceHandle,
     badge_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<usize, AppError> {
     let mut n = 0;
     for mut a in awards_of_badge(ks, badge_id).await? {
@@ -624,7 +631,7 @@ pub async fn withdraw_open_offers(
 }
 
 /// Expire every offer whose `expiresAt` has passed; how many.
-pub async fn expire_offers(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn expire_offers(ks: &KeyspaceHandle, now: SystemTime) -> Result<usize, AppError> {
     let _guard = WRITE_LOCK.lock().await;
     let mut n = 0;
     for (_, raw) in ks.prefix_iter_raw(b"award:".to_vec()).await? {
@@ -890,7 +897,7 @@ pub async fn on_group_exit(
     let ks = &state.badges_ks;
     let closed = {
         let _guard = WRITE_LOCK.lock().await;
-        let now = Utc::now();
+        let now = SystemTime::now();
         let mut closed = Vec::new();
         for mut a in accepted_of(ks, badge_id, entry_id).await? {
             share::forget(ks, &mut a).await?;
@@ -989,7 +996,7 @@ pub async fn rule_counts(
 /// end with the groups' own departure handling. Returns how many offers were withdrawn.
 pub async fn on_departure(ks: &KeyspaceHandle, entry_id: &str) -> Result<usize, AppError> {
     let _guard = WRITE_LOCK.lock().await;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut n = 0;
     for mut a in awards_to(ks, entry_id).await? {
         if a.is_open() {
@@ -1025,7 +1032,7 @@ pub async fn erase_notes_by(ks: &KeyspaceHandle, entry_id: &str) -> Result<usize
 pub async fn collect_images(
     images: &KeyspaceHandle,
     badges: &KeyspaceHandle,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<usize, AppError> {
     let kept = images_held(badges).await?;
     crate::directory::images::collect_except(images, &kept, now).await
