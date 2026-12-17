@@ -2,6 +2,32 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.90.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.89.0...vti-common-v0.90.0) — 2026-12-17
+
+
+### Fixed
+
+- **vti-common**: Compact fragmented store keyspaces and raise the open-file limit before opening the store ([#3384](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3384))
+
+A keyspace written in ascending key order, such as audit_checkpoint, gets
+  one table per memtable seal, and fjall's leveled compaction moves such
+  non-overlapping tables down a level without merging them. The flusher's
+  five-minute idle seal therefore added one table for good each time. A VTA's
+  audit_checkpoint reached 911 tables of about 740 bytes, its open files
+  passed the process limit of 1024, and the flush workers failed with
+  "Too many open files" and poisoned the store. Audit rows written after
+  that were lost. On restart, opening the same tables used up the limit
+  again, so the HTTP client could not read its CA roots.
+
+  - The flusher major-compacts every keyspace of more than 32 tables and at
+    most 64 MiB at start and with each hourly size report, and logs a larger
+    fragmented one at warn.
+  - Opening the local store raises the soft RLIMIT_NOFILE towards the hard
+    limit (capped at 65536), warns when it stays under 4096, and caps fjall's
+    descriptor cache at half of it.
+
+
+
 ## [0.89.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.88.0...vti-common-v0.89.0) — 2026-12-17
 
 
