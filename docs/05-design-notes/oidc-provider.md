@@ -162,10 +162,14 @@ Rules:
 3. **Binding the `auth/oob` request to the browser, with no library change.** The page creates `K_b` and sends
    `auth/oob/request` to the provider's own `/v1/trust-tasks` door (§3.3). That door reads the `__Host-` cookie from the
    request headers. For a `request` document it refuses before dispatch unless the cookie names a live authorization
-   request not yet approved. It then runs the library call inside `HttpContext::scope` and, around it, a provider-owned
+   request that is not yet approved and has no binding yet. It then runs the library call inside `HttpContext::scope` and, around it, a provider-owned
    tokio task-local holding the cookie value. `vti-oob-server` calls `audit` with stage `requested` after it creates the
-   record and inside that scope (§2), so there the provider writes `request_id` → authorization request id (keyspace
-   `oob_bindings`). If that write fails, the library's request stands but can never complete (rule 5): fail closed. The
+   record and inside that scope (§2), so there the provider binds the two: a compare-and-set on the authorization
+   request's record in the provider's store (set its binding to `request_id` only if none is set), then `request_id` →
+   authorization request id (keyspace `oob_bindings`). The door's check is the fast refusal; the compare-and-set is what
+   makes one binding per authorization request hold, so two concurrent `request`s for one cookie (two tabs, a replayed
+   page) cannot both bind. If either write fails or the compare-and-set loses, the library's request stands but can
+   never complete (rule 5): fail closed. The
    `request` carries no new `ext` member, and `vti-oob-server` is unchanged. **Assumption:** the task-local is visible in
    `audit` and `complete` because nothing between the door and the hooks spawns a task (read in `vti-oob-server` and
    `vti-trust-task-server` at the baseline); task 1b's tests hold it (`complete_requires_the_authorization_cookie`), and
@@ -180,11 +184,15 @@ Rules:
    it and that the grant's `sessionEndsAt` has not passed, then calls `complete` with `Approved`. In `complete` the
    provider requires the task-local cookie to equal the authorization request id bound to `approved.record.request_id`,
    asks admission again (`decide`), records the subject DID, `not_after` and `auth_time` against that authorization
-   request, and returns `Completion::Issued { display_name, ends_at }`, with `display_name` the provider's
+   request by compare-and-set (only if no approval is set, so a second approval cannot overwrite the first before
+   `/authorize/resume`), and returns `Completion::Issued { display_name, ends_at }`, with `display_name` the provider's
    `service_name` and `ends_at` the authorization request's expiry, never later than `not_after`. A missing or different
-   cookie, a missing binding or `Unavailable` is `Completion::NotAuthorized`; `Refuse` is `Completion::Declined { told:
+   cookie, a missing binding, an approval already set or `Unavailable` is `Completion::NotAuthorized`; `Refuse` is `Completion::Declined { told:
    "notAdmitted" }`.
-6. The page navigates to `/authorize/resume`. The provider requires the cookie and an approved record for it, asks
+6. The page navigates to `/authorize/resume`. It does so also when the `redeem` response is lost (a network error
+   after the provider completed, or a retried `redeem` answered as consumed or unknown): `vti-oob-server` spends the
+   request whatever `complete` answers, so `/authorize/resume` decides from the stored approval alone, and without one
+   shows the provider's error page. The provider requires the cookie and an approved record for it, asks
    admission again, mints a one-use code (60 s), and redirects with `code`, `state` and `iss` (RFC 9207).
 7. `/token` authenticates the client (`client_secret_basic` or `client_secret_post`, as registered; §3.8), checks code,
    redirect URI and `code_verifier`, marks the code used (kept until it expires, so a second use is detected and revokes
@@ -428,7 +436,6 @@ domain is refused (VTI-LNK-060, VTI-LNK-084), as the VTC's `sign_in_link_host` i
   endpoint is an `https` URL".
 - VTI-LNK-105 (`spec/07a-links.md`): a reader that saw the activating page compares its origin with the portal's; "If
   they differ, it MUST stop with `wrong-origin`."
-- VTI-KEY-005 (`spec/04-identity-keys.md`): "A node SHOULD use a distinct identifier for each relationship it holds".
 - VTI-SES-021 (`spec/06-sessions-auth.md`), quoted in §3.7.
 
 - VTI-KEY-010 / -011 (`spec/04-identity-keys.md`): "Ed25519 for signatures and X25519 for key agreement are mandatory

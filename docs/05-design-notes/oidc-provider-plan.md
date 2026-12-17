@@ -433,16 +433,21 @@ not on the list, and a DID removed from it, get no token. Size: medium.
 - `http.rs` and `binding.rs`: the `/v1/trust-tasks` door as `vtc-service/src/routes/trust_tasks.rs` builds it
   (`HttpContext` with client IP from `trusted_proxies` only, User-Agent, Origin, Host; every response signed), plus the
   binding of note §3.2 rule 3: read the `__Host-` cookie from the headers; refuse a `request` document before dispatch
-  unless the cookie names a live, unapproved authorization request; run the library call inside `HttpContext::scope`
-  and the provider's own `tokio::task_local!` holding the cookie; in `audit(stage = "requested")` write
+  unless the cookie names a live, unapproved authorization request with no binding yet; run the library call inside
+  `HttpContext::scope` and the provider's own `tokio::task_local!` holding the cookie; in `audit(stage = "requested")`
+  set the authorization request's binding by compare-and-set in the provider's store (only if none is set), then write
   `oob_bindings[request_id] = authz id`; in `complete` require the task-local cookie to equal the binding for
-  `approved.record.request_id`. Per-IP limits through `vti-common`'s `rate-limit` feature on this door and `/authorize`;
+  `approved.record.request_id`, and record the approval by compare-and-set (only if no approval is set, else
+  `NotAuthorized`). Per-IP limits through `vti-common`'s `rate-limit` feature on this door and `/authorize`;
   a cap of 1,000 pending `auth/oob` requests; the 1 MB body cap.
 - Tests (Rust): `a_request_from_another_origin_is_refused`, `a_request_without_a_live_authorization_cookie_is_refused`,
   `gate_known_refuses_a_did_not_on_the_allow_list`, `gate_proved_tells_a_proven_did_it_is_not_admitted`,
   `gate_decided_refuses_a_did_removed_meanwhile`, `an_unavailable_allow_list_refuses`,
   `complete_requires_the_authorization_cookie` (redeem with no cookie, and with another live request's cookie: both
   `NotAuthorized`), `the_binding_is_written_at_requested_and_read_at_complete`, `issued_ends_at_is_never_past_not_after`,
+  `a_second_request_for_one_authorization_is_refused`, `concurrent_requests_for_one_authorization_bind_only_once`
+  (two `request`s with one cookie raced through the door: exactly one binding, the other request never completes),
+  `a_second_approval_for_one_authorization_is_refused` (the stored approval keeps the first subject DID),
   `rate_limit_applies_per_ip`.
 - Acceptance: a full `auth/oob` exchange in-process with a fake wallet signer (as `tests/flow.rs` does, but through the
   provider's door, cookie included) ends in an approved authorization request; every refusal above leaves none. If the
@@ -455,7 +460,9 @@ not on the list, and a DID removed from it, get no token. Size: medium.
 - `web/signin.js`: port of `vtc-service/admin-ui/src/members/oob.ts` and the signing and JCS helpers it uses
   (`lib/console-key.ts`, `lib/jcs.ts`): create `K_b` (WebCrypto Ed25519, non-extractable), send `request` (no `ext`;
   the cookie travels with the same-origin `fetch`), show the QR image and the number in elements marked
-  `data-oob-request-id` and `data-oob-match-number` (VTI-LNK-107), long-poll `redeem`, then go to `/authorize/resume`.
+  `data-oob-request-id` and `data-oob-match-number` (VTI-LNK-107), long-poll `redeem`, then go to `/authorize/resume`;
+  also go there if the `redeem` response is lost (network error, or a retry answered as consumed or unknown), since
+  resume decides from the stored approval (note §3.2 rule 6).
   No inline script, strict CSP. `web/signin.test.js` covers JCS against the Rust canonicaliser's vectors and the
   request document shape.
 - CI: the `Test (OIDC provider page)` job of §0.1.
@@ -561,8 +568,10 @@ binding, gates and `complete`) is the production code.
   client authentication methods, `alg=none` never accepted, code reuse (also after 30 s), unregistered redirect URI,
   `request` and `request_uri` correctly rejected (`request_not_supported`), essential claims handled safely, refresh when
   enabled.
-- Task 3a (PR): the harness crate and its two checks above; tests in the harness that a non-`did:key` allow-list entry
-  stops it, and that a full authorization through the layer yields a code.
+- Task 3a (PR): the harness crate and its two checks above; add it to the workspace `members` (not `default-members`),
+  then regenerate the crate map with `python3 scripts/check-docs.py --write` and commit the result (`check-docs.py`
+  must pass); tests in the harness that a non-`did:key` allow-list entry stops it, and that a full authorization
+  through the layer yields a code.
 - Task 3b (PR): close whatever the suite run (3c) finds, each fix with a unit test named for the suite case.
 - Task 3c (no PR; results in 3b's PR body): run the suite from its published container images, with the harness on the
   same network and a test certificate whose name equals the issuer; register two static clients (basic and post, both
