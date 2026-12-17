@@ -539,6 +539,9 @@ async fn ask_seller(
         "issuer": vta_did,
         "recipient": seller,
         "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        // Its own thread: a seller that echoes `threadId` and one that
+        // threads to the request's `id` answer on the same value.
+        "threadId": id,
         "payload": payload,
     });
     if !crate::trust_tasks::sign_outbound_request(state, &mut doc).await {

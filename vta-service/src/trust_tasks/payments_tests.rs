@@ -1779,6 +1779,7 @@ async fn a_seller_named_by_its_did_is_paid_over_the_seller_trust_tasks() {
     assert_eq!(tasks, ["describe/0.1", "quote/0.1", "pay/0.1"]);
     for request in &sent {
         assert_eq!(request["recipient"], SELLER_DID);
+        assert_eq!(request["threadId"], request["id"], "its own thread");
         assert!(request["proof"].is_object(), "signed as the VTA: {request}");
     }
     // The token went to the seller and nowhere else.
