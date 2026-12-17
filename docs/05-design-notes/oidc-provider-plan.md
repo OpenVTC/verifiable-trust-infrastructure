@@ -51,7 +51,7 @@ per-crate run compiles a fraction of the tests.
 2. Clippy clean with `-D warnings --all-targets`; `cargo fmt` clean; `check-docs.py` passes (crate map regenerated with
    `python3 scripts/check-docs.py --write` when the crate is added; a row for the note in `docs/README.md`).
 3. `cargo deny check` passes, and `cargo tree -p vti-oidc-provider -e normal -i rsa` and `-i openssl-sys` find nothing.
-4. No direct dependency outside the table in §2.3.
+4. Every direct dependency has a row in §2.3; none is new to the workspace without the maintainer's approval.
 5. The crate's `CLAUDE.md` and `README.md` say what changed; this plan's `Status:` line names the step completed.
 6. The PR body has: what and why (§6), requirement ids, commands run with test counts, what was not run, and a
    "Repo rules" section for every root `CLAUDE.md` rule the diff touches.
@@ -59,8 +59,9 @@ per-crate run compiles a fraction of the tests.
 ### 0.3 Stop and ask (every task)
 
 Stop, write down what was found, and ask the maintainer before continuing when:
-- **any new dependency is needed** (a crate, a feature on an existing one, a dev-dependency, or any JavaScript package):
-  no dependency outside §2.3 without the maintainer's approval, even one already elsewhere in the workspace;
+- **a new dependency is needed**: no new dependency (a crate not already in the workspace, or any JavaScript package)
+  without the maintainer's approval (§2.1 tier 2). A crate already in the workspace may be added, from its workspace
+  pin and used as its other users use it; add its row to §2.3 in the same PR;
 - a change to any crate other than `vti-oidc-provider` seems needed (including `vti-oob-server`, `vti-common`), beyond
   step 0's change to `vta-signing`;
 - a Trust Task type is missing from the generated crates, or a new version would need pinning;
@@ -90,8 +91,8 @@ vti-oidc-provider/
   src/oob_host.rs       ProviderOobHost: impl OobHost
   src/subject.rs        pairwise sub, synthetic email
   src/signer.rs         TokenSigner over vta_signing::RsaSigningKey (step 0), loaded from ProviderKeyring, JWKS
-  src/qr.rs             QR encoder (byte mode, level M, versions 1-11) and SVG output (note G5)
-  src/cookie.rs         Set-Cookie / Cookie for the __Host- authorization cookie
+  src/qr.rs             the trigger link as an SVG QR code through the workspace's `qrcode`, as vtc-service's did_qr.rs
+  src/cookie.rs         Set-Cookie / Cookie for the __Host- authorization cookie, as vtc-service's member_portal/cookies.rs
   src/binding.rs        the door's task-local (the request's authorization cookie) and the oob_bindings keyspace
                         (note §3.2 rule 3)
   src/op/{mod,discovery,authorize,token,userinfo,clients,errors,link}.rs
@@ -176,19 +177,18 @@ secret store (the subject secret above all) and the allow list (a file) are what
 
 ### 2.1 The rule
 
-**We write our own code, or rely only on very high quality crates.** A crate may be a direct dependency (normal, build
-or dev) of `vti-oidc-provider` only if it meets all of:
+A part of the provider comes from the first of these that fits:
 
-- **(a) Maintainers.** Published and maintained by more than one person, or by an established organisation.
-- **(b) Use.** Wide real-world use: tens of millions of downloads or thousands of dependent crates.
-- **(c) Security record.** Its advisories (RustSec, GitHub) were fixed promptly, normally in a release on or near the
-  day of publication; none open that touches what we use.
-- **(d) Licence** on `deny.toml`'s allow-list.
-- **(e) No `rsa` and no OpenSSL**, under any feature we enable (`deny.toml` bans both).
+1. **A dependency the workspace already uses**, taken from the root `Cargo.toml` pin (`{ workspace = true }`) and used
+   the way the workspace's other services use it. `deny.toml` still applies: no `rsa`, no OpenSSL, a licence on the
+   allow-list.
+2. **A high-quality, well-maintained crate not yet in the workspace**, proposed to the maintainers with short evidence
+   and added only with their approval (§0.3).
+3. **Our own code**, small and tested, written the way the workspace's other services write the same thing.
 
-Crates of this workspace are in-house. A crate that fails is not used: we write the part we need, small and tested. A
-crate already in the workspace's build is not exempt, but using it adds nothing to the build, which is weighed where a
-crate is borderline. The same rule applies to JavaScript: the sign-in page uses **no npm packages**.
+The provider is a host service like `vti-witness` and `vtc-service`, so for each part we looked for how those services
+already do it and follow that, with the same crates. Today every direct dependency is tier 1; nothing is proposed under
+tier 2. JavaScript follows the same order: the sign-in page uses no npm packages (§2.4).
 
 ### 2.2 In-house crates
 
@@ -201,51 +201,49 @@ as `vti-witness`), `vti-specs-core` (the `auth/oob` types), `vta-sdk` (`trust_ta
 
 ### 2.3 Third-party direct dependencies
 
-Evidence read live from crates.io, GitHub and the RustSec advisory database on 2026-12-17. "Dependents" is crates.io's
-reverse-dependency count.
+Every row is tier 1: pinned in the root `Cargo.toml` and taken with `{ workspace = true }`. "Already used by" names one
+or two crates that use it the same way, not every user.
 
-| Crate | Version | Role | Owner / organisation | Verdict | Evidence |
-|---|---|---|---|---|---|
-| `axum` | 0.8 (ws) | HTTP server | tokio-rs | pass | 685M downloads, 12,040 dependents, 474 contributors; no advisories |
-| `tokio` | 1 (ws) | runtime | tokio-rs | pass | 1.36B downloads, 91,036 dependents; 2026 advisories (Interval race in 1.54.0, `AsyncFd` soundness) fixed in 1.54.1 / 1.53.3; workspace lock is patched |
-| `serde` | 1 (ws) | serialisation | serde-rs | pass | 1.95B downloads, 154,730 dependents; no advisories |
-| `serde_json` | 1 (ws) | JSON | serde-rs | pass | 1.86B downloads, 137,356 dependents; three advisories dated 2026-12-06 (one a stack overflow parsing untrusted input) fixed in 1.0.156 / 1.0.157 the next day; workspace lock is 1.0.157. Require ≥ 1.0.157 |
-| `toml` | 1 (ws) | configuration | toml-rs | pass | 1.31B downloads, 24,424 dependents; no advisories. Most commits by one maintainer under the organisation |
-| `clap` | 4 (ws) | command line | clap-rs, rust-cli | pass | 1.48B downloads, 54,299 dependents, 620 contributors; no advisories |
-| `tracing`, `tracing-subscriber` | 0.1, 0.3 (ws) | logs | tokio-rs | pass | 1.21B / 854M downloads; one low advisory (ANSI log injection) fixed in 0.3.20 |
-| `aws-lc-rs` | 1.19 (ws) | RSA key generation (`rsa::KeyPair::generate`, PKCS#8 export), HMAC-SHA256, SHA-256, random, constant-time compare; ID tokens are signed through `vta-signing`, which uses it under `rs256` | AWS | pass | 383M downloads, 866 dependents, AWS team; 2026 advisories are in X.509, PKCS7 and block-cipher paths the provider does not use, all fixed on publication; workspace lock is patched |
-| `url` | 2 (ws) | URL parsing and origin checks | servo | pass | 1.22B downloads, 20,029 dependents; one 2026 advisory (stack overflow in `origin()` on nested `blob:`) fixed the same day in 2.5.9; workspace lock is 2.5.9 |
-| `zeroize` | 1 (ws) | wiping secrets | RustCrypto | pass | 1.04B downloads, 7,118 dependents; no advisories |
-| `base64` | 0.23 (ws) | base64url and Basic authentication | two owners | pass | 2.28B downloads, 24,172 dependents, 62 contributors; last advisory 2017. Already in the build through `vti-oob-server` |
-| `async-trait` | 0.1 (ws) | the `OobHost` and `Admission` traits | one maintainer | **borderline**, accepted | 933M downloads, 28,716 dependents, no advisories; does not meet (a) by the letter. Accepted because `OobHost` is declared with it, so implementing the in-house trait requires it; compile-time macro only |
-| `trust-tasks-rs` | ws | `TrustTask`, `FreshnessPolicy` in `OobHost` | the Trust Tasks specification group | **borderline**, accepted | 200k downloads, 47 dependents, 12 contributors; no advisories. The specification's own library, named by the in-house trait; every VTI service depends on it |
-| `affinidi-did-resolver-cache-sdk` | ws | DID resolution for proof verification | Affinidi | **borderline**, accepted | 209k downloads, 30 dependents; one 2026 advisory in a sibling crate fixed on publication. The workspace's DID resolver; needed to build `TrustTaskVmResolver` |
-| `tower` (dev) | 0.5 (ws) | `oneshot` for in-process HTTP tests | tower-rs | pass | 975M downloads, 6,970 dependents; no advisories |
-| `ed25519-dalek` (dev) | 3 (ws) | the fake wallet's keys in tests | dalek-cryptography | pass | 326M downloads, 4,226 dependents; last advisory 2022 |
-| `tempfile` (dev) | 3 (ws) | temporary directories in tests | one maintainer | **borderline**, accepted, dev only | 1.14B downloads, 46,908 dependents (crates.io, 2026-12-17); does not meet (a) by the letter. Accepted as a dev-dependency only: already a workspace dependency, a dev-dependency of `vti-common` and `vti-witness` among others; never linked into the binary. Fallback: a 25-line guard in `tests/support/` |
+| Crate | Role in the provider | Already used by |
+|---|---|---|
+| `axum` | HTTP server, the `/v1/trust-tasks` door | `vti-witness`, `vtc-service` |
+| `tokio` | runtime, the door's `task_local!` | every service |
+| `serde`, `serde_json` | serialisation | every service |
+| `toml` | `provider.toml` | `vti-witness` |
+| `clap` | command line | `vti-witness` |
+| `tracing`, `tracing-subscriber` | logs | `vti-witness` |
+| `url` | URL parsing and origin checks | `vtc-service`, `vta-sdk` |
+| `async-trait` | implementing `OobHost` and `Admission` | `vti-witness`, `vti-oob-server` |
+| `trust-tasks-rs` | `TrustTask`, `FreshnessPolicy` in `OobHost` | `vti-witness`, every Trust Task service |
+| `affinidi-did-resolver-cache-sdk` | DID resolution for proof verification | `vti-witness` |
+| `rand` | client secrets, codes, tokens, authorization request ids | `vta-hcp/src/token.rs:44`, `vtc-service/src/member_portal/cookies.rs:53` |
+| `base64` | base64url of ids, tokens and `sub`; Basic authentication | `vta-hcp/src/token.rs:45` |
+| `hex` | the synthetic email's local part | `vtc-service/src/member_portal/cookies.rs:54` |
+| `sha2` | SHA-256 of client secrets, codes and tokens at rest | `vta-hcp/src/token.rs:59` |
+| `hmac` | the pairwise `sub` (HMAC-SHA256 under the subject secret) | `vtc-service/src/relationships/rate_limit.rs:113` |
+| `subtle` | constant-time compare of digests | `vti-common/src/backup_transfer/bundle_store.rs:223-225`, `vtc-service/src/routing/csrf.rs:300` |
+| `zeroize` | wiping secrets | `vta-hcp/src/token.rs` |
+| `qrcode` (features `std`, `svg`) | the trigger link as an SVG QR code | `vtc-service/src/routes/community/did_qr.rs:31-39`, `vta-cli-common/src/qr.rs:24-25` |
+| `aws-lc-rs` | RSA 2048 key generation and PKCS#8 export only (`keys generate`); ID tokens are signed through `vta-signing`, which uses it under `rs256` | `vti-webauthn`, `vta-signing` after step 0 |
+| `tower` (dev) | `oneshot` for in-process HTTP tests | `vtc-service`, `vti-common` |
+| `ed25519-dalek` (dev) | the fake wallet's keys in tests | `vta-sdk`, `vtc-service` |
+| `tempfile` (dev) | temporary directories for test stores | `vti-witness` (dev, with `vti_common::store::test_fixture`), `vti-oob-server/tests/flow.rs:221` |
 
-Through `vti-common`'s `rate-limit` feature the build also gets `affinidi-rate-limit` and `ipnetwork` (each with one
-publisher); the provider does not name them. If it must, that is a stop-and-ask.
+Through `vti-common`'s `rate-limit` feature the build also gets `affinidi-rate-limit` and `ipnetwork`; the provider does
+not name them.
 
-### 2.4 Not used, and what we write instead
+### 2.4 What we write, and the pattern each follows
 
-| Instead of | Why not | We write | Size |
-|---|---|---|---|
-| `jsonwebtoken` | one owner, personal repository; three advisories in 2026, two on the verification side. The provider only signs | nothing in the provider: `vta_signing::sign_jws` over `RsaSigningKey` (step 0; RFC 7515 / 7520 vectors there). A JWS module of the provider's own is rejected (note §7) | step 0: ~250 lines + ~250 lines of tests in `vta-signing`; provider `signer.rs` ~80 lines |
-| `qrcode` | one maintainer, so it does not meet (a); but widely used, no advisories, and already a workspace dependency (`vtc-service`, `vta-cli-common`), so reuse adds nothing to the build. The choice is the maintainers' (note G5) | `src/qr.rs`: byte mode, level M, versions 1-11 (a trigger link is at most 251 bytes), Reed-Solomon, masks, SVG; golden-matrix tests and a scan in the lab | ~450 lines + tests |
-| `argon2` | not needed: client secrets are provider-generated 256-bit values | SHA-256 digest + constant-time compare (`aws-lc-rs`) | ~40 lines |
-| `hmac`, `sha2`, `subtle`, `rand` | `aws-lc-rs` already provides each | nothing | |
-| `hex`, `uuid`, `http-body-util` | one owner / not needed | `std` formatting; ids from `aws-lc-rs` random; `axum::body::to_bytes` | |
-| cookie crates | not needed | `src/cookie.rs`: one `__Host-` cookie, set and read | ~60 lines |
-| npm packages (QR, test runners, bundlers) | rule §2.1 | `web/signin.js` as plain ES module, QR server-side, `node:test` | ~350 lines + tests |
-| any Rust OIDC provider crate | each either depends on `rsa`, issues no ID tokens, or does not yet meet (a) and (b) (e.g. a promising provider crate first published shortly before this plan, not yet widely used) | the provider layer, §4 | the core of this plan |
-
-**Assumption (QR, note G5).** We write `src/qr.rs`, because `qrcode` does not meet (a). The trade-off, fairly: reuse
-costs nothing in the build (`qrcode` 0.15 with `svg` is a workspace dependency already rendering server-side QR in
-`vtc-service/src/routes/community/did_qr.rs`) and saves ~450 lines the maintainers would review and keep; writing our
-own keeps a single-maintainer crate out of this service's direct dependencies. Fallback, same tier: if the maintainers
-prefer, task 1b' calls `qrcode::QrCode::with_error_correction_level(link, EcLevel::M)` and its SVG renderer, as
-`did_qr.rs` does, and `src/qr.rs` is not written.
+| Part | Pattern followed | Size |
+|---|---|---|
+| ID-token JWS | none in the provider: `vta_signing::sign_jws` over `RsaSigningKey` (step 0; RFC 7515 / 7520 vectors there). `jsonwebtoken` is in the workspace, but the rule that `vta-signing` makes signatures rules out a second signing path (note §7) | step 0: ~250 lines + ~250 lines of tests in `vta-signing`; `signer.rs` ~80 lines |
+| `src/cookie.rs`: the `__Host-` authorization cookie | `vtc-service/src/member_portal/cookies.rs`: `Set-Cookie` built with `format!` (`session_cookie`, line 13), read with `cookie_value` (line 58), appended with `append` (line 72); the `__Host-` name as `member_portal/mod.rs:63`. No cookie crate, as there | ~40 lines |
+| Client secrets, codes, access and refresh tokens | `vta-hcp/src/token.rs`: 32 bytes from `rand::fill` (line 44), base64url without padding (line 45), only the SHA-256 stored (line 59), plaintext in `Zeroizing` with a redacting `Debug`; a presented secret checked as `vti-common/src/backup_transfer/bundle_store.rs:223-225` does (hash, then `subtle` `ct_eq`). No password hash: a random 256-bit secret needs none | ~60 lines |
+| Pairwise `sub` | `Hmac<Sha256>` as `vtc-service/src/relationships/rate_limit.rs:113` | ~30 lines |
+| QR code | nothing of our own: `qrcode` at level M with the SVG renderer and a quiet zone, exactly as `did_qr_svg` (`vtc-service/src/routes/community/did_qr.rs:31-39`) | ~20 lines |
+| Test stores | `tempfile::tempdir()` with `vti_common::store::test_fixture::open_with_keyspaces`, as `vti-witness/src/dispatch/tests.rs:14` | none |
+| `web/signin.js` | plain ES module, no build step and no npm packages, like the community's default site that `did_qr.rs` serves (`did_qr.rs:4-7`); JCS and the `auth/oob` client ported from the admin UI's hand-written `lib/jcs.ts` and `members/oob.ts`; tests on Node's built-in runner, so the crate has no `package.json` | ~350 lines + tests |
+| The OIDC provider layer | no Rust provider crate fits: several depend on `rsa` (banned by `deny.toml`), `oxide-auth` issues no ID tokens, and the one that fits the crypto rule is too new to propose as tier 2 | the core of this plan, §4 |
 
 **Ory Hydra** was the earlier fallback for the provider layer. It is a mature, certified issuer, but a separate Go
 service with a SQL database and its own key store, outside this workspace's review and CI; the public repository's
@@ -455,7 +453,7 @@ not on the list, and a DID removed from it, get no token. Size: medium.
   `vti-oob-server` (inbound cookies on `HttpContext`), note §6.
 
 #### Task 1b': sign-in page and QR (PR)
-- `qr.rs` (or `qrcode`, per note G5) and `GET /signin/qr/<request id>`: renders `vti_oob_server::trigger_link(link_host,
+- `qr.rs` (`qrcode` as `did_qr_svg` does, §2.4) and `GET /signin/qr/<request id>`: renders `vti_oob_server::trigger_link(link_host,
   …)` for a request in the store that is not yet claimed; anything else is 404. Per-IP limit on this route.
 - `web/signin.js`: port of `vtc-service/admin-ui/src/members/oob.ts` and the signing and JCS helpers it uses
   (`lib/console-key.ts`, `lib/jcs.ts`): create `K_b` (WebCrypto Ed25519, non-extractable), send `request` (no `ext`;
@@ -466,8 +464,7 @@ not on the list, and a DID removed from it, get no token. Size: medium.
   No inline script, strict CSP. `web/signin.test.js` covers JCS against the Rust canonicaliser's vectors and the
   request document shape.
 - CI: the `Test (OIDC provider page)` job of §0.1.
-- Tests (Rust): `qr_renders_only_held_requests`, `qr_matrix_matches_the_golden_vectors` (own encoder only),
-  `the_qr_link_uses_the_configured_link_host`.
+- Tests (Rust): `qr_renders_only_held_requests`, `the_qr_link_uses_the_configured_link_host`.
 - Acceptance: tests pass, `node --test` passes locally and in the new CI job.
 
 #### Task 1c: signer, subject (PR; needs step 0)
@@ -613,7 +610,7 @@ binding, gates and `complete`) is the production code.
 | OIDC conformance | step 3 | local suite, against the harness (production code behind a test-only page-and-wallet layer) |
 | The test wallet cannot ship | 3a | `tests/no_test_wallet.rs`; `cargo tree -i` in CI |
 | RS256 reproduces RFC 7515 A.2 and RFC 7520 §4.1; short keys and forbidden header members refused | step 0 | `vta-signing` unit |
-| No `rsa`, no OpenSSL, no dependency outside §2.3 | `cargo deny check`, `cargo tree` | CI, review |
+| No `rsa`, no OpenSSL, no dependency new to the workspace without approval (§2.1) | `cargo deny check`, `cargo tree` | CI, review |
 
 Requested testing requirements: none beyond the acceptance tests above.
 
@@ -628,8 +625,8 @@ Every PR of this plan opens with the same short motivation, then its own content
   RS256 in `vta-signing` behind an off-by-default feature, is step 0's own PR.
 - It is closed by default (an allow list of DIDs), never asserts a verified email, gives each app a pairwise subject, and
   signs RS256 as OIDC requires with its own key, through `vta-signing`.
-- It depends only on workspace crates and a short list of widely used, organisation-maintained crates (§2.3); what does
-  not meet that bar is written here and tested.
+- It adds no dependency new to the workspace: every crate it uses is one the workspace already uses, in the way
+  `vtc-service` and `vti-witness` use it (§2.3); what it writes itself follows their patterns (§2.4).
 - It is tested without any other VTI service, and against the OpenID conformance suite.
 - Until a wallet offers to add a sign-in service it has not met (note G3), each person must first add the provider to
   their wallet's records by hand: VTI-LNK-101 is a MUST.
@@ -644,4 +641,3 @@ Every PR of this plan opens with the same short motivation, then its own content
 | G2 RS256 in `vta-signing`, and who writes it | VTI maintainers | step 0, then task 1c | step 0 written for either to take |
 | G3 wallet signs in to a service it has not met (VTI-LNK-101) | a separate wallet change | use beyond the lab without a manual add | vault entry by hand (1e step 2) |
 | G4 a recorded exception under "Default to DIDs" | VTI maintainers | nothing in code | proposed wording in the note |
-| G5 QR encoder: write our own or reuse `qrcode` | VTI maintainers | size of 1b' | write our own |
