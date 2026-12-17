@@ -12,7 +12,8 @@ the note's section n.
 
 ## 0. Baseline and conventions
 
-- **Baseline.** This repository `main` `2ea752cb3`; VTI specification `b72a2f2`; `OpenVTC/openvti-keyring` `154b29f`;
+- **Baseline.** This repository `main` `27fd872f4` (HCP is not in the current named release, Fig, so the
+  work builds on `main` until Ginkgo); VTI specification `b72a2f2`; `OpenVTC/openvti-keyring` `154b29f`;
   `OpenVTC/rp-sdk-js` `77aa04a`; `dtgwg-trust-tasks-tf` `221112ab`; all read on 2026-12-17. Nothing has been run.
 - **Tiers.** P0, P1 and P2 each work on their own, and none depends on a later one (note §1).
 - **Order.** Every native step comes before the connect service (step 13). The OIDC provider has its own plan
@@ -36,20 +37,19 @@ flowchart LR
     S3 --> S10["10 one scan"]
     S4 --> S10
     S8 --> S11["11 checked name"]
-    S4 --> S12["12 Python study"]
+    S4 --> S12["12 Python client"]
     S2 --> S13["13 connect service"]
     S5 --> S13
     S6 --> S13
     S9 --> S13
     S10 --> S13
     S11 --> S13
-    S12 --> S13
     S4 --> S14["14 keep a connection"]
     S14 --> S13
 ```
 
 *A longest chain is 1, 4, 9, 13. Steps 2 and 3 do not block step 4, since the TypeScript library does both itself and
-takes its link and number vectors from step 1.*
+takes its link and number vectors from step 1. Step 12 waits on an upstream library, so step 13 does not wait on it.*
 
 | Step | What | Tier | Repository | Who |
 |---|---|---|---|---|
@@ -64,7 +64,7 @@ takes its link and number vectors from step 1.*
 | 9 | TypeScript sign-in: server and browser halves | P1 | developer kit | kit maintainers |
 | 10 | One scan (R4) | P2 | Keyring, kit, its own proposal | Keyring and kit maintainers |
 | 11 | A checked app name (R5) | P2 | Keyring, its own proposal | Keyring maintainers |
-| 12 | Python study | P2 | developer kit | kit maintainers |
+| 12 | Python client | P2 | developer kit | kit maintainers |
 | 13 | Connect service | P2 | developer kit | kit maintainers |
 | 14 | Keep a connection (`hcp/grants/elect`) | P2 | Keyring, kit | Keyring and kit maintainers |
 
@@ -148,7 +148,7 @@ served `auth/oob` versions and depends on it. **Fallback:** the kit implements i
 ### Step 10: one scan (P2)
 
 The wallet sends `hcp/grants/fetch-request/0.2`, after asking whether to tell the site; libraries offer a code before
-they know the VTA.
+they know the VTA. The client's one-scan start is not yet proven against a live VTA and mediator, so that comes first.
 - On a real phone, one scan and one approval fill the site, with no number; refusing to tell the site sends nothing; a
   declined approval pushes no grant.
 
@@ -159,15 +159,18 @@ they know the VTA.
 First a short design tying a per-visitor client key to the application's DID. Then the approval shows the checked domain,
 and a code whose tie fails is refused. **Fallback:** the label is shown as the app's own claim, as today.
 
-### Step 12: Python study (P2)
+### Step 12: Python client (P2)
 
-Whether a Python Trust Task library is practical, and a recommendation. No library is promised.
-- A written note says, for proof signing, TSP or DIDComm carriage and type generation, what exists (with its source) and
-  what is missing, and recommends build or not.
+The HCP client of §3.2 in Python, on the Python Trust Tasks library the VTI team plans, with DIDComm and TSP bindings
+(timing to follow). It is the native path for Python applications.
+- Passes the contract tests and shared vectors; a Python demo connects, reads, survives a restart and is revoked.
+
+**Fallback:** until the library exists, Python applications use the connect service (step 13).
 
 ### Step 13: connect service (P2)
 
-§3.6's service on the Rust library. It starts after every native step, step 5 included (note §3.1, rule 8).
+§3.6's service on the Rust library. It starts after every native step, step 5 included, except step 12 while that waits on its
+library (note §3.1, rule 8).
 - Passes the contract tests over its local API; no response or log holds a token.
 - Refuses a non-loopback address and a caller with no or a wrong secret.
 - An example in a language with no native library connects, survives a restart and is revoked through it.
@@ -204,5 +207,6 @@ The camera scan and the phone's owner check are proved only on a real phone. Not
 | G2 client gaps reviewed here | VTI maintainers | steps 2, 3, 6 | each step's fallback |
 | G3 connect scan in the specification | specification editors | step 3 | Keyring's conventions; a typed address in Rust |
 | Wallet changes | Keyring maintainers | steps 8, 10, 11, 14 | each step's fallback |
+| Python Trust Tasks library with DIDComm and TSP bindings | VTI team (planned; timing to follow) | step 12 | the connect service (step 13) |
 | Served `auth/oob` versions in `@openvtc/rp-sdk` | `rp-sdk-js` maintainers | step 9 | the kit implements its own |
 | OIDC provider | [#3389](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3389) | nothing here | |

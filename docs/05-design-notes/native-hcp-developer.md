@@ -21,7 +21,7 @@ starting with TypeScript and Rust, without learning the protocol.
 - **The native path is the product.** The `hcp/*` and `auth/oob` Trust Task flows are first class. Older protocols are
   optional modules on top, and the core never depends on them.
 - **One SDK interface**, named after HCP's operations and not after REST.
-- **Server-side libraries hold the keys and tokens.** The one exception is the throwaway key `auth/oob` has the browser
+- **Server-side libraries hold the application's own keys and tokens.** The one exception is the throwaway key `auth/oob` has the browser
   make for one sign-in (§3.4).
 - **The person's phone names the app** they are answering, as far as it can be checked (§3.8 says where it cannot yet).
 - **It starts from what is published**: the Trust Task, TSP and DIDComm packages for TypeScript, and a public HCP over
@@ -50,7 +50,8 @@ the VTA for it.*
 
 **In scope.** An SDK interface and contract tests; native libraries in TypeScript and Rust for the HCP Context Client and
 for the service side of wallet sign-in, with the small browser half sign-in needs; a connect service for languages with
-no library yet; demo applications; the gaps in `vta-hcp-client`; the wallet changes these need (§3.10, in Keyring's
+no library yet; a Python client once a Python Trust Tasks library exists (the VTI team plans one, with DIDComm and TSP
+bindings; timing to follow); demo applications; the gaps in `vta-hcp-client`; the wallet changes these need (§3.10, in Keyring's
 repository).
 
 **Not in scope.** In P0 and P1, any change to what a VTA enforces or to HCP Provider behaviour (a checked app name, R5,
@@ -68,18 +69,21 @@ wallet; an operator running the application's server.
 |---|---|
 | P0 | A TypeScript app connects a visitor from one code, reads what they approved, keeps the temporary grant over a restart until it expires, and stops on revoke |
 | P1 | Apps also sign a visitor in, including an app the wallet has not met, in TypeScript and Rust; the Rust client gaps R1 to R3 |
-| P2 | A connection the person chooses to keep, one scan with no number, a checked app name, a study of Python, then the connect service |
+| P2 | A connection the person chooses to keep, one scan with no number, a checked app name, a Python client on the VTI team's planned Trust Tasks library; the connect service |
 
 ## 2. How it works today (read on 2026-12-17)
 
-This repository at `main` `2ea752cb3`; the VTI specification at `trustoverip/dtgwg-vti-spec` `b72a2f2`; Keyring at
+This repository at `main` `27fd872f4`; the VTI specification at `trustoverip/dtgwg-vti-spec` `b72a2f2`; Keyring at
 `OpenVTC/openvti-keyring` `154b29f`.
 
-- **Rust HCP client.** [`vta-hcp-client`](../../vta-hcp-client/README.md) 0.8.0 asks for a grant and reads and writes
+- **Releases.** HCP is not in the current named release, Fig ([`RELEASES.md`](../../RELEASES.md)): `release/fig` has no
+  `vta-hcp` crates and no `hcp` feature. The kit builds on `main` until Ginkgo.
+- **Rust HCP client.** [`vta-hcp-client`](../../vta-hcp-client/README.md) 0.9.0 asks for a grant and reads and writes
   under it over one mediator session, TSP else DIDComm, handing the caller a handle and never the token. It renews a
   persistent grant, has no create operation, and keeps grants in memory only (`src/client.rs:248`); its client identity
   can already be kept in a `vta-sdk` `SessionStore` (`src/config.rs:116-165`). Its one-scan start (`offer_by_code`,
-  `wait_for_pushed_grant`) is TSP only and needs the VTA's DID before the code is made. It does not answer the "which
+  `wait_for_pushed_grant`) is TSP only and needs the VTA's DID before the code is made. It is not yet proven against a live VTA
+  and mediator. It does not answer the "which
   VTA?" code that lets a site start knowing no VTA.
 - **VTA.** It serves `hcp/*` behind the non-default cargo feature `hcp`, and refuses `hcp/*` over REST
   ([`hcp.md`](hcp.md)). A grant is temporary by default (4 hours, 24 at most). A persistent one is a separate election by
@@ -123,7 +127,8 @@ This repository at `main` `2ea752cb3`; the VTI specification at `trustoverip/dtg
 5. Native tests pass with every module deleted.
 6. Each module says, in its README and discovery answer, where end-to-end proof stops.
 7. A module never substitutes for a native library. A supported language is one that has a native library.
-8. All of the kit's native work is built before its modules.
+8. All of the kit's native work is built before its modules. The one exception is native work that waits on an upstream
+   library (the Python client), which does not hold the connect service back.
 
 ### 3.2 The SDK interface
 
@@ -237,8 +242,13 @@ whether it is confirmed, the token and its end. TypeScript follows the same rule
 
 ### 3.6 Modules
 
-**Connect service** (in the kit, Rust). For a language with no native library yet. A process beside the application that
-holds the identities, grants and tokens and offers the interface as JSON over a Unix socket or loopback, one
+**Whose keys a service holds.** An optional service holds only its own: the connect service its client identities, grant
+handles and tokens; the OIDC provider its service identity and token-signing keys. **A person's keys stay in their
+VTA.**
+
+**Connect service** (in the kit, Rust). For a language with no native library yet, and the fallback for Python until the
+Python client exists. A process beside the application that
+holds them and offers the interface as JSON over a Unix socket or loopback, one
 `POST /v1/<operation>` each. Callers authenticate with a configured secret; the application's name comes from its
 configuration. It serves loopback only and needs a bearer secret, as `--listen` does in `vti-mcp-common`
 (`vti-mcp-common/src/listen.rs:153,192`). **Proof stops at the service**: the application trusts it.
@@ -250,6 +260,8 @@ not repeated here. What connects the two:
   meets VTI-LNK-101; §3.7 is that screen. Until then a linked agent needs a vault entry for it made by hand (§3.7).
 - **Admission.** The provider admits only DIDs on an allow list, so a person given a new identity must be able to send it
   to the operator first (§3.7).
+- **The app behind it.** The wallet's approval names the provider, not the app. That proposal lists the specification
+  changes that would name the app.
 - **No shared code.** It is built on `vti-oob-server` directly and does not use the kit.
 
 ### 3.7 The wallet adds a new sign-in service
@@ -374,6 +386,7 @@ The proposer's own choices, with their fallbacks, are in §6; comment is welcome
 | P0 can use Keyring's unregistered connect conventions | §3.3 | the visitor gives their VTA's address by hand |
 | A hand-made vault entry signs in, as the code reads | §3.7 | sign-in only for joined communities and Farms |
 | A community is told apart by its DID document | §3.7 | offer "add" for both |
+| The VTI team's Python Trust Tasks library arrives in time for P2 | §1 | Python applications use the connect service |
 
 ## 7. Rejected alternatives
 
