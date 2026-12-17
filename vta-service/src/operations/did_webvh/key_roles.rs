@@ -272,17 +272,19 @@ pub async fn create_key_role_identity(
         type_uri: type_uri.to_string(),
         posture,
     };
-    // Defence in depth: `pq` is refused at config load while
-    // `PQ_POSTURE_AVAILABLE` is off (`key_roles_posture`'s assertion holds
-    // this to the switch).
+    // §21.5: a `pq` VTA creates identities only for a request that carries a
+    // verifying ML-DSA proof (`pqRequired`).
     if request.type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_5
         && deps.config.crypto.posture == Some(vti_common::config::CryptoPostureSetting::Pq)
+        && !crate::trust_tasks::received::pq_protected(&vti_common::auth::TrustTaskVmResolver::new(
+            deps.did_resolver.clone(),
+        ))
+        .await
     {
         return Err(refused(
             vta_key_roles::posture::PQ_REQUIRED,
             "this VTA's own identity is `pq`, and the request carries no verifying ML-DSA \
-             proof: this build verifies none on a Trust Task yet. Set [crypto] posture = \
-             \"hybrid\" to create identities",
+             proof: sign it with a proof set that includes the signer's ML-DSA-65 key",
         ));
     }
     // §21.5: a `pq` identity accepts only the hybrid envelope, which the

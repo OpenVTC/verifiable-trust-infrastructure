@@ -192,6 +192,44 @@ pub(crate) async fn verify_trust_task_proof(
     }
 }
 
+/// Whether the document this dispatch is running carries a proof that
+/// verifies and includes an ML-DSA member — what a `pq` VTA requires of a
+/// request (`vta/dids/_shared/0.5` §21.5, `pqRequired`).
+///
+/// Verification is all or nothing over the set (framework SPEC §4.7.4), so an
+/// ML-DSA member of a set that verifies is itself a verified ML-DSA
+/// signature. A dispatch that recorded no received document (a direct handler
+/// call), or a document without one, is not protected.
+pub(crate) async fn pq_protected(resolver: &TrustTaskVmResolver) -> bool {
+    let Ok(received) = RECEIVED.try_with(Arc::clone) else {
+        return false;
+    };
+    if !carries_ml_dsa_proof(&received.value) {
+        return false;
+    }
+    match &received.proof {
+        Some(_) => true,
+        None => vti_common::auth::verify_trust_task_proof_value(&received.value, resolver)
+            .await
+            .is_ok(),
+    }
+}
+
+/// Whether `doc`'s `proof` — one object or a set — has a member under an
+/// ML-DSA cryptosuite.
+fn carries_ml_dsa_proof(doc: &Value) -> bool {
+    let is_ml_dsa = |p: &Value| {
+        p.get("cryptosuite")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c.starts_with("mldsa"))
+    };
+    match doc.get("proof") {
+        Some(Value::Array(members)) => members.iter().any(is_ml_dsa),
+        Some(single) => is_ml_dsa(single),
+        None => false,
+    }
+}
+
 /// [`verify_trust_task_proof`] for a human approver's own decision: the proof
 /// must be made for `assertionMethod`.
 pub(crate) async fn verify_approval_proof(
@@ -208,6 +246,20 @@ pub(crate) async fn verify_approval_proof(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_ml_dsa_member_is_found_in_a_set_or_alone() {
+        use serde_json::json;
+        let ed = json!({"cryptosuite": "eddsa-jcs-2022"});
+        let ml = json!({"cryptosuite": "mldsa65-jcs-2024"});
+        assert!(super::carries_ml_dsa_proof(
+            &json!({"proof": [ed.clone(), ml.clone()]})
+        ));
+        assert!(super::carries_ml_dsa_proof(&json!({"proof": ml})));
+        assert!(!super::carries_ml_dsa_proof(&json!({"proof": ed.clone()})));
+        assert!(!super::carries_ml_dsa_proof(&json!({"proof": [ed]})));
+        assert!(!super::carries_ml_dsa_proof(&json!({})));
+    }
+
     use super::*;
     use serde_json::json;
 
