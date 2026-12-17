@@ -189,7 +189,10 @@ impl TrustTaskVmResolver {
     /// The eviction is of this process's cache. With a remote resolver
     /// (`resolver_url`, the cache's network mode) the remote resolver keeps
     /// answering from its own cache until that entry expires, so the next
-    /// resolution is fresh only as far as the remote copy is.
+    /// resolution is fresh only as far as the remote copy is. This resolver
+    /// still reports [`PurposeVmResolver::can_refresh`] as `true` in that
+    /// mode: the refresh is real for the local cache and does nothing for the
+    /// remote one.
     pub async fn refresh_now(&self, did: &str) -> bool {
         let Some(resolver) = self.resolver.as_ref() else {
             return false;
@@ -509,10 +512,20 @@ impl PurposeVmResolver for TrustTaskVmResolver {
         self.resolve(vm, purpose).await
     }
 
+    /// [`TrustTaskVmResolver::refresh_now`]: evicts this process's DID cache
+    /// entry. In network mode (`resolver_url`) that does **not** reach the
+    /// remote resolver's copy, which keeps answering until its own entry
+    /// expires.
     async fn refresh_document(&self, did: &str) -> bool {
         self.refresh_now(did).await
     }
 
+    /// `true` whenever a DID resolver is configured, **including network mode
+    /// (`resolver_url`)**, where a refresh evicts only the local cache and the
+    /// remote resolver may still serve a stale copy. So `true` means "this
+    /// process will not answer from its own stale copy", not "the next
+    /// resolution is current". A caller that needs the latter must resolve
+    /// locally, not through a remote resolver.
     fn can_refresh(&self) -> bool {
         self.resolves_over_the_network()
     }
