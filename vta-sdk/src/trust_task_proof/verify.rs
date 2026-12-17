@@ -213,8 +213,8 @@ pub async fn verify_trust_task_proof_with<P: Serialize + Clone + Sync>(
     doc: &TrustTask<P>,
     resolver: &TrustTaskVmResolver,
 ) -> Result<String, DiProofError> {
-    let (unsigned, di) = split_typed(doc)?;
-    verify_core(&unsigned, &di, resolver).await
+    let (unsigned, proofs) = split_typed(doc)?;
+    verify_core(&unsigned, &proofs, resolver).await
 }
 
 /// Verify the `eddsa-jcs-2022` Data-Integrity proof on a Trust Task document
@@ -254,39 +254,50 @@ pub async fn verify_trust_task_proof_value(
     received: &Value,
     resolver: &TrustTaskVmResolver,
 ) -> Result<String, DiProofError> {
-    let (unsigned, di) = split_received(received)?;
-    verify_core(&unsigned, &di, resolver).await
+    let (unsigned, proofs) = split_received(received)?;
+    verify_core(&unsigned, &proofs, resolver).await
 }
 
-/// The proofless document and its parsed proof, from a typed document — by
-/// re-serialising it (see [`verify_trust_task_proof_with`]).
+/// The proofless document and every proof it carries, from a typed document —
+/// by re-serialising it (see [`verify_trust_task_proof_with`]).
 fn split_typed<P: Serialize>(
     doc: &TrustTask<P>,
-) -> Result<(Value, DataIntegrityProof), DiProofError> {
+) -> Result<(Value, Vec<DataIntegrityProof>), DiProofError> {
     let proof = doc.proof.as_ref().ok_or(DiProofError::NoProof)?;
-    // The framework `Proof` round-trips into a `DataIntegrityProof` (same shape;
-    // the mobile engine builds it the same way).
+    // The framework `ProofOrSet` serialises as the object or the array it was
+    // read from, the same shape `split_received` reads.
     let proof = serde_json::to_value(proof).map_err(|_| DiProofError::NotDataIntegrity)?;
-    let di = parse_proof(&proof)?;
+    let proofs = parse_proofs(&proof)?;
     let mut unsigned = serde_json::to_value(doc).map_err(|_| DiProofError::NotDataIntegrity)?;
     if let Some(obj) = unsigned.as_object_mut() {
         obj.remove("proof");
     }
-    Ok((unsigned, di))
+    Ok((unsigned, proofs))
 }
 
-/// The proofless document and its parsed proof, from the received JSON — only
-/// the top-level `proof` member removed, nothing re-serialised.
-fn split_received(received: &Value) -> Result<(Value, DataIntegrityProof), DiProofError> {
+/// The proofless document and every proof it carries, from the received JSON
+/// — only the top-level `proof` member removed, nothing re-serialised.
+fn split_received(received: &Value) -> Result<(Value, Vec<DataIntegrityProof>), DiProofError> {
     let obj = received.as_object().ok_or(DiProofError::NoProof)?;
     let proof = match obj.get("proof") {
         None | Some(Value::Null) => return Err(DiProofError::NoProof),
         Some(proof) => proof,
     };
-    let di = parse_proof(proof)?;
+    let proofs = parse_proofs(proof)?;
     let mut unsigned = obj.clone();
     unsigned.remove("proof");
-    Ok((Value::Object(unsigned), di))
+    Ok((Value::Object(unsigned), proofs))
+}
+
+/// A `proof` member's proofs: the one object, or every member of a proof set
+/// (framework SPEC §4.7.4). An empty set, or a member that is not a proof
+/// object, is malformed — never a document without a proof (§4.7.4 item 1).
+fn parse_proofs(proof: &Value) -> Result<Vec<DataIntegrityProof>, DiProofError> {
+    match proof {
+        Value::Array(members) if members.is_empty() => Err(DiProofError::NotDataIntegrity),
+        Value::Array(members) => members.iter().map(parse_proof).collect(),
+        single => Ok(vec![parse_proof(single)?]),
+    }
 }
 
 /// Parse a proof object, refusing one whose members the verifier would not
@@ -315,8 +326,65 @@ fn parse_proof(proof: &Value) -> Result<DataIntegrityProof, DiProofError> {
     Ok(di)
 }
 
-/// The one verification both the typed and the received-JSON forms run.
+/// The one verification both the typed and the received-JSON forms run: every
+/// proof the document carries, all or nothing (framework SPEC §4.7.4).
+///
+/// - Every proof must verify. One that does not — a bad signature, a suite this
+///   verifier does not implement, a key its signer did not authorise for the
+///   purpose — refuses the document; it is never set aside.
+/// - Every proof must name the same signer and declare the same
+///   `proofPurpose`: a set is one party's signatures, not a collection.
+/// - A signer whose DID declares the `pq` posture (`vta/dids/_shared/0.5`
+///   §21) must include a proof under every algorithm it publishes for that
+///   relationship ([`require_published_algorithms`]), so a quantum-resistant
+///   proof stripped from its set is refused. A `classical` or `hybrid` signer
+///   is held to the proofs it sent: a single Ed25519 proof from it is accepted
+///   as before.
+///
+/// Returns the proven signer DID.
 async fn verify_core(
+    unsigned: &Value,
+    proofs: &[DataIntegrityProof],
+    resolver: &TrustTaskVmResolver,
+) -> Result<String, DiProofError> {
+    let Some(first) = proofs.first() else {
+        return Err(DiProofError::NotDataIntegrity);
+    };
+    let mut signer: Option<String> = None;
+    for di in proofs {
+        if di.proof_purpose != first.proof_purpose {
+            return Err(DiProofError::VerifyFailed(
+                "the proof set's members declare different proofPurposes".to_string(),
+            ));
+        }
+        let did = verify_one_proof(unsigned, di, resolver).await?;
+        match &signer {
+            Some(s) if *s != did => {
+                return Err(DiProofError::VerifyFailed(
+                    "the proof set's members name more than one signer".to_string(),
+                ));
+            }
+            Some(_) => {}
+            None => signer = Some(did),
+        }
+    }
+    let signer = signer.ok_or(DiProofError::NotDataIntegrity)?;
+
+    if resolver.declares_pq(&signer).await.map_err(classify)? {
+        let purpose = ProofPurpose::parse(&first.proof_purpose)
+            .map_err(|e| DiProofError::VerifyFailed(e.to_string()))?;
+        let published =
+            super::purpose::PurposeVmResolver::published_key_types(resolver, &signer, purpose)
+                .await
+                .map_err(classify)?;
+        super::proof_set::require_published_algorithms(proofs, &published)
+            .map_err(DiProofError::VerifyFailed)?;
+    }
+    Ok(signer)
+}
+
+/// One proof's verification, run for every member of the document's proof.
+async fn verify_one_proof(
     unsigned: &Value,
     di: &DataIntegrityProof,
     resolver: &TrustTaskVmResolver,
@@ -392,11 +460,11 @@ pub async fn verify_approval_proof_with<P: Serialize + Clone + Sync>(
     doc: &TrustTask<P>,
     resolver: &TrustTaskVmResolver,
 ) -> Result<String, DiProofError> {
-    let (unsigned, di) = split_typed(doc)?;
-    require_approval_purpose(&di)?;
+    let (unsigned, proofs) = split_typed(doc)?;
+    proofs.iter().try_for_each(require_approval_purpose)?;
     // The declared purpose is now `assertionMethod`, so the general verifier
     // binds the resolver to exactly that relationship.
-    verify_core(&unsigned, &di, resolver).await
+    verify_core(&unsigned, &proofs, resolver).await
 }
 
 /// [`verify_approval_proof_with`] over the document **as received** — the form
@@ -406,9 +474,9 @@ pub async fn verify_approval_proof_value(
     received: &Value,
     resolver: &TrustTaskVmResolver,
 ) -> Result<String, DiProofError> {
-    let (unsigned, di) = split_received(received)?;
-    require_approval_purpose(&di)?;
-    verify_core(&unsigned, &di, resolver).await
+    let (unsigned, proofs) = split_received(received)?;
+    proofs.iter().try_for_each(require_approval_purpose)?;
+    verify_core(&unsigned, &proofs, resolver).await
 }
 
 /// [`verify_approval_proof_with`] against `did:key` only, with no network I/O.
@@ -492,6 +560,195 @@ mod approval_tests {
             err.cause().is_some_and(|c| c.contains("authentication")),
             "{err:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod proof_set_tests {
+    //! A Trust Task `proof` may be a proof set (framework SPEC §4.7.4): every
+    //! member is verified, all or nothing, and they are one signer's.
+    use super::*;
+    use affinidi_data_integrity::SignOptions;
+    use affinidi_secrets_resolver::secrets::Secret;
+    use serde_json::json;
+
+    /// A `did:key` signer and its secret, from a seed.
+    fn signer(seed: u8) -> (String, Secret) {
+        let probe = Secret::generate_ed25519(None, Some(&[seed; 32]));
+        let mb = probe.get_public_keymultibase().expect("public key");
+        let did = format!("did:key:{mb}");
+        let secret = Secret::generate_ed25519(Some(&format!("{did}#{mb}")), Some(&[seed; 32]));
+        (did, secret)
+    }
+
+    fn unsigned(issuer: &str) -> Value {
+        json!({
+            "id": "urn:uuid:set-1",
+            "type": "https://trusttasks.org/spec/keys/list/0.3",
+            "issuer": issuer,
+            "recipient": "did:web:vta.example",
+            "issuedAt": "2026-12-17T10:00:00Z",
+            "payload": {},
+        })
+    }
+
+    async fn proof(doc: &Value, secret: &Secret, purpose: &str) -> Value {
+        let p =
+            DataIntegrityProof::sign(doc, secret, SignOptions::new().with_proof_purpose(purpose))
+                .await
+                .expect("sign");
+        serde_json::to_value(p).unwrap()
+    }
+
+    fn with_proof(mut doc: Value, proof: Value) -> Value {
+        doc["proof"] = proof;
+        doc
+    }
+
+    fn resolver() -> TrustTaskVmResolver {
+        TrustTaskVmResolver::did_key_only()
+    }
+
+    /// One proof object still verifies, as it always has.
+    #[tokio::test]
+    async fn a_single_proof_still_verifies() {
+        let (did, key) = signer(11);
+        let doc = unsigned(&did);
+        let signed = with_proof(doc.clone(), proof(&doc, &key, "authentication").await);
+        assert_eq!(
+            verify_trust_task_proof_value(&signed, &resolver())
+                .await
+                .unwrap(),
+            did
+        );
+    }
+
+    /// A set of the same signer's proofs verifies, each over the document
+    /// with the whole `proof` member removed.
+    #[tokio::test]
+    async fn a_set_of_one_signers_proofs_verifies() {
+        let (did, key) = signer(12);
+        let doc = unsigned(&did);
+        let set = json!([
+            proof(&doc, &key, "authentication").await,
+            proof(&doc, &key, "authentication").await,
+        ]);
+        let signed = with_proof(doc, set);
+        assert_eq!(
+            verify_trust_task_proof_value(&signed, &resolver())
+                .await
+                .unwrap(),
+            did
+        );
+        // The typed form reads the set too.
+        let typed: TrustTask<Value> = serde_json::from_value(signed).unwrap();
+        assert_eq!(
+            verify_trust_task_proof_with(&typed, &resolver())
+                .await
+                .unwrap(),
+            did
+        );
+    }
+
+    /// All or nothing: one member that does not verify refuses the set.
+    #[tokio::test]
+    async fn one_bad_member_refuses_the_set() {
+        let (did, key) = signer(13);
+        let doc = unsigned(&did);
+        let good = proof(&doc, &key, "authentication").await;
+        let mut bad = proof(&doc, &key, "authentication").await;
+        let value = bad["proofValue"].as_str().unwrap().to_string();
+        let last = value.chars().last().unwrap();
+        bad["proofValue"] = json!(format!(
+            "{}{}",
+            &value[..value.len() - 1],
+            if last == '1' { '2' } else { '1' }
+        ));
+        let signed = with_proof(doc, json!([good, bad]));
+        assert!(matches!(
+            verify_trust_task_proof_value(&signed, &resolver()).await,
+            Err(DiProofError::VerifyFailed(_))
+        ));
+    }
+
+    /// A member under a cryptosuite this verifier does not implement refuses
+    /// the set rather than being set aside (§4.7.4: unsupported is invalid).
+    #[tokio::test]
+    async fn an_unsupported_member_refuses_the_set() {
+        let (did, key) = signer(14);
+        let doc = unsigned(&did);
+        let good = proof(&doc, &key, "authentication").await;
+        let mut other = good.clone();
+        other["cryptosuite"] = json!("made-up-2099");
+        let signed = with_proof(doc, json!([good, other]));
+        assert!(
+            verify_trust_task_proof_value(&signed, &resolver())
+                .await
+                .is_err()
+        );
+    }
+
+    /// Two signers' proofs are not one party's set.
+    #[tokio::test]
+    async fn two_signers_are_refused() {
+        let (did, key) = signer(15);
+        let (_, other_key) = signer(16);
+        let doc = unsigned(&did);
+        let set = json!([
+            proof(&doc, &key, "authentication").await,
+            proof(&doc, &other_key, "authentication").await,
+        ]);
+        let err = verify_trust_task_proof_value(&with_proof(doc, set), &resolver())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, DiProofError::VerifyFailed(_)), "{err:?}");
+    }
+
+    /// Every member declares the same purpose.
+    #[tokio::test]
+    async fn mixed_purposes_are_refused() {
+        let (did, key) = signer(17);
+        let doc = unsigned(&did);
+        let set = json!([
+            proof(&doc, &key, "authentication").await,
+            proof(&doc, &key, "assertionMethod").await,
+        ]);
+        assert!(matches!(
+            verify_trust_task_proof_value(&with_proof(doc, set), &resolver()).await,
+            Err(DiProofError::VerifyFailed(_))
+        ));
+    }
+
+    /// An empty set, or a member that is not a proof object, is malformed —
+    /// never a document without a proof (§4.7.4 item 1).
+    #[tokio::test]
+    async fn an_empty_or_malformed_set_is_refused() {
+        let (did, _) = signer(18);
+        for proof in [json!([]), json!(["not a proof"]), json!([42])] {
+            let signed = with_proof(unsigned(&did), proof.clone());
+            assert!(
+                matches!(
+                    verify_trust_task_proof_value(&signed, &resolver()).await,
+                    Err(DiProofError::NotDataIntegrity)
+                ),
+                "{proof}"
+            );
+        }
+    }
+
+    /// An approval set is held to `assertionMethod` member by member.
+    #[tokio::test]
+    async fn an_approval_set_needs_every_member_for_assertion() {
+        let (did, key) = signer(19);
+        let doc = unsigned(&did);
+        let set = json!([
+            proof(&doc, &key, "assertionMethod").await,
+            proof(&doc, &key, "authentication").await,
+        ]);
+        assert!(matches!(
+            verify_approval_proof_value(&with_proof(doc, set), &resolver()).await,
+            Err(DiProofError::WrongPurpose { .. })
+        ));
     }
 }
 
@@ -680,7 +937,11 @@ mod tests {
         // alphabet), so this exercises "signature does not verify" rather
         // than "proof is malformed" — the failure this split must not
         // reclassify as a resolver problem.
-        let proof = doc.proof.as_mut().expect("document is signed");
+        let proof = doc
+            .proof
+            .as_mut()
+            .and_then(|p| p.iter_mut().next())
+            .expect("document is signed");
         let last = proof.proof_value.pop().expect("non-empty proofValue");
         proof.proof_value.push(if last == '1' { '2' } else { '1' });
 

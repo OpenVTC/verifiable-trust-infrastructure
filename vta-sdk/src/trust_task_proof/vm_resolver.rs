@@ -210,6 +210,62 @@ impl TrustTaskVmResolver {
         self.resolver.is_some()
     }
 
+    /// The signer's current DID document, as this verifier resolves it: `None`
+    /// for a `did:key`, which is one key and has no document to read.
+    async fn signer_document(
+        &self,
+        did: &str,
+    ) -> Result<Option<affinidi_did_common::Document>, DataIntegrityError> {
+        if did.starts_with("did:key:") {
+            return Ok(None);
+        }
+        if did.starts_with("did:peer:") {
+            use affinidi_did_common::DID;
+            use affinidi_did_resolver_traits::{PeerResolver, Resolver};
+            let parsed = DID::try_from(did).map_err(|e| {
+                DataIntegrityError::Resolver(format!("the signer's DID is not well-formed: {e}"))
+            })?;
+            return PeerResolver
+                .resolve(&parsed)
+                .ok_or_else(|| {
+                    DataIntegrityError::Resolver(
+                        "the signer's did:peer is not one this build resolves".to_string(),
+                    )
+                })?
+                .map(Some)
+                .map_err(|e| {
+                    DataIntegrityError::Resolver(format!("the signer's DID did not resolve: {e}"))
+                });
+        }
+        let resolver = self.resolver.as_ref().ok_or_else(|| {
+            unretrievable(
+                "reading the signer's published keys needs a DID resolver, but this \
+                 verifier is configured for did:key only",
+            )
+        })?;
+        Ok(Some(
+            resolver
+                .resolve(did)
+                .await
+                .map_err(|e| unretrievable(format_args!("the signer's DID did not resolve: {e}")))?
+                .doc,
+        ))
+    }
+
+    /// Whether `did`'s current document declares the `pq` cryptographic
+    /// posture, capped at what it publishes (`vta/dids/_shared/0.5` §21.1). Such
+    /// a signer must carry a proof under every algorithm it publishes for the
+    /// proof's relationship. A `did:key` never does.
+    ///
+    /// Fails closed: a document that cannot be read is an error, never "not
+    /// `pq`", so a resolver outage cannot waive the rule.
+    pub async fn declares_pq(&self, did: &str) -> Result<bool, DataIntegrityError> {
+        Ok(self.signer_document(did).await?.is_some_and(|doc| {
+            affinidi_did_common::posture::crypto_posture(&doc).effective
+                == affinidi_did_common::posture::CryptoPosture::Pq
+        }))
+    }
+
     async fn resolve(
         &self,
         vm: &str,
@@ -537,37 +593,8 @@ impl PurposeVmResolver for TrustTaskVmResolver {
     ) -> Result<Vec<KeyType>, DataIntegrityError> {
         // A did:key is one key, so it publishes one algorithm and no proof
         // set requirement follows from it.
-        if did.starts_with("did:key:") {
+        let Some(doc) = self.signer_document(did).await? else {
             return Ok(Vec::new());
-        }
-        let doc = if did.starts_with("did:peer:") {
-            use affinidi_did_common::DID;
-            use affinidi_did_resolver_traits::{PeerResolver, Resolver};
-            let parsed = DID::try_from(did).map_err(|e| {
-                DataIntegrityError::Resolver(format!("the signer's DID is not well-formed: {e}"))
-            })?;
-            PeerResolver
-                .resolve(&parsed)
-                .ok_or_else(|| {
-                    DataIntegrityError::Resolver(
-                        "the signer's did:peer is not one this build resolves".to_string(),
-                    )
-                })?
-                .map_err(|e| {
-                    DataIntegrityError::Resolver(format!("the signer's DID did not resolve: {e}"))
-                })?
-        } else {
-            let resolver = self.resolver.as_ref().ok_or_else(|| {
-                unretrievable(
-                    "reading the signer's published keys needs a DID resolver, but this \
-                     verifier is configured for did:key only",
-                )
-            })?;
-            resolver
-                .resolve(did)
-                .await
-                .map_err(|e| unretrievable(format_args!("the signer's DID did not resolve: {e}")))?
-                .doc
         };
         Ok(super::purpose::published_key_types(&doc, did, purpose))
     }

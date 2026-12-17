@@ -153,7 +153,11 @@ async fn did_signed_approve_response_elevates_session_to_aal2() {
         Base::Base58Btc,
         sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
 
     // 5. POST it.
     let req = Request::builder()
@@ -315,7 +319,11 @@ async fn explicit_did_signed_approve_response_elevates_session_to_aal2() {
         Base::Base58Btc,
         sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
 
     let req = Request::builder()
         .method("POST")
@@ -608,7 +616,11 @@ async fn v0_2_minted_request_completes_with_a_0_7_response() {
         Base::Base58Btc,
         sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
 
     let req = Request::builder()
         .method("POST")
@@ -754,7 +766,11 @@ async fn delegated_approve_response_elevates_the_subjects_session() {
         Base::Base58Btc,
         approver_sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
 
     let req = Request::builder()
         .method("POST")
@@ -900,7 +916,11 @@ async fn unauthorized_approver_cannot_elevate() {
         Base::Base58Btc,
         rogue_sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
 
     let req = Request::builder()
         .method("POST")

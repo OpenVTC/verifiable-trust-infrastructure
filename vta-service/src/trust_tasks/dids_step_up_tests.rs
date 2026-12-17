@@ -109,7 +109,11 @@ fn answer_doc(sk: &SigningKey, issuer: &str, payload: Value) -> TrustTask<Value>
         Base::Base58Btc,
         sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
     doc
 }
 

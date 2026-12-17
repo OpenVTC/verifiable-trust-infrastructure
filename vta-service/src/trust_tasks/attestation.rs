@@ -380,7 +380,7 @@ async fn signed_by_the_caller(
             "the request must carry the caller's own proof; a bearer token alone never              releases the mnemonic",
         ));
     };
-    if proof.proof_purpose != "authentication" {
+    if proof.iter().any(|p| p.proof_purpose != "authentication") {
         return Err(refuse(
             "the request's proof must be made for authentication",
         ));

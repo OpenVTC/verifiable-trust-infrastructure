@@ -126,7 +126,11 @@ fn sign_as(who: &Approver, doc_json: Value) -> Value {
         Base::Base58Btc,
         who.sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
     serde_json::to_value(&doc).unwrap()
 }
 

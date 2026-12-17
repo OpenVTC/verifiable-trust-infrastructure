@@ -380,12 +380,9 @@ async fn verify_carried<H: OobHost>(
     inner
         .validate_freshness(now, &policy)
         .map_err(|_| "carried document is stale")?;
-    let declared = inner
-        .proof
-        .as_ref()
-        .map(|p| p.proof_purpose.clone())
-        .ok_or("carried document is unsigned")?;
-    if declared != purpose.as_str() {
+    // Every member of a proof set declares the purpose (framework SPEC §4.7.4).
+    let proof = inner.proof.as_ref().ok_or("carried document is unsigned")?;
+    if proof.iter().any(|p| p.proof_purpose != purpose.as_str()) {
         return Err("carried document signed for the wrong purpose");
     }
     let signer = match purpose {
