@@ -397,4 +397,7 @@ Design: payments.md §10, *Who governs a community instrument*.
   proof arrives). The freeze record is shown to every administrator
   (`Payments::shown`). Open: what history and receipts each administrator
   reads (today: as any party that may see the instrument).
-- [ ] **C6 — `pnm payments cards enrol --community <context>`** and the guide.
+- [x] **C6 — `pnm payments cards enrol --community`** (`--approvals`,
+  `--payment-approvals`; the context is `--scope`'s) and the guide; every
+  `pnm payments` command answers a held change with what to do next
+  (`held_for_approval`), not an error.

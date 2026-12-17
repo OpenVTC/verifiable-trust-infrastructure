@@ -13,6 +13,13 @@ pub(crate) async fn run(
     client: &VtaClient,
     command: PaymentsCommands,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    pay::held_for_approval(dispatch(client, command).await)
+}
+
+async fn dispatch(
+    client: &VtaClient,
+    command: PaymentsCommands,
+) -> Result<(), Box<dyn std::error::Error>> {
     use PaymentsCommands as C;
     match command {
         C::Providers => pay::cmd_providers(client).await,
@@ -95,7 +102,14 @@ async fn cards(client: &VtaClient, command: Cards) -> Result<(), Box<dyn std::er
             limits,
             approval,
             return_url,
+            community,
+            approvals,
+            payment_approvals,
         } => {
+            let governance = community.then_some(pay::Governance {
+                approvals,
+                payment_approvals,
+            });
             pay::cmd_cards_enrol(
                 client,
                 &label,
@@ -104,6 +118,7 @@ async fn cards(client: &VtaClient, command: Cards) -> Result<(), Box<dyn std::er
                 &limits,
                 approval.as_deref(),
                 return_url.as_deref(),
+                governance,
             )
             .await
         }

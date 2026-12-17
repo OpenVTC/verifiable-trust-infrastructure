@@ -1369,6 +1369,20 @@ pub(crate) enum PaymentCardCommands {
         /// Where the provider's page sends you back to afterwards.
         #[arg(long, value_name = "URL")]
         return_url: Option<String>,
+        /// A community card: governed by the administrators of the context
+        /// in `--scope` (for `vta`, the unrestricted administrators), not by
+        /// you alone. With one administrator they decide
+        /// alone; with several, changes need `--approvals` of them.
+        #[arg(long)]
+        community: bool,
+        /// With `--community`: how many administrators must approve a change
+        /// that can widen spending (2–16, default 2; you count as one).
+        #[arg(long, requires = "community", value_name = "N")]
+        approvals: Option<u32>,
+        /// With `--community`: how many administrators must approve a
+        /// payment waiting for approval (1–16, default 1).
+        #[arg(long, requires = "community", value_name = "N")]
+        payment_approvals: Option<u32>,
     },
     /// Replace a card's limits (and, with `--approval`, its approval rules).
     Limits {

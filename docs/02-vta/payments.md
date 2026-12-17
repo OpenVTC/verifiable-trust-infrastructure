@@ -361,7 +361,30 @@ owner proven present, the administrator who asked proves it on their device.
 
 Every administrator sees who froze the card, when and why.
 
-Not built yet for community cards: no wallet app shows these requests yet.
+### Enrolling one
+
+```sh
+pnm payments cards enrol --label "Household" --rail <rail id> \
+  --scope tree:home --limits @limits.json --community \
+  --approvals 2 --payment-approvals 1
+```
+
+`--approvals` (2–16, default 2) and `--payment-approvals` (1–16, default 1)
+are optional. With `--scope vta` the card belongs to the VTA's unrestricted
+administrators.
+
+When a change needs other administrators, `pnm` says so instead of failing:
+
+```text
+Not done yet: other administrators of this card must approve the change.
+They have been asked on their devices. Once they approve, run the same
+command again to make it.
+```
+
+Run exactly the same command again: the approvals are for that request.
+
+Not built yet for community cards: no wallet app shows these requests yet,
+and a card's governance cannot be changed after it is enrolled.
 
 ## Not built yet
 

@@ -84,7 +84,40 @@ pub async fn cmd_cards_show(client: &VtaClient, id: &str) -> CliResult {
     show(&client.payments_instruments_get(&req).await?)
 }
 
+/// A community card's governance, as `cards enrol --community` gives it.
+/// `None` leaves a number to the VTA's default.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Governance {
+    /// Administrators who must approve a change that can widen spending.
+    pub approvals: Option<u32>,
+    /// Administrators who must approve a waiting payment.
+    pub payment_approvals: Option<u32>,
+}
+
+/// A change to a community card held for its other administrators is not a
+/// failure: say what happens next, and how to finish it.
+pub fn held_for_approval(result: CliResult) -> CliResult {
+    let Err(error) = result else {
+        return Ok(());
+    };
+    match error.downcast_ref::<vta_sdk::error::VtaError>() {
+        Some(vta_sdk::error::VtaError::NextStep(step)) => {
+            eprintln!(
+                "Not done yet: other administrators of this card must approve the change.\n\
+                 They have been asked on their devices. Once they approve, run the same \
+                 command again to make it."
+            );
+            if let Some(why) = &step.message {
+                eprintln!("\nThe VTA said: {why}");
+            }
+            Ok(())
+        }
+        _ => Err(error),
+    }
+}
+
 /// `cards enrol`.
+#[allow(clippy::too_many_arguments)]
 pub async fn cmd_cards_enrol(
     client: &VtaClient,
     label: &str,
@@ -93,6 +126,7 @@ pub async fn cmd_cards_enrol(
     limits: &str,
     approval: Option<&str>,
     return_url: Option<&str>,
+    governance: Option<Governance>,
 ) -> CliResult {
     let mut v = json!({
         "label": label, "railId": rail,
@@ -103,6 +137,16 @@ pub async fn cmd_cards_enrol(
     }
     if let Some(url) = return_url {
         v["returnUrl"] = json!(url);
+    }
+    if let Some(governance) = governance {
+        let mut g = json!({"kind": "administrators"});
+        if let Some(n) = governance.approvals {
+            g["approvals"] = json!(n);
+        }
+        if let Some(n) = governance.payment_approvals {
+            g["paymentApprovals"] = json!(n);
+        }
+        v["governance"] = g;
     }
     let req = payload::<pay::instruments::enrol::v0_1::Payload>("payments/instruments/enrol", v)?;
     show(&client.payments_instruments_enrol(&req).await?)
@@ -410,6 +454,21 @@ mod tests {
     /// Every request a command builds from its flags is one its schema takes,
     /// so a flag never reaches the VTA as a member the task does not have.
     #[test]
+    fn a_held_change_is_not_a_failure() {
+        let step = vta_sdk::next_step::NextStep {
+            thread_id: None,
+            continuation: vta_sdk::next_step::Continuation::Resubmit,
+            expects: Vec::new(),
+            retry_after: None,
+            message: Some("1 more administrator(s) must approve".into()),
+        };
+        let held: CliResult = Err(Box::new(vta_sdk::error::VtaError::NextStep(Box::new(step))));
+        assert!(held_for_approval(held).is_ok());
+        let refused: CliResult = Err("refused".into());
+        assert!(held_for_approval(refused).is_err());
+    }
+
+    #[test]
     fn the_requests_the_commands_build_pass_their_schemas() {
         let limits = r#"{"lines":[{"currency":"USD","perPayment":5000,
             "day":{"amount":10000,"count":10},"week":{"amount":50000,"count":40},
@@ -421,7 +480,11 @@ mod tests {
             "returnUrl": "https://example.com/done",
         });
         enrol["approval"] = json!({"lines": [{"currency": "USD", "proof": "never"}]});
-        payload::<pay::instruments::enrol::v0_1::Payload>("enrol", enrol).unwrap();
+        payload::<pay::instruments::enrol::v0_1::Payload>("enrol", enrol.clone()).unwrap();
+        let mut community = enrol.clone();
+        community["governance"] =
+            json!({"kind": "administrators", "approvals": 3, "paymentApprovals": 2});
+        payload::<pay::instruments::enrol::v0_1::Payload>("enrol", community).unwrap();
 
         let mut retention = card("id_1");
         retention["retention"] = json!({"receiptDays": 90});
