@@ -194,12 +194,13 @@ fn attach_proof<P: Serialize>(
     let proof_json = serde_json::to_value(&proof_config).map_err(|e| FfiError::InvalidInput {
         reason: format!("proof serialize: {e}"),
     })?;
-    doc.proof =
-        Some(
-            serde_json::from_value::<Proof>(proof_json).map_err(|e| FfiError::InvalidInput {
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(proof_json)
+            .map_err(|e| FfiError::InvalidInput {
                 reason: format!("proof shape: {e}"),
-            })?,
-        );
+            })?
+            .into(),
+    );
     Ok(())
 }
 

@@ -1912,7 +1912,7 @@ mod tests {
         let sig = sk.sign(&input);
         di.proof_value = Some(multibase::encode(Base::Base58Btc, sig.to_bytes()));
         let proof_json = serde_json::to_value(&di).unwrap();
-        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap());
+        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap().into());
         doc
     }
 
@@ -2000,6 +2000,7 @@ mod tests {
         resolver_fail_doc
             .proof
             .as_mut()
+            .and_then(|p| p.iter_mut().next())
             .unwrap()
             .verification_method = "did:webvh:QmScid:example.com:glenn#key-0".to_string();
 
@@ -2060,7 +2061,7 @@ mod tests {
         let sig = sk.sign(&input);
         di.proof_value = Some(multibase::encode(Base::Base58Btc, sig.to_bytes()));
         let proof_json = serde_json::to_value(&di).unwrap();
-        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap());
+        doc.proof = Some(serde_json::from_value::<Proof>(proof_json).unwrap().into());
         doc
     }
 

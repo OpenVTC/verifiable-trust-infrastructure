@@ -256,7 +256,8 @@ pub async fn sign_in_place_with(
     let proof_json = proof_over(signing_doc, key, purpose.as_str()).await?;
     doc.proof = Some(
         serde_json::from_value::<Proof>(proof_json)
-            .map_err(|e| TrustTaskSignError::Sign(e.to_string()))?,
+            .map_err(|e| TrustTaskSignError::Sign(e.to_string()))?
+            .into(),
     );
     Ok(())
 }
@@ -538,7 +539,14 @@ mod tests {
         let (did, pk) = did_key_from_seed(0xc1);
         let mut doc = build_unsigned(TYPE, json!({}), &did, "did:key:z6MkVtc").unwrap();
         sign_in_place(&mut doc, &did, &pk).await.unwrap();
-        assert_eq!(doc.proof.as_ref().unwrap().proof_purpose, "authentication");
+        assert_eq!(
+            doc.proof
+                .as_ref()
+                .and_then(|p| p.as_single())
+                .unwrap()
+                .proof_purpose,
+            "authentication"
+        );
     }
 
     /// The registry's attestation types — an approver's decision, a step-up
@@ -555,7 +563,11 @@ mod tests {
             let mut doc = build_unsigned(uri, json!({}), &did, "did:key:z6MkVtc").unwrap();
             sign_in_place(&mut doc, &did, &pk).await.unwrap();
             assert_eq!(
-                doc.proof.as_ref().unwrap().proof_purpose,
+                doc.proof
+                    .as_ref()
+                    .and_then(|p| p.as_single())
+                    .unwrap()
+                    .proof_purpose,
                 "assertionMethod",
                 "{uri}"
             );
