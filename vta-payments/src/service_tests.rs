@@ -1651,3 +1651,76 @@ async fn a_quorum_larger_than_the_administrators_is_every_one_of_them() {
         .await
         .expect("every administrator approved");
 }
+
+/// An administrator who holds no history capability of their own: what they
+/// read, they read because they decide for the card.
+fn plain_admin(did: &'static str) -> Caller<'static> {
+    Caller {
+        capabilities: Capabilities {
+            history_read: false,
+            ..owner().capabilities
+        },
+        ..admin(did, 0)
+    }
+}
+
+#[tokio::test]
+async fn every_administrator_of_a_community_card_reads_its_history_and_one_who_left_does_not() {
+    let world = World::new();
+    let id = world.community_card(&[OWNER, SECOND_ADMIN]).await;
+    // An agent's payment, waiting for the administrators.
+    world.pay(&agent(AGENT), &id, "order-1").await;
+    let second = plain_admin(SECOND_ADMIN);
+
+    let listed = json_of(
+        &world
+            .payments
+            .list_payments(&second, &wire(json!({"instrumentId": id})))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        listed["payments"].as_array().unwrap().len(),
+        1,
+        "{listed:#}"
+    );
+    let receipt = world
+        .payments
+        .receipt(
+            &second,
+            &wire(json!({"instrumentId": id, "reference": "order-1"})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json_of(&receipt)["reference"], "order-1");
+    world
+        .payments
+        .export_payments(&second, &wire(json!({"instrumentId": id})))
+        .await
+        .expect("an administrator exports the card's history");
+    world
+        .payments
+        .list_credentials(&second, &wire(json!({"instrumentId": id})))
+        .await
+        .expect("an administrator lists what may still be charged");
+
+    // No longer an administrator: no longer reads as one.
+    *world.directory.admins.lock().unwrap() = vec![OWNER.to_owned()];
+    assert!(matches!(
+        world
+            .payments
+            .list_credentials(&second, &wire(json!({"instrumentId": id})))
+            .await,
+        Err(ServiceError::PermissionDenied)
+    ));
+    assert!(matches!(
+        world
+            .payments
+            .receipt(
+                &second,
+                &wire(json!({"instrumentId": id, "reference": "order-1"}))
+            )
+            .await,
+        Err(ServiceError::Declared(codes::PAYMENT_NOT_FOUND))
+    ));
+}

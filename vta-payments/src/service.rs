@@ -1833,7 +1833,7 @@ impl Payments {
         let payload = from_wire(payload)?;
         let id = text(&payload, "instrumentId")?;
         let record = self.visible(caller, id, None).await?;
-        let owner = record.instrument.owner == caller.did;
+        let owner = self.decides(&record, caller.did).await;
         let mandates: Vec<Value> = self
             .stores
             .mandates(id)
@@ -2043,8 +2043,7 @@ impl Payments {
                 .ok_or(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND))?,
             Err(error) => return Err(error),
         };
-        let owner = instrument.instrument.owner == caller.did;
-        if owner || own || caller.capabilities.history_read {
+        if own || caller.capabilities.history_read || self.decides(&instrument, caller.did).await {
             Ok((instrument, payment))
         } else {
             Err(not_found)
@@ -2196,7 +2195,7 @@ impl Payments {
         let payload = from_wire(payload)?;
         let id = text(&payload, "instrumentId")?;
         let record = self.visible(caller, id, None).await?;
-        if record.instrument.owner != caller.did {
+        if !self.decides(&record, caller.did).await {
             return Err(ServiceError::PermissionDenied);
         }
         let credentials: Vec<Value> = self
@@ -2580,7 +2579,7 @@ impl Payments {
         let action = actions::HISTORY_EXPORT;
         let record = self.visible(caller, id, None).await?;
         let may = caller.capabilities.history_export
-            && (record.instrument.owner == caller.did || caller.capabilities.history_read);
+            && (caller.capabilities.history_read || self.decides(&record, caller.did).await);
         if !may {
             return Err(self.refused(caller, action, id).await);
         }
@@ -2769,7 +2768,7 @@ impl Payments {
         let payload = from_wire(payload)?;
         let id = text(&payload, "instrumentId")?;
         let record = self.visible(caller, id, None).await?;
-        let all = record.instrument.owner == caller.did || caller.capabilities.history_read;
+        let all = caller.capabilities.history_read || self.decides(&record, caller.did).await;
         if !all && !caller.capabilities.request {
             return Err(ServiceError::PermissionDenied);
         }

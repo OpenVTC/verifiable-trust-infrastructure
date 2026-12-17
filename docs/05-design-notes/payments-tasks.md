@@ -397,12 +397,14 @@ Design: payments.md §10, *Who governs a community instrument*.
   applied as a closed mandate under `Change::Pays`, which takes
   `paymentApprovals` rather than `approvals`; a decline from any one denies
   it, as an administrator may `cancel`.
-- [ ] **C5 — What every governor sees.** Done: the frozen notice goes to
+- [x] **C5 — What every governor sees.** Done: the frozen notice goes to
   every administrator; an unfreeze needing proof is put to the administrator
   who asked, once the quorum approved (the approvals stay unspent until the
   proof arrives). The freeze record is shown to every administrator
-  (`Payments::shown`). Open: what history and receipts each administrator
-  reads (today: as any party that may see the instrument).
+  (`Payments::shown`). History, receipts, the export, mandates and
+  credentials are read by whoever decides for the card now
+  (`Payments::decides`), as its owner reads them; an administrator who left
+  reads nothing more (2026-12-17).
 - [x] **C6 — `pnm payments cards enrol --community`** (`--approvals`,
   `--payment-approvals`; the context is `--scope`'s) and the guide; every
   `pnm payments` command answers a held change with what to do next

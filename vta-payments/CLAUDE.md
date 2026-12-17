@@ -94,7 +94,9 @@ Rules to keep:
   only the suspension (a recorded freeze then makes the status `Frozen`) and
   `unfreeze` only the freeze. Never let one clear the other, and show the
   freeze record only to those who decide for the instrument (`shown`: its
-  owner, or a community instrument's administrators now).
+  owner, or a community instrument's administrators now). Every read an
+  owner has (history, receipts, export, mandates, credentials) goes through
+  `decides`, never `instrument.owner == caller`.
 - **A stopped instrument issues nothing.** `decide` and `choose_rail` both
   check `usable_in`: a held payment is let go, a waiting one answers
   `Wait::InstrumentStopped` without ending, and a closed mandate is refused

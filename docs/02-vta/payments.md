@@ -384,7 +384,9 @@ of them can decline it. A freeze is told to every administrator. Lifting a
 freeze takes the card's `approvals`, and where the card's rules want the
 owner proven present, the administrator who asked proves it on their device.
 
-Every administrator sees who froze the card, when and why.
+Every administrator sees who froze the card, when and why, and reads its
+payments, receipts, mandates and credentials and exports its history, as an
+owner does; one who stops being an administrator stops seeing them.
 
 Who counts as an administrator is read at each request: whoever may act in
 the context now, including the VTA's unrestricted administrators, who
