@@ -174,7 +174,7 @@ async fn post_as_other(
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("tt-{}", uuid::Uuid::new_v4()),
         "type": uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": vta_service::test_support::did_for_seed(OTHER_SEED).0,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": payload,
@@ -249,7 +249,7 @@ async fn post_to(
     let mut typed: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("tt-{}", uuid::Uuid::new_v4()),
         "type": uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": holder_did(),
         "recipient": recipient,
         "payload": payload,
@@ -1384,10 +1384,7 @@ fn audit_row(raw: &[u8]) -> Option<vta_sdk::protocols::audit_management::list::A
         };
         return Some(vta_sdk::protocols::audit_management::list::AuditLogEntry {
             id: env.event_id.to_string(),
-            timestamp: u64::try_from(
-                chrono::DateTime::<chrono::Utc>::from(env.timestamp).timestamp(),
-            )
-            .unwrap_or(0),
+            timestamp: u64::try_from(affinidi_time::unix_seconds(env.timestamp)).unwrap_or(0),
             action: op.action.clone(),
             actor: env.actor_did_plain.clone().unwrap_or_default(),
             resource: op.resource.clone().or_else(|| env.target_did_plain.clone()),
@@ -3457,7 +3454,9 @@ async fn a_face_is_retired_kept_and_reinstated_and_a_binding_can_end_on_its_own(
     let face = payload_of(&body)["profileId"].as_str().unwrap().to_string();
 
     // `until` in the past, or on a cleared binding, is refused with its code.
-    let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let past =
+        vta_sdk::tt_time::rfc3339_offset(affinidi_time::now() - std::time::Duration::from_hours(1))
+            .unwrap();
     let (status, body) = post(
         &router,
         &holder,
@@ -3472,8 +3471,9 @@ async fn a_face_is_retired_kept_and_reinstated_and_a_binding_can_end_on_its_own(
     );
 
     // A future `until` is kept and read back.
-    let later = (chrono::Utc::now() + chrono::Duration::days(2))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let later = vta_sdk::tt_time::stamp_secs(
+        affinidi_time::now() + std::time::Duration::from_secs(86_400 * 2),
+    );
     let (status, body) = post(
         &router,
         &holder,
@@ -3494,8 +3494,8 @@ async fn a_face_is_retired_kept_and_reinstated_and_a_binding_can_end_on_its_own(
         .unwrap_or_default()
         .to_string();
     assert_eq!(
-        chrono::DateTime::parse_from_rfc3339(&until).unwrap(),
-        chrono::DateTime::parse_from_rfc3339(&later).unwrap(),
+        affinidi_time::parse_rfc3339(&until).unwrap(),
+        affinidi_time::parse_rfc3339(&later).unwrap(),
         "{body}"
     );
 
@@ -3602,8 +3602,9 @@ async fn a_face_goes_only_where_its_reach_allows_and_its_timeline_says_what_it_d
     let holder = authed_holder(&ctx, "reach", &[]).await;
     let persona = "did:key:z6MkReachPersona";
 
-    let later = (chrono::Utc::now() + chrono::Duration::days(2))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let later = vta_sdk::tt_time::stamp_secs(
+        affinidi_time::now() + std::time::Duration::from_secs(86_400 * 2),
+    );
     let (status, body) = post(
         &router,
         &holder,

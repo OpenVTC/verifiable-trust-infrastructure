@@ -38,7 +38,6 @@
 
 use std::time::Duration;
 
-use chrono::Utc;
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 
@@ -190,7 +189,7 @@ async fn fetch_and_hold(
         "type": TASK_HCP_GRANTS_FETCH_REQUEST_0_1,
         "issuer": vta_did,
         "recipient": site,
-        "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         // Fresh per leg (the spec's Correlation).
         "threadId": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "payload": { "requestId": request_id },
@@ -744,7 +743,7 @@ async fn push(
         "type": TASK_HCP_GRANTS_ISSUED_0_1,
         "issuer": vta_did,
         "recipient": recipient,
-        "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "threadId": thread,
         "payload": { "response": response },
     });

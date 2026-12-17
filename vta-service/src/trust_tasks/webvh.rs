@@ -567,8 +567,7 @@ pub(super) async fn handle_agent_name_list(
                     serde_json::json!({
                         "name": e.name,
                         "enabled": e.enabled,
-                        "createdAt": chrono::DateTime::<chrono::Utc>::from(e.created_at.system_time())
-                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                        "createdAt": crate::clock::rfc3339_secs(e.created_at.system_time()),
                     })
                 })
                 .collect();

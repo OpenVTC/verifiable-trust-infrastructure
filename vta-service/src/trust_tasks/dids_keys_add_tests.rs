@@ -48,7 +48,7 @@ fn doc_with(caller: &str, type_uri: &str, payload: Value) -> TrustTask<Value> {
     serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": caller,
         "recipient": "did:web:vta.example",
         "payload": payload,
@@ -545,7 +545,7 @@ async fn a_change_in_flight_is_rotation_in_progress_conventions_6_4() {
                 request_digest: &digest,
                 current_version_id: Some(&at),
             },
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
         )
         .await
         .unwrap();
@@ -703,7 +703,7 @@ async fn an_approved_plan_is_not_pending_approval() {
 async fn hold_a_did_key(h: &H) -> String {
     let mb = "z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
     let did = format!("did:key:{mb}");
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let record = vta_sdk::keys::KeyRecord {
         owner: None,
         owner_handle: None,
@@ -718,8 +718,8 @@ async fn hold_a_did_key(h: &H) -> String {
         exportable: None,
         origin: vta_sdk::keys::KeyOrigin::Derived,
         purpose: None,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     h.state
         .keys_ks
@@ -789,7 +789,7 @@ async fn declare_level_3(h: &H, sa: &Caller, did: &str) {
                 request_digest: &plan.request_digest,
                 current_version_id: plan.base_version_id.as_deref(),
             },
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
         )
         .await
         .unwrap();
@@ -1255,7 +1255,7 @@ async fn the_vta_opens_a_hybrid_ml_kem_1024_envelope_addressed_to_its_own_did() 
     )
     .from(sender.to_string())
     .to(did.clone())
-    .created_time(chrono::Utc::now().timestamp() as u64)
+    .created_time(affinidi_time::unix_seconds(crate::clock::now()) as u64)
     .finalize();
     let (packed, _) = sender_atm
         .pack_encrypted(&msg, &did, Some(sender), None)

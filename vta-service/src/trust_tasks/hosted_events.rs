@@ -10,8 +10,9 @@
 //! (VTI-PEV-001), and a listing never says another context holds anything. The domain logic
 //! is [`crate::operations::hosted_events`].
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::{RejectReason, TrustTask};
 use vti_common::error::AppError;
 use vti_specs::vta::events as spec;
@@ -158,7 +159,7 @@ pub(super) async fn handle_create(
             t::error_codes::WHEN_INVALID,
         );
     }
-    let event = ev::draft_from(p, std::time::SystemTime::from(Utc::now()));
+    let event = ev::draft_from(p, clock::now());
     {
         let _g = ev::lock().await;
         if let Err(e) = ev::put(&state.calendar_ks, &event).await {
@@ -183,11 +184,7 @@ pub(super) async fn handle_update(
         Ok(e) => e,
         Err(r) => return r,
     };
-    match ev::apply_update(
-        &mut event,
-        &doc.payload,
-        std::time::SystemTime::from(Utc::now()),
-    ) {
+    match ev::apply_update(&mut event, &doc.payload, clock::now()) {
         Ok(_raised) => {}
         Err(UpdateRefusal::Cancelled) => {
             return reject_declared(
@@ -234,7 +231,7 @@ pub(super) async fn handle_publish(
         Ok(e) => e,
         Err(r) => return r,
     };
-    let now = Utc::now();
+    let now = clock::now();
     if event.status != "draft" {
         return reject_declared(
             &doc,
@@ -242,14 +239,14 @@ pub(super) async fn handle_publish(
             "the event is already published or is cancelled",
         );
     }
-    if event.ended(std::time::SystemTime::from(now)) {
+    if event.ended(now) {
         return reject_declared(&doc, t::error_codes::EVENT_ENDED, "the event's end is past");
     }
     // VTI-EVT-051: the roster setting is fixed from here on. VTI-PEV-013: publishing invites
     // nobody.
     event.status = "published".into();
-    event.published_at = Some(std::time::SystemTime::from(now));
-    event.updated_at = std::time::SystemTime::from(now);
+    event.published_at = Some(now);
+    event.updated_at = now;
     if let Err(e) = ev::put(&state.calendar_ks, &event).await {
         return app_error_to_reject(&doc, e);
     }
@@ -273,7 +270,7 @@ pub(super) async fn handle_cancel(
         Ok(e) => e,
         Err(r) => return r,
     };
-    let now = Utc::now();
+    let now = clock::now();
     if event.status != "published" {
         return reject_declared(
             &doc,
@@ -281,7 +278,7 @@ pub(super) async fn handle_cancel(
             "the event is a draft (delete it with vta/events/delete) or is already cancelled",
         );
     }
-    if event.ended(std::time::SystemTime::from(now)) {
+    if event.ended(now) {
         return reject_declared(
             &doc,
             t::error_codes::EVENT_ENDED,
@@ -291,9 +288,9 @@ pub(super) async fn handle_cancel(
     // VTI-EVT-004: kept, with its registrations, so registrants see it was cancelled.
     event.status = "cancelled".into();
     event.sequence += 1;
-    event.cancelled_at = Some(std::time::SystemTime::from(now));
+    event.cancelled_at = Some(now);
     event.cancel_reason = str_of(&doc.payload, "reason").map(str::to_string);
-    event.updated_at = std::time::SystemTime::from(now);
+    event.updated_at = now;
     if let Err(e) = ev::put(&state.calendar_ks, &event).await {
         return app_error_to_reject(&doc, e);
     }
@@ -340,10 +337,8 @@ pub(super) async fn handle_delete(
 
 // ─── list, show ──────────────────────────────────────────────────────────
 
-fn instant(v: &Value, key: &str) -> Option<DateTime<Utc>> {
-    str_of(v, key)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+fn instant(v: &Value, key: &str) -> Option<SystemTime> {
+    str_of(v, key).and_then(clock::parse)
 }
 
 fn digest(s: &str) -> String {
@@ -386,7 +381,7 @@ pub(super) async fn handle_list(state: &AppState, auth: &AuthClaims, doc: Doc) -
     let from = instant(p, "from");
     let to = instant(p, "to");
     if let (Some(f), Some(t_)) = (from, to)
-        && (t_ <= f || t_ - f > Duration::days(400))
+        && (t_ <= f || clock::since(t_, f) > clock::days(400))
     {
         return reject_declared(
             &doc,
@@ -434,16 +429,17 @@ pub(super) async fn handle_list(state: &AppState, auth: &AuthClaims, doc: Doc) -
     }
     all.retain(|e| statuses.is_empty() || statuses.contains(&e.status));
     all.retain(|e| match e.period() {
-        Some((start, end)) => {
-            from.is_none_or(|f| end > std::time::SystemTime::from(f))
-                && to.is_none_or(|t_| start < std::time::SystemTime::from(t_))
-        }
+        Some((start, end)) => from.is_none_or(|f| end > f) && to.is_none_or(|t_| start < t_),
         None => from.is_none() && to.is_none(),
     });
     all.sort_by(|a, b| {
         (a.period().map(|p| p.0), &a.event_id).cmp(&(b.period().map(|p| p.0), &b.event_id))
     });
-    let binding = format!("list|{contexts:?}|{from:?}|{to:?}|{statuses:?}");
+    let binding = format!(
+        "list|{contexts:?}|{}|{}|{statuses:?}",
+        clock::debug_opt(from),
+        clock::debug_opt(to)
+    );
     let Some(offset) = cursor_offset(&auth.did, &binding, str_of(p, "cursor")) else {
         return app_error_to_reject(
             &doc,

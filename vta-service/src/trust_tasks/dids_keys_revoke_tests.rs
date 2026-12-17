@@ -246,7 +246,7 @@ async fn vti_key_182_a_staged_successor_of_a_revoked_key_never_activates() {
     assert!(method(&doc, &new).is_none(), "the staged successor is gone");
     assert_eq!(method(&doc, &old).unwrap()["revoked"], SINCE);
     // Past the switch it would have had, nothing activates it.
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
     h.advance(&rotation_id, switch - now + 1).await;
     assert!(!in_force(&h, &new).await && !in_force(&h, &old).await);
     let ids = role_ids(&doc, "operational");
@@ -266,7 +266,7 @@ async fn a_compromise_revocation_is_never_refused_by_the_late_abort_guard() {
         let sa = Caller::super_admin();
         let (did, _) = h.create(&sa).await;
         let (old, new, rotation_id, switch) = rotated(&h, &sa, &did).await;
-        let now = chrono::Utc::now().timestamp();
+        let now = affinidi_time::unix_seconds(crate::clock::now());
         let to = if past_switch {
             switch - now + 10
         } else {
@@ -320,7 +320,7 @@ async fn a_successor_revocation_approved_past_the_switch_leaves_a_key_in_force()
         json!({ "did": did, "role": "operational", "verificationMethod": new, "compromisedSince": SINCE }),
     )
     .await;
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
     h.advance(&rotation_id, switch - now + 10).await;
     let b = call_revoke(&h, &sa, apply).await;
     assert_eq!(b["payload"]["outcome"], "applied", "{b}");
@@ -469,7 +469,7 @@ async fn vti_key_182_a_pending_rotation_never_blocks_a_revocation() {
                 request_digest: &digest,
                 current_version_id: Some(&base),
             },
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
         )
         .await
         .unwrap();
@@ -608,8 +608,7 @@ async fn requests_out_of_place_are_refused() {
     let (did, _) = h.create(&sa).await;
     let op = role_ids(&h.head(&did).await.document, "operational")[0].clone();
     let att = role_ids(&h.head(&did).await.document, "attestation")[0].clone();
-    let later = (chrono::Utc::now() + chrono::Duration::days(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let later = crate::clock::rfc3339_secs(crate::clock::now() + crate::clock::days(1));
     let b = dry(
         &h,
         &sa,
@@ -696,7 +695,7 @@ async fn vti_key_123_a_collection_session_drops_the_revoked_key() {
         document: head.document.clone(),
     };
     let cand = candidate(&h.head(&did).await);
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
     let before = cand.session_fingerprint(&h.state.keys_ks, now).await;
     let (_, signing) = collection_secrets(&h.state, &cand).await.unwrap();
     assert_eq!(signing.as_deref(), Some(first.as_str()));
@@ -949,7 +948,7 @@ async fn an_apply_past_the_switch_states_the_retirement_its_entry_published() {
     )
     .await;
     // The approval came late: the switch has passed.
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
     h.advance(&rotation_id, switch - now + 5).await;
     let b = call_revoke(&h, &sa, apply).await;
     assert_eq!(b["payload"]["outcome"], "applied", "{b}");
@@ -1033,7 +1032,7 @@ async fn a_released_compromise_revocation_keeps_its_keys_out_of_force() {
         &config,
         h.state.did_resolver.as_ref().unwrap(),
     );
-    let later = || chrono::Utc::now().timestamp() + 86_400;
+    let later = || affinidi_time::unix_seconds(crate::clock::now()) + 86_400;
     let r =
         crate::operations::did_webvh::key_role_reconcile::reconcile_one(&deps, &preview_id, &later)
             .await
@@ -1373,7 +1372,7 @@ async fn spend_admission(h: &H, did: &str, preview_id: &str) {
             &RaiseMarker {
                 base_version_id: "1-test".into(),
                 preview_id: preview_id.to_string(),
-                at: chrono::Utc::now().timestamp(),
+                at: affinidi_time::unix_seconds(crate::clock::now()),
             },
         )
         .await
@@ -1423,7 +1422,7 @@ async fn a_released_upgrade_revocation_keeps_its_keys_out_of_force() {
         &config,
         h.state.did_resolver.as_ref().unwrap(),
     );
-    let later = || chrono::Utc::now().timestamp() + 86_400;
+    let later = || affinidi_time::unix_seconds(crate::clock::now()) + 86_400;
     let r =
         crate::operations::did_webvh::key_role_reconcile::reconcile_one(&deps, &preview_id, &later)
             .await
@@ -1522,7 +1521,7 @@ async fn a_lapsed_revocation_keeps_its_keys_out_of_force_past_the_sweep() {
         &config,
         h.state.did_resolver.as_ref().unwrap(),
     );
-    let later = || chrono::Utc::now().timestamp() + 86_400;
+    let later = || affinidi_time::unix_seconds(crate::clock::now()) + 86_400;
     let r =
         crate::operations::did_webvh::key_role_reconcile::reconcile_one(&deps, &preview_id, &later)
             .await
@@ -1576,7 +1575,7 @@ async fn every_spent_raise_is_set_aside_and_an_unspent_one_released() {
         &config,
         h.state.did_resolver.as_ref().unwrap(),
     );
-    let later = || chrono::Utc::now().timestamp() + 86_400;
+    let later = || affinidi_time::unix_seconds(crate::clock::now()) + 86_400;
 
     // Spent, retiring: set aside, its marks lifted.
     let spent = claimed_removal(&h, &log_did, "retireKey", &[(added.clone(), pk.clone())]).await;
@@ -1714,7 +1713,11 @@ async fn a_lapsed_routine_retirement_is_lifted_by_the_sweep() {
     assert!(!in_force(&h, &added).await);
     let preview_id = claimed.plan().preview_id.clone();
     h.plans().release(claimed).await.unwrap();
-    let swept = sweep_at(&h, chrono::Utc::now().timestamp() + 2 * 86_400).await;
+    let swept = sweep_at(
+        &h,
+        affinidi_time::unix_seconds(crate::clock::now()) + 2 * 86_400,
+    )
+    .await;
     assert!(
         swept.reaped.iter().any(|(id, _)| id == &preview_id),
         "{:?}",

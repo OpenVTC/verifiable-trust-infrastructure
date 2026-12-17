@@ -93,17 +93,13 @@ pub(super) async fn handle_label(
         Err(e) => return app_error_to_reject(&doc, e),
     };
 
-    let outcome = match room_groups::set_label(
-        &state.room_groups_ks,
-        &member,
-        &change,
-        std::time::SystemTime::from(chrono::Utc::now()),
-    )
-    .await
-    {
-        Ok(o) => o,
-        Err(e) => return app_error_to_reject(&doc, e),
-    };
+    let outcome =
+        match room_groups::set_label(&state.room_groups_ks, &member, &change, crate::clock::now())
+            .await
+        {
+            Ok(o) => o,
+            Err(e) => return app_error_to_reject(&doc, e),
+        };
     let (label, changed) = match outcome {
         room_groups::LabelOutcome::Applied { label, changed } => (label, changed),
         // The group state went between the check above and the write.
