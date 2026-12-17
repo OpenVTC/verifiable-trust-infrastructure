@@ -168,7 +168,7 @@ Keyspaces in the provider's own `vti-common` `Store`, named as `const`s in `src/
 | `authz_requests` | 128-bit id (cookie) | client, redirect URI, state, nonce, PKCE challenge, max_age, approved DID, `not_after`, `auth_time` | claim + decision windows + 60 s (300 s now; note §3.2 rule 2) |
 | `oob_bindings` | `auth/oob` request id | authorization request id | as `authz_requests` |
 | `codes` | SHA-256 of the code | authz request id, issued-at, used flag (a used code is kept, not deleted, so reuse is detected and revokes) | 60 s |
-| `sessions` | SHA-256 of the session cookie value | DID, client ids, `auth_time`, end (note §3.7) | until its end: ≤ `auth_time` + `session_max_secs`, ≤ `not_after` |
+| `sessions` | SHA-256 of the session cookie value | DID, confirmed client ids, `auth_time`, end (note §3.7) | until its end: ≤ `auth_time` + `session_max_secs`, ≤ `not_after` |
 | `access_tokens` | SHA-256 of the token | session id, client, expiry | 600 s |
 | `refresh_tokens` | SHA-256 of the token | session id, client, family id, expiry | ≤ 8 h, ≤ `not_after` |
 
@@ -449,7 +449,9 @@ not on the list, and a DID removed from it, get no token. Size: medium.
   `a_second_request_for_one_authorization_is_refused`, `concurrent_requests_for_one_authorization_bind_only_once`
   (two `request`s with one cookie raced through the door: exactly one binding, the other request never completes),
   `a_second_approval_for_one_authorization_is_refused` (the stored approval keeps the first subject DID),
-  `complete_sets_a_secure_httponly_lax_session_cookie_ending_by_not_after`,
+  `complete_sets_a_secure_httponly_lax_session_cookie_ending_by_not_after` (with `Max-Age` up to the session's end),
+  `complete_mints_a_fresh_session_id_and_deletes_the_old_row`, `a_session_id_the_provider_did_not_issue_is_ignored`,
+  `a_request_for_an_authorization_already_approved_from_a_session_is_refused`,
   `rate_limit_applies_per_ip`.
 - Acceptance: a full `auth/oob` exchange in-process with a fake wallet signer (as `tests/flow.rs` does, but through the
   provider's door, cookie included) ends in an approved authorization request; every refusal above leaves none. If the
@@ -516,6 +518,11 @@ not on the list, and a DID removed from it, get no token. Size: medium.
   `oidc_core_3_1_2_1_prompt_none_with_another_value_is_invalid_request`,
   `oidc_core_3_1_2_1_prompt_none_without_a_session_is_login_required`,
   `oidc_core_3_1_2_1_prompt_none_with_a_session_issues_a_code_with_the_original_auth_time`,
+  `oidc_core_3_1_2_6_prompt_none_for_a_client_not_confirmed_in_the_session_is_consent_required`,
+  `a_session_approval_uses_the_first_and_only_compare_and_set`,
+  `resume_post_without_origin_or_with_another_authorization_id_is_refused`,
+  `oidc_core_3_1_2_2_an_id_token_hint_is_compared_in_its_own_aud_sector`,
+  `an_id_token_hint_whose_aud_is_no_registered_client_is_invalid_request`,
   `oidc_core_3_1_2_1_prompt_login_and_max_age_0_need_the_wallet_again`,
   `oidc_core_3_1_2_2_an_id_token_hint_for_another_subject_is_login_required`,
   `oidc_core_3_1_2_2_an_id_token_hint_not_signed_here_is_refused`, `the_session_never_outlives_not_after`,
@@ -601,7 +608,9 @@ binding, gates and `complete`) is the production code.
   access token refused), unregistered redirect URI, `request` and `request_uri` rejected (`request_not_supported`,
   `request_uri_not_supported`), essential claims handled safely (the `name` warning is expected), refresh when enabled.
   The tests of `oidcc-prompt-none-logged-in`, `oidcc-id-token-hint` and `oidcc-max-age-10000` need the provider session
-  (note §3.7), so the harness runs with the default `session_max_secs`.
+  (note §3.7), so the harness runs with the default `session_max_secs`. Each of them makes both authorizations with the
+  same client, which the first one confirms, so `consent_required` (for a client not confirmed in the session) does not
+  arise there; the harness posts the confirmation with the `Origin` header and the authorization id field.
 - Task 3a (PR): the harness crate and its two checks above; add it to the workspace `members` (not `default-members`),
   then regenerate the crate map with `python3 scripts/check-docs.py --write` and commit the result (`check-docs.py`
   must pass); tests in the harness that a non-`did:key` allow-list entry stops it, and that a full authorization

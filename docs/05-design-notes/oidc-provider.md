@@ -165,25 +165,28 @@ Rules:
    `request_uri_not_supported` or `registration_not_supported` for those parameters (OIDC Core §3.1.2.6). A
    `response_mode` other than `query` is answered `400` on the provider's page with no error parameters (OIDC Core
    §3.1.2.6). `prompt`: `none` with any other value is `invalid_request`; `none` issues a code only from a live session
-   (§3.7) and otherwise answers `login_required`, with no page; `login` (or `max_age=0`) always starts a new wallet
+   (§3.7) in which the person has already confirmed this client, answers `consent_required` when the session exists
+   but this client was never confirmed in it, and otherwise answers `login_required`, all with no page; `login` (or `max_age=0`) always starts a new wallet
    sign-in; `consent` and `select_account` are met by the confirmation of rule 6; unknown values are ignored.
    `max_age` older than the session's `auth_time` starts a new wallet sign-in. `id_token_hint` is verified as an ID
    token this provider signed (`vta_signing::verify_jws` against its own current and retired keys; `exp` not
-   enforced, OIDC Core §3.1.2.2), and if the person who is or becomes signed in has another `sub` for this client the
-   answer is `login_required`. `display`, `ui_locales`, `claims_locales`, `acr_values`, `login_hint`, `claims` and
+   enforced, OIDC Core §3.1.2.2); its `sub` is compared with the person's `sub` for the client its own `aud` names
+   (pairwise subjects differ by sector), a hint whose `aud` names no registered client is `invalid_request`, and if
+   the person who is or becomes signed in is not the hint's person the answer is `login_required`. `display`, `ui_locales`, `claims_locales`, `acr_values`, `login_hint`, `claims` and
    unknown parameters are accepted and ignored (OIDC Core §15.1 requires only that they cause no error).
 2. It stores an **authorization request** under a random 128-bit id, sets it in a `__Host-` cookie (`Secure`,
    `HttpOnly`, `SameSite=Lax`, path `/`), and serves the sign-in page. The cookie and the authorization request live
    `CLAIM_WINDOW_SECS + DECISION_WINDOW_SECS` plus a 60 s margin to reach `/authorize/resume`: 300 s at the library's
    current constants, computed from them, not copied. If the browser holds a live provider session (§3.7) that rule 1
-   allows and admission still admits, the wallet is skipped: `prompt=none` gets its code at once, anything else goes
-   to the confirmation of rule 6. Every HTML page the provider serves sends `Content-Security-Policy: frame-ancestors
+   allows and admission still admits, the wallet is skipped: the session's subject and `auth_time` are recorded against
+   the new authorization request by the same first-and-only compare-and-set as rule 5, then `prompt=none` gets its
+   code at once (for a confirmed client) and anything else goes to the confirmation of rule 6. Every HTML page the provider serves sends `Content-Security-Policy: frame-ancestors
    'none'` and `X-Frame-Options: DENY` (clickjacking: OIDC Core §3.1.2.3, RFC 6749 §10.13, RFC 9700 §4.16), and
    `/authorize` sends no CORS headers (RFC 9700 §2.6).
 3. **Binding the `auth/oob` request to the browser, with no library change.** The page creates `K_b` and sends
    `auth/oob/request` to the provider's own `/v1/trust-tasks` door (§3.3). That door reads the `__Host-` cookie from the
    request headers. For a `request` document it refuses before dispatch unless the cookie names a live authorization
-   request that is not yet approved and has no binding yet. It then runs the library call inside `HttpContext::scope` and, around it, a provider-owned
+   request that is not yet approved (by a wallet or from a session) and has no binding yet. It then runs the library call inside `HttpContext::scope` and, around it, a provider-owned
    tokio task-local holding the cookie value. `vti-oob-server` calls `audit` with stage `requested` after it creates the
    record and inside that scope (§2), so there the provider binds the two: a compare-and-set on the authorization
    request's record in the provider's store (set its binding to `request_id` only if none is set), then `request_id` →
@@ -207,7 +210,9 @@ Rules:
    provider requires the task-local cookie to equal the authorization request id bound to `approved.record.request_id`,
    asks admission again (`decide`), records the subject DID, `not_after` and `auth_time` against that authorization
    request by compare-and-set (only if no approval is set, so a second approval cannot overwrite the first before
-   `/authorize/resume`), creates the provider session (§3.7) and sets its `__Host-` cookie through `HttpContext` (as
+   `/authorize/resume`), creates the provider session (§3.7) under a fresh random id, deleting any session row the
+   browser's cookie named before (never reusing or accepting an id it did not just issue), and sets its `__Host-`
+   cookie through `HttpContext` (as
    `auth/oob/redeem` 0.2 asks a service to deliver the session: `Secure; HttpOnly; SameSite=Lax` cookies, no token in
    the body), and returns `Completion::Issued { display_name, ends_at }`, with `display_name` the provider's
    `service_name` and `ends_at` the session's end, never later than `not_after`. A missing or different
@@ -219,8 +224,9 @@ Rules:
    /authorize/resume` requires the cookie and an approved record (or a live session, rule 2) and shows a confirmation:
    the signed-in DID and the app's name, with "Continue" and "Not me" (`auth/oob/redeem` 0.2 asks the starter to show
    the identity and let the person refuse it before the session is used; refusing signs out at once). `POST
-   /authorize/resume` (same-origin `Origin` required) asks admission again; "Continue" mints a one-use code (256 random
-   bits, 60 s) and redirects with `code`, `state` and `iss`; "Not me" ends the provider session and redirects with
+   /authorize/resume` requires an `Origin` header equal to the provider's origin (a missing one is refused) and a form
+   field carrying the authorization request id, equal to the cookie's; it asks admission again; "Continue" mints a one-use code (256 random
+   bits, 60 s), adds the client to the session's confirmed clients, and redirects with `code`, `state` and `iss`; "Not me" ends the provider session and redirects with
    `error=access_denied`. A sign-in that ended without approval (declined, refused by admission, expired) also
    redirects with `access_denied`, `state` and `iss` while the authorization request is live (RFC 6749 §4.1.2.1); once
    it has expired there is no trusted redirect URI left, and the provider shows its own error page. Redirects are
@@ -358,10 +364,13 @@ The subject secret is backed up; losing it re-identifies every person as new.
   exactly one concurrent use succeeds (as VTI-SES-030 asks of VTI sessions), at most 8 h and never past the grant's `not_after` (the `Approved` contract). A
   refresh may return a new ID token with the same `iss`, `sub`, `aud` and `auth_time`, a new `iat` and no `nonce`
   (OIDC Core §12.2).
-- **The provider session.** `complete` creates one (rule 5 of §3.2): a `sessions` row (subject DID, `auth_time`, end)
-  named by a `__Host-` cookie (`Secure`, `HttpOnly`, `SameSite=Lax`), ending at the earliest of the grant's
-  `not_after` and `auth_time` + `session_max_secs` (default 3600; `0` turns sessions off). It lets `prompt=none`, an
-  `id_token_hint` and a second app succeed without another wallet approval, as OIDC Core §3.1.2.1 describes and the
+- **The provider session.** `complete` creates one (rule 5 of §3.2): a `sessions` row (subject DID, `auth_time`, end,
+  and the client ids the person has confirmed in it) named by a fresh random `__Host-` cookie (`Secure`, `HttpOnly`,
+  `SameSite=Lax`, `Max-Age` up to the session's end), ending at the earliest of the grant's
+  `not_after` and `auth_time` + `session_max_secs` (default 3600; `0` turns sessions off). It lets `prompt=none` and an
+  `id_token_hint` succeed for a client already confirmed in the session, and a second app succeed after its own
+  confirmation, without another wallet approval; `prompt=none` for a client not yet confirmed answers
+  `consent_required` (OIDC Core §3.1.2.6), as OIDC Core §3.1.2.1 describes and the
   Basic OP test plan checks (`oidcc-prompt-none-logged-in`, `oidcc-id-token-hint`, `oidcc-max-age-10000`). Admission
   is asked at every use. "Not me" (§3.2 rule 6) ends it. **Assumption:** one hour is short enough for a shared
   computer and long enough for a person moving between the operator's apps; fallback: `session_max_secs = 0`, after
@@ -455,6 +464,8 @@ domain is refused (VTI-LNK-060, VTI-LNK-084), as the VTC's `sign_in_link_host` i
 | Email-based account takeover in the app | no `email_verified`; synthetic address only on request; linking by `sub` only |
 | A DID removed from the allow list keeps access | `decide` at every step (§3.7); short app sessions |
 | Someone else at a shared browser uses the provider session | at most an hour and never past the grant; "Not me" ends it; `session_max_secs = 0` turns it off (§3.7) |
+| Silent sign-in to an app the person never chose | `prompt=none` only for clients confirmed in the session, else `consent_required` (§3.2 rule 1) |
+| Session fixation, or a forged confirmation post | a fresh session id at every `complete`, old row deleted; `Origin` required and the form's authorization id must equal the cookie's (§3.2 rules 5, 6) |
 | Page framed to trick a click (clickjacking) | `frame-ancestors 'none'` and `X-Frame-Options: DENY` on every page (§3.2 rule 2) |
 | Tokens cached by an intermediary | `Cache-Control: no-store`, `Pragma: no-cache` on `/token` and `/userinfo` (§3.2 rule 7) |
 | Allow list unreadable or corrupt | `Unavailable`, every sign-in refused |
@@ -513,7 +524,7 @@ RP-Initiated Logout 1.0 and Back-Channel Logout 1.0 were read only to place them
 
 | Area | Requirement | Where met |
 |---|---|---|
-| Mandatory OP features (Core §15.1) | RS256; `prompt` incl. `none` and `login`; `display`, `ui_locales`, `claims_locales`, `acr_values` cause no error; `auth_time`; `max_age` | §3.2 rule 1, §3.5, §3.7, §3.8 |
+| Mandatory OP features (Core §15.1) | RS256; `prompt` incl. `none` (`login_required`, `consent_required`) and `login`; `display`, `ui_locales`, `claims_locales`, `acr_values` cause no error; `auth_time`; `max_age` | §3.2 rule 1, §3.5, §3.7, §3.8 |
 | Authorization endpoint (Core §3.1.2, RFC 6749 §3.1, §4.1) | GET and POST; exact redirect URI; no redirect on a bad client or redirect URI; errors redirected with `state`; repeated parameters refused | §3.2 rule 1, rule 6 |
 | `iss` in responses (RFC 9207) | in success and error responses; advertised in discovery | §3.2 rules 1, 6; plan 1d |
 | PKCE (RFC 7636, RFC 9700 §2.1.1) | S256; required for public clients; downgrade refused | §3.2 rules 1, 7 |
