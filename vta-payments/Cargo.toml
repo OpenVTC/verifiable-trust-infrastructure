@@ -22,6 +22,8 @@ repository.workspace = true
 async-trait = { workspace = true }
 # `service`: the generated `payments/*` wire types.
 vti-specs-payments = { path = "../vti-specs-payments", version = "0.1" }
+# `trust_task_checkout`: a generated payload's Type URI (`Payload::TYPE_URI`).
+trust-tasks-rs = { workspace = true }
 # `service`: the chained audit sink every change is recorded in first.
 vta-audit = { path = "../vta-audit", version = "0.60" }
 tracing = { workspace = true }

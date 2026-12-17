@@ -78,6 +78,7 @@ pub mod simulated;
 pub mod simulated_seller;
 pub mod store;
 pub mod stripe;
+pub mod trust_task_checkout;
 pub mod wallet_link;
 
 #[cfg(test)]

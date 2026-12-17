@@ -12043,6 +12043,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "trust-tasks-rs",
  "vta-audit",
  "vta-keyspaces",
  "vta-sdk",
