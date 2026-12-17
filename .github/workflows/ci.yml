@@ -1532,6 +1532,13 @@ jobs:
       #   is not a default feature, so no other step builds them. (Was `-p
       #   vta-test-support --features transport-harness --tests`: all of them.)
       #
+      # - Agent payments (`payments`, off by default, so no other test step
+      #   compiles vta-service's payments code; Clippy only lints it): the
+      #   spine's tests (`trust_tasks::payments`, `operations::payments`) and,
+      #   through `MockVta`'s transports, a seller paid over TSP through the
+      #   embedded mediator (`payments_seller_tsp`) and the client round trip
+      #   (`payments_client`). On the `payments` branch only, until it merges.
+      #
       # The union is safe because these features are additive for the selected
       # tests. The one test that asserts a feature's ABSENCE,
       # `trust_tasks::hcp_off` (`cfg(not(feature = "hcp"))`), was never selected
@@ -1546,16 +1553,17 @@ jobs:
       # Counted with `cargo nextest list` against `cargo test -- --list` on the
       # old commands when this landed: 228 tests both ways (0 + 186 + 2 + 40),
       # the same names, none lost.
-      - name: VTA over a real mediator (harness, hcp, vta-mcp HCP client, vta-test-support)
+      - name: VTA over a real mediator (harness, hcp, payments, vta-mcp HCP client, vta-test-support)
         env:
           FEATURE_TESTS: >-
             package(vta-test-support)
             | (package(vta-service) & (kind(lib) | binary_id(vta-service::it)) & test(hcp))
+            | (package(vta-service) & (kind(lib) | binary_id(vta-service::it)) & test(payments))
             | (package(vta-mcp) & test(hcp_e2e))
         run: |
           cargo nextest run --profile ci --no-fail-fast \
             -p vta-service -p vta-mcp -p vta-test-support \
-            --features vta-service/transport-harness,vta-service/hcp,vta-test-support/transport-harness,vta-mcp/hcp-e2e \
+            --features vta-service/transport-harness,vta-service/hcp,vta-service/payments,vta-test-support/transport-harness,vta-mcp/hcp-e2e \
             -E "$FEATURE_TESTS"
 
   features-mediator-vtc:
