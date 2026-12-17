@@ -2081,6 +2081,12 @@ When adding a flow, add it here and a line to the root index.
   request's thread. A request that may have gone out and got no answer is
   `NoAnswer`, which the adapter reads after `pay` as `Unknown`: never send
   such a request again from here, and never retry it in the loop.
+  Each request is bounded by `SELLER_ASK_TIMEOUT` (10 s, well under a
+  client's timeout, since a payment makes up to four while the agent waits);
+  past it the answer is lost, the same `NoAnswer`. An answer whose proof does
+  not verify never reaches the waiter. Through a real mediator:
+  `tests/it/payments_seller_tsp.rs` (`--features
+  payments,vta-test-support/transport-harness`).
   Deletions bind at the payment: `operations::payments::VtaDirectory` answers
   from the contexts and the access list, so no deletion path calls into
   payments, and none needs to.

@@ -57,6 +57,12 @@ pub struct PaymentsState {
 /// "not sent", never a wait.
 const SELLER_QUEUE: usize = 64;
 
+/// How long one request to a seller may take, end to end. A payment makes up
+/// to four (describe, quote, pay, status) while the agent's request is open,
+/// so each is bounded well under a client's own timeout. Past it the answer
+/// counts as lost, which after `pay` is "unknown", never a decline.
+const SELLER_ASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// One request to a seller and where its answer goes.
 pub struct SellerAsk {
     seller: String,
@@ -89,8 +95,12 @@ impl SellerMessenger for ChannelMessenger {
                 answer,
             })
             .map_err(|_| SellerMessageError::NotSent)?;
-        // Taken and dropped unanswered: it may have been sent.
-        answered.await.unwrap_or(Err(SellerMessageError::NoAnswer))
+        // Taken and dropped unanswered, or not answered in time: it may have
+        // been sent.
+        match tokio::time::timeout(SELLER_ASK_TIMEOUT, answered).await {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) | Err(_) => Err(SellerMessageError::NoAnswer),
+        }
     }
 }
 
