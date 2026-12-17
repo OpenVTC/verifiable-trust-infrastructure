@@ -651,3 +651,139 @@ async fn a_card_another_governor_cannot_see_is_not_found() {
     let (status, _) = fix.send(&fix.member, "cards/list", json!({})).await;
     assert_ne!(status, StatusCode::OK);
 }
+
+// ─── the console ────────────────────────────────────────────────────────
+
+/// Every `payments/*` Type URI the console or the portal names is served by this
+/// build. The manifest census reads only `trusttasks.org` URIs, so this is the
+/// one that sees the draft family's.
+#[test]
+fn every_payments_uri_the_console_names_is_served() {
+    use std::path::Path;
+    fn walk(dir: &Path, out: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).expect("admin-ui/src is readable") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                walk(&path, out);
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !(name.ends_with(".ts") || name.ends_with(".tsx")) || name.contains(".test.") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("UTF-8");
+            let mut rest = text.as_str();
+            const PREFIX: &str = "https://trust-tasks.affinidi.com/spec/payments/";
+            while let Some(at) = rest.find(PREFIX) {
+                let tail = &rest[at..];
+                let end = tail
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || "/:._-".contains(c)))
+                    .unwrap_or(tail.len());
+                // A whole Type URI ends in a version; a bare prefix is not one.
+                if tail[..end]
+                    .rsplit('/')
+                    .next()
+                    .is_some_and(|v| v.contains('.'))
+                {
+                    out.push(tail[..end].to_string());
+                }
+                rest = &tail[end..];
+            }
+        }
+    }
+    let mut named = Vec::new();
+    walk(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("admin-ui/src"),
+        &mut named,
+    );
+    assert!(named.len() >= 10, "found only {named:?}");
+    let served: std::collections::BTreeSet<&str> =
+        vtc_service::test_support::served_trust_task_uris()
+            .into_iter()
+            .collect();
+    for uri in &named {
+        assert!(
+            served.contains(uri.as_str()),
+            "the console names {uri}, not served"
+        );
+    }
+}
+
+// ─── the member portal ──────────────────────────────────────────────────
+
+/// Arm `k_b` as the member's portal sign-in key, for `scope`.
+async fn arm_portal_key(fix: &Fixture, k_b: &Party, scope: &[&str]) {
+    let now = vti_common::auth::session::now_epoch();
+    let session: vti_common::auth::session::Session = serde_json::from_value(json!({
+        "session_id": "sess-payments-portal",
+        "did": fix.member.did,
+        "challenge": "c",
+        "state": "Authenticated",
+        "created_at": now,
+        "refresh_token": null,
+        "refresh_expires_at": now + 3600,
+        "not_after": now + 3600,
+        "session_pubkey_b58btc": k_b.did.strip_prefix("did:key:").unwrap(),
+    }))
+    .unwrap();
+    vti_common::auth::session::store_session(&fix.vtc.state.member_sessions_ks, &session)
+        .await
+        .unwrap();
+    vtc_service::member_portal::delegation::record(
+        &fix.vtc.state.member_sessions_ks,
+        &k_b.did,
+        &vtc_service::member_portal::delegation::Delegation {
+            member_did: fix.member.did.clone(),
+            session_id: "sess-payments-portal".into(),
+            scope: scope.iter().map(|s| s.to_string()).collect(),
+            not_after: now + 3600,
+            grant_id: Some("urn:uuid:payments-portal-grant".into()),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_portal_key_reads_the_members_cards_and_never_pays() {
+    let mut fix = fixture().await;
+    let card = fix.enrol().await;
+    fix.group_with_member().await;
+    fix.open(&card).await;
+    let k_b = Party::new();
+    // Wider than the portal offers, to show the refusal is the task's own.
+    arm_portal_key(&fix, &k_b, &["payments/community"]).await;
+
+    let (status, mine) = fix.send(&k_b, "mine", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{mine}");
+    assert_eq!(mine["payload"]["cards"][0]["cardId"], json!(card));
+
+    let (_, doc) = fix
+        .send(
+            &k_b,
+            "pay",
+            json!({
+                "cardId": card, "groupId": GROUP, "reference": "portal-1",
+                "target": "https://shop.example.com/item",
+            }),
+        )
+        .await;
+    assert_ne!(
+        doc["type"],
+        json!(format!("{}#response", task("pay"))),
+        "{doc}"
+    );
+    let (_, doc) = fix
+        .send(
+            &k_b,
+            "status",
+            json!({ "cardId": card, "reference": "portal-1" }),
+        )
+        .await;
+    assert_ne!(
+        doc["type"],
+        json!(format!("{}#response", task("status"))),
+        "{doc}"
+    );
+    assert!(fix.vta.calls_of("pay").is_empty());
+}

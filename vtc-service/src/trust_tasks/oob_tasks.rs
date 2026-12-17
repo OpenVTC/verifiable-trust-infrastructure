@@ -83,6 +83,10 @@ pub(crate) const PORTAL_SIGNING_SCOPE: &[&str] = &[
     "vtc/events",
     "git-ns/view",
     "git-ns/account/link-status",
+    // The cards open to the member's groups, read only (a build with
+    // `payments`). Paying takes the member's own signature, never this key.
+    #[cfg(feature = "payments")]
+    "payments/community/mine",
 ];
 
 /// The message an identity that is not an administrator gets, on the

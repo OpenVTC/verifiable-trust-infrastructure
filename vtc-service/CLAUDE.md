@@ -1625,6 +1625,17 @@ When adding a flow, add it here and a line to the root index.
   themselves as the agent, never the community's.
 - **Code**: `vtc-service/src/community_payments.rs`,
   `vtc-service/src/trust_tasks/payment_tasks.rs`, `vtc-service/tests/it/community_payments.rs`.
+- **Screens**: console `admin-ui/src/plugins/payments.tsx` over `lib/payments-api.ts`,
+  shown only when discovery lists `payments/community/*` (`vti_common` discovery reads a
+  slug under any authority) and always under the liability warning — keep it first. The
+  manifest census reads only `trusttasks.org` URIs, so
+  `tests/it/community_payments.rs::every_payments_uri_the_console_names_is_served` holds the
+  console's (and the portal's). The portal (`admin-ui/src/members/Payments.tsx` over
+  `members/payments-api.ts`, `#/payments`, a home tile only when a card is open to the member)
+  is **read only**: `PORTAL_SIGNING_SCOPE` gains `payments/community/mine` (feature-gated),
+  and `handle_mine` alone accepts the delegated key (`mine_reader`). `pay` and `status` go
+  through `member_signer`, which refuses it — a sign-in key never spends. The page tells the
+  member how their own agent pays; never give it a pay button.
 - **Clients**: `vtc_client::payments`, `cnm payments …` (`cnm-cli/src/payments.rs`), and
   `vtc-mcp`'s `vtc_call` (every pinned URI; the guard classes them in
   `vti-mcp-common/src/guard.rs`) with the guide `vtc://guide/payments`.

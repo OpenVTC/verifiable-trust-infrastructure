@@ -14,6 +14,7 @@ import {
   Check,
   ChevronRight,
   Copy,
+  CreditCard,
   GitBranch,
   Sparkles,
   SquareKanban,
@@ -33,6 +34,7 @@ import { listFields, showCard } from "./directory-api";
 import { electionHref } from "./Elections";
 import { viewRepos } from "./git-api";
 import { listGroups } from "./groups-api";
+import { listMyCards, paymentsHref } from "./payments-api";
 import {
   badgesAttention,
   badgesStatus,
@@ -97,6 +99,8 @@ export function Home({ me }: { me: MemberMe }) {
   const badges = useQuery({ queryKey: ["badges", "mine"], queryFn: listMine, retry: false, staleTime: STALE });
   const events = useQuery({ queryKey: ["events", "mine"], queryFn: listMyEvents, retry: false, staleTime: STALE });
   const git = useQuery({ queryKey: ["git", "view"], queryFn: viewRepos, retry: false, staleTime: STALE });
+  // Shown only to a member some card is open to; a VTC without `payments` refuses the read.
+  const cards = useQuery({ queryKey: ["payments", "mine"], queryFn: listMyCards, retry: false, staleTime: STALE });
   const held = useHeld();
 
   const c = card.data?.card;
@@ -221,6 +225,11 @@ export function Home({ me }: { me: MemberMe }) {
           <Tile href="#/repos" icon={GitBranch} title="Repositories" status={reposStatus(git, me.did)}>
             Repositories you can create, maintain and sign commits for.
           </Tile>
+          {(cards.data?.length ?? 0) > 0 && (
+            <Tile href={paymentsHref} icon={CreditCard} title="Payment cards" status={null}>
+              Cards your groups may spend, and how to pay with one from your own agent.
+            </Tile>
+          )}
         </div>
       </section>
 

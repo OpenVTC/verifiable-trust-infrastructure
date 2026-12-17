@@ -792,11 +792,45 @@ async fn active_groups(state: &AppState, did: &str) -> Result<Vec<String>, AppEr
         .collect())
 }
 
+/// The member a `mine` read is for: the signer, or the member whose portal key
+/// signed it (`PORTAL_SIGNING_SCOPE` lets that key read `mine` and nothing else
+/// here — `pay` and `status` take the member's own signature). Either way an
+/// active member now.
+async fn mine_reader(
+    state: &AppState,
+    ctx: &JoinAuthCtx,
+    doc: &Doc,
+) -> Result<String, TrustTaskOutcome> {
+    if let Some(signer) = ctx.verified_signer.as_deref() {
+        let delegated = crate::member_portal::delegation::accept(
+            state,
+            signer,
+            &doc.type_uri.to_string(),
+            &doc.id.to_string(),
+        )
+        .await
+        .map_err(|e| app_error_to_reject(doc, &e))?;
+        if let Some(member) = delegated {
+            return match crate::member_portal::active::active_member(state, &member).await {
+                Ok(Some(_)) => Ok(member),
+                Ok(None) => Err(app_error_to_reject(
+                    doc,
+                    &AppError::Forbidden("not an active member of this community".into()),
+                )),
+                Err(e) => Err(app_error_to_reject(doc, &e)),
+            };
+        }
+    }
+    Ok(super::admin_tasks::member_signer(state, ctx, doc)
+        .await?
+        .did)
+}
+
 async fn handle_mine(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
-    let member = gate!(super::admin_tasks::member_signer(state, ctx, &doc).await);
+    let member_did = gate!(mine_reader(state, ctx, &doc).await);
     gate!(parse_spec_payload::<mine::Payload>(&doc));
     gate!(wallet_context(state, &doc).await);
-    let groups = tri!(&doc, active_groups(state, &member.did).await);
+    let groups = tri!(&doc, active_groups(state, &member_did).await);
     let now = Utc::now();
     let mut cards = Vec::new();
     for record in tri!(&doc, state.community_payments.cards().await) {

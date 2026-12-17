@@ -84,6 +84,7 @@ const NOTIFICATIONS = `${T}/vtc/notifications/list/0.1`;
 const AUDIT = `${T}/audit/list/0.2`;
 const POLICIES = `${T}/policy/list/0.3`;
 const ACL_LIST = `${T}/acl/list/0.3`;
+const PAYMENTS_TRANSACTIONS = "https://trust-tasks.affinidi.com/spec/payments/community/transactions/list/0.1";
 
 interface Site {
   /** The file, under `src/`. */
@@ -106,6 +107,8 @@ const SITES: Site[] = [
   // One purpose's policy revisions (Ceremonies).
   { file: "lib/policies-api.ts", site: "limit: 100", uri: POLICIES, from: ["100"] },
   { file: "lib/acl.ts", site: "limit: 200", uri: ACL_LIST, from: ["200"] },
+  // A community card's payments, followed to the end (payments/community, a build with `payments`).
+  { file: "lib/payments-api.ts", site: "{ cardId, limit: 100", uri: PAYMENTS_TRANSACTIONS, from: ["100"] },
   // The Directory page's entries tab: one page of the largest size.
   { file: "plugins/directory.tsx", site: "limit: 100", uri: DIRECTORY_ENTRIES, uriFile: "lib/directory.ts", from: ["100"] },
   // The directory export: the largest page, followed to the end.

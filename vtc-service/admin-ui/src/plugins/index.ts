@@ -18,6 +18,7 @@ import {
   BookUser,
   CalendarDays,
   ClipboardList,
+  CreditCard,
   Vote,
   DoorOpen,
   FolderGit2,
@@ -62,6 +63,7 @@ import { Members } from "@/plugins/members";
 import { MyPasskeys } from "@/plugins/myPasskeys";
 import { Networks } from "@/plugins/networks";
 import { Notifications } from "@/plugins/notifications";
+import { Payments } from "@/plugins/payments";
 import { Profile } from "@/plugins/profile";
 import { Recognition } from "@/plugins/recognition";
 import { Relationships } from "@/plugins/relationshipsGraph";
@@ -234,6 +236,19 @@ export function registerBuiltinPlugins(): void {
     iconComponent: Bell,
     reactComponent: Notifications,
     capabilities: ["vtc.notifications.read"],
+  });
+
+  // Payment cards the community holds at its VTA, governed by administrators
+  // and spent by the members of the groups a card is open to
+  // (payments/community/*, a build with `payments`; docs/03-vtc/payments.md).
+  registerPlugin({
+    id: "payments",
+    group: "membership",
+    label: "Payment cards",
+    path: "/payments",
+    iconComponent: CreditCard,
+    reactComponent: Payments,
+    capabilities: ["vtc.payments.manage"],
   });
 
   // ── Governance ──

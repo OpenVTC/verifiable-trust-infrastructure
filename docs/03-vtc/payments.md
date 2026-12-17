@@ -104,7 +104,22 @@ cnm payments decide <card-id> <reference> approve
 Deciding takes your passkey gesture, bound to that one decision. Approving
 gives the VTA a one-off mandate for exactly that payment; declining cancels it.
 
+## In the console
+
+*Payment cards* (under Membership) shows the cards you govern, for anyone holding
+`vtc.payments.manage`, and only when the VTC serves them. A card's page has its
+groups (open one, close one now), its payments (approve or decline one waiting
+for a governor), its limits, and freeze, lift and delete. The same rules as
+`cnm`: changes that widen spending ask your passkey and then wait in the action
+list; stops are at once.
+
 ## Paying as a member
+
+The member portal's *Payment cards* page (shown on the home page when a card
+is open to one of your groups) lists those cards by brand and last four, and
+shows what your agent sends to pay. The portal itself never pays: its sign-in
+key may read your cards and nothing more, so a payment always carries your own
+signature from your own agent.
 
 A member's agent (or `vtc-mcp`'s `vtc_call`) sends:
 

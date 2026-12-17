@@ -42,7 +42,8 @@ fn t(task: &str) -> String {
 
 /// What a member sign-in's step 2 offers, and so what its grant must carry.
 fn portal_scope() -> Value {
-    json!([
+    #[allow(unused_mut)]
+    let mut scope = json!([
         "vtc/directory",
         "vtc/groups",
         "vtc/boards",
@@ -50,7 +51,14 @@ fn portal_scope() -> Value {
         "vtc/events",
         "git-ns/view",
         "git-ns/account/link-status"
-    ])
+    ]);
+    // A build with community payment cards lets the portal read them.
+    #[cfg(feature = "payments")]
+    scope
+        .as_array_mut()
+        .unwrap()
+        .push(json!("payments/community/mine"));
+    scope
 }
 
 /// An RFC 3339 instant from epoch seconds.
@@ -2109,18 +2117,7 @@ async fn sign_in_delegating(f: &Fixture, scope: Option<Value>) -> (Browser, Part
     assert_eq!(pr.status, StatusCode::OK, "{}", pr.body);
     assert_vtc_attested(f, &pr.body);
     assert_eq!(pr.body["type"], format!("{}#response", t("prove")));
-    assert_eq!(
-        pr.body["payload"]["signingScope"],
-        json!([
-            "vtc/directory",
-            "vtc/groups",
-            "vtc/boards",
-            "vtc/badges",
-            "vtc/events",
-            "git-ns/view",
-            "git-ns/account/link-status"
-        ])
-    );
+    assert_eq!(pr.body["payload"]["signingScope"], portal_scope());
     let digest = oob::context_digest(&pr.body).unwrap();
     let scope = scope.unwrap_or_else(|| pr.body["payload"]["signingScope"].clone());
     let grant = doc(

@@ -431,5 +431,9 @@ Design: payments.md §10, *Community cards in a VTC* (decided 2026-12-17).
   (every task, schema-checked); `cnm payments` (`limits-init` offline, `cards`,
   `groups`, `transactions`, `decide`); `vtc-mcp` sends them through `vtc_call`
   and serves `docs/03-vtc/payments.md` as `vtc://guide/payments`.
-- [ ] **V5 — The admin console and member portal pages.**
+- [x] **V5 — The admin console and member portal pages.** Console *Payment cards*
+  (governors: enrol, limits, groups, approvals, freeze, lift, delete); portal `#/payments`
+  read only, the portal key scoped to `payments/community/mine`, paying from the member's
+  own agent. Open: approving a portal payment on the member's device (needs a member
+  step-up in the spec).
 - [ ] **V6 — End to end**: a VTC and its VTA with a simulated seller.

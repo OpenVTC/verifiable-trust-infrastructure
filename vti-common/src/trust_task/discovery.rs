@@ -36,14 +36,25 @@ pub const DISCOVERY_V0_3: &str = <v0_3::Payload as trust_tasks_rs::Payload>::TYP
 /// its target.
 pub const FRAMEWORK_VERSION: &str = "0.6.0";
 
-/// The slug of a Type URI — everything after the registry prefix.
+/// The slug of a Type URI — everything after the registry prefix
+/// (`https://<authority>/spec/`).
 ///
-/// `https://trusttasks.org/spec/acl/grant/0.2` → `acl/grant/0.2`. A URI that
-/// does not carry the prefix is returned whole, so a non-conforming entry can
-/// still be matched exactly rather than silently dropping out of every
-/// response.
+/// `https://trusttasks.org/spec/acl/grant/0.2` → `acl/grant/0.2`, and a family
+/// under another authority the same way
+/// (`https://trust-tasks.affinidi.com/spec/payments/pay/0.1` → `payments/pay/0.1`),
+/// so `payments/*` finds it. A URI that does not carry such a prefix is
+/// returned whole, so a non-conforming entry can still be matched exactly
+/// rather than silently dropping out of every response.
 pub fn slug_of(uri: &str) -> &str {
-    uri.strip_prefix("https://trusttasks.org/spec/")
+    if let Some(slug) = uri.strip_prefix("https://trusttasks.org/spec/") {
+        return slug;
+    }
+    uri.strip_prefix("https://")
+        .and_then(|rest| {
+            let (authority, path) = rest.split_once('/')?;
+            let slug = path.strip_prefix("spec/")?;
+            (!authority.is_empty() && !slug.is_empty()).then_some(slug)
+        })
         .unwrap_or(uri)
 }
 
@@ -143,6 +154,24 @@ mod tests {
     /// Patterns match the **slug**, not the whole URI. If this regressed to
     /// matching the full URI, `acl/*` would match nothing and every narrowed
     /// query would come back empty — wrong in the safe-looking direction.
+    #[test]
+    fn a_family_under_another_authority_has_a_slug_too() {
+        assert_eq!(
+            slug_of("https://trust-tasks.affinidi.com/spec/payments/community/pay/0.1"),
+            "payments/community/pay/0.1"
+        );
+        assert!(matches_any(
+            "https://trust-tasks.affinidi.com/spec/payments/community/pay/0.1",
+            &["payments/community/*"]
+        ));
+        // Not a Type URI: matched only whole.
+        assert_eq!(slug_of("urn:example:x"), "urn:example:x");
+        assert_eq!(
+            slug_of("https://example.com/other/x"),
+            "https://example.com/other/x"
+        );
+    }
+
     #[test]
     fn patterns_match_the_slug_not_the_whole_uri() {
         assert!(matches_any(GRANT, &["acl/*"]));

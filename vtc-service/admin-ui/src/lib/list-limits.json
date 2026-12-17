@@ -1,4 +1,5 @@
 {
+  "https://trust-tasks.affinidi.com/spec/payments/community/transactions/list/0.1": 200,
   "https://trusttasks.org/spec/acl/list/0.3": 1000,
   "https://trusttasks.org/spec/audit/list/0.2": 1000,
   "https://trusttasks.org/spec/git-ns/account/list/0.3": 500,
