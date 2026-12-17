@@ -1,9 +1,21 @@
 //! Calendar civil time: IANA zones, local wall-clock times and the text forms calendars write.
 //!
-//! The zone database is `chrono-tz`'s, and this module is the only place `chrono` and
-//! `chrono_tz` are named: everything it offers is in [`SystemTime`] and `time`'s civil types
-//! ([`PrimitiveDateTime`], [`Date`], [`Time`]), so the calendar code around it stays
-//! chrono-free and the zone database can later be swapped here alone.
+//! The zone database is the IANA one bundled into the binary by `jiff` (its
+//! `tzdb-bundle-always`, as `chrono-tz` compiled its own in): the same zones on every host,
+//! whatever its `/usr/share/zoneinfo` holds. This module is the only place `jiff` is named:
+//! everything it offers is in [`SystemTime`] and `time`'s civil types ([`PrimitiveDateTime`],
+//! [`Date`], [`Time`]), so the calendar code around it is independent of the zone database.
+//!
+//! A zone name is read as `chrono-tz`'s `Tz::from_str` read it: exactly, case and all
+//! (`Europe/London`, never `europe/london`), any name of the database (links such as
+//! `US/Eastern` too), and nothing else (`Etc/Unknown`, jiff's own marker, and `Factory` are
+//! refused). Every name chrono-tz 0.10 knew is still known.
+//!
+//! The rules are those of the IANA release jiff bundles (2026f with jiff-tzdb 1.0), newer than
+//! chrono-tz 0.10.4's (2025b): where a government changed its clocks between the two
+//! (western and central Canada — `America/Vancouver`, `Edmonton`, `Winnipeg` and their links —
+//! from November 2026, Cuba, Morocco, Moldova), times follow the newer rules. Past the last listed transition the zone's
+//! standing rule is applied for every year, where chrono-tz stopped applying it.
 //!
 //! A local time names an instant as chrono's `from_local_datetime(..).earliest()` did: the one
 //! instant where the offset is unambiguous, the earlier of the two in a repeated hour (an
@@ -15,41 +27,71 @@
 //! and a second of `60` (chrono's leap second) is read as the last nanosecond of `:59`. A year
 //! outside -9999..=9999 is refused (chrono read out to ±262143; no calendar here reaches it).
 
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use jiff::tz::{AmbiguousOffset, TimeZone, TimeZoneDatabase};
 use time::{Date, Month, OffsetDateTime, PrimitiveDateTime, Time};
 
 use crate::clock;
 
 // ─── zones ───────────────────────────────────────────────────────────────
 
+/// The bundled IANA database, opened once.
+fn database() -> &'static TimeZoneDatabase {
+    static DB: OnceLock<TimeZoneDatabase> = OnceLock::new();
+    DB.get_or_init(TimeZoneDatabase::bundled)
+}
+
 /// An IANA time zone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Zone(chrono_tz::Tz);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Zone(TimeZone);
 
 impl Zone {
     /// UTC.
-    pub(crate) const UTC: Self = Self(chrono_tz::UTC);
+    pub(crate) const UTC: Self = Self(TimeZone::UTC);
 
-    /// The zone `name` names (`Europe/London`), or `None` when the database has no such zone.
+    /// The zone named exactly `name` (`Europe/London`), or `None` when the database has no
+    /// zone of that name in that case.
     pub(crate) fn parse(name: &str) -> Option<Self> {
-        name.parse::<chrono_tz::Tz>().ok().map(Self)
+        // `Etc/Unknown` is jiff's answer for a zone it cannot find, and `Factory` (a zone
+        // whose time is not yet set) is not compiled into chrono-tz: neither is a zone here.
+        if name.eq_ignore_ascii_case("Etc/Unknown") || name == "Factory" {
+            return None;
+        }
+        // jiff looks names up without regard to case and reports the database's own
+        // spelling; chrono-tz's lookup was exact.
+        let tz = database().get(name).ok()?;
+        (tz.iana_name() == Some(name)).then_some(Self(tz))
     }
 
     /// The instant the wall-clock time `local` names here: the earlier one in an overlap, and
     /// `None` in a gap (chrono's `from_local_datetime(..).earliest()`).
-    pub(crate) fn local_to_instant(self, local: PrimitiveDateTime) -> Option<SystemTime> {
-        use chrono::TimeZone as _;
-        let naive = to_naive(local)?;
-        let t = self.0.from_local_datetime(&naive).earliest()?;
-        instant_of(t.timestamp(), t.timestamp_subsec_nanos())
+    pub(crate) fn local_to_instant(&self, local: PrimitiveDateTime) -> Option<SystemTime> {
+        let dt = to_civil(local)?;
+        let at = |offset: jiff::tz::Offset| offset.to_timestamp(dt).ok();
+        let ts = match self.0.to_ambiguous_timestamp(dt).offset() {
+            AmbiguousOffset::Unambiguous { offset } => at(offset)?,
+            AmbiguousOffset::Fold { before, after } => at(before)?.min(at(after)?),
+            AmbiguousOffset::Gap { .. } => return None,
+        };
+        let (secs, nanos) = (ts.as_second(), ts.subsec_nanosecond());
+        // jiff gives a negative instant's fraction a negative sign; carry it into the seconds.
+        if nanos < 0 {
+            instant_of(
+                secs.checked_sub(1)?,
+                u32::try_from(nanos + 1_000_000_000).ok()?,
+            )
+        } else {
+            instant_of(secs, u32::try_from(nanos).ok()?)
+        }
     }
 
-    /// The wall-clock time here at `t`; `None` only outside the years `time` can hold.
-    pub(crate) fn instant_to_local(self, t: SystemTime) -> Option<PrimitiveDateTime> {
+    /// The wall-clock time here at `t`; `None` only outside the years jiff and `time` hold.
+    pub(crate) fn instant_to_local(&self, t: SystemTime) -> Option<PrimitiveDateTime> {
         let (secs, nanos) = unix_parts(t)?;
-        let utc = chrono::DateTime::from_timestamp(secs, nanos)?;
-        from_naive(utc.with_timezone(&self.0).naive_local())
+        let ts = jiff::Timestamp::new(secs, i32::try_from(nanos).ok()?).ok()?;
+        from_civil(self.0.to_datetime(ts))
     }
 }
 
@@ -72,30 +114,28 @@ pub(crate) fn instant_to_local(name: &str, t: SystemTime) -> Option<PrimitiveDat
     Zone::parse(name)?.instant_to_local(t)
 }
 
-fn to_naive(p: PrimitiveDateTime) -> Option<chrono::NaiveDateTime> {
-    let d = chrono::NaiveDate::from_ymd_opt(
-        p.year(),
-        u32::from(u8::from(p.month())),
-        u32::from(p.day()),
-    )?;
-    d.and_hms_nano_opt(
-        u32::from(p.hour()),
-        u32::from(p.minute()),
-        u32::from(p.second()),
-        p.nanosecond(),
+fn to_civil(p: PrimitiveDateTime) -> Option<jiff::civil::DateTime> {
+    jiff::civil::DateTime::new(
+        i16::try_from(p.year()).ok()?,
+        i8::try_from(u8::from(p.month())).ok()?,
+        i8::try_from(p.day()).ok()?,
+        i8::try_from(p.hour()).ok()?,
+        i8::try_from(p.minute()).ok()?,
+        i8::try_from(p.second()).ok()?,
+        i32::try_from(p.nanosecond()).ok()?,
     )
+    .ok()
 }
 
-fn from_naive(n: chrono::NaiveDateTime) -> Option<PrimitiveDateTime> {
-    use chrono::{Datelike as _, Timelike as _};
-    let month = Month::try_from(u8::try_from(n.month()).ok()?).ok()?;
-    let date = Date::from_calendar_date(n.year(), month, u8::try_from(n.day()).ok()?).ok()?;
-    // A leap second (nanoseconds past 1e9) is read as the last nanosecond of its second.
+fn from_civil(c: jiff::civil::DateTime) -> Option<PrimitiveDateTime> {
+    let month = Month::try_from(u8::try_from(c.month()).ok()?).ok()?;
+    let date =
+        Date::from_calendar_date(i32::from(c.year()), month, u8::try_from(c.day()).ok()?).ok()?;
     let time = Time::from_hms_nano(
-        u8::try_from(n.hour()).ok()?,
-        u8::try_from(n.minute()).ok()?,
-        u8::try_from(n.second()).ok()?,
-        n.nanosecond().min(999_999_999),
+        u8::try_from(c.hour()).ok()?,
+        u8::try_from(c.minute()).ok()?,
+        u8::try_from(c.second()).ok()?,
+        u32::try_from(c.subsec_nanosecond()).ok()?,
     )
     .ok()?;
     Some(PrimitiveDateTime::new(date, time))
@@ -384,6 +424,117 @@ mod tests {
         assert_eq!(
             instant_to_local("Asia/Kolkata", at("2026-11-01T06:30:00.5Z")),
             Some(datetime!(2026-11-01 12:00:00.5))
+        );
+    }
+
+    #[test]
+    fn new_york_resolves_its_gap_and_fold_as_chrono_tz_did() {
+        let ny = "America/New_York";
+        // Spring 2026-03-08: 02:00–03:00 is skipped; nothing in it names an instant.
+        assert_eq!(local_to_instant(ny, datetime!(2026-03-08 02:00)), None);
+        assert_eq!(local_to_instant(ny, datetime!(2026-03-08 02:30)), None);
+        assert_eq!(
+            local_to_instant(ny, datetime!(2026-03-08 01:59:59.5)),
+            Some(at("2026-03-08T06:59:59.5Z"))
+        );
+        assert_eq!(
+            local_to_instant(ny, datetime!(2026-03-08 03:00)),
+            Some(at("2026-03-08T07:00:00Z"))
+        );
+        // Autumn 2026-11-01: 01:00–02:00 happens twice; the first (EDT) is named.
+        assert_eq!(
+            local_to_instant(ny, datetime!(2026-11-01 01:00)),
+            Some(at("2026-11-01T05:00:00Z"))
+        );
+        assert_eq!(
+            local_to_instant(ny, datetime!(2026-11-01 01:59:59)),
+            Some(at("2026-11-01T05:59:59Z"))
+        );
+        assert_eq!(
+            local_to_instant(ny, datetime!(2026-11-01 02:00)),
+            Some(at("2026-11-01T07:00:00Z"))
+        );
+        // Both instants of the repeated hour read back as the same wall-clock time.
+        assert_eq!(
+            instant_to_local(ny, at("2026-11-01T05:30:00Z")),
+            Some(datetime!(2026-11-01 01:30))
+        );
+        assert_eq!(
+            instant_to_local(ny, at("2026-03-08T07:00:00Z")),
+            Some(datetime!(2026-03-08 03:00))
+        );
+    }
+
+    #[test]
+    fn london_names_the_earlier_instant_of_its_repeated_hour() {
+        // 2026-10-25: 01:00–02:00 happens in BST (+1), then in GMT.
+        assert_eq!(
+            local_to_instant("Europe/London", datetime!(2026-10-25 01:30)),
+            Some(at("2026-10-25T00:30:00Z"))
+        );
+        assert_eq!(
+            instant_to_local("Europe/London", at("2026-10-25T01:30:00Z")),
+            Some(datetime!(2026-10-25 01:30))
+        );
+        assert_eq!(
+            instant_to_local("Europe/London", at("2026-07-01T12:00:00Z")),
+            Some(datetime!(2026-07-01 13:00))
+        );
+    }
+
+    #[test]
+    fn zone_names_are_read_exactly() {
+        // chrono-tz's `Tz::from_str` was case-sensitive; jiff's lookup is not.
+        for wrong in [
+            "europe/london",
+            "EUROPE/LONDON",
+            "America/New_york",
+            "utc",
+            "Utc",
+            " UTC",
+            "UTC ",
+            "Etc/Unknown",
+            "etc/unknown",
+            "Factory",
+            "Europe/London\0",
+            "../zoneinfo/UTC",
+            "/usr/share/zoneinfo/UTC",
+        ] {
+            assert!(!zone_is_valid(wrong), "{wrong:?}");
+        }
+        // Links and the fixed zones are names of the database, as in chrono-tz.
+        for right in [
+            "UTC",
+            "Etc/UTC",
+            "GMT",
+            "Etc/GMT+5",
+            "US/Eastern",
+            "Asia/Calcutta",
+            "EST5EDT",
+            "America/Argentina/Buenos_Aires",
+        ] {
+            assert!(zone_is_valid(right), "{right:?}");
+        }
+        // A link reads as its target.
+        assert_eq!(
+            local_to_instant("US/Eastern", datetime!(2026-11-01 01:30)),
+            local_to_instant("America/New_York", datetime!(2026-11-01 01:30))
+        );
+        assert_eq!(
+            local_to_instant("Etc/GMT+5", datetime!(2026-07-01 12:00)),
+            Some(at("2026-07-01T17:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn instants_before_the_epoch_keep_their_fraction() {
+        assert_eq!(
+            local_to_instant("UTC", datetime!(1969-12-31 23:59:59.25)),
+            Some(at("1969-12-31T23:59:59.25Z"))
+        );
+        assert_eq!(
+            instant_to_local("Asia/Kolkata", at("1969-12-31T23:59:59.25Z")),
+            Some(datetime!(1970-01-01 05:29:59.25))
         );
     }
 

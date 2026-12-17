@@ -34,7 +34,7 @@ pub fn is_calendar(body: &[u8]) -> bool {
 }
 
 /// When an instant was written: a UTC or zoned date-time, a floating one, or a date.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Zone {
     Universal,
     Tz(calendar_tz::Zone),
@@ -57,7 +57,7 @@ impl Zone {
         }
     }
 
-    fn to_utc(self, n: PrimitiveDateTime) -> Option<SystemTime> {
+    fn to_utc(&self, n: PrimitiveDateTime) -> Option<SystemTime> {
         match self {
             Self::Universal | Self::Floating => Some(calendar_tz::utc_instant(n)),
             Self::Tz(tz) => tz.local_to_instant(n),
@@ -92,8 +92,8 @@ impl Event {
     /// instance across a change of offset keeps its wall-clock length). Signed: an end
     /// before its start is a negative length, which yields no interval.
     fn length(&self) -> time::Duration {
-        match (self.start, self.end, self.duration) {
-            (Some((_, s)), Some((_, e)), _) => e - s,
+        match (&self.start, &self.end, self.duration) {
+            (Some((_, s)), Some((_, e)), _) => *e - *s,
             // Past what a local time can be moved by: no instance ends, so none is counted.
             (_, _, Some(d)) => time::Duration::try_from(d).unwrap_or(time::Duration::MAX),
             // A date with no end is one day; a date-time with no end, no time (RFC 5545).
@@ -308,7 +308,7 @@ fn month_days(r: &Rule, y: i32, m: u32, dtstart_day: u32) -> Vec<Date> {
 /// meeting begun years ago still counts this week.
 fn instances(
     r: &Rule,
-    zone: Zone,
+    zone: &Zone,
     dtstart: PrimitiveDateTime,
     from: SystemTime,
     to: SystemTime,
@@ -423,16 +423,16 @@ pub fn busy(text: &str, from: SystemTime, to: SystemTime) -> Vec<(SystemTime, Sy
         .collect();
     let mut out = Vec::new();
     for e in &evs {
-        let Some((zone, start)) = e.start else {
+        let Some((zone, start)) = &e.start else {
             continue;
         };
         let length = e.length();
         let starts: Vec<PrimitiveDateTime> = match (&e.rrule, e.recurrence_id) {
             (Some(r), None) => match rule(r) {
-                Some(r) => instances(&r, zone, start, from, to),
-                None => vec![start],
+                Some(r) => instances(&r, zone, *start, from, to),
+                None => vec![*start],
             },
-            _ => vec![start],
+            _ => vec![*start],
         };
         for s in starts {
             let Some(su) = zone.to_utc(s) else {
@@ -449,7 +449,7 @@ pub fn busy(text: &str, from: SystemTime, to: SystemTime) -> Vec<(SystemTime, Sy
             let Some(local_end) = add_local(s, length) else {
                 continue;
             };
-            let eu = match e.end {
+            let eu = match &e.end {
                 Some((ez, _)) => ez.to_utc(local_end),
                 None => zone.to_utc(local_end),
             };
@@ -524,6 +524,73 @@ mod tests {
                 (at("2026-03-24T09:00:00Z"), at("2026-03-24T10:00:00Z")),
                 (at("2026-03-31T08:00:00Z"), at("2026-03-31T09:00:00Z")),
             ]
+        );
+    }
+
+    #[test]
+    fn a_tzid_is_read_exactly_and_an_unknown_one_floats() {
+        // Quoted or bare, a known zone places the time; a zone in the wrong case or an
+        // unknown one is no zone, and the time floats (read as UTC), as under chrono-tz.
+        let ev = |uid: &str, tzid: &str| {
+            format!(
+                "BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTART;TZID={tzid}:20261201T090000\r\nDTEND;TZID={tzid}:20261201T100000\r\nEND:VEVENT\r\n"
+            )
+        };
+        for (tzid, start) in [
+            ("\"America/New_York\"", "2026-12-01T14:00:00Z"),
+            ("America/New_York", "2026-12-01T14:00:00Z"),
+            ("US/Eastern", "2026-12-01T14:00:00Z"),
+            ("america/new_york", "2026-12-01T09:00:00Z"),
+            ("Mars/Olympus", "2026-12-01T09:00:00Z"),
+            ("Etc/Unknown", "2026-12-01T09:00:00Z"),
+        ] {
+            let b = busy(
+                &cal(&ev("z", tzid)),
+                at("2026-11-30T00:00:00Z"),
+                at("2026-12-31T00:00:00Z"),
+            );
+            let s = at(start);
+            assert_eq!(b, vec![(s, crate::clock::add_secs(s, 3600))], "{tzid}");
+        }
+    }
+
+    #[test]
+    fn a_daily_rule_skips_the_time_a_spring_gap_removes() {
+        // 02:30 New York daily: 2026-03-08 02:30 does not exist and is no instance; the
+        // rule's count is met by the days after it.
+        let text = cal(
+            "BEGIN:VEVENT\r\nUID:g\r\nDTSTART;TZID=America/New_York:20260307T023000\r\nDTEND;TZID=America/New_York:20260307T033000\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\n",
+        );
+        let b = busy(
+            &text,
+            at("2026-03-01T00:00:00Z"),
+            at("2026-04-01T00:00:00Z"),
+        );
+        assert_eq!(
+            b,
+            vec![
+                (at("2026-03-07T07:30:00Z"), at("2026-03-07T08:30:00Z")),
+                (at("2026-03-09T06:30:00Z"), at("2026-03-09T07:30:00Z")),
+                (at("2026-03-10T06:30:00Z"), at("2026-03-10T07:30:00Z")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_start_in_an_autumn_fold_is_its_first_occurrence() {
+        // New York 2026-11-01 01:30 happens twice; the event starts at the first (EDT)
+        // and ends at 02:00 EST, so it is busy for ninety minutes.
+        let text = cal(
+            "BEGIN:VEVENT\r\nUID:f\r\nDTSTART;TZID=America/New_York:20261101T013000\r\nDTEND;TZID=America/New_York:20261101T020000\r\nEND:VEVENT\r\n",
+        );
+        let b = busy(
+            &text,
+            at("2026-10-31T00:00:00Z"),
+            at("2026-11-02T00:00:00Z"),
+        );
+        assert_eq!(
+            b,
+            vec![(at("2026-11-01T05:30:00Z"), at("2026-11-01T07:00:00Z"))]
         );
     }
 

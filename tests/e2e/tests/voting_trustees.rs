@@ -28,8 +28,8 @@ use std::sync::Arc;
 use affinidi_tdk::dids::{
     DID, KeyType, OneOrMany, PeerKeyRole, PeerService, PeerServiceEndpoint, PeerServiceEndpointLong,
 };
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 use trust_tasks_rs::TrustTask;
 use vta_cli_common::commands::elections_trustee::{TrusteeTarget, cmd_step};
 use vta_sdk::client::{CreateContextRequest, CreateKeyRequest};
@@ -50,8 +50,8 @@ use vti_voting_service::{AppState, identity::Identity, router};
 const CTX: &str = "trustees";
 const ELECTION: &str = "board-2027";
 
-fn stamp(t: chrono::DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    vta_sdk::tt_time::stamp_secs(t)
 }
 
 /// A request to the ballot box, signed by `signer`.
@@ -64,7 +64,7 @@ async fn signed(task: &str, to: &str, signer: &Identity, payload: Value) -> Valu
         ),
         "issuer": signer.did,
         "recipient": to,
-        "issuedAt": stamp(Utc::now()),
+        "issuedAt": stamp(SystemTime::now()),
         "payload": payload,
     }))
     .unwrap();
@@ -163,7 +163,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
     let community = Identity::from_seed(&[0x51; 32]).unwrap();
     let mut rng = StdRng::seed_from_u64(0x52);
     let reg = Registrar::generate(&community.did, &mut rng).unwrap();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let manifest = json!({
         "electionId": ELECTION, "community": community.did,
         "questions": [{ "key": "chair", "type": "choice",
@@ -172,9 +172,9 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         "secrecy": "sealed",
         "trustees": { "dids": trustees, "threshold": 2 },
         "roll": { "rule": "members" },
-        "registrationOpensAt": stamp(now - Duration::hours(1)),
-        "votingOpensAt": stamp(now + Duration::seconds(25)),
-        "votingClosesAt": stamp(now + Duration::hours(1)),
+        "registrationOpensAt": stamp(now - Duration::from_secs(3600)),
+        "votingOpensAt": stamp(now + Duration::from_secs(25)),
+        "votingClosesAt": stamp(now + Duration::from_secs(3600)),
         "revote": "replace",
         "board": { "visibility": "private", "auditors": [] },
         "ballotBox": box_did,
@@ -229,7 +229,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
             .unwrap_or_else(|e| panic!("round {round}, {did}: {e}"));
         }
         assert_eq!(
-            status_now(std::time::SystemTime::from(Utc::now()))["phase"],
+            status_now(SystemTime::now())["phase"],
             *want,
             "after round {round}"
         );
@@ -243,7 +243,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         .board_read(
             Caller::Did(&community.did),
             &json!({ "community": community.did, "electionId": ELECTION, "from": 0, "limit": 100 }),
-            std::time::SystemTime::from(Utc::now()),
+            SystemTime::now(),
         )
         .unwrap()["entries"]
         .as_array()
@@ -254,8 +254,8 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
     assert_eq!(steps, 9);
 
     // 2. Once voting opens, a voter casts a sealed ballot under the key the trustees formed.
-    let opens = now + Duration::seconds(26);
-    tokio::time::sleep((opens - Utc::now()).to_std().unwrap_or_default()).await;
+    let opens = now + Duration::from_secs(26);
+    tokio::time::sleep(opens.duration_since(SystemTime::now()).unwrap_or_default()).await;
     let params = reg.params(&election);
     let voter = Voter::generate(&params, &mut rng).unwrap();
     let (req, st) = voter.ticket_request(&params, &election, &mut rng).unwrap();
@@ -264,7 +264,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         .unwrap();
     let ticket = voter.accept_ticket(&params, &election, &pre, st).unwrap();
     let ek = wire::election_key(
-        &status_now(std::time::SystemTime::from(Utc::now()))["electionKey"],
+        &status_now(SystemTime::now())["electionKey"],
         Threshold::new(2, 3).unwrap(),
     )
     .unwrap();
@@ -293,10 +293,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
     let close = signed("election/close", &box_did, &community, sel.clone()).await;
     let (status, answer) = post(&url, &close).await;
     assert_eq!(status, 200, "{answer}");
-    assert_eq!(
-        status_now(std::time::SystemTime::from(Utc::now()))["phase"],
-        "decrypting"
-    );
+    assert_eq!(status_now(SystemTime::now())["phase"], "decrypting");
     // Until the community authorizes the decryption, a trustee's step decrypts nothing.
     cmd_step(
         &client,
@@ -306,10 +303,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
     )
     .await
     .unwrap();
-    assert_eq!(
-        status_now(std::time::SystemTime::from(Utc::now()))["decrypted"],
-        json!([])
-    );
+    assert_eq!(status_now(SystemTime::now())["decrypted"], json!([]));
     // The community reads the closed board, computes the targets itself and authorizes them
     // (CONVENTIONS §9.7).
     let entries: Vec<Value> = box_state
@@ -320,7 +314,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         .board_read(
             Caller::Did(&community.did),
             &json!({ "community": community.did, "electionId": ELECTION, "from": 0, "limit": 1000 }),
-            std::time::SystemTime::from(Utc::now()),
+            SystemTime::now(),
         )
         .unwrap()["entries"]
         .as_array()
@@ -377,11 +371,7 @@ async fn trustees_run_a_sealed_election_on_a_private_board_from_pnm() {
         .for_task(&community.did, ELECTION)
         .lock()
         .unwrap()
-        .result(
-            Caller::Did(&community.did),
-            &sel,
-            std::time::SystemTime::from(Utc::now()),
-        )
+        .result(Caller::Did(&community.did), &sel, SystemTime::now())
         .unwrap();
     assert_eq!(result["result"]["ballotsCounted"], 1);
     assert_eq!(
