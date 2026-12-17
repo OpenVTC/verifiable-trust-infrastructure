@@ -500,9 +500,15 @@ async fn provision_vta_signing_identity(
 ) -> (String, Arc<PlaintextSeedStore>, VtaOwnSigner) {
     use crate::keys::seeds::{SeedRecord, save_seed_record, set_active_seed_id};
 
-    // Deterministic 64-byte seed (BIP-32 wants ≥16 bytes; 64 mirrors
-    // the mnemonic-derived seed shape used in production setup).
-    let raw_seed = [0xC5u8; 64];
+    // A fresh 64-byte seed per fixture (BIP-32 wants ≥16 bytes; 64 mirrors
+    // the mnemonic-derived seed shape used in production setup). Own-identity
+    // refusals and retirements are process-wide and matched by key material, so
+    // fixtures that shared one seed shared one identity and leaked them into
+    // each other when the tests ran in one process (`cargo test`).
+    let mut raw_seed = [0u8; 64];
+    for chunk in raw_seed.chunks_mut(16) {
+        chunk.copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+    }
     let seed_store = PlaintextSeedStore::new(data_dir);
     crate::keys::seed_store::SeedStore::set(&seed_store, &raw_seed)
         .await
