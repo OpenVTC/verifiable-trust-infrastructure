@@ -1663,7 +1663,7 @@ async fn compromise_change_on(
 ) -> Result<append::Appended, append::ApplyError> {
     use vta_key_roles::plan::{PlanDraft, PlanSubject, new_preview_id};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
-    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
     let config = h.state.config.read().await.clone();
     let deps = deps_of(h, &config);
     let auth = h.admin();

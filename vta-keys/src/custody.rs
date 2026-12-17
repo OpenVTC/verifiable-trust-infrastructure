@@ -729,6 +729,7 @@ pub async fn derive_secret_in_base(
         KeyType::MlDsa65 => root.derive_ml_dsa_65(path),
         KeyType::MlDsa87 => root.derive_ml_dsa_87(path),
         KeyType::MlKem1024 => root.derive_ml_kem_1024(path),
+        KeyType::MlKem768X25519 => root.derive_mlkem768_x25519(path),
         other => Err(AppError::Validation(format!(
             "a {other} key cannot be derived as a resolver secret"
         ))),
@@ -1014,6 +1015,19 @@ impl RecordKey {
             KeyType::MlDsa65 => secret_pair(self.root.derive_ml_dsa_65(&self.path_str)?)?,
             KeyType::MlDsa87 => secret_pair(self.root.derive_ml_dsa_87(&self.path_str)?)?,
             KeyType::MlKem1024 => secret_pair(self.root.derive_ml_kem_1024(&self.path_str)?)?,
+            // No private multicodec exists (keys/_shared/0.5 §10.4): the seed
+            // is exported unprefixed under `KeyType::private_multibase_base`.
+            KeyType::MlKem768X25519 => {
+                let seed = crate::derivation::mlkem768_x25519_seed(&self.root, &self.path_str)?;
+                let secret = Secret::generate_mlkem768_x25519(None, Some(&seed));
+                let public = secret
+                    .get_public_keymultibase()
+                    .map_err(|e| AppError::Internal(format!("{e}")))?;
+                (
+                    public,
+                    encode_private_multibase(&KeyType::MlKem768X25519, seed.as_slice()),
+                )
+            }
             KeyType::P256 => {
                 let p256 = self.root.derive_p256(&self.path_str)?;
                 let point = p256.secret_key.public_key().to_sec1_point(true);

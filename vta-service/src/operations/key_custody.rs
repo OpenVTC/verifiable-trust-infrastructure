@@ -1041,7 +1041,7 @@ pub async fn require_internally_loadable(
     let Some(binding) = crate::operations::dids::role_keys::binding(keys_ks, key_id).await? else {
         return Ok(());
     };
-    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
     let role = vta_key_roles::registry::registration_by_name(&binding.role)
         .map(|r| r.role())
         // The record step 5 reads in place of one it cannot parse names no

@@ -136,7 +136,9 @@ pub struct ProvisionedDid {
     /// Serialized DID log entry for `did.jsonl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_entry: Option<String>,
-    /// Private keys associated with the DID.
+    /// Private keys associated with the DID. An entry of a key type this SDK
+    /// does not know is skipped with a warning on reading.
+    #[serde(deserialize_with = "crate::did_secrets::deserialize_known_secrets")]
     pub secrets: Vec<SecretEntry>,
 }
 

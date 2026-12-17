@@ -1010,7 +1010,7 @@ async fn the_raise_signs_once_through_the_chokepoint() {
 async fn claimed_upgrade_plan(h: &H, did: &str) -> String {
     use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
-    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
     let head = read_head(&h.state.webvh_ks, did).await.unwrap().unwrap();
     let caller = Caller::super_admin().auth.did;
     let plans = crate::operations::dids::plans::PlanStore::new(&h.state.dids_plans_ks);
@@ -1078,7 +1078,7 @@ async fn rotate_keys_recovers_a_set_aside_compromise_raise() {
     use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
     use vta_sdk::keys::{KeyRecord, KeyStatus};
-    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
 
     let h = H::new().await;
     let did = h.level_one(1).await;

@@ -88,7 +88,6 @@ didcomm = [
   "dep:affinidi-did-resolver-cache-sdk",
   "dep:affinidi-did-resolver-traits",
   "dep:affinidi-did-common",
-  "dep:tracing",
   "dep:uuid",
   "dep:tokio",
   # The reliable-messaging delivery layer (D2-F5): `DIDCommSession` routes
@@ -118,7 +117,6 @@ tsp = [
   "dep:affinidi-did-resolver-cache-sdk",
   "dep:affinidi-did-resolver-traits",
   "dep:affinidi-did-common",
-  "dep:tracing",
   "dep:uuid",
   "dep:tokio",
 ]
@@ -158,7 +156,6 @@ client = [
   # A client verifies the responses it receives; see `trust_task_proof`.
   "proof-verify",
   "dep:reqwest",
-  "dep:tracing",
   "dep:uuid",
   "dep:affinidi-tdk",
   "dep:affinidi-messaging-didcomm",
@@ -270,7 +267,6 @@ attest-verify = [
 provision-client = [
   "provision-integration",
   "session",
-  "dep:tracing",
 ]
 # Per-DID mediator ACL configuration on DIDComm connect.
 # Requires a live ATM (`session`).
@@ -278,7 +274,6 @@ provision-client = [
 acl-setup = [
   "session",
   "dep:sha2",
-  "dep:tracing",
   "dep:tokio",
   # The TSP arm mints a document id. Declared here rather than relied on from
   # another feature: `cargo publish` verifies each crate in isolation, where
@@ -366,7 +361,7 @@ affinidi-messaging-sdk = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 # Only for `crypto_init` (the aws-lc-rs CryptoProvider installer).
 rustls = { workspace = true, optional = true }
-tracing = { workspace = true, optional = true }
+tracing = { workspace = true }
 uuid = { workspace = true, optional = true }
 affinidi-did-resolver-cache-sdk = { workspace = true, optional = true }
 affinidi-did-resolver-traits = { workspace = true, optional = true }

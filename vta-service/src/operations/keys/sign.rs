@@ -653,7 +653,7 @@ pub enum KeysVocabulary {
     Before0_3,
     /// `keys/_shared/0.3`: `mldsa87` and `ML-DSA-87` included; no `mlkem1024`.
     Shared0_3,
-    /// `keys/_shared/0.4`: `mlkem1024` included.
+    /// `keys/_shared/0.4`: `mlkem1024` included; no `mlkem768x25519`.
     Shared0_4,
 }
 
@@ -664,7 +664,9 @@ impl KeysVocabulary {
         match self {
             Self::Before0_3 => key_type.listed_before_keys_shared_0_3(),
             Self::Shared0_3 => key_type.listed_before_keys_shared_0_4(),
-            Self::Shared0_4 => true,
+            // `mlkem768x25519` arrived with `keys/_shared/0.5`; no `keys/*`
+            // door speaks it yet, so none names such a key.
+            Self::Shared0_4 => key_type.listed_before_keys_shared_0_5(),
         }
     }
 }

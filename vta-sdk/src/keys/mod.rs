@@ -55,6 +55,21 @@ pub enum KeyType {
     /// Listed from `keys/_shared/0.4` on
     /// ([`KeyType::listed_before_keys_shared_0_4`]).
     MlKem1024,
+    /// The `MLKEM768-X25519` hybrid KEM key (HPKE KEM `0x647a`) a party
+    /// publishes for the Trust Spanning Protocol only (`keys/_shared/0.5`
+    /// §10): a `Multikey` under `keyAgreement`, named by the TSP service's
+    /// `encryptionKey`. Never a sealed-transfer key, and never an
+    /// `XWingKeyAgreementKey2026`, whatever its bytes.
+    ///
+    /// The private key is a 32-byte seed from which both halves follow. It is
+    /// derived on the key's own path under its own label, never from the
+    /// identity's X25519 secret (§10.4). No registered multicodec names the
+    /// seed, so [`Self::multicodec_private`] is empty and the exported form is
+    /// the unprefixed seed under base64url ([`Self::private_multibase_base`]).
+    ///
+    /// Listed from `keys/_shared/0.5` on
+    /// ([`KeyType::listed_before_keys_shared_0_5`]).
+    MlKem768X25519,
 }
 
 impl KeyType {
@@ -64,14 +79,40 @@ impl KeyType {
     /// `keys/_shared/0.3`.
     #[must_use]
     pub fn listed_before_keys_shared_0_3(&self) -> bool {
-        !matches!(self, KeyType::MlDsa87 | KeyType::MlKem1024)
+        !matches!(
+            self,
+            KeyType::MlDsa87 | KeyType::MlKem1024 | KeyType::MlKem768X25519
+        )
     }
 
     /// Whether the `keyType` enumeration of `keys/_shared/0.1` – `0.3` lists
     /// this key type. `mlkem1024` arrived with `keys/_shared/0.4`.
     #[must_use]
     pub fn listed_before_keys_shared_0_4(&self) -> bool {
-        !matches!(self, KeyType::MlKem1024)
+        !matches!(self, KeyType::MlKem1024 | KeyType::MlKem768X25519)
+    }
+
+    /// Whether the `keyType` enumeration of `keys/_shared/0.1` – `0.4` lists
+    /// this key type. `mlkem768x25519` arrived with `keys/_shared/0.5`.
+    #[must_use]
+    pub fn listed_before_keys_shared_0_5(&self) -> bool {
+        !matches!(self, KeyType::MlKem768X25519)
+    }
+
+    /// The multibase base this key type's **private** half is exported under.
+    ///
+    /// Base58BTC over multicodec-prefixed bytes for every key type with a
+    /// private multicodec. `MLKEM768-X25519` has none (`keys/_shared/0.5`
+    /// §10.4), so its 32-byte seed is exported unprefixed under base64url
+    /// (`u`): a reader that decodes a `z` string by its prefix cannot mistake
+    /// it for another algorithm's key, and one that reads `keyType` (as it
+    /// must) knows what it holds.
+    #[must_use]
+    pub fn private_multibase_base(&self) -> multibase::Base {
+        match self {
+            KeyType::MlKem768X25519 => multibase::Base::Base64Url,
+            _ => multibase::Base::Base58Btc,
+        }
     }
 }
 
@@ -150,7 +191,7 @@ impl KeyType {
             KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87 => {
                 QuantumPosture::PostQuantumSigning
             }
-            KeyType::MlKem1024 => QuantumPosture::PostQuantumKeyAgreement,
+            KeyType::MlKem1024 | KeyType::MlKem768X25519 => QuantumPosture::PostQuantumKeyAgreement,
         }
     }
 }
@@ -489,6 +530,9 @@ impl KeyType {
             KeyType::MlDsa65 => &[0x91, 0x24],   // mldsa-65-pub (0x1211)
             KeyType::MlDsa87 => &[0x92, 0x24],   // mldsa-87-pub (0x1212)
             KeyType::MlKem1024 => &[0x8d, 0x24], // mlkem-1024-pub (0x120d)
+            // Provisional private-use code (keys/_shared/0.5 §10.1; TSP Rev 3
+            // Appendix A). Not in the registry: moves when one is registered.
+            KeyType::MlKem768X25519 => &[0x80, 0x80, 0xc0, 0x01], // 0x300000
         }
     }
 
@@ -513,6 +557,9 @@ impl KeyType {
             // The expanded 3,168-byte decapsulation key: the registry has no
             // ML-KEM seed codec.
             KeyType::MlKem1024 => &[0x95, 0x26], // mlkem-1024-priv (0x1315)
+            // No code names the seed (keys/_shared/0.5 §10.4): exported
+            // unprefixed, under `private_multibase_base`.
+            KeyType::MlKem768X25519 => &[],
         }
     }
 
@@ -542,6 +589,7 @@ impl KeyType {
             KeyType::MlDsa65,
             KeyType::MlDsa87,
             KeyType::MlKem1024,
+            KeyType::MlKem768X25519,
         ]
         .into_iter()
         .find(|k| bytes.starts_with(k.multicodec_public()))
@@ -570,6 +618,7 @@ impl std::fmt::Display for KeyType {
             KeyType::MlDsa65 => write!(f, "mldsa65"),
             KeyType::MlDsa87 => write!(f, "mldsa87"),
             KeyType::MlKem1024 => write!(f, "mlkem1024"),
+            KeyType::MlKem768X25519 => write!(f, "mlkem768x25519"),
         }
     }
 }
@@ -691,6 +740,7 @@ mod tests {
             KeyType::MlDsa65,
             KeyType::MlDsa87,
             KeyType::MlKem1024,
+            KeyType::MlKem768X25519,
         ] {
             let serde_spelling = serde_json::to_string(&kt).expect("serialises");
             assert_eq!(
@@ -718,6 +768,7 @@ mod tests {
             (KeyType::MlDsa65, "mldsa65"),
             (KeyType::MlDsa87, "mldsa87"),
             (KeyType::MlKem1024, "mlkem1024"),
+            (KeyType::MlKem768X25519, "mlkem768x25519"),
         ] {
             assert_eq!(
                 serde_json::to_string(&kt).unwrap(),
@@ -748,6 +799,11 @@ mod tests {
         assert_eq!(KeyType::MlDsa87.multicodec_private(), &[0x9c, 0x26]); // 0x131c
         assert_eq!(KeyType::MlKem1024.multicodec_public(), &[0x8d, 0x24]); // 0x120d
         assert_eq!(KeyType::MlKem1024.multicodec_private(), &[0x95, 0x26]); // 0x1315
+        assert_eq!(
+            KeyType::MlKem768X25519.multicodec_public(),
+            &[0x80, 0x80, 0xc0, 0x01]
+        ); // 0x300000, provisional
+        assert!(KeyType::MlKem768X25519.multicodec_private().is_empty());
 
         let all = [
             KeyType::Ed25519,
@@ -807,6 +863,10 @@ mod posture_tests {
             (KeyType::MlDsa65, QuantumPosture::PostQuantumSigning),
             (KeyType::MlDsa87, QuantumPosture::PostQuantumSigning),
             (KeyType::MlKem1024, QuantumPosture::PostQuantumKeyAgreement),
+            (
+                KeyType::MlKem768X25519,
+                QuantumPosture::PostQuantumKeyAgreement,
+            ),
         ] {
             assert_eq!(key_type.posture(), expected, "{key_type:?}");
         }

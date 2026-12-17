@@ -22,8 +22,8 @@
 //!   level-1 key only for an upgrade plan (`keys::sign`, `role_keys::
 //!   is_raise_plan`). Refused with `postureUnsupported`, naming the raise to
 //!   run first.
-//! - **`mlkem768x25519`** and **the operational ML-DSA-65 key**: see
-//!   `vta_key_roles::posture`.
+//! - **The operational ML-DSA-65 key** and **the `mlkem768x25519` TSP key**:
+//!   see `vta_key_roles::posture`.
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
@@ -39,7 +39,7 @@ use vta_key_roles::posture::{
 use vta_key_roles::role_keys::{KeySlot, PendingKey, RoleKeyRefusal, RoleKeyRequest};
 use vta_key_roles::{RoleKey, registry};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,

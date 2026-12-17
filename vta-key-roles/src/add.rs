@@ -13,7 +13,7 @@
 
 use serde_json::Value;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use crate::identity::{NotKeyRoleIdentity, check_key_role_identity};
 use crate::registry::{ROLES, registration};

@@ -2,7 +2,7 @@
 //! VTI-KEY-184; CONVENTIONS §8, §10).
 
 use serde_json::{Value, json};
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use super::*;
 use crate::{Assurance, RoleKey, check_key_role_identity, render};

@@ -31,7 +31,65 @@ pub struct DidSecretsBundle {
     /// The DID these secrets belong to.
     pub did: String,
     /// Secret entries (one per verification method).
+    ///
+    /// An entry whose `key_type` this SDK does not know is skipped with a
+    /// warning on reading ([`deserialize_known_secrets`]), so a VTA that has
+    /// learnt a new key type never stops an older client loading the rest.
+    #[serde(deserialize_with = "deserialize_known_secrets")]
     pub secrets: Vec<SecretEntry>,
+}
+
+/// Reads a list of [`SecretEntry`], skipping — with a `warn!` naming the key
+/// id and the key type, never the secret — every entry whose `key_type` this
+/// SDK does not know. Any other malformation still fails the whole list.
+///
+/// Additive key types are the norm (`keys/_shared` grows one at a time), and
+/// a client that refused the bundle over one it cannot use would lose every
+/// key it can. Nothing unknown is ever kept, so nothing unknown can be written
+/// back or derived from.
+pub(crate) fn deserialize_known_secrets<'de, D>(
+    deserializer: D,
+) -> Result<Vec<SecretEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    /// A key type as read: one this SDK knows, or the string it does not.
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ReadKeyType {
+        Known(KeyType),
+        Unknown(String),
+    }
+
+    /// [`SecretEntry`]'s wire form with a tolerant key type. Keep its fields
+    /// in step with [`SecretEntry`]'s.
+    #[derive(Deserialize)]
+    struct ReadEntry {
+        key_id: String,
+        key_type: ReadKeyType,
+        private_key_multibase: String,
+    }
+
+    let read = Vec::<ReadEntry>::deserialize(deserializer)?;
+    Ok(read
+        .into_iter()
+        .filter_map(|entry| match entry.key_type {
+            ReadKeyType::Known(key_type) => Some(SecretEntry {
+                key_id: entry.key_id,
+                key_type,
+                private_key_multibase: entry.private_key_multibase,
+            }),
+            ReadKeyType::Unknown(key_type) => {
+                tracing::warn!(
+                    key_id = %entry.key_id,
+                    key_type = %key_type,
+                    "skipping a secret whose key type this SDK does not know"
+                );
+                // `entry.private_key_multibase` is dropped here unread.
+                None
+            }
+        })
+        .collect())
 }
 
 /// A single secret entry within a [`DidSecretsBundle`].
@@ -48,9 +106,46 @@ pub struct SecretEntry {
     /// - X25519 private: `0x1302` — 32-byte X25519 scalar (from `get_key_secret`)
     ///   or Ed25519 seed for conversion (from provisioning)
     /// - P256 private: `0x1306` — 32-byte P-256 scalar
+    /// - ML-DSA-44/65/87 private seed: `0x131a` / `0x131b` / `0x131c`
+    /// - ML-KEM-1024 private: `0x1315`
     ///
-    /// Compatible with `Secret::from_multibase()` for direct use in DIDComm.
+    /// **Except `mlkem768x25519`**, which has no private multicodec
+    /// (`keys/_shared/0.5` §10.4): the bare 32-byte seed under base64url
+    /// (`u` prefix). Select it by [`Self::key_type`] and load it with
+    /// `Secret::from_mlkem768_x25519_seed`, never by prefix.
+    ///
+    /// Compatible with `Secret::from_multibase()` for direct use in DIDComm,
+    /// for every key type but `mlkem768x25519` ([`Self::mlkem768_x25519_seed`]).
     pub private_key_multibase: String,
+}
+
+impl SecretEntry {
+    /// The 32-byte seed of an `mlkem768x25519` TSP key (`keys/_shared/0.5`
+    /// §10.4; `vta/contexts/secrets/1.0`): `Ok(None)` for any other key type,
+    /// an error for an entry of this type that is not base64url (`u`) over
+    /// exactly 32 bytes. Load it with `Secret::from_mlkem768_x25519_seed`.
+    ///
+    /// Chosen by [`Self::key_type`], never by the multibase prefix: the seed
+    /// carries no multicodec.
+    pub fn mlkem768_x25519_seed(&self) -> Result<Option<[u8; 32]>, String> {
+        if self.key_type != KeyType::MlKem768X25519 {
+            return Ok(None);
+        }
+        let (base, mut raw) = multibase::decode(&self.private_key_multibase)
+            .map_err(|_| format!("{}: the TSP key's seed is not multibase", self.key_id))?;
+        let seed = if base == multibase::Base::Base64Url && raw.len() == 32 {
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&raw);
+            Ok(Some(seed))
+        } else {
+            Err(format!(
+                "{}: the TSP key's seed must be base64url over exactly 32 bytes",
+                self.key_id
+            ))
+        };
+        raw.iter_mut().for_each(|b| *b = 0);
+        seed
+    }
 }
 
 /// Written by hand so the private key never reaches a log: a derived `Debug` would print it.
@@ -217,6 +312,34 @@ pub fn select_secret_kid(did: &str, record_key_id: &str, label: Option<&str>) ->
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_mlkem768_x25519_entry_yields_its_seed_and_no_other_does() {
+        let seed = [7u8; 32];
+        let entry = SecretEntry {
+            key_id: "did:example:a#tsp".into(),
+            key_type: KeyType::MlKem768X25519,
+            private_key_multibase: multibase::encode(multibase::Base::Base64Url, seed),
+        };
+        assert_eq!(entry.mlkem768_x25519_seed().unwrap(), Some(seed));
+
+        let wrong_base = SecretEntry {
+            private_key_multibase: multibase::encode(multibase::Base::Base58Btc, seed),
+            ..entry.clone()
+        };
+        assert!(wrong_base.mlkem768_x25519_seed().is_err());
+        let short = SecretEntry {
+            private_key_multibase: multibase::encode(multibase::Base::Base64Url, [7u8; 31]),
+            ..entry.clone()
+        };
+        assert!(short.mlkem768_x25519_seed().is_err());
+        let ed = SecretEntry {
+            key_type: KeyType::Ed25519,
+            ..entry
+        };
+        assert_eq!(ed.mlkem768_x25519_seed().unwrap(), None);
+    }
+
     use super::*;
 
     #[test]
@@ -249,6 +372,35 @@ mod tests {
             bundle.secrets[0].private_key_multibase
         );
         assert_eq!(decoded.secrets[1].key_type, KeyType::X25519);
+    }
+
+    #[test]
+    fn a_bundle_with_an_unknown_key_type_loads_its_other_entries() {
+        let json = serde_json::json!({
+            "did": "did:example:123",
+            "secrets": [
+                { "key_id": "did:example:123#key-0", "key_type": "ed25519",
+                  "private_key_multibase": "z1" },
+                { "key_id": "did:example:123#key-9", "key_type": "madeup9000",
+                  "private_key_multibase": "uSECRET" },
+                { "key_id": "did:example:123#key-1", "key_type": "x25519",
+                  "private_key_multibase": "z2" }
+            ]
+        });
+        let bundle: DidSecretsBundle = serde_json::from_value(json).unwrap();
+        let ids: Vec<_> = bundle.secrets.iter().map(|e| e.key_id.as_str()).collect();
+        assert_eq!(ids, ["did:example:123#key-0", "did:example:123#key-1"]);
+        assert_eq!(bundle.secrets[0].key_type, KeyType::Ed25519);
+        assert_eq!(bundle.secrets[1].key_type, KeyType::X25519);
+    }
+
+    #[test]
+    fn a_known_entry_missing_its_secret_still_fails_the_bundle() {
+        let json = serde_json::json!({
+            "did": "did:example:123",
+            "secrets": [ { "key_id": "did:example:123#key-0", "key_type": "ed25519" } ]
+        });
+        assert!(serde_json::from_value::<DidSecretsBundle>(json).is_err());
     }
 
     #[test]

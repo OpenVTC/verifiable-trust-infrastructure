@@ -907,9 +907,15 @@ When adding a flow, add it here and a line to the root index.
   the service never trusts a serialised `RoleKeyChange` (the own identity's
   apply recomputes it). The VTA's own DID is refused
   (`vta/dids:ownIdentityPostureUnsupported`, naming
-  `own_raise::apply_own_role_change`); did:webs, a TSP service under
-  hybrid/pq (no mlkem768x25519 key type), level 3 and a level-1 raise are
-  `postureUnsupported`; `pq` while the own identity does not reach the hybrid
+  `own_raise::apply_own_role_change`); did:webs, level 3 and a level-1
+  raise are `postureUnsupported`. A TSP service under hybrid/pq gets one
+  `mlkem768x25519` `messaging` key (keys/_shared/0.5 §10), derived on its own
+  path under its own label and never from the X25519 secret (§10.4), named in
+  every TSP service's `encryptionKey`; going classical retires it and drops a
+  member naming it. `vta/contexts/secrets` releases its 32-byte seed as
+  `u`+base64url with `keyType: mlkem768x25519` (no private multicodec exists:
+  never invent one), and leaves out a key-role identity's never-exportable
+  `attestation`/`update` keys rather than failing the bundle; `pq` while the own identity does not reach the hybrid
   envelope is `ownIdentityClassical`. `[crypto] posture = "pq"` is refused at
   config load (and by `apply` at boot) while
   `vti_common::config::PQ_POSTURE_AVAILABLE` is off — it needs Trust Task

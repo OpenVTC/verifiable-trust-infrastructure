@@ -24,7 +24,7 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::time::SystemTime;
 use vta_sdk::key_assurance::{KeyAssuranceLevel, RecoveryCommitment};
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use crate::registry::{self, RELATIONSHIPS};
 
@@ -166,6 +166,7 @@ pub fn sdk_key_type(key_type: KeyType) -> Option<vta_sdk::keys::KeyType> {
         KeyType::Mldsa65 => K::MlDsa65,
         KeyType::Mldsa87 => K::MlDsa87,
         KeyType::Mlkem1024 => K::MlKem1024,
+        KeyType::Mlkem768x25519 => K::MlKem768X25519,
         _ => return None,
     })
 }
@@ -183,6 +184,7 @@ pub fn key_type_of_multikey(public_key_multibase: &str) -> Option<KeyType> {
         K::MlDsa65 => KeyType::Mldsa65,
         K::MlDsa87 => KeyType::Mldsa87,
         K::MlKem1024 => KeyType::Mlkem1024,
+        K::MlKem768X25519 => KeyType::Mlkem768x25519,
         _ => return None,
     })
 }
@@ -195,6 +197,9 @@ fn well_formed(key_type: KeyType, key: &[u8]) -> bool {
         KeyType::Mldsa65 => key.len() == 1952,
         KeyType::Mldsa87 => key.len() == 2592,
         KeyType::Mlkem1024 => key.len() == 1568,
+        // The ML-KEM-768 encapsulation key and the X25519 public key
+        // (keys/_shared/0.5 §10.1).
+        KeyType::Mlkem768x25519 => key.len() == 1216,
         _ => false,
     }
 }

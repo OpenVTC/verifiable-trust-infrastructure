@@ -52,7 +52,7 @@ use vta_key_roles::{Assurance, KeyRoleRefusal, RoleKey};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus};
 use vta_sdk::specs::vta::dids::create::v1_4 as spec;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 use vta_sdk::webvh::WebvhDidRecord;
 
 use super::{CreateDidWebvhDeps, create_path_host_client, ensure_may_mint};
