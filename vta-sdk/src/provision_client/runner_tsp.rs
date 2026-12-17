@@ -326,8 +326,10 @@ async fn tsp_attempt_body(
                         DiagCheck::ProvisionIntegration,
                         DiagStatus::Failed(msg.clone()),
                     ));
+                    let fix =
+                        super::grant::provision_refusal_fix_suffix(&err, setup_did, ask.holder);
                     AttemptOutcome::PostAuthFailure(format!(
-                        "AdminRotation provisioning failed after auth. ({msg})"
+                        "AdminRotation provisioning failed after auth. ({msg}){fix}"
                     ))
                 }
             }
@@ -437,7 +439,8 @@ async fn tsp_full_setup(
                 DiagCheck::ProvisionIntegration,
                 DiagStatus::Failed(msg.clone()),
             ));
-            AttemptOutcome::PostAuthFailure(format!("Provisioning failed after auth. ({msg})"))
+            let fix = super::grant::provision_refusal_fix_suffix(&err, setup_did, ask.holder);
+            AttemptOutcome::PostAuthFailure(format!("Provisioning failed after auth. ({msg}){fix}"))
         }
     }
 }

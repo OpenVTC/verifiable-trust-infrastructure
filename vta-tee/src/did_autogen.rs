@@ -7,12 +7,12 @@
 //!
 //! On subsequent boots, the DID is restored from the store.
 //!
-//! Only a level-1 identity (`[tee.kms] key_assurance_level = 1`) is minted
-//! here. At level 2, the default since 2026-12-16 (VTI-KEY-196), this module
-//! still settles the store-wins, baked-DID and both-configured checks, then
-//! returns without minting: `vta_service::tee_webvh::
-//! maybe_generate_key_role_vta_did` mints the key-role identity, through the
-//! creation `vta setup` runs.
+//! Only a level-1 identity (`[tee.kms] key_assurance_level = 1`, the default
+//! again since 2026-12-17) is minted here. At level 2, the explicit choice
+//! (VTI-KEY-196), this module still settles the store-wins, baked-DID and
+//! both-configured checks, then returns without minting: `vta_service::
+//! tee_webvh::maybe_generate_key_role_vta_did` mints the key-role identity,
+//! through the creation `vta setup` runs.
 
 use std::sync::Arc;
 
@@ -150,8 +150,9 @@ pub async fn maybe_generate_vta_did(
     };
     let template = kms_config.vta_did_template.as_ref().unwrap();
 
-    // VTI-KEY-196: a new VTA is key assurance level 2 by default (the
-    // decision of 2026-12-16). Level 2 is minted by
+    // VTI-KEY-196: a new VTA is key assurance level 1 by default (the
+    // decision of 2026-12-17, until peers ship vta-sdk 0.112.0 or later and
+    // the VTC runs against a level-2 VTA); level 2 is opt-in, minted by
     // `vta_service::tee_webvh::maybe_generate_key_role_vta_did`, which runs
     // next: the key-role creation lives in the service's `did:webvh`
     // operations, above this crate. Only level 1 is minted here.
@@ -167,8 +168,8 @@ pub async fn maybe_generate_vta_did(
         }
         other => {
             return Err(AppError::Config(format!(
-                "[tee.kms] key_assurance_level = {other}: a VTA's own did:webvh is level 2 \
-                 (the default) or 1"
+                "[tee.kms] key_assurance_level = {other}: a VTA's own did:webvh is level 1 \
+                 (the default) or 2"
             )));
         }
     }

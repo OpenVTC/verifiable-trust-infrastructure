@@ -17,8 +17,9 @@
 //! without going through the full create flow (which would try to publish to a
 //! hosting server the serverless VTA doesn't have).
 //!
-//! That is the level-1 identity's path. At key assurance level 2, the default
-//! for a template since 2026-12-16, [`maybe_generate_key_role_vta_did`] mints
+//! That is the level-1 identity's path, the default for a template (again
+//! since 2026-12-17). At key assurance level 2, the explicit choice
+//! (`[tee.kms] key_assurance_level = 2`), [`maybe_generate_key_role_vta_did`] mints
 //! the identity here instead, through the creation flow `vta setup` runs, which
 //! writes the record and the log itself; the backfill leaves such an identity
 //! alone.
@@ -157,14 +158,17 @@ fn refuse_key_role_backfill(vta_did: &str, log: &str) -> Result<(), AppError> {
 /// (`setup::from_toml::LEVEL_TWO_PEER_WARNING`): logged, never a refusal.
 const LEVEL_TWO_PEER_WARNING: &str = "this VTA's credentials and attestations carry an \
     ML-DSA-44 + Ed25519 proof set, which a peer verifies only with vta-sdk 0.112.0 or later \
-    (#3328), and its mediator must run such an SDK too. `[tee.kms] key_assurance_level = 1` \
-    keeps the single-key layout older peers verify. Provisioning an integration from a \
-    level-2 VTA needs a super-admin.";
+    (#3328), and its mediator must run such an SDK too. Leaving `[tee.kms] \
+    key_assurance_level` out (level 1) keeps the single-key layout every peer verifies. \
+    Provisioning an integration from a level-2 VTA needs a super-admin (pnm acl create \
+    --did <did> --role admin --expires 1h --handoff, with no --contexts), and the VTC does \
+    not support a level-2 VTA yet.";
 
 /// Mint this enclave's own `did:webvh` at key assurance level 2 on first boot
-/// (VTI-KEY-196, VTI-KEY-197, VTI-KEY-223, VTI-KEY-224, VTI-VTA-008). Level 2
-/// is the default for a `[tee.kms] vta_did_template` since 2026-12-16, by the
-/// decision that new VTAs are level 2; `key_assurance_level = 1` opts out, and
+/// (VTI-KEY-196, VTI-KEY-197, VTI-KEY-223, VTI-KEY-224, VTI-VTA-008), when
+/// `[tee.kms] key_assurance_level = 2` asks for it. Level 1 is the default
+/// for a `[tee.kms] vta_did_template` again since 2026-12-17 (until peers ship
+/// vta-sdk 0.112.0 or later and the VTC runs against a level-2 VTA), and
 /// [`vta_tee::did_autogen::maybe_generate_vta_did`] then mints level 1 as it
 /// always has.
 ///
@@ -755,8 +759,9 @@ mod tests {
             .collect()
     }
 
-    /// VTI-KEY-196, VTI-KEY-197, VTI-KEY-223, VTI-KEY-224: with the level left
-    /// out, an enclave's first boot mints its did:webvh at level 2 through
+    /// VTI-KEY-196, VTI-KEY-197, VTI-KEY-223, VTI-KEY-224: with
+    /// `key_assurance_level = 2`, an enclave's first boot mints its did:webvh
+    /// at level 2 through
     /// the creation `vta setup` runs — role keys (two attestation keys,
     /// Ed25519 + ML-DSA-44, an operational key, X25519 + ML-KEM-1024 in
     /// messaging), pre-rotation on, setup's services, a verifier establishing
@@ -764,8 +769,8 @@ mod tests {
     /// proxy and `/attestation/did-log` read it. A boot with a readable log
     /// starts; the next boot restores the same DID and mints nothing.
     #[tokio::test]
-    async fn an_enclave_first_boot_mints_level_two_by_default() {
-        let enclave = Enclave::new(None);
+    async fn an_enclave_first_boot_mints_level_two_when_configured() {
+        let enclave = Enclave::new(Some(2));
         let config = enclave.boot().await.expect("first boot");
         let did = config.vta_did.clone().expect("an identity");
         assert!(did.starts_with("did:webvh:"), "{did}");
@@ -871,18 +876,29 @@ mod tests {
         );
     }
 
-    /// `[tee.kms] key_assurance_level = 1` keeps the level-1 identity
-    /// `did_autogen` mints: `#key-0` signs and updates, no raise marker, and
-    /// the level-2 mint does nothing.
+    /// The user's decision of 2026-12-17: with `[tee.kms]
+    /// key_assurance_level` left out (or `= 1`), an enclave's first boot
+    /// mints the level-1 identity `did_autogen` mints: `#key-0` signs and
+    /// updates, no raise marker, and the level-2 mint does nothing.
     #[tokio::test]
-    async fn level_one_when_configured() {
-        let enclave = Enclave::new(Some(1));
-        let did = enclave.boot().await.unwrap().vta_did.expect("an identity");
-        let webvh = enclave.keyspace(crate::keyspaces::WEBVH);
-        assert!(!webvh_store::own_raised(&webvh, &did).await.unwrap());
-        let doc = verified_document(&enclave.webvh_log(&did).await);
-        assert_eq!(ids(&doc, "authentication"), [format!("{did}#key-0")]);
-        assert!(doc.get("keyAssurance").is_none(), "{doc}");
+    async fn an_enclave_first_boot_mints_level_one_by_default() {
+        for level in [None, Some(1)] {
+            let enclave = Enclave::new(level);
+            assert_eq!(
+                enclave.config.tee.kms.as_ref().unwrap().key_assurance_level,
+                1,
+                "{level:?}"
+            );
+            let did = enclave.boot().await.unwrap().vta_did.expect("an identity");
+            let webvh = enclave.keyspace(crate::keyspaces::WEBVH);
+            assert!(
+                !webvh_store::own_raised(&webvh, &did).await.unwrap(),
+                "{level:?}"
+            );
+            let doc = verified_document(&enclave.webvh_log(&did).await);
+            assert_eq!(ids(&doc, "authentication"), [format!("{did}#key-0")]);
+            assert!(doc.get("keyAssurance").is_none(), "{level:?}: {doc}");
+        }
     }
 
     /// Only 1 and 2 are levels a VTA's own did:webvh is minted at; anything
@@ -902,7 +918,7 @@ mod tests {
     /// `#key-0`.
     #[tokio::test]
     async fn a_level_two_enclave_with_an_unreadable_log_refuses_to_start() {
-        let enclave = Enclave::new(None);
+        let enclave = Enclave::new(Some(2));
         let did = enclave.boot().await.unwrap().vta_did.unwrap();
         let webvh = enclave.keyspace(crate::keyspaces::WEBVH);
         webvh.remove(format!("log:{did}")).await.unwrap();
@@ -939,7 +955,7 @@ mod tests {
     /// both TEE rows written.
     #[tokio::test]
     async fn an_interrupted_level_two_first_boot_adopts_what_it_minted() {
-        let enclave = Enclave::new(None);
+        let enclave = Enclave::new(Some(2));
         let did = enclave.boot().await.unwrap().vta_did.unwrap();
         let keys = enclave.keyspace(crate::keyspaces::KEYS);
         keys.remove(VTA_DID_STORE_KEY).await.unwrap();
@@ -971,7 +987,7 @@ mod tests {
     /// `vta-enclave` stops the boot on), and writes nothing.
     #[tokio::test]
     async fn deleting_the_log_and_the_marker_of_a_level_two_enclave_refuses_boot() {
-        let enclave = Enclave::new(None);
+        let enclave = Enclave::new(Some(2));
         let did = enclave.boot().await.unwrap().vta_did.unwrap();
         let webvh = enclave.keyspace(crate::keyspaces::WEBVH);
         webvh.remove(format!("log:{did}")).await.unwrap();
@@ -1003,7 +1019,7 @@ mod tests {
     /// the VTA's own keys are unusable rather than read from it.
     #[tokio::test]
     async fn a_key_role_document_without_its_marker_refuses() {
-        let enclave = Enclave::new(None);
+        let enclave = Enclave::new(Some(2));
         let did = enclave.boot().await.unwrap().vta_did.unwrap();
         let webvh = enclave.keyspace(crate::keyspaces::WEBVH);
         webvh.remove(format!("own_raised:{did}")).await.unwrap();
@@ -1036,7 +1052,7 @@ mod tests {
     /// before any document is read.
     #[tokio::test]
     async fn no_retired_own_key_loads() {
-        let enclave = Enclave::new(None);
+        let enclave = Enclave::new(Some(2));
         let did = enclave.boot().await.unwrap().vta_did.unwrap();
         let webvh = enclave.keyspace(crate::keyspaces::WEBVH);
         let keys_ks = enclave.keyspace(crate::keyspaces::KEYS);

@@ -72,9 +72,10 @@ allow_anchor_init = true
 
 # vta_did_template is delivered by the overlay on first boot:
 # vta_did_template = "did:webvh:{SCID}:example.com:vta"
-# The identity is minted at key assurance level 2 unless the image bakes
-# `key_assurance_level = 1` here; the overlay cannot set it.
-# key_assurance_level = 2
+# The identity is minted at key assurance level 1 unless the image bakes
+# `key_assurance_level = 2` here (peers need vta-sdk 0.112.0 or later); the
+# overlay cannot set it.
+# key_assurance_level = 1
 
 # ── DIDComm mediator (tenant-scoped, overlay-optional) ───────────────────────
 #

@@ -1548,13 +1548,17 @@ pub struct TeeKmsConfig {
     pub vta_did_template: Option<String>,
     /// The key assurance level of the `did:webvh` minted from
     /// [`vta_did_template`](Self::vta_did_template) on first boot
-    /// (VTI-KEY-196). **Default: 2**, by the decision of 2026-12-16 that new
-    /// VTAs are level 2: the `vta-key-roles` layout (attestation Ed25519 +
-    /// ML-DSA-44, operational Ed25519, messaging X25519 plus ML-KEM-1024 when
-    /// DIDComm is on, a level-2 update key with pre-rotation), minted by
-    /// `vta_service::tee_webvh::maybe_generate_key_role_vta_did`. `1` keeps the
-    /// single-key layout `vta_tee::did_autogen` mints, which peers before
-    /// vta-sdk 0.112.0 verify; no other value is accepted.
+    /// (VTI-KEY-196). **Default: 1**, by the decision of 2026-12-17 (which
+    /// reverses the level-2 default of 2026-12-16 until peers ship vta-sdk
+    /// 0.112.0 or later and the VTC runs against a level-2 VTA): the
+    /// single-key layout `vta_tee::did_autogen` mints, which every peer
+    /// verifies. `2` opts in to the `vta-key-roles` layout (attestation
+    /// Ed25519 + ML-DSA-44, operational Ed25519, messaging X25519 plus
+    /// ML-KEM-1024 when DIDComm is on, a level-2 update key with
+    /// pre-rotation), minted by
+    /// `vta_service::tee_webvh::maybe_generate_key_role_vta_did`, whose proof
+    /// sets peers and the mediator verify only with vta-sdk 0.112.0 or later;
+    /// no other value is accepted.
     ///
     /// Read only on the boot that mints the identity; a stored identity keeps
     /// its level (raise a level-1 one with `vta/dids/upgrade/1.3`). Not
@@ -1681,10 +1685,10 @@ pub struct TeeKmsConfig {
 }
 
 /// [`TeeKmsConfig::key_assurance_level`]'s default: a new enclave VTA is
-/// key assurance level 2.
+/// key assurance level 1 (the decision of 2026-12-17); level 2 is opt-in.
 #[cfg(feature = "tee")]
 fn default_tee_key_assurance_level() -> u8 {
-    2
+    1
 }
 
 /// The `did:webs` a TEE VTA mints as its identity on first boot

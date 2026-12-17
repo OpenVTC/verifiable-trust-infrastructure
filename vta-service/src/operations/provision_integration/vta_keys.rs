@@ -124,10 +124,13 @@ fn provisioning_refusal(
                  identity ({vta_did}), which is at key assurance level 2 or 3, so the caller must \
                  hold sign-attestation for it (vta/dids/attest/0.1, VTI-VTA-009): an administrator \
                  with unrestricted act scope whose capabilities include sign-attestation. {} does \
-                 not. Run the provisioning from a super-admin's session, or have a super-admin \
-                 restore the capability to an entry it narrowed: `pnm acl update {} \
-                 --capabilities-all`",
-                auth.did, auth.did
+                 not. Run the provisioning from a super-admin's session; for a setup DID \
+                 scoped to one context, replace its grant with the super-admin form (no \
+                 --contexts): `pnm acl delete {did}` then `pnm acl create --did {did} --role \
+                 admin --expires 1h --handoff`; or have a super-admin restore the capability \
+                 to an entry it narrowed: `pnm acl update {did} --capabilities-all`",
+                auth.did,
+                did = auth.did
             ))
         }
         other => other.into_app_error(),

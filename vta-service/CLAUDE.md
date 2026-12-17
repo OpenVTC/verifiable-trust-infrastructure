@@ -113,16 +113,19 @@ When adding a flow, add it here and a line to the root index.
 - **Seed**: 24-word BIP-39 mnemonic, stored via `affinidi-secrets-resolver`
   backend (OS keyring by default; AWS/GCP/Azure via feature flags).
 - **Docs**: `docs/02-vta/cold-start.md`, `docs/02-vta/non-interactive-setup.md`.
-- **A level-2 did:webvh VTA** (`create_webvh`; the default for a new VTA
-  since 2026-12-16, by the user's decision, superseding PQC decision D for new
-  installs — `key_assurance_level = 1` or the wizard's Level 1 opts out, and a
-  `--from` file that leaves the level out but sets an advanced mode keeps
-  level 1, read off the raw TOML in `parse_setup_inputs`, and an explicit 2
-  with one is refused; `portable = true` or `pre_rotation_count != 1` at an
-  unset or explicit level 2 is refused naming both fixes, never a fallback,
-  in `parse_setup_inputs` and in `validate_inputs` for code-built inputs. Setup
-  warns, never refuses, that peers and the mediator need vta-sdk 0.112.0
-  (#3328) for the proof sets): setup mints the own identity through the key-role creation
+- **A level-2 did:webvh VTA** (`create_webvh` with `key_assurance_level = 2`
+  or the wizard's Level 2: an explicit choice. Level 1 is the default for a
+  new VTA again since 2026-12-17, by the user's decision reversing the
+  level-2 default of 2026-12-16, until peers ship vta-sdk 0.112.0 or later
+  and the VTC runs against a level-2 VTA (services slices 3–4) — so an unset
+  level is 1 and takes `portable`, `pre_rotation_count` and the advanced
+  modes. An explicit 2 beside an advanced mode, `portable = true` or
+  `pre_rotation_count != 1` is refused naming both fixes, never a fallback,
+  in `parse_setup_inputs` and in `validate_inputs` for code-built inputs.
+  Setup warns, never refuses, that peers and the mediator need vta-sdk
+  0.112.0 (#3328) for the proof sets, that provisioning needs a super-admin
+  and that the VTC does not support a level-2 VTA yet; existing level-2 VTAs
+  and their raise marker are untouched by the default): setup mints the own identity through the key-role creation
   path (`did_webvh::key_roles::create_own_identity`, the `vta-key-roles`
   layout, ML-KEM-1024 in `messaging` when DIDComm is on, pre-rotation on),
   marks it raised before the commit, and skips the network path's step-up on
@@ -134,9 +137,10 @@ When adding a flow, add it here and a line to the root index.
   messaging handler reach the minter, never add a constructor, and never make
   one public. Boot loads it by role like a raised VTA (and refuses an
   unreadable document).
-- **A level-2 TEE VTA** (`[tee.kms] vta_did_template`, `key_assurance_level`
-  2 by default, 1 opts out, anything else refuses the boot; baked only, never
-  in the fleet tenant overlay — a parent must not lower it):
+- **A level-2 TEE VTA** (`[tee.kms] vta_did_template` with
+  `key_assurance_level = 2`, opt-in; 1 is the default again since
+  2026-12-17, anything else refuses the boot; baked only, never in the fleet
+  tenant overlay — a parent must not change it):
   `vta_tee::did_autogen` keeps the store-wins, baked-DID and both-configured
   checks and mints level 1 only; at level 2 it returns and
   `tee_webvh::maybe_generate_key_role_vta_did` (after `tee_webs`) mints
@@ -621,8 +625,13 @@ When adding a flow, add it here and a line to the root index.
   an `attestation` role, the `VtaAuthorizationCredential` is signed through
   `vta/dids/attest` as the caller, who must hold `sign-attestation` for the
   VTA's own identity (a super-admin, in practice); refused before minting,
-  with `pnm acl update <did> --capabilities-all` in the error. Level 1 is
-  unchanged.
+  with the super-admin grant for a setup DID (`pnm acl delete <did>` then
+  `pnm acl create --did <did> --role admin --expires 1h --handoff`, no
+  `--contexts`) and `pnm acl update <did> --capabilities-all` in the error.
+  The SDK's provision runners recognise that refusal and print the same fix
+  (`vta_sdk::provision_client::grant`), and `vtc setup` reads the VTA's
+  document first and prints the super-admin grant for a key-role VTA. Level 1
+  is unchanged.
 - **Agents sign nothing as the person**: a template of kind `ai-agent` (`ai-agent`,
   `ai-agent-peer`) gets its administrator entry written with the admin role less
   every `PERSONA_SIGNING_CAPABILITIES` member (`AdminGrant::WithoutPersonaSigning`,
