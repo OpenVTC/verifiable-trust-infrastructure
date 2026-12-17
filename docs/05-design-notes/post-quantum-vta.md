@@ -1045,10 +1045,16 @@ interleaved because D4 pulls them forward.
    with `keys/import/0.3` served without `privateKeyJwe`
    (trustoverip/dtgwg-trust-tasks-tf#1518; #3184). Still to come: removing the
    JWE opener once `keys/import` 0.1 and 0.2 are unpinned (deprecated,
-   the SDK on 0.3: #3186). `external/credentials/issue/0.4` seals v2 to an
-   `XWingKeyAgreementKey2026` key-agreement method a DID template may publish,
-   derived from the DID's X25519 key-agreement secret and re-derived on
-   rotation (trustoverip/dtgwg-trust-tasks-tf#1519; #3187, #3189).
+   the SDK on 0.3: #3186). `external/credentials/issue/0.4` sealed v2 to an
+   `XWingKeyAgreementKey2026` key-agreement method derived from the DID's
+   X25519 key-agreement secret (trustoverip/dtgwg-trust-tasks-tf#1519; #3187,
+   #3189). That key was no stronger than X25519, whose public key the same
+   document publishes, so it is withdrawn: `vta/webvh/dids/update/1.4` refuses
+   a derived X-Wing method (`derivedXWingKey`) and removes one on rotation or
+   with `xwingKeyAgreement: false`, no DID this VTA manages publishes a sealing
+   key, and `external/credentials/issue/0.5` seals v3 (ML-KEM-1024) to the
+   fresh `sealingKey` its request carries (#3333, #3351; the VTC storage
+   credentials, #3361).
    *Built:* the SDK suite, request key binding and downgrade refusal (#3090);
    `pnm`/`cnm`/`vta bootstrap request` ask for v2, producers seal what the
    request names, `--classical` for the TEE mnemonic export (#3092).
