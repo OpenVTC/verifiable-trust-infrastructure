@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/community/approvals/decide/0.1",
+  "title": "Payments — Community — Decide a waiting payment — payload",
+  "description": "The request payload of payments/community/approvals/decide. The outer document members are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "cardId",
+    "reference",
+    "decision"
+  ],
+  "properties": {
+    "cardId": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The card."
+    },
+    "reference": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/PaymentReference",
+      "description": "The payment, by the Community's reference (`payment.reference` in `payments/community/transactions/list`)."
+    },
+    "decision": {
+      "type": "string",
+      "enum": [
+        "approve",
+        "decline"
+      ]
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Community — Decide a waiting payment — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "payment"
+      ],
+      "properties": {
+        "payment": {
+          "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/CommunityPayment"
+        }
+      }
+    }
+  }
+}

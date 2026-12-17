@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/community/cards/limits/0.1",
+  "title": "Payments — Community — Set card limits — payload",
+  "description": "The request payload of payments/community/cards/limits. The outer document members are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "cardId",
+    "policy"
+  ],
+  "properties": {
+    "cardId": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The card."
+    },
+    "policy": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/Policy",
+      "description": "The card's new limits, replacing the old ones whole."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Community — Set card limits — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "card"
+      ],
+      "properties": {
+        "card": {
+          "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/CommunityCard"
+        }
+      }
+    }
+  }
+}

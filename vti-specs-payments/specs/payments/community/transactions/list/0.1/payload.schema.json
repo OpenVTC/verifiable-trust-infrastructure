@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/community/transactions/list/0.1",
+  "title": "Payments — Community — List card payments — payload",
+  "description": "The request payload of payments/community/transactions/list. The outer document members are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "cardId"
+  ],
+  "properties": {
+    "cardId": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The card."
+    },
+    "groupId": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/GroupId",
+      "description": "Only this group's payments. OPTIONAL."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 200,
+      "description": "OPTIONAL; 50 where absent."
+    },
+    "cursor": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "description": "From an earlier answer's `nextCursor`. OPTIONAL."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Community — List card payments — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "payments"
+      ],
+      "properties": {
+        "payments": {
+          "type": "array",
+          "maxItems": 200,
+          "items": {
+            "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/CommunityPayment"
+          }
+        },
+        "nextCursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/community/cards/freeze/0.1",
+  "title": "Payments — Community — Freeze a card — payload",
+  "description": "The request payload of payments/community/cards/freeze. The outer document members are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "cardId"
+  ],
+  "properties": {
+    "cardId": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The card."
+    },
+    "reason": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200,
+      "description": "Why, for the other governors and the audit record. OPTIONAL."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Community — Freeze a card — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "card",
+        "credentialsRevoked"
+      ],
+      "properties": {
+        "card": {
+          "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/CommunityCard"
+        },
+        "credentialsRevoked": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100000
+        }
+      }
+    }
+  }
+}

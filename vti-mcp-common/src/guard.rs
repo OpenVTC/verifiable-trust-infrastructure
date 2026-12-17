@@ -517,6 +517,22 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     // An instrument and its mandates are gone; a mandate is withdrawn for good.
     ("payments/instruments/delete", Risk::Destructive),
     ("payments/mandates/revoke", Risk::Destructive),
+    // `payments/community/*`: what a VTC serves for its community cards.
+    // Reads; a member's payment, as `payments/pay`; a governor's changes; and
+    // the two that end something for good.
+    ("payments/community/cards/list", Risk::ReadOnly),
+    ("payments/community/transactions/list", Risk::ReadOnly),
+    ("payments/community/mine", Risk::ReadOnly),
+    ("payments/community/status", Risk::ReadOnly),
+    ("payments/community/pay", Risk::Mutating),
+    ("payments/community/cards/enrol", Risk::Mutating),
+    ("payments/community/cards/limits", Risk::Mutating),
+    ("payments/community/cards/freeze", Risk::Mutating),
+    ("payments/community/cards/unfreeze", Risk::Mutating),
+    ("payments/community/groups/open", Risk::Mutating),
+    ("payments/community/groups/close", Risk::Mutating),
+    ("payments/community/approvals/decide", Risk::Mutating),
+    ("payments/community/cards/delete", Risk::Destructive),
     // A client's own grant, read.
     ("hcp/grants/read-own", Risk::ReadOnly),
     // A client gives up its grant for good (HCP 5.2.7).

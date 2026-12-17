@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/community/pay/0.1",
+  "title": "Payments — Community — Pay with a community card — payload",
+  "description": "The request payload of payments/community/pay. The outer document members are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "cardId",
+    "groupId",
+    "reference",
+    "target"
+  ],
+  "properties": {
+    "cardId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The card."
+    },
+    "groupId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/GroupId",
+      "description": "The member's group to pay under."
+    },
+    "reference": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/PaymentReference",
+      "description": "The member's own reference. Sending it again asks about the same payment."
+    },
+    "target": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 2048,
+      "pattern": "^(https://|did:)",
+      "description": "What is bought, as in `payments/pay`."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Community — Pay with a community card — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "payment",
+        "next"
+      ],
+      "properties": {
+        "payment": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Payment",
+          "description": "The payment as the Wallet holds it, with `reference` the member's own and `agent` the member."
+        },
+        "next": {
+          "type": "string",
+          "enum": [
+            "paid",
+            "ended",
+            "awaitingApproval",
+            "ownerAction",
+            "tryLater"
+          ],
+          "description": "As `payments/pay` answers it. `awaitingApproval`: the card's governors are asked."
+        },
+        "wait": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "With `tryLater`: why, as the Wallet answered."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/community/cards/enrol/0.1",
+  "title": "Payments — Community — Enrol — payload",
+  "description": "The request payload of payments/community/cards/enrol. The outer document members are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "label",
+    "railId",
+    "policy"
+  ],
+  "properties": {
+    "label": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "The community's name for the card."
+    },
+    "railId": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/RailId",
+      "description": "The rail to enrol it on, from the Wallet's `payments/providers/status`."
+    },
+    "policy": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/Policy",
+      "description": "The card's limits, over everything paid with it."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Community — Enrol — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "card"
+      ],
+      "properties": {
+        "card": {
+          "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/CommunityCard"
+        },
+        "ownerActionUrl": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 2048,
+          "pattern": "^https://",
+          "description": "Where the cardholder links the card at the provider, when the rail needs it. The provider collects the card details there; the Community and the Wallet never see them."
+        }
+      }
+    }
+  }
+}

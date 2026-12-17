@@ -1,0 +1,10 @@
+[
+  {
+    "note": "Unknown member.",
+    "payload": {
+      "cardId": "ins_7f3k2m",
+      "reason": "A charge nobody recognises.",
+      "unknownMember": true
+    }
+  }
+]

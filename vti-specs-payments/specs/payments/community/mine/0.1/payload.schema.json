@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/community/mine/0.1",
+  "title": "Payments — Community — My cards — payload",
+  "description": "The request payload of payments/community/mine. The outer document members are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {},
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Community — My cards — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "cards"
+      ],
+      "properties": {
+        "cards": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "$ref": "../../../_shared/0.1/common.schema.json#/$defs/MemberCard"
+          }
+        }
+      }
+    }
+  }
+}

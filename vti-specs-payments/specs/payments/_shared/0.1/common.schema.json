@@ -790,6 +790,188 @@
           "description": "Distinct administrators a payment waiting for approval needs. Absent means 1. With fewer administrators than this, every one of them."
         }
       }
+    },
+    "GroupId": {
+      "type": "string",
+      "pattern": "^grp_[A-Za-z0-9_-]{16,64}$",
+      "description": "A community group, as the Community names it (`vtc/groups/*`). Opaque."
+    },
+    "CardGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "groupId",
+        "mandateId",
+        "policy",
+        "sellers",
+        "notAfter",
+        "openedAt"
+      ],
+      "description": "A group a community card is opened to: the group's own open mandate at the Wallet, whose limits count only the group's payments.",
+      "properties": {
+        "groupId": {
+          "$ref": "#/$defs/GroupId"
+        },
+        "mandateId": {
+          "$ref": "#/$defs/MandateId",
+          "description": "The group's open mandate at the Wallet, given to the Community."
+        },
+        "policy": {
+          "$ref": "#/$defs/Policy",
+          "description": "The group's limits. The card's own limits apply as well."
+        },
+        "sellers": {
+          "$ref": "#/$defs/SellerRule"
+        },
+        "notAfter": {
+          "$ref": "#/$defs/Instant",
+          "description": "When the group's mandate ends."
+        },
+        "openedAt": {
+          "$ref": "#/$defs/Instant"
+        }
+      }
+    },
+    "CommunityCard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cardId",
+        "label",
+        "status",
+        "policy",
+        "groups"
+      ],
+      "description": "A community card as its governors see it. The card is held at the Community's Wallet with the Community as its single owner; it carries no card number, at most a brand and the last four digits.",
+      "properties": {
+        "cardId": {
+          "$ref": "#/$defs/InstrumentId",
+          "description": "The card: the Wallet's identifier for the instrument."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "brand": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-z][a-z0-9_-]*$"
+        },
+        "lastFour": {
+          "type": "string",
+          "pattern": "^[0-9]{4}$"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "active",
+            "suspended",
+            "frozen",
+            "removed"
+          ],
+          "description": "As the Wallet answers it."
+        },
+        "policy": {
+          "$ref": "#/$defs/Policy",
+          "description": "The card's limits, over everything paid with it."
+        },
+        "groups": {
+          "type": "array",
+          "maxItems": 256,
+          "items": {
+            "$ref": "#/$defs/CardGroup"
+          },
+          "description": "The groups the card is open to."
+        },
+        "freeze": {
+          "$ref": "#/$defs/FreezeMark"
+        },
+        "enrolledBy": {
+          "$ref": "#/$defs/Did",
+          "description": "The governor who enrolled it."
+        }
+      }
+    },
+    "MemberCard": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "cardId",
+        "label",
+        "status",
+        "groupId",
+        "notAfter"
+      ],
+      "description": "A community card as a member sees it: open to one of their groups.",
+      "properties": {
+        "cardId": {
+          "$ref": "#/$defs/InstrumentId"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "brand": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-z][a-z0-9_-]*$"
+        },
+        "lastFour": {
+          "type": "string",
+          "pattern": "^[0-9]{4}$"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "pending",
+            "active",
+            "suspended",
+            "frozen",
+            "removed"
+          ]
+        },
+        "groupId": {
+          "$ref": "#/$defs/GroupId",
+          "description": "The member's group the card is open to. A card open to several of their groups is listed once per group."
+        },
+        "notAfter": {
+          "$ref": "#/$defs/Instant",
+          "description": "When the group's use of it ends."
+        }
+      }
+    },
+    "CommunityPayment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "payment",
+        "member",
+        "groupId",
+        "memberReference"
+      ],
+      "description": "A payment made with a community card, as its governors see it: the Wallet's record, and the member and group the Community made it for.",
+      "properties": {
+        "payment": {
+          "$ref": "#/$defs/Payment",
+          "description": "As the Wallet holds it; its `agent` is the Community and its `reference` the Community's."
+        },
+        "member": {
+          "$ref": "#/$defs/Did",
+          "description": "The member who asked for it."
+        },
+        "groupId": {
+          "$ref": "#/$defs/GroupId"
+        },
+        "memberReference": {
+          "$ref": "#/$defs/PaymentReference",
+          "description": "The member's own reference for it."
+        }
+      }
     }
   }
 }

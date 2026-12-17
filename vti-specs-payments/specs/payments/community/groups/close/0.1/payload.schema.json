@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/community/groups/close/0.1",
+  "title": "Payments — Community — Close a card to a group — payload",
+  "description": "The request payload of payments/community/groups/close. The outer document members are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "cardId",
+    "groupId"
+  ],
+  "properties": {
+    "cardId": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The card."
+    },
+    "groupId": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/GroupId"
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Community — Close a card to a group — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "card"
+      ],
+      "properties": {
+        "card": {
+          "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/CommunityCard"
+        }
+      }
+    }
+  }
+}

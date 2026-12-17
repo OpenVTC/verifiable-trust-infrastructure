@@ -1,0 +1,21 @@
+[
+  {
+    "note": "A target that is neither an HTTPS address nor a DID.",
+    "payload": {
+      "cardId": "ins_1",
+      "groupId": "grp_kids0000000000000",
+      "reference": "r",
+      "target": "http://seller.example/x"
+    }
+  },
+  {
+    "note": "Unknown member.",
+    "payload": {
+      "cardId": "ins_7f3k2m",
+      "groupId": "grp_kids0000000000000",
+      "reference": "order-1",
+      "target": "https://seller.example/item",
+      "unknownMember": true
+    }
+  }
+]

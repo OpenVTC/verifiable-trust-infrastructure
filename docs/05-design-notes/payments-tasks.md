@@ -417,7 +417,7 @@ Design: payments.md §10, *Community cards in a VTC* (decided 2026-12-17).
 - [x] **V1 — Per-mandate budgets at the VTA, and `mandateId` on `pay`.** An
   open mandate's limits count only its own payments; `pay` names the mandate
   it draws on.
-- [ ] **V2 — The VTC's draft tasks** (`payments/community/*` in
+- [x] **V2 — The VTC's draft tasks** (`payments/community/*` in
   `vti-specs-payments`): governors' `cards/{enrol,list,limits,freeze,unfreeze,delete}`,
   `groups/{open,close}`, `transactions/list`, `approvals/decide`; members'
   `mine`, `pay`, `status`.

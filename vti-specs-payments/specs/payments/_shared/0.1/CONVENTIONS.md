@@ -39,6 +39,9 @@ official Trust Tasks registry, while the family is specific to agent payments.
 | `payments:cardDataRefused` | A member carried what reads as a card number. The Wallet stores and forwards none, and the request was not acted on. | no |
 | `payments:notApprovable` | The payment is not waiting for approval, or the terms do not match what it is waiting for. | no |
 | `payments:busy` | Another request changed the instrument's ledger at the same moment. Nothing was changed; the same request may be sent again. | yes |
+| `payments:groupNotFound` | No group of the Community has this identifier (community tasks). | no |
+| `payments:walletUnavailable` | The Community's Wallet did not answer. Nothing was recorded; the same request may be sent again (community tasks). | yes |
+| `payments:walletRefused` | The Community's Wallet refused the step; its own code is in `details.code`. Nothing was recorded (community tasks). | no |
 
 ## 3. Capabilities
 

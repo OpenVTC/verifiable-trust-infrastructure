@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/community/groups/open/0.1",
+  "title": "Payments — Community — Open a card to a group — payload",
+  "description": "The request payload of payments/community/groups/open. The outer document members are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "cardId",
+    "groupId",
+    "policy",
+    "sellers",
+    "notAfter"
+  ],
+  "properties": {
+    "cardId": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The card."
+    },
+    "groupId": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/GroupId"
+    },
+    "policy": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/Policy",
+      "description": "The group's limits. They count only the group's payments; the card's limits count everything."
+    },
+    "sellers": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/SellerRule"
+    },
+    "notAfter": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/Instant",
+      "description": "When the group's use of the card ends."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Community — Open a card to a group — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "card"
+      ],
+      "properties": {
+        "card": {
+          "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/CommunityCard"
+        }
+      }
+    }
+  }
+}
