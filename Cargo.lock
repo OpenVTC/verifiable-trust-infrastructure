@@ -2893,7 +2893,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "cnm-cli"
-version = "0.80.1"
+version = "0.81.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-time",
@@ -11947,7 +11947,7 @@ dependencies = [
 
 [[package]]
 name = "vta-audit"
-version = "0.61.1"
+version = "0.62.0"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -11968,7 +11968,7 @@ dependencies = [
 
 [[package]]
 name = "vta-backup"
-version = "0.66.1"
+version = "0.67.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-time",
@@ -12029,7 +12029,7 @@ dependencies = [
 
 [[package]]
 name = "vta-config"
-version = "0.66.1"
+version = "0.67.0"
 dependencies = [
  "affinidi-crypto",
  "ipnetwork",
@@ -12064,7 +12064,7 @@ dependencies = [
 
 [[package]]
 name = "vta-external"
-version = "0.50.1"
+version = "0.51.0"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -12087,7 +12087,7 @@ dependencies = [
 
 [[package]]
 name = "vta-hcp"
-version = "0.17.1"
+version = "0.18.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-secrets-resolver",
@@ -12119,7 +12119,7 @@ dependencies = [
 
 [[package]]
 name = "vta-hcp-client"
-version = "0.8.1"
+version = "0.9.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-time",
@@ -12138,7 +12138,7 @@ dependencies = [
 
 [[package]]
 name = "vta-key-roles"
-version = "0.6.1"
+version = "0.7.0"
 dependencies = [
  "affinidi-time",
  "hex",
@@ -12157,7 +12157,7 @@ dependencies = [
 
 [[package]]
 name = "vta-keys"
-version = "0.67.1"
+version = "0.68.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-crypto",
@@ -12262,7 +12262,7 @@ dependencies = [
 
 [[package]]
 name = "vta-persona"
-version = "0.67.0"
+version = "0.68.0"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -12283,7 +12283,7 @@ dependencies = [
 
 [[package]]
 name = "vta-policy"
-version = "0.62.1"
+version = "0.63.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -12538,7 +12538,7 @@ dependencies = [
 
 [[package]]
 name = "vta-sweepers"
-version = "0.62.1"
+version = "0.63.0"
 dependencies = [
  "affinidi-time",
  "serde_json",
@@ -12554,7 +12554,7 @@ dependencies = [
 
 [[package]]
 name = "vta-tee"
-version = "0.66.1"
+version = "0.67.0"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm 0.11.1",
@@ -12594,7 +12594,7 @@ dependencies = [
 
 [[package]]
 name = "vta-test-support"
-version = "0.25.1"
+version = "0.26.0"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
@@ -12624,7 +12624,7 @@ dependencies = [
 
 [[package]]
 name = "vta-vault"
-version = "0.65.1"
+version = "0.66.0"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -12658,7 +12658,7 @@ dependencies = [
 
 [[package]]
 name = "vta-webvh"
-version = "0.63.1"
+version = "0.64.0"
 dependencies = [
  "affinidi-time",
  "serde",
@@ -12672,7 +12672,7 @@ dependencies = [
 
 [[package]]
 name = "vtc-audit"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "affinidi-time",
  "hex",
@@ -12686,7 +12686,7 @@ dependencies = [
 
 [[package]]
 name = "vtc-client"
-version = "0.68.1"
+version = "0.69.0"
 dependencies = [
  "affinidi-time",
  "base64 0.23.1",
@@ -12855,7 +12855,7 @@ dependencies = [
 
 [[package]]
 name = "vti-common"
-version = "0.89.1"
+version = "0.90.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-did-resolver-cache-sdk",
@@ -12972,7 +12972,7 @@ dependencies = [
 
 [[package]]
 name = "vti-oob-server"
-version = "0.32.0"
+version = "0.33.0"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -12998,7 +12998,7 @@ dependencies = [
 
 [[package]]
 name = "vti-passkey"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -13023,7 +13023,7 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms"
-version = "0.60.0"
+version = "0.61.0"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -13056,7 +13056,7 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms-dtg"
-version = "0.62.1"
+version = "0.63.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-secrets-resolver",
@@ -13078,7 +13078,7 @@ dependencies = [
 
 [[package]]
 name = "vti-rooms-host"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -13117,7 +13117,7 @@ dependencies = [
 
 [[package]]
 name = "vti-secrets"
-version = "0.62.1"
+version = "0.63.0"
 dependencies = [
  "aes-gcm 0.11.1",
  "argon2 0.6.0",
@@ -13213,7 +13213,7 @@ dependencies = [
 
 [[package]]
 name = "vti-trust-task-server"
-version = "0.35.1"
+version = "0.36.0"
 dependencies = [
  "affinidi-time",
  "async-trait",
@@ -13239,7 +13239,7 @@ dependencies = [
 
 [[package]]
 name = "vti-vetting-pcs"
-version = "0.47.1"
+version = "0.48.0"
 dependencies = [
  "affinidi-time",
  "ark-serialize",
@@ -13260,7 +13260,7 @@ dependencies = [
 
 [[package]]
 name = "vti-voting"
-version = "0.43.0"
+version = "0.44.0"
 dependencies = [
  "affinidi-time",
  "ark-serialize",
@@ -13318,7 +13318,7 @@ dependencies = [
 
 [[package]]
 name = "vti-vtn"
-version = "0.34.1"
+version = "0.35.0"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-resolver-cache-sdk",
