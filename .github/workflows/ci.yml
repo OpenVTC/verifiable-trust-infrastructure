@@ -1266,13 +1266,16 @@ jobs:
         run: cargo clippy -p vta-service --features hcp --all-targets -- -D warnings
 
   features-vta-service-tests:
-    # The two vta-service steps that RUN tests under a non-default feature set.
-    # ~10.5 min (setup wizard 5.8, TEE Mode B carve-out 4.6).
+    # The vta-service steps that RUN tests under a non-default feature set.
+    # Each step builds the crate under its own feature set, so the job runs
+    # 42 to 44 min warm on main (December 2026; the setup wizard alone took 35
+    # on a PR). At 45 the limit cancelled green runs (#3370, #3374), so it
+    # sits at 75, as `Feature combos (vta-sdk, vta-tee)` does for the same reason.
     name: Feature combos (vta-service tests)
     needs: [clippy, affects]
     if: ${{ !cancelled() && !failure() && needs.affects.outputs.features_vta_service_tests != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
