@@ -496,7 +496,9 @@ Others:
 - **[OIDC provider (proposal)](05-design-notes/oidc-provider.md)** —
   a proposed optional sidecar that lets an existing web app offer wallet
   sign-in (`auth/oob`) by configuration alone, as an ordinary OpenID Connect
-  provider; with its step-by-step [plan](05-design-notes/oidc-provider-plan.md).
+  provider, signing its ID tokens through `vta-signing` once RS256 is added
+  there as a prerequisite step; with its step-by-step
+  [plan](05-design-notes/oidc-provider-plan.md).
 
 ### Part VI — Host services
 

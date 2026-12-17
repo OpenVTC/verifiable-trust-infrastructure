@@ -1,7 +1,7 @@
 # Plan: the optional OIDC provider
 
-Status: **proposal for review, not a plan.** Becomes "plan, step 0 of 4" if [`oidc-provider.md`](oidc-provider.md) is
-accepted.
+Status: **proposal for review, not a plan.** Becomes "plan, no step done (steps 0-4)" if
+[`oidc-provider.md`](oidc-provider.md) is accepted.
 Companion to: [`oidc-provider.md`](oidc-provider.md) (design and decisions).
 Owner: Brendan A. Miller (proposer); implementer named when accepted.
 Last updated: 2026-12-17.
@@ -19,6 +19,9 @@ wins and this plan is the bug.
 - **Branches and PRs.** One PR per task marked "PR", into `main`, branches `feat/oidc-provider-<task>` from
   `origin/main`, conventional titles (`feat(vti-oidc-provider): …`), every commit signed and signed off, no `version =`
   edits, requirement ids in commit bodies and in test names where a test holds one.
+- **Step 0 comes first and is separate.** It adds RS256 to `vta-signing` (note §3.8, G2) as its own PR, before any
+  provider code. It is written so the maintainers can take it themselves or hand it to us; either way it is reviewed
+  as a change to the signing core, not as part of the provider.
 - **The core stands alone.** Nothing in this plan depends on, or mentions in code, any follow-up named in the note §1.
 
 ### 0.1 Commands every step uses
@@ -33,7 +36,7 @@ cargo deny check
 node --test vti-oidc-provider/web/   # the sign-in page's own tests (Node's built-in runner; no npm install)
 ```
 
-Before a PR that touches a shared crate (none is planned), run the workspace set in the root `CLAUDE.md` instead; a
+Before a PR that touches a shared crate (step 0 only), run the workspace set in the root `CLAUDE.md` instead; a
 per-crate run compiles a fraction of the tests.
 
 ### 0.2 Definition of done (every task)
@@ -53,7 +56,8 @@ per-crate run compiles a fraction of the tests.
 Stop, write down what was found, and ask the maintainer before continuing when:
 - **any new dependency is needed** (a crate, a feature on an existing one, a dev-dependency, or any JavaScript package):
   no dependency outside §2.3 without the maintainer's approval, even one already elsewhere in the workspace;
-- a change to any crate other than `vti-oidc-provider` seems needed (including `vti-oob-server`, `vti-common`);
+- a change to any crate other than `vti-oidc-provider` seems needed (including `vti-oob-server`, `vti-common`), beyond
+  step 0's change to `vta-signing`;
 - a Trust Task type is missing from the generated crates, or a new version would need pinning;
 - `cargo deny` fails (do not add a `wrappers` or `skip` entry);
 - an `OobHost` contract (doc comment) cannot be met as written;
@@ -68,7 +72,7 @@ vti-oidc-provider/
   Cargo.toml            publish = false, with the comment why (as vti-witness/Cargo.toml)
   CLAUDE.md             what it is; what it never does (holds VTA keys, links by email, verifies a JWT it did not sign)
   README.md             operator guide: config, DID, allow list, app setup, key rotation, backup
-  src/main.rs           clap: `serve --config`, `check --config`, `keys generate --alg rs256|es256 --out`,
+  src/main.rs           clap: `serve --config`, `check --config`, `keys generate --out` (RSA 2048, for RS256),
                         `clients new-secret`
   src/lib.rs            library target, so every core is testable without sockets
   src/config.rs         ProviderConfig (§1.2), load + validate
@@ -76,8 +80,7 @@ vti-oidc-provider/
   src/store.rs          keyspace names (§1.3), opened through vti-common Store
   src/oob_host.rs       ProviderOobHost: impl OobHost
   src/subject.rs        pairwise sub, synthetic email
-  src/jose.rs           JWS compact signing (RS256, ES256) and JWK export on aws-lc-rs
-  src/signer.rs         TokenSigner, key loading, JWKS
+  src/signer.rs         TokenSigner over vta_signing::RsaSigningKey (step 0), key loading, JWKS
   src/qr.rs             QR encoder (byte mode, level M, versions 1-11) and SVG output
   src/cookie.rs         Set-Cookie / Cookie for the __Host- authorization cookie
   src/op/{mod,discovery,authorize,token,userinfo,clients,errors,link}.rs
@@ -125,7 +128,7 @@ token_endpoint_auth_method = "client_secret_basic"   # or client_secret_post, or
 redirect_uris = ["https://app.example.org/oidc/callback"]
 require_pkce = false                            # always true for public clients
 sector_identifier = "app.example.org"           # default: host of the first redirect URI
-id_token_signed_response_alg = "RS256"          # or ES256 if an ES256 key is configured
+id_token_signed_response_alg = "RS256"          # the only algorithm in the core (note §3.8)
 refresh_tokens = false
 groups = false                                  # send the allow list's static groups
 email = "none"                                  # or "synthetic"
@@ -133,7 +136,7 @@ synthetic_email_domain = "users.signin.example.org"
 ```
 
 `check --config` validates every rule: https URLs without a port, redirect URIs absolute without fragments, secret files
-readable and mode 0600 or stricter, exactly one active key per algorithm and an RS256 key always present, a
+readable and mode 0600 or stricter, exactly one active RS256 key, a
 `client_secret_sha256` for each confidential client, the synthetic domain set when `email = "synthetic"`, and the allow
 file (each DID once across `did` and `previous_dids`). Unknown keys are refused (`deny_unknown_fields`). Secrets are
 zeroized on drop.
@@ -177,7 +180,8 @@ crate is borderline. The same rule applies to JavaScript: the sign-in page uses 
 
 `vti-oob-server` (`OobHost`, the handlers, `trigger_link`), `vti-trust-task-server` (the receive pipeline, proof
 verification), `vti-common` (`Store`, `AppError`, feature `rate-limit` for per-IP limits and trusted-proxy attribution,
-`store::test_fixture`), `vti-specs-core` (the `auth/oob` types), `vta-sdk` (`trust_task_sign`, `trust_task_proof`).
+`store::test_fixture`), `vti-specs-core` (the `auth/oob` types), `vta-sdk` (`trust_task_sign`, `trust_task_proof`),
+`vta-signing` with feature `rs256` (step 0: `RsaSigningKey`, `sign_jws`, the public JWK).
 
 ### 2.3 Third-party direct dependencies
 
@@ -193,7 +197,7 @@ reverse-dependency count.
 | `toml` | 1 (ws) | configuration | toml-rs | pass | 1.31B downloads, 24,424 dependents; no advisories. Most commits by one maintainer under the organisation |
 | `clap` | 4 (ws) | command line | clap-rs, rust-cli | pass | 1.48B downloads, 54,299 dependents, 620 contributors; no advisories |
 | `tracing`, `tracing-subscriber` | 0.1, 0.3 (ws) | logs | tokio-rs | pass | 1.21B / 854M downloads; one low advisory (ANSI log injection) fixed in 0.3.20 |
-| `aws-lc-rs` | 1.19 (ws) | RSA / P-256 signing, HMAC-SHA256, SHA-256, random, constant-time compare | AWS | pass | 383M downloads, 866 dependents, AWS team; 2026 advisories are in X.509, PKCS7 and block-cipher paths the provider does not use, all fixed on publication; workspace lock is patched |
+| `aws-lc-rs` | 1.19 (ws) | RSA key generation (`rsa::KeyPair::generate`, PKCS#8 export), HMAC-SHA256, SHA-256, random, constant-time compare; ID tokens are signed through `vta-signing`, which uses it under `rs256` | AWS | pass | 383M downloads, 866 dependents, AWS team; 2026 advisories are in X.509, PKCS7 and block-cipher paths the provider does not use, all fixed on publication; workspace lock is patched |
 | `url` | 2 (ws) | URL parsing and origin checks | servo | pass | 1.22B downloads, 20,029 dependents; one 2026 advisory (stack overflow in `origin()` on nested `blob:`) fixed the same day in 2.5.9; workspace lock is 2.5.9 |
 | `zeroize` | 1 (ws) | wiping secrets | RustCrypto | pass | 1.04B downloads, 7,118 dependents; no advisories |
 | `base64` | 0.23 (ws) | base64url and Basic authentication | two owners | pass | 2.28B downloads, 24,172 dependents, 62 contributors; last advisory 2017. Already in the build through `vti-oob-server` |
@@ -210,7 +214,7 @@ publisher); the provider does not name them. If it must, that is a stop-and-ask.
 
 | Instead of | Why not | We write | Size |
 |---|---|---|---|
-| `jsonwebtoken` | one owner, personal repository; three advisories in 2026, two on the verification side. The provider only signs | `src/jose.rs`: JWS compact signing (RS256, ES256) and JWK export over `aws-lc-rs`; tests against RFC 7515 / 7520 vectors and verification with `aws-lc-rs` | ~200 lines + tests |
+| `jsonwebtoken` | one owner, personal repository; three advisories in 2026, two on the verification side. The provider only signs | nothing in the provider: `vta_signing::sign_jws` over `RsaSigningKey` (step 0; RFC 7515 / 7520 vectors there). A JWS module of the provider's own is rejected (note §7) | step 0: ~250 lines + ~250 lines of tests in `vta-signing`; provider `signer.rs` ~80 lines |
 | `qrcode` | one maintainer (fails (a)), though widely used and already in the workspace | `src/qr.rs`: byte mode, level M, versions 1-11 (a trigger link is at most 251 bytes), Reed-Solomon, masks, SVG; golden-matrix tests and a scan in the lab | ~450 lines + tests |
 | `argon2` | not needed: client secrets are provider-generated 256-bit values | SHA-256 digest + constant-time compare (`aws-lc-rs`) | ~40 lines |
 | `hmac`, `sha2`, `subtle`, `rand` | `aws-lc-rs` already provides each | nothing | |
@@ -245,16 +249,11 @@ pub struct AllowList { /* path, last mtime, parsed entries behind a lock */ }
 pub fn pairwise_sub(secret: &SubjectSecret, sector: &str, subject_key: &str) -> String;   // 43 chars
 pub fn synthetic_email(sub: &str, domain: &str) -> String;                                // u-<32 hex>@domain
 
-// jose.rs
-pub enum Alg { Rs256, Es256 }
-pub fn sign_compact(key: &SigningKey, kid: &str, claims: &serde_json::Value) -> Result<String, JoseError>;
-pub fn public_jwk(key: &SigningKey, kid: &str) -> serde_json::Value;   // public members only, use = "sig"
-
-// signer.rs
+// signer.rs — signs through vta-signing (step 0); no JWS code of its own
 #[async_trait::async_trait]
 pub trait TokenSigner: Send + Sync {
     fn kid(&self) -> &str;
-    fn alg(&self) -> Alg;
+    fn alg(&self) -> vta_signing::Algorithm;   // Rs256
     async fn sign(&self, claims: &serde_json::Value) -> Result<String, AppError>;
     fn public_jwk(&self) -> serde_json::Value;
 }
@@ -266,8 +265,9 @@ pub trait TokenSigner: Send + Sync {
 
 ```mermaid
 flowchart LR
+    S0["0 RS256 in vta-signing"] --> S1c
     S1a["1a crate, config, admission, store"] --> S1b["1b auth/oob host, page, QR"]
-    S1a --> S1c["1c jose, signer, subject"]
+    S1a --> S1c["1c signer, subject"]
     S1b --> S1d["1d OIDC endpoints"]
     S1c --> S1d
     S1d --> S1e["1e lab run"]
@@ -275,7 +275,112 @@ flowchart LR
     S2 --> S3["3 conformance"]
     S3 --> S4["4 operations"]
 ```
-*Tasks 1b and 1c can run in parallel after 1a.*
+*Step 0 and tasks 1a, 1b can run in parallel; 1c needs step 0 merged (or its branch, by a path dependency, for
+local work only). Tasks 1b and 1c can run in parallel after 1a.*
+
+### Step 0: RS256 in `vta-signing` (prerequisite, PR)
+
+**Goal.** `vta-signing` signs RS256 (RSASSA-PKCS1-v1_5 with SHA-256, RFC 7518 §3.3) through its existing JWS phases, so
+the provider builds no signing input of its own (note §3.8). Library only. Size: small. **Who:** the maintainers' call
+(note G2); written so either they or we can take it as it stands. Baseline read: `vta-signing` 0.4.0 at `2ea752cb3`
+(`src/key.rs`, `src/jws.rs`, `src/error.rs`, `src/refusal.rs`, `CLAUDE.md`, `README.md`).
+
+**What does not change.** No `keys/sign-jws` (or any Trust Task) change, no pinned version, no VTA key type, no custody
+or `key_custody` path: the VTA neither mints nor holds an RSA key. `vta-sdk`'s `KeyType` and `SignAlgorithm` gain
+nothing, so `SignAlgorithm::for_key_type` still maps no VTA key to RS256. No `FormatRefusal` variant (that enum is
+exhaustive on purpose, and a new variant would be breaking). No change to the default build.
+
+**Interface** (in the crate's existing shapes; names are proposals the implementer may adjust in review):
+
+```rust
+// Cargo.toml: [features] rs256 = ["dep:aws-lc-rs"]; aws-lc-rs = { workspace = true, optional = true }
+// Off by default: the crate compiles no C today and its README promises it builds in seconds.
+
+#[non_exhaustive] pub enum Algorithm {      // src/key.rs, already non_exhaustive
+    /* EdDsa, Es256, MlDsa44, MlDsa65, MlDsa87, */
+    #[cfg(feature = "rs256")] Rs256,          // jose_name() "RS256"; from_jose_name("RS256")
+}
+
+#[non_exhaustive] pub enum PublicKey {      // src/key.rs, already non_exhaustive
+    /* Ed25519, P256, MlDsa44, MlDsa65, MlDsa87, */
+    #[cfg(feature = "rs256")] Rsa(Box<[u8]>), // PKCS#1 RSAPublicKey DER, modulus >= 2048 bits
+}
+impl PublicKey {
+    #[cfg(feature = "rs256")]
+    pub fn rsa_from_pkcs1_der(der: &[u8]) -> Result<Self, KeyParseError>;  // refuses < 2048 bits
+    /// The public JWK with `kty` and `alg` (RSA: `n`, `e`). Required for `Rsa`; recommended for every
+    /// variant (OKP, EC, AKP) so it is not an RSA special case. No `kid`, no `use`: those are the caller's.
+    pub fn to_public_jwk(&self) -> serde_json::Map<String, serde_json::Value>;
+}
+// verify(): RSASSA-PKCS1-v1_5 SHA-256 over aws-lc-rs (RSA_PKCS1_2048_8192_SHA256), so verify_jws works for RS256.
+// to_multibase()/to_did_key() stay total: the did:key `rsa-pub` multicodec (0x1205), never published by anything here.
+// from_did_key() keeps refusing RSA (UnsupportedCodec): no VTI party names an RSA key by DID.
+
+#[cfg(feature = "rs256")]
+pub struct RsaSigningKey { /* aws_lc_rs::rsa::KeyPair */ }   // src/rsa.rs
+#[cfg(feature = "rs256")]
+impl RsaSigningKey {
+    /// PKCS#8 DER; refused (SecretError::Invalid) below 2048 bits, whatever aws-lc-rs would accept.
+    pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, SecretError>;
+    pub fn modulus_bits(&self) -> usize;
+}
+impl Signer for RsaSigningKey {           // algorithm() = Rs256; public_key() = PublicKey::Rsa;
+    /* sign(): RSASSA-PKCS1-v1_5 SHA-256, 256 bytes for 2048; an aws-lc-rs error is SignError, never a panic */
+}
+impl fmt::Debug for RsaSigningKey { /* algorithm and modulus bits only */ }
+```
+
+A separate type, not a new arm of `SigningSecret`, because `SigningSecret::sign_message` is documented as unable to fail
+and an `aws-lc-rs` RSA signature returns a `Result`; `Signer` is the crate's seam for a key held another way. Key
+generation stays out of the crate (it makes no keys today; the VTA derives them): the provider generates with
+`aws_lc_rs::rsa::KeyPair::generate(KeySize::Rsa2048)` and exports PKCS#8 (`AsDer<Pkcs8V1Der>`), both in `aws-lc-rs`
+1.19.0 (read in its source). `prepare_jws`, `finish_jws`, `sign_jws`, `check_jws_header` and `verify_jws` are
+unchanged: they are algorithm-neutral.
+
+**Files.** `vta-signing/Cargo.toml` (feature, optional dependency), `src/key.rs` (variants and their arms, including
+the in-crate exhaustive match in `src/ml_dsa.rs`), `src/rsa.rs` (new), `src/lib.rs` (re-export under the feature),
+`README.md` (RS256 under *Keys*, the feature, and that only a service's own foreign-protocol key uses it), and the root
+`CLAUDE.md` crate-table row for `vta-signing` (add "RS256 behind `rs256`"). `src/di.rs` and `src/http_sig.rs` need no
+change: their `_ => None` arms already refuse an algorithm with no suite.
+
+**Tests** (in `src/rsa.rs` and `src/jws.rs`, under `#[cfg(feature = "rs256")]`):
+- `rfc7515_a2_rs256_is_reproduced_byte_for_byte`: the A.2 key (built from its JWK members with
+  `aws_lc_rs::rsa::KeyPair::from_components`, exported to PKCS#8), an empty header and `JwsPayload::Base64Url` of A.2's
+  payload segment. A.2's header `{"alg":"RS256"}` is already RFC 8785 form, so the signing input is A.2's, and
+  PKCS#1 v1.5 is deterministic, so the token is A.2's.
+- `rfc7520_4_1_rs256_is_reproduced_byte_for_byte`: RFC 7520 §4.1, header `{"kid": …}`.
+- `phases_and_sign_jws_give_the_same_rs256_token` (the crate rule for every format).
+- `an_rsa_key_under_2048_bits_is_refused` (a 1024-bit PKCS#8 fixture).
+- `every_forbidden_header_member_is_refused_for_an_rs256_signer` (`FORBIDDEN_HEADER_MEMBERS`: `alg`, `crit`, `b64`,
+  `jwk`, `jku`, `x5u`).
+- `an_rs256_jws_verifies_and_a_header_naming_another_alg_is_refused` (`VerifyError::Algorithm`).
+- `the_rsa_public_jwk_is_kty_n_e_alg_only` (and matches A.2's `n`, `e`).
+- `data_integrity_and_http_signatures_refuse_an_rsa_signer`.
+- `rsa_signing_key_debug_shows_no_secret`.
+
+**Commands.** The root `CLAUDE.md` workspace set (a shared crate), plus: `cargo nextest run -p vta-signing --features
+rs256 --no-fail-fast`; `cargo test -p vta-signing --features rs256 --doc`; `cargo clippy -p vta-signing --features
+rs256 --all-targets -- -D warnings`; `cargo tree -p vta-signing -e normal -i aws-lc-rs` finds nothing (default build
+unchanged); `cargo tree -p vta-signing --features rs256 -i rsa` finds nothing; `cargo deny check`. CI: the
+`Feature combos (all-features)` job already compiles the feature; add `cargo nextest run -p vta-signing --features
+rs256` to one `Feature combos` group so its tests run.
+
+**Semver.** `Algorithm` and `PublicKey` are `#[non_exhaustive]` (`src/key.rs`), as are `SecretError` and
+`KeyParseError` (`src/error.rs`); the root `CLAUDE.md` says a new variant is breaking "unless the type is
+`#[non_exhaustive]`". So this is additive: title `feat(vta-signing): RS256 signing behind the rs256 feature`, no `!`,
+and `version =` is not edited. Only `vta-signing` (0.4.0) changes. Dependents read with `git grep vta_signing`:
+`vta-sdk`, `vta-keys`, `vta-service`, `vtc-service`, `vti-common`. They match on these enums only with wildcard arms
+(the attribute forces it), and each wildcard refuses: `vta-sdk/src/jws.rs` (the AKP reader filters `is_ml_dsa()`, the
+ML-DSA mapper's `other =>`), `vta-sdk/src/provision_integration/credential.rs` (`other =>` refuses a key that "signs no
+attestation artefact"), and inside the crate `http_sig::algorithm_name` and `Cryptosuite::for_algorithm` (`_ => None`).
+So turning the feature on anywhere in a build changes no existing behaviour. The PR body quotes the CI semver report.
+
+**Acceptance.** The tests above pass with the feature; the default build and its test count are unchanged; the RFC
+vectors reproduce exactly.
+
+**Stop and ask** (as §0.3, and): the `aws-lc-rs` API differs from the above; the change seems to need a `FormatRefusal`
+variant, a `vta-sdk` or VTA change, or a default-on feature; the semver report reads major; the maintainers prefer key
+generation in the library, or a different shape.
 
 ### Step 1: end to end, no other service
 
@@ -316,15 +421,18 @@ not on the list, and a DID removed from it, get no token. Size: medium.
 - Acceptance: a full `auth/oob` exchange in-process with a fake wallet signer (as `tests/flow.rs` does) ends in an
   approved authorization request; every refusal above leaves none.
 
-#### Task 1c: JOSE, signer, subject (PR)
-- `jose.rs`, `signer.rs`: `keys generate` writes RS256 (RSA 2048) and ES256 (P-256) PKCS#8 PEM, mode 0600; signing and
-  JWK export per §3; JWKS from the configured public keys only.
+#### Task 1c: signer, subject (PR; needs step 0)
+- `signer.rs`: `keys generate` writes an RSA 2048 PKCS#8 PEM, mode 0600, with `aws-lc-rs`; loading into
+  `vta_signing::RsaSigningKey`; every ID token through `vta_signing::sign_jws(&key, &{"typ": "JWT", "kid": …},
+  JwsPayload::Json(&claims), refuse_x5c)`; JWKS from `PublicKey::to_public_jwk` plus `kid` and `use = "sig"`, from the
+  configured public keys only. No JWS code of its own.
 - `subject.rs`: note §3.6 formula.
-- Tests: `rfc7515_rs256_vector`, `rfc7515_es256_signature_verifies`, `an_rs256_token_verifies_against_the_published_jwk`,
-  `an_es256_token_verifies_against_the_published_jwk`, `the_jwks_has_no_private_members`, `alg_none_is_never_produced`,
+- Tests: `an_rs256_token_verifies_against_the_published_jwk` (with `vta_signing::verify_jws`),
+  `generated_keys_are_2048_bit_pkcs8_mode_0600`, `the_jwks_has_no_private_members`, `alg_none_is_never_produced`,
   `vti_key_005_two_sectors_get_different_subjects`, `one_sector_gets_one_subject`,
   `a_rotated_did_keeps_its_subject_through_previous_dids`, `synthetic_email_is_unique_per_subject`.
-- Acceptance: tests pass; `cargo tree -p vti-oidc-provider -i rsa` finds nothing.
+- Acceptance: tests pass; `cargo tree -p vti-oidc-provider -i rsa` finds nothing; `git grep -n "BASE64URL\|signing input"
+  vti-oidc-provider/src` finds no JWS assembly.
 
 #### Task 1d: OIDC endpoints (PR)
 - `op/*`: discovery (`issuer`, endpoints, `response_types_supported = ["code"]`, `subject_types_supported =
@@ -424,6 +532,7 @@ deliberately. Size: small.
 | No account entered by email | 2b | `tests/` |
 | Pairwise subjects, kept across a recorded DID rotation, no DID leaked | 1c, 2b | unit |
 | OIDC conformance | step 3 | local suite |
+| RS256 reproduces RFC 7515 A.2 and RFC 7520 §4.1; short keys and forbidden header members refused | step 0 | `vta-signing` unit |
 | No `rsa`, no OpenSSL, no dependency outside §2.3 | `cargo deny check`, `cargo tree` | CI, review |
 
 Requested testing requirements: none beyond the acceptance tests above.
@@ -434,10 +543,11 @@ Every PR of this plan opens with the same short motivation, then its own content
 
 - Wallet sign-in (`auth/oob`) reaches only services that implement it. The web apps people already use will not be
   rewritten for it, but almost all of them accept a generic OpenID Connect provider by configuration.
-- This crate is that provider: an optional sidecar, `publish = false`, off unless deployed. It changes no shared crate,
-  no specification and nothing in the VTA, and it keeps an inbound OIDC surface out of the VTA.
+- This crate is that provider: an optional sidecar, `publish = false`, off unless deployed. It changes no
+  specification and nothing in the VTA, and it keeps an inbound OIDC surface out of the VTA. Its one shared-crate need,
+  RS256 in `vta-signing` behind an off-by-default feature, is step 0's own PR.
 - It is closed by default (an allow list of DIDs), never asserts a verified email, gives each app a pairwise subject, and
-  signs RS256 as OIDC requires with its own key.
+  signs RS256 as OIDC requires with its own key, through `vta-signing`.
 - It depends only on workspace crates and a short list of widely used, organisation-maintained crates (§2.3); what does
   not meet that bar is written here and tested.
 - It is tested without any other VTI service, and against the OpenID conformance suite.
@@ -449,7 +559,8 @@ Every PR of this plan opens with the same short motivation, then its own content
 | Item | On whom | Blocks | Meanwhile |
 |---|---|---|---|
 | G1 code location | VTI maintainers | task 1a path | assumed in-tree |
-| G2 own RS256 key | VTI maintainers | task 1c | assumed accepted |
+| G2 RS256 in `vta-signing`, and who writes it | VTI maintainers | step 0, then task 1c | step 0 written for either to take |
+| G5 a recorded exception under "Default to DIDs" | VTI maintainers | nothing in code | proposed wording in the note |
 | G3 `ext` key | VTI maintainers | nothing | request-id map |
 | G4 wallet signs in to a service it has not met | a separate wallet change | use beyond the lab | vault entry by hand (1e step 2) |
 | QR encoder: write or reuse `qrcode` | VTI maintainers | size of 1b | write our own |

@@ -1,7 +1,8 @@
 # An optional OIDC provider: wallet sign-in for existing web apps
 
-Status: **proposal for review, not a plan.** Nothing is built. It asks for no change to the VTA or to any shared crate;
-the questions for the maintainers are in §5.
+Status: **proposal for review, not a plan.** Nothing is built. It asks for no change to the VTA. It asks for one change
+to a shared crate, RS256 signing in `vta-signing` behind an off-by-default feature (§3.8), as a separate prerequisite
+step the maintainers may take themselves (G2). The questions for the maintainers are in §5.
 Companion to: [`oidc-provider-plan.md`](oidc-provider-plan.md) (the steps, and the dependency rule with its evidence).
 Owner: Brendan A. Miller (proposer).
 Last updated: 2026-12-17.
@@ -20,7 +21,8 @@ with no code change:
 
 It is a sidecar: a separate binary (`vti-oidc-provider`, `publish = false`), off unless deployed, never compiled into
 the VTA. The app receives a per-app pairwise subject, never the DID. No verified email is ever asserted. The provider
-holds its own keys (an ID-token signing key, its service identity key, a subject secret) and no VTA key.
+holds its own keys (an ID-token signing key, its service identity key, a subject secret) and no VTA key. It signs ID
+tokens through `vta-signing`, like every other signer in the workspace, which needs RS256 added there first.
 
 **Why.** Wallet sign-in today reaches services that implement `auth/oob` themselves. The apps people already use will
 not be rewritten for it, but nearly all of them speak OIDC. A small, conformant provider is the shortest path from a
@@ -66,7 +68,14 @@ to, through the one interface in §3.4. None is needed for the core to build, ru
 - **The trigger link is built in the library**: `vti_oob_server::trigger_link` (`vti-oob-server/src/util.rs`).
 - **The browser half exists in TypeScript**: `vtc-service/admin-ui/src/members/oob.ts` with WebCrypto Ed25519 and a
   hand-written JCS (`vtc-service/admin-ui/src/lib/jcs.ts`), no crypto package.
-- **The VTA cannot sign RS256.** `vta-signing/src/key.rs`: EdDSA, ES256, ML-DSA-44/65/87.
+- **`vta-signing` cannot sign RS256 yet.** `vta-signing/src/key.rs`: `Algorithm` is EdDSA, ES256, ML-DSA-44/65/87;
+  `Algorithm`, `PublicKey`, `SecretError` and `KeyParseError` are `#[non_exhaustive]`, `FormatRefusal` deliberately is
+  not. Its JWS (`src/jws.rs`) is algorithm-neutral: `prepare_jws` / `finish_jws` / `sign_jws` over any `Signer`, with
+  `alg` written from the key and `FORBIDDEN_HEADER_MEMBERS` (`alg`, `crit`, `b64`, `jwk`, `jku`, `x5u`) refused. Its
+  dependencies are RustCrypto (`ed25519-dalek`, `p256`, `ml-dsa`); it does not depend on `aws-lc-rs`.
+- **The VTA has no RSA key type.** `vta-sdk`'s `KeyType` and `SignAlgorithm` have no RSA member, and
+  `SignAlgorithm::for_key_type` (`vta-sdk/src/protocols/key_management/sign.rs`) maps no key type to RS256, so
+  `keys/sign-jws` cannot reach an RSA key.
 - **Crypto rules.** `deny.toml` bans `rsa` (except through `pgp`) and `openssl` / `openssl-sys`. `aws-lc-rs` is the
   workspace's crypto provider (`Cargo.toml`: `aws-lc-rs = "1.19.0"`).
 - **Shared plumbing the provider reuses**: the per-IP rate limiting and trusted-proxy client attribution of
@@ -88,7 +97,7 @@ to, through the one interface in §3.4. None is needed for the core to build, ru
      |   --- GET /signin/qr/<id>  |   op:        discovery, jwks, authorize,      |
      |                            |              token, userinfo                  |
      +-- 302 to app with code --- |   subject:   pairwise sub                     |
-                                  |   signer:    JWS on aws-lc-rs (RS256, ES256)  |
+                                  |   signer:    vta-signing sign_jws (RS256)     |
   app ---- POST /token ---------> |   store:     vti-common Store (fjall)         |
       ---- GET /userinfo -------> +-----------------------------------------------+
 ```
@@ -264,14 +273,35 @@ The subject secret is backed up; losing it re-identifies every person as new.
 
 | Design | Pro | Con |
 |---|---|---|
-| **Local RS256 key, JWS signing written on `aws-lc-rs` (chosen)** | conformant (RS256 is required by OIDC Discovery 1.0); no runtime dependency; no `rsa` crate; no JWT library | a stolen key forges any user for any client until every app drops its `kid` |
+| **Local RS256 key, signed through `vta-signing` with RS256 added there behind a feature (chosen)** | conformant (RS256 is required by OIDC Discovery 1.0); one JWS implementation in the workspace, as the root `CLAUDE.md` asks; no `rsa` crate; no JWT library; the VTA neither mints nor holds an RSA key | a change to a published shared crate, which its maintainers may prefer to write; a stolen key forges any user for any client until every app drops its `kid` |
+| Local RS256 key, JWS written in the provider on `aws-lc-rs` | no shared-crate change | a second JWS signing input in the workspace, against "Signatures are made by `vta-signing`" |
 | VTA-held ES256 through `keys/sign-jws` | key never leaves the VTA | no RS256, so not conformant; every token waits on the VTA |
-| Cloud KMS RS256 behind the same signer trait (later) | key cannot be copied | cloud dependency; per provider |
+| Cloud KMS RS256 behind the same `Signer` trait (later) | key cannot be copied | cloud dependency; per provider |
 
-- Keys are generated with `aws-lc-rs` (RSA 2048 and, optionally per client, P-256), stored as PKCS#8 PEM, mode 0600.
-  The provider builds the JWS compact form itself (header, payload, RS256 or ES256 signature over them) and publishes
-  JWKS entries with `kid`, `use = "sig"` and public components only (`n`, `e`; `x`, `y`). It never verifies a JWT in
-  production, which is why no JWT library is used (plan §2).
+**The library change (plan step 0).** `vta-signing` gains RS256 (RSASSA-PKCS1-v1_5 with SHA-256, RFC 7518 §3.3) behind
+a cargo feature, `rs256`, off by default, implemented on `aws-lc-rs` (already the workspace's crypto provider, pinned
+`1.19.0`), never on `rsa`. Off by default because the crate's README promises it "builds in seconds and pulls in none of
+the service's dependencies", and today it compiles no C. What the provider needs, in the crate's existing shapes:
+
+- `Algorithm::Rs256` (JOSE name `RS256`) and `PublicKey::Rsa` (the PKCS#1 `RSAPublicKey` DER), both enums already
+  `#[non_exhaustive]`;
+- `RsaSigningKey`, an RSA private key held in memory, loaded from PKCS#8 DER, refusing a modulus under 2048 bits, and
+  implementing `Signer`, so the existing `prepare_jws` / `finish_jws` / `sign_jws` make the ID token with no new JWS
+  code;
+- the public JWK of a key (`kty`, `n`, `e`, `alg`) for the JWKS.
+
+No `keys/sign-jws` change, no VTA key type and no custody change: the VTA neither mints nor holds the provider's RSA key,
+and `SignAlgorithm::for_key_type` still maps no VTA key to RS256. The full interface, tests and semver reading are in
+plan step 0. Who writes it is the maintainers' call (G2).
+
+- **ES256 is not in the core.** OIDC requires RS256 only. `vta-signing` already signs ES256 (`SigningSecret::p256_from_slice`),
+  so a per-client ES256 option later needs no library change.
+- The RSA key (2048 bits) is generated by the provider's `keys generate` with `aws-lc-rs` (`rsa::KeyPair::generate`,
+  exported as PKCS#8), stored as PKCS#8 PEM, mode 0600, and loaded into `RsaSigningKey`. Generating a key is not
+  signing; `vta-signing` makes no keys of its own today (the VTA derives them), so generation stays in the provider.
+- Every ID token is `vta_signing::sign_jws(&key, header, JwsPayload::Json(&claims), refuse_x5c)` with header
+  `{"typ": "JWT", "kid": …}`; `alg` is written from the key. The JWKS publishes `kid`, `use = "sig"` and the public
+  JWK only. The provider never verifies a JWT in production, which is why no JWT library is used (plan §2).
 - **Client secrets** are generated by the provider (`vti-oidc-provider clients new-secret`): 256 random bits shown once;
   configuration holds only their SHA-256, compared in constant time. A random 256-bit secret needs no password hash.
 - Rotation: publish the new `kid`, wait longer than the longest JWKS cache an app is configured with, sign with it, drop
@@ -310,9 +340,27 @@ VTA and delivered by `sealed_transfer`.
   inter-component call of its own.
 - **Wire types**: `auth/oob` types come from the generated `vti-specs-core` crate; nothing is hand-written. OIDC messages
   are foreign and are plain serde types in the provider.
-- **Public keys as DIDs**: every VTI-facing key is a DID; the JWKS is the OIDC exception, a foreign protocol.
-- **Crypto**: `aws-lc-rs` only; no `rsa`, no OpenSSL (`deny.toml`). Signing is not of a VTI artefact, so `vta-signing`
-  (which has no RS256) is not the place for it; the `auth/oob` step signatures go through `vta-sdk` as the VTI rules ask.
+- **Signatures** (`CLAUDE.md`, "Runtime guards to preserve"): "Signatures are made by `vta-signing`. Do not hand-roll
+  Ed25519, P-256 or ML-DSA signing, a JWS signing input […] One implementation is what lets a signing fix reach the
+  VTA and every service that signs with its own keys." The ID token is a JWS, so it is signed by `vta_signing::sign_jws`
+  over an `RsaSigningKey`; the provider builds no signing input. The `auth/oob` step signatures go through `vta-sdk` as
+  the VTI rules ask.
+- **`vta-signing`'s own rules** (`vta-signing/CLAUDE.md`): "Stay a leaf. No dependency on another crate of this
+  workspace, no async, no I/O, no logging, no storage" (`aws-lc-rs` is third-party, and RSA signing does no I/O);
+  "Everything that signs does it through `Signer`" (`RsaSigningKey` implements it); "A moved format keeps its bytes"
+  (the JWS bytes do not change; RFC 7515 A.2 and RFC 7520 §4.1 become golden vectors); "`FormatRefusal` is exhaustive
+  on purpose" (no variant is added); "No secret material in `Debug`".
+- **Public keys as DIDs** (`CLAUDE.md`, "Default to DIDs wherever we handle public keys"): "Every public-key surface in
+  operator- or wire-facing APIs is a `did:key`". Every VTI-facing key of the provider is a DID; the JWKS is the OIDC
+  wire, a foreign protocol, and the RSA key appears nowhere else. The same section says "What the workspace mints stays
+  Ed25519 / X25519, with two exceptions", the first "a **foreign-protocol identity** — an identity whose wire another
+  protocol fixes […] may hold P-256 (or secp256k1) keys", and "In both cases the VTA still mints and custodies the
+  key, from the seed". The provider's RS256 key matches the first exception's reason (OIDC Discovery fixes RS256), but
+  not its letter: it is RSA, it is generated by the provider rather than minted by the VTA from the seed, and it is
+  published in a JWKS rather than in a DID. Whether that needs a recorded exception is G5.
+- **Crypto** (`CLAUDE.md`, "Versioning & publishing"): "crypto deps (`ed25519-dalek`, `hpke`, `jsonwebtoken`,
+  `aes-gcm`, `aws-lc-rs`) pin a minimum patch. Don't reintroduce `rsa`." `vta-signing` takes `aws-lc-rs` from the
+  workspace pin (`1.19.0`); no `rsa`, no OpenSSL (`deny.toml`); `cargo tree -i rsa` stays empty.
 - **Dependencies**: the rule in plan §2, written our own where a crate does not meet it.
 
 ## 4. Constraints (cited)
@@ -326,6 +374,15 @@ VTA and delivered by `sealed_transfer`.
 - VTI-KEY-005 (`spec/04-identity-keys.md`): "A node SHOULD use a distinct identifier for each relationship it holds".
 - VTI-SES-021 (`spec/06-sessions-auth.md`), quoted in §3.7.
 
+- VTI-KEY-010 / -011 (`spec/04-identity-keys.md`): "Ed25519 for signatures and X25519 for key agreement are mandatory
+  to implement"; "A node MAY support further algorithms, and MUST NOT assume a peer supports any algorithm other than
+  those in VTI-KEY-010." RS256 in a library is a further algorithm, used only toward OIDC apps, never assumed of a VTI
+  peer. VTI-KEY-012 (identify the algorithm of every published key) is met by `alg` in the JWKS. VTI-KEY-013 (a set of
+  accepted algorithms for proofs) is unaffected: nothing in VTI accepts an RS256 proof. The specification names no RSA
+  algorithm anywhere (searched `origin/main` for `RS256`, `RSA`, `RSASSA`, `PKCS1`); the one `alg` rule,
+  VTI-LNK link credentials (`spec/07a-links.md`: "`EdDSA` … or `ES256`"), is about credentials, not ID tokens. No
+  divergence entry and no specification change is needed.
+
 **Where each change is specified.** Nothing here changes a specification or a pinned task. The provider consumes
 `auth/oob/*` at the versions `vti-oob-server` serves. The one new name is the `ext` key of §3.2 rule 3 (G3).
 
@@ -338,8 +395,13 @@ workspace, outside `default-members`, like `vti-witness` and `vti-voting-service
 it in the same PR; `deny.toml` and CI apply. Con: a token issuer to maintain in this repository. Alternative: its own
 repository pinned to published crates (falls behind every `auth/oob` change).
 
-**G2. The provider's own RS256 key.** Recommendation: accept it (§3.8). Alternative: RS256 in the VTA, which would bring
-RSA signing into the trust anchor.
+**G2. RS256 in `vta-signing`, and who writes it.** Recommendation: add RS256 to `vta-signing` behind an off-by-default
+`rs256` feature (§3.8, plan step 0), as its own PR before any provider code, and let the maintainers choose whether they
+write it or we do. **Assumption:** the maintainers want to own what goes into the signing core, so step 0 is written to
+be taken as it stands by either. Pro: one JWS implementation, as the signing rule asks; the provider stays a thin user.
+Con: RSA enters a published shared crate, though off by default. Alternatives: the provider writes its own JWS on
+`aws-lc-rs` (no shared-crate change, but a second signing input, against the rule); RS256 in the VTA (RSA keys in the
+trust anchor, not proposed).
 
 **G3. `ext["org.openvtc.provider"]` on `auth/oob/request`.** Recommendation: allow it. If not, the provider uses the
 fallback map of §3.2 rule 3, which costs one keyspace.
@@ -349,10 +411,19 @@ prior relationship with. Whether a wallet adds it to its records on first use, a
 is a separate wallet change, not part of this proposal; until it lands, the lab uses a wallet whose records already hold
 the provider (plan step 1e).
 
+**G5. The RS256 key under "Default to DIDs".** Recommendation: record it, with this line under "What the workspace mints
+stays Ed25519 / X25519", if the maintainers agree it is needed: "An **OIDC provider's ID-token signing key** — RS256,
+which OpenID Connect Discovery requires — may be RSA. The provider generates and holds it, never the VTA; it is
+published only in that provider's JWKS, never in a DID, and signs only ID tokens." Pro: the rule stays exact. Con: one
+more exception to read. Alternative: treat it as a foreign-protocol identity key under the existing exception, which
+fits its reason but not its curve list or its "the VTA still mints and custodies the key".
+
 ## 6. Assumptions (collected)
 
 | Assumption | Where | Fallback |
 |---|---|---|
+| The maintainers want to own `vta-signing` changes, so step 0 is written for them to take or hand back | §3.8, G2 | we write step 0 as its own PR for their review |
+| ES256 is left out of the core (RS256 is the only algorithm OIDC requires) | §3.8 | add it later with `vta-signing`'s existing P-256 key; no library change |
 | A static, small client set per provider | §1 | none needed in the core; dynamic registration is out of scope |
 | A hand-written provider layer, tested against the OpenID conformance suite, is safer than any available provider crate | §7, plan §2 | fix our layer case by case; broker it behind an existing identity provider where an operator wants a certified front |
 | `ext` key on `request` | §3.2 | request-id map |
@@ -365,7 +436,9 @@ the provider (plan step 1e).
   `rsa`, banned by `deny.toml`; `oxide-auth` issues no ID tokens; the one candidate that fits the crypto rule is very
   young, used by almost nobody and kept by one person. Plan §2 has the evidence.
 - **`jsonwebtoken` for signing.** In the workspace already, but kept by one person in a personal repository, with three
-  advisories in 2026, two on the verification side. The provider only signs, which is short on `aws-lc-rs`.
+  advisories in 2026, two on the verification side. The provider only signs, and `vta-signing` already does that.
+- **A JWS module of the provider's own on `aws-lc-rs`.** Small, but a second JWS signing input beside `vta-signing`'s,
+  which the root `CLAUDE.md` forbids ("Signatures are made by `vta-signing`").
 - **Ory Hydra with a login and consent app.** A mature issuer, but Go, a SQL database and its own key store, and its
   public repository has had no commit since 2026-07-29 and no release since 2026-03-20. It would put the token issuer
   outside the dependency rule. Not kept as a fallback.
@@ -386,4 +459,6 @@ the provider (plan step 1e).
 - [`retry-and-idempotency.md`](retry-and-idempotency.md); [`tsp-enablement.md`](tsp-enablement.md);
   [`../04-reference/health-probes.md`](../04-reference/health-probes.md).
 - VTI specification: `spec/07a-links.md`, `spec/04-identity-keys.md`, `spec/06-sessions-auth.md`.
-- OpenID Connect Core 1.0, Discovery 1.0, RFC 7636, RFC 9207, RFC 7515 (JWS), RFC 7517 (JWK), RFC 7518 (JWA).
+- `vta-signing` (`src/key.rs`, `src/jws.rs`, `src/error.rs`, `CLAUDE.md`, `README.md`).
+- OpenID Connect Core 1.0, Discovery 1.0, RFC 7636, RFC 9207, RFC 7515 (JWS), RFC 7517 (JWK), RFC 7518 (JWA), RFC 7520
+  (JOSE examples).
