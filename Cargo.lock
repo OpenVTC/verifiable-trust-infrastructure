@@ -13174,7 +13174,7 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-hcp"
-version = "0.7.0"
+version = "0.6.1"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs 0.47.0",
@@ -13182,7 +13182,7 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-rooms"
-version = "0.16.0"
+version = "0.15.1"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs 0.47.0",
@@ -13206,7 +13206,7 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-vtn"
-version = "0.7.0"
+version = "0.6.3"
 dependencies = [
  "trust-tasks-build",
  "trust-tasks-rs 0.47.0",

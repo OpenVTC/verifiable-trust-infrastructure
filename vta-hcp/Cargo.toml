@@ -21,7 +21,7 @@ repository.workspace = true
 [dependencies]
 # The generated `hcp/*` wire types and their declared error codes (task A1).
 # Directly, not through the `vti-specs` facade: this crate reads only `hcp/*`.
-vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.7" }
+vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.6" }
 # The framework's code types (`StandardCode`, `DeclaredErrorCode`) a refusal
 # maps onto; the spine sends them.
 trust-tasks-rs = { workspace = true }
