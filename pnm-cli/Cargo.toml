@@ -26,6 +26,11 @@ azure-secrets = ["vta-sdk/azure-secrets"]
 # it `pnm health` still recognises an advertised `TSPTransport` service but
 # notes the probe isn't compiled in.
 tsp = ["vta-sdk/tsp"]
+# Compile libdbus from source and link it in, instead of the system libdbus
+# pkg-config finds. For fully static Linux builds (`*-unknown-linux-musl`):
+# distros ship no musl libdbus. A no-op off Linux. On aarch64 musl also set
+# `CFLAGS_aarch64_unknown_linux_musl=-mno-outline-atomics`.
+vendored-dbus = ["dep:libdbus-sys", "libdbus-sys/vendored"]
 
 [dependencies]
 vta-sdk = { path = "../vta-sdk", version = "0.112", features = ["session", "sealed-transfer", "attest-verify", "provision-integration", "crypto-provider", "acl-setup"] }
@@ -64,6 +69,11 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 zeroize = { workspace = true }
 
+# Only for the `vendored-dbus` feature: the Linux keyring store already depends
+# on libdbus-sys; naming it here lets this crate turn on its `vendored` feature.
+[target.'cfg(target_os = "linux")'.dependencies]
+libdbus-sys = { version = "0.2", optional = true }
+
 # The workspace lint table with `unsafe_code` at `deny`, not `forbid` (#2658):
 # this crate needs `unsafe` for `std::env::set_var` at startup. Each such
 # statement carries `#[allow(unsafe_code)]` beside its SAFETY comment.
@@ -76,3 +86,9 @@ unsafe_code = "deny"
 needless_pass_by_value = "allow"
 too_many_arguments = "allow"
 type_complexity = "allow"
+
+# Not called from this crate: `libdbus-sys` is named only so the
+# `vendored-dbus` feature can turn on its `vendored` feature (the keyring's
+# Linux store is what links it).
+[package.metadata.cargo-machete]
+ignored = ["libdbus-sys"]
