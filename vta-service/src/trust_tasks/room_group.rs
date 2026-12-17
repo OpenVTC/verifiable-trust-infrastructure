@@ -2906,8 +2906,8 @@ mod persona_invitation_tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
-            now - Span::minutes(1),
-            Some(now + Span::hours(1)),
+            (now - Span::minutes(1)).into(),
+            Some((now + Span::hours(1)).into()),
         )
         .with_id(format!("urn:uuid:{}", uuid::Uuid::new_v4()));
         vic.sign(&room.secret, None)
@@ -3240,8 +3240,8 @@ mod per_member_tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
-            now - Span::minutes(1),
-            Some(now + Span::hours(1)),
+            (now - Span::minutes(1)).into(),
+            Some((now + Span::hours(1)).into()),
         )
         .with_id(format!("urn:uuid:{}", uuid::Uuid::new_v4()));
         vic.sign(&room.secret, None).await.expect("sign");
@@ -3996,8 +3996,8 @@ mod per_member_tests {
             granted_to.to_string(),
             room.did.clone(),
             actions.iter().map(|a| a.to_string()).collect(),
-            now - Span::minutes(1),
-            now + Span::days(30),
+            (now - Span::minutes(1)).into(),
+            (now + Span::days(30)).into(),
         )
         .unwrap()
         .with_id(format!("urn:example:vac:{granted_to}"));

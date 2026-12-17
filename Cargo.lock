@@ -3837,14 +3837,14 @@ dependencies = [
 
 [[package]]
 name = "dtg-credentials"
-version = "0.18.0"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6ded498b8831bad447f85af32ff66789c684a0f79f4d6d2b98ea27be0fc536b"
+checksum = "dbab7fa44109342df4d7fb759b3211c567a347d40d68eff947c0a9ff71b93fa4"
 dependencies = [
  "affinidi-data-integrity",
  "affinidi-did-common",
  "affinidi-secrets-resolver",
- "chrono",
+ "affinidi-time",
  "multibase",
  "serde",
  "serde_json",
@@ -12062,7 +12062,6 @@ dependencies = [
  "azure_identity",
  "azure_security_keyvault_secrets",
  "base64 0.23.1",
- "chrono",
  "ciborium",
  "coset 0.4.2",
  "curve25519-dalek 5.1.0",
@@ -13063,7 +13062,6 @@ dependencies = [
  "affinidi-secrets-resolver",
  "affinidi-time",
  "base64 0.23.1",
- "chrono",
  "dtg-credentials",
  "flate2",
  "multibase",
@@ -13119,7 +13117,6 @@ dependencies = [
  "anyhow",
  "async-trait",
  "axum",
- "chrono",
  "clap",
  "dtg-credentials",
  "getrandom 0.4.3",

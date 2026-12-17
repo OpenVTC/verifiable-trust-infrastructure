@@ -2318,8 +2318,8 @@ pub async fn seed_room_membership(
         member.to_string(),
         room_did.to_string(),
         actions.iter().map(|a| a.to_string()).collect(),
-        now - Duration::minutes(1),
-        now + Duration::days(30),
+        (now - Duration::minutes(1)).into(),
+        (now + Duration::days(30)).into(),
     )
     .expect("an authority credential")
     .with_id(format!("urn:example:vac:{member}"));
@@ -2330,8 +2330,8 @@ pub async fn seed_room_membership(
         room_did.to_string(),
         dtg_credentials::IssuerScope::Public,
         member.to_string(),
-        now - Duration::minutes(1),
-        Some(now + Duration::days(30)),
+        (now - Duration::minutes(1)).into(),
+        Some((now + Duration::days(30)).into()),
         false,
     );
     vmc.sign(room_secret, None)

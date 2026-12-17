@@ -359,7 +359,7 @@ mod tests {
             room_did.clone(),
             dtg_credentials::IssuerScope::Public,
             "did:key:zInvitee".into(),
-            Utc::now(),
+            Utc::now().into(),
             None,
         )
         .with_id("urn:uuid:11111111-1111-4111-8111-111111111111");
@@ -414,7 +414,7 @@ mod tests {
                 "did:key:zRoom".into(),
                 dtg_credentials::IssuerScope::Public,
                 "did:key:zInvitee".into(),
-                Utc::now(),
+                Utc::now().into(),
                 None,
             ),
         )

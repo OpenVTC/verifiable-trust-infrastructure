@@ -414,8 +414,8 @@ mod tests {
             "did:peer:2.zR1".into(),
             IssuerScope::Pairwise,
             "did:peer:2.zR2".into(),
-            from,
-            until,
+            from.into(),
+            until.map(Into::into),
         ))
     }
 
@@ -424,7 +424,7 @@ mod tests {
             "did:web:community.example".into(),
             dtg_credentials::IssuerScope::Public,
             "did:key:zMember".into(),
-            Utc::now(),
+            Utc::now().into(),
             None,
             false,
         ))
@@ -437,7 +437,7 @@ mod tests {
                 IssuerScope::Public,
                 "did:key:zSubject".into(),
                 serde_json::json!({ "skill": "moderation" }),
-                Utc::now(),
+                Utc::now().into(),
                 None,
             )
             .unwrap(),
@@ -451,8 +451,8 @@ mod tests {
                 dtg_credentials::IssuerScope::Public,
                 "did:key:zMember".into(),
                 "moderator",
-                Utc::now(),
-                Utc::now() + Duration::days(30),
+                Utc::now().into(),
+                (Utc::now() + Duration::days(30)).into(),
             )
             .unwrap(),
         )
@@ -546,8 +546,8 @@ mod tests {
                 dtg_credentials::IssuerScope::Public,
                 "did:key:zMember".into(),
                 "moderator",
-                Utc::now(),
-                Utc::now() + Duration::days(30),
+                Utc::now().into(),
+                (Utc::now() + Duration::days(30)).into(),
             )
             .unwrap()
             .with_purposes(dtg_credentials::purposes::PurposeScope::listed([

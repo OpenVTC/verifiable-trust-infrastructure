@@ -2228,8 +2228,8 @@ mod tests {
             member.clone(),
             room.did.clone(),
             vec!["read".into(), "write".into(), "admin".into()],
-            now - Span::minutes(1),
-            now + Span::days(30),
+            (now - Span::minutes(1)).into(),
+            (now + Span::days(30)).into(),
         )
         .unwrap()
         .with_id("urn:uuid:vac-owner");
@@ -2238,8 +2238,8 @@ mod tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             member.clone(),
-            now - Span::minutes(1),
-            Some(now + Span::days(30)),
+            (now - Span::minutes(1)).into(),
+            Some((now + Span::days(30)).into()),
             false,
         );
         vmc.sign(&room.secret, None).await.unwrap();

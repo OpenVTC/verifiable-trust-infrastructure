@@ -42,6 +42,7 @@ use affinidi_vc::VerifiableCredential;
 use chrono::{DateTime, Duration, Utc};
 use dtg_credentials::{DTGCredential, StatementObject};
 use serde_json::Value;
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use crate::acl::VtcRole;
@@ -66,10 +67,11 @@ pub fn into_typed(doc: Value, kind: &str) -> Result<VerifiableCredential, AppErr
         .map_err(|e| AppError::Internal(format!("DTG {kind} -> VerifiableCredential: {e}")))
 }
 
-/// `[validFrom, validUntil]` for a credential minted `now` with `validity`.
-fn window(validity: Duration) -> (DateTime<Utc>, DateTime<Utc>) {
+/// `[validFrom, validUntil]` for a credential minted `now` with `validity`,
+/// as the instants `dtg-credentials` takes.
+fn window(validity: Duration) -> (SystemTime, SystemTime) {
     let now = Utc::now();
-    (now, now + validity)
+    (now.into(), (now + validity).into())
 }
 
 /// Serialize a catalog credential's body, splice the optional `id` +
@@ -188,8 +190,8 @@ pub async fn issue_role_action(
         role,
         id,
         status_ref,
-        valid_from,
-        valid_until,
+        valid_from.into(),
+        valid_until.into(),
     )
     .await
 }
@@ -210,8 +212,8 @@ pub async fn issue_role_action_in(
         signer.issuer_scope(),
         member_did.to_string(),
         role,
-        valid_from,
-        valid_until,
+        valid_from.into(),
+        valid_until.into(),
     )
     .and_then(|vac| vac.with_max_attenuation(ROLE_VAC_MAX_ATTENUATION))
     .map_err(|e| AppError::Validation(format!("role credential: {e}")))?;
@@ -678,6 +680,18 @@ mod catalog_wire_shape {
             ],
             "VMC",
         );
+        // The validity window's text is what dtg-credentials has always written
+        // (RFC 3339, UTC, whole seconds, `Z`) — unchanged by 0.19's move from
+        // chrono to `SystemTime`, so signed bytes stay as they were.
+        for field in ["validFrom", "validUntil"] {
+            let text = doc[field].as_str().expect("a timestamp string");
+            let parsed = affinidi_time::parse_rfc3339(text).expect("RFC 3339");
+            assert_eq!(
+                text,
+                affinidi_time::format_rfc3339_secs(parsed).unwrap(),
+                "{field}: not whole-second UTC"
+            );
+        }
     }
 
     #[tokio::test]

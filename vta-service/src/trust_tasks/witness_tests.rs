@@ -243,7 +243,7 @@ impl World {
             self.relationship.clone(),
             IssuerScope::Pairwise,
             subject.to_string(),
-            Utc::now() - TimeDelta::minutes(5),
+            (Utc::now() - TimeDelta::minutes(5)).into(),
             None,
         )
         .with_id(urn());
@@ -266,7 +266,7 @@ impl World {
             self.community.did.clone(),
             dtg_credentials::IssuerScope::Public,
             member.to_string(),
-            Utc::now() - TimeDelta::days(1),
+            (Utc::now() - TimeDelta::days(1)).into(),
             None,
             false,
         )

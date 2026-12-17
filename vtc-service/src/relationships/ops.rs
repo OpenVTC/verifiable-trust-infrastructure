@@ -1473,7 +1473,7 @@ mod tests {
             "did:peer:2.zR1".into(),
             IssuerScope::Pairwise,
             "did:peer:2.zR2".into(),
-            now,
+            now.into(),
             None,
         );
         check_vrc_shape(&body(&vrc), now).expect("a catalog-minted VRC must be publishable");
@@ -1485,7 +1485,7 @@ mod tests {
             "did:web:community.example".into(),
             dtg_credentials::IssuerScope::Public,
             "did:key:zMember".into(),
-            now,
+            now.into(),
             None,
             false,
         );
@@ -1515,8 +1515,8 @@ mod tests {
             "did:peer:2.zR1".into(),
             IssuerScope::Pairwise,
             "did:peer:2.zR2".into(),
-            now - Duration::days(30),
-            Some(now - Duration::days(1)),
+            (now - Duration::days(30)).into(),
+            Some((now - Duration::days(1)).into()),
         );
         let err = check_vrc_shape(&body(&expired), now)
             .expect_err("an expired VRC must not enter the graph");
@@ -1553,7 +1553,7 @@ mod tests {
             issuer.to_string(),
             IssuerScope::Public,
             subject.to_string(),
-            valid_from,
+            valid_from.into(),
             None,
         );
         let vrc_jsonld = serde_json::to_value(vrc.credential()).expect("VRC serialises");
@@ -1593,7 +1593,7 @@ mod tests {
             COMMUNITY.to_string(),
             dtg_credentials::IssuerScope::Public,
             did.to_string(),
-            m.joined_at,
+            m.joined_at.into(),
             None,
             false,
         )
@@ -1612,7 +1612,7 @@ mod tests {
                 &grant_json,
                 did,
                 IssuerScope::Directed,
-                m.joined_at,
+                m.joined_at.into(),
                 None,
             )
             .expect("acknowledgement builds")

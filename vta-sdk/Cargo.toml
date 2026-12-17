@@ -307,9 +307,6 @@ vetting = [
   "specs-vtc",
   "proof-verify",
   "dep:dtg-credentials",
-  # `dtg-credentials` 0.18 still takes and returns chrono instants; this
-  # crate's API does not, and converts at that one boundary (`vetting::dtg_*`).
-  "dep:chrono",
   "dep:sha2",
   "dep:getrandom",
   # `vetting::status` decodes a community's status list with the same crate the
@@ -341,8 +338,6 @@ openapi = [
 serde = { workspace = true }
 serde_json = { workspace = true }
 affinidi-time = { workspace = true }
-# Only for `vetting`, at the `dtg-credentials` boundary; never in this crate's API.
-chrono = { workspace = true, optional = true }
 # OID4VP (+ DCQL) and OID4VCI — the body formats wrapped by the
 # `protocols::credential_exchange` Trust Task family (Phase 3, always compiled).
 affinidi-openid4vp = { workspace = true }

@@ -93,8 +93,7 @@ async fn listing_offer_ack_grant_and_departure() {
         )
         .unwrap()
         .public_key_bytes,
-        // dtg-credentials takes chrono's `DateTime<Utc>`.
-        chrono::Utc::now(),
+        SystemTime::now(),
     )
     .unwrap();
 

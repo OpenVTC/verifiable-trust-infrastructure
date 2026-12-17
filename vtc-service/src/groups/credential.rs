@@ -77,8 +77,8 @@ pub async fn issue(state: &AppState, group: &Group, member_did: &str) -> Result<
         group.group_did.clone(),
         dtg_credentials::IssuerScope::Public,
         member_did.to_string(),
-        valid_from,
-        Some(valid_until),
+        valid_from.into(),
+        Some(valid_until.into()),
         false,
     );
     dtg.validate().map_err(|e| {

@@ -238,8 +238,8 @@ async fn vta_in(
         persona.clone(),
         room.did.clone(),
         actions.iter().map(|a| a.to_string()).collect(),
-        now - Span::minutes(1),
-        now + Span::days(30),
+        (now - Span::minutes(1)).into(),
+        (now + Span::days(30)).into(),
     )
     .unwrap()
     .with_id(format!("urn:example:vac:{persona}"));
@@ -248,8 +248,8 @@ async fn vta_in(
         room.did.clone(),
         dtg_credentials::IssuerScope::Public,
         persona.clone(),
-        now - Span::minutes(1),
-        Some(now + Span::days(30)),
+        (now - Span::minutes(1)).into(),
+        Some((now + Span::days(30)).into()),
         false,
     );
     vmc.sign(&room.secret, None).await.unwrap();

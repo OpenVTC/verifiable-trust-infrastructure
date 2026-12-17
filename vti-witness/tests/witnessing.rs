@@ -235,8 +235,7 @@ async fn vrc(issuer: &Key, subject: &str) -> Value {
         issuer.did.clone(),
         IssuerScope::Pairwise,
         subject.to_string(),
-        // dtg-credentials takes chrono's `DateTime<Utc>`.
-        chrono::DateTime::<chrono::Utc>::from(SystemTime::now() - Duration::from_secs(5 * 60)),
+        SystemTime::now() - Duration::from_secs(5 * 60),
         None,
     )
     .with_id(urn());
@@ -249,9 +248,8 @@ async fn vmc(community: &Key, member: &str, valid_until: Option<SystemTime>) -> 
         community.did.clone(),
         dtg_credentials::IssuerScope::Public,
         member.to_string(),
-        // dtg-credentials takes chrono's `DateTime<Utc>`.
-        chrono::DateTime::<chrono::Utc>::from(SystemTime::now() - Duration::from_secs(86_400)),
-        valid_until.map(chrono::DateTime::<chrono::Utc>::from),
+        SystemTime::now() - Duration::from_secs(86_400),
+        valid_until,
         false,
     )
     .with_id(urn());

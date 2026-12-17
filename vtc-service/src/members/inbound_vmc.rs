@@ -417,7 +417,7 @@ mod binding_tests {
             "did:web:community.example".to_string(),
             scope,
             "did:key:zMember".to_string(),
-            valid_from,
+            valid_from.into(),
             None,
             false,
         )
@@ -438,7 +438,7 @@ mod binding_tests {
             &grant_wire,
             "did:key:zMember",
             dtg_credentials::IssuerScope::Directed,
-            valid_from,
+            valid_from.into(),
             None,
         )
         .expect("acknowledgement builds")
@@ -532,7 +532,10 @@ mod binding_tests {
             "did:web:community.example".to_string(),
             dtg_credentials::IssuerScope::Public,
             "did:key:zMember".to_string(),
-            chrono::Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap(),
+            chrono::Utc
+                .with_ymd_and_hms(2027, 1, 1, 0, 0, 0)
+                .unwrap()
+                .into(),
             None,
             false,
         )

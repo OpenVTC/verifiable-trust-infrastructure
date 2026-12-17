@@ -325,8 +325,8 @@ pub async fn issue_authority_as(
         group_did.to_string(),
         setup.community_did.clone(),
         vec![action.to_string()],
-        valid_from,
-        valid_until,
+        valid_from.into(),
+        valid_until.into(),
     )
     .map_err(|e| Failure::Local(AppError::Validation(format!("group authority: {e}"))))?;
     dtg.validate().map_err(|e| {

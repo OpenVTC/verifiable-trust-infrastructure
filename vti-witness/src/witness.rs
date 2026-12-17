@@ -711,7 +711,7 @@ async fn mint(
         IssuerScope::Public,
         relationship_credential,
         &session_document,
-        crate::time::to_dtg(now),
+        now,
         None,
         None,
     )

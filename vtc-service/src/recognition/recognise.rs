@@ -729,8 +729,8 @@ mod classify_tests {
             dtg_credentials::IssuerScope::Public,
             "did:key:zSubject".into(),
             "moderator",
-            now,
-            now + chrono::Duration::days(30),
+            now.into(),
+            (now + chrono::Duration::days(30)).into(),
         )
         .unwrap();
         assert!(
@@ -743,7 +743,7 @@ mod classify_tests {
             "did:web:community.example".into(),
             dtg_credentials::IssuerScope::Public,
             "did:key:zMember".into(),
-            now,
+            now.into(),
             None,
             false,
         );
@@ -759,7 +759,7 @@ mod classify_tests {
             "did:peer:2.zR1".into(),
             IssuerScope::Pairwise,
             "did:peer:2.zR2".into(),
-            now,
+            now.into(),
             None,
         );
         let vrc_types = types_of(&vrc);
