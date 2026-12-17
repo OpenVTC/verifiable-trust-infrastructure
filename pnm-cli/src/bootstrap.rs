@@ -711,9 +711,9 @@ fn parse_config_report(
             .map(str::to_owned)
             .ok_or_else(|| format!("config attestation: the report has no `{name}`").into())
     };
-    let generated_at = chrono::DateTime::parse_from_rfc3339(&field("generatedAt")?)
-        .map_err(|e| format!("config attestation: `generatedAt` is not a date-time: {e}"))?
-        .timestamp();
+    let generated_at = affinidi_time::parse_rfc3339(&field("generatedAt")?)
+        .map(affinidi_time::unix_seconds)
+        .map_err(|e| format!("config attestation: `generatedAt` is not a date-time: {e}"))?;
     Ok(vta_sdk::attestation_report::ConfigAttestationReport {
         config_digest_sha384: field("configDigestSha384")?,
         config_view: field("configView")?,
@@ -1264,8 +1264,10 @@ async fn hand_over_claim(
 
 /// Epoch seconds as RFC 3339, for messages.
 fn format_epoch(epoch: u64) -> String {
-    chrono::DateTime::from_timestamp(epoch as i64, 0)
-        .map(|t| t.to_rfc3339())
+    i64::try_from(epoch)
+        .ok()
+        .and_then(affinidi_time::from_unix_seconds)
+        .and_then(|t| vta_sdk::tt_time::rfc3339_offset(t).ok())
         .unwrap_or_else(|| epoch.to_string())
 }
 
@@ -1480,8 +1482,17 @@ fn default_slug(vta_did: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_var;
+    use super::{format_epoch, parse_var};
     use serde_json::Value;
+
+    /// chrono's `DateTime::from_timestamp(..).to_rfc3339()`: `+00:00`; past
+    /// what it could write, the number.
+    #[test]
+    fn format_epoch_writes_chronos_form() {
+        assert_eq!(format_epoch(1_797_138_000), "2026-12-13T05:00:00+00:00");
+        assert_eq!(format_epoch(0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(format_epoch(u64::MAX), u64::MAX.to_string());
+    }
 
     const CLAIM_DID: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
     const VTA_DID: &str =

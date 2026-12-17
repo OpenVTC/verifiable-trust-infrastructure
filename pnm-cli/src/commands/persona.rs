@@ -615,7 +615,7 @@ fn build_provenance(kind: ProvenanceOpt, f: ProvenanceFlags) -> Result<Provenanc
                 source,
                 derived_at: f
                     .derived_at
-                    .unwrap_or_else(|| chrono::Utc::now().to_rfc3339()),
+                    .unwrap_or_else(vta_sdk::tt_time::now_rfc3339_offset),
             })
         }
     }
@@ -883,7 +883,9 @@ mod tests {
             panic!("not derived: {p:?}");
         };
         assert_eq!(source, "github");
-        assert!(chrono::DateTime::parse_from_rfc3339(&derived_at).is_ok());
+        assert!(affinidi_time::parse_rfc3339(&derived_at).is_ok());
+        // `Utc::now().to_rfc3339()`'s form: `+00:00`, not `Z`.
+        assert!(derived_at.ends_with("+00:00"), "{derived_at}");
     }
 
     /// `--ref` shorthand produces live references, not pins.

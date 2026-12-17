@@ -48,7 +48,20 @@ vti-rooms = { path = "../vti-rooms", version = "0.59", default-features = false,
   "files",
 ] }
 affinidi-crypto = { workspace = true }
-chrono = { workspace = true }
+# Instants are `SystemTime`; RFC 3339 through `affinidi-time`, and the local-time
+# layouts the CLIs print through `time` (`time_fmt`).
+affinidi-time = { workspace = true }
+time = { workspace = true, features = ["formatting", "macros"] }
+# The operator's time zone, and its offset at each instant (`time_fmt`), from the
+# system's own tzdb. `tzdb-bundle-platform` bundles a tzdb only where the OS has
+# none (Windows), so Windows shows local time too.
+jiff = { workspace = true, features = [
+  "std",
+  "tz-system",
+  "tzdb-zoneinfo",
+  "tzdb-concatenated",
+  "tzdb-bundle-platform",
+] }
 ed25519-dalek = { workspace = true }
 ratatui = { workspace = true }
 serde = { workspace = true }

@@ -408,6 +408,10 @@ skip = [
   # still on jiff 0.2. Drops when the mediator moves to jiff 1.
   { crate = "jiff:<1", reason = "via affinidi-messaging-mediator-config" },
   { crate = "jiff-core:<1", reason = "via jiff 0.2" },
+  # vta-cli-common's local-time display turns on jiff 1's tzdb-bundle-platform
+  # (a bundled zone database on Windows only); jiff 0.2 brings the 0.1 lines.
+  { crate = "jiff-tzdb:<1", reason = "via jiff 0.2" },
+  { crate = "jiff-tzdb-platform:<1", reason = "via jiff 0.2" },
 
 
   # uniffi 0.33 (vta-mobile-core bindings) builds with target-lexicon 0.13;
