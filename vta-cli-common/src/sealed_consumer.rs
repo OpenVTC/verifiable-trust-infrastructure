@@ -605,6 +605,13 @@ pub fn extract_admin_credential(
             bin = crate::render::bin_name()
         )
         .into()),
+        SealedPayloadV1::TemplateBootstrapKeyRoles(_) => Err(format!(
+            "TemplateBootstrapKeyRoles payloads carry a VC-issued admin authorization, not a \
+             CredentialBundle — open via `{bin} bootstrap open` and use the provision-integration \
+             flow to install",
+            bin = crate::render::bin_name()
+        )
+        .into()),
         SealedPayloadV1::AdminRotation(_) => Err(format!(
             "AdminRotation payloads carry a VC-issued admin authorization, not a \
              CredentialBundle — open via `{bin} bootstrap open` and use the provision-integration \

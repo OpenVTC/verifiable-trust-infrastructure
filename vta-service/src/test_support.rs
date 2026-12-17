@@ -205,6 +205,7 @@ pub fn test_deps(ts: &TestStore) -> ProvisionIntegrationDeps {
         sealed_nonces_ks: ts.sealed_nonces_ks.clone(),
         internal_ks: ts.internal_ks.clone(),
         issued_credentials_ks: ts.issued_credentials_ks.clone(),
+        dids_plans_ks: ts.dids_plans_ks.clone(),
         key_engine: Arc::new(crate::keys::engine::KeyEngine::new(Arc::new(
             PlaintextSeedStore::new(&ts.data_dir),
         ))),
@@ -649,6 +650,7 @@ pub async fn bootstrap_test_vta(ts: &TestStore) -> (String, ProvisionIntegration
         sealed_nonces_ks: ts.sealed_nonces_ks.clone(),
         internal_ks: ts.internal_ks.clone(),
         issued_credentials_ks: ts.issued_credentials_ks.clone(),
+        dids_plans_ks: ts.dids_plans_ks.clone(),
         key_engine: Arc::new(crate::keys::engine::KeyEngine::new(Arc::new(
             PlaintextSeedStore::new(&ts.data_dir),
         ))),

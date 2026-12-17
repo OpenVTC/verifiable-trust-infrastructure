@@ -1562,6 +1562,15 @@ pub const DIDS_PLANS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"raised:",
             segments: &[Segment::hidden_rest()],
         },
+        // `provision:<holder>\0<request id>`: the creation a key-role
+        // provisioning started (its plan's `previewId` and the identity), so
+        // a resubmission of the same request resumes it
+        // (`did_webvh::key_roles::create_provisioned_identity`).
+        Family {
+            name: "provision",
+            head: b"provision:",
+            segments: &[Segment::hidden_rest()],
+        },
     ],
 };
 
