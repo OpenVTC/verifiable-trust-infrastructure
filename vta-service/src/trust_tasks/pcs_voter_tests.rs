@@ -681,11 +681,11 @@ async fn the_vta_keeps_no_clear_pairing_and_discards_after_the_election() {
     let sweep = |at| crate::operations::pcs_voter::sweep(&state.pcs_engine_ks, at);
 
     // Before voting closes nothing goes.
-    assert_eq!(sweep(now).await.unwrap(), 0);
+    assert_eq!(sweep(std::time::SystemTime::from(now)).await.unwrap(), 0);
     assert_eq!(wrapped("secret:voter:").await, 1);
 
     // Once it closes the ticket goes; the receipt is still recognised.
-    assert_eq!(sweep(closes).await.unwrap(), 0);
+    assert_eq!(sweep(std::time::SystemTime::from(closes)).await.unwrap(), 0);
     assert_eq!(wrapped("secret:voter:").await, 0);
     assert_eq!(wrapped("secret:voter-casts:").await, 1);
     assert_eq!(
@@ -695,7 +695,7 @@ async fn the_vta_keeps_no_clear_pairing_and_discards_after_the_election() {
 
     // The retention later, everything.
     let gone = closes + crate::operations::pcs_voter::RECEIPT_RETENTION;
-    assert_eq!(sweep(gone).await.unwrap(), 1);
+    assert_eq!(sweep(std::time::SystemTime::from(gone)).await.unwrap(), 1);
     assert_eq!(wrapped("secret:voter-casts:").await, 0);
     assert_eq!(wrapped("voter:").await, 0);
     assert!(

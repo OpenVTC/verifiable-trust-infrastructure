@@ -1696,7 +1696,7 @@ pub(super) async fn handle_remove_v0_4(
             &room_id,
             held.as_ref(),
             std::slice::from_ref(&entry),
-            signed_at,
+            std::time::SystemTime::from(signed_at),
         )
         .await
         {
@@ -5164,7 +5164,7 @@ mod tests {
                 revoked_at: Utc::now().into(),
                 until: None,
             }],
-            Utc::now(),
+            std::time::SystemTime::from(Utc::now()),
         )
         .await
         .expect("the room signs its list");

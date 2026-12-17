@@ -24,9 +24,9 @@
 //! - `pevinv:<contextId>\0<eventId>\0<invitationId>` → [`Invitation`]
 //! - `pevreg:<contextId>\0<eventId>\0<registrationId>` → [`Registration`]
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_sdk::notifications::{KIND_EVENT, identity};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -41,8 +41,8 @@ const ACTOR: &str = "vta:event-invitations";
 /// The task an invitee opens a notified hosted event with (VTI-PEV-011).
 pub const INVITEE_OPEN_WITH: &str = "https://trusttasks.org/spec/vta/events/invitee/show/0.1";
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    crate::clock::rfc3339_secs(t)
 }
 
 fn new_id(prefix: &str) -> String {
@@ -124,8 +124,10 @@ pub struct Invitation {
     pub invitee: String,
     /// `active` or `revoked`.
     pub status: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
     pub notice: Notice,
 }
 
@@ -166,14 +168,20 @@ pub struct Registration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_of_conduct_acknowledged: Option<String>,
     /// The order the registration joined the waitlist in, while it is waitlisted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub waitlisted_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub waitlisted_at: Option<SystemTime>,
     pub roster: String,
     pub event_sequence: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 impl Registration {
@@ -371,7 +379,7 @@ pub fn position(regs: &[Registration], reg: &Registration) -> Option<usize> {
 /// Move the waitlist in order while places are free (VTI-EVT-033). Returns the registrations
 /// it changed, for the caller to store.
 #[must_use]
-pub fn promote(ev: &HostedEvent, regs: &mut [Registration], now: DateTime<Utc>) -> Vec<String> {
+pub fn promote(ev: &HostedEvent, regs: &mut [Registration], now: SystemTime) -> Vec<String> {
     let mut changed = Vec::new();
     let Some(cap) = capacity(ev) else {
         // No limit: nobody should be waitlisted, but free any that are.
@@ -485,7 +493,7 @@ async fn send_revision(
     ev: &HostedEvent,
     inv: &Invitation,
 ) -> Result<(), AppError> {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let mut doc = json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": vta_sdk::trust_tasks::TASK_NOTIFICATIONS_NOTIFY_0_1,
@@ -517,7 +525,7 @@ async fn send_revision(
 /// (VTI-PEV-011, VTI-PEV-012). A failed send is left for the next pass. Returns how many
 /// revisions were sent.
 pub async fn settle(state: &AppState, event_id: &str) -> Result<usize, AppError> {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let _g = super::hosted_events::lock().await;
     let Some(ev) = super::hosted_events::get(&state.calendar_ks, event_id).await? else {
         return Ok(0);
@@ -569,7 +577,7 @@ pub async fn settle_all(state: &AppState) -> Result<usize, AppError> {
 
 /// A new invitation of `ev` for `invitee`.
 #[must_use]
-pub fn new_invitation(ev: &HostedEvent, invitee: &str, now: DateTime<Utc>) -> Invitation {
+pub fn new_invitation(ev: &HostedEvent, invitee: &str, now: SystemTime) -> Invitation {
     Invitation {
         invitation_id: new_id("inv"),
         event_id: ev.event_id.clone(),
@@ -591,6 +599,20 @@ pub fn new_registration_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invitation_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<Invitation>(
+            r#"{"invitationId":"inv_1","eventId":"pev_1","contextId":"ctx","invitee":"did:example:i","status":"active","createdAt":"{T}","updatedAt":"{T}","notice":{"notificationId":"ntf-1","revision":1,"withdrawn":false,"sentRevision":0,"sequence":1}}"#,
+        );
+    }
+
+    #[test]
+    fn registration_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<Registration>(
+            r#"{"registrationId":"reg_1","eventId":"pev_1","contextId":"ctx","registrantDid":"did:example:i","status":"waitlisted","guests":0,"waitlistedAt":"{T}","roster":"visible","eventSequence":1,"createdAt":"{T}","updatedAt":"{T}"}"#,
+        );
+    }
 
     /// VTI-PEV-012: a new revision on every sequence change, and a withdrawal once.
     #[test]

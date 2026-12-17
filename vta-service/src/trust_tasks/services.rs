@@ -869,7 +869,7 @@ pub(super) async fn handle_update(
                 r.new_version_id,
                 r.vta_did,
                 r.serverless,
-                Some(r.drains_until),
+                Some(chrono::DateTime::<chrono::Utc>::from(r.drains_until)),
                 Some(r.prior_mediator_did),
             )
         }
@@ -983,7 +983,7 @@ pub(super) async fn handle_disable(
                 r.new_version_id,
                 r.vta_did,
                 r.serverless,
-                r.drains_until,
+                r.drains_until.map(chrono::DateTime::<chrono::Utc>::from),
                 draining,
             )
         }
@@ -1350,7 +1350,10 @@ pub(super) async fn handle_report(
     let report = match crate::operations::protocol::report::mediator_report(
         &state_.telemetry,
         auth,
-        crate::operations::protocol::report::ReportParams { since, until },
+        crate::operations::protocol::report::ReportParams {
+            since: since.map(std::time::SystemTime::from),
+            until: until.map(std::time::SystemTime::from),
+        },
     )
     .await
     {
@@ -1360,18 +1363,18 @@ pub(super) async fn handle_report(
     let ts =
         |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let body = serde_json::json!({
-        "since": report.since.map(ts),
-        "until": ts(report.until),
+        "since": report.since.map(|t| ts(chrono::DateTime::<chrono::Utc>::from(t))),
+        "until": ts(chrono::DateTime::<chrono::Utc>::from(report.until)),
         "mediators": report.mediators.iter().map(|m| serde_json::json!({
             "mediatorDid": m.mediator_did,
             "inboundCount": m.inbound_count,
-            "firstSeenAt": ts(m.first_seen),
-            "lastSeenAt": ts(m.last_seen),
+            "firstSeenAt": ts(chrono::DateTime::<chrono::Utc>::from(m.first_seen)),
+            "lastSeenAt": ts(chrono::DateTime::<chrono::Utc>::from(m.last_seen)),
         })).collect::<Vec<_>>(),
         "senders": report.senders.iter().map(|s| serde_json::json!({
             "senderDid": s.sender_did,
             "lastSeenMediator": s.last_seen_mediator,
-            "lastSeenAt": ts(s.last_seen_at),
+            "lastSeenAt": ts(chrono::DateTime::<chrono::Utc>::from(s.last_seen_at)),
         })).collect::<Vec<_>>(),
     });
     let mut body = body;

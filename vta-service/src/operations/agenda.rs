@@ -19,14 +19,16 @@
 //! |---|---|
 //! | `agenda:<ctx>\0<community>\0<event>\0<session>` | [`AgendaItem`] |
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
 use crate::auth::AuthClaims;
+use crate::clock;
 use crate::operations::calendar::{self as cal, Entry, Membership};
+use crate::operations::calendar_tz;
 use crate::server::AppState;
 
 /// The task that reads one session (VTI-CAL-081).
@@ -83,11 +85,17 @@ pub struct AgendaItem {
     /// `EventSession` as received.
     pub session: Value,
     pub seat: Seat,
-    pub added_at: DateTime<Utc>,
-    pub read_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub added_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub read_at: SystemTime,
     /// The reminder offsets already fired, for the session start they were computed from.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fired_for: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub fired_for: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fired: Vec<u32>,
 }
@@ -95,13 +103,12 @@ pub struct AgendaItem {
 impl AgendaItem {
     /// The session's period, as the community last answered it.
     #[must_use]
-    pub fn period(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    pub fn period(&self) -> Option<(SystemTime, SystemTime)> {
         let at = |k: &str| {
             self.session
                 .get(k)
                 .and_then(Value::as_str)
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| t.with_timezone(&Utc))
+                .and_then(crate::clock::parse)
         };
         Some((at("startsAt")?, at("endsAt")?))
     }
@@ -141,8 +148,8 @@ impl AgendaItem {
     }
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    crate::clock::rfc3339_secs(t)
 }
 
 fn prefix(ctx: &str) -> String {
@@ -323,7 +330,7 @@ pub fn acting_as(ctx: &str) -> AuthClaims {
 ///
 /// # Errors
 /// A store failure.
-pub async fn refresh(state: &AppState, ctx: &str, now: DateTime<Utc>) -> Result<(), AppError> {
+pub async fn refresh(state: &AppState, ctx: &str, now: SystemTime) -> Result<(), AppError> {
     let ks = &state.calendar_ks;
     let auth = acting_as(ctx);
     for mut item in items(ks, ctx).await? {
@@ -362,9 +369,9 @@ pub fn as_entry(item: &AgendaItem, event: &Entry) -> Option<Entry> {
     let (start, end) = item.period()?;
     let mut e = event.clone();
     e.event["when"] = json!({
-        "start": start.format("%Y-%m-%dT%H:%M:%S").to_string(),
+        "start": calendar_tz::local_text(calendar_tz::utc_local(start)),
         "timeZone": "Etc/UTC",
-        "duration": format!("PT{}M", (end - start).num_minutes().max(0)),
+        "duration": format!("PT{}M", (clock::secs_between(end, start) / 60).max(0)),
     });
     // The fired record is the item's own, for the start it was computed from.
     e.fired_sequence = e.sequence();
@@ -385,7 +392,7 @@ pub async fn remind(
     state: &AppState,
     ctx: &str,
     settings: &cal::Settings,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<usize, AppError> {
     let ks = &state.calendar_ks;
     let mut fired = 0;
@@ -497,5 +504,17 @@ pub mod test_seam {
             .get(community)
             .cloned()
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod chrono_form_tests {
+    use super::*;
+
+    #[test]
+    fn agenda_item_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<AgendaItem>(
+            r#"{"contextId":"ctx","community":"did:example:c","identifier":"did:example:me","eventId":"evt_A","sessionId":"ses_1","session":{"sessionId":"ses_1"},"seat":"held","addedAt":"{T}","readAt":"{T}","firedFor":"{T}","fired":[15]}"#,
+        );
     }
 }

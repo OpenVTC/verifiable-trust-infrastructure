@@ -406,7 +406,7 @@ async fn mint(
 fn build_serverless_webvh_record(did: &str) -> WebvhDidRecord {
     // did:webvh:{SCID}:{host}… — the SCID is the third colon-segment.
     let scid = did.split(':').nth(2).unwrap_or_default().to_string();
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     WebvhDidRecord {
         did: did.to_string(),
         server_id: "serverless".to_string(),
@@ -417,8 +417,8 @@ fn build_serverless_webvh_record(did: &str) -> WebvhDidRecord {
         log_entry_count: 1,
         pre_rotation_count: 1,
         next_fragment_id: 2,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     }
 }
 

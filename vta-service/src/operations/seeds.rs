@@ -250,14 +250,14 @@ mod tests {
                 Arc::new(MockSeedStore(Mutex::new(Some(initial_seed))));
 
             // Bootstrap: create a seed record for generation 0 so rotation works
-            let now = chrono::Utc::now();
+            let now = crate::clock::now();
             save_seed_record(
                 &keys_ks,
                 &SeedRecord {
                     id: 0,
                     seed_hex: None,
                     seed_enc: None,
-                    created_at: now.into(),
+                    created_at: now,
                     retired_at: None,
                 },
             )
@@ -411,7 +411,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: chrono::Utc::now().into(),
+                created_at: crate::clock::now(),
                 retired_at: None,
             },
         )

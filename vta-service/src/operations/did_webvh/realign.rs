@@ -164,7 +164,7 @@ pub async fn realign_did_key_records(
         // is for (VTI-KEY-021) — whatever the boot backfill read off a bare
         // name it had been renamed to before purposes existed.
         held.purpose = Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod);
-        held.updated_at = std::time::SystemTime::from(chrono::Utc::now());
+        held.updated_at = crate::clock::now();
         plan.push((moved.last().unwrap().from.clone(), held));
     }
 
@@ -287,7 +287,7 @@ pub async fn realign_did_key_records(
 
     if record.next_fragment_id != next_fragment_id {
         record.next_fragment_id = next_fragment_id;
-        record.updated_at = std::time::SystemTime::from(chrono::Utc::now());
+        record.updated_at = crate::clock::now();
         webvh_store::store_did(webvh_ks, &record).await?;
     }
 
@@ -305,7 +305,6 @@ pub async fn realign_did_key_records(
 mod tests {
     use std::sync::Arc;
 
-    use chrono::Utc;
     use didwebvh_rs::create::{CreateDIDConfig, create_did};
     use didwebvh_rs::parameters::Parameters as WebVHParameters;
     use serde_json::json;
@@ -370,7 +369,7 @@ mod tests {
         webvh_store::store_did_log(webvh_ks, &did, &log)
             .await
             .expect("store log");
-        let now = Utc::now();
+        let now = crate::clock::now();
         webvh_store::store_did(
             webvh_ks,
             &WebvhDidRecord {
@@ -385,8 +384,8 @@ mod tests {
                 // What create stored: two methods, numbered from zero — the
                 // assumption this repair exists because of.
                 next_fragment_id: 2,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
             },
         )
         .await

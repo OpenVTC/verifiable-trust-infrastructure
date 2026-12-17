@@ -158,7 +158,7 @@ mod tests {
     }
 
     async fn hold(h: &H, key_id: &str, purpose: Option<KeyPurpose>, status: KeyStatus) {
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         let record = KeyRecord {
             owner: None,
             owner_handle: None,
@@ -173,8 +173,8 @@ mod tests {
             exportable: None,
             origin: KeyOrigin::Derived,
             purpose,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         h.keys_ks
             .insert(crate::keys::store_key(key_id), &record)

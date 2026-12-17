@@ -136,7 +136,7 @@ fn load_records_from_file(
 /// secret so the StoredVaultEntry shape is well-formed; real credentials
 /// arrive via vault/upsert/0.1 from the wallet.
 fn demo_records(context_id: &str) -> Vec<StoredVaultEntry> {
-    let now = chrono::Utc::now().to_rfc3339();
+    let now = vta_sdk::tt_time::now_rfc3339_offset();
     let stamp = stamp_suffix();
     let placeholder_password = || VaultSecret::Password {
         username: Some("demo".into()),

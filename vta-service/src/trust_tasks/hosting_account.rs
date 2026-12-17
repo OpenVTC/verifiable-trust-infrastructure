@@ -137,20 +137,19 @@ pub(super) async fn handle_get(
             let mut hosting = serde_json::json!({
                 "serverDid": r.server_did,
                 "domain": r.domain,
-                "registeredAt": r.registered_at,
+                "registeredAt": chrono::DateTime::<chrono::Utc>::from(r.registered_at),
             });
             if let Some(account) = r.account {
                 hosting["account"] = account;
             }
             if let Some(t) = r.checked_at {
-                hosting["checkedAt"] = serde_json::json!(t);
+                hosting["checkedAt"] = serde_json::json!(chrono::DateTime::<chrono::Utc>::from(t));
             }
             if let Some(t) = r.renewed_at {
-                hosting["renewedAt"] = serde_json::json!(t);
+                hosting["renewedAt"] = serde_json::json!(chrono::DateTime::<chrono::Utc>::from(t));
             }
             if let Some(n) = r.last_notice {
-                hosting["lastNotice"] =
-                    serde_json::json!({ "stage": n.stage, "receivedAt": n.received_at });
+                hosting["lastNotice"] = serde_json::json!({ "stage": n.stage, "receivedAt": chrono::DateTime::<chrono::Utc>::from(n.received_at) });
             }
             if let Some(e) = r.last_error {
                 hosting["lastError"] = serde_json::json!(e.chars().take(1024).collect::<String>());

@@ -46,7 +46,10 @@ pub use vta_backup::{backup_bundle_store, backup_bundle_sweeper};
 /// feature gates the same `TeeConfig` / `TeeMode` items, wired to
 /// `vta-config/tee` in `Cargo.toml`.
 pub use vta_config as config;
+#[cfg(test)]
+mod chrono_forms_tests;
 pub mod cli_store;
+pub(crate) mod clock;
 /// Retired `config.toml` settings: commented out at boot and by `vta config migrate`.
 pub mod config_migrate;
 /// Shared mid-layer services (trust-context store, sealed-transfer seal

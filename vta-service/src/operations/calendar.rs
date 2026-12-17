@@ -24,14 +24,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, Duration, NaiveDateTime, NaiveTime, TimeZone, Utc};
+use std::time::{Duration, SystemTime};
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use time::PrimitiveDateTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
 use crate::auth::AuthClaims;
+use crate::clock;
+use crate::operations::calendar_tz;
 use crate::server::AppState;
 
 /// The type a community's own-registrations read is (VTI-CAL-011).
@@ -50,8 +54,8 @@ pub const BUSY_HORIZON_DAYS: i64 = 90;
 static WRITE_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::rfc3339_secs(t)
 }
 
 fn new_id(prefix: &str) -> String {
@@ -82,22 +86,21 @@ pub struct QuietHours {
 impl QuietHours {
     /// Whether `at` falls in the quiet period (VTI-CAL-042), and when it ends.
     #[must_use]
-    pub fn covers(&self, at: DateTime<Utc>) -> Option<DateTime<Utc>> {
-        let tz: chrono_tz::Tz = self.time_zone.parse().ok()?;
-        let start = NaiveTime::parse_from_str(&self.starts_at, "%H:%M").ok()?;
-        let end = NaiveTime::parse_from_str(&self.ends_at, "%H:%M").ok()?;
-        let local = at.with_timezone(&tz);
-        let date = local.date_naive();
+    pub fn covers(&self, at: SystemTime) -> Option<SystemTime> {
+        let tz = calendar_tz::Zone::parse(&self.time_zone)?;
+        let start = calendar_tz::parse_time(&self.starts_at, "%H:%M")?;
+        let end = calendar_tz::parse_time(&self.ends_at, "%H:%M")?;
+        let date = tz.instant_to_local(at)?.date();
         // The period that could contain `at`: started today, or (past midnight) yesterday.
-        for start_date in [date, date.pred_opt()?] {
-            let s = start_date.and_time(start);
+        for start_date in [date, date.previous_day()?] {
+            let s = PrimitiveDateTime::new(start_date, start);
             let e = if end > start {
-                start_date.and_time(end)
+                PrimitiveDateTime::new(start_date, end)
             } else {
-                start_date.succ_opt()?.and_time(end)
+                PrimitiveDateTime::new(start_date.next_day()?, end)
             };
-            let s = tz.from_local_datetime(&s).earliest()?.with_timezone(&Utc);
-            let e = tz.from_local_datetime(&e).earliest()?.with_timezone(&Utc);
+            let s = tz.local_to_instant(s)?;
+            let e = tz.local_to_instant(e)?;
             if s <= at && at < e {
                 return Some(e);
             }
@@ -108,9 +111,9 @@ impl QuietHours {
     /// Well formed: both clocks parse, the zone is known and the period is not empty.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        self.time_zone.parse::<chrono_tz::Tz>().is_ok()
-            && NaiveTime::parse_from_str(&self.starts_at, "%H:%M").is_ok()
-            && NaiveTime::parse_from_str(&self.ends_at, "%H:%M").is_ok()
+        calendar_tz::zone_is_valid(&self.time_zone)
+            && calendar_tz::parse_time(&self.starts_at, "%H:%M").is_some()
+            && calendar_tz::parse_time(&self.ends_at, "%H:%M").is_some()
             && self.starts_at != self.ends_at
     }
 }
@@ -124,8 +127,12 @@ pub struct Settings {
     pub default_reminder_minutes: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_hours: Option<QuietHours>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub updated_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_by: Option<String>,
 }
@@ -176,7 +183,8 @@ pub struct Entry {
     pub event: Value,
     /// `Registration` as received.
     pub registration: Value,
-    pub read_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub read_at: SystemTime,
     /// The event is held by a person — `community` is then its host — and was read from that
     /// host as the invited identifier (VTI-PEV-030). Named by `host` in `vta/calendar/list` 0.3
     /// and left out of a 0.1 answer, which can name only a community.
@@ -210,7 +218,7 @@ impl Entry {
     }
     /// The instants the event runs, from its local start, zone and duration.
     #[must_use]
-    pub fn period(&self) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    pub fn period(&self) -> Option<(SystemTime, SystemTime)> {
         period_of(self.event.get("when")?)
     }
     /// A reminder may fire for it (VTI-CAL-040).
@@ -222,26 +230,20 @@ impl Entry {
 
 /// JSCalendar `when` as instants: local `start` in `timeZone`, plus `duration`.
 #[must_use]
-pub fn period_of(when: &Value) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-    let tz: chrono_tz::Tz = when.get("timeZone")?.as_str()?.parse().ok()?;
-    let local =
-        NaiveDateTime::parse_from_str(when.get("start")?.as_str()?, "%Y-%m-%dT%H:%M:%S").ok()?;
+pub fn period_of(when: &Value) -> Option<(SystemTime, SystemTime)> {
+    let tz = calendar_tz::Zone::parse(when.get("timeZone")?.as_str()?)?;
+    let local = calendar_tz::parse_local(when.get("start")?.as_str()?, "%Y-%m-%dT%H:%M:%S")?;
     let duration = parse_duration(when.get("duration")?.as_str()?)?;
-    let mut start = None;
-    for step in 0..=16 {
-        match tz.from_local_datetime(&(local + Duration::minutes(15 * step))) {
-            chrono::LocalResult::Single(t) | chrono::LocalResult::Ambiguous(t, _) => {
-                start = Some(t.with_timezone(&Utc));
-                break;
-            }
-            chrono::LocalResult::None => {}
-        }
-    }
-    let start = start?;
-    Some((start, start + duration))
+    // A start in a skipped hour moves on by quarter hours to the first time that exists; one
+    // in a repeated hour is its earlier instant.
+    let start = (0..=16i64).find_map(|step| {
+        calendar_tz::add_local(local, time::Duration::minutes(15 * step))
+            .and_then(|l| tz.local_to_instant(l))
+    })?;
+    Some((start, clock::add(start, duration)))
 }
 
-/// A JSCalendar duration (`P1W2DT3H4M5S`).
+/// A JSCalendar duration (`P1W2DT3H4M5S`); `None` when it is not one, or too long to hold.
 #[must_use]
 pub fn parse_duration(s: &str) -> Option<Duration> {
     let rest = s.strip_prefix('P')?;
@@ -258,7 +260,7 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
                 num.push(c);
             } else {
                 let (_, secs) = units.iter().find(|(u, _)| *u == c)?;
-                total += num.parse::<i64>().ok()? * secs;
+                total = total.checked_add(num.parse::<i64>().ok()?.checked_mul(*secs)?)?;
                 num.clear();
             }
         }
@@ -268,7 +270,10 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
     if let Some(t) = time {
         take(t, &[('H', 3_600), ('M', 60), ('S', 1)])?;
     }
-    (!rest.is_empty()).then(|| Duration::seconds(total))
+    if rest.is_empty() {
+        return None;
+    }
+    u64::try_from(total).ok().map(Duration::from_secs)
 }
 
 /// Where the VTA stands with one community: the last read it completed (VTI-CAL-012).
@@ -278,11 +283,19 @@ pub struct ReadMark {
     pub context_id: String,
     pub community: String,
     pub identifier: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_read_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub last_read_at: Option<SystemTime>,
     /// The `updatedSince` the next read asks for: when the last completed read started.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub since: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub since: Option<SystemTime>,
 }
 
 /// The principal's own reminders for one event (VTI-CAL-041).
@@ -304,12 +317,22 @@ pub struct Feed {
     pub context_ids: Vec<String>,
     pub detail: String,
     pub tiers: Vec<String>,
-    pub created_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<DateTime<Utc>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_fetched_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub revoked_at: Option<SystemTime>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub last_fetched_at: Option<SystemTime>,
     #[serde(default)]
     pub fetch_count: u64,
     /// Who created it, whose standing the feed's contexts follow (VTI-CAL-055).
@@ -321,7 +344,7 @@ pub struct Feed {
 
 impl Feed {
     #[must_use]
-    pub fn live(&self, now: DateTime<Utc>) -> bool {
+    pub fn live(&self, now: SystemTime) -> bool {
         self.revoked_at.is_none() && self.expires_at > now
     }
 
@@ -357,7 +380,8 @@ pub struct Receipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
     pub reply_type: String,
-    pub received_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub received_at: SystemTime,
     pub document: Value,
     pub document_digest: String,
 }
@@ -388,10 +412,15 @@ pub struct BusyShare {
     pub holder: String,
     pub page_id: String,
     pub enabled: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_shared_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub last_shared_at: Option<SystemTime>,
     pub updated_by: String,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 impl BusyShare {
@@ -599,7 +628,7 @@ pub fn due_reminders(
     entry: &Entry,
     offsets: &[u32],
     quiet: Option<&QuietHours>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Vec<u32> {
     let Some((start, _)) = entry.period() else {
         return Vec::new();
@@ -616,7 +645,7 @@ pub fn due_reminders(
         .iter()
         .copied()
         .filter(|o| !fired.contains(o))
-        .filter(|o| start - Duration::minutes(i64::from(*o)) <= now)
+        .filter(|o| clock::sub(start, Duration::from_secs(u64::from(*o) * 60)) <= now)
         .collect();
     if !due.is_empty() && quiet.and_then(|q| q.covers(now)).is_some() {
         due.clear();
@@ -631,24 +660,25 @@ pub fn due_reminders(
 /// ninety days ahead of `now`, and nothing else.
 #[must_use]
 pub fn busy_intervals(
-    periods: &[(DateTime<Utc>, DateTime<Utc>)],
-    now: DateTime<Utc>,
-) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
-    let horizon = now + Duration::days(BUSY_HORIZON_DAYS);
+    periods: &[(SystemTime, SystemTime)],
+    now: SystemTime,
+) -> Vec<(SystemTime, SystemTime)> {
+    let horizon = clock::add_secs(now, BUSY_HORIZON_DAYS * 86_400);
     let q = 900i64;
-    let floor = |t: DateTime<Utc>| {
-        DateTime::from_timestamp(t.timestamp().div_euclid(q) * q, 0).unwrap_or(t)
-    };
-    let ceil = |t: DateTime<Utc>| {
-        let s = t.timestamp();
-        let c = if s.rem_euclid(q) == 0 && t.timestamp_subsec_nanos() == 0 {
-            s
+    let floor =
+        |t: SystemTime| clock::from_unix_secs(clock::unix_secs(t).div_euclid(q) * q).unwrap_or(t);
+    let ceil = |t: SystemTime| {
+        let s = clock::unix_secs(t);
+        let c = if s.rem_euclid(q) == 0 && clock::from_unix_secs(s) == Some(t) {
+            Some(s)
         } else {
-            (s.div_euclid(q) + 1) * q
+            s.div_euclid(q)
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(q))
         };
-        DateTime::from_timestamp(c, 0).unwrap_or(t)
+        c.and_then(clock::from_unix_secs).unwrap_or(t)
     };
-    let mut v: Vec<(DateTime<Utc>, DateTime<Utc>)> = periods
+    let mut v: Vec<(SystemTime, SystemTime)> = periods
         .iter()
         .filter(|(s, e)| *e > now && *s < horizon)
         // The end is clipped to the last quarter hour within the horizon, never rounded past
@@ -657,7 +687,7 @@ pub fn busy_intervals(
         .filter(|(s, e)| s < e)
         .collect();
     v.sort();
-    let mut merged: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    let mut merged: Vec<(SystemTime, SystemTime)> = Vec::new();
     for (s, e) in v {
         match merged.last_mut() {
             Some(last) if s <= last.1 => last.1 = last.1.max(e),
@@ -681,8 +711,8 @@ pub struct Listed {
     pub only_in_0_4: bool,
     pub event_id: String,
     pub tier: &'static str,
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
+    pub start: SystemTime,
+    pub end: SystemTime,
     pub wire: Value,
 }
 
@@ -703,12 +733,7 @@ async fn notified(state: &AppState, ctx: &str) -> Result<Vec<Listed>, AppError> 
             continue;
         }
         let n = &rec.notification;
-        let at = |k: &str| {
-            n.get(k)
-                .and_then(Value::as_str)
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|t| t.with_timezone(&Utc))
-        };
+        let at = |k: &str| n.get(k).and_then(Value::as_str).and_then(clock::parse);
         let (Some(start), Some(end)) = (at("validFrom"), at("validUntil")) else {
             continue;
         };
@@ -874,7 +899,8 @@ pub struct ActionRecord {
     pub identifier: String,
     /// `MeetingActionItem` as received.
     pub item: Value,
-    pub read_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub read_at: SystemTime,
 }
 
 /// The principal's action items in `ctx`, each at its due date: `mine`, held by its
@@ -893,8 +919,7 @@ async fn action_items(state: &AppState, ctx: &str) -> Result<Vec<Listed>, AppErr
         let Some(due) = it
             .get("dueAt")
             .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&Utc))
+            .and_then(clock::parse)
         else {
             continue;
         };
@@ -1001,8 +1026,8 @@ async fn sessions(state: &AppState, ctx: &str) -> Result<Vec<Listed>, AppError> 
 pub async fn list(
     state: &AppState,
     contexts: &[String],
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: SystemTime,
+    to: SystemTime,
     tiers: &[String],
     with_0_3: bool,
     with_0_4: bool,
@@ -1140,7 +1165,7 @@ pub struct SyncResult {
     pub community: String,
     pub status: &'static str,
     pub changed: u64,
-    pub last_read_at: Option<DateTime<Utc>>,
+    pub last_read_at: Option<SystemTime>,
     pub code: Option<String>,
 }
 
@@ -1190,7 +1215,7 @@ async fn read_community(
     state: &AppState,
     auth: &AuthClaims,
     m: &Membership,
-    since: Option<DateTime<Utc>>,
+    since: Option<SystemTime>,
 ) -> Result<ReadOutcome, AppError> {
     #[cfg(test)]
     if let Some(asked) = crate::operations::agenda::test_seam::answer_as(
@@ -1298,7 +1323,7 @@ async fn read_actions(
     auth: &AuthClaims,
     ctx: &str,
     m: &Membership,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     let Some(resolver) = state.did_resolver.as_ref() else {
         return Ok(());
@@ -1380,7 +1405,7 @@ async fn read_actions(
 /// the invitation names, with `vta/events/invitee/mine/list` (VTI-PEV-030) — only from a host
 /// whose invitation the VTA holds, in a context whose reading is on. The answers are held as
 /// entries named by the host (`host_held`), replacing earlier ones (VTI-CAL-013).
-async fn read_hosts(state: &AppState, ctx: &str, now: DateTime<Utc>) -> Result<(), AppError> {
+async fn read_hosts(state: &AppState, ctx: &str, now: SystemTime) -> Result<(), AppError> {
     use std::collections::BTreeSet;
     let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
     for (_, raw) in state
@@ -1494,7 +1519,7 @@ async fn read_hosts(state: &AppState, ctx: &str, now: DateTime<Utc>) -> Result<(
 pub async fn sync_context(
     state: &AppState,
     ctx: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<SyncResult>, AppError> {
     let ks = &state.calendar_ks;
     let s = settings(ks, ctx).await?;
@@ -1536,7 +1561,7 @@ pub async fn sync_context(
                         community: m.community.clone(),
                         identifier: m.identifier.clone(),
                         last_read_at: Some(now),
-                        since: Some(started - Duration::seconds(60)),
+                        since: Some(clock::sub(started, Duration::from_secs(60))),
                     },
                 )
                 .await?;
@@ -1589,12 +1614,21 @@ pub struct PersonaRead {
     pub context_id: String,
     pub community: String,
     pub persona: String,
-    pub noted_at: DateTime<Utc>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_read_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub noted_at: SystemTime,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub last_read_at: Option<SystemTime>,
     /// The `updatedSince` the next read asks for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub since: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub since: Option<SystemTime>,
 }
 
 fn pread_prefix(ctx: &str) -> String {
@@ -1628,7 +1662,7 @@ pub async fn note_persona(
             context_id: ctx.to_string(),
             community: community.to_string(),
             persona: persona.to_string(),
-            noted_at: Utc::now(),
+            noted_at: clock::now(),
             last_read_at: None,
             since: None,
         },
@@ -1655,7 +1689,7 @@ pub async fn persona_reads(ks: &KeyspaceHandle, ctx: &str) -> Result<Vec<Persona
 pub async fn sync_personas(
     state: &AppState,
     ctx: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<SyncResult>, AppError> {
     let ks = &state.calendar_ks;
     if !settings(ks, ctx).await?.sync {
@@ -1686,7 +1720,7 @@ pub async fn sync_personas(
                     pread_key(ctx, &p.community, &p.persona),
                     &PersonaRead {
                         last_read_at: Some(now),
-                        since: Some(now - Duration::seconds(60)),
+                        since: Some(clock::sub(now, Duration::from_secs(60))),
                         ..p.clone()
                     },
                 )
@@ -1724,7 +1758,7 @@ async fn hold_read(
     ctx: &str,
     m: &Membership,
     items: Vec<(Value, Value)>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<u64, AppError> {
     let ks = &state.calendar_ks;
     let _g = WRITE_LOCK.lock().await;
@@ -1782,7 +1816,7 @@ pub async fn update_settings(
     sync: Option<bool>,
     default_reminder_minutes: Option<Vec<u32>>,
     quiet_hours: Option<Option<QuietHours>>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Settings, AppError> {
     let _g = WRITE_LOCK.lock().await;
     let ks = &state.calendar_ks;
@@ -1887,8 +1921,8 @@ pub async fn create_feed(
     contexts: Vec<String>,
     detail: &str,
     tiers: Vec<String>,
-    expires_at: DateTime<Utc>,
-    now: DateTime<Utc>,
+    expires_at: SystemTime,
+    now: SystemTime,
 ) -> Result<(Feed, String), AppError> {
     let mut raw = [0u8; 32];
     rand::fill(&mut raw);
@@ -1940,7 +1974,7 @@ pub async fn put_feed(state: &AppState, f: &Feed) -> Result<(), AppError> {
 pub async fn open_feed(
     state: &AppState,
     token: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<Feed>, AppError> {
     let ks = &state.calendar_ks;
     let digest = hex_digest(token.as_bytes());
@@ -1992,8 +2026,8 @@ fn ics_escape(s: &str) -> String {
         .replace('\n', "\\n")
 }
 
-fn ics_time(t: DateTime<Utc>) -> String {
-    t.format("%Y%m%dT%H%M%SZ").to_string()
+fn ics_time(t: SystemTime) -> String {
+    calendar_tz::ical_utc(t)
 }
 
 /// An iCalendar object of `listed`, carrying only what `detail` admits (VTI-CAL-053): titles
@@ -2001,7 +2035,7 @@ fn ics_time(t: DateTime<Utc>) -> String {
 /// principal; a notified entry only as busy time. Event UIDs are derived from `uid_salt` and
 /// the event, so they differ between feeds.
 #[must_use]
-pub fn to_ics(listed: &[Listed], detail: &str, uid_salt: &str, now: DateTime<Utc>) -> String {
+pub fn to_ics(listed: &[Listed], detail: &str, uid_salt: &str, now: SystemTime) -> String {
     let mut out = String::from(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//OpenVTC//VTA calendar//EN\r\nCALSCALE:GREGORIAN\r\n",
     );
@@ -2083,7 +2117,7 @@ pub async fn deposit_receipt(
     state: &AppState,
     ctx: &str,
     document: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(Receipt, bool), ReceiptError> {
     let ty = document.get("type").and_then(Value::as_str).unwrap_or("");
     if !receipt_type(ty) {
@@ -2118,7 +2152,7 @@ pub async fn deposit_host_receipt(
     state: &AppState,
     ctx: &str,
     document: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(Receipt, bool), ReceiptError> {
     let ty = document.get("type").and_then(Value::as_str).unwrap_or("");
     if !host_receipt_type(ty) {
@@ -2133,7 +2167,7 @@ async fn keep_receipt(
     state: &AppState,
     ctx: &str,
     document: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(Receipt, bool), ReceiptError> {
     let ty = document.get("type").and_then(Value::as_str).unwrap_or("");
     let issuer = document
@@ -2221,7 +2255,7 @@ async fn keep_receipt(
 ///
 /// # Errors
 /// A store failure.
-pub async fn remind_once(state: &AppState, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn remind_once(state: &AppState, now: SystemTime) -> Result<usize, AppError> {
     let ks = &state.calendar_ks;
     let mut fired_total = 0;
     let mut contexts_fired: BTreeSet<String> = BTreeSet::new();
@@ -2383,7 +2417,7 @@ pub async fn put_entry(ks: &KeyspaceHandle, e: &Entry) -> Result<(), AppError> {
 /// page's own, which reads its member's events there itself (VTI-BKG-022). Notified events are
 /// not the principal's time.
 #[must_use]
-pub fn busy_periods(entries: &[Entry], community: &str) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+pub fn busy_periods(entries: &[Entry], community: &str) -> Vec<(SystemTime, SystemTime)> {
     entries
         .iter()
         .filter(|e| e.community != community)
@@ -2401,8 +2435,8 @@ pub fn owed(
     syncing: bool,
     entries: &[Entry],
     community: &str,
-    now: DateTime<Utc>,
-) -> Option<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
+    now: SystemTime,
+) -> Option<Vec<(SystemTime, SystemTime)>> {
     owed_with(share, syncing, entries, &[], community, now)
 }
 
@@ -2413,10 +2447,10 @@ pub fn owed_with(
     share: &BusyShare,
     syncing: bool,
     entries: &[Entry],
-    elsewhere: &[(DateTime<Utc>, DateTime<Utc>)],
+    elsewhere: &[(SystemTime, SystemTime)],
     community: &str,
-    now: DateTime<Utc>,
-) -> Option<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
+    now: SystemTime,
+) -> Option<Vec<(SystemTime, SystemTime)>> {
     if share.enabled && syncing {
         let mut periods = busy_periods(entries, community);
         periods.extend_from_slice(elsewhere);
@@ -2432,7 +2466,7 @@ async fn send_busy(
     auth: &AuthClaims,
     m: &Membership,
     page_id: &str,
-    intervals: &[(DateTime<Utc>, DateTime<Utc>)],
+    intervals: &[(SystemTime, SystemTime)],
 ) -> Result<bool, AppError> {
     let Some(resolver) = state.did_resolver.as_ref() else {
         return Ok(false);
@@ -2486,11 +2520,7 @@ async fn send_busy(
 ///
 /// # Errors
 /// A store failure.
-pub async fn supply_busy(
-    state: &AppState,
-    ctx: &str,
-    now: DateTime<Utc>,
-) -> Result<usize, AppError> {
+pub async fn supply_busy(state: &AppState, ctx: &str, now: SystemTime) -> Result<usize, AppError> {
     let ks = &state.calendar_ks;
     let shares = busy_shares(ks, ctx).await?;
     if shares.is_empty() {
@@ -2540,7 +2570,7 @@ pub async fn sweep_loop(state: AppState) {
     let mut passes = 0u64;
     loop {
         tick.tick().await;
-        if let Err(e) = remind_once(&state, Utc::now()).await {
+        if let Err(e) = remind_once(&state, clock::now()).await {
             tracing::warn!(error = %e, "calendar reminder pass failed; the next pass tries again");
         }
         // Hosted events' invitations: every revision not yet sent, each minute — the one
@@ -2564,23 +2594,23 @@ pub async fn sweep_loop(state: AppState) {
             match vta_support::contexts::list_contexts(&state.contexts_ks).await {
                 Ok(cs) => {
                     for c in cs {
-                        if let Err(e) = sync_context(&state, &c.id, Utc::now()).await {
+                        if let Err(e) = sync_context(&state, &c.id, clock::now()).await {
                             tracing::warn!(context = %c.id, error = %e, "calendar sync pass failed; the next pass tries again");
                         }
-                        if let Err(e) = supply_busy(&state, &c.id, Utc::now()).await {
+                        if let Err(e) = supply_busy(&state, &c.id, clock::now()).await {
                             tracing::warn!(context = %c.id, error = %e, "busy times could not be supplied; the next pass tries again");
                         }
                         // Find-a-time: notified polls answered from the calendar just read
                         // (VTI-CAL-062 – 066) — the one retry owner of those answers.
                         if let Err(e) =
-                            super::poll_answering::settle(&state, &c.id, Utc::now()).await
+                            super::poll_answering::settle(&state, &c.id, clock::now()).await
                         {
                             tracing::warn!(context = %c.id, error = %e, "scheduling polls could not be answered; the next pass tries again");
                         }
                         // A person's requests to find a time, answered from the same calendar
                         // where the principal chose so (VTI-PEV-060 – 062).
                         if let Err(e) =
-                            super::findtime::settle_invitee(&state, &c.id, Utc::now()).await
+                            super::findtime::settle_invitee(&state, &c.id, clock::now()).await
                         {
                             tracing::warn!(context = %c.id, error = %e, "requests to find a time could not be answered; the next pass tries again");
                         }
@@ -2595,7 +2625,7 @@ pub async fn sweep_loop(state: AppState) {
             match vta_support::contexts::list_contexts(&state.contexts_ks).await {
                 Ok(cs) => {
                     for c in cs {
-                        if let Err(e) = sync_personas(&state, &c.id, Utc::now()).await {
+                        if let Err(e) = sync_personas(&state, &c.id, clock::now()).await {
                             tracing::warn!(context = %c.id, error = %e, "persona read failed; the next pass tries again");
                         }
                     }
@@ -2611,7 +2641,129 @@ pub async fn sweep_loop(state: AppState) {
 mod tests {
     use super::*;
 
-    fn shared(enabled: bool, last: Option<DateTime<Utc>>) -> BusyShare {
+    #[test]
+    fn settings_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<Settings>(
+            r#"{"contextId":"ctx","sync":true,"defaultReminderMinutes":[15],"updatedAt":"{T}","updatedBy":"did:example:me"}"#,
+        );
+    }
+
+    #[test]
+    fn entry_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<Entry>(
+            r#"{"contextId":"ctx","community":"did:example:c","identifier":"did:example:me","eventId":"evt_A","event":{"eventId":"evt_A"},"registration":{"status":"going"},"readAt":"{T}","firedSequence":2,"fired":[15]}"#,
+        );
+    }
+
+    #[test]
+    fn read_mark_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<ReadMark>(
+            r#"{"contextId":"ctx","community":"did:example:c","identifier":"did:example:me","lastReadAt":"{T}","since":"{T}"}"#,
+        );
+    }
+
+    #[test]
+    fn read_mark_without_instants_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<ReadMark>(
+            r#"{"contextId":"ctx","community":"did:example:c","identifier":"did:example:me"}"#,
+        );
+    }
+
+    #[test]
+    fn feed_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<Feed>(
+            r#"{"feedId":"fd_1","label":"Mine","contextIds":["ctx"],"detail":"titles","tiers":["mine"],"createdAt":"{T}","expiresAt":"{T}","revokedAt":"{T}","lastFetchedAt":"{T}","fetchCount":3,"createdBy":"did:example:me","tokenDigest":"ab","uidSalt":"s"}"#,
+        );
+    }
+
+    #[test]
+    fn receipt_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<Receipt>(
+            r#"{"receiptId":"r1","contextId":"ctx","community":"did:example:c","eventId":"evt_A","replyType":"x","receivedAt":"{T}","document":{"id":"d"},"documentDigest":"ab"}"#,
+        );
+    }
+
+    #[test]
+    fn busy_share_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<BusyShare>(
+            r#"{"contextId":"ctx","holder":"did:example:h","pageId":"bkp_1","enabled":true,"lastSharedAt":"{T}","updatedBy":"did:example:me","updatedAt":"{T}"}"#,
+        );
+    }
+
+    #[test]
+    fn action_record_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<ActionRecord>(
+            r#"{"contextId":"ctx","community":"did:example:c","identifier":"did:example:me","item":{"actionId":"a"},"readAt":"{T}"}"#,
+        );
+    }
+
+    #[test]
+    fn persona_read_chrono_form_round_trips() {
+        crate::clock::assert_chrono_forms_round_trip::<PersonaRead>(
+            r#"{"contextId":"ctx","community":"did:example:c","persona":"did:example:p","notedAt":"{T}","lastReadAt":"{T}","since":"{T}"}"#,
+        );
+    }
+
+    /// The wire forms write whole seconds with `Z`, as `to_rfc3339_opts(Secs, true)` did.
+    #[test]
+    fn wire_stamps_keep_their_form() {
+        let t = at("2026-12-05T10:00:00.123456789Z");
+        let mut s = Settings::default_for("ctx");
+        s.updated_at = Some(t);
+        assert_eq!(s.to_wire()["updatedAt"], json!("2026-12-05T10:00:00Z"));
+    }
+
+    /// A feed's lines are byte for byte what they were: `DTSTAMP`, `DTSTART`, `DTEND` in
+    /// `%Y%m%dT%H%M%SZ`, fractions dropped.
+    #[test]
+    fn a_feed_line_keeps_its_form() {
+        let e = entry("2026-12-01T18:00:00", "going", 1);
+        let (start, end) = e.period().unwrap();
+        let l = Listed {
+            context_id: "ctx".into(),
+            community: e.community.clone(),
+            only_in_0_3: false,
+            only_in_0_4: false,
+            event_id: e.event_id.clone(),
+            tier: "mine",
+            start,
+            end,
+            wire: json!({ "event": e.event }),
+        };
+        let ics = to_ics(&[l], "titles", "salt", at("2026-11-30T08:09:10.999Z"));
+        assert!(ics.contains("\r\nDTSTAMP:20261130T080910Z\r\nDTSTART:20261201T180000Z\r\nDTEND:20261201T200000Z\r\nSUMMARY:Soldering night\r\n"), "{ics}");
+    }
+
+    /// A start is read in its zone: a skipped hour moves on to the first quarter hour that
+    /// exists, a repeated one is its earlier instant; a duration too long to hold is refused.
+    #[test]
+    fn a_period_is_read_in_its_zone() {
+        let when = |start: &str, zone: &str| json!({ "start": start, "timeZone": zone, "duration": "PT1H" });
+        assert_eq!(
+            period_of(&when("2026-03-29T01:30:00", "Europe/London")),
+            Some((at("2026-03-29T01:00:00Z"), at("2026-03-29T02:00:00Z")))
+        );
+        assert_eq!(
+            period_of(&when("2026-11-01T01:30:00", "America/New_York")),
+            Some((at("2026-11-01T05:30:00Z"), at("2026-11-01T06:30:00Z")))
+        );
+        assert_eq!(
+            period_of(&when("2026-07-01T09:00:00", "Europe/London")).map(|p| p.0),
+            Some(at("2026-07-01T08:00:00Z"))
+        );
+        assert_eq!(period_of(&when("2026-07-01T09:00:00", "Mars/Base")), None);
+        assert_eq!(period_of(&when("2026-07-01 09:00:00", "UTC")), None);
+        assert_eq!(
+            parse_duration("P1W2DT3H4M5S"),
+            Some(Duration::from_secs(788_645))
+        );
+        assert_eq!(parse_duration("PT"), None);
+        assert_eq!(parse_duration("P"), None);
+        assert_eq!(parse_duration("P99999999999999999D"), None);
+        assert_eq!(parse_duration("P9223372036854775807W"), None);
+    }
+
+    fn shared(enabled: bool, last: Option<SystemTime>) -> BusyShare {
         BusyShare {
             context_id: "ctx".into(),
             holder: "did:example:me".into(),
@@ -2619,7 +2771,7 @@ mod tests {
             enabled,
             last_shared_at: last,
             updated_by: "did:example:me".into(),
-            updated_at: Utc::now(),
+            updated_at: clock::now(),
         }
     }
 
@@ -2627,10 +2779,11 @@ mod tests {
     /// choice stands; an empty supply once after it is withdrawn; nothing otherwise.
     #[test]
     fn vti_cal_060_what_a_page_is_owed() {
-        let now = Utc::now();
-        let soon = (now + Duration::days(2))
-            .format("%Y-%m-%dT10:00:00")
-            .to_string();
+        let now = clock::now();
+        let soon = format!(
+            "{}T10:00:00",
+            calendar_tz::date_text(calendar_tz::utc_date(clock::add_secs(now, 2 * 86_400)))
+        );
         let mut here = entry(&soon, "going", 0);
         here.community = "did:example:page-community".into();
         let elsewhere = entry(&soon, "going", 0);
@@ -2641,7 +2794,7 @@ mod tests {
 
         let on = owed(&shared(true, None), true, &held, page, now).unwrap();
         assert_eq!(on.len(), 1, "only the going event from another community");
-        assert_eq!((on[0].1 - on[0].0).num_hours(), 2);
+        assert_eq!(clock::secs_between(on[0].1, on[0].0) / 3600, 2);
         assert!(owed(&shared(true, None), false, &held, page, now).is_none());
         assert_eq!(
             owed(&shared(false, Some(now)), true, &held, page, now),
@@ -2653,14 +2806,14 @@ mod tests {
     /// VTI-BKG-040: an interval past the horizon ends on the last quarter hour within it.
     #[test]
     fn vti_bkg_040_busy_never_reaches_past_ninety_days() {
-        let now = DateTime::parse_from_rfc3339("2026-11-28T10:07:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let far = now + Duration::days(200);
-        let v = busy_intervals(&[(now + Duration::days(89), far)], now);
+        let now = at("2026-11-28T10:07:00Z");
+        let far = clock::add_secs(now, 200 * 86_400);
+        let v = busy_intervals(&[(clock::add_secs(now, 89 * 86_400), far)], now);
         assert_eq!(v.len(), 1);
-        assert!(v[0].1 <= now + Duration::days(BUSY_HORIZON_DAYS));
-        assert_eq!(v[0].1.timestamp() % 900, 0);
+        assert!(v[0].1 <= clock::add_secs(now, BUSY_HORIZON_DAYS * 86_400));
+        assert_eq!(clock::unix_secs(v[0].1) % 900, 0);
+        assert_eq!(v[0].1, at("2027-02-26T10:00:00Z"));
+        assert_eq!(v[0].0, at("2027-02-25T10:00:00Z"));
     }
 
     fn entry(start: &str, status: &str, sequence: u64) -> Entry {
@@ -2677,15 +2830,15 @@ mod tests {
                 "sequence": sequence,
             }),
             registration: json!({ "status": status }),
-            read_at: Utc::now(),
+            read_at: clock::now(),
             host_held: false,
             fired_sequence: 0,
             fired: Vec::new(),
         }
     }
 
-    fn at(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn at(s: &str) -> SystemTime {
+        clock::parse(s).unwrap()
     }
 
     /// VTI-CAL-041: an alert beats the default; an empty alert removes reminders; a withdrawn
@@ -2809,7 +2962,7 @@ mod tests {
             end,
             wire: json!({ "event": e.event, "identifier": "did:example:me" }),
         };
-        let now = Utc::now();
+        let now = clock::now();
         let a = to_ics(std::slice::from_ref(&l), "titles", "salt-a", now);
         let b = to_ics(std::slice::from_ref(&l), "titles", "salt-b", now);
         assert!(a.contains("SUMMARY:Soldering night"));
@@ -2843,7 +2996,7 @@ mod tests {
             end,
             wire: json!({ "event": e.event }),
         };
-        let now = Utc::now();
+        let now = clock::now();
         let places = to_ics(std::slice::from_ref(&l), "titlesAndPlaces", "salt", now);
         assert!(
             places.contains("LOCATION:Mill Lane\\, Riverside\r\n"),

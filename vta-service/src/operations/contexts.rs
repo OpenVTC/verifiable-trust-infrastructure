@@ -1,4 +1,3 @@
-use chrono::Utc;
 use tracing::info;
 
 use vta_sdk::protocols::context_management::{
@@ -167,7 +166,7 @@ pub async fn create_context(
     let (index, base_path) =
         allocate_context_index(contexts_ks, &base_prefix, &counter_key).await?;
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let record = ContextRecord {
         id: full_id,
         name,
@@ -176,8 +175,8 @@ pub async fn create_context(
         parent: parent_field,
         base_path,
         index,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
         context_policy: None,
     };
 
@@ -254,7 +253,7 @@ pub async fn update_context(
     if let Some(context_policy) = params.context_policy {
         record.context_policy = Some(context_policy);
     }
-    record.updated_at = std::time::SystemTime::from(Utc::now());
+    record.updated_at = crate::clock::now();
 
     store_context(contexts_ks, &record).await?;
 
@@ -386,7 +385,7 @@ pub async fn update_context_did(
     // has no DID is not an error — the requested state already holds. The DID
     // itself is untouched: it can be assigned again, or now deleted.
     let previous = std::mem::replace(&mut record.did, did);
-    record.updated_at = std::time::SystemTime::from(Utc::now());
+    record.updated_at = crate::clock::now();
 
     store_context(contexts_ks, &record).await?;
 
@@ -527,7 +526,7 @@ async fn provision_context_did(
     require_did_is_a_context_key(keys_ks, auth, id, &did).await?;
 
     record.did = Some(did);
-    record.updated_at = std::time::SystemTime::from(Utc::now());
+    record.updated_at = crate::clock::now();
     if !crate::contexts::store_context_if_unchanged(contexts_ks, &record, raw).await? {
         // Someone wrote the record after it was read. Not necessarily its DID —
         // a rename also counts — so this is a conflict to re-read and retry,
@@ -2758,7 +2757,7 @@ mod tests {
     async fn seed_context_rows(ks: &OwnedKs, ctx: &str) {
         use vta_persona::storage as ps;
         let tag = ctx.replace('/', "-");
-        let now = Utc::now();
+        let now = crate::clock::now();
 
         // A key record, with material in both secret stores under its id —
         // an imported key's wrapped secret, an internal key's material.
@@ -2777,8 +2776,8 @@ mod tests {
             exportable: None,
             origin: vta_sdk::keys::KeyOrigin::Imported,
             purpose: None,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         ks.keys
             .insert(crate::keys::store_key(&key_id), &record)
@@ -2823,7 +2822,7 @@ mod tests {
             status: vta_vault::CredentialStatus::Valid,
             valid_from: None,
             valid_until: None,
-            received_at: now.to_rfc3339(),
+            received_at: crate::clock::rfc3339_offset(now),
             source: None,
             tags: Default::default(),
             body: b"opaque".to_vec(),
@@ -2839,7 +2838,7 @@ mod tests {
                     "id": format!("entry-{tag}"), "contextId": ctx,
                     "targets": [{"kind": "web-origin", "origin": "https://example.org"}],
                     "label": "login", "secretKind": "password",
-                    "createdAt": now.to_rfc3339(), "updatedAt": now.to_rfc3339(),
+                    "createdAt": crate::clock::rfc3339_offset(now), "updatedAt": crate::clock::rfc3339_offset(now),
                     "version": 1, "status": "active"
                 },
                 "secret": {"kind": "password", "password": "hunter2"}
@@ -2961,8 +2960,8 @@ mod tests {
             bindings: vec![],
             provider_setup_required: false,
             last_probe: None,
-            created_at: now.into(),
-            updated_at: now.into(),
+            created_at: now,
+            updated_at: now,
         };
         assert!(
             vta_external::store::insert_new(&ks.external_accounts, &account)
@@ -3230,8 +3229,8 @@ mod tests {
             exportable: None,
             origin: vta_sdk::keys::KeyOrigin::Imported,
             purpose: None,
-            created_at: std::time::SystemTime::from(Utc::now()),
-            updated_at: std::time::SystemTime::from(Utc::now()),
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
         };
         ks.keys
             .insert(crate::keys::store_key("acme-imported"), &record)
@@ -4119,8 +4118,8 @@ mod tests {
             exportable: Some(false),
             origin: vta_sdk::keys::KeyOrigin::Derived,
             purpose: None,
-            created_at: std::time::SystemTime::from(Utc::now()),
-            updated_at: std::time::SystemTime::from(Utc::now()),
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
         };
         keys_ks
             .insert(crate::keys::store_key(key_id), &record)

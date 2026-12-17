@@ -31,7 +31,6 @@
 use std::sync::Arc;
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
-use chrono::{DateTime, SecondsFormat, Utc};
 use didwebvh_rs::create::{CreateDIDConfig, create_did};
 use didwebvh_rs::log_entry::LogEntryMethods;
 use didwebvh_rs::parameters::Parameters as WebVHParameters;
@@ -296,7 +295,7 @@ pub async fn create_key_role_identity(
              \"hybrid\" first, or create it `hybrid`",
         ));
     }
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
 
     // §7: the context, then the right to mint. An unreachable context is
     // `notFound`, never a hint that it exists.
@@ -950,7 +949,7 @@ fn render_non_key(
     if let Some(url) = &deps.config.public_url {
         vars.insert_string("VTA_URL", url.clone());
     }
-    vars.insert_string("NOW", Utc::now().to_rfc3339());
+    vars.insert_string("NOW", vta_sdk::tt_time::now_rfc3339_offset());
     template
         .template
         .render_key_role_document(&vars)
@@ -991,7 +990,7 @@ async fn update_secret(
     else {
         return Err(AppError::Internal("the update key is held other than derived".into()).into());
     };
-    let now = Utc::now();
+    let now = crate::clock::now();
     let record = KeyRecord {
         owner: None,
         owner_handle: None,
@@ -1008,8 +1007,8 @@ async fn update_secret(
         // Never stored: only derives the pending update key that signs the
         // identity's first log entry (VTI-KEY-021).
         purpose: Some(vta_sdk::keys::KeyPurpose::DidUpdate),
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     let derived = crate::operations::key_custody::derive_record_key(
         deps.contexts_ks,
@@ -1070,9 +1069,7 @@ struct PreviewView<'a> {
 }
 
 fn rfc3339(secs: i64) -> String {
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
+    crate::clock::unix_rfc3339_secs(secs)
 }
 
 /// One key as the response states it (`IdentityRoleKey`).
@@ -1324,7 +1321,7 @@ async fn commit(
     let PlanSubject::Creation { context_id } = &plan.subject else {
         return Err(AppError::Internal("a creation plan for an existing identity".into()).into());
     };
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (server_id, mnemonic) = match &prepared.publish {
         Publish::Server {
             server_id,
@@ -1344,8 +1341,8 @@ async fn commit(
         pre_rotation_count: 1,
         // Key-role fragments come from the keys (VTI-KEY-150), never `#key-N`.
         next_fragment_id: 0,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     webvh_store::store_did(deps.webvh_ks, &record).await?;
     webvh_store::store_did_log(deps.webvh_ks, &prepared.did, &prepared.log_entry).await?;
@@ -1701,7 +1698,7 @@ pub async fn create_own_identity(
     let requests = layout_requests(&template.template)?;
     refuse_unlisted_key_types(type_uri, &requests)?;
 
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let response = preview(
         deps,
         plans_ks,

@@ -109,7 +109,7 @@ pub(crate) async fn proxy_login(
                 super::EntrySigningPurpose::ProxyLogin,
             )
             .await?;
-            let iat = chrono::Utc::now().timestamp().max(0) as u64;
+            let iat = crate::clock::now_secs().max(0) as u64;
             let id_token = super::build_siop_id_token(
                 siop_did,
                 signing_key_id,
@@ -184,7 +184,7 @@ pub(crate) async fn proxy_login(
 
     // Same lastUsedAt update as release — server-managed metadata, NOT a
     // version bump.
-    stored.entry.last_used_at = Some(chrono::Utc::now().to_rfc3339());
+    stored.entry.last_used_at = Some(vta_sdk::tt_time::now_rfc3339_offset());
     if let Err(e) = put_stored_vault_entry(vault_ks, &stored).await {
         tracing::warn!(
             entry_id = %stored.entry.id,
@@ -208,7 +208,10 @@ fn build_session_blob_with_bearer(
     ttl_secs: u64,
 ) -> (SessionBlob, String, String) {
     let session_id = uuid::Uuid::new_v4().to_string();
-    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl_secs as i64)).to_rfc3339();
+    let expires_at = crate::clock::rfc3339_offset(crate::clock::add(
+        crate::clock::now(),
+        std::time::Duration::from_secs(ttl_secs),
+    ));
     let blob = SessionBlob {
         session_id: session_id.clone(),
         expires_at: expires_at.clone(),
@@ -237,7 +240,10 @@ fn build_session_blob_with_cookies(
     ttl_secs: u64,
 ) -> (SessionBlob, String, String) {
     let session_id = uuid::Uuid::new_v4().to_string();
-    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl_secs as i64)).to_rfc3339();
+    let expires_at = crate::clock::rfc3339_offset(crate::clock::add(
+        crate::clock::now(),
+        std::time::Duration::from_secs(ttl_secs),
+    ));
     let blob = SessionBlob {
         session_id: session_id.clone(),
         expires_at: expires_at.clone(),

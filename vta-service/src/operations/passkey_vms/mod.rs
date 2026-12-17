@@ -43,7 +43,6 @@
 //! gate.
 
 use base64::Engine;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -157,7 +156,7 @@ async fn take_ceremony(
 }
 
 fn now_seconds() -> u64 {
-    Utc::now().timestamp() as u64
+    crate::clock::now_secs() as u64
 }
 
 fn require_public_url(config: &crate::config::AppConfig) -> Result<&str, PasskeyVmError> {

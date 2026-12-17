@@ -78,7 +78,7 @@ mod tests {
     use crate::messaging::registry::MediatorBinding;
     use crate::store::Store;
     use crate::test_support::test_app_config;
-    use chrono::{Duration, Utc};
+
     use vti_common::telemetry::RingBufferTelemetry;
 
     fn config(tmpdir: &std::path::Path) -> Arc<RwLock<AppConfig>> {
@@ -123,7 +123,7 @@ mod tests {
             &drains_ks,
             "did:m:A",
             "wss://A".into(),
-            Utc::now() + Duration::seconds(3600),
+            crate::clock::now() + std::time::Duration::from_secs(3600),
         )
         .await
         .unwrap();

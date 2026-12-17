@@ -164,7 +164,7 @@ async fn vti_ntf_086_a_collected_notification_is_held_and_answered_as_the_person
         &Default::default(),
         None,
         None,
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     )
     .await
     .unwrap();

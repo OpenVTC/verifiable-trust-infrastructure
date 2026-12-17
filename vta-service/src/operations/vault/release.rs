@@ -114,7 +114,7 @@ pub(crate) async fn release_secret(
 
     // Persist failure isn't fatal — the secret has been sealed and is on its
     // way; log so an operator can see lastUsedAt drift if it ever happens.
-    stored.entry.last_used_at = Some(chrono::Utc::now().to_rfc3339());
+    stored.entry.last_used_at = Some(vta_sdk::tt_time::now_rfc3339_offset());
     if let Err(e) = put_stored_vault_entry(vault_ks, &stored).await {
         tracing::warn!(
             entry_id = %stored.entry.id,

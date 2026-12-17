@@ -849,7 +849,7 @@ pub(crate) mod test_fixture {
         crate::webvh_store::store_did_log(webvh_ks, &did, &log)
             .await
             .expect("store log");
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         crate::webvh_store::store_did(
             webvh_ks,
             &vta_sdk::webvh::WebvhDidRecord {
@@ -862,8 +862,8 @@ pub(crate) mod test_fixture {
                 log_entry_count: 1,
                 pre_rotation_count: 0,
                 next_fragment_id: 2,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
             },
         )
         .await

@@ -26,7 +26,6 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
-use chrono::Utc;
 use didwebvh_rs::url::WebVHURL;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
@@ -1280,7 +1279,7 @@ pub async fn apply_inputs(
         id: 0,
         seed_hex: None,
         seed_enc: None,
-        created_at: Utc::now().into(),
+        created_at: crate::clock::now(),
         retired_at: None,
     };
     save_seed_record(&keys_ks, &initial_seed_record).await?;
@@ -1628,7 +1627,7 @@ pub async fn apply_inputs(
     };
     if let Some(ref did) = vta_did {
         vta_ctx.did = Some(did.clone());
-        vta_ctx.updated_at = std::time::SystemTime::from(Utc::now());
+        vta_ctx.updated_at = crate::clock::now();
         store_context(&contexts_ks, &vta_ctx)
             .await
             .map_err(|e| format!("{e}"))?;
@@ -2632,15 +2631,15 @@ async fn register_vta_did_on_host(
         .clone()
         .unwrap_or_else(|| DEFAULT_HOSTING_SERVER_ID.to_string());
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     crate::webvh_store::store_server(
         webvh_ks,
         &vta_sdk::webvh::WebvhServerRecord {
             id: server_id.clone(),
             did: hosting.server_did.clone(),
             label: Some("DID hosting (self-registered)".into()),
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         },
     )
     .await?;
@@ -3495,7 +3494,7 @@ mod tests {
     /// generation 0. Used to prove a wipe produced fresh key material and
     /// that a refusal left the existing material alone.
     #[cfg(feature = "keyring")]
-    async fn seed_record_created_at(data_dir: &Path) -> chrono::DateTime<Utc> {
+    async fn seed_record_created_at(data_dir: &Path) -> std::time::SystemTime {
         let (store, key) = open_setup_store(data_dir.parent().expect("setup root")).await;
         let keys_ks = store
             .keyspace(crate::keyspaces::KEYS)
@@ -3506,7 +3505,6 @@ mod tests {
             .expect("read seed record")
             .expect("generation 0 must exist after setup")
             .created_at
-            .into()
     }
 
     /// S6: setup makes a did:webs VTA — a key-role identity in the `vta`

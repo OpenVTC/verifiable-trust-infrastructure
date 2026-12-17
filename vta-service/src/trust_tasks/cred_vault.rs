@@ -537,7 +537,7 @@ pub(super) async fn handle_present(
         &req.nonce,
         &claims,
         req.purpose.as_deref().map(|p| p.as_str()),
-        Utc::now(),
+        std::time::SystemTime::from(Utc::now()),
     )
     .await
     {

@@ -26,9 +26,9 @@
 
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions, crypto_suites::CryptoSuite};
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use crate::error::AppError;
 use crate::operations::internal_authority::InternalAuthority;
@@ -121,8 +121,8 @@ pub async fn issue_credential(
             AppError::Internal("VTA DID not configured; cannot issue".to_string())
         })?;
 
-    let now = Utc::now();
-    let expires = now + Duration::seconds(params.validity_seconds as i64);
+    let now = crate::clock::now();
+    let expires = crate::clock::add(now, std::time::Duration::from_secs(params.validity_seconds));
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
 
     // Build the unsigned VC. `credentialSubject` = the caller's claims with
@@ -217,8 +217,8 @@ async fn store_issued(
     id: String,
     holder: &str,
     credential: Value,
-    now: DateTime<Utc>,
-    expires: DateTime<Utc>,
+    now: SystemTime,
+    expires: SystemTime,
 ) -> Result<IssuedCredentialRecord, AppError> {
     let record = IssuedCredentialRecord {
         id,
@@ -256,7 +256,7 @@ pub async fn revoke_credential(
         )));
     }
 
-    let revoked_at = rfc3339(Utc::now());
+    let revoked_at = rfc3339(crate::clock::now());
     record.revoked_at = Some(revoked_at.clone());
     record.revocation_reason = reason.map(str::to_string);
     store_put(&state.issued_credentials_ks, &record).await?;
@@ -377,8 +377,8 @@ async fn store_get(
 }
 
 /// RFC 3339 with a `Z` suffix (UTC), matching the workspace's VC timestamps.
-fn rfc3339(dt: DateTime<Utc>) -> String {
-    dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(dt: SystemTime) -> String {
+    crate::clock::rfc3339_secs(dt)
 }
 
 // ─── Listing what this agent has issued ──────────────────────────────────────
@@ -395,7 +395,7 @@ fn rfc3339(dt: DateTime<Utc>) -> String {
 /// The projection happens in one place so "a summary never carries the
 /// credential" is enforced here rather than remembered at each call site. The
 /// `credential` field of [`IssuedCredentialRecord`] is not read.
-fn summarise(record: &IssuedCredentialRecord, now: DateTime<Utc>) -> IssuedCredentialSummary {
+fn summarise(record: &IssuedCredentialRecord, now: SystemTime) -> IssuedCredentialSummary {
     IssuedCredentialSummary {
         credential_id: record.id.clone(),
         holder: record.holder.clone(),
@@ -434,12 +434,12 @@ fn credential_type_of(credential: &Value) -> Option<String> {
 /// than as expired: guessing "expired" from an unreadable timestamp would
 /// report a live credential as dead, and the failure should be visible as a
 /// credential that never expires rather than one that silently did.
-fn status_of(record: &IssuedCredentialRecord, now: DateTime<Utc>) -> IssuedCredentialStatus {
+fn status_of(record: &IssuedCredentialRecord, now: SystemTime) -> IssuedCredentialStatus {
     if record.is_revoked() {
         return IssuedCredentialStatus::Revoked;
     }
-    match DateTime::parse_from_rfc3339(&record.expires_at) {
-        Ok(expires) if expires.with_timezone(&Utc) <= now => IssuedCredentialStatus::Expired,
+    match affinidi_time::parse_rfc3339(&record.expires_at) {
+        Ok(expires) if expires <= now => IssuedCredentialStatus::Expired,
         _ => IssuedCredentialStatus::Active,
     }
 }
@@ -464,7 +464,7 @@ pub async fn list_issued(
     state: &AppState,
     filter: &ListCredentialsBody,
 ) -> Result<ListCredentialsResponse, AppError> {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let limit = filter
         .limit
         .map_or(LIST_PAGE_DEFAULT, |n| (n as usize).min(LIST_PAGE_MAX))
@@ -557,10 +557,8 @@ mod list_tests {
         }
     }
 
-    fn now() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn now() -> SystemTime {
+        affinidi_time::parse_rfc3339("2026-06-01T00:00:00Z").unwrap()
     }
 
     #[test]

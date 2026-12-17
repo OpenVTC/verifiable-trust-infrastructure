@@ -181,7 +181,7 @@ pub(super) async fn handle_create(
         }
     }
     // Item 4: held, and every invitation recorded, before anything is sent.
-    let r = ft::new_request(p, Utc::now());
+    let r = ft::new_request(p, std::time::SystemTime::from(Utc::now()));
     {
         let _g = ft::lock().await;
         if let Err(e) = ft::put(&state.calendar_ks, &r).await {
@@ -297,7 +297,7 @@ pub(super) async fn handle_close(
             None => None,
         };
         if let Some(slot) = &slot {
-            let draft = ft::draft_of(&r, slot, now);
+            let draft = ft::draft_of(&r, slot, std::time::SystemTime::from(now));
             {
                 let _e = crate::operations::hosted_events::lock().await;
                 if let Err(e) =
@@ -309,7 +309,7 @@ pub(super) async fn handle_close(
             r.event_id = Some(draft.event_id);
         }
         // Item 3.
-        ft::close(&mut r, chosen.as_deref(), now);
+        ft::close(&mut r, chosen.as_deref(), std::time::SystemTime::from(now));
         if let Err(e) = ft::put(&state.calendar_ks, &r).await {
             return app_error_to_reject(&doc, e);
         }
@@ -359,7 +359,7 @@ pub(super) async fn handle_delete(
     // A deleted request's open notifications are withdrawn: closed first, sent, then gone.
     if r.open() {
         let mut closing = r.clone();
-        ft::close(&mut closing, None, Utc::now());
+        ft::close(&mut closing, None, std::time::SystemTime::from(Utc::now()));
         let _ = ft::put(&state.calendar_ks, &closing).await;
         settle_now(state, &r.context_id, &r.request_id).await;
         let _ = ft::remove(&state.calendar_ks, &closing).await;
@@ -434,7 +434,14 @@ pub(crate) async fn handle_invitee_answer(
             Ok(None) => return not_found(&doc, t::error_codes::NOT_FOUND),
             Err(e) => return app_error_to_reject(&doc, e),
         };
-        match ft::take_answer(&mut r, call.sender, answers, &by, display_name, Utc::now()) {
+        match ft::take_answer(
+            &mut r,
+            call.sender,
+            answers,
+            &by,
+            display_name,
+            std::time::SystemTime::from(Utc::now()),
+        ) {
             Ok(()) => {}
             Err(AnswerRefusal::Closed) => {
                 return reject_declared(&doc, t::error_codes::CLOSED, "the request is closed");
@@ -688,7 +695,7 @@ pub(super) async fn handle_settings_set(
         enabled,
         also_count,
         updated_by: auth.did.clone(),
-        updated_at: Utc::now(),
+        updated_at: std::time::SystemTime::from(Utc::now()),
     };
     if let Err(e) = ft::set_setting(&state.calendar_ks, &setting).await {
         return app_error_to_reject(&doc, e);
@@ -704,7 +711,10 @@ pub(super) async fn handle_settings_set(
         ),
     )
     .await;
-    if enabled && let Err(e) = ft::settle_invitee(state, &ctx, Utc::now()).await {
+    if enabled
+        && let Err(e) =
+            ft::settle_invitee(state, &ctx, std::time::SystemTime::from(Utc::now())).await
+    {
         tracing::warn!(context = %ctx, error = %e, "requests to find a time not answered now; the sweeper retries");
     }
     respond::<t::Response>(&doc, json!({ "choice": setting.to_wire() }))

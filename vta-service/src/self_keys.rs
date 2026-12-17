@@ -561,7 +561,7 @@ pub(crate) mod tests {
         let created = create_controlled(config, &[&controller as &dyn KeySigner]).unwrap();
         let did = created.did().to_string();
         let (artifacts, state) = created.into_parts();
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = vta_sdk::tt_time::now_rfc3339_offset();
         let record = crate::webs_store::WebsDidRecord {
             did: did.clone(),
             aid: did.rsplit(':').next().unwrap().to_string(),

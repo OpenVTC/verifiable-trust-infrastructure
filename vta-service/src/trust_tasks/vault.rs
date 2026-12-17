@@ -2116,7 +2116,7 @@ pub(super) async fn handle_sign_trust_task(
             &stored.secret,
             &req.unsigned_envelope,
             req.ext.as_ref(),
-            chrono::Utc::now(),
+            std::time::SystemTime::from(chrono::Utc::now()),
         )
         .await
         {

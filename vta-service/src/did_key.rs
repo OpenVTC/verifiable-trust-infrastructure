@@ -2,7 +2,6 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
-use chrono::Utc;
 use dialoguer::Input;
 use zeroize::Zeroizing;
 
@@ -291,7 +290,7 @@ async fn import_ed25519_did_key(
         );
     }
 
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let record = KeyRecord {
         owner: None,
         owner_handle: None,
@@ -306,8 +305,8 @@ async fn import_ed25519_did_key(
         seed_id: None,
         origin: KeyOrigin::Imported,
         purpose: Some(purpose),
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     // The secret before the record that names it: a run that dies between
     // the two leaves an unreferenced secret, never a record with none.

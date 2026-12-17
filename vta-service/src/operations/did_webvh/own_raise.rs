@@ -80,7 +80,6 @@
 
 use std::time::Duration;
 
-use chrono::Utc;
 use serde_json::{Value, json};
 use tracing::{error, info, warn};
 use vta_key_roles::plan::{Plan, PlanSubject};
@@ -144,7 +143,7 @@ async fn held_raise(
     vta_did: &str,
 ) -> Result<Option<Plan>, AppError> {
     let plans = PlanStore::new(plans_ks);
-    for plan in plans.stalled(Utc::now().timestamp(), 0).await? {
+    for plan in plans.stalled(crate::clock::now_secs(), 0).await? {
         if plan.prepared.is_none() || !crate::operations::dids::role_keys::is_raise_plan(&plan) {
             continue;
         }
@@ -439,7 +438,7 @@ async fn note_host_read(
     match served_base {
         Some(version) => {
             obs.host_version_id = Some(version.to_string());
-            obs.host_read_at = Some(Utc::now().timestamp());
+            obs.host_read_at = Some(crate::clock::now_secs());
         }
         None => {
             obs.host_version_id = None;
@@ -531,7 +530,7 @@ pub async fn settle(deps: &AppendDeps<'_>) -> Result<Settled, AppError> {
     let _guard = DID_UPDATE_LOCKS.acquire(did).await;
     let plans = PlanStore::new(deps.plans_ks);
     let Some(claimed) = plans
-        .take_over(&plan.preview_id, Utc::now().timestamp(), 0)
+        .take_over(&plan.preview_id, crate::clock::now_secs(), 0)
         .await?
     else {
         return Ok(Settled::Waiting("the raise is no longer claimed".into()));
@@ -610,7 +609,7 @@ pub async fn settle(deps: &AppendDeps<'_>) -> Result<Settled, AppError> {
     }
     // The base is served: the same entry again, signed by the level-1 key the
     // served document still lists — when due.
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let mut republish = republish_state(&plan.preview_id);
     if republish.stopped {
         return Ok(Settled::Waiting(format!(
@@ -625,7 +624,7 @@ pub async fn settle(deps: &AppendDeps<'_>) -> Result<Settled, AppError> {
         )));
     }
     plans
-        .record_publish_attempt(&plan.preview_id, Utc::now().timestamp())
+        .record_publish_attempt(&plan.preview_id, crate::clock::now_secs())
         .await?;
     match as_own_ask(Some(&vta_did), publish(deps, &head.record, &full_log)).await {
         Ok(()) => {
