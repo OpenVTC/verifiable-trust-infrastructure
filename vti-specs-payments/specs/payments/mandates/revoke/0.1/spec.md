@@ -116,6 +116,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 ## Rules
 
 1. A revoked mandate MUST NOT authorise a payment that has not yet been held.
+2. A revocation fails towards stopped. The Wallet MUST make it even when it cannot write its audit record: it MUST NOT refuse or delay it for that, and MUST alert its operator that the record is missing. This holds only because revoking a mandate can do nothing but reduce what may be spent.
 
 ## Errors
 

@@ -130,9 +130,11 @@ Rules to keep:
   `next: ownerVerification`. Only the host passes `proven = true`, and only
   after it verified a proof of user verification. Never pass it from a task
   handler.
-- **A stop fails towards stopped.** `freeze`, and the revocations it makes,
-  go ahead when the audit row cannot be written (`audit_or_alert`, which
-  logs `security_alert`) or a rail cannot be reached. This is for a change
+- **A stop fails towards stopped.** The actions in `actions::STOPS`
+  (`freeze` and the revocations it makes, `cancel`, `mandates/revoke`,
+  `instruments/suspend`, `credentials/revoke`) go ahead when the audit row
+  cannot be written (`audit_stop`, which logs `security_alert`), and a
+  freeze when a rail cannot be reached. The list decides, never the caller. This is for a change
   that can only reduce what may be spent, and for nothing else: `unfreeze`,
   `resume` and every change that can start or widen spending stay under
   "audit first" and are refused without their row. When adding a task, decide

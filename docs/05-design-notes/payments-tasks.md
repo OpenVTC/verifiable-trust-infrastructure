@@ -189,8 +189,8 @@ growing an allowlist.
   - A freeze fails towards stopped: it proceeds without its audit row or a
     reachable rail, with a `security_alert`. Design note §5, *Which way a
     task fails*, classifies every task; `cancel`, `mandates/revoke`,
-    `instruments/suspend` and `credentials/revoke` are candidates for the
-    same rule and are not decided.
+    `instruments/suspend` and `credentials/revoke` follow the same rule
+    (decided 2026-12-17, `actions::STOPS`).
   - Unfreezing follows the instrument's approval rules: without rules that
     all say `never`, it is put to the owner's device and lifted only on an
     approval with a verified proof (`payment.instrument.unfreeze`).

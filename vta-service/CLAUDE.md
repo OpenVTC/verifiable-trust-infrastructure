@@ -2045,10 +2045,11 @@ When adding a flow, add it here and a line to the root index.
   `freeze` is the one change to an instrument that is not its owner's: whoever
   may see it and holds `PaymentInstrumentManage` or `PaymentRequest` may stop
   it, and only the owner unfreezes. Keep it that way round: a freeze may only
-  ever reduce what can be spent. It is also the one payments task that
-  proceeds without its audit row (it fails towards stopped) and it asks the
-  rails to revoke unused credentials; never copy that to a task that can
-  start spending. A freeze the request placed is told to the owner with
+  ever reduce what can be spent. It and the other stops
+  (`vta_payments::service::actions::STOPS`: `cancel`, `mandates/revoke`,
+  `instruments/suspend`, `credentials/revoke`) proceed without their audit
+  row (they fail towards stopped), and a freeze asks the rails to revoke
+  unused credentials; never copy either to a task that can start spending. A freeze the request placed is told to the owner with
   one signed `payments/instruments/frozen` (`approval::notify_frozen`),
   pushed like any document to a device, after the instrument is stopped:
   never make the freeze wait for it, and never send one for a freeze sent

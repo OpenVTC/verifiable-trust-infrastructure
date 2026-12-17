@@ -331,6 +331,17 @@ pub mod actions {
     pub const HISTORY_EXPORT: &str = "payments.history.export";
 
     /// Every action, for the census.
+    /// The stops: changes that can do nothing but reduce what may be spent,
+    /// and so go ahead when their audit row cannot be written. Named one by
+    /// one; nothing that can start or widen spending belongs here.
+    pub const STOPS: &[&str] = &[
+        INSTRUMENT_FREEZE,
+        INSTRUMENT_SUSPEND,
+        MANDATE_REVOKE,
+        CREDENTIAL_REVOKE,
+        PAYMENT_CANCEL,
+    ];
+
     pub const ALL: &[&str] = &[
         INSTRUMENT_ENROL,
         INSTRUMENT_ACTIVATE,
@@ -1331,7 +1342,7 @@ impl Payments {
             )
             .await?;
         if record.instrument.status == from {
-            self.audit(caller, action, id, "success", json!({})).await?;
+            self.audit_stop(caller, action, id, json!({})).await?;
             record.instrument.status = to;
             self.stores.put_instrument(&record).await?;
         } else if record.instrument.status != to {
@@ -1384,8 +1395,8 @@ impl Payments {
             // A stop fails towards stopped: the audit log being down, by
             // accident or by design, never keeps a card spending. Who, when
             // and why are kept with the instrument itself.
-            self.audit_or_alert(caller, action, id, json!({"reason": reason}))
-                .await;
+            self.audit_stop(caller, action, id, json!({"reason": reason}))
+                .await?;
             record.instrument.status = status;
             record.freeze = Some(FreezeMark {
                 by: caller.did.to_owned(),
@@ -1844,7 +1855,7 @@ impl Payments {
         let action = actions::MANDATE_REVOKE;
         self.owned(caller, id, caller.capabilities.pay, action, Change::Stops)
             .await?;
-        self.audit(caller, action, id, "success", json!({"mandate": mandate}))
+        self.audit_stop(caller, action, id, json!({"mandate": mandate}))
             .await?;
         self.stores.remove_mandate(id, mandate).await?;
         to_wire(json!({}))
@@ -2295,9 +2306,9 @@ impl Payments {
                 match cause {
                     Some(cause) => {
                         detail["cause"] = json!(cause);
-                        self.audit_or_alert(caller, action, id, detail).await;
+                        self.audit_stop(caller, action, id, detail).await?;
                     }
-                    None => self.audit(caller, action, id, "success", detail).await?,
+                    None => self.audit_stop(caller, action, id, detail).await?,
                 }
                 recorded = true;
             }
@@ -2310,28 +2321,30 @@ impl Payments {
         Err(ServiceError::Declared(codes::BUSY))
     }
 
-    /// The audit row of a stop. A stop fails towards stopped: when the row
-    /// cannot be written the stop still happens, and an operator is alerted.
-    /// Only for a change that can do nothing but reduce what may be spent.
-    async fn audit_or_alert(
+    /// The audit row of a stop ([`actions::STOPS`]). A stop fails towards
+    /// stopped: when the row cannot be written the stop still happens, and an
+    /// operator is alerted. Any other action is refused without its row, as
+    /// [`Self::audit`] does: the list, not the caller, decides.
+    async fn audit_stop(
         &self,
         caller: &Caller<'_>,
         action: &str,
         resource: &str,
         detail: Value,
-    ) {
-        if self
+    ) -> Result<(), ServiceError> {
+        let written = self
             .audit(caller, action, resource, "success", detail)
-            .await
-            .is_err()
-        {
-            tracing::error!(
-                action,
-                resource,
-                security_alert = true,
-                "a stop went ahead without its audit row: the audit log could not be written"
-            );
+            .await;
+        if written.is_ok() || !actions::STOPS.contains(&action) {
+            return written;
         }
+        tracing::error!(
+            action,
+            resource,
+            security_alert = true,
+            "a stop went ahead without its audit row: the audit log could not be written"
+        );
+        Ok(())
     }
 
     /// Revokes what can still be revoked under a frozen instrument. Answers
@@ -2694,11 +2707,10 @@ impl Payments {
             } else if !engine::cancel(&mut payment, &mut ledger, now) {
                 return Err(ServiceError::Declared(codes::NOT_CANCELLABLE));
             }
-            self.audit(
+            self.audit_stop(
                 caller,
                 action,
                 id,
-                "success",
                 json!({"reference": reference, "state": state_to_wire(payment.state)}),
             )
             .await?;

@@ -1391,9 +1391,22 @@ async fn a_freeze_goes_ahead_when_the_audit_log_is_down_and_nothing_else_does() 
     world.pay(&agent(AGENT), &id, "order-1").await;
     world.audit_down.store(true, Ordering::Relaxed);
 
-    // Every other change is refused without its audit row.
+    // A change that can start spending is refused without its audit row.
     assert!(matches!(
-        world.payments.suspend(&owner(), &by_card(&id)).await,
+        world
+            .payments
+            .create_mandate(
+                &owner(),
+                &wire(json!({
+                    "instrumentId": id, "agent": OTHER_AGENT,
+                    "terms": {
+                        "kind": "open", "notAfter": "2027-01-16T12:00:00Z",
+                        "policy": limits(2_000, 3_000), "sellers": {"kind": "anyVerified"},
+                    },
+                })),
+                now(),
+            )
+            .await,
         Err(ServiceError::AuditUnavailable)
     ));
     // The stop is not: the card is frozen and the unused token revoked.
@@ -1537,4 +1550,79 @@ async fn only_an_administrator_of_the_context_enrols_a_community_card() {
         world.payments.enrol(&owner(), &enrol, now()).await,
         Err(ServiceError::PermissionDenied)
     ));
+}
+
+#[tokio::test]
+async fn every_stop_goes_ahead_when_the_audit_log_is_down_and_resuming_does_not() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    let mandate = world.open_mandate(&id, AGENT).await;
+    // One payment with a live credential (held by the seller), one waiting
+    // for the owner (an agent with no mandate).
+    world.seller.review_next();
+    world.pay(&agent(AGENT), &id, "order-1").await;
+    world.pay(&agent(OTHER_AGENT), &id, "order-2").await;
+    world.audit_down.store(true, Ordering::Relaxed);
+
+    let revoked = world
+        .payments
+        .revoke_credential(
+            &owner(),
+            &wire(json!({"instrumentId": id, "reference": "order-1"})),
+            now(),
+        )
+        .await
+        .expect("credentials/revoke is a stop");
+    assert_eq!(json_of(&revoked)["payment"]["state"], "failed");
+    let cancelled = world
+        .payments
+        .cancel(
+            &owner(),
+            &wire(json!({"instrumentId": id, "reference": "order-2"})),
+            now(),
+        )
+        .await
+        .expect("cancel is a stop");
+    assert_eq!(json_of(&cancelled)["payment"]["state"], "denied");
+    world
+        .payments
+        .revoke_mandate(
+            &owner(),
+            &wire(json!({"instrumentId": id, "mandateId": mandate})),
+        )
+        .await
+        .expect("mandates/revoke is a stop");
+    let suspended = world
+        .payments
+        .suspend(&owner(), &by_card(&id))
+        .await
+        .expect("instruments/suspend is a stop");
+    assert_eq!(json_of(&suspended)["instrument"]["status"], "suspended");
+    // Lifting it starts spending again: never without its row.
+    assert!(matches!(
+        world.payments.resume(&owner(), &by_card(&id)).await,
+        Err(ServiceError::AuditUnavailable)
+    ));
+}
+
+#[test]
+fn the_stops_are_named_and_none_of_them_starts_spending() {
+    use crate::service::actions;
+    let mut stops = actions::STOPS.to_vec();
+    stops.sort_unstable();
+    assert_eq!(
+        stops,
+        [
+            actions::PAYMENT_CANCEL,
+            actions::CREDENTIAL_REVOKE,
+            actions::INSTRUMENT_FREEZE,
+            actions::INSTRUMENT_SUSPEND,
+            actions::MANDATE_REVOKE,
+        ]
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>(),
+        "a change to this list is a decision: add only what can only stop"
+    );
 }

@@ -146,6 +146,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 
 1. A payment that is `requested` or `awaitingApproval` ends `denied`, with `reason` `ownerDenied` when the owner asked and `cancelled` when the agent did. One that is `held` ends `released`, and its hold is returned.
 2. A payment that is `submitted` or `unknown` MUST be refused with `payments:notCancellable`.
+3. A cancellation fails towards stopped. The Wallet MUST make it even when it cannot write its audit record: it MUST NOT refuse or delay it for that, and MUST alert its operator that the record is missing. This holds only because a cancellation can do nothing but reduce what may be spent.
 
 ## Errors
 

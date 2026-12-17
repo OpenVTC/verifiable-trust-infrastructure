@@ -215,12 +215,14 @@ The owner can also decide without a device prompt, with
     freeze again asks the provider again, which is how to retry when the
     provider could not be reached.
 
-  A freeze is the one payments task that goes ahead when the audit log
-  cannot be written or the provider cannot be reached. Every other change is
+  A freeze goes ahead when the audit log cannot be written or the provider
+  cannot be reached. So do the other stops: cancelling a payment, revoking a
+  mandate or a credential, and suspending a card. Every other change is
   refused without its audit row; a stop is not, because refusing it would
   leave the card spending, and someone trying to keep it spending could aim
   at exactly that. The VTA logs a security alert, and who froze the card,
-  when and why are kept on the card itself.
+  when and why are kept on the card itself. Resuming a suspended card and
+  unfreezing one are not stops: each needs its audit row.
 
   **Unfreezing needs the owner present.** Lifting a freeze starts spending
   again, so it follows the card's approval rules. Unless every rule on the

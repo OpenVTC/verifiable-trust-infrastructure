@@ -154,6 +154,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 4. Where the rail cannot be reached, or holds no credential yet for a payment the Wallet may still be sending, the payment becomes `unknown` and the answer is `settled: false`. The budget stays held. The owner asks again.
 5. The Wallet never returns the budget while a credential might still be charged.
 6. Revoking stops one payment. It does not stop the instrument, and it withdraws no mandate.
+7. A revocation fails towards stopped. The Wallet MUST ask the rail even when it cannot write its audit record: it MUST NOT refuse or delay it for that, and MUST alert its operator that the record is missing. This holds only because revoking a credential can do nothing but reduce what may be spent.
 
 ## Errors
 

@@ -135,6 +135,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 
 1. A suspended instrument MUST NOT authorise a new payment or place a new hold.
 2. Suspending MUST NOT release the hold of a payment that is submitted or of unknown outcome.
+3. A suspension fails towards stopped. The Wallet MUST make it even when it cannot write its audit record: it MUST NOT refuse or delay it for that, and MUST alert its operator that the record is missing. `resume` does not: it is refused without its record, because it can start spending again.
 
 ## Errors
 

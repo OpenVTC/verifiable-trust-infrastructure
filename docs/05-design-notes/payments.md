@@ -132,12 +132,13 @@ So each task has a safe direction, and fails towards it:
 
 | Task | When audit or a rail is down | Why |
 |---|---|---|
-| `freeze`, and the revocations it makes | goes ahead; alert raised; who, when and why kept on the card | it can only reduce what may be spent |
+| `freeze`, and the revocations it makes; `cancel`, `mandates/revoke`, `instruments/suspend`, `credentials/revoke` (decided 2026-12-17) | goes ahead; alert raised; a freeze keeps who, when and why on the card | each can only reduce what may be spent |
 | `pay`, `mandates/create`, `unfreeze` (which also needs the owner proven present where the card's rules ask), `resume`, `policy/set`, `scope/set`, `instruments/enrol` | refused | each can start or widen spending |
-| `cancel`, `mandates/revoke`, `instruments/suspend`, `credentials/revoke` | refused today | each only reduces spending, so each is a candidate for the freeze's rule; not yet decided |
 | reads | answered; `transactions/export` refused | an export takes records out and must be accounted for |
 
-A new task states which row it belongs to in its specification.
+A new task states which row it belongs to in its specification. The stops are
+one named list in code (`vta_payments::service::actions::STOPS`): an action not
+on it is refused without its row whatever the caller asks.
 
 ## 6. Approvals
 
