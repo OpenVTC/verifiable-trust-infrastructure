@@ -132,9 +132,7 @@ pub(super) async fn handle_vetter_profile(
         state,
         &vetter_did,
         &body,
-        doc.issued_at
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
+        doc.issued_at.as_ref().map(|t| t.system_time()),
     )
     .await
     {

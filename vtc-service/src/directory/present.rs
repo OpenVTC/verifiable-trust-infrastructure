@@ -197,7 +197,7 @@ pub async fn verify(
         document_id,
         state.did_resolver.as_ref(),
         &state.x509_trust_anchors,
-        now,
+        std::time::SystemTime::from(now),
     )
     .await
     .map_err(|e| invalid(e.to_string()))?;
@@ -250,7 +250,7 @@ async fn presented(
         types: p.types,
         concrete_type: p.vct,
         subject: p.claims,
-        valid_until: p.valid_until,
+        valid_until: p.valid_until.map(chrono::DateTime::<chrono::Utc>::from),
     })
 }
 

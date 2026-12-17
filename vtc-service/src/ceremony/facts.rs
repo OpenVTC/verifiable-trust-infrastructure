@@ -37,9 +37,9 @@
 //!   the design example shows it present-but-null, and policies read
 //!   `input.state.subject_member` directly.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 
 use crate::credentials::task_context::TaskContextBinding;
 use crate::credentials::witness::WitnessBinding;
@@ -141,7 +141,8 @@ pub struct Facts {
     /// Evaluation timestamp. Policies compare credential
     /// `valid_until` / member `joined_at` against this rather than
     /// reading a wall-clock, so a simulation can pin "now".
-    pub now: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub now: SystemTime,
     /// Who initiated the transition.
     pub actor: Actor,
     /// Who the transition is *about*. May equal [`Actor::did`]
@@ -327,7 +328,8 @@ pub struct Credential {
     /// Expiry, when the credential carries one. Policies compare
     /// against [`Facts::now`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub valid_until: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub valid_until: Option<SystemTime>,
     /// Host verdict: for a `witnessed/1` statement (a VWC), which edge its
     /// `credentialSubject.object.digestMultibase` actually names — recomputed
     /// against the VRC bodies this service holds, comparing decoded digest
@@ -398,7 +400,8 @@ pub struct MemberState {
     /// Membership status (e.g. `"active"`).
     pub status: String,
     /// When the subject joined — feeds tenure-sensitive policy.
-    pub joined_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub joined_at: SystemTime,
     /// Personhood assertion state, when established. Free-form in
     /// Phase 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -418,7 +421,7 @@ mod tests {
     fn join_facts_match_design_example() {
         let facts = Facts {
             purpose: Purpose::Join,
-            now: "2026-05-30T12:00:00Z".parse().unwrap(),
+            now: vti_rooms::clock::parse_rfc3339("2026-05-30T12:00:00Z").unwrap(),
             actor: Actor {
                 did: "did:key:z6MkHuman".into(),
                 role: None,
@@ -492,7 +495,7 @@ mod tests {
     fn directory_facts_omit_unused_evidence_slots() {
         let facts = Facts {
             purpose: Purpose::Directory,
-            now: "2026-05-30T12:00:00Z".parse().unwrap(),
+            now: vti_rooms::clock::parse_rfc3339("2026-05-30T12:00:00Z").unwrap(),
             actor: Actor {
                 did: "did:key:z6MkViewer".into(),
                 role: Some("member".into()),
@@ -518,7 +521,7 @@ mod tests {
                 subject_member: Some(MemberState {
                     role: "member".into(),
                     status: "active".into(),
-                    joined_at: "2026-03-03T00:00:00Z".parse().unwrap(),
+                    joined_at: vti_rooms::clock::parse_rfc3339("2026-03-03T00:00:00Z").unwrap(),
                     personhood: None,
                 }),
             },
@@ -563,7 +566,7 @@ mod tests {
     fn the_task_context_binding_reaches_the_policy_input() {
         let mut facts = Facts {
             purpose: Purpose::Join,
-            now: "2026-05-30T12:00:00Z".parse().unwrap(),
+            now: vti_rooms::clock::parse_rfc3339("2026-05-30T12:00:00Z").unwrap(),
             actor: Actor {
                 did: "did:key:z6MkHuman".into(),
                 role: None,

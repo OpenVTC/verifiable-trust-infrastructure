@@ -208,7 +208,7 @@ async fn verify_ticket(
         &session.nonce,
         state.did_resolver.as_ref(),
         &state.x509_trust_anchors,
-        now,
+        std::time::SystemTime::from(now),
     )
     .await
     .map_err(|e| invalid(&e))?;

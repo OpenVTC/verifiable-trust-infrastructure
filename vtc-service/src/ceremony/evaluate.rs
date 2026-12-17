@@ -120,7 +120,7 @@ statement_trusted(p) if {
     fn join_facts(issuer_trusted: bool) -> VerifiedFacts {
         let facts = Facts {
             purpose: Purpose::Join,
-            now: "2026-05-30T12:00:00Z".parse().unwrap(),
+            now: vti_rooms::clock::parse_rfc3339("2026-05-30T12:00:00Z").unwrap(),
             actor: Actor {
                 did: "did:key:zHuman".into(),
                 role: None,

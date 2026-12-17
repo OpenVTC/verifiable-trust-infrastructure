@@ -277,7 +277,7 @@ mod tests {
     fn facts(purpose: Purpose, request: serde_json::Value) -> Facts {
         Facts {
             purpose,
-            now: "2026-05-30T12:00:00Z".parse().unwrap(),
+            now: vti_rooms::clock::parse_rfc3339("2026-05-30T12:00:00Z").unwrap(),
             actor: Actor {
                 did: "did:key:zActor".into(),
                 role: Some("admin".into()),

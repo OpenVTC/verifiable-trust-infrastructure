@@ -23,8 +23,8 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use chrono::{DateTime, Utc};
 use serde::Serialize;
+use std::time::SystemTime;
 use uuid::Uuid;
 use vti_common::error::AppError;
 
@@ -59,7 +59,9 @@ pub struct VettingRevocationRow {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// When the community recorded the notice.
-    pub recorded_at: DateTime<Utc>,
+    #[schema(value_type = String, format = DateTime)]
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub recorded_at: SystemTime,
     /// Whether a current membership rests on the statement.
     pub review_state: RevocationReviewState,
     /// Approved join requests that counted the statement.

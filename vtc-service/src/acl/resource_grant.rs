@@ -170,7 +170,7 @@ impl ResourceGrant {
                 .break_glass
                 .as_ref()
                 .and_then(|b| b.effective_at)
-                .is_none_or(|e| e <= now)
+                .is_none_or(|e| e <= std::time::SystemTime::from(now))
     }
 
     /// Whether this grant, in effect, confers `cap` at `wanted` (`None` =

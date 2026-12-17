@@ -1402,9 +1402,10 @@ async fn credential_exchange_present_auto_admits_under_allow_policy() {
     .await;
     admit_automatically(&fix).await;
 
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     let nonce = "vtc-issued-nonce-1";
-    let (holder_did, vp_token) = build_membership_vp_token(0x42, VTC_AUD, nonce, now.timestamp());
+    let (holder_did, vp_token) =
+        build_membership_vp_token(0x42, VTC_AUD, nonce, affinidi_time::unix_seconds(now));
 
     let outcome = present_and_decide_join(
         &fix.state,
@@ -1447,9 +1448,10 @@ async fn credential_exchange_present_defers_under_default_policy() {
     use vtc_service::join::{JoinStatus, JoinTransport};
 
     let fix = build_fixture().await;
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     let nonce = "n";
-    let (_holder, vp_token) = build_membership_vp_token(0x43, VTC_AUD, nonce, now.timestamp());
+    let (_holder, vp_token) =
+        build_membership_vp_token(0x43, VTC_AUD, nonce, affinidi_time::unix_seconds(now));
 
     let outcome = present_and_decide_join(
         &fix.state,
@@ -1477,9 +1479,13 @@ async fn credential_exchange_present_rejects_a_wrong_nonce() {
     use vtc_service::join::ops::present::present_and_decide_join;
 
     let fix = build_fixture().await;
-    let now = chrono::Utc::now();
-    let (_holder, vp_token) =
-        build_membership_vp_token(0x44, VTC_AUD, "right-nonce", now.timestamp());
+    let now = vti_rooms::clock::now();
+    let (_holder, vp_token) = build_membership_vp_token(
+        0x44,
+        VTC_AUD,
+        "right-nonce",
+        affinidi_time::unix_seconds(now),
+    );
 
     let refused = matches!(
         present_and_decide_join(
@@ -1521,7 +1527,7 @@ async fn credential_exchange_present_over_a_single_use_challenge_closes_the_loop
     .await;
     admit_automatically(&fix).await;
 
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     let thread = "query-thread-1";
 
     // VTC issues the single-use challenge it sent with its DCQL query.
@@ -1537,7 +1543,8 @@ async fn credential_exchange_present_over_a_single_use_challenge_closes_the_loop
     .expect("issue challenge");
 
     // Holder presents bound to (aud, nonce).
-    let (holder_did, vp_token) = build_membership_vp_token(0x45, VTC_AUD, &nonce, now.timestamp());
+    let (holder_did, vp_token) =
+        build_membership_vp_token(0x45, VTC_AUD, &nonce, affinidi_time::unix_seconds(now));
 
     // Handler: consume the challenge (freshness/replay), then decide.
     let challenge = consume(&fix.state.join_requests_ks, thread, now)
@@ -1609,10 +1616,10 @@ async fn credential_exchange_present_refuses_a_witness_with_no_task_context() {
     .await;
     admit_automatically(&fix).await;
 
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     let nonce = "n";
     let (holder_did, vp_token) =
-        build_witness_vp_token(0x51, VTC_AUD, nonce, now.timestamp(), None);
+        build_witness_vp_token(0x51, VTC_AUD, nonce, affinidi_time::unix_seconds(now), None);
 
     let err = present_and_decide_join(
         &fix.state,
@@ -1651,11 +1658,16 @@ async fn a_witness_from_this_exchange_satisfies_a_same_exchange_policy() {
     activate_join_policy(&fix, SAME_EXCHANGE_ONLY_JOIN_REGO).await;
     admit_automatically(&fix).await;
 
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     let nonce = "n";
     let thread = "urn:uuid:this-exchange";
-    let (holder_did, vp_token) =
-        build_witness_vp_token(0x52, VTC_AUD, nonce, now.timestamp(), Some(thread));
+    let (holder_did, vp_token) = build_witness_vp_token(
+        0x52,
+        VTC_AUD,
+        nonce,
+        affinidi_time::unix_seconds(now),
+        Some(thread),
+    );
 
     let outcome = present_and_decide_join(
         &fix.state,
@@ -1693,13 +1705,13 @@ async fn a_witness_from_another_exchange_cannot_satisfy_this_one() {
     activate_join_policy(&fix, SAME_EXCHANGE_ONLY_JOIN_REGO).await;
     admit_automatically(&fix).await;
 
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     let nonce = "n";
     let (holder_did, vp_token) = build_witness_vp_token(
         0x53,
         VTC_AUD,
         nonce,
-        now.timestamp(),
+        affinidi_time::unix_seconds(now),
         Some("urn:uuid:some-other-exchange"),
     );
 
@@ -1792,9 +1804,13 @@ async fn admin_query_send_prepares_a_dcql_query_and_issues_a_challenge() {
     assert_eq!(body["delivered"], false, "no mediator → not pushed: {body}");
 
     // The single-use challenge is consumable on that thread, bound to the VTC DID.
-    let challenge = consume(&fix.state.join_requests_ks, &thread_id, chrono::Utc::now())
-        .await
-        .expect("consume challenge");
+    let challenge = consume(
+        &fix.state.join_requests_ks,
+        &thread_id,
+        vti_rooms::clock::now(),
+    )
+    .await
+    .expect("consume challenge");
     assert_eq!(challenge.aud, VTC_AUD);
     assert_eq!(challenge.nonce, nonce);
 }
@@ -3176,14 +3192,14 @@ async fn an_older_profile_document_does_not_replace_a_newer_one() {
     let (carol, _) = did_key_secret([0x11; 32]);
     seed_vetter(&fix, &carol).await;
     let body: VetterProfile = serde_json::from_value(carols_profile(true)).unwrap();
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
 
     publish(&fix.state, &carol, &body, Some(now)).await.unwrap();
     let stale = publish(
         &fix.state,
         &carol,
         &body,
-        Some(now - chrono::Duration::hours(1)),
+        Some(now - std::time::Duration::from_secs(3600)),
     )
     .await;
     assert!(
@@ -3194,7 +3210,7 @@ async fn an_older_profile_document_does_not_replace_a_newer_one() {
         &fix.state,
         &carol,
         &body,
-        Some(now + chrono::Duration::hours(1)),
+        Some(now + std::time::Duration::from_secs(3600)),
     )
     .await
     .unwrap();
@@ -3464,7 +3480,7 @@ async fn admins_see_the_vetting_facts_and_the_withdrawals_that_touch_a_membershi
             .expect("the applicant is a member")
     };
     let admitted = member_facts(
-        eligibility_facts(&fix.state, chrono::Utc::now())
+        eligibility_facts(&fix.state, vti_rooms::clock::now())
             .await
             .unwrap(),
     );
@@ -3500,7 +3516,7 @@ async fn admins_see_the_vetting_facts_and_the_withdrawals_that_touch_a_membershi
         .collect();
     assert!(withdrawn.contains(&true), "{facts}");
     let under_review = member_facts(
-        eligibility_facts(&fix.state, chrono::Utc::now())
+        eligibility_facts(&fix.state, vti_rooms::clock::now())
             .await
             .unwrap(),
     );

@@ -32,8 +32,8 @@
 //! 2026-09-25): a map has no member for `git.ns.admin` or `git.repo.create`,
 //! and [`RoleMap::role_for`] answers `none` for both.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use vti_specs::git_ns::bridge::event::v0_6 as event_wire;
 
 use super::model::{Namespace, OwnerKind, Resource, Right};
@@ -236,10 +236,12 @@ pub struct RoleMapReport {
     pub bridge_did: String,
     /// The report document's `issuedAt`, on the bridge's clock: what orders
     /// reports (request step 5.2).
-    pub issued_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub issued_at: SystemTime,
     /// When this VTC took it, on its own clock: what a job's `created_at`
     /// is compared with to tell whether it was queued after the report.
-    pub received_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub received_at: SystemTime,
 }
 
 /// Where a namespace's map comes from.
@@ -357,8 +359,8 @@ pub fn read_report<E>(
     event: &serde_json::Value,
     ns: &Namespace,
     bridge_did: &str,
-    issued_at: DateTime<Utc>,
-    received_at: DateTime<Utc>,
+    issued_at: SystemTime,
+    received_at: SystemTime,
     mut inside: impl FnMut(&str) -> Result<Resource, E>,
 ) -> Result<Result<RoleMapReport, String>, E> {
     let parsed: event_wire::ForgeEvent = match serde_json::from_value(event.clone()) {
@@ -458,6 +460,14 @@ pub fn read_report<E>(
 mod tests {
     use super::*;
     use ForgeLevel::*;
+
+    /// A stored report chrono wrote reads back and writes out byte for byte.
+    #[test]
+    fn a_stored_report_written_by_chrono_round_trips() {
+        let fixture = r#"{"roleMap":{"own":"admin","maintain":"maintain","commit":"write"},"ladder":["none","read","write","maintain","admin"],"bridgeDid":"did:key:zBridge","issuedAt":"2026-09-23T12:00:00.123456Z","receivedAt":"2026-09-23T12:00:01Z"}"#;
+        let parsed: RoleMapReport = serde_json::from_str(fixture).unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), fixture);
+    }
 
     fn map(own: ForgeLevel, maintain: ForgeLevel, commit: ForgeLevel) -> RoleMap {
         RoleMap::new(own, maintain, commit).unwrap()
@@ -561,7 +571,7 @@ mod source_tests {
             bridge_did: Some(bridge.into()),
             bind_job_id: None,
             bound_by: "did:key:z6Mk".into(),
-            requested_at: Utc::now(),
+            requested_at: vti_rooms::clock::now(),
             bound_at: None,
             roles_digest: None,
             installation_removed: false,
@@ -578,8 +588,8 @@ mod source_tests {
                 repos: vec![],
                 stale: vec![WIDGETS.into()],
                 bridge_did: b.into(),
-                issued_at: Utc::now(),
-                received_at: Utc::now(),
+                issued_at: vti_rooms::clock::now(),
+                received_at: vti_rooms::clock::now(),
             }),
         }
     }
@@ -661,9 +671,14 @@ mod source_tests {
     }
 
     fn read(ns: &Namespace, event: serde_json::Value) -> Result<RoleMapReport, String> {
-        read_report(&event, ns, "did:key:b", Utc::now(), Utc::now(), |r| {
-            Resource::parse(r).map_err(|_| ())
-        })
+        read_report(
+            &event,
+            ns,
+            "did:key:b",
+            vti_rooms::clock::now(),
+            vti_rooms::clock::now(),
+            |r| Resource::parse(r).map_err(|_| ()),
+        )
         .unwrap()
     }
 

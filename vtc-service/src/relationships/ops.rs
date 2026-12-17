@@ -856,7 +856,7 @@ fn check_vrc_shape(vrc: &JsonValue, now: chrono::DateTime<Utc>) -> Result<(), Ap
     crate::credentials::ingress::require_dtg_type(
         vrc,
         dtg_credentials::DTGCredentialType::Relationship,
-        now,
+        std::time::SystemTime::from(now),
         "this endpoint publishes relationship edges",
     )
 }
@@ -1237,7 +1237,7 @@ pub fn membership_halves(
         };
         match crate::credentials::ingress::validity_window(body, "MembershipCredential") {
             Ok(window) => matches!(
-                window.state_at(now),
+                window.state_at(std::time::SystemTime::from(now)),
                 crate::credentials::lifecycle::InForce::Yes
             ),
             Err(_) => false,
@@ -1902,7 +1902,7 @@ mod tests {
             .lifecycle
             .record(
                 crate::relationships::LifecycleEventKind::Suspended { reason: None },
-                at(5),
+                std::time::SystemTime::from(at(5)),
             )
             .expect("first event on a fresh log");
 
@@ -1924,11 +1924,13 @@ mod tests {
     fn a_restored_half_completes_the_edge_again() {
         let mut half = row(B, A, 1);
         let kinds = crate::relationships::LifecycleEventKind::Suspended { reason: None };
-        half.lifecycle.record(kinds, at(5)).unwrap();
+        half.lifecycle
+            .record(kinds, std::time::SystemTime::from(at(5)))
+            .unwrap();
         half.lifecycle
             .record(
                 crate::relationships::LifecycleEventKind::Restored { reason: None },
-                at(7),
+                std::time::SystemTime::from(at(7)),
             )
             .unwrap();
 
@@ -1948,7 +1950,7 @@ mod tests {
                 crate::relationships::LifecycleEventKind::Superseded {
                     by: "zReplacement".into(),
                 },
-                at(5),
+                std::time::SystemTime::from(at(5)),
             )
             .unwrap();
         let replacement = row(A, B, 2);

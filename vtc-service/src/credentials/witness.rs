@@ -715,7 +715,6 @@ fn recomputes_to(rel: &Relationship, asserted: &str) -> bool {
 pub(crate) mod fixtures {
     use super::*;
     use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
-    use chrono::Utc;
     use dtg_credentials::{DTGCredential, IssuerScope};
     use serde_json::json;
     pub use vti_rooms_dtg::test_support::Party;
@@ -833,7 +832,7 @@ pub(crate) mod fixtures {
             IssuerScope::Public,
             edge,
             &session,
-            Utc::now().into(),
+            vti_rooms::clock::now(),
             None,
             None,
         )
@@ -1047,7 +1046,6 @@ mod tests {
             }
         })
     }
-    use chrono::Utc;
     use uuid::Uuid;
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
@@ -1083,7 +1081,7 @@ mod tests {
                 "credentialSubject": { "id": subject }
             }),
             vrc_digest_multibase: format!("{:x}", id.as_u128()),
-            created_at: Utc::now(),
+            created_at: chrono::Utc::now(),
             persona: None,
             lifecycle: Default::default(),
         }
@@ -1249,7 +1247,7 @@ mod tests {
             issuer.into(),
             IssuerScope::Pairwise,
             subject.into(),
-            Utc::now().into(),
+            vti_rooms::clock::now(),
             None,
         );
         let mut vrc_jsonld = dtg_json(&vrc);
@@ -1270,7 +1268,7 @@ mod tests {
             vrc_digest_multibase: crate::credentials::ingress::digest_multibase(&vrc_jsonld)
                 .unwrap(),
             vrc_jsonld,
-            created_at: Utc::now(),
+            created_at: chrono::Utc::now(),
             persona: None,
             lifecycle: Default::default(),
         };
@@ -1288,7 +1286,7 @@ mod tests {
             IssuerScope::Directed,
             &dtg_json(witnessed),
             &witness_session(),
-            Utc::now().into(),
+            vti_rooms::clock::now(),
             None,
             None,
         )
@@ -1498,7 +1496,7 @@ mod tests {
             subject_did: BOB.into(),
             vrc_jsonld: witnessed_edge(),
             vrc_digest_multibase: String::new(),
-            created_at: Utc::now(),
+            created_at: chrono::Utc::now(),
             persona: None,
             lifecycle: Default::default(),
         };

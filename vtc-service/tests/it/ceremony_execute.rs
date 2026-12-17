@@ -269,7 +269,7 @@ async fn depart_revokes_the_members_role_grants() {
             "acceptsDocumentation": [], "events": []
         }))
         .unwrap(),
-        updated_at: now,
+        updated_at: now.into(),
         issued_at: None,
     };
     state

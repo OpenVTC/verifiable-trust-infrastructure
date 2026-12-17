@@ -205,7 +205,7 @@ pub(crate) async fn recognise(
         &consumed.aud,
         &nonce,
         state.did_resolver.as_ref(),
-        now,
+        std::time::SystemTime::from(now),
     )
     .await?;
     let holder_did = verified_vp.holder;

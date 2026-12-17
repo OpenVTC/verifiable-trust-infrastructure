@@ -508,8 +508,8 @@ mod tests {
         let mut config = hidden_config();
         config.events.push(crate::vetting::pcs::HiddenVettingEvent {
             event_id: "kernel-summit-2026".into(),
-            start_date: chrono::NaiveDate::from_ymd_opt(2026, 10, 12).unwrap(),
-            end_date: chrono::NaiveDate::from_ymd_opt(2026, 10, 14).unwrap(),
+            start_date: vti_rooms::clock::Day::from_ymd(2026, 10, 12).unwrap(),
+            end_date: vti_rooms::clock::Day::from_ymd(2026, 10, 14).unwrap(),
             grace_days: 14,
             group_floor: 3,
             tiers: vec![crate::vetting::pcs::HiddenVettingTier {

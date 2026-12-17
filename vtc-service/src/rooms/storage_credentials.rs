@@ -236,7 +236,7 @@ impl SealedCredentials {
     ) -> Result<StoredCredential, AppError> {
         let stored = StoredCredential {
             fingerprint: self.fingerprint(&opened.cleartext),
-            set_at: chrono::Utc::now().to_rfc3339(),
+            set_at: vta_sdk::tt_time::stamp_offset(vti_rooms::clock::now()),
             cleartext: opened.cleartext,
         };
         self.ks.remove(key_of(config_id)).await?;

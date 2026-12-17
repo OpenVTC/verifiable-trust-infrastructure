@@ -47,7 +47,9 @@ pub(super) async fn handle_personhood_challenge(
     // Membership check on the *caller*, standing in for the REST route's
     // session. A stranger who can reach the mediator is not a member.
     match crate::acl::get_acl_entry(&state.acl_ks, &caller).await {
-        Ok(Some(entry)) if entry.is_expired(chrono::Utc::now().timestamp().max(0) as u64) => {
+        Ok(Some(entry))
+            if entry.is_expired(vti_rooms::clock::unix_secs(vti_rooms::clock::now())) =>
+        {
             return reject_with(
                 &doc,
                 RejectReason::PermissionDenied {

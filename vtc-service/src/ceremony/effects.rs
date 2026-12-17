@@ -220,7 +220,7 @@ mod tests {
     fn facts(purpose: Purpose, member: Option<MemberState>) -> Facts {
         Facts {
             purpose,
-            now: "2026-05-30T12:00:00Z".parse().unwrap(),
+            now: vti_rooms::clock::parse_rfc3339("2026-05-30T12:00:00Z").unwrap(),
             actor: Actor {
                 did: "did:key:zViewer".into(),
                 role: Some("member".into()),
@@ -246,7 +246,7 @@ mod tests {
         MemberState {
             role: "member".into(),
             status: "active".into(),
-            joined_at: "2026-03-03T00:00:00Z".parse().unwrap(),
+            joined_at: vti_rooms::clock::parse_rfc3339("2026-03-03T00:00:00Z").unwrap(),
             personhood: None,
         }
     }

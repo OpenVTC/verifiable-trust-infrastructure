@@ -326,9 +326,14 @@ async fn withdrawn(state: &AppState) -> Withdrawal {
         satisfied: true,
         needs: Vec::new(),
     };
-    crate::join::store_vetting_facts(&state.join_requests_ks, req.id, &facts, Utc::now())
-        .await
-        .unwrap();
+    crate::join::store_vetting_facts(
+        &state.join_requests_ks,
+        req.id,
+        &facts,
+        vti_rooms::clock::now(),
+    )
+    .await
+    .unwrap();
     let body: vta_sdk::protocols::vetting::revoke_statement::v0_1::Payload =
         serde_json::from_value(json!({
             "statementId": statement_id,

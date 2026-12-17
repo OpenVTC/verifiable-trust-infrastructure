@@ -12,9 +12,9 @@
 //! lives in [`crate::credentials::invitation`]; this is the thin authenticated
 //! REST surface over it.
 
-use chrono::{Duration, Utc};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
+use std::time::{Duration, SystemTime};
 use tracing::info;
 
 use vtc_audit::{AuditEvent, InvitationDeliveredData, InvitationIssuedData, InvitationRevokedData};
@@ -95,7 +95,7 @@ pub(crate) async fn issue(
             ))
             .into());
         }
-        Some(d) => Duration::days(d as i64),
+        Some(d) => Duration::from_secs(u64::from(d) * 86_400),
         None => DEFAULT_INVITATION_VALIDITY,
     };
 
@@ -196,7 +196,7 @@ pub(crate) async fn issue(
             slot,
             role: role.clone(),
             issued_by: actor.to_string(),
-            issued_at: Utc::now(),
+            issued_at: vti_rooms::clock::now(),
             valid_until: valid_until.clone(),
             revoked_at: None,
             // Kept for `deliver`, which offers it to the invitee later.
@@ -260,8 +260,7 @@ impl From<InvitationRecord> for InvitationListItem {
         // credential (`…Z`, whole seconds), so the record's own instants are
         // written the same way rather than chrono's default `+00:00` with
         // microseconds (OBS-04).
-        let instant =
-            |t: chrono::DateTime<chrono::Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let instant = |t: SystemTime| vti_rooms::clock::rfc3339_secs(t);
         Self {
             id: r.id,
             subject_did: r.subject_did,
@@ -365,7 +364,7 @@ pub(crate) async fn revoke(
     if let Some(revoked_at) = record.revoked_at {
         return Ok(RevokeResponse {
             id,
-            revoked_at: revoked_at.to_rfc3339(),
+            revoked_at: vta_sdk::tt_time::stamp_offset(revoked_at),
             newly_revoked: false,
         });
     }
@@ -383,7 +382,7 @@ pub(crate) async fn revoke(
     )
     .await?;
 
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     record.revoked_at = Some(now);
     store_invitation(&state.invitations_ks, &record).await?;
 
@@ -405,7 +404,7 @@ pub(crate) async fn revoke(
 
     Ok(RevokeResponse {
         id,
-        revoked_at: now.to_rfc3339(),
+        revoked_at: vta_sdk::tt_time::stamp_offset(now),
         newly_revoked: true,
     })
 }
@@ -474,7 +473,7 @@ enum Channel {
 /// How long a delivery offer lives, at most: long enough for an invitee to
 /// act on a pushed offer or a printed QR code, and never longer than the
 /// invitation itself.
-const DELIVERY_OFFER_TTL: Duration = Duration::days(7);
+const DELIVERY_OFFER_TTL: Duration = Duration::from_secs(7 * 86_400);
 
 /// The OID4VCI credential configuration an invitation is offered under.
 const VIC_CONFIGURATION: &str = "VIC";
@@ -521,12 +520,11 @@ pub(crate) async fn deliver(
             "invitation {id} has been revoked"
         )));
     }
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let lapses = record
         .valid_until
         .as_deref()
-        .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
-        .map(|t| t.with_timezone(&Utc));
+        .and_then(vti_rooms::clock::parse_rfc3339);
     if lapses.is_some_and(|t| t <= now) {
         return Err(AppError::Gone(format!("expired: invitation {id} has lapsed")).into());
     }
@@ -558,7 +556,7 @@ pub(crate) async fn deliver(
     }
 
     let ttl = match lapses {
-        Some(t) => (t - now).min(DELIVERY_OFFER_TTL),
+        Some(t) => vti_rooms::clock::since(t, now).min(DELIVERY_OFFER_TTL),
         None => DELIVERY_OFFER_TTL,
     };
     // At most one live offer per invitation: withdraw the last one first.
@@ -577,7 +575,7 @@ pub(crate) async fn deliver(
     .await?;
     record.offer_code = Some(code);
     store_invitation(&state.invitations_ks, &record).await?;
-    let expires_at = now + ttl;
+    let expires_at = vti_rooms::clock::add(now, ttl);
 
     let offer_json = serde_json::to_value(&offer)
         .map_err(|e| AppError::Internal(format!("serialise offer: {e}")))?;
@@ -627,7 +625,7 @@ pub(crate) async fn deliver(
                     invitation_id: id.clone(),
                     subject_did: record.subject_did.clone(),
                     channel: channel_name.to_string(),
-                    expires_at: expires_at.to_rfc3339(),
+                    expires_at: vta_sdk::tt_time::stamp_offset(expires_at),
                 }),
             )
             .await?;

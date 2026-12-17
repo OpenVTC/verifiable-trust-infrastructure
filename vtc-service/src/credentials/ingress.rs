@@ -79,9 +79,9 @@
 //! parser here, so admission and interpretation cannot disagree about where a
 //! window's edges are.
 
-use chrono::{DateTime, Utc};
 use dtg_credentials::{DTGCredentialError, DTGCredentialType, IssuerScope};
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 /// The `@context` entry every DTG credential MUST carry first.
@@ -241,7 +241,7 @@ pub fn classify_dtg(doc: &JsonValue) -> Result<DTGCredentialType, AppError> {
 pub fn require_dtg_type(
     doc: &JsonValue,
     expected: DTGCredentialType,
-    now: DateTime<Utc>,
+    now: SystemTime,
     context: &str,
 ) -> Result<(), AppError> {
     let got = classify_dtg(doc)?;
@@ -297,21 +297,23 @@ pub fn require_dtg_type(
 /// endpoint's — the fact being reported is about the credential.
 pub fn check_validity_window(
     doc: &JsonValue,
-    now: DateTime<Utc>,
+    now: SystemTime,
     label: &str,
 ) -> Result<(), AppError> {
     if let Some((key, valid_from)) = read_time(doc, VALID_FROM_NAMES, label)?
         && valid_from > now
     {
         return Err(AppError::Validation(format!(
-            "{label} `{key}` {valid_from} is in the future"
+            "{label} `{key}` {} is in the future",
+            vta_sdk::tt_time::display_utc(valid_from)
         )));
     }
     if let Some((_, valid_until)) = read_time(doc, VALID_UNTIL_NAMES, label)?
         && valid_until <= now
     {
         return Err(AppError::Validation(format!(
-            "{label} expired at {valid_until}"
+            "{label} expired at {}",
+            vta_sdk::tt_time::display_utc(valid_until)
         )));
     }
     Ok(())
@@ -372,7 +374,7 @@ fn read_time(
     doc: &JsonValue,
     names: (&'static str, &'static str),
     label: &str,
-) -> Result<Option<(&'static str, DateTime<Utc>)>, AppError> {
+) -> Result<Option<(&'static str, SystemTime)>, AppError> {
     // `Some(Null)` is treated as absent, matching serde's `Option` + `default`
     // handling — an explicit `"validUntil": null` states no bound.
     let present = |name: &str| doc.get(name).filter(|v| !v.is_null());
@@ -391,31 +393,30 @@ fn read_time(
     let s = raw
         .as_str()
         .ok_or_else(|| AppError::Validation(format!("{label} `{key}` is not a string")))?;
-    let t = DateTime::parse_from_rfc3339(s).map_err(|e| {
+    let t = affinidi_time::parse_rfc3339(s).map_err(|e| {
         AppError::Validation(format!("{label} `{key}` is not an RFC 3339 timestamp: {e}"))
     })?;
-    Ok(Some((key, t.with_timezone(&Utc))))
+    Ok(Some((key, t)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::dtg_json;
-    use chrono::{Duration, Utc};
     use dtg_credentials::{DTGCredential, IssuerScope};
 
     fn vrc() -> JsonValue {
-        vrc_valid(Utc::now(), None)
+        vrc_valid(vti_rooms::clock::now(), None)
     }
 
     /// A catalog-minted VRC with an explicit window.
-    fn vrc_valid(from: DateTime<Utc>, until: Option<DateTime<Utc>>) -> JsonValue {
+    fn vrc_valid(from: SystemTime, until: Option<SystemTime>) -> JsonValue {
         dtg_json(&DTGCredential::new_vrc(
             "did:peer:2.zR1".into(),
             IssuerScope::Pairwise,
             "did:peer:2.zR2".into(),
-            from.into(),
-            until.map(Into::into),
+            from,
+            until,
         ))
     }
 
@@ -424,7 +425,7 @@ mod tests {
             "did:web:community.example".into(),
             dtg_credentials::IssuerScope::Public,
             "did:key:zMember".into(),
-            Utc::now().into(),
+            vti_rooms::clock::now(),
             None,
             false,
         ))
@@ -437,7 +438,7 @@ mod tests {
                 IssuerScope::Public,
                 "did:key:zSubject".into(),
                 serde_json::json!({ "skill": "moderation" }),
-                Utc::now().into(),
+                vti_rooms::clock::now(),
                 None,
             )
             .unwrap(),
@@ -451,8 +452,11 @@ mod tests {
                 dtg_credentials::IssuerScope::Public,
                 "did:key:zMember".into(),
                 "moderator",
-                Utc::now().into(),
-                (Utc::now() + Duration::days(30)).into(),
+                vti_rooms::clock::now(),
+                vti_rooms::clock::add(
+                    vti_rooms::clock::now(),
+                    std::time::Duration::from_secs(2592000),
+                ),
             )
             .unwrap(),
         )
@@ -546,8 +550,11 @@ mod tests {
                 dtg_credentials::IssuerScope::Public,
                 "did:key:zMember".into(),
                 "moderator",
-                Utc::now().into(),
-                (Utc::now() + Duration::days(30)).into(),
+                vti_rooms::clock::now(),
+                vti_rooms::clock::add(
+                    vti_rooms::clock::now(),
+                    std::time::Duration::from_secs(2592000),
+                ),
             )
             .unwrap()
             .with_purposes(dtg_credentials::purposes::PurposeScope::listed([
@@ -570,7 +577,7 @@ mod tests {
         require_dtg_type(
             &doc,
             DTGCredentialType::Authority,
-            Utc::now(),
+            vti_rooms::clock::now(),
             "this endpoint takes authority credentials",
         )
         .expect("a v2 VAC passes the full ingress gate");
@@ -597,7 +604,7 @@ mod tests {
 
     #[test]
     fn requires_the_expected_subtype() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         require_dtg_type(
             &vrc(),
             DTGCredentialType::Relationship,
@@ -620,8 +627,14 @@ mod tests {
     /// graph because nothing on the VRC path read `validUntil`.
     #[test]
     fn rejects_a_credential_whose_window_has_passed() {
-        let now = Utc::now();
-        let expired = vrc_valid(now - Duration::days(30), Some(now - Duration::days(1)));
+        let now = vti_rooms::clock::now();
+        let expired = vrc_valid(
+            vti_rooms::clock::sub(now, std::time::Duration::from_secs(2592000)),
+            Some(vti_rooms::clock::sub(
+                now,
+                std::time::Duration::from_secs(86400),
+            )),
+        );
 
         let err = check_validity_window(&expired, now, "RelationshipCredential")
             .expect_err("an expired credential must be rejected");
@@ -645,8 +658,14 @@ mod tests {
 
     #[test]
     fn rejects_a_credential_not_yet_valid() {
-        let now = Utc::now();
-        let future = vrc_valid(now + Duration::days(1), Some(now + Duration::days(30)));
+        let now = vti_rooms::clock::now();
+        let future = vrc_valid(
+            vti_rooms::clock::add(now, std::time::Duration::from_secs(86400)),
+            Some(vti_rooms::clock::add(
+                now,
+                std::time::Duration::from_secs(2592000),
+            )),
+        );
         let err = check_validity_window(&future, now, "RelationshipCredential")
             .expect_err("a credential whose validFrom is in the future must be rejected");
         assert!(format!("{err:?}").contains("in the future"), "{err:?}");
@@ -656,13 +675,22 @@ mod tests {
     /// `validFrom == now` is inside the window, `validUntil == now` is not.
     #[test]
     fn window_boundaries_are_valid_from_inclusive_and_valid_until_exclusive() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
 
-        let starts_now = vrc_valid(now, Some(now + Duration::days(1)));
+        let starts_now = vrc_valid(
+            now,
+            Some(vti_rooms::clock::add(
+                now,
+                std::time::Duration::from_secs(86400),
+            )),
+        );
         check_validity_window(&starts_now, now, "RelationshipCredential")
             .expect("validFrom == now is inside the window");
 
-        let ends_now = vrc_valid(now - Duration::days(1), Some(now));
+        let ends_now = vrc_valid(
+            vti_rooms::clock::sub(now, std::time::Duration::from_secs(86400)),
+            Some(now),
+        );
         assert!(
             check_validity_window(&ends_now, now, "RelationshipCredential").is_err(),
             "validUntil == now is outside the window"
@@ -675,8 +703,11 @@ mod tests {
     /// community policy question, not a temporal one.
     #[test]
     fn a_credential_with_no_valid_until_is_not_expired() {
-        let now = Utc::now();
-        let open_ended = vrc_valid(now - Duration::days(365), None);
+        let now = vti_rooms::clock::now();
+        let open_ended = vrc_valid(
+            vti_rooms::clock::sub(now, std::time::Duration::from_secs(31536000)),
+            None,
+        );
         assert!(
             open_ended.get("validUntil").is_none(),
             "the catalog omits validUntil when it is None; this test is about that shape"
@@ -691,8 +722,14 @@ mod tests {
     /// every other layer accepted it.
     #[test]
     fn enforces_the_window_under_the_vc_1_1_property_names() {
-        let now = Utc::now();
-        let mut expired = vrc_valid(now - Duration::days(30), Some(now - Duration::days(1)));
+        let now = vti_rooms::clock::now();
+        let mut expired = vrc_valid(
+            vti_rooms::clock::sub(now, std::time::Duration::from_secs(2592000)),
+            Some(vti_rooms::clock::sub(
+                now,
+                std::time::Duration::from_secs(86400),
+            )),
+        );
         let from = expired["validFrom"].take();
         let until = expired["validUntil"].take();
         let obj = expired
@@ -718,8 +755,14 @@ mod tests {
     /// the catalog cannot parse.
     #[test]
     fn rejects_a_credential_stating_both_spellings_of_one_bound() {
-        let now = Utc::now();
-        let mut doc = vrc_valid(now - Duration::days(1), Some(now + Duration::days(1)));
+        let now = vti_rooms::clock::now();
+        let mut doc = vrc_valid(
+            vti_rooms::clock::sub(now, std::time::Duration::from_secs(86400)),
+            Some(vti_rooms::clock::add(
+                now,
+                std::time::Duration::from_secs(86400),
+            )),
+        );
         doc["expirationDate"] = doc["validUntil"].clone();
 
         assert!(
@@ -737,8 +780,14 @@ mod tests {
     /// treating an unparseable date as "no bound stated".
     #[test]
     fn rejects_an_unparseable_bound() {
-        let now = Utc::now();
-        let mut doc = vrc_valid(now - Duration::days(1), Some(now + Duration::days(1)));
+        let now = vti_rooms::clock::now();
+        let mut doc = vrc_valid(
+            vti_rooms::clock::sub(now, std::time::Duration::from_secs(86400)),
+            Some(vti_rooms::clock::add(
+                now,
+                std::time::Duration::from_secs(86400),
+            )),
+        );
         doc["validUntil"] = serde_json::json!("whenever");
         assert!(check_validity_window(&doc, now, "RelationshipCredential").is_err());
 

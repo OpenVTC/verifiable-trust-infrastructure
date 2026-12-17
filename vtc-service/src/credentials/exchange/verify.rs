@@ -11,8 +11,8 @@ use affinidi_sd_jwt::verifier::{
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use vta_sdk::jws::{JwsKey, sd_jwt_issuer_method};
 use vta_sdk::x509_issuer::X509TrustAnchors;
 use vti_common::auth::PurposeVmResolver;
@@ -100,7 +100,7 @@ pub struct VerifiedPresentation {
     /// When the credential stops being valid, where it says (`exp`, or
     /// `validUntil` / `expirationDate`). A top-level property, read before
     /// [`Self::claims`] narrows to the subject.
-    pub valid_until: Option<DateTime<Utc>>,
+    pub valid_until: Option<SystemTime>,
 }
 
 /// Every `type` of a DI / bbs credential.
@@ -117,7 +117,7 @@ fn credential_types(vc: &Value) -> Vec<String> {
 }
 
 /// A DI / bbs credential's stated end, either spelling.
-fn w3c_valid_until(vc: &Value) -> Option<DateTime<Utc>> {
+fn w3c_valid_until(vc: &Value) -> Option<SystemTime> {
     crate::credentials::ingress::validity_window(vc, "credential")
         .ok()
         .and_then(|w| w.valid_until)
@@ -274,7 +274,7 @@ pub async fn verify_presentation(
     expected_aud: &str,
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<VerifiedPresentation, AppError> {
     verify_presentation_with_anchors(
         vp_token,
@@ -296,7 +296,7 @@ pub async fn verify_presentation_with_anchors(
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
     anchors: &X509TrustAnchors,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<VerifiedPresentation, AppError> {
     let compact = vp_token.as_str().ok_or_else(|| {
         AppError::Validation("vp_token must be a compact SD-JWT-VC string".into())
@@ -328,7 +328,7 @@ pub async fn verify_presentation_with_anchors(
                 &issuer_header,
                 &issuer_did,
                 anchors,
-                now.timestamp(),
+                affinidi_time::unix_seconds(now),
             )
             .map_err(|e| AppError::Validation(format!("issuer certificate: {e}")))?;
             issuer_authority_key_ids = issuer
@@ -353,7 +353,7 @@ pub async fn verify_presentation_with_anchors(
     let options = VerificationOptions::with_key_binding(KeyBindingCheck::new(
         expected_aud,
         expected_nonce,
-        KbFreshness::new(now.timestamp(), KB_JWT_MAX_AGE_SECS),
+        KbFreshness::new(affinidi_time::unix_seconds(now), KB_JWT_MAX_AGE_SECS),
         &holder_key_verifier,
     ));
     let result = verify_sd_jwt(&sd, &issuer_verifier, &hasher, &options)
@@ -378,7 +378,9 @@ pub async fn verify_presentation_with_anchors(
         .claims
         .get("exp")
         .and_then(Value::as_i64)
-        .and_then(|t| DateTime::<Utc>::from_timestamp(t, 0));
+        .and_then(affinidi_time::from_unix_seconds)
+        // Kept inside what RFC 3339 writes, so the facts it feeds serialize.
+        .map(|t| t.clamp(std::time::UNIX_EPOCH, vti_rooms::clock::latest()));
     Ok(VerifiedPresentation {
         issuer_did,
         holder_did,
@@ -465,7 +467,7 @@ pub async fn verify_vp_token(
     expected_aud: &str,
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<VerifiedPresentationSet, AppError> {
     verify_vp_token_with_anchors(
         vp_token,
@@ -486,7 +488,7 @@ pub async fn verify_vp_token_with_anchors(
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
     anchors: &X509TrustAnchors,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<VerifiedPresentationSet, AppError> {
     // Flatten the vp_token into the individual presentation values to verify.
     let entries = flatten_vp_token(vp_token)?;
@@ -543,7 +545,7 @@ pub async fn verify_presentation_entry(
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
     anchors: &X509TrustAnchors,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<VerifiedPresentation>, AppError> {
     if entry.is_object() {
         if is_bbs_2023_presentation(entry) {
@@ -668,7 +670,7 @@ async fn verify_di_vp(
     expected_aud: &str,
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<VerifiedPresentation>, AppError> {
     let resolver = DidVmResolver::new(did_resolver.cloned());
     verify_di_vp_with(vp, expected_aud, expected_nonce, &resolver, now).await
@@ -680,7 +682,7 @@ pub(super) async fn verify_di_vp_with(
     expected_aud: &str,
     expected_nonce: &str,
     resolver: &dyn vti_common::auth::PurposeVmResolver,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<VerifiedPresentation>, AppError> {
     // 1. Holder proof over the VP (minus its proof).
     let proof_val = vp
@@ -814,7 +816,7 @@ async fn verify_bbs_dispatch(
     expected_aud: &str,
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<VerifiedPresentation>, AppError> {
     #[cfg(feature = "bbs")]
     {
@@ -914,7 +916,7 @@ async fn verify_bbs_presentation(
     expected_aud: &str,
     expected_nonce: &str,
     did_resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<VerifiedPresentation, AppError> {
     use affinidi_bbs::PublicKey;
     use affinidi_data_integrity::bbs_2023_transform;

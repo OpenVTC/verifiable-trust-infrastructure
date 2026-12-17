@@ -37,6 +37,7 @@
 use super::routing::{Routes, on};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::{Payload, RejectReason, TrustTask};
 use uuid::Uuid;
 use vti_specs::vtc::community::{
@@ -810,7 +811,8 @@ pub(crate) struct SchemaSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) description: Option<String>,
     pub(crate) has_credential_schema: bool,
-    pub(crate) created_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub(crate) created_at: SystemTime,
     pub(crate) created_by_did: String,
 }
 
@@ -840,7 +842,7 @@ async fn handle_schemas_list(
             dtg_type: e.dtg_type,
             kind: e.kind,
             description: e.description,
-            created_at: e.created_at,
+            created_at: SystemTime::from(e.created_at),
             created_by_did: e.created_by_did,
         })
         .collect();
