@@ -287,7 +287,7 @@ impl MembershipSyncer {
         }
 
         let jobs = list_sync_jobs(&self.sync_queue_ks).await?;
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
         for job in jobs.into_iter().filter(|j| j.is_dispatchable(now)) {
             self.dispatch_one(job).await;
         }
@@ -452,7 +452,7 @@ impl MembershipSyncer {
                 } else {
                     // Permanent — flip to Failed immediately.
                     job.attempts += 1;
-                    job.last_attempted_at = Some(chrono::Utc::now());
+                    job.last_attempted_at = Some(vti_rooms::clock::now());
                     job.last_error = Some(format!("{e}"));
                     job.state = SyncJobState::Failed;
                     if let Err(s) = store_sync_job(&self.sync_queue_ks, &job).await {

@@ -6,7 +6,8 @@
 //! - `sync_cursor` (singleton, key `cursor`) — audit-log
 //!   tail position.
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use std::time::{Duration, SystemTime};
+
 use uuid::Uuid;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -129,9 +130,10 @@ pub async fn list_sync_jobs(ks: &KeyspaceHandle) -> Result<Vec<SyncJob>, AppErro
 pub async fn sweep_failed_sync_jobs(
     ks: &KeyspaceHandle,
     retention_days: u32,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<usize, AppError> {
-    let cutoff = now - ChronoDuration::days(retention_days as i64);
+    let cutoff =
+        vti_rooms::clock::sub(now, Duration::from_secs(u64::from(retention_days) * 86_400));
     let mut purged = 0usize;
     for job in list_sync_jobs(ks).await? {
         if job.state == SyncJobState::Failed
@@ -150,23 +152,25 @@ pub async fn sweep_failed_sync_jobs(
 
 /// Read the audit-log tail's last-seen timestamp. `None` on
 /// first boot (the syncer walks from the start of the audit log).
-pub async fn get_sync_cursor(ks: &KeyspaceHandle) -> Result<Option<DateTime<Utc>>, AppError> {
+pub async fn get_sync_cursor(ks: &KeyspaceHandle) -> Result<Option<SystemTime>, AppError> {
     let raw = ks.get_raw(SYNC_CURSOR_KEY.to_vec()).await?;
     let Some(bytes) = raw else { return Ok(None) };
     let s = std::str::from_utf8(&bytes)
         .map_err(|e| AppError::Internal(format!("sync_cursor not utf-8: {e}")))?;
-    let ts = DateTime::parse_from_rfc3339(s)
-        .map_err(|e| AppError::Internal(format!("sync_cursor not rfc3339: {e}")))?
-        .with_timezone(&Utc);
+    let ts = affinidi_time::parse_rfc3339(s)
+        .map_err(|e| AppError::Internal(format!("sync_cursor not rfc3339: {e}")))?;
     Ok(Some(ts))
 }
 
 /// Persist the audit-log tail's last-seen timestamp. Called
 /// after the syncer has enqueued every job from the audit
 /// envelopes up to (and including) this timestamp.
-pub async fn set_sync_cursor(ks: &KeyspaceHandle, ts: DateTime<Utc>) -> Result<(), AppError> {
-    ks.insert_raw(SYNC_CURSOR_KEY.to_vec(), ts.to_rfc3339().into_bytes())
-        .await
+pub async fn set_sync_cursor(ks: &KeyspaceHandle, ts: SystemTime) -> Result<(), AppError> {
+    ks.insert_raw(
+        SYNC_CURSOR_KEY.to_vec(),
+        vta_sdk::tt_time::stamp_offset(ts).into_bytes(),
+    )
+    .await
 }
 
 /// Reset the cursor — useful for diagnostic tools that want a
@@ -275,20 +279,23 @@ mod tests {
     #[tokio::test]
     async fn sweep_failed_sync_jobs_reaps_only_old_failed() {
         let (_r, queue, _c, _dir) = temp_keyspaces().await;
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
 
         // Old Failed (40 days since last attempt) → reaped.
         let mut old_failed = SyncJob::fresh(SyncJobKind::PublishMember, "did:key:zOld");
         old_failed.state = SyncJobState::Failed;
-        old_failed.last_attempted_at = Some(now - ChronoDuration::days(40));
+        old_failed.last_attempted_at =
+            Some(vti_rooms::clock::sub(now, Duration::from_secs(40 * 86_400)));
         // Recent Failed (3 days) → within the 30-day window, survives.
         let mut recent_failed = SyncJob::fresh(SyncJobKind::PublishMember, "did:key:zRecent");
         recent_failed.state = SyncJobState::Failed;
-        recent_failed.last_attempted_at = Some(now - ChronoDuration::days(3));
+        recent_failed.last_attempted_at =
+            Some(vti_rooms::clock::sub(now, Duration::from_secs(3 * 86_400)));
         // Old Pending → never reaped (only Failed jobs age out).
         let mut old_pending = SyncJob::fresh(SyncJobKind::PublishMember, "did:key:zPending");
-        old_pending.created_at = now - ChronoDuration::days(99);
-        old_pending.last_attempted_at = Some(now - ChronoDuration::days(99));
+        old_pending.created_at = vti_rooms::clock::sub(now, Duration::from_secs(99 * 86_400));
+        old_pending.last_attempted_at =
+            Some(vti_rooms::clock::sub(now, Duration::from_secs(99 * 86_400)));
 
         for j in [&old_failed, &recent_failed, &old_pending] {
             store_sync_job(&queue, j).await.unwrap();
@@ -321,11 +328,14 @@ mod tests {
     async fn sync_cursor_round_trip() {
         let (_r, _q, cursor, _dir) = temp_keyspaces().await;
         assert!(get_sync_cursor(&cursor).await.unwrap().is_none());
-        let ts = Utc::now();
+        let ts = vti_rooms::clock::now();
         set_sync_cursor(&cursor, ts).await.unwrap();
         let got = get_sync_cursor(&cursor).await.unwrap().unwrap();
         // RFC3339 round-trip can lose sub-second precision; compare to the second.
-        assert_eq!(got.timestamp(), ts.timestamp());
+        assert_eq!(
+            affinidi_time::unix_seconds(got),
+            affinidi_time::unix_seconds(ts)
+        );
         clear_sync_cursor(&cursor).await.unwrap();
         assert!(get_sync_cursor(&cursor).await.unwrap().is_none());
     }

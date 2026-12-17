@@ -43,8 +43,8 @@
 //! leave the credential changed and nobody told why it might matter. A
 //! failure is logged loudly instead.
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tracing::{info, warn};
 use vti_common::capability_client::build_document;
 use vti_specs::vtc::members::step_up_passkey_notice::v0_2 as notice;
@@ -89,7 +89,7 @@ pub async fn send(
     event: Event,
     credential_id: &str,
     by: &str,
-    at: DateTime<Utc>,
+    at: SystemTime,
     reason: Option<&str>,
 ) {
     if let Err(e) = try_send(state, did, event, credential_id, by, at, reason).await {
@@ -114,7 +114,7 @@ async fn try_send(
     event: Event,
     credential_id: &str,
     by: &str,
-    at: DateTime<Utc>,
+    at: SystemTime,
     reason: Option<&str>,
 ) -> Result<(), AppError> {
     let vtc_did = state
@@ -139,7 +139,7 @@ async fn try_send(
     vti_common::trust_task_push::state_delivery_expiry(
         &mut doc_value,
         crate::server::EXCHANGE_DELIVER_BY,
-        std::time::SystemTime::from(chrono::Utc::now()),
+        vti_rooms::clock::now(),
     )?;
     signer.sign_operational_doc(&mut doc_value).await?;
 
@@ -167,7 +167,7 @@ fn notice_payload(
     event: Event,
     credential_id: &str,
     by: &str,
-    at: DateTime<Utc>,
+    at: SystemTime,
     reason: Option<&str>,
 ) -> Result<Value, AppError> {
     let mut v = json!({
@@ -175,7 +175,7 @@ fn notice_payload(
         "did": did,
         "credentialId": credential_id,
         "by": by,
-        "occurredAt": at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "occurredAt": vti_rooms::clock::rfc3339_secs(at),
     });
     // An absent reason and an empty one are different claims to the member;
     // only the former is sent as absent on the wire.
@@ -194,10 +194,8 @@ fn notice_payload(
 mod tests {
     use super::*;
 
-    fn at() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-09-25T09:00:01Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn at() -> SystemTime {
+        vti_rooms::clock::parse_rfc3339("2026-09-25T09:00:01Z").unwrap()
     }
 
     #[test]

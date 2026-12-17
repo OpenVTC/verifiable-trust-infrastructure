@@ -1644,7 +1644,7 @@ async fn a_member_who_leaves_is_removed_from_every_community_room() {
     assert_eq!(ext[0]["cause"], "left");
     assert_eq!(ext[0]["status"], "pending");
 
-    let report = departures::run_once(&fix.vtc.state, Utc::now())
+    let report = departures::run_once(&fix.vtc.state, vti_rooms::clock::now())
         .await
         .unwrap();
     assert_eq!(report.removed, 3, "{report:?}");
@@ -1700,7 +1700,7 @@ async fn a_member_who_leaves_is_removed_from_every_community_room() {
         fix.vtc
             .state
             .community_rooms
-            .record_departure(&alice.did, DepartureCause::Left, Utc::now())
+            .record_departure(&alice.did, DepartureCause::Left, vti_rooms::clock::now())
             .await
             .unwrap(),
         0
@@ -1715,7 +1715,7 @@ async fn a_member_who_leaves_is_removed_from_every_community_room() {
     for later in [5, 10] {
         let report = departures::run_once(
             &fix.vtc.state,
-            Utc::now() + chrono::Duration::minutes(later),
+            vti_rooms::clock::now() + Duration::from_secs(later * 60),
         )
         .await
         .unwrap();
@@ -1747,7 +1747,7 @@ async fn a_member_removed_from_the_community_is_owed_removal_from_its_rooms() {
         owed(&fix).await,
         vec![(open.clone(), alice.did.clone(), DepartureCause::Removed)]
     );
-    departures::run_once(&fix.vtc.state, Utc::now())
+    departures::run_once(&fix.vtc.state, vti_rooms::clock::now())
         .await
         .unwrap();
     assert_eq!(state_in(&fix, &open, &alice.did).await, "removed");
@@ -1794,7 +1794,7 @@ async fn the_reconciler_finds_expired_suspended_and_revoked_entries() {
         .await
         .unwrap();
 
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     assert_eq!(
         departures::reconcile(&fix.vtc.state, now).await.unwrap(),
         0,
@@ -1848,7 +1848,7 @@ async fn an_unreachable_vta_is_retried_until_the_removal_completes() {
         "the departure is not held up: {left}"
     );
 
-    let t0 = Utc::now();
+    let t0 = vti_rooms::clock::now();
     let report = departures::run_once(&fix.vtc.state, t0).await.unwrap();
     assert_eq!(report.retrying, 1, "{report:?}");
     assert_eq!(state_in(&fix, &room, &alice.did).await, "admitted");
@@ -1865,7 +1865,7 @@ async fn an_unreachable_vta_is_retried_until_the_removal_completes() {
 
     // Not due yet: the VTA is not asked again.
     fix.vta.clear_calls();
-    departures::run_once(&fix.vtc.state, t0 + chrono::Duration::seconds(10))
+    departures::run_once(&fix.vtc.state, t0 + Duration::from_secs(10))
         .await
         .unwrap();
     assert!(fix.vta.calls().is_empty());
@@ -1902,7 +1902,7 @@ async fn owed_removals_survive_a_restart_and_yield_to_a_manual_removal() {
     // The sealed room's VTA does not answer. Every removal asks the VTA now — the open
     // room's and the offer's withdraw their credentials at the host — so the pass stops at
     // the first silence and whatever it had not reached stays owed.
-    departures::run_once(&fix.vtc.state, Utc::now())
+    departures::run_once(&fix.vtc.state, vti_rooms::clock::now())
         .await
         .unwrap();
     assert_eq!(state_in(&fix, &sealed, &alice.did).await, "admitted");
@@ -1921,9 +1921,12 @@ async fn owed_removals_survive_a_restart_and_yield_to_a_manual_removal() {
         fix.vtc.state.community_rooms.keyspace().clone(),
         Some(Arc::new(fix.vta.clone())),
     );
-    let report = departures::run_once(&restarted, Utc::now() + chrono::Duration::hours(2))
-        .await
-        .unwrap();
+    let report = departures::run_once(
+        &restarted,
+        vti_rooms::clock::now() + Duration::from_secs(2 * 3600),
+    )
+    .await
+    .unwrap();
     assert_eq!(report.removed, still, "{report:?}");
     for room in [&sealed, &open, &offered] {
         assert_eq!(state_in(&fix, room, &alice.did).await, "removed");
@@ -1938,7 +1941,11 @@ async fn owed_removals_survive_a_restart_and_yield_to_a_manual_removal() {
     fix.vtc
         .state
         .community_rooms
-        .record_departure(&bob.did, DepartureCause::AclRemoved, Utc::now())
+        .record_departure(
+            &bob.did,
+            DepartureCause::AclRemoved,
+            vti_rooms::clock::now(),
+        )
         .await
         .unwrap();
     let (_, removed) = admin_call(
@@ -2615,11 +2622,12 @@ async fn vtc_rooms_community_create_0_3_answers_pending_and_the_sweeper_writes_i
     );
 
     // Before its backoff ends the sweeper leaves it; after, it writes it.
-    let report = vtc_service::rooms::community_profile::sweep(&fix.vtc.state, Utc::now())
-        .await
-        .unwrap();
+    let report =
+        vtc_service::rooms::community_profile::sweep(&fix.vtc.state, vti_rooms::clock::now())
+            .await
+            .unwrap();
     assert!(report.written.is_empty(), "{report:?}");
-    let later = Utc::now() + chrono::Duration::hours(7);
+    let later = vti_rooms::clock::now() + Duration::from_secs(7 * 3600);
     let report = vtc_service::rooms::community_profile::sweep(&fix.vtc.state, later)
         .await
         .unwrap();
@@ -4082,10 +4090,13 @@ async fn status_of(fix: &Fixture, room: &str) -> Value {
 
 /// Run the lifecycle worker as if `ahead` had passed, so every backoff and grace period
 /// shorter than that is due.
-async fn worker(fix: &Fixture, ahead: chrono::Duration) {
-    vtc_service::rooms::community_lifecycle::run_once(&fix.vtc.state, Utc::now() + ahead)
-        .await
-        .expect("a lifecycle pass");
+async fn worker(fix: &Fixture, ahead: Duration) {
+    vtc_service::rooms::community_lifecycle::run_once(
+        &fix.vtc.state,
+        vti_rooms::clock::now() + ahead,
+    )
+    .await
+    .expect("a lifecycle pass");
 }
 
 /// Archived read-only: the host refuses every member write and keeps serving reads, nobody
@@ -4244,7 +4255,7 @@ async fn no_access_resets_the_room_and_unarchiving_restores_its_members() {
     )
     .await;
     assert_eq!(un["payload"]["room"]["status"]["restoring"], 1, "{un}");
-    worker(&fix, chrono::Duration::zero()).await;
+    worker(&fix, Duration::ZERO).await;
     let m2 = call_as(&fix, &fix.admin, MEMBERS_V2, json!({ "roomId": room })).await;
     assert_eq!(m2["payload"]["items"][0]["state"], "admitted", "{m2}");
     assert!(status_of(&fix, &room).await.get("restoring").is_none());
@@ -4294,7 +4305,7 @@ async fn a_reset_whose_reissue_failed_is_finished_by_the_worker() {
     assert_eq!(status["pendingChange"]["state"], "archived");
     assert_eq!(status["pendingChange"]["access"], "noAccess");
 
-    worker(&fix, chrono::Duration::hours(2)).await;
+    worker(&fix, Duration::from_secs(2 * 3600)).await;
     let status = status_of(&fix, &room).await;
     assert_eq!(status["state"], "archived", "{status}");
     assert!(status.get("pendingChange").is_none());
@@ -4346,7 +4357,7 @@ async fn a_removal_is_scheduled_from_archived_and_can_be_cancelled() {
     assert_eq!(fix.vta.types_called()[0], OWNER_REVOKE);
 
     // Not yet due: nothing is purged.
-    worker(&fix, chrono::Duration::days(1)).await;
+    worker(&fix, Duration::from_secs(86_400)).await;
     assert_eq!(status_of(&fix, &room).await["state"], "removalScheduled");
     assert!(
         vti_rooms::storage::get_room(&fix.vtc.state.rooms_ks, &room)
@@ -4417,7 +4428,7 @@ async fn an_instant_removal_purges_the_room_and_keeps_a_tombstone() {
     );
 
     fix.vta.clear_calls();
-    worker(&fix, chrono::Duration::zero()).await;
+    worker(&fix, Duration::ZERO).await;
     assert!(fix.vta.types_called().contains(&DID_DELETE.to_string()));
     let got = call_as(&fix, &fix.admin, GET_V4, json!({ "roomId": room })).await;
     let r = &got["payload"]["room"];

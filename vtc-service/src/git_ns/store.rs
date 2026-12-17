@@ -22,6 +22,7 @@
 //! as the `MODE_B_LOCK` the bootstrap carve-out relies on.
 
 use std::collections::BTreeMap;
+use std::time::SystemTime;
 
 use serde::de::DeserializeOwned;
 use tokio::sync::{Mutex, MutexGuard};
@@ -336,8 +337,8 @@ pub fn row_of(subject: &str, g: &crate::acl::resource_grant::ResourceGrant) -> O
         subject: subject.to_string(),
         right: g.git_right()?,
         granted_by: g.delegated_by.clone(),
-        granted_at: g.granted_at,
-        expires_at: g.expires_at,
+        granted_at: SystemTime::from(g.granted_at),
+        expires_at: g.expires_at.map(SystemTime::from),
         reason: g.reason.clone(),
         subject_was_member: g.subject_was_member,
         granter_was_member: g.granter_was_member,
@@ -358,8 +359,8 @@ pub fn grant_of(
         resource,
         grade,
         delegated_by: row.granted_by.clone(),
-        granted_at: row.granted_at,
-        expires_at: row.expires_at,
+        granted_at: chrono::DateTime::<chrono::Utc>::from(row.granted_at),
+        expires_at: row.expires_at.map(chrono::DateTime::<chrono::Utc>::from),
         reason: row.reason.clone(),
         subject_was_member: row.subject_was_member,
         granter_was_member: row.granter_was_member,

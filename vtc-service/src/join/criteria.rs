@@ -38,9 +38,9 @@ use affinidi_openid4vp::dcql::{
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
+use std::time::SystemTime;
 use tracing::{debug, warn};
 use vti_common::error::AppError;
 
@@ -196,7 +196,7 @@ pub async fn govern(
     applicant_did: &str,
     presented: &Presented,
     cited: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Governing, CriterionRefusal> {
     let published = published_criteria(&state.schemas_ks).await?;
     if published.is_empty() {
@@ -212,7 +212,7 @@ pub async fn govern(
             }
         }
         if let Some(version) = superseded_version(&state.schemas_ks, digest).await?
-            && version.within_grace(now)
+            && version.within_grace(chrono::DateTime::<chrono::Utc>::from(now))
         {
             let served = manifest_criterion(version.criterion)?;
             return ctx.evaluate(served, true, true).await;
@@ -238,7 +238,7 @@ pub async fn govern(
 pub async fn served_by_digest(
     state: &AppState,
     digest: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<ServedCriterion>, AppError> {
     for stored in published_criteria(&state.schemas_ks).await? {
         let served = manifest_criterion(stored)?;
@@ -247,7 +247,7 @@ pub async fn served_by_digest(
         }
     }
     match superseded_version(&state.schemas_ks, digest).await? {
-        Some(version) if version.within_grace(now) => {
+        Some(version) if version.within_grace(chrono::DateTime::<chrono::Utc>::from(now)) => {
             Ok(Some(manifest_criterion(version.criterion)?))
         }
         _ => Ok(None),
@@ -300,7 +300,7 @@ pub async fn govern_by_id(
     applicant_did: &str,
     presented: &Presented,
     id: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Governing, CriterionRefusal> {
     let Some(id) = id else {
         return govern(state, applicant_did, presented, None, now).await;
@@ -326,7 +326,7 @@ pub async fn govern_again(
     presented: &Presented,
     id: &str,
     digest: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Governing, CriterionRefusal> {
     let mut ctx = Evaluator::new(state, applicant_did, presented, now).await;
     let current = crate::schemas::accepts::get_accepts(&state.schemas_ks, id).await?;
@@ -337,7 +337,7 @@ pub async fn govern_again(
         }
     }
     if let Some(version) = superseded_version(&state.schemas_ks, digest).await?
-        && version.within_grace(now)
+        && version.within_grace(chrono::DateTime::<chrono::Utc>::from(now))
     {
         let served = manifest_criterion(version.criterion)?;
         return ctx.evaluate(served, true, true).await;
@@ -358,7 +358,7 @@ struct Evaluator<'a> {
     state: &'a AppState,
     applicant_did: &'a str,
     presented: &'a Presented,
-    now: DateTime<Utc>,
+    now: SystemTime,
     own_did: Option<String>,
     recognised: HashMap<String, bool>,
 }
@@ -368,7 +368,7 @@ impl<'a> Evaluator<'a> {
         state: &'a AppState,
         applicant_did: &'a str,
         presented: &'a Presented,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Self {
         let own_did = state.config.read().await.vtc_did.clone();
         Self {
@@ -715,7 +715,7 @@ pub async fn verify_embedded_credentials(
     state: &AppState,
     applicant_did: &str,
     vp: &JsonValue,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<PresentedCredential>, AppError> {
     let Some(vcs) = vp.get("verifiableCredential").and_then(JsonValue::as_array) else {
         return Ok(Vec::new());
@@ -844,7 +844,7 @@ async fn verify_one_credential(
     applicant_did: &str,
     resolver: &dyn vti_common::auth::PurposeVmResolver,
     fetcher: &dyn crate::recognition::StatusListFetcher,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(String, String), String> {
     let issuer = match vc.get("issuer") {
         Some(JsonValue::String(s)) => s.clone(),

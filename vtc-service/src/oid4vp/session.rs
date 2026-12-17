@@ -269,7 +269,7 @@ impl WalletSession {
             requirements_digest: self.requirements_digest.clone(),
             holder: evidence.holder.clone(),
             credentials: evidence.credentials.clone(),
-            presented_at: self.closed_at.unwrap_or(self.created_at),
+            presented_at: std::time::SystemTime::from(self.closed_at.unwrap_or(self.created_at)),
         })
     }
 

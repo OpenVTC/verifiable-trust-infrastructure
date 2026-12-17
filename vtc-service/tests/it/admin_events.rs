@@ -1203,7 +1203,7 @@ async fn a_community_room_change_is_a_countless_hint_at_0_4_naming_nothing() {
             &room_id,
             &member.did,
             vtc_service::rooms::community::DepartureCause::Left,
-            chrono::Utc::now(),
+            vti_rooms::clock::now(),
         )
         .await
         .unwrap();

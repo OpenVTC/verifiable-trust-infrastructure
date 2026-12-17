@@ -154,12 +154,15 @@ async fn a_member_record_reaches_the_registry_and_the_reply_completes_the_write(
     // The membership period is the record's validity window, so the registry
     // answers recognition for the period the member belongs. An active member
     // has no end.
-    assert_eq!(stored["validFrom"], record.active_from.to_rfc3339());
+    assert_eq!(
+        stored["validFrom"],
+        vta_sdk::tt_time::stamp_offset(record.active_from)
+    );
     assert!(stored.get("validUntil").is_none(), "{stored}");
     // The dates also stay in the context for this release, for 0.1 readers.
     assert_eq!(
         stored["context"]["activeFrom"],
-        record.active_from.to_rfc3339()
+        vta_sdk::tt_time::stamp_offset(record.active_from)
     );
 
     // What the diagnostics surface will report. It has to describe the call
@@ -282,7 +285,7 @@ async fn a_registry_without_put_0_3_gets_the_0_1_record() {
     );
     assert_eq!(
         stored["context"]["activeFrom"],
-        record.active_from.to_rfc3339()
+        vta_sdk::tt_time::stamp_offset(record.active_from)
     );
 
     // Remembered: the next write is sent as 0.1 without trying 0.3 first.
@@ -429,9 +432,15 @@ async fn a_member_record_round_trips_through_query() {
     assert_eq!(found.member_did, "did:key:zMemberThree");
     assert_eq!(found.status, RegistryStatus::Active);
     // The dates come from the record's validity window.
-    assert_eq!(found.active_from.to_rfc3339(), "2026-08-01T00:00:00+00:00");
     assert_eq!(
-        found.active_to.map(|t| t.to_rfc3339()).as_deref(),
+        vta_sdk::tt_time::stamp_offset(found.active_from),
+        "2026-08-01T00:00:00+00:00"
+    );
+    assert_eq!(
+        found
+            .active_to
+            .map(vta_sdk::tt_time::stamp_offset)
+            .as_deref(),
         Some("2027-08-01T00:00:00+00:00")
     );
     // Not a fully-keyed fetch: all four parts make it an exact lookup that

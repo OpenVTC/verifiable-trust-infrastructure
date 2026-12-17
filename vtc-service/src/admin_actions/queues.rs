@@ -700,7 +700,7 @@ fn join_spec(req: &crate::join::JoinRequest) -> QueueSpec {
         payload: json!({
             "requestId": req.id.to_string(),
             "applicant": req.applicant_did,
-            "submittedAt": req.submitted_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "submittedAt": vti_rooms::clock::rfc3339_secs(req.submitted_at),
         }),
         summary: format!("Admit or reject {}", req.applicant_did),
     }
@@ -873,7 +873,7 @@ async fn try_raise_vetting_reviews(
                 "issuer": row.issuer,
                 "statementId": row.statement_id,
                 "statementDigestMultibase": row.statement_digest_multibase,
-                "recordedAt": rfc3339(row.recorded_at.timestamp().max(0) as u64),
+                "recordedAt": rfc3339(vti_rooms::clock::unix_secs(row.recorded_at)),
                 "joinRequests": row.affected_join_requests,
             });
             if let Some(r) = &row.reason {

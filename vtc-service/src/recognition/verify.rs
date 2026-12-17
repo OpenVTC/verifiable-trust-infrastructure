@@ -1129,14 +1129,14 @@ mod tests {
         let pubkey = signer.public_bytes().to_vec();
 
         let vac_params = RoleVacParams::new(subject_did, role)
-            .with_validity(chrono::Duration::seconds(validity_secs))
+            .with_validity(std::time::Duration::from_secs(validity_secs.unsigned_abs()))
             .with_id("urn:vac:test");
         let vac_vc = build_role_vac(&signer, vac_params)
             .await
             .expect("build vac");
 
         let vmc_params = VmcParams::new(subject_did)
-            .with_validity(chrono::Duration::seconds(validity_secs))
+            .with_validity(std::time::Duration::from_secs(validity_secs.unsigned_abs()))
             .with_id("urn:vmc:test");
         let vmc_vc = build_vmc(&signer, vmc_params).await.expect("build vmc");
 
@@ -1177,7 +1177,7 @@ mod tests {
         let vac_vc = build_role_vac(
             &signer,
             RoleVacParams::new("did:key:zAlice", VtcRole::Moderator)
-                .with_validity(chrono::Duration::seconds(3600))
+                .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vac:test"),
         )
         .await
@@ -1185,7 +1185,7 @@ mod tests {
         let vmc_vc = build_vmc(
             &signer,
             VmcParams::new("did:key:zBob") // different subject than the VAC
-                .with_validity(chrono::Duration::seconds(3600))
+                .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vmc:test"),
         )
         .await
@@ -1267,7 +1267,7 @@ mod tests {
         let vac_vc = build_role_vac(
             &signer,
             RoleVacParams::new(subject, VtcRole::Member)
-                .with_validity(chrono::Duration::seconds(3600))
+                .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vac:fresh"),
         )
         .await
@@ -1278,7 +1278,7 @@ mod tests {
         let vmc_vc = build_vmc(
             &signer,
             VmcParams::new(subject)
-                .with_validity(chrono::Duration::seconds(3600))
+                .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vmc:revoked")
                 .with_status_ref(status_ref),
         )
@@ -1375,7 +1375,7 @@ mod tests {
         let vac_vc = build_role_vac(
             &signer,
             RoleVacParams::new(subject, VtcRole::Member)
-                .with_validity(chrono::Duration::hours(1))
+                .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vac:long"),
         )
         .await
@@ -1383,7 +1383,7 @@ mod tests {
         let vmc_vc = build_vmc(
             &signer,
             VmcParams::new(subject)
-                .with_validity(chrono::Duration::minutes(30))
+                .with_validity(std::time::Duration::from_secs(30 * 60))
                 .with_id("urn:vmc:short"),
         )
         .await

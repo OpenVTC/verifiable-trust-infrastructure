@@ -679,15 +679,12 @@ mod tests {
             .prefix_iter_raw(Vec::new())
             .await
             .unwrap();
-        let mut out: Vec<(chrono::DateTime<chrono::Utc>, String)> = Vec::new();
+        let mut out: Vec<(std::time::SystemTime, String)> = Vec::new();
         for (_, value) in rows {
             if let Ok(env) = serde_json::from_slice::<vtc_audit::AuditEnvelope>(&value)
                 && let AuditEvent::StepUpPasskeyChanged(d) = env.event
             {
-                out.push((
-                    chrono::DateTime::<chrono::Utc>::from(env.timestamp),
-                    d.stage,
-                ));
+                out.push((env.timestamp, d.stage));
             }
         }
         out.sort();

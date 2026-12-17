@@ -1623,8 +1623,8 @@ async fn notify_cooling_off_subject(state: &AppState, rec: &ActionRecord) {
         &rec.type_uri,
         &rec.payload,
         &rec.requester,
-        epoch_utc(rec.created_at),
-        epoch_utc(until),
+        std::time::SystemTime::from(epoch_utc(rec.created_at)),
+        std::time::SystemTime::from(epoch_utc(until)),
     )
     .await;
 }

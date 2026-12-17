@@ -182,7 +182,9 @@ impl Relationship {
             &self.vrc_jsonld,
             "RelationshipCredential",
         ) {
-            Ok(window) => lifecycle::resolve(&window, &self.lifecycle, now),
+            Ok(window) => {
+                lifecycle::resolve(&window, &self.lifecycle, std::time::SystemTime::from(now))
+            }
             Err(e) => InForce::Indeterminate {
                 reason: e.to_string(),
             },

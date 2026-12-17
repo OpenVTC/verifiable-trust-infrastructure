@@ -932,7 +932,7 @@ pub async fn purge_member(
         vta_sdk::protocols::members::RemovalCode::Purged,
         "purge",
         None,
-        &chrono::Utc::now().to_rfc3339(),
+        &vta_sdk::tt_time::stamp_offset(vti_rooms::clock::now()),
         actor_did,
     )
     .await;
@@ -1191,7 +1191,7 @@ pub async fn remove_inner(
             vta_sdk::protocols::members::RemovalCode::AdminRemoved,
             disposition_str,
             Some(reason.clone()),
-            &chrono::Utc::now().to_rfc3339(),
+            &vta_sdk::tt_time::stamp_offset(vti_rooms::clock::now()),
             actor_did,
         )
         .await;
@@ -1287,7 +1287,6 @@ mod p0_14_role_change_policy_tests {
     //! separately.
     use super::*;
     use affinidi_status_list::StatusPurpose;
-    use chrono::Utc;
     use vti_common::auth::extractor::AuthClaims;
     use vti_common::auth::session::{Session, SessionState, now_epoch, store_session};
 
@@ -1575,9 +1574,9 @@ mod p0_14_role_change_policy_tests {
                 purpose: PolicyPurpose::RoleChange,
                 rego_source: src.into(),
                 sha256: sha,
-                activated_at: Some(Utc::now()),
+                activated_at: Some(chrono::Utc::now()),
                 author_did: "did:key:test".into(),
-                created_at: Utc::now(),
+                created_at: chrono::Utc::now(),
                 version: 1,
                 name: None,
                 description: None,

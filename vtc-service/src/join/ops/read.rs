@@ -2,6 +2,7 @@
 //! read endpoints (M1.9.1).
 
 use serde::Serialize;
+use std::time::SystemTime;
 use uuid::Uuid;
 
 use vti_common::error::AppError;
@@ -167,7 +168,9 @@ pub struct JoinRequestVetting {
     /// What was still missing, in the `vetting:*` grammar.
     pub needs: Vec<String>,
     /// When the facts were recorded.
-    pub recorded_at: chrono::DateTime<chrono::Utc>,
+    #[schema(value_type = String, format = DateTime)]
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub recorded_at: SystemTime,
 }
 
 /// One presented statement, as the community saw it at the decision.

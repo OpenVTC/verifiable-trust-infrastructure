@@ -108,9 +108,9 @@ pub mod vetters;
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 use tracing::warn;
 
 use vta_sdk::protocols::vetting::{
@@ -247,7 +247,7 @@ pub async fn vetting_facts(
     extensions: &JsonValue,
     criterion: &ServedCriterion,
     cited: bool,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<VettingFacts>, FactsError> {
     let Some(requirements) = criterion.stored.vetting.clone() else {
         return Ok(None);
@@ -307,8 +307,7 @@ pub async fn vetting_facts(
     for vc in vetting_credentials(vp, &requirements.statement_type) {
         let id = vc.get("id").and_then(JsonValue::as_str).map(str::to_string);
         let issuer = issuer_of(vc);
-        let verified = match verify_statement(vc, std::time::SystemTime::from(now), &resolver).await
-        {
+        let verified = match verify_statement(vc, now, &resolver).await {
             Ok(v) => v,
             Err(e) => {
                 warn!(
@@ -361,7 +360,7 @@ pub async fn vetting_facts(
             state,
             verified.issuer(),
             &requirements.eligible_vetters.role,
-            chrono::DateTime::<chrono::Utc>::from(verified.valid_from()),
+            verified.valid_from(),
         )
         .await?;
         // A withdrawal notice counts only against a statement with the notice's
@@ -415,7 +414,7 @@ pub async fn vetting_facts(
         statements.push(fact);
     }
 
-    let evaluation = evaluate(requirements, &to_count, std::time::SystemTime::from(now));
+    let evaluation = evaluate(requirements, &to_count, now);
     for fact in &mut statements {
         let Some(id) = fact.id.as_deref() else {
             continue;
@@ -462,7 +461,7 @@ fn hidden_without_proof(
     applicant_did: &str,
     selected: Selected,
     vp: &JsonValue,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> VettingFacts {
     let reason = if cfg!(feature = "vetting-pcs") {
         HIDDEN_NO_PROOF
@@ -494,11 +493,7 @@ fn hidden_without_proof(
     );
     // Nothing counted: the count's own verdict on the empty set, so the consistency members read
     // as any other unmet criterion's do.
-    let evaluation = evaluate(
-        &selected.requirements,
-        &[],
-        std::time::SystemTime::from(now),
-    );
+    let evaluation = evaluate(&selected.requirements, &[], now);
     VettingFacts {
         criterion_id: selected.criterion_id,
         requirements_digest: selected.digest,
@@ -555,7 +550,7 @@ async fn hidden_facts(
     selected: &Selected,
     requirements: &VettingRequirements,
     extensions: &JsonValue,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<VettingFacts>, FactsError> {
     let Some(raw) = selected.hidden_vetting.clone() else {
         return Ok(None);
@@ -715,7 +710,7 @@ pub(crate) async fn vetter_eligible(
     state: &AppState,
     issuer: &str,
     role: &str,
-    issued_at: DateTime<Utc>,
+    issued_at: SystemTime,
 ) -> Result<bool, AppError> {
     let Some(member) = get_member(&state.members_ks, issuer).await? else {
         return Ok(false);

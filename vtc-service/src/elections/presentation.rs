@@ -333,12 +333,14 @@ async fn check_di(
     steps.push((Check::Proof, proof));
 
     // validity: the credential's window includes now.
-    let validity =
-        match crate::credentials::ingress::check_validity_window(&vc, now, "membership credential")
-        {
-            Ok(()) if vc.is_object() => Step::Pass,
-            _ => Step::Fail,
-        };
+    let validity = match crate::credentials::ingress::check_validity_window(
+        &vc,
+        std::time::SystemTime::from(now),
+        "membership credential",
+    ) {
+        Ok(()) if vc.is_object() => Step::Pass,
+        _ => Step::Fail,
+    };
     steps.push((Check::Validity, validity));
 
     // revoked: its status, where it carries one.
@@ -444,7 +446,7 @@ async fn check_sd_jwt(
             document_id,
             state.did_resolver.as_ref(),
             &state.x509_trust_anchors,
-            now,
+            std::time::SystemTime::from(now),
         )
         .await
         .ok()

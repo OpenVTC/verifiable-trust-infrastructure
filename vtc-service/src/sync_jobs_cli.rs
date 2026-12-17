@@ -82,7 +82,7 @@ fn state_label(state: SyncJobState) -> &'static str {
 pub fn requeue(job: &mut SyncJob, now: DateTime<Utc>) {
     job.state = SyncJobState::Pending;
     job.attempts = 0;
-    job.next_attempt_at = now;
+    job.next_attempt_at = std::time::SystemTime::from(now);
     job.last_error = None;
 }
 
@@ -128,7 +128,10 @@ pub async fn run_list(config_path: Option<PathBuf>, all: bool) -> CliResult {
             println!("    error:  {err}");
         }
         if let Some(at) = j.last_attempted_at {
-            println!("    last attempt: {at}");
+            println!(
+                "    last attempt: {}",
+                chrono::DateTime::<chrono::Utc>::from(at)
+            );
         }
     }
 
@@ -288,7 +291,7 @@ mod tests {
             "permanent registry failure: registry rejected registry/record/put: unsupportedType"
                 .into(),
         );
-        job.next_attempt_at = Utc::now() + chrono::Duration::days(1);
+        job.next_attempt_at = std::time::SystemTime::from(Utc::now() + chrono::Duration::days(1));
         job
     }
 
@@ -308,7 +311,7 @@ mod tests {
         assert_eq!(back.state, SyncJobState::Pending);
         assert_eq!(back.attempts, 0);
         assert!(back.last_error.is_none());
-        assert!(back.is_dispatchable(Utc::now()));
+        assert!(back.is_dispatchable(std::time::SystemTime::from(Utc::now())));
     }
 
     /// `rtbf_batched` survives a requeue. It is how the RTBF timer recognises

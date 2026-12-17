@@ -1060,7 +1060,7 @@ async fn seed_lacking(f: &Fixture, status: JoinStatus) -> Uuid {
             cited: true,
             superseded: false,
         },
-        Utc::now(),
+        vti_rooms::clock::now(),
     )
     .await
     .unwrap();

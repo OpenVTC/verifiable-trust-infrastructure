@@ -1448,7 +1448,7 @@ pub async fn after_reduction(
             after,
             agreement,
             decided_by,
-            chrono::Utc::now(),
+            vti_rooms::clock::now(),
             reason,
         )
         .await;

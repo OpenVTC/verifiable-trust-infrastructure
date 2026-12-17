@@ -22,9 +22,9 @@
 //! from `join_requests:`, `credx-pending:` and `present-challenge:`, and swept by the same
 //! retention pass.
 
-use chrono::{DateTime, Duration, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, SystemTime};
 use tracing::info;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -36,17 +36,19 @@ const PREFIX: &str = "vetting-pcs-challenge:";
 
 /// How long an applicant has to build a proof over a challenge it asked for. Long enough for a
 /// person to finish a submission, short enough that a leaked challenge is worth nothing.
-pub const DEFAULT_CHALLENGE_TTL: Duration = Duration::minutes(15);
+pub const DEFAULT_CHALLENGE_TTL: Duration = Duration::from_secs(900);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PcsChallenge {
     /// Empty once spent: the marker [`consume`] leaves keeps no challenge.
     challenge: String,
-    expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    expires_at: SystemTime,
     /// Set when a submission spent it. Absent on a row written before markers existed, which is
     /// an unspent challenge, as it always was.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    spent_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    spent_at: Option<SystemTime>,
 }
 
 fn key(applicant_did: &str) -> Vec<u8> {
@@ -66,7 +68,7 @@ pub async fn issue(
     ks: &KeyspaceHandle,
     applicant_did: &str,
     ttl: Duration,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, AppError> {
     let mut bytes = [0u8; 16];
     rand::rng().fill_bytes(&mut bytes);
@@ -87,7 +89,7 @@ pub async fn record(
     applicant_did: &str,
     challenge: &str,
     ttl: Duration,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     let rec = PcsChallenge {
         challenge: challenge.to_string(),
@@ -145,7 +147,7 @@ pub async fn consume(
     ks: &KeyspaceHandle,
     applicant_did: &str,
     presented: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), ConsumeError> {
     let refused = |r: ChallengeRefusal| {
         info!(
@@ -192,7 +194,7 @@ pub async fn consume(
 /// # Errors
 ///
 /// [`AppError`] if the keyspace cannot be walked.
-pub async fn sweep_expired(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn sweep_expired(ks: &KeyspaceHandle, now: SystemTime) -> Result<usize, AppError> {
     let mut purged = 0usize;
     for (k, raw) in ks.prefix_iter_raw(PREFIX.as_bytes().to_vec()).await? {
         // A row that will not parse is left alone: this is best-effort GC, not validation.
@@ -218,7 +220,7 @@ mod tests {
         ks: &KeyspaceHandle,
         did: &str,
         presented: &str,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> ChallengeRefusal {
         match consume(ks, did, presented, now).await {
             Err(ConsumeError::Refused(r)) => r,
@@ -229,7 +231,7 @@ mod tests {
     #[tokio::test]
     async fn a_challenge_is_single_use() {
         let state = build_test_vtc().await.state;
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let c = issue(&state.join_requests_ks, BOB, DEFAULT_CHALLENGE_TTL, now)
             .await
             .unwrap();
@@ -253,7 +255,13 @@ mod tests {
     async fn no_challenge_asked_for_is_not_issued() {
         let state = build_test_vtc().await.state;
         assert_eq!(
-            refusal(&state.join_requests_ks, BOB, "deadbeef", Utc::now()).await,
+            refusal(
+                &state.join_requests_ks,
+                BOB,
+                "deadbeef",
+                vti_rooms::clock::now()
+            )
+            .await,
             ChallengeRefusal::NotIssued
         );
     }
@@ -262,7 +270,7 @@ mod tests {
     #[tokio::test]
     async fn a_challenge_this_community_never_issued_is_refused() {
         let state = build_test_vtc().await.state;
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let c = issue(&state.join_requests_ks, BOB, DEFAULT_CHALLENGE_TTL, now)
             .await
             .unwrap();
@@ -281,7 +289,7 @@ mod tests {
     #[tokio::test]
     async fn a_proof_over_a_replaced_challenge_is_a_mismatch() {
         let state = build_test_vtc().await.state;
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let first = issue(&state.join_requests_ks, BOB, DEFAULT_CHALLENGE_TTL, now)
             .await
             .unwrap();
@@ -298,7 +306,7 @@ mod tests {
     #[tokio::test]
     async fn a_new_challenge_replaces_the_spent_marker() {
         let state = build_test_vtc().await.state;
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let c = issue(&state.join_requests_ks, BOB, DEFAULT_CHALLENGE_TTL, now)
             .await
             .unwrap();
@@ -316,7 +324,10 @@ mod tests {
     #[tokio::test]
     async fn an_expired_challenge_says_so_until_it_is_swept() {
         let state = build_test_vtc().await.state;
-        let issued_at = Utc::now() - Duration::hours(1);
+        let issued_at = vti_rooms::clock::sub(
+            vti_rooms::clock::now(),
+            std::time::Duration::from_secs(3600),
+        );
         let c = issue(
             &state.join_requests_ks,
             BOB,
@@ -329,19 +340,19 @@ mod tests {
         // Expired, and it stays expired: a second attempt is not told it was "used".
         for _ in 0..2 {
             assert_eq!(
-                refusal(&state.join_requests_ks, BOB, &c, Utc::now()).await,
+                refusal(&state.join_requests_ks, BOB, &c, vti_rooms::clock::now()).await,
                 ChallengeRefusal::Expired { expired_at }
             );
         }
         assert_eq!(
-            sweep_expired(&state.join_requests_ks, Utc::now())
+            sweep_expired(&state.join_requests_ks, vti_rooms::clock::now())
                 .await
                 .unwrap(),
             1,
             "an abandoned challenge is swept"
         );
         assert_eq!(
-            refusal(&state.join_requests_ks, BOB, &c, Utc::now()).await,
+            refusal(&state.join_requests_ks, BOB, &c, vti_rooms::clock::now()).await,
             ChallengeRefusal::NotIssued
         );
     }
@@ -350,7 +361,7 @@ mod tests {
     #[tokio::test]
     async fn the_spent_marker_holds_no_challenge_and_is_swept() {
         let state = build_test_vtc().await.state;
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let c = issue(&state.join_requests_ks, BOB, DEFAULT_CHALLENGE_TTL, now)
             .await
             .unwrap();
@@ -377,6 +388,27 @@ mod tests {
                 .await
                 .unwrap(),
             1
+        );
+    }
+}
+
+#[cfg(test)]
+mod chrono_fixtures {
+    use super::*;
+
+    /// Reads `json` as chrono wrote it and writes it back: it must come out unchanged.
+    fn round_trips<T: serde::Serialize + serde::de::DeserializeOwned>(json: &str) {
+        let parsed: T = serde_json::from_str(json).expect(json);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn a_stored_challenge_written_by_chrono_round_trips() {
+        round_trips::<PcsChallenge>(
+            r#"{"challenge":"c-1","expires_at":"2026-03-04T05:06:07Z","spent_at":"2026-03-04T05:00:00.250Z"}"#,
+        );
+        round_trips::<PcsChallenge>(
+            r#"{"challenge":"c-2","expires_at":"2026-03-04T05:06:07.000001Z"}"#,
         );
     }
 }

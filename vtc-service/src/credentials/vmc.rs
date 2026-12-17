@@ -34,8 +34,8 @@
 //! the proof + validity-window paths in isolation.
 
 use affinidi_vc::VerifiableCredential;
-use chrono::Duration;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use vti_common::error::AppError;
 
 use super::LocalSigner;
@@ -212,14 +212,14 @@ mod tests {
     #[tokio::test]
     async fn vmc_valid_until_pinned_to_validity_window() {
         let signer = signer();
-        let validity = Duration::days(7);
+        let validity = Duration::from_secs(604800);
         let vc = build_vmc(&signer, VmcParams::new(MEMBER_DID).with_validity(validity))
             .await
             .unwrap();
-        let vf = chrono::DateTime::parse_from_rfc3339(vc.valid_from.as_deref().unwrap()).unwrap();
-        let vu = chrono::DateTime::parse_from_rfc3339(vc.valid_until.as_deref().unwrap()).unwrap();
+        let vf = affinidi_time::parse_rfc3339(vc.valid_from.as_deref().unwrap()).unwrap();
+        let vu = affinidi_time::parse_rfc3339(vc.valid_until.as_deref().unwrap()).unwrap();
         // Build clamps the seconds — diff matches exactly.
-        assert_eq!((vu - vf).num_seconds(), validity.num_seconds());
+        assert_eq!(vu.duration_since(vf).unwrap().as_secs(), validity.as_secs());
     }
 
     /// Personhood adds a `PersonhoodCredential` to the `type` array (the DTG

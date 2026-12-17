@@ -28,10 +28,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -86,7 +85,7 @@ pub const DISCOVERY_TYPE: &str = "https://trusttasks.org/spec/trust-task-discove
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a bridge's answer is trusted before it is asked again — so an
 /// upgraded bridge is noticed without a VTC restart.
-const DISCOVERY_TTL_MINUTES: i64 = 60;
+const DISCOVERY_TTL_MINUTES: u64 = 60;
 
 /// How long an in-line `begin*` job waits for the bridge's acknowledgement.
 const INLINE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -95,11 +94,11 @@ const QUEUED_TIMEOUT: Duration = Duration::from_secs(60);
 /// A job the bridge accepted and never reported on is sent again after this —
 /// the specification's recovery path: "for a `jobId` it has already finished,
 /// answers `accepted: false` … and sends its result again".
-const RESULT_WAIT_MINUTES: i64 = 30;
+const RESULT_WAIT_MINUTES: u64 = 30;
 /// Attempts before a bounded job gives up.
 const MAX_ATTEMPTS: u32 = 20;
-const BACKOFF_BASE_SECONDS: i64 = 5;
-const BACKOFF_CAP_SECONDS: i64 = 3600;
+const BACKOFF_BASE_SECONDS: u64 = 5;
+const BACKOFF_CAP_SECONDS: u64 = 3600;
 
 // ── the job record ──────────────────────────────────────────────────────────
 
@@ -181,10 +180,13 @@ pub struct BridgeJob {
     pub attempts: u32,
     /// Revokes and role removals retry forever (R7.2); the rest give up.
     pub retry_forever: bool,
-    pub created_at: DateTime<Utc>,
-    pub next_attempt_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub next_attempt_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub accepted_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub accepted_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     /// The bridge's `git-ns/bridge/result` payload, once recorded.
@@ -460,7 +462,8 @@ pub struct BridgeJobSupport {
     /// existed, which reads as "no" until the record is next refreshed.
     #[serde(default)]
     pub takes_v0_8: bool,
-    pub checked_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub checked_at: SystemTime,
 }
 
 impl BridgeJobSupport {
@@ -527,7 +530,12 @@ pub async fn cached_job_support(state: &AppState, bridge_did: &str) -> Option<Br
         .await
         .ok()
         .flatten();
-    cached.filter(|c| c.checked_at + chrono::Duration::minutes(DISCOVERY_TTL_MINUTES) > now())
+    cached.filter(|c| {
+        vti_rooms::clock::add(
+            c.checked_at,
+            Duration::from_secs(DISCOVERY_TTL_MINUTES * 60),
+        ) > now()
+    })
 }
 
 /// Which `git-ns/bridge/job` versions `bridge_did` takes, asking it with
@@ -545,7 +553,10 @@ pub async fn bridge_job_support(
     let ks = &state.git_ns.jobs_ks;
     let cached: Option<BridgeJobSupport> = ks.get(support_key(bridge_did)).await.ok().flatten();
     if let Some(c) = &cached
-        && c.checked_at + chrono::Duration::minutes(DISCOVERY_TTL_MINUTES) > now()
+        && vti_rooms::clock::add(
+            c.checked_at,
+            Duration::from_secs(DISCOVERY_TTL_MINUTES * 60),
+        ) > now()
     {
         return Ok(c.clone());
     }
@@ -802,11 +813,11 @@ pub fn classify_reply(reply: &TrustTask<Value>) -> Result<job_wire::Response, Br
     })
 }
 
-fn backoff(attempts: u32) -> chrono::Duration {
+fn backoff(attempts: u32) -> Duration {
     let secs = BACKOFF_BASE_SECONDS
-        .saturating_mul(2i64.saturating_pow(attempts.min(16)))
+        .saturating_mul(2u64.saturating_pow(attempts.min(16)))
         .min(BACKOFF_CAP_SECONDS);
-    chrono::Duration::seconds(secs)
+    Duration::from_secs(secs)
 }
 
 /// Send every due job, in queue order.
@@ -817,9 +828,9 @@ pub async fn dispatch_due(state: &AppState) -> Result<(), AppError> {
         // An accepted job whose result never came is asked for again.
         if job.state == JobState::Accepted
             && !job.kind.is_begin()
-            && job
-                .accepted_at
-                .is_some_and(|a| a + chrono::Duration::minutes(RESULT_WAIT_MINUTES) < t)
+            && job.accepted_at.is_some_and(|a| {
+                vti_rooms::clock::add(a, Duration::from_secs(RESULT_WAIT_MINUTES * 60)) < t
+            })
         {
             job.state = JobState::Pending;
             job.next_attempt_at = t;
@@ -880,7 +891,7 @@ pub async fn dispatch_due(state: &AppState) -> Result<(), AppError> {
                 if !job.retry_forever && job.attempts >= MAX_ATTEMPTS {
                     job.state = JobState::Failed;
                 } else {
-                    job.next_attempt_at = t + backoff(job.attempts);
+                    job.next_attempt_at = vti_rooms::clock::add(t, backoff(job.attempts));
                 }
             }
         }
@@ -1014,7 +1025,7 @@ pub fn highest_repo_rights(
     ns_rows: &[RightRow],
     repo_res: &Resource,
     repo_rows: &[RightRow],
-    t: DateTime<Utc>,
+    t: SystemTime,
 ) -> BTreeMap<String, Right> {
     let mut out: BTreeMap<String, Right> = BTreeMap::new();
     let consider = |rows: &[RightRow], on: &Resource, out: &mut BTreeMap<String, Right>| {
@@ -1064,7 +1075,7 @@ pub fn projected_repo_right(
     ns: &Namespace,
     repo: &Repo,
     member: &str,
-    t: DateTime<Utc>,
+    t: SystemTime,
 ) -> Option<Right> {
     let repo_res = repo.resource()?;
     let own_name = |rows: &[RightRow]| -> Vec<RightRow> {
@@ -1770,7 +1781,7 @@ async fn unknown_namespace(state: &AppState, ns_id: &str) -> OpError {
 pub async fn handle_event(
     state: &AppState,
     issuer: &str,
-    issued_at: DateTime<Utc>,
+    issued_at: SystemTime,
     p: event_wire::Payload,
 ) -> OpResult<event_wire::Response> {
     let ns_id = p.namespace.to_string();
@@ -2223,8 +2234,8 @@ pub async fn handle_event(
             {
                 info!(
                     namespace = %ns.id,
-                    issued_at = %report.issued_at,
-                    held = %held.issued_at,
+                    issued_at = %vta_sdk::tt_time::display_utc(report.issued_at),
+                    held = %vta_sdk::tt_time::display_utc(held.issued_at),
                     "ignoring a role-map report issued before the one held"
                 );
                 return Ok(ack);
@@ -2720,6 +2731,25 @@ async fn complete_account_link(
 mod tests {
     use super::*;
 
+    /// Job-queue and mirror records chrono wrote read back and write out byte
+    /// for byte (RFC 3339, `Z`, as many fraction digits as the instant had).
+    #[test]
+    fn stored_job_and_mirror_records_written_by_chrono_round_trip() {
+        fn round_trips<T: Serialize + serde::de::DeserializeOwned>(fixture: &str) {
+            let parsed: T = serde_json::from_str(fixture).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), fixture);
+        }
+        round_trips::<BridgeJob>(
+            r#"{"jobId":"j1","namespaceId":"ns1","bridgeDid":"did:key:zBridge","kind":"createRepo","payload":{},"state":"accepted","attempts":2,"retryForever":false,"createdAt":"2026-09-23T12:00:00.123Z","nextAttemptAt":"2026-09-23T12:00:05Z","acceptedAt":"2026-09-23T12:00:01.000001Z"}"#,
+        );
+        round_trips::<BridgeJobSupport>(
+            r#"{"takesV07":true,"takesV08":false,"checkedAt":"2026-09-23T12:00:00.500Z"}"#,
+        );
+        round_trips::<super::super::projection::Published>(
+            r#"{"entity":"did:key:zB","action":"git.repo.own","resource":"github.com/acme/widgets","context":{},"publishedAt":"2026-09-23T12:00:00Z"}"#,
+        );
+    }
+
     /// Only 0.7 goes out, and only to a bridge that lists it; a record
     /// written by an earlier VTC — `takesV06` beside it — still reads, and a
     /// bridge it says took only 0.6 is sent nothing (`git-ns/bridge/job/0.7`).
@@ -2786,8 +2816,8 @@ mod tests {
     const NS_SIGNER: &str = "did:key:ns-signer";
     const ADMIN_SIGNER: &str = "did:key:admin-signer";
 
-    fn t() -> DateTime<Utc> {
-        "2026-09-25T12:00:00Z".parse().unwrap()
+    fn t() -> SystemTime {
+        vti_rooms::clock::parse_rfc3339("2026-09-25T12:00:00Z").unwrap()
     }
 
     fn row(subject: &str, right: Right) -> RightRow {
@@ -2859,7 +2889,7 @@ mod tests {
     #[test]
     fn an_admin_whose_own_lapsed_falls_back_to_ns_admin() {
         let mut own = row(ADMIN_OWNER, Right::RepoOwn);
-        own.expires_at = Some(t() - chrono::Duration::days(1));
+        own.expires_at = Some(vti_rooms::clock::sub(t(), Duration::from_secs(86_400)));
         let got = rights(&[row(ADMIN_OWNER, Right::NsAdmin)], &[own]);
         assert_eq!(got.get(ADMIN_OWNER), Some(&Right::NsAdmin));
     }
@@ -2890,7 +2920,7 @@ mod tests {
     #[test]
     fn a_lapsed_admin_is_not_sent() {
         let mut lapsed = row(ADMIN, Right::NsAdmin);
-        lapsed.expires_at = Some(t() - chrono::Duration::days(1));
+        lapsed.expires_at = Some(vti_rooms::clock::sub(t(), Duration::from_secs(86_400)));
         assert!(rights(&[lapsed], &[]).is_empty());
     }
 }

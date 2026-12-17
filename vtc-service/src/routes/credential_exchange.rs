@@ -39,7 +39,7 @@ pub async fn request(
     let response = crate::credentials::redeem(
         &state.join_requests_ks,
         &request,
-        chrono::Utc::now(),
+        vti_rooms::clock::now(),
         &DidVmResolver::new(state.did_resolver.clone()),
     )
     .await?;

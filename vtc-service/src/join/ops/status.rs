@@ -14,7 +14,7 @@
 //! Holder-bound to the request's `applicantDid`: the spine has already bound
 //! the document's sender before either function runs.
 
-use chrono::{DateTime, Duration, Utc};
+use std::time::{Duration, SystemTime};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -31,9 +31,9 @@ use crate::server::AppState;
 
 /// Wait after the first honoured re-delivery before another is honoured. Each
 /// later one doubles it, up to [`RESEND_BACKOFF_CAP`] (R1.4).
-const RESEND_BACKOFF_BASE: Duration = Duration::minutes(10);
+const RESEND_BACKOFF_BASE: Duration = Duration::from_secs(10 * 60);
 /// Longest wait between honoured re-deliveries.
-const RESEND_BACKOFF_CAP: Duration = Duration::hours(6);
+const RESEND_BACKOFF_CAP: Duration = Duration::from_secs(6 * 3600);
 /// Re-deliveries honoured per request before the community stops and an
 /// operator has to look. A persona that can receive nothing would otherwise be
 /// sent the same credentials forever — and one whose acknowledgement cannot
@@ -213,7 +213,7 @@ async fn answer_inner(
         return Ok(resp);
     };
 
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let prior = get_credential_resends(&state.join_requests_ks, id).await?;
     match decide_resend(delivered, prior, now) {
         ResendDecision::NotNeeded => {
@@ -228,7 +228,7 @@ async fn answer_inner(
                 );
             }
             resp.credential_resend = Some(CredentialResend::RateLimited);
-            resp.retry_after = retry_after.map(std::time::SystemTime::from);
+            resp.retry_after = retry_after;
         }
         ResendDecision::Queue => {
             // Recorded before the enqueue, so a burst of polls is rate-limited
@@ -252,7 +252,7 @@ enum ResendDecision {
     Queue,
     /// `retry_after` is `None` once [`RESEND_MAX`] is reached.
     RateLimited {
-        retry_after: Option<DateTime<Utc>>,
+        retry_after: Option<SystemTime>,
     },
 }
 
@@ -260,7 +260,7 @@ enum ResendDecision {
 fn decide_resend(
     delivered: bool,
     prior: Option<CredentialResends>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> ResendDecision {
     if delivered {
         return ResendDecision::NotNeeded;
@@ -271,7 +271,7 @@ fn decide_resend(
     if prior.count >= RESEND_MAX {
         return ResendDecision::RateLimited { retry_after: None };
     }
-    let next = prior.last_at + resend_backoff(prior.count);
+    let next = vti_rooms::clock::add(prior.last_at, resend_backoff(prior.count));
     if now >= next {
         ResendDecision::Queue
     } else {
@@ -285,7 +285,7 @@ fn decide_resend(
 /// [`RESEND_BACKOFF_BASE`], capped at [`RESEND_BACKOFF_CAP`].
 fn resend_backoff(count: u32) -> Duration {
     let doublings = count.saturating_sub(1).min(16);
-    (RESEND_BACKOFF_BASE * 2i32.pow(doublings)).min(RESEND_BACKOFF_CAP)
+    (RESEND_BACKOFF_BASE * 2u32.pow(doublings)).min(RESEND_BACKOFF_CAP)
 }
 
 /// Push the stored credentials to the applicant again, off the poll's path:
@@ -385,7 +385,7 @@ fn project_status(
         presentation_definition,
         code,
         reason,
-        decided_at: decided_at.map(std::time::SystemTime::from),
+        decided_at,
         credentials_delivered: None,
         credential_resend: None,
         retry_after: None,
@@ -400,14 +400,12 @@ mod tests {
 
     const APPLICANT: &str = "did:key:zApplicantResend";
 
-    fn at(mins: i64) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-10-02T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
-            + Duration::minutes(mins)
+    fn at(mins: u64) -> SystemTime {
+        vti_rooms::clock::parse_rfc3339("2026-10-02T00:00:00Z").unwrap()
+            + Duration::from_secs(mins * 60)
     }
 
-    fn resends(count: u32, last_at: DateTime<Utc>) -> Option<CredentialResends> {
+    fn resends(count: u32, last_at: SystemTime) -> Option<CredentialResends> {
         Some(CredentialResends { count, last_at })
     }
 
@@ -440,8 +438,8 @@ mod tests {
             ResendDecision::RateLimited { retry_after: None }
         );
 
-        assert_eq!(resend_backoff(1), Duration::minutes(10));
-        assert_eq!(resend_backoff(3), Duration::minutes(40));
+        assert_eq!(resend_backoff(1), Duration::from_secs(600));
+        assert_eq!(resend_backoff(3), Duration::from_secs(2400));
         assert_eq!(resend_backoff(10), RESEND_BACKOFF_CAP);
         assert_eq!(resend_backoff(u32::MAX), RESEND_BACKOFF_CAP);
     }
@@ -454,7 +452,7 @@ mod tests {
             .unwrap();
         let member = Member {
             did: APPLICANT.into(),
-            joined_at: Utc::now(),
+            joined_at: chrono::Utc::now(),
             status_list_index: None,
             publish_consent: false,
             departure_preference: crate::members::Disposition::Historical,
@@ -472,7 +470,7 @@ mod tests {
             member_vmc: None,
             member_vmc_id: None,
             member_vmc_bound: false,
-            member_vmc_received_at: acknowledged.then(Utc::now),
+            member_vmc_received_at: acknowledged.then(chrono::Utc::now),
         };
         crate::members::storage::store_member(&state.members_ks, &member)
             .await
@@ -515,9 +513,7 @@ mod tests {
         );
         assert_eq!(
             second.retry_after,
-            Some(std::time::SystemTime::from(
-                recorded.last_at + RESEND_BACKOFF_BASE
-            ))
+            Some(recorded.last_at + RESEND_BACKOFF_BASE)
         );
     }
 
