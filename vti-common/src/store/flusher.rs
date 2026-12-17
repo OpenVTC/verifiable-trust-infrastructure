@@ -41,8 +41,21 @@
 //!   naming each keyspace with its id, disk use and table count, plus the
 //!   journal's, so a full volume can be traced to a keyspace from the logs.
 //!
+//! - **Fragmented keyspaces.** A keyspace written in ascending key order
+//!   (audit checkpoints, keyed by sequence) gets one new table per seal, and
+//!   fjall's leveled compaction moves such non-overlapping tables down a
+//!   level without merging them. Each seal leaves one more table for good:
+//!   a VTA's `audit_checkpoint` reached 911 tables of about 740 bytes in
+//!   three days, its open files passed the process's limit of 1024, and the
+//!   flush workers failed with "Too many open files" and poisoned the store
+//!   (VTI dev server, 17 Dec 2026). At start and with every size report the
+//!   flusher major-compacts each keyspace of more than
+//!   [`FRAGMENTED_TABLES`] tables that is small enough to rewrite quickly
+//!   ([`MAJOR_COMPACT_MAX_BYTES`]), and names a larger one at `warn`.
+//!
 //! The fjall calls used here (`write_buffer_size`, `rotate_memtable`,
-//! `outstanding_flushes`, `Keyspace::id`, `journal_disk_space`) are
+//! `outstanding_flushes`, `Keyspace::id`, `journal_disk_space`,
+//! `table_count`, `major_compact`) are
 //! public but `#[doc(hidden)]`. Re-check this module when bumping fjall:
 //! if upstream starts enforcing the write-buffer limit itself, it can go.
 
@@ -81,6 +94,15 @@ pub const DEFAULT_REPORT_EVERY: Duration = Duration::from_secs(60 * 60);
 /// queues work for fjall's own flush workers, so the thread normally stops
 /// at once; this bounds shutdown if a disk stalls mid-call.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A keyspace with more tables than this is compacted (see the module
+/// docs). A healthy leveled keyspace holds a handful.
+pub const FRAGMENTED_TABLES: usize = 32;
+
+/// Largest keyspace the flusher major-compacts. Major compaction rewrites the
+/// whole keyspace on the flusher's thread, so it is kept to keyspaces that
+/// rewrite in well under a second; a larger fragmented one is reported.
+pub const MAJOR_COMPACT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 /// When the [`Flusher`] seals the database's memtables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -297,6 +319,70 @@ pub fn flush_all(db: &Database) -> FlushPass {
     pass
 }
 
+/// What one [`compact_fragmented`] pass did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CompactPass {
+    /// Keyspaces major-compacted.
+    pub compacted: usize,
+    /// Tables before and after, over the compacted keyspaces.
+    pub tables_before: usize,
+    pub tables_after: usize,
+    /// Fragmented keyspaces left alone because they are over
+    /// [`MAJOR_COMPACT_MAX_BYTES`], or whose compaction failed. Each is
+    /// logged at `warn`.
+    pub skipped: usize,
+}
+
+/// Major-compact every keyspace holding more than [`FRAGMENTED_TABLES`]
+/// tables and at most [`MAJOR_COMPACT_MAX_BYTES`] on disk. See the module
+/// docs for why fjall leaves such keyspaces fragmented.
+///
+/// The loop is over the database's own keyspaces, as in [`flush_all`].
+pub fn compact_fragmented(db: &Database) -> CompactPass {
+    let mut pass = CompactPass::default();
+    for name in db.list_keyspace_names() {
+        let name: &str = &name;
+        let Ok(ks) = db.keyspace(name, KeyspaceCreateOptions::default) else {
+            continue;
+        };
+        let tables = ks.table_count();
+        if tables <= FRAGMENTED_TABLES {
+            continue;
+        }
+        let disk = ks.disk_space();
+        if disk > MAJOR_COMPACT_MAX_BYTES {
+            pass.skipped += 1;
+            warn!(
+                keyspace = name,
+                tables,
+                disk = %crate::config::human_bytes(disk),
+                "store keyspace is fragmented but too large to compact in the background; each table holds an open file"
+            );
+            continue;
+        }
+        match ks.major_compact() {
+            Ok(()) => {
+                let after = ks.table_count();
+                pass.compacted += 1;
+                pass.tables_before += tables;
+                pass.tables_after += after;
+                info!(
+                    keyspace = name,
+                    tables_before = tables,
+                    tables_after = after,
+                    "flusher: compacted a fragmented keyspace"
+                );
+            }
+            Err(e) => {
+                pass.skipped += 1;
+                warn!(keyspace = name, tables, error = %e, "flusher: could not compact a fragmented keyspace");
+            }
+        }
+    }
+    pass
+}
+
 /// A running background flusher. Stops, and releases its handle on the
 /// database, when dropped.
 pub struct Flusher {
@@ -391,6 +477,7 @@ impl Drop for Flusher {
 /// to the flusher, i.e. what its journal replay restored.
 fn run(db: &Database, policy: FlushPolicy, replayed: u64, stopped: &mpsc::Receiver<()>) {
     log_sizes(db);
+    compact_fragmented(db);
     let mut last_report = Instant::now();
     let mut stall = StallWatch::default();
 
@@ -416,6 +503,7 @@ fn run(db: &Database, policy: FlushPolicy, replayed: u64, stopped: &mpsc::Receiv
         }
 
         if last_report.elapsed() >= policy.report_every {
+            compact_fragmented(db);
             log_sizes(db);
             last_report = Instant::now();
         }
@@ -682,6 +770,47 @@ mod tests {
             w.observe(at(70), true, after),
             Some(Stall::Began { .. })
         ));
+    }
+
+    /// Ascending keys, one seal per write: fjall moves each new table down
+    /// without merging, so the count only grows (the 911-table
+    /// `audit_checkpoint` that exhausted a VTA's open files). The compaction
+    /// pass folds them back and leaves a healthy keyspace alone.
+    #[test]
+    fn a_fragmented_keyspace_is_compacted_and_a_healthy_one_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::builder(dir.path()).open().unwrap();
+        let ascending = db
+            .keyspace("ascending", KeyspaceCreateOptions::default)
+            .unwrap();
+        let healthy = db
+            .keyspace("healthy", KeyspaceCreateOptions::default)
+            .unwrap();
+        healthy.insert("k", [1u8; 16]).unwrap();
+        healthy.rotate_memtable_and_wait().unwrap();
+        for n in 0..(FRAGMENTED_TABLES as u64 + 20) {
+            ascending.insert(n.to_be_bytes(), [0u8; 700]).unwrap();
+            ascending.rotate_memtable_and_wait().unwrap();
+        }
+        assert!(
+            wait_until(|| ascending.table_count() > FRAGMENTED_TABLES),
+            "the ascending keyspace did not fragment: {} tables",
+            ascending.table_count()
+        );
+
+        let pass = compact_fragmented(&db);
+
+        assert_eq!(pass.compacted, 1);
+        assert_eq!(pass.skipped, 0);
+        assert!(pass.tables_after < pass.tables_before);
+        assert!(
+            ascending.table_count() <= 2,
+            "{} tables",
+            ascending.table_count()
+        );
+        assert_eq!(healthy.table_count(), 1);
+        assert_eq!(ascending.len().unwrap(), FRAGMENTED_TABLES + 20);
+        assert_eq!(compact_fragmented(&db), CompactPass::default());
     }
 
     /// The case the stall report exists for: once a flush fails (here into
