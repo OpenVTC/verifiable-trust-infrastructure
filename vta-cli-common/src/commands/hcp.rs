@@ -133,7 +133,7 @@ pub enum Change {
     Remove {
         /// Mark the key compromised, from `Some(since)` or from when it
         /// joined.
-        compromised: Option<Option<chrono::DateTime<chrono::Utc>>>,
+        compromised: Option<Option<std::time::SystemTime>>,
     },
     /// `primary <did>`.
     Primary,
@@ -152,12 +152,7 @@ pub async fn cmd_management_client_change(
         Change::Set { replace } => client.hcp_management_client_set(did, replace).await,
         Change::Add => client.hcp_management_client_add(did).await,
         Change::Remove { compromised } => {
-            client
-                .hcp_management_client_remove(
-                    did,
-                    compromised.map(|c| c.map(std::time::SystemTime::from)),
-                )
-                .await
+            client.hcp_management_client_remove(did, compromised).await
         }
         Change::Primary => client.hcp_management_client_primary(did).await,
         Change::CancelRemoval => client.hcp_management_client_cancel_removal(did).await,

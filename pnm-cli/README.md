@@ -23,6 +23,7 @@ non-interactive setup flow.
 | `tsp`            | Round-trip TSP probe in `pnm health` -- opens a TSP websocket to the mediator and sends a Trust Task to the VTA. Without it `pnm health` still reports an advertised `TSPTransport` service but never exercises it.    | Yes     |
 | `config-session` | Store sessions in `~/.config/pnm/sessions.json`. Useful for containers and CI where no keyring is available. **Warning:** sessions are stored on disk unprotected -- do not use in production.                        | No      |
 | `azure-secrets`  | Store sessions in Azure Key Vault, vault URL read from `AZURE_KEYVAULT_URL`. Only takes effect when `keyring` is disabled.                                                                                            | No      |
+| `vendored-dbus`  | Compile libdbus from source and link it in, for fully static Linux builds (`*-unknown-linux-musl`). Without it the Linux keyring links the system libdbus. No effect off Linux. | No      |
 
 The session backend is chosen at compile time in the order **`keyring` ->
 `azure-secrets` -> `config-session` -> plaintext fallback**; the first enabled
@@ -47,6 +48,11 @@ cargo build --package pnm-cli --release \
 # Azure Key Vault sessions (requires keyring off; set AZURE_KEYVAULT_URL)
 cargo build --package pnm-cli --release \
   --no-default-features --features azure-secrets,tsp
+
+# Fully static Linux binary, no libdbus needed at runtime (needs musl-tools;
+# on aarch64 also CFLAGS_aarch64_unknown_linux_musl=-mno-outline-atomics)
+cargo build --package pnm-cli --release \
+  --features vendored-dbus --target x86_64-unknown-linux-musl
 ```
 
 ## Installation

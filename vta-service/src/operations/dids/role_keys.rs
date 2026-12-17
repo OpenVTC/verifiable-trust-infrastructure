@@ -2063,6 +2063,7 @@ pub(crate) fn takes_foreign_records(plan: &Plan) -> bool {
     let task = vta_key_roles::plan::bare(&plan.type_uri);
     task == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1
         || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2
+        || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3
 }
 
 /// The `publicKeyMultibase` of each `revokeKey` of `plan`.

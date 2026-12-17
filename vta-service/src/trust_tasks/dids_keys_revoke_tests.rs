@@ -728,6 +728,27 @@ async fn approved(h: &H, caller: &Caller, payload: Value) -> (Value, Value) {
     (apply, held)
 }
 
+/// What `keys/import` left before this build refused it: an active, unbound
+/// record of `own`'s material, `key_id`, in the context `elsewhere`.
+async fn plant_imported_copy(
+    h: &H,
+    own: &vta_sdk::keys::KeyRecord,
+    key_id: &str,
+) -> vta_sdk::keys::KeyRecord {
+    let mut planted = own.clone();
+    planted.key_id = key_id.into();
+    planted.origin = vta_sdk::keys::KeyOrigin::Imported;
+    planted.context_id = Some("elsewhere".into());
+    planted.derivation_path = String::new();
+    planted.status = vta_sdk::keys::KeyStatus::Active;
+    h.state
+        .keys_ks
+        .insert(crate::keys::store_key(&planted.key_id), &planted)
+        .await
+        .unwrap();
+    planted
+}
+
 /// #3279 review, M1 (VTI-KEY-182, VTI-KEY-125, *Conformance* items 1 and 6):
 /// whoever holds the compromised key cannot veto its revocation by importing
 /// it elsewhere. A record of the material in another context — an import the
@@ -743,17 +764,7 @@ async fn vti_key_182_another_record_of_the_material_never_vetoes_its_revocation(
     let own = record(&h, &stolen).await;
     // What `keys/import` left before this build refused it: an active,
     // unbound record of the material in another context.
-    let mut planted = own.clone();
-    planted.key_id = "imported-by-the-thief".into();
-    planted.origin = vta_sdk::keys::KeyOrigin::Imported;
-    planted.context_id = Some("elsewhere".into());
-    planted.derivation_path = String::new();
-    planted.status = vta_sdk::keys::KeyStatus::Active;
-    h.state
-        .keys_ks
-        .insert(crate::keys::store_key(&planted.key_id), &planted)
-        .await
-        .unwrap();
+    let planted = plant_imported_copy(&h, &own, "imported-by-the-thief").await;
     // And its X25519 conversion: the same secret, found though the change
     // never names it (#3279 re-review, R4).
     let ed = crate::operations::key_custody::materials_of(&own.public_key, Some(&own.key_type));
@@ -1780,6 +1791,41 @@ async fn an_ml_kem_1024_key_is_revoked_by_1_3_and_refused_by_1_2() {
     )
     .await;
     assert_eq!(code(&b), "vta/dids:unsupportedKeyType", "{b}");
+}
+
+/// VTI-KEY-182, VTI-KEY-125: revoke 1.3 for compromise of an ML-KEM-1024 key
+/// takes over another active record of the stolen material, as 1.2 does for
+/// a classical key (`vti_key_182_another_record_of_the_material_never_vetoes_its_revocation`).
+#[tokio::test]
+async fn vti_key_182_revoke_1_3_takes_a_foreign_record_of_an_ml_kem_key() {
+    const REVOKE_1_3: &str = "https://trusttasks.org/spec/vta/dids/keys/revoke/1.3";
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let stolen = super::retire::added_ml_kem(&h, &sa, &did).await;
+    let own = record(&h, &stolen).await;
+    plant_imported_copy(&h, &own, "imported-by-the-thief").await;
+    let (_, applied) = h
+        .through(
+            &sa,
+            json!({ "did": did, "role": "messaging", "verificationMethod": stolen, "compromisedSince": SINCE }),
+            |p| call_revoke_as(&h, &sa, REVOKE_1_3, p),
+        )
+        .await;
+    assert_eq!(applied["outcome"], "applied", "{applied}");
+    for id in [stolen.as_str(), "imported-by-the-thief"] {
+        assert_eq!(
+            record(&h, id).await.status,
+            vta_sdk::keys::KeyStatus::Revoked,
+            "{id}"
+        );
+        assert!(!in_force(&h, id).await, "{id}");
+    }
+    let audit = h.audit_text().await;
+    assert!(
+        audit.contains("foreignRecord=imported-by-the-thief"),
+        "{audit}"
+    );
 }
 
 /// Step 10f, VTI-KEY-182: revoking a rotation's predecessor for compromise

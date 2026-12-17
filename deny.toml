@@ -364,7 +364,6 @@ skip = [
   { crate = "group:<0.14", reason = "via bls12_381_plus, elliptic-curve, elliptic-curve-tools, pairing" },
   { crate = "hkdf:<0.13", reason = "via dbus-secret-service, elliptic-curve, pgp" },
   { crate = "hmac:<0.13", reason = "via hkdf, rfc6979" },
-  { crate = "hpke:<0.15", reason = "via affinidi-crypto 0.5.5 (MLKEM768-X25519, the TSP hybrid key); drops when affinidi-crypto moves to hpke 0.15 like vta-sdk" },
   { crate = "inout:<0.2", reason = "via cipher" },
   { crate = "k256:<0.14", reason = "via hpke-rs-rust-crypto, pgp, affinidi-crypto" },
   { crate = "keccak:<0.2", reason = "via sha3" },
@@ -408,6 +407,10 @@ skip = [
   # still on jiff 0.2. Drops when the mediator moves to jiff 1.
   { crate = "jiff:<1", reason = "via affinidi-messaging-mediator-config" },
   { crate = "jiff-core:<1", reason = "via jiff 0.2" },
+  # vta-cli-common's local-time display turns on jiff 1's tzdb-bundle-platform
+  # (a bundled zone database on Windows only); jiff 0.2 brings the 0.1 lines.
+  { crate = "jiff-tzdb:<1", reason = "via jiff 0.2" },
+  { crate = "jiff-tzdb-platform:<1", reason = "via jiff 0.2" },
 
 
   # uniffi 0.33 (vta-mobile-core bindings) builds with target-lexicon 0.13;

@@ -1655,8 +1655,8 @@ pub(crate) enum RoomOwnerCommands {
         mirrors: Vec<String>,
         /// When the last credential the room issued them expires (RFC 3339), after
         /// which the withdrawal can be dropped from the room's list.
-        #[arg(long)]
-        until: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long, value_parser = vta_cli_common::time_fmt::instant_arg)]
+        until: Option<std::time::SystemTime>,
         /// Why, carried to the host's epoch advance. Never put in the list.
         #[arg(long)]
         reason: Option<String>,
@@ -1688,8 +1688,8 @@ pub(crate) enum RoomOwnerCommands {
         #[arg(long)]
         reset: bool,
         /// When the withdrawn credentials expire anyway (RFC 3339).
-        #[arg(long)]
-        until: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long, value_parser = vta_cli_common::time_fmt::instant_arg)]
+        until: Option<std::time::SystemTime>,
         /// Why, for your own record. Never put in the list.
         #[arg(long)]
         reason: Option<String>,
@@ -3168,8 +3168,13 @@ pub(crate) enum HcpManagementClientCommands {
         #[arg(long)]
         compromised: bool,
         /// With `--compromised`: from when (RFC 3339). Default: from when it joined.
-        #[arg(long, requires = "compromised", value_name = "INSTANT")]
-        since: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(
+            long,
+            requires = "compromised",
+            value_name = "INSTANT",
+            value_parser = vta_cli_common::time_fmt::instant_arg
+        )]
+        since: Option<std::time::SystemTime>,
     },
     /// Make a key already on the list the primary that grant requests are put to.
     Primary {
@@ -3323,11 +3328,11 @@ pub(crate) enum MemoryCommands {
         #[arg(long)]
         actor: Option<String>,
         /// From this time, RFC 3339 (e.g. 2026-11-01T00:00:00Z). Inclusive.
-        #[arg(long)]
-        from: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long, value_parser = vta_cli_common::time_fmt::instant_arg)]
+        from: Option<std::time::SystemTime>,
         /// Until this time, RFC 3339. Exclusive.
-        #[arg(long)]
-        to: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long, value_parser = vta_cli_common::time_fmt::instant_arg)]
+        to: Option<std::time::SystemTime>,
         /// Show at most this many rows.
         #[arg(long, default_value_t = 50)]
         limit: usize,
@@ -6377,11 +6382,11 @@ pub(crate) enum AuditCommands {
     /// List audit log entries with optional filtering
     List {
         /// Start time, RFC 3339 (e.g. 2026-07-01T00:00:00Z). Inclusive.
-        #[arg(long)]
-        from: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long, value_parser = vta_cli_common::time_fmt::instant_arg)]
+        from: Option<std::time::SystemTime>,
         /// End time, RFC 3339. Exclusive.
-        #[arg(long)]
-        to: Option<chrono::DateTime<chrono::Utc>>,
+        #[arg(long, value_parser = vta_cli_common::time_fmt::instant_arg)]
+        to: Option<std::time::SystemTime>,
         /// Filter by action — exact match (e.g. "auth.challenge", "key.create")
         #[arg(long)]
         action: Option<String>,

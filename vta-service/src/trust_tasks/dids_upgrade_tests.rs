@@ -2463,7 +2463,8 @@ mod own_identity {
 
         // Switched in process: replies are signed by the new operational key.
         assert!(!own::own_raise_in_flight(&did));
-        assert!(!crate::operations::own_key_switch::any_switch_owed());
+        // This identity's, not any: other tests in the process owe switches.
+        assert!(!crate::operations::own_key_switch::switch_owed(&did));
         let new_auth = auth_id(&did, &doc);
         assert_eq!(reply_signer(&h).await, new_auth);
         assert_eq!(

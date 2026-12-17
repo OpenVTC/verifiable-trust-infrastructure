@@ -270,6 +270,12 @@ affinidi-mdoc = { version = "0.6.4", default-features = false, features = ["es25
 # took.
 coset = "0.4"
 time = "0.3"
+# Time zones for the CLIs' local-time displays (`vta-cli-common`'s `time_fmt`):
+# each instant at the system zone's offset for that instant. 1.1 is the major
+# already in the graph (through rmcp). Crates turn on what they need; the
+# system zone and its tzdb come from the OS (`/etc/localtime`, the zoneinfo
+# directory), with a bundled tzdb only where the OS has none (Windows).
+jiff = { version = "1.1", default-features = false }
 # X.509 for the mdoc IACA trust path. `verify-aws` rather than the default
 # `verify` feature: that one pulls `ring`, which currently only reaches this
 # workspace through a dev-dependency, while `aws-lc-rs` is already a real

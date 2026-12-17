@@ -95,7 +95,7 @@ pub async fn cmd_rooms_owner_group_remove(
     member: &str,
     signing_key_id: Option<&str>,
     mirrors: &[String],
-    until: Option<chrono::DateTime<chrono::Utc>>,
+    until: Option<std::time::SystemTime>,
     reason: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let hint = |e: VtaError| {
@@ -130,7 +130,7 @@ pub async fn cmd_rooms_owner_group_remove(
                 member,
                 signing_key_id,
                 mirrors,
-                until.map(std::time::SystemTime::from),
+                until,
                 reason,
             )
         })
@@ -197,11 +197,14 @@ pub async fn cmd_rooms_owner_revoke(
     subjects: &[String],
     credentials: &[String],
     reset: bool,
-    until: Option<chrono::DateTime<chrono::Utc>>,
+    until: Option<std::time::SystemTime>,
     reason: Option<&str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use vti_specs::rooms::owner::revoke::v0_2::Withdrawal;
-    let until = until.map(|u| u.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let until = until
+        .map(vta_sdk::tt_time::rfc3339_secs)
+        .transpose()
+        .map_err(|e| format!("--until: {e}"))?;
     let mut raw: Vec<serde_json::Value> = Vec::new();
     for s in subjects {
         raw.push(serde_json::json!({ "kind": "subject", "subject": s }));
