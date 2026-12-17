@@ -324,6 +324,10 @@ impl<M: SellerMessenger> CheckoutProtocol for TrustTaskCheckout<M> {
             {
                 return Ok(SellerStatus::NotSeen);
             }
+            // Any other refusal is an answer that the seller cannot say (a
+            // seller without the lookup yet): the rail decides. Only a seller
+            // not reached is asked again later.
+            Err(SellerMessageError::Refused { .. }) => return Err(CheckoutError::NoStatusLookup),
             Err(_) => return Err(CheckoutError::Unavailable),
         };
         Ok(match answer["status"].as_str() {

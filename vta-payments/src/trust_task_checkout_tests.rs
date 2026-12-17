@@ -282,3 +282,34 @@ async fn an_unclear_answer_after_the_credential_is_unknown_never_declined() {
         Ok(CheckoutOutcome::Unknown)
     );
 }
+
+#[tokio::test]
+async fn a_seller_that_refuses_the_status_lookup_leaves_it_to_the_rail() {
+    struct NoLookup;
+    #[async_trait]
+    impl SellerMessenger for NoLookup {
+        async fn ask(&self, _: &str, _: &str, _: Value) -> Result<Value, SellerMessageError> {
+            Err(refused("unsupportedType"))
+        }
+    }
+    struct Unreachable;
+    #[async_trait]
+    impl SellerMessenger for Unreachable {
+        async fn ask(&self, _: &str, _: &str, _: Value) -> Result<Value, SellerMessageError> {
+            Err(SellerMessageError::NoAnswer)
+        }
+    }
+    let reference = PaymentReference::new("order-1").unwrap();
+    assert_eq!(
+        TrustTaskCheckout::new(NoLookup)
+            .status(TARGET, &reference)
+            .await,
+        Err(CheckoutError::NoStatusLookup)
+    );
+    assert_eq!(
+        TrustTaskCheckout::new(Unreachable)
+            .status(TARGET, &reference)
+            .await,
+        Err(CheckoutError::Unavailable)
+    );
+}
