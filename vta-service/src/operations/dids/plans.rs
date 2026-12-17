@@ -14,6 +14,10 @@
 //! - `quarantine:<previewId>` — a stalled plan an operator discarded, kept
 //!   with its entry and keys until its identity has provably moved on
 //!   ([`PlanStore::quarantine`]).
+//! - `provision:<holder>\0<request id>` — the creation a key-role
+//!   provisioning started, for a resubmission of the request to resume
+//!   (`did_webvh::key_roles::create_provisioned_identity`, which reads and
+//!   writes it; nothing here iterates it).
 //!
 //! Every change is one [`Batch`] whose preconditions are the rows as they were
 //! read, so two requests racing on one plan cannot both win: one batch is

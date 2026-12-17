@@ -2768,6 +2768,7 @@ mod tests {
                     },
                 },
             },
+            role_keys: None,
         };
         (result, document)
     }
@@ -2813,6 +2814,120 @@ mod tests {
         assert_eq!(signer.assertion_method_id(), ids.signing);
         assert_eq!(signer.authentication_method_id(), ids.signing);
         assert_eq!(signer.key_count(), 1);
+    }
+
+    /// Services at level 2, slice 2: a VTC can consume a level-2
+    /// (`TemplateBootstrapKeyRoles`) provisioning. The opener lifts the role
+    /// keys to the pair this setup stores (operational → Ed25519, messaging →
+    /// X25519), the did.jsonl is written, and the stored bundle holds those
+    /// two keys under the document's ids and nothing else: no attestation or
+    /// update key ever reaches the VTC (VTI-VTA-033). The default template is
+    /// unchanged; what the VTC signs credentials with at level 2 is slice 3's.
+    #[tokio::test]
+    async fn a_vtc_consumes_a_level_2_key_role_bundle() {
+        use affinidi_secrets_resolver::secrets::Secret;
+        use vta_sdk::sealed_transfer::template_bootstrap::{
+            RoleKeyMaterial, RoleKeyPair, SealedPrivateKey, TemplateBootstrapConfig,
+            TemplateBootstrapPayloadV2, TemplateOutput, VtaTrustBundle,
+        };
+        let did = "did:webvh:QmScid:vtc.example".to_string();
+        let operational = Secret::generate_ed25519(None, Some(&[0x51; 32]));
+        let messaging = Secret::generate_x25519(None, Some(&[0x52; 32])).unwrap();
+        let key = |role: &str, key_type, fragment: &str, s: &Secret| RoleKeyPair {
+            role: role.into(),
+            key_type,
+            key_id: format!("{did}#{fragment}"),
+            public_key_multibase: s.get_public_keymultibase().unwrap(),
+            private_key_multibase: SealedPrivateKey::new(s.get_private_keymultibase().unwrap()),
+        };
+        let role_keys = RoleKeyMaterial {
+            did: did.clone(),
+            assurance_level: 2,
+            keys: vec![
+                key(
+                    "operational",
+                    vta_sdk::keys::KeyType::Ed25519,
+                    "z6MkOp",
+                    &operational,
+                ),
+                key(
+                    "messaging",
+                    vta_sdk::keys::KeyType::X25519,
+                    "z6LSMsg",
+                    &messaging,
+                ),
+            ],
+        };
+        role_keys.check_deliverable().unwrap();
+        let pair = role_keys.as_pair().unwrap();
+        let summary = serde_json::from_value(serde_json::json!({
+            "clientDid": "did:key:z6MkSetup",
+            "adminDid": "did:key:z6MkAdmin",
+            "adminRolledOver": true,
+            "integrationDid": did,
+            "templateName": "vtc-key-roles",
+            "templateKind": "vtc-host",
+            "bundleIdHex": "00".repeat(16),
+            "secretCount": 1,
+            "outputCount": 1,
+        }))
+        .unwrap();
+        let provision = ProvisionResultV2 {
+            bundle_id_hex: "00".repeat(16),
+            digest: "sha256:test".into(),
+            summary,
+            payload: TemplateBootstrapPayloadV2 {
+                authorization: serde_json::json!({}),
+                secrets: [(did.clone(), pair)].into_iter().collect(),
+                config: TemplateBootstrapConfig {
+                    template_name: "vtc-key-roles".into(),
+                    template_kind: "vtc-host".into(),
+                    did_document: serde_json::json!({ "id": did }),
+                    outputs: vec![TemplateOutput::WebvhLog {
+                        did: did.clone(),
+                        log: "{}\n".into(),
+                    }],
+                    vta_url: None,
+                    vta_trust: VtaTrustBundle {
+                        vta_did: "did:webvh:QmVta:vta.example".into(),
+                        vta_did_document: serde_json::json!({}),
+                        vta_did_log: None,
+                    },
+                },
+            },
+            role_keys: Some(role_keys),
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let outcome = persist_provisioned(
+            config_path.clone(),
+            webs_inputs(IdentityMethod::Webvh),
+            inline_secrets(),
+            Some(mediator()),
+            provision,
+        )
+        .await
+        .expect("setup completes on a level-2 bundle");
+        assert_eq!(outcome.vtc_did, did);
+
+        let config = AppConfig::load(Some(config_path)).unwrap();
+        let stored = hex::decode(config.secrets.secret.as_deref().unwrap()).unwrap();
+        let bundle = crate::setup::bundle::VtcKeyBundle::from_secret_store_bytes(&stored).unwrap();
+        assert_eq!(bundle.ed25519_key_id, format!("{did}#z6MkOp"));
+        assert_eq!(
+            bundle.ed25519_public_multibase,
+            operational.get_public_keymultibase().unwrap()
+        );
+        assert_eq!(bundle.x25519_key_id, format!("{did}#z6LSMsg"));
+        assert!(bundle.additional_signing_keys.is_empty());
+        let own = crate::setup::bundle::own_key_material(&did, &stored).unwrap();
+        let ids = own.key_role_ids.expect("named by the document's ids");
+        assert_eq!(ids.authentication, format!("{did}#z6MkOp"));
+        assert_eq!(
+            ids.key_agreement.as_deref(),
+            Some(&*format!("{did}#z6LSMsg"))
+        );
     }
 
     /// End to end on the tester's host, a plain Linux VPS: take the secret

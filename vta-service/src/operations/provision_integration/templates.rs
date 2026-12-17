@@ -120,6 +120,33 @@ pub(super) fn require_bundle_shape(
     )))
 }
 
+/// Refuse, before anything is minted, a presentation a key-role integration
+/// cannot be provisioned in yet: a `did:webs` (its key-role creation has not
+/// landed, `vta_key_roles::require_eligible`), or the `did:scid` form or its
+/// alias (refused by a network key-role creation too, as
+/// `methodParameterUnsupported`). A key-role integration is a `did:webvh`.
+pub(super) fn refuse_key_role_presentation(
+    name: &str,
+    use_webs: bool,
+    did_method: Option<&vta_sdk::did_scid::DidMethod>,
+    scid_also_known_as: Option<bool>,
+) -> Result<(), AppError> {
+    let why = if use_webs {
+        "DID_METHOD=webs: a key-role did:webs is not created by this VTA yet"
+    } else if matches!(did_method, Some(vta_sdk::did_scid::DidMethod::Scid)) {
+        "DID_METHOD=scid: this VTA presents a key-role identity as did:webvh only, so far"
+    } else if scid_also_known_as == Some(true) {
+        "SCID_ALSO_KNOWN_AS=true: the did:scid alias of a key-role identity is not supported \
+         by this VTA yet"
+    } else {
+        return Ok(());
+    };
+    Err(AppError::Validation(format!(
+        "template '{name}' is a key-role template (schemaVersion 3), provisioned as a level-2 \
+         did:webvh; {why}. Omit the variable, or provision from a level-1 template."
+    )))
+}
+
 /// Resolve only the `kind` field of a template (context → global →
 /// builtin). Used for the VC's `credentialSubject.integrationKind`
 /// without the cost of parsing the full template body.

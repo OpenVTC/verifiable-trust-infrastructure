@@ -39,8 +39,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 use vta_key_roles::plan::{
-    ApplyRefusal, ApplyRequest, DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanSubject,
-    StaleReason, new_preview_id, request_digest, requires_bound_step_up,
+    ApplyRefusal, ApplyRequest, DEFAULT_PLAN_TTL_SECS, KeyChange, Plan, PlanDraft, PlanState,
+    PlanSubject, StaleReason, new_preview_id, request_digest, requires_bound_step_up,
 };
 use vta_key_roles::posture::{CryptoPosture, PlanOptions, PostureRefusal};
 use vta_key_roles::registry::registration_by_name;
@@ -64,6 +64,7 @@ use crate::operations::dids::role_keys::{
 use crate::store::KeyspaceHandle;
 use crate::webvh_store;
 use vta_support::version_time::next_version_time;
+use vti_common::store::Batch;
 
 /// How long a claimed apply is left to its claimant before the same request
 /// may resume it. Longer than any publish to a hosting service takes, so a
@@ -1775,4 +1776,526 @@ pub async fn create_own_identity(
         log_entry: prepared.log_entry.clone(),
         preview_id,
     })
+}
+
+// ---------------------------------------------------------------------------
+// An integration's level-2 identity, minted by provision-integration from a
+// key-role template (services at level 2, slice 2; VTI-KEY-180, VTI-VTA-033).
+// ---------------------------------------------------------------------------
+
+/// Where and from what [`create_provisioned_identity`] mints an integration's
+/// key-role `did:webvh`: what a provisioning request's template variables
+/// said, as the `vta/dids/create` request a network caller would have sent.
+#[derive(Debug, Clone)]
+pub(crate) struct ProvisionedKeyRoleRequest {
+    /// The context the integration lives in.
+    pub context_id: String,
+    /// The key-role template (`schemaVersion` 3), looked up context first,
+    /// then global, then built-in.
+    pub template: String,
+    /// The caller's template variables, without the transport metadata that
+    /// says where the log is published rather than what the document says
+    /// (`WEBVH_PATH`, `WEBVH_DOMAIN`, `DID_METHOD`, `SCID_ALSO_KNOWN_AS` and
+    /// `WEBVH_SERVER`; the caller takes them out). Checked against the
+    /// template's declaration and rendered by the same code a creation
+    /// renders with.
+    pub template_vars: serde_json::Map<String, Value>,
+    /// A registered hosting service publishes the log (`WEBVH_SERVER`).
+    pub server_id: Option<String>,
+    /// The holder publishes the log at this URL itself (serverless).
+    pub url: Option<String>,
+    /// The hosting service's tenant domain (`WEBVH_DOMAIN`).
+    pub domain: Option<String>,
+    /// The hosting service's path label (`WEBVH_PATH`).
+    pub path: Option<String>,
+    /// The provisioning request's id: its nonce, as the holder signed it
+    /// (lowercase hex). A resubmission of the same signed request carries the
+    /// same id and resumes the creation it started rather than minting a
+    /// second identity (R2.1).
+    pub request_id: String,
+}
+
+/// What [`create_provisioned_identity`] minted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ProvisionedKeyRoleIdentity {
+    /// The integration's `did:webvh` DID.
+    pub did: String,
+    /// Its published document (`keyRoles`, `keyAssurance`, the role keys'
+    /// verification methods).
+    pub document: Value,
+    /// Its first log entry, the integration's `did.jsonl`.
+    pub log_entry: String,
+    /// Its level, as its document declares it.
+    #[serde(with = "level_number")]
+    pub level: KeyAssuranceLevel,
+    /// The keys a provisioning bundle may carry (VTI-VTA-033), each as its
+    /// role and its record id (`<did>#<fragment>`): the `operational` and
+    /// `messaging` keys in force. Never an `attestation` or `update` key.
+    pub deliverable: Vec<(IdentityKeyRole, String)>,
+}
+
+/// A key assurance level as its number (VTI-KEY-194), for the record below.
+mod level_number {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+    use vta_sdk::key_assurance::KeyAssuranceLevel;
+
+    pub(super) fn serialize<S: Serializer>(l: &KeyAssuranceLevel, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u8(l.number())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<KeyAssuranceLevel, D::Error> {
+        let n = u8::deserialize(d)?;
+        KeyAssuranceLevel::from_number(n.into())
+            .ok_or_else(|| D::Error::custom(format!("key assurance level {n}")))
+    }
+}
+
+/// `provision:<holder>\0<request id>` in `dids_plans`: the creation a
+/// provisioning request started — its plan's `previewId` and the identity
+/// that plan creates — so a resubmission of the same request resumes it
+/// (R2.1). Written after the preview and before the claim; dropped once the
+/// bundle is sealed ([`forget_provisioned_identity`]). Public data only: the
+/// DID, its document and log entry, and key ids.
+const PROVISION_PREFIX: &str = "provision:";
+
+fn provision_key(holder: &str, request_id: &str) -> String {
+    format!("{PROVISION_PREFIX}{holder}\0{request_id}")
+}
+
+/// What `provision:` holds.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProvisionRecord {
+    preview_id: String,
+    identity: ProvisionedKeyRoleIdentity,
+}
+
+/// What became of the creation a provisioning request recorded.
+enum Recorded {
+    /// Its plan is gone and its DID is committed: the identity exists, and
+    /// only the bundle is owed.
+    Committed,
+    /// Its plan is claimed again, by this request, to be published and
+    /// committed.
+    Claimed(Box<ClaimedPlan>),
+    /// Its plan lapsed or was set aside unpublished (never claimed, or handed
+    /// back after a publish failed): nothing exists, and the request mints
+    /// afresh.
+    Dead,
+}
+
+/// Mint an integration's `did:webvh` at key assurance level 2 from a key-role
+/// template, for provision-integration (`provision/integration/*`): the same
+/// creation `vta/dids/create/1.4` performs — the same context, `KeyMint`,
+/// eligibility (`vta_key_roles::require_eligible`), `methodParameters`,
+/// level, template, level-floor and layout checks, the layout minted fresh
+/// through key custody, the document rendered from the layout and the role
+/// registry with `keyAssurance`, the first entry signed by the new `update`
+/// key committing its successor, published first and only then committed
+/// (R2.1) — in one call.
+///
+/// **No step-up beyond the provisioning itself, for the holder's own grant
+/// only (decision D5, 2026-12-16).** VTI-KEY-180 makes a step-up bound to a
+/// preview a SHOULD, not a MUST, before creating a level-2 identity. When the
+/// caller **is the holder** named in the signed provisioning request — the
+/// holder's ephemeral `did:key`, which acts only because the operator granted
+/// it the context, out of band, for this provisioning — that grant counts as
+/// the step-up: a second, in-band one would be approved by the same operator
+/// for the same act, and the bundle reaches the holder only against a digest
+/// carried out of band too (VTI-VTA-031). A standing context admin relaying a
+/// request another key signed is not that grant, and is refused before
+/// anything is minted ([`ProvisioningGrant::for_holder`]); it creates a
+/// level-2 identity through `vta/dids/create`, which holds for the step-up.
+/// The plan is still computed, held and applied exactly as a creation's, so
+/// the identity published is the one previewed and nothing else; only the
+/// hold for the plan-bound step-up is skipped. The [`ProvisioningGrant`]
+/// parameter keeps that skip to provisioning: only
+/// `operations::provision_integration` can make one, and only for the holder.
+///
+/// **Resumable (R2.1).** The creation is recorded against the request's id
+/// ([`ProvisionedKeyRoleRequest::request_id`]) before its plan is claimed. A
+/// resubmission of the same request finds it: a plan still claimed is
+/// resumed once [`APPLY_LEASE_SECS`] have passed (the same entry published
+/// again, then committed), a plan never claimed or handed back is claimed, a
+/// committed identity is returned as it was created, and only a plan that
+/// lapsed unpublished is minted afresh. One request never creates two
+/// identities.
+///
+/// A level-3 template is refused (no level-3 key is mintable here), as a
+/// creation refuses it. The `did:scid` presentation is refused for now, as a
+/// network creation refuses `presentAs: scid`.
+///
+/// [`ProvisioningGrant`]: crate::operations::provision_integration::ProvisioningGrant
+/// [`ProvisioningGrant::for_holder`]: crate::operations::provision_integration::ProvisioningGrant::for_holder
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
+pub(crate) async fn create_provisioned_identity(
+    deps: &CreateDidWebvhDeps<'_>,
+    plans_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    grant: &crate::operations::provision_integration::ProvisioningGrant,
+    req: ProvisionedKeyRoleRequest,
+) -> Result<ProvisionedKeyRoleIdentity, KeyRoleCreateError> {
+    // The grant is the holder's own (D5); one made for another caller is a
+    // bug, refused rather than honoured.
+    if grant.holder() != auth.did {
+        return Err(AppError::Internal(
+            "a provisioning grant presented by a caller other than its holder".into(),
+        )
+        .into());
+    }
+    // The level the template states, else 2 (the only level a key-role
+    // identity is created at here; a 3 is refused by `requested_level`).
+    let template_record = match super::resolve_template_for_render(
+        deps.did_templates_ks,
+        &req.template,
+        Some(&req.context_id),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(AppError::NotFound(m)) => return Err(refused(TEMPLATE_NOT_FOUND, m)),
+        Err(e) => return Err(e.into()),
+    };
+    let asked_level = template_record
+        .template
+        .defaults
+        .get("keyAssurance")
+        .and_then(|k| k.get("level"))
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::from(KeyAssuranceLevel::RoleSeparated.number()));
+
+    let mut method_parameters = serde_json::Map::new();
+    for (k, v) in [
+        ("serverId", &req.server_id),
+        ("url", &req.url),
+        ("domain", &req.domain),
+        ("path", &req.path),
+    ] {
+        if let Some(v) = v {
+            method_parameters.insert(k.into(), json!(v));
+        }
+    }
+    // As a level-1 provisioning asks; a template saying `portable: false`
+    // still binds.
+    method_parameters.insert("portable".into(), json!(true));
+
+    let type_uri = vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_4;
+    let mut raw = json!({
+        "contextId": req.context_id,
+        "method": "webvh",
+        "template": req.template,
+        "templateContext": req.context_id,
+        "assuranceLevel": asked_level,
+        "methodParameters": Value::Object(method_parameters),
+    });
+    if !req.template_vars.is_empty() {
+        raw["templateVars"] = Value::Object(req.template_vars.clone());
+    }
+    let payload: spec::Payload = serde_json::from_value(raw.clone())
+        .map_err(|e| AppError::Validation(format!("the integration's creation: {e}")))?;
+    let request = Request {
+        raw: raw.clone(),
+        payload,
+        type_uri: type_uri.to_string(),
+        // The template's layout decides the keys, as for the VTA's own
+        // identity: an ML-KEM-1024 `messaging` key is minted when the
+        // template lists one.
+        posture: CryptoPosture::Classical,
+    };
+
+    // The checks of `create_key_role_identity`, in its order.
+    let context_id = request.payload.context_id.as_str();
+    let ctx = crate::contexts::get_context(deps.contexts_ks, context_id).await?;
+    let Some(ctx) = ctx.filter(|_| auth.has_context_access(context_id)) else {
+        return Err(refused(
+            NOT_FOUND,
+            format!("context `{context_id}` does not exist or the caller cannot reach it"),
+        ));
+    };
+    ensure_may_mint(deps.acl_ks, auth).await?;
+    let level = requested_level(&request)?;
+    let profile = vta_key_roles::require_eligible(request.payload.method.as_str())?;
+    let params = request
+        .payload
+        .method_parameters
+        .as_ref()
+        .map(|m| Value::Object(m.clone()));
+    profile.validate_create_parameters(params.as_ref())?;
+    let params = WebvhCreateParameters::read(params.as_ref())?;
+    let template = resolve_key_role_template(deps, &request).await?;
+    check_level_floor(&template.template, level)?;
+    let requests = layout_requests(&template.template)?;
+    refuse_unlisted_key_types(type_uri, &requests)?;
+
+    let now = crate::clock::now_secs();
+    let plans = PlanStore::new(plans_ks);
+    let digest = digest(&request)?;
+    let apply_request = ApplyRequest {
+        type_uri,
+        caller: &auth.did,
+        request_digest: &digest,
+        current_version_id: None,
+    };
+
+    // What an earlier submission of this request recorded, if anything.
+    let key = provision_key(&auth.did, &req.request_id);
+    let held = plans_ks.get_raw(key.clone()).await?;
+    let record: Option<ProvisionRecord> =
+        held.as_deref()
+            .map(serde_json::from_slice)
+            .transpose()
+            .map_err(|e| AppError::Internal(format!("the provisioning's creation record: {e}")))?;
+    let resumed = match &record {
+        Some(r) => Some(resume_recorded(deps, &plans, r, &apply_request, now).await?),
+        None => None,
+    };
+
+    let (claimed, identity) = match (resumed, record) {
+        (Some(Recorded::Committed), Some(r)) => {
+            tracing::info!(
+                did = %r.identity.did,
+                preview_id = %r.preview_id,
+                "provisioning resubmitted after its identity was committed; sealing it"
+            );
+            return Ok(r.identity);
+        }
+        (Some(Recorded::Claimed(claimed)), Some(r)) => {
+            let claimed = *claimed;
+            tracing::info!(
+                did = %r.identity.did,
+                preview_id = %r.preview_id,
+                "provisioning resubmitted; resuming its creation"
+            );
+            (claimed, r.identity)
+        }
+        // Nothing recorded, or nothing left of what was: preview, record,
+        // then claim.
+        _ => {
+            let response = preview(
+                deps, plans_ks, auth, &request, &ctx, level, &template, &requests, &params, now,
+                false,
+            )
+            .await?;
+            let preview_id = response["preview"]["previewId"]
+                .as_str()
+                .ok_or_else(|| AppError::Internal("the creation preview names no plan".into()))?
+                .to_string();
+            let plan = plans
+                .get(&preview_id)
+                .await?
+                .ok_or_else(|| AppError::Internal("the creation plan is gone".into()))?;
+            let identity = identity_of(&plan, level)?;
+
+            // Recorded before the claim, so a process dying from here on
+            // leaves the request something to resume. Over exactly the row
+            // read above: of two submissions racing, one records.
+            let mut batch = Batch::new();
+            match &held {
+                Some(raw) => batch.require_unchanged(key.clone(), raw.clone()),
+                None => batch.require_absent(key.clone()),
+            };
+            batch.insert(
+                key.clone(),
+                &ProvisionRecord {
+                    preview_id: preview_id.clone(),
+                    identity: identity.clone(),
+                },
+            )?;
+            if !plans_ks.apply_batch(batch).await?.is_applied() {
+                return Err(AppError::Conflict(
+                    "this provisioning request is being processed by another submission; send \
+                     it again shortly"
+                        .into(),
+                )
+                .into());
+            }
+            #[cfg(test)]
+            crash::at(crash::Stage::Recorded)?;
+
+            // D5: claimed without the plan-bound step-up (see above).
+            let claimed = plans
+                .claim(&preview_id, &apply_request, now)
+                .await
+                .map_err(|e| match e {
+                    ClaimError::Refused(r) => apply_refusal(r),
+                    ClaimError::Store(e) => e.into(),
+                })?;
+            (claimed, identity)
+        }
+    };
+    #[cfg(test)]
+    crash::at(crash::Stage::Claimed)?;
+
+    let prepared: Prepared = match claimed.plan().prepared.clone().map(serde_json::from_value) {
+        Some(Ok(p)) => p,
+        _ => {
+            plans.release(claimed).await?;
+            return Err(AppError::Internal("the creation plan holds no entry".into()).into());
+        }
+    };
+
+    // R2.1: the remote effect first. A failed publish leaves nothing
+    // committed; the plan goes back, for a resubmission to claim, or lapses,
+    // its pending keys with it. A resumed plan publishes the same entry
+    // again, never a second identity.
+    if let Err(e) = publish(deps, &prepared).await {
+        plans.release(claimed).await?;
+        return Err(e.into());
+    }
+    #[cfg(test)]
+    crash::at(crash::Stage::Published)?;
+    // Dying in here leaves the plan claimed (it is completed last, with the
+    // keys activated), for a resubmission to resume and commit again.
+    commit(deps, plans_ks, auth, claimed, &prepared, level).await?;
+    #[cfg(test)]
+    crash::at(crash::Stage::Committed)?;
+    Ok(identity)
+}
+
+/// Settle the creation an earlier submission of the same request recorded
+/// (R2.1), without minting anything.
+async fn resume_recorded(
+    deps: &CreateDidWebvhDeps<'_>,
+    plans: &PlanStore<'_>,
+    record: &ProvisionRecord,
+    apply_request: &ApplyRequest<'_>,
+    now: i64,
+) -> Result<Recorded, KeyRoleCreateError> {
+    let refusal = |e: ClaimError| -> KeyRoleCreateError {
+        match e {
+            ClaimError::Refused(ApplyRefusal::Stale(StaleReason::Applied)) => {
+                AppError::Conflict(format!(
+                    "this provisioning request's identity {} is being created; send the same \
+                     request again in {APPLY_LEASE_SECS} seconds to resume it",
+                    record.identity.did
+                ))
+                .into()
+            }
+            ClaimError::Refused(ApplyRefusal::Stale(StaleReason::DifferentRequest)) => refused(
+                PREVIEW_STALE,
+                "this provisioning request's id was first used for a different creation \
+                     (another context, template or variables); sign a new request",
+            ),
+            ClaimError::Refused(r) => apply_refusal(r),
+            ClaimError::Store(e) => e.into(),
+        }
+    };
+    let Some(plan) = plans.get(&record.preview_id).await? else {
+        // Completed (committed) or reaped (lapsed unpublished): the DID
+        // record says which.
+        return Ok(
+            match webvh_store::get_did(deps.webvh_ks, &record.identity.did).await? {
+                Some(_) => Recorded::Committed,
+                None => Recorded::Dead,
+            },
+        );
+    };
+    match plan.state {
+        // Never claimed, or handed back after a failed publish: nothing was
+        // published, and the plan is still good.
+        PlanState::Pending if !plan.is_expired(now) => plans
+            .claim(&record.preview_id, apply_request, now)
+            .await
+            .map(|c| Recorded::Claimed(Box::new(c)))
+            .map_err(refusal),
+        // Claimed by a submission that stopped — or is still running, which
+        // the lease tells apart. Its entry may be published: resumed, never
+        // re-minted.
+        PlanState::Applying { .. } => plans
+            .resume(&record.preview_id, apply_request, now, APPLY_LEASE_SECS)
+            .await
+            .map(|c| Recorded::Claimed(Box::new(c)))
+            .map_err(refusal),
+        // Lapsed or set aside before it was claimed again: unpublished, and
+        // the sweep destroys its keys.
+        _ => Ok(Recorded::Dead),
+    }
+}
+
+/// The identity a creation plan publishes, and the keys of it a bundle may
+/// carry, read off the plan as previewed.
+fn identity_of(
+    plan: &Plan,
+    level: KeyAssuranceLevel,
+) -> Result<ProvisionedKeyRoleIdentity, KeyRoleCreateError> {
+    let prepared: Prepared = plan
+        .prepared
+        .clone()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|e| AppError::Internal(format!("the creation plan's entry: {e}")))?
+        .ok_or_else(|| AppError::Internal("the creation plan holds no entry".into()))?;
+    let mut deliverable = Vec::new();
+    for key in plan
+        .pending_keys
+        .iter()
+        .filter(|k| k.slot == KeySlot::Current)
+    {
+        let role: IdentityKeyRole =
+            convert(&key.role).map_err(|e| AppError::Internal(e.to_string()))?;
+        // VTI-VTA-033: only these two. The attestation keys stay with the VTA
+        // (VTI-KEY-110, VTI-KEY-111), and so does the update key (VTI-KEY-113).
+        if matches!(
+            role,
+            IdentityKeyRole::Operational | IdentityKeyRole::Messaging
+        ) {
+            let fragment = key
+                .fragment()
+                .map_err(|e| AppError::Internal(format!("a role key's fragment: {e}")))?;
+            deliverable.push((role, format!("{}#{fragment}", prepared.did)));
+        }
+    }
+    Ok(ProvisionedKeyRoleIdentity {
+        did: prepared.did.clone(),
+        document: prepared.response["preview"]["document"].clone(),
+        log_entry: prepared.log_entry.clone(),
+        level,
+        deliverable,
+    })
+}
+
+/// Drop the record of the creation `holder`'s request `request_id` started,
+/// once its bundle is sealed: the request's nonce is spent, so no
+/// resubmission of it can be answered, and none is resumed.
+pub(crate) async fn forget_provisioned_identity(
+    plans_ks: &KeyspaceHandle,
+    holder: &str,
+    request_id: &str,
+) -> Result<(), AppError> {
+    plans_ks.remove(provision_key(holder, request_id)).await
+}
+
+/// Fault injection for the resume tests: `create_provisioned_identity` stops
+/// at a stage as a process dying there would, leaving the store as it is.
+#[cfg(test)]
+pub(crate) mod crash {
+    /// Where a provisioning stops.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Stage {
+        /// After the `provision:` record is written, before the claim.
+        Recorded,
+        /// After the claim, before the publish.
+        Claimed,
+        /// After the publish, before the commit.
+        Published,
+        /// After the commit, before the bundle.
+        Committed,
+    }
+
+    tokio::task_local! {
+        /// The stage the current provisioning stops at.
+        pub(crate) static AT: Stage;
+    }
+
+    pub(super) fn at(stage: Stage) -> Result<(), crate::error::AppError> {
+        if AT.try_with(|s| *s == stage).unwrap_or(false) {
+            return Err(crate::error::AppError::Internal(format!(
+                "injected crash at {stage:?}"
+            )));
+        }
+        Ok(())
+    }
 }

@@ -224,6 +224,10 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
             "vta-service/src/operations/protocol/mod.rs",
+            // `ProvisionIntegrationDeps`: a key-role template's integration is
+            // created through the `vta/dids/create` plan (services at level 2,
+            // slice 2).
+            "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/trust_tasks/dids_create.rs",
             // `vta/dids/keys/list`: a plan's pending keys and change records.
             "vta-service/src/trust_tasks/dids_keys.rs",

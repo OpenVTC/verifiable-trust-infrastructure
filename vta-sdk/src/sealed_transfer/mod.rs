@@ -47,9 +47,9 @@ pub use nonce::{InMemoryNonceStore, NonceStore};
 pub use request::{ACCEPTS_CONTEXT_ADMIN_GRANT, BootstrapRequest};
 pub use storage::StorageCredentialPayload;
 pub use template_bootstrap::{
-    AdminRotationPayload, DidKeyMaterial, DidKeyMaterialV2, KeyPair, SlotKeyPair,
-    TemplateBootstrapConfig, TemplateBootstrapPayload, TemplateBootstrapPayloadV2, TemplateOutput,
-    VtaTrustBundle,
+    AdminRotationPayload, DidKeyMaterial, DidKeyMaterialV2, KeyPair, RoleKeyMaterial, RoleKeyPair,
+    SealedPrivateKey, SlotKeyPair, TemplateBootstrapConfig, TemplateBootstrapKeyRolesPayload,
+    TemplateBootstrapPayload, TemplateBootstrapPayloadV2, TemplateOutput, VtaTrustBundle,
 };
 
 use sha2::{Digest, Sha256};
