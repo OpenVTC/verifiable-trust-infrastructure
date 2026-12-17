@@ -216,14 +216,7 @@ export function limitsProblem(line: LimitsLine): string | null {
   return null;
 }
 
-/** An amount in minor units, for reading. */
-export function formatMoney(minor: number, currency: string): string {
-  try {
-    return new Intl.NumberFormat(undefined, { style: "currency", currency }).format(minor / 100);
-  } catch {
-    return `${(minor / 100).toFixed(2)} ${currency}`;
-  }
-}
+export { formatMoney } from "./money";
 
 /** A card as a person reads it: brand and last four, never more. */
 export function cardNumberLabel(card: Pick<CommunityCard, "brand" | "lastFour">): string {

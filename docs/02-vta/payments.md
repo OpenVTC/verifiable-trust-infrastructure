@@ -361,6 +361,13 @@ agent holding several mandates on one card names the one it pays under
 named mandate covers the payment alone, and the same reference under another
 mandate is refused as reused.
 
+An agent may also name the most it agrees to pay (`pnm payments pay …
+--max-amount 2500 --currency USD`, `maxAmount` in `payments/pay`, in minor
+units). It is a ceiling, never the price: the VTA still reads the amount from
+the seller, and a seller asking more, or in another currency, ends the
+payment `denied` with reason `overMaxAmount` before anything is held. The
+ceiling is part of what the reference names.
+
 Also: `cards limits`, `cards move`, `cards unfreeze`, `cards suspend`,
 `cards resume`, `cards delete`, `cards retention`, `mandates list`,
 `mandates revoke`, `cancel`, `history export`, `history receipt`,

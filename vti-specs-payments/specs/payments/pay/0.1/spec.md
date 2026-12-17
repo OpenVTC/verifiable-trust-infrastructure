@@ -57,8 +57,8 @@ errorCodes:
     retryable: false
   - code: payments:referenceReused
     meaning: >-
-      The reference names an earlier payment that was asked for with a different instrument, context, target or
-      agent. A reference is one payment.
+      The reference names an earlier payment that was asked for with a different instrument, context, target,
+      agent, `mandateId` or `maxAmount`. A reference is one payment.
     retryable: false
   - code: payments:cardDataRefused
     meaning: >-
@@ -177,13 +177,14 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 6. While a payment's outcome is unknown the Wallet MUST NOT pay again and MUST keep its budget held. It ends the payment unpaid only once no credential for it can still be charged.
 7. A payment that the limits refuse is answered with `next` `ended` and `payment.reason` `overBudget`, not with an error: it is a payment that was asked for and denied, and it is in the history.
 8. With `mandateId`, the Wallet MUST refuse with `payments:mandateNotFound` unless that mandate is an open mandate on the instrument given to the issuer, and only it covers the payment: no other open mandate does. A closed mandate the owner gives for this payment still covers it, so a payment outside the named mandate waits for the owner as any other does.
+9. With `maxAmount`, the Wallet MUST end the payment `denied` with reason `overMaxAmount` before anything is held when the seller's amount is greater than `maxAmount` or in another currency. `maxAmount` is a ceiling the caller agrees to, not the amount: rule 1 still holds. A seller's terms that change later are checked against it again.
 
 ## Errors
 
 | Code | Meaning | Retryable |
 |---|---|---|
 | `payments:instrumentNotFound` | No instrument has this identifier, or the caller may not see it. The two are not told apart. | no |
-| `payments:referenceReused` | The reference names an earlier payment that was asked for with a different instrument, context, target, agent or `mandateId`. A reference is one payment. | no |
+| `payments:referenceReused` | The reference names an earlier payment that was asked for with a different instrument, context, target, agent, `mandateId` or `maxAmount`. A reference is one payment. | no |
 | `payments:mandateNotFound` | `mandateId` names no open mandate on this instrument given to the issuer. | no |
 | `payments:cardDataRefused` | A member carried what reads as a card number. The Wallet stores and forwards none, and the request was not acted on. | no |
 | `payments:busy` | Another request changed the instrument's ledger at the same moment. Nothing was changed; the same request may be sent again. | yes |

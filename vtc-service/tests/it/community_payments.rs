@@ -745,45 +745,98 @@ async fn arm_portal_key(fix: &Fixture, k_b: &Party, scope: &[&str]) {
 }
 
 #[tokio::test]
-async fn the_portal_key_reads_the_members_cards_and_never_pays() {
+async fn the_portal_key_pays_only_with_a_ceiling_and_the_members_own_step_up() {
     let mut fix = fixture().await;
     let card = fix.enrol().await;
     fix.group_with_member().await;
     fix.open(&card).await;
     let k_b = Party::new();
-    // Wider than the portal offers, to show the refusal is the task's own.
-    arm_portal_key(&fix, &k_b, &["payments/community"]).await;
+    arm_portal_key(
+        &fix,
+        &k_b,
+        &[
+            "payments/community/mine",
+            "payments/community/status",
+            "payments/community/pay",
+        ],
+    )
+    .await;
 
     let (status, mine) = fix.send(&k_b, "mine", json!({})).await;
     assert_eq!(status, StatusCode::OK, "{mine}");
     assert_eq!(mine["payload"]["cards"][0]["cardId"], json!(card));
 
+    let order = |max: Option<Value>| {
+        let mut p = json!({
+            "cardId": card, "groupId": GROUP, "reference": "portal-1",
+            "target": "https://shop.example.com/item",
+        });
+        if let Some(m) = max {
+            p["maxAmount"] = m;
+        }
+        p
+    };
+    let max = json!({ "amount": 2_500, "currency": "USD" });
+
+    // No ceiling: refused before anything is recorded.
+    let (_, doc) = fix.send(&k_b, "pay", order(None)).await;
+    assert_eq!(
+        doc["payload"]["code"], "payments:maxAmountRequired",
+        "{doc}"
+    );
+
+    // A member with no device to approve on is told so; nothing is sent.
+    let (_, doc) = fix.send(&k_b, "pay", order(Some(max.clone()))).await;
+    assert_eq!(doc["payload"]["code"], "permissionDenied", "{doc}");
+    assert!(
+        doc.to_string().contains("approver device"),
+        "the member is told what to do: {doc}"
+    );
+    assert!(fix.vta.calls_of("pay").is_empty());
+
+    // With a factor: the member's own step-up, bound to exactly this request.
+    fix.gesturer.enrol(&fix.vtc, &fix.member.did).await;
+    let request = signed(&k_b, &task("pay"), order(Some(max.clone()))).await;
+    let (_, first) = post(&fix.vtc, &request).await;
+    let asked = crate::common::second_party::step_up_request(&first)
+        .unwrap_or_else(|| panic!("a step-up request: {first}"))
+        .clone();
+    assert_eq!(asked["subject"], json!(fix.member.did), "{asked}");
+    let reason = asked["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("25.00 USD")
+            && reason.contains("4242")
+            && reason.contains("shop.example.com"),
+        "{reason}"
+    );
+    assert!(fix.vta.calls_of("pay").is_empty());
+
+    // Answered by the member's own identifier, then the same request pays once,
+    // with the ceiling passed on.
+    fix.gesturer.gesture(&fix.vtc, &fix.member, &first).await;
+    let (status, paid) = post(&fix.vtc, &request).await;
+    assert_eq!(status, StatusCode::OK, "{paid}");
+    let sent = fix.vta.calls_of("pay");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["maxAmount"], max);
+
+    // A different ceiling under the same reference is another payment.
     let (_, doc) = fix
         .send(
             &k_b,
             "pay",
-            json!({
-                "cardId": card, "groupId": GROUP, "reference": "portal-1",
-                "target": "https://shop.example.com/item",
-            }),
+            order(Some(json!({ "amount": 9_999, "currency": "USD" }))),
         )
         .await;
-    assert_ne!(
-        doc["type"],
-        json!(format!("{}#response", task("pay"))),
-        "{doc}"
-    );
-    let (_, doc) = fix
+    assert_eq!(doc["payload"]["code"], "payments:referenceReused", "{doc}");
+
+    let (status, got) = fix
         .send(
             &k_b,
             "status",
             json!({ "cardId": card, "reference": "portal-1" }),
         )
         .await;
-    assert_ne!(
-        doc["type"],
-        json!(format!("{}#response", task("status"))),
-        "{doc}"
-    );
-    assert!(fix.vta.calls_of("pay").is_empty());
+    assert_eq!(status, StatusCode::OK, "{got}");
+    assert_eq!(got["payload"]["payment"]["reference"], "portal-1");
 }

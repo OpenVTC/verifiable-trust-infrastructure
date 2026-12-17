@@ -39,6 +39,8 @@ async fn dispatch(
             context,
             target,
             mandate,
+            max_amount,
+            currency,
         } => {
             pay::cmd_pay(
                 client,
@@ -47,6 +49,7 @@ async fn dispatch(
                 &context,
                 &target,
                 mandate.as_deref(),
+                max_amount.zip(currency.as_deref()),
             )
             .await
         }

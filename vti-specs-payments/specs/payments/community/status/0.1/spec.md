@@ -69,6 +69,8 @@ The key words MUST, MUST NOT, REQUIRED, SHOULD, RECOMMENDED, MAY and OPTIONAL ar
 
 The issuer MUST be a member of the Community, signing as the identifier it is a member under. A request that fails this is refused with the framework's `permissionDenied`.
 
+A Community MAY also accept the request signed by a **sign-in key the member armed** (a browser key a member's sign-in delegated to, for the families the sign-in named), as the member's: it is a read of the member's own. A Community MUST NOT accept any other delegated key.
+
 ## Request
 
 The payload is the top-level schema in [`payload.schema.json`](payload.schema.json).

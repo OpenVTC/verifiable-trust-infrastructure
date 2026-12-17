@@ -6,7 +6,7 @@
 // operation from the community itself, shows the person what will be done,
 // and answers as them; this page only says when to come back.
 
-import type { StepUpLink } from "@/lib/bound-step-up";
+import type { StepUpLink } from "@/lib/step-up-link";
 import { QrSvg } from "@/members/WalletSignIn";
 
 export function StepUpHandoffMessage({

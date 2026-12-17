@@ -51,6 +51,7 @@ const REFERENCE_REUSED: &str = "payments:referenceReused";
 const CARD_DATA_REFUSED: &str = "payments:cardDataRefused";
 const NOT_APPROVABLE: &str = "payments:notApprovable";
 const BUSY: &str = "payments:busy";
+const MAX_AMOUNT_REQUIRED: &str = "payments:maxAmountRequired";
 const WALLET_UNAVAILABLE: &str = "payments:walletUnavailable";
 const WALLET_REFUSED: &str = "payments:walletRefused";
 
@@ -792,15 +793,15 @@ async fn active_groups(state: &AppState, did: &str) -> Result<Vec<String>, AppEr
         .collect())
 }
 
-/// The member a `mine` read is for: the signer, or the member whose portal key
-/// signed it (`PORTAL_SIGNING_SCOPE` lets that key read `mine` and nothing else
-/// here — `pay` and `status` take the member's own signature). Either way an
-/// active member now.
-async fn mine_reader(
+/// The member a member's request is for, and whether a sign-in key the member
+/// armed signed it (`PORTAL_SIGNING_SCOPE` names `mine`, `status` and `pay`; `pay`
+/// then takes the member's own step-up — `handle_pay`). Either way an active
+/// member now.
+async fn member_reader(
     state: &AppState,
     ctx: &JoinAuthCtx,
     doc: &Doc,
-) -> Result<String, TrustTaskOutcome> {
+) -> Result<(String, bool), TrustTaskOutcome> {
     if let Some(signer) = ctx.verified_signer.as_deref() {
         let delegated = crate::member_portal::delegation::accept(
             state,
@@ -812,7 +813,7 @@ async fn mine_reader(
         .map_err(|e| app_error_to_reject(doc, &e))?;
         if let Some(member) = delegated {
             return match crate::member_portal::active::active_member(state, &member).await {
-                Ok(Some(_)) => Ok(member),
+                Ok(Some(_)) => Ok((member, true)),
                 Ok(None) => Err(app_error_to_reject(
                     doc,
                     &AppError::Forbidden("not an active member of this community".into()),
@@ -821,13 +822,79 @@ async fn mine_reader(
             };
         }
     }
-    Ok(super::admin_tasks::member_signer(state, ctx, doc)
-        .await?
-        .did)
+    Ok((
+        super::admin_tasks::member_signer(state, ctx, doc)
+            .await?
+            .did,
+        false,
+    ))
+}
+
+/// An amount as a person reads it: `25.00 USD`.
+fn money_words(m: &Value) -> String {
+    let amount = m.get("amount").and_then(Value::as_u64).unwrap_or(0);
+    let currency = m.get("currency").and_then(Value::as_str).unwrap_or("");
+    let places = match currency {
+        "BIF" | "CLP" | "DJF" | "GNF" | "JPY" | "KMF" | "KRW" | "PYG" | "RWF" | "UGX" | "VND"
+        | "VUV" | "XAF" | "XOF" | "XPF" => 0,
+        "BHD" | "JOD" | "KWD" | "OMR" | "TND" => 3,
+        _ => 2,
+    };
+    if places == 0 {
+        return format!("{amount} {currency}");
+    }
+    let unit = 10u64.pow(places);
+    format!(
+        "{}.{:0width$} {currency}",
+        amount / unit,
+        amount % unit,
+        width = places as usize
+    )
+}
+
+/// The member's own step-up for a payment a sign-in key asked for: what their
+/// device shows names the card, the group, the target and the ceiling (community
+/// `pay` rule 5). A member with no factor is told what to do instead.
+async fn member_payment_step_up(
+    state: &AppState,
+    doc: &Doc,
+    member: &str,
+    record: &CardRecord,
+    group_id: &str,
+    target: &str,
+    max: &Value,
+) -> Result<(), TrustTaskOutcome> {
+    let factors = crate::acl::bound_step_up::factors_of(state, member)
+        .await
+        .map_err(|e| app_error_to_reject(doc, &e))?;
+    if factors.is_empty() {
+        return Err(app_error_to_reject(
+            doc,
+            &AppError::Forbidden(
+                "paying from this page needs your approval on a device of yours, and you have \
+                 none enrolled at this community: pay from your own agent, or ask an \
+                 administrator to invite you to enrol an approver device"
+                    .into(),
+            ),
+        ));
+    }
+    let group = match crate::groups::get(state.directory.ks(), group_id).await {
+        Ok(Some(g)) => g.name,
+        _ => group_id.to_string(),
+    };
+    let card = match (&record.brand, &record.last_four) {
+        (Some(b), Some(l)) => format!("{} ({b} ···· {l})", record.label),
+        _ => record.label.clone(),
+    };
+    let reason = format!(
+        "Pay up to {} at {target} with {card} for {group}",
+        money_words(max)
+    );
+    bound_gesture(state, member, doc, &reason).await
 }
 
 async fn handle_mine(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
-    let member_did = gate!(mine_reader(state, ctx, &doc).await);
+    let (member_did, _) = gate!(member_reader(state, ctx, &doc).await);
     gate!(parse_spec_payload::<mine::Payload>(&doc));
     gate!(wallet_context(state, &doc).await);
     let groups = tri!(&doc, active_groups(state, &member_did).await);
@@ -887,17 +954,28 @@ async fn member_opening(
 }
 
 async fn handle_pay(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
-    let member = gate!(super::admin_tasks::member_signer(state, ctx, &doc).await);
+    let (member_did, delegated) = gate!(member_reader(state, ctx, &doc).await);
     gate!(parse_spec_payload::<pay::Payload>(&doc));
     gate!(no_card_data(&doc));
     let p = doc.payload.clone();
+    let max_amount = p.get("maxAmount").cloned();
+    // A sign-in key never spends alone (CONVENTIONS rule 9): it names a ceiling,
+    // and the member's own device approves exactly this request.
+    if delegated && max_amount.is_none() {
+        return refuse(
+            &doc,
+            MAX_AMOUNT_REQUIRED,
+            "a payment from a sign-in key must name maxAmount",
+            None,
+        );
+    }
     let card_id = str_of(&p, "cardId").to_string();
     let group_id = str_of(&p, "groupId").to_string();
     let target = str_of(&p, "target").to_string();
     let member_reference = str_of(&p, "reference").to_string();
     let context = gate!(wallet_context(state, &doc).await);
     let (record, opening) =
-        gate!(member_opening(state, &doc, &member.did, &card_id, &group_id).await);
+        gate!(member_opening(state, &doc, &member_did, &card_id, &group_id).await);
     if record.frozen.is_some() {
         return refuse(
             &doc,
@@ -906,54 +984,72 @@ async fn handle_pay(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskO
             Some(json!({ "code": "payments:instrumentStopped" })),
         );
     }
-    let reference = cp::vta_reference(&member.did, &member_reference);
+    let reference = cp::vta_reference(&member_did, &member_reference);
     let payments = &state.community_payments;
     // Recorded before it is sent: a payment the VTA made always has its member here.
     match tri!(&doc, payments.payment(&reference).await) {
         Some(held)
-            if held.card_id != card_id || held.group_id != group_id || held.target != target =>
+            if held.card_id != card_id
+                || held.group_id != group_id
+                || held.target != target
+                || held.max_amount != max_amount =>
         {
             return refuse(
                 &doc,
                 REFERENCE_REUSED,
-                "this reference names an earlier payment with a different card, group or target",
+                "this reference names an earlier payment with a different card, group, target \
+                 or maxAmount",
                 None,
             );
         }
+        // Carrying on a payment already asked for takes no second step-up.
         Some(_) => {}
-        None => tri!(
-            &doc,
-            payments
-                .put_payment(&PaymentRecord {
-                    reference: reference.clone(),
-                    card_id: card_id.clone(),
-                    group_id: group_id.clone(),
-                    member: member.did.clone(),
-                    member_reference: member_reference.clone(),
-                    target: target.clone(),
-                    requested_at: Utc::now(),
-                })
-                .await
-        ),
+        None => {
+            if delegated {
+                gate!(
+                    member_payment_step_up(
+                        state,
+                        &doc,
+                        &member_did,
+                        &record,
+                        &group_id,
+                        &target,
+                        max_amount.as_ref().unwrap_or(&Value::Null),
+                    )
+                    .await
+                );
+            }
+            tri!(
+                &doc,
+                payments
+                    .put_payment(&PaymentRecord {
+                        reference: reference.clone(),
+                        card_id: card_id.clone(),
+                        group_id: group_id.clone(),
+                        member: member_did.clone(),
+                        member_reference: member_reference.clone(),
+                        target: target.clone(),
+                        requested_at: Utc::now(),
+                        max_amount: max_amount.clone(),
+                    })
+                    .await
+            )
+        }
     }
     let held = tri!(&doc, payments.payment(&reference).await)
         .ok_or_else(|| AppError::Internal("a payment record vanished".into()));
     let held = tri!(&doc, held);
-    let paid = ask!(
-        &doc,
-        payments
-            .ask(
-                cp::W_PAY,
-                json!({
-                    "reference": reference,
-                    "instrumentId": card_id,
-                    "context": context,
-                    "target": target,
-                    "mandateId": opening.mandate_id,
-                }),
-            )
-            .await
-    );
+    let mut ask = json!({
+        "reference": reference,
+        "instrumentId": card_id,
+        "context": context,
+        "target": target,
+        "mandateId": opening.mandate_id,
+    });
+    if let Some(m) = &max_amount {
+        ask["maxAmount"] = m.clone();
+    }
+    let paid = ask!(&doc, payments.ask(cp::W_PAY, ask).await);
     let mut body = json!({
         "payment": member_payment(&paid["payment"], &held),
         "next": paid["next"],
@@ -967,14 +1063,14 @@ async fn handle_pay(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskO
 }
 
 async fn handle_status(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
-    let member = gate!(super::admin_tasks::member_signer(state, ctx, &doc).await);
+    let (member_did, _) = gate!(member_reader(state, ctx, &doc).await);
     gate!(parse_spec_payload::<status::Payload>(&doc));
     gate!(wallet_context(state, &doc).await);
     let card_id = str_of(&doc.payload, "cardId").to_string();
-    let reference = cp::vta_reference(&member.did, str_of(&doc.payload, "reference"));
+    let reference = cp::vta_reference(&member_did, str_of(&doc.payload, "reference"));
     let payments = &state.community_payments;
     let held = match tri!(&doc, payments.payment(&reference).await) {
-        Some(r) if r.card_id == card_id && r.member == member.did => r,
+        Some(r) if r.card_id == card_id && r.member == member_did => r,
         _ => return not_found(&doc),
     };
     let got = ask!(

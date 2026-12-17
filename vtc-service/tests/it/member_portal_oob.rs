@@ -54,10 +54,11 @@ fn portal_scope() -> Value {
     ]);
     // A build with community payment cards lets the portal read them.
     #[cfg(feature = "payments")]
-    scope
-        .as_array_mut()
-        .unwrap()
-        .push(json!("payments/community/mine"));
+    scope.as_array_mut().unwrap().extend([
+        json!("payments/community/mine"),
+        json!("payments/community/status"),
+        json!("payments/community/pay"),
+    ]);
     scope
 }
 

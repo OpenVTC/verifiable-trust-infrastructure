@@ -1322,6 +1322,13 @@ pub(crate) enum PaymentsCommands {
         /// several on the card).
         #[arg(long, value_name = "MANDATE_ID")]
         mandate: Option<String>,
+        /// The most you agree to pay, in the currency's minor units (2500 is
+        /// 25.00 USD). A seller asking more, or in another currency, is not paid.
+        #[arg(long, value_name = "MINOR_UNITS", requires = "currency")]
+        max_amount: Option<u64>,
+        /// The currency of `--max-amount`, such as USD.
+        #[arg(long, value_name = "CODE", requires = "max_amount")]
+        currency: Option<String>,
     },
     /// Where a payment stands.
     Status { card: String, reference: String },

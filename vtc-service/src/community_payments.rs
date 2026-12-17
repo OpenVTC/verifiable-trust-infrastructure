@@ -142,6 +142,9 @@ pub struct PaymentRecord {
     pub member_reference: String,
     pub target: String,
     pub requested_at: DateTime<Utc>,
+    /// The member's `maxAmount`, as sent: part of what their reference names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_amount: Option<serde_json::Value>,
 }
 
 /// The community's payment cards: its records, and the VTA it reaches.

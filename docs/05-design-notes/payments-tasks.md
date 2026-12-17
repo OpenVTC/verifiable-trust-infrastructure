@@ -433,7 +433,9 @@ Design: payments.md §10, *Community cards in a VTC* (decided 2026-12-17).
   and serves `docs/03-vtc/payments.md` as `vtc://guide/payments`.
 - [x] **V5 — The admin console and member portal pages.** Console *Payment cards*
   (governors: enrol, limits, groups, approvals, freeze, lift, delete); portal `#/payments`
-  read only, the portal key scoped to `payments/community/mine`, paying from the member's
-  own agent. Open: approving a portal payment on the member's device (needs a member
-  step-up in the spec).
+  with the portal key scoped to `payments/community/{mine,status,pay}`; a portal payment
+  names `maxAmount` and waits for the member's own step-up on their device (hand-off link
+  for Keyring / the browser plugin). `payments/pay` gained `maxAmount` (`overMaxAmount`).
+  Open: Keyring's screen for a payment step-up, and members enrolling an approver
+  without an administrator's invitation.
 - [ ] **V6 — End to end**: a VTC and its VTA with a simulated seller.

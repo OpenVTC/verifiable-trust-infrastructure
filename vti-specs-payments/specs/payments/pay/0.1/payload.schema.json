@@ -34,6 +34,10 @@
     "mandateId": {
       "$ref": "../../_shared/0.1/common.schema.json#/$defs/MandateId",
       "description": "The open mandate this payment draws on. OPTIONAL. Given, no other open mandate covers the payment, and it is counted against this mandate's limits. An agent holding several mandates on one instrument (a community's service paying for each of its groups) names the one it pays under."
+    },
+    "maxAmount": {
+      "$ref": "../../_shared/0.1/common.schema.json#/$defs/Money",
+      "description": "The most the caller agrees to pay. OPTIONAL. The Wallet still reads the amount from the seller; a seller asking more, or in another currency, ends the payment `denied` with reason `overMaxAmount` before anything is held. Part of what the reference names."
     }
   },
   "$defs": {

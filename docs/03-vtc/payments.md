@@ -117,15 +117,28 @@ list; stops are at once.
 
 The member portal's *Payment cards* page (shown on the home page when a card
 is open to one of your groups) lists those cards by brand and last four, and
-shows what your agent sends to pay. The portal itself never pays: its sign-in
-key may read your cards and nothing more, so a payment always carries your own
-signature from your own agent.
+lets you pay with one. The browser's sign-in key never spends on its own:
+
+1. You give what you are buying (the seller's address) and the most you agree
+   to pay. The seller sets the price; the community pays only if it is no more.
+2. The community asks for your approval on a device of yours. Your wallet app
+   (Keyring, or the browser wallet) scans the code the page shows, shows you
+   the card, group, seller and ceiling, and you approve there as yourself.
+3. *I approved it — continue* sends the same request again, and the community
+   pays once.
+
+Approving needs a step-up factor of yours at the community: an approver device
+or a step-up passkey, which an administrator invites you to enrol (*Members →
+the member → Invite to enrol an approver*). Without one the page says so, and
+you can still pay from your own agent.
 
 A member's agent (or `vtc-mcp`'s `vtc_call`) sends:
 
 - `payments/community/mine` — the cards open to the member's groups;
 - `payments/community/pay` — `cardId`, `groupId`, the member's own `reference`
-  and the `target` to buy; sending the same reference again asks about the
+  and the `target` to buy, and optionally `maxAmount` (minor units: `{"amount":
+  2500, "currency": "USD"}` is 25.00 USD; a seller asking more is not paid,
+  reason `overMaxAmount`); sending the same reference again asks about the
   same payment;
 - `payments/community/status` — where one of the member's own payments stands.
 

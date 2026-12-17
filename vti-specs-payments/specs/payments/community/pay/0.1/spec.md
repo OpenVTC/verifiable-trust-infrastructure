@@ -45,11 +45,15 @@ errorCodes:
     retryable: false
   - code: payments:referenceReused
     meaning: >-
-      The member's reference names an earlier payment asked for with a different card, group or target. A reference is one payment.
+      The member's reference names an earlier payment asked for with a different card, group, target or `maxAmount`. A reference is one payment.
     retryable: false
   - code: payments:cardDataRefused
     meaning: >-
       A member carried what reads as a card number. The Community stores and forwards none, and the request was not acted on.
+    retryable: false
+  - code: payments:maxAmountRequired
+    meaning: >-
+      The request was signed by a sign-in key the member armed and names no `maxAmount`. Nothing was recorded.
     retryable: false
   - code: payments:busy
     meaning: >-
@@ -84,6 +88,8 @@ The key words MUST, MUST NOT, REQUIRED, SHOULD, RECOMMENDED, MAY and OPTIONAL ar
 ## Authorization
 
 The issuer MUST be a member of the Community, signing as the identifier it is a member under. A request that fails this is refused with the framework's `permissionDenied`.
+
+A Community MAY also accept the request signed by a **sign-in key the member armed** (a browser key a member's sign-in delegated to, for the families the sign-in named), as the member's; rule 5 then applies. A Community MUST NOT accept any other delegated key.
 
 ## Request
 
@@ -152,14 +158,17 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 2. The Community MUST pay as itself (`payments/pay`) under the group's mandate (`mandateId`), with a reference of its own derived from the member and the member's reference, and MUST record the member, the group and the member's reference beside it before sending.
 3. A payment no mandate covers waits for one governor's decision (`payments/community/approvals/decide`); the member's agent sends the same request again to carry it on.
 4. No card number, credential or token reaches the member or their agent.
+5. A request signed by a sign-in key the member armed MUST name `maxAmount` (otherwise `payments:maxAmountRequired`), and the Community MUST take the member's **operation-bound step-up** for exactly this request before it sends anything to the Wallet: after every other check, it refuses with `permissionDenied` carrying `details.stepUpRequest` (an `auth/step-up/approve-request` bound to the request's digest) and, where the member holds a step-up approver, `details.stepUpHandoff`, so the member's own device can read and answer it. The answer is signed by the member's own identifier with the evidence of one of the member's own step-up factors — never by the sign-in key. The same request sent again after the answer spends the step-up once. What the member's device shows MUST name the card (label and last four), the group, the target and `maxAmount`. A request carrying on a payment already sent (the same reference) takes no second step-up.
+6. The answer's `payment` is the member's view: the member's reference, the member as `agent`, and the Community's `mandateId` never shown.
 
 ## Errors
 
 | Code | Meaning | Retryable |
 |---|---|---|
 | `payments:instrumentNotFound` | No community card has this identifier that the caller may see. The two are not told apart. | no |
-| `payments:referenceReused` | The member's reference names an earlier payment asked for with a different card, group or target. A reference is one payment. | no |
+| `payments:referenceReused` | The member's reference names an earlier payment asked for with a different card, group, target or `maxAmount`. A reference is one payment. | no |
 | `payments:cardDataRefused` | A member carried what reads as a card number. The Community stores and forwards none, and the request was not acted on. | no |
+| `payments:maxAmountRequired` | The request was signed by a sign-in key the member armed and names no `maxAmount`. Nothing was recorded. | no |
 | `payments:busy` | Another request changed the card's ledger at the same moment. Nothing was changed; the same request may be sent again. | yes |
 | `payments:walletUnavailable` | The Community's Wallet did not answer. Nothing was recorded; the same request may be sent again. | yes |
 | `payments:walletRefused` | The Community's Wallet refused the step. Its own code is carried in `details.code`. Nothing was recorded. | no |
@@ -168,7 +177,7 @@ The framework's standard codes apply as well: `permissionDenied`, and `malformed
 
 ## Repeated requests
 
-The task is idempotent on the member's `reference`: the same reference with the same card, group and target carries the same payment on and never pays twice.
+The task is idempotent on the member's `reference`: the same reference with the same card, group, target and `maxAmount` carries the same payment on and never pays twice.
 
 ## Security & Privacy
 

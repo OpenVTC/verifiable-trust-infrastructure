@@ -529,6 +529,22 @@ pub struct PaymentsPayParams {
     /// instrument. Omit it to be covered by any of yours.
     #[serde(default)]
     pub mandate_id: Option<String>,
+    /// The most the person agrees to pay, in minor units (`{"amount": 2500,
+    /// "currency": "USD"}` is 25.00 USD). Optional. The seller still sets the
+    /// price; a seller asking more, or in another currency, is not paid
+    /// (`payment.reason` `overMaxAmount`).
+    #[serde(default)]
+    pub max_amount: Option<MaxAmountParam>,
+}
+
+/// An amount in a currency's minor units.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MaxAmountParam {
+    /// The amount in minor units (cents for USD). Never a decimal.
+    pub amount: u64,
+    /// The three-letter currency code.
+    pub currency: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1573,6 +1589,9 @@ impl VtaMcp {
         });
         if let Some(mandate) = p.mandate_id {
             payload["mandateId"] = json!(mandate);
+        }
+        if let Some(max) = p.max_amount {
+            payload["maxAmount"] = json!({ "amount": max.amount, "currency": max.currency });
         }
         self.payments_task("payments_pay", wire::PAYMENTS_PAY, payload, &peer)
             .await

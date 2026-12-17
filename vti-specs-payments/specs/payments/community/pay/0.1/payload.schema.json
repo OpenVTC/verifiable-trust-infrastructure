@@ -30,6 +30,10 @@
       "maxLength": 2048,
       "pattern": "^(https://|did:)",
       "description": "What is bought, as in `payments/pay`."
+    },
+    "maxAmount": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Money",
+      "description": "The most the member agrees to pay, passed to the Wallet as `payments/pay`'s `maxAmount`. OPTIONAL, except when the request is signed by a sign-in key the member armed (rule 5). Part of what the reference names."
     }
   },
   "$defs": {

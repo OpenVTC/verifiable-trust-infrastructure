@@ -1806,3 +1806,91 @@ async fn a_payment_named_under_a_mandate_draws_on_that_mandate_alone() {
         Err(ServiceError::Declared(codes::REFERENCE_REUSED))
     ));
 }
+
+impl World {
+    /// `pay` with a `maxAmount`.
+    async fn pay_at_most(
+        &self,
+        caller: &Caller<'_>,
+        instrument: &str,
+        reference: &str,
+        max: Value,
+    ) -> Result<Value, ServiceError> {
+        self.payments
+            .pay(
+                caller,
+                &wire(json!({
+                    "reference": reference, "instrumentId": instrument,
+                    "context": "home/shopping", "target": TARGET, "maxAmount": max,
+                })),
+                now(),
+            )
+            .await
+            .map(|r| json_of(&r))
+    }
+}
+
+#[tokio::test]
+async fn a_seller_asking_more_than_max_amount_is_denied_before_anything_is_held() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    world.open_mandate(&id, AGENT).await;
+
+    // The simulated seller asks 12.50 USD.
+    let low = world
+        .pay_at_most(
+            &agent(AGENT),
+            &id,
+            "order-low",
+            json!({"amount": 1_000, "currency": "USD"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(low["next"], "ended", "{low}");
+    assert_eq!(low["payment"]["state"], "denied");
+    assert_eq!(low["payment"]["reason"], "overMaxAmount");
+    let other = world
+        .pay_at_most(
+            &agent(AGENT),
+            &id,
+            "order-eur",
+            json!({"amount": 5_000, "currency": "EUR"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other["payment"]["reason"], "overMaxAmount");
+    assert!(
+        world
+            .rail
+            .events(Default::default())
+            .await
+            .unwrap()
+            .events
+            .is_empty()
+    );
+
+    let ok = world
+        .pay_at_most(
+            &agent(AGENT),
+            &id,
+            "order-ok",
+            json!({"amount": 1_250, "currency": "USD"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok["next"], "paid", "{ok}");
+
+    // The ceiling is part of what the reference names.
+    let changed = world
+        .pay_at_most(
+            &agent(AGENT),
+            &id,
+            "order-ok",
+            json!({"amount": 2_000, "currency": "USD"}),
+        )
+        .await;
+    assert!(
+        matches!(changed, Err(ServiceError::Declared(c)) if c == codes::REFERENCE_REUSED),
+        "{changed:?}"
+    );
+}

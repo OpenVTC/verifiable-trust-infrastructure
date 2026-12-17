@@ -713,6 +713,7 @@ fn denial_to_wire(denial: &Denial) -> (&'static str, Option<&str>) {
         Denial::RailRefused { detail } => ("railRefused", Some(detail)),
         Denial::SellerDeclined { reason } => ("sellerDeclined", Some(reason)),
         Denial::NeverCharged => ("neverCharged", None),
+        Denial::OverMaxAmount => ("overMaxAmount", None),
     }
 }
 
@@ -1893,6 +1894,11 @@ impl Payments {
             .get("mandateId")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let max_amount = payload
+            .get("maxAmount")
+            .map(|v| serde_json::from_value::<crate::money::Money>(v.clone()))
+            .transpose()
+            .map_err(|_| ServiceError::Malformed("not an amount"))?;
         // Visible means usable in this context by this caller.
         self.visible(caller, id, Some(context)).await?;
 
@@ -1934,6 +1940,7 @@ impl Payments {
                         || record.target != target
                         || record.agent != caller.did
                         || record.under != under
+                        || record.max_amount != max_amount
                     {
                         return Err(ServiceError::Declared(codes::REFERENCE_REUSED));
                     }
@@ -1955,6 +1962,7 @@ impl Payments {
                     let mut record =
                         PaymentRecord::new(reference.clone(), id, context, caller.did, target, now);
                     record.under = under.clone();
+                    record.max_amount = max_amount.clone();
                     record
                 }
             };

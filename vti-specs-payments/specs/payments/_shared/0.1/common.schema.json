@@ -535,7 +535,7 @@
           "minLength": 1,
           "maxLength": 64,
           "pattern": "^[a-z][A-Za-z]*$",
-          "description": "Why it ended unpaid, or, while `unknown`, why it is expected to. Defined values: `instrumentNotUsable`, `sellerNotVerified`, `overBudget`, `noRail`, `sellerRequestInvalid`, `cardDataInRequest`, `ownerDenied`, `approvalExpired`, `cancelled`, `holdLapsed`, `termsChanged`, `railDeclined`, `railRefused`, `sellerDeclined`, `neverCharged`. A consumer MUST accept a value it does not know."
+          "description": "Why it ended unpaid, or, while `unknown`, why it is expected to. Defined values: `instrumentNotUsable`, `sellerNotVerified`, `overBudget`, `noRail`, `sellerRequestInvalid`, `cardDataInRequest`, `ownerDenied`, `approvalExpired`, `cancelled`, `holdLapsed`, `termsChanged`, `railDeclined`, `railRefused`, `sellerDeclined`, `neverCharged`, `overMaxAmount`. A consumer MUST accept a value it does not know."
         },
         "reasonDetail": {
           "type": "string",

@@ -8,6 +8,7 @@
 // stop (freeze, closing a group) runs at once. No card number is ever typed or
 // shown here — enrolling answers the provider's page where it is entered.
 
+import { minorDigits } from "@/lib/money";
 import { useState } from "react";
 import { Link, Route, Routes, useParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -170,15 +171,17 @@ function CardList() {
 
 /** One currency's limits, edited as major units and sent as minor ones. */
 function LimitsEditor({ line, onChange }: { line: LimitsLine; onChange: (l: LimitsLine) => void }) {
-  const major = (n: number) => String(n / 100);
-  const minor = (s: string) => Math.round(Number(s) * 100);
+  // The currency's own decimal places (none for JPY, three for KWD).
+  const unit = 10 ** minorDigits(line.currency);
+  const major = (n: number) => String(n / unit);
+  const minor = (s: string) => Math.round(Number(s) * unit);
   const windowRow = (name: "day" | "week" | "month", label: string) => (
     <div className="form-row">
       <Field label={`Most in a ${label}`}>
         <input
           type="number"
           min={0}
-          step="0.01"
+          step={1 / unit}
           value={major(line[name].amount)}
           onChange={(e) => onChange({ ...line, [name]: { ...line[name], amount: minor(e.target.value) } })}
         />
@@ -205,7 +208,7 @@ function LimitsEditor({ line, onChange }: { line: LimitsLine; onChange: (l: Limi
           <input
             type="number"
             min={0}
-            step="0.01"
+            step={1 / unit}
             value={major(line.perPayment)}
             onChange={(e) => onChange({ ...line, perPayment: minor(e.target.value) })}
           />

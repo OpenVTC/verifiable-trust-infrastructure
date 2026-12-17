@@ -23,6 +23,7 @@ official Trust Tasks registry, while the family is specific to agent payments.
 7. **Unknown is a state.** While a payment's outcome is not known its budget
    stays held and it is never paid again.
 8. **No schema names a provider.** A rail is named by an adapter identifier.
+9. **A sign-in key never spends alone.** Where a Community accepts a browser key a member's sign-in armed, it reads with it; a payment it signs names a `maxAmount` and waits for the member's operation-bound step-up from one of the member's own factors.
 
 ## 2. Family error codes
 

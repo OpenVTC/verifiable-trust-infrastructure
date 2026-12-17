@@ -1,16 +1,17 @@
-// The member's side of community payment cards (`payments/community/mine/0.1`,
+// The member's side of community payment cards (`payments/community/{mine,pay,status}/0.1`,
 // docs/03-vtc/payments.md).
 //
-// The portal's key reads the cards open to the member's groups and nothing
-// else: paying takes the member's own signature, from their own agent, so a
-// sign-in key alone never spends (the portal's signing scope names `mine` only).
+// The portal's key reads the member's cards and payments, and may ask to pay only
+// with a ceiling (`maxAmount`) and the member's own approval on a device of theirs:
+// the community refuses the first ask with a step-up the member's wallet answers,
+// and the identical request sent again pays once. A sign-in key never spends alone.
 
 import { send } from "./directory-api";
 
 // Spelled out in full: the VTC's console census matches the literal.
 export const PAYMENTS_MINE_TASK = "https://trust-tasks.affinidi.com/spec/payments/community/mine/0.1";
-/** What the member's agent sends to pay, named in the instructions. */
 export const PAYMENTS_PAY_TASK = "https://trust-tasks.affinidi.com/spec/payments/community/pay/0.1";
+export const PAYMENTS_STATUS_TASK = "https://trust-tasks.affinidi.com/spec/payments/community/status/0.1";
 
 export const paymentsHref = "#/payments";
 
@@ -31,4 +32,58 @@ export const listMyCards = () => send<{ cards: MemberCard[] }>(PAYMENTS_MINE_TAS
 export function cardNumber(card: Pick<MemberCard, "brand" | "lastFour">): string {
   if (card.lastFour) return `${card.brand ?? "Card"} ···· ${card.lastFour}`;
   return "Not entered yet";
+}
+
+/** An amount in a currency's minor units. */
+export interface Money {
+  amount: number;
+  currency: string;
+}
+
+/** A payment as the member sees it. */
+export interface MemberPayment {
+  reference: string;
+  state: string;
+  amount?: Money;
+  seller?: { id: string; displayName?: string };
+  reason?: string;
+}
+
+/** What one payment request names: the same request is the same payment. */
+export interface PayRequest {
+  cardId: string;
+  groupId: string;
+  reference: string;
+  target: string;
+  maxAmount: Money;
+}
+
+export const payWithCard = (request: PayRequest) =>
+  send<{ payment: MemberPayment; next: string }>(PAYMENTS_PAY_TASK, request);
+
+export const paymentStatus = (cardId: string, reference: string) =>
+  send<{ payment: MemberPayment }>(PAYMENTS_STATUS_TASK, { cardId, reference });
+
+/** A fresh reference for one payment: the member's own, never reused. */
+export function newReference(): string {
+  return `portal-${crypto.randomUUID()}`;
+}
+
+/** Whether `target` is something the community can pay: an HTTPS address or a DID. */
+export function targetProblem(target: string): string | null {
+  const t = target.trim();
+  if (!/^(https:\/\/|did:)/.test(t) || t.length < 9 || t.length > 2048)
+    return "Give the seller's https:// address for the item, or the seller's DID.";
+  return null;
+}
+
+/** A payment's outcome in plain words. */
+export function outcomeWords(payment: MemberPayment, next: string | undefined): string {
+  if (payment.state === "captured" || next === "paid") return "Paid.";
+  if (payment.state === "awaitingApproval") return "Over your group's limits: waiting for one of the card's administrators.";
+  if (payment.reason === "overMaxAmount") return "Not paid: the seller asked more than your limit, or in another currency.";
+  if (payment.reason === "overBudget") return "Not paid: your group's limits do not allow it.";
+  if (payment.state === "denied" || payment.state === "failed" || next === "ended")
+    return `Not paid${payment.reason ? ` (${payment.reason})` : ""}.`;
+  return `In progress (${payment.state}). Check again in a moment.`;
 }

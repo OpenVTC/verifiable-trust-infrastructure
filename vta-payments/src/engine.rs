@@ -109,6 +109,9 @@ pub enum Denial {
     },
     /// The credential lapsed or was withdrawn before the seller charged it.
     NeverCharged,
+    /// The seller asked more than the caller's `maxAmount`, or in another
+    /// currency.
+    OverMaxAmount,
 }
 
 /// One payment and everything needed to carry it on.
@@ -159,6 +162,11 @@ pub struct PaymentRecord {
     /// reference names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub under: Option<String>,
+    /// The most the caller agreed to pay (`pay`'s `maxAmount`): a ceiling,
+    /// never the amount, which is the seller's. Fixed when asked, part of
+    /// what the reference names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_amount: Option<crate::money::Money>,
 }
 
 impl PaymentRecord {
@@ -189,6 +197,7 @@ impl PaymentRecord {
             denial: None,
             receipt_removed_at: None,
             under: None,
+            max_amount: None,
         }
     }
 
@@ -354,6 +363,11 @@ pub async fn advance(
     }
 }
 
+/// Whether `amount` is at most `max`, in the same currency.
+fn within_max(amount: &crate::money::Money, max: &crate::money::Money) -> bool {
+    amount.currency == max.currency && amount.amount <= max.amount
+}
+
 /// Fetches a fresh quote into `fresh`. `Err` is the step to return.
 async fn fetch_quote(record: &PaymentRecord, env: &Env<'_>) -> Result<Quote, Result<Wait, Denial>> {
     match env.checkout.quote(&record.target, &record.reference).await {
@@ -406,6 +420,14 @@ async fn decide(
     let Some(quote) = record.quote.clone() else {
         return Step::TryLater(Wait::SellerUnavailable);
     };
+    // A ceiling the caller agreed to: nothing is held for more, or in another
+    // currency (`pay` rule 9). Later terms must be the same terms, so this
+    // one check covers them.
+    if let Some(max) = &record.max_amount
+        && !within_max(&quote.amount, max)
+    {
+        return record.end(PaymentState::Denied, Denial::OverMaxAmount, now);
+    }
     let verified = matches!(quote.seller.identity, SellerIdentity::Verified { .. });
     if !verified && !env.config.allow_unverified_sellers {
         return record.end(PaymentState::Denied, Denial::SellerNotVerified, now);

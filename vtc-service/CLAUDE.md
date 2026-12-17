@@ -1631,11 +1631,15 @@ When adding a flow, add it here and a line to the root index.
   manifest census reads only `trusttasks.org` URIs, so
   `tests/it/community_payments.rs::every_payments_uri_the_console_names_is_served` holds the
   console's (and the portal's). The portal (`admin-ui/src/members/Payments.tsx` over
-  `members/payments-api.ts`, `#/payments`, a home tile only when a card is open to the member)
-  is **read only**: `PORTAL_SIGNING_SCOPE` gains `payments/community/mine` (feature-gated),
-  and `handle_mine` alone accepts the delegated key (`mine_reader`). `pay` and `status` go
-  through `member_signer`, which refuses it — a sign-in key never spends. The page tells the
-  member how their own agent pays; never give it a pay button.
+  `members/payments-api.ts`, `#/payments`, a home tile only when a card is open to the member):
+  `PORTAL_SIGNING_SCOPE` gains `payments/community/{mine,status,pay}` (feature-gated), read
+  by `member_reader`. **A sign-in key never spends alone**: a delegated `pay` must name
+  `maxAmount` (`payments:maxAmountRequired`) and, for a new reference, takes the member's own
+  bound step-up (`member_payment_step_up`, after every other check and before the payment is
+  recorded or sent) whose reason names card, group, target and ceiling; the page shows the
+  hand-off code (`lib/step-up-link.ts`, pure so the portal imports no console client) and
+  sends the identical request again. Never let a delegated pay skip the step-up, and never
+  accept its answer from the portal key — it is signed by the member's own DID.
 - **Clients**: `vtc_client::payments`, `cnm payments …` (`cnm-cli/src/payments.rs`), and
   `vtc-mcp`'s `vtc_call` (every pinned URI; the guard classes them in
   `vti-mcp-common/src/guard.rs`) with the guide `vtc://guide/payments`.

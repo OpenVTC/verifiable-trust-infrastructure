@@ -328,12 +328,17 @@ pub async fn cmd_pay(
     context: &str,
     target: &str,
     mandate: Option<&str>,
+    max_amount: Option<(u64, &str)>,
 ) -> CliResult {
     let mut v = payment(id, reference);
     v["context"] = json!(context);
     v["target"] = json!(target);
     if let Some(mandate) = mandate {
         v["mandateId"] = json!(mandate);
+    }
+    // A ceiling, never the amount: the seller's price is read from the seller.
+    if let Some((amount, currency)) = max_amount {
+        v["maxAmount"] = json!({ "amount": amount, "currency": currency.to_ascii_uppercase() });
     }
     let req = payload::<pay::pay::v0_1::Payload>("payments/pay", v)?;
     show(&client.payments_pay(&req).await?)

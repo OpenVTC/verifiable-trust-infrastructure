@@ -354,19 +354,20 @@ impl VtcClient {
         group_id: &str,
         reference: &str,
         target: &str,
+        max_amount: Option<(u64, &str)>,
         key: &HolderKey,
     ) -> Result<pay::Response, VtcError> {
-        self.payments_task(
-            task::PAY,
-            json!({
-                "cardId": card_id,
-                "groupId": group_id,
-                "reference": reference,
-                "target": target,
-            }),
-            key,
-        )
-        .await
+        let mut payload = json!({
+            "cardId": card_id,
+            "groupId": group_id,
+            "reference": reference,
+            "target": target,
+        });
+        // A ceiling the member agrees to; the seller's price is read from the seller.
+        if let Some((amount, currency)) = max_amount {
+            payload["maxAmount"] = json!({ "amount": amount, "currency": currency });
+        }
+        self.payments_task(task::PAY, payload, key).await
     }
 
     /// `payments/community/status/0.1` — where one of the member's own payments stands.
