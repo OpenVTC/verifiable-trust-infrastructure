@@ -1314,9 +1314,14 @@ pub(crate) enum PaymentsCommands {
         /// The context the payment is made in.
         #[arg(long = "context", value_name = "PATH")]
         context: String,
-        /// The seller's URL that asks for payment.
+        /// The seller's URL that asks for payment, or its DID with
+        /// `?surface=…&point=…`.
         #[arg(long, value_name = "URL")]
         target: String,
+        /// Pay under this open mandate and no other (when the agent holds
+        /// several on the card).
+        #[arg(long, value_name = "MANDATE_ID")]
+        mandate: Option<String>,
     },
     /// Where a payment stands.
     Status { card: String, reference: String },

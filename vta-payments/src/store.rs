@@ -433,6 +433,7 @@ mod tests {
             amount: usd(amount),
             seller: "seller".to_owned(),
             expires_at: now() + Duration::minutes(15),
+            mandate: None,
         };
         ledger.authorize(&policy(), &request, now()).unwrap();
     }

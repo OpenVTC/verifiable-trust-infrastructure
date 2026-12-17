@@ -154,6 +154,11 @@ pub struct PaymentRecord {
     /// retention. The receipt's charge reference and verification stay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt_removed_at: Option<DateTime<Utc>>,
+    /// The open mandate the agent asked to pay under (`pay`'s `mandateId`):
+    /// no other open mandate covers it. Fixed when asked, part of what the
+    /// reference names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub under: Option<String>,
 }
 
 impl PaymentRecord {
@@ -183,6 +188,7 @@ impl PaymentRecord {
             receipt: None,
             denial: None,
             receipt_removed_at: None,
+            under: None,
         }
     }
 
@@ -406,7 +412,13 @@ async fn decide(
     }
 
     let mandate = authority.mandates.iter().find(|mandate| {
-        mandate.instrument == record.instrument
+        // Named, only that open mandate; a closed one is this payment alone.
+        let named = match (&record.under, &mandate.terms) {
+            (Some(under), MandateTerms::Open { .. }) => &mandate.id == under,
+            _ => true,
+        };
+        named
+            && mandate.instrument == record.instrument
             && mandate.agent == record.agent
             && mandate.covers(
                 &record.reference,
@@ -421,6 +433,7 @@ async fn decide(
         amount: quote.amount.clone(),
         seller: quote.seller.id.clone(),
         expires_at: now + env.config.hold_ttl,
+        mandate: None,
     };
     let Some(mandate) = mandate else {
         // Do not trouble the owner with a payment the limits refuse anyway.
@@ -439,12 +452,17 @@ async fn decide(
         return Step::NeedsApproval;
     };
 
-    let (policy, unattended) = match &mandate.terms {
-        // A mandate can narrow the instrument's policy and never widen it.
-        MandateTerms::Open { policy, .. } => (policy.narrowed_by(authority.policy), true),
-        _ => (authority.policy.clone(), false),
+    // A mandate narrows the instrument's policy and never widens it: the
+    // instrument's limits count everything, an open mandate's its own.
+    let (own, unattended) = match &mandate.terms {
+        MandateTerms::Open { policy, .. } => (Some(policy), true),
+        _ => (None, false),
     };
-    if let Err(refusal) = ledger.authorize(&policy, &request, now) {
+    let request = HoldRequest {
+        mandate: own.map(|_| mandate.id.clone()),
+        ..request
+    };
+    if let Err(refusal) = ledger.authorize_within(authority.policy, own, &request, now) {
         return record.end(
             PaymentState::Denied,
             Denial::OverBudget {

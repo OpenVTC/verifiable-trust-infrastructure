@@ -76,6 +76,9 @@ pub struct HoldRequest {
     pub seller: String,
     /// When the hold lapses if nothing has been sent by then.
     pub expires_at: DateTime<Utc>,
+    /// The open mandate it is held under, if any: its limits count only the
+    /// entries held under it.
+    pub mandate: Option<String>,
 }
 
 /// Where an entry stands.
@@ -110,6 +113,9 @@ pub struct Entry {
     pub state: EntryState,
     /// How much of a captured payment has been refunded, in minor units.
     pub refunded: u64,
+    /// The open mandate it was held under, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mandate: Option<String>,
 }
 
 impl Entry {
@@ -197,6 +203,19 @@ impl Ledger {
         request: &HoldRequest,
         now: DateTime<Utc>,
     ) -> Result<Authorized, LedgerError> {
+        self.authorize_within(policy, None, request, now)
+    }
+
+    /// [`authorize`](Self::authorize) under an open mandate: `policy`, the
+    /// instrument's, counts every entry, and `mandate`'s limits count only
+    /// the entries held under `request.mandate`. Both must admit the hold.
+    pub fn authorize_within(
+        &mut self,
+        policy: &Policy,
+        mandate: Option<&Policy>,
+        request: &HoldRequest,
+        now: DateTime<Utc>,
+    ) -> Result<Authorized, LedgerError> {
         if let Some(existing) = self.entries.get(&request.reference) {
             return if existing.amount == request.amount && existing.seller == request.seller {
                 Ok(Authorized::Existing(existing.state))
@@ -211,26 +230,41 @@ impl Ledger {
             return Err(LedgerError::ZeroAmount);
         }
         let currency = &request.amount.currency;
-        let limits = policy
-            .limits_for(currency)
-            .ok_or_else(|| LedgerError::CurrencyNotAllowed(currency.clone()))?;
-        if request.amount.amount > limits.per_payment {
-            return Err(LedgerError::OverPerPayment {
-                limit: limits.per_payment,
-            });
+        // The instrument's limits over everything; a mandate's over its own.
+        let mut checks = vec![(policy, None)];
+        if let Some(mandate) = mandate {
+            checks.push((
+                mandate,
+                Some(request.mandate.as_deref().unwrap_or_default()),
+            ));
+        }
+        for (policy, _) in &checks {
+            let limits = policy
+                .limits_for(currency)
+                .ok_or_else(|| LedgerError::CurrencyNotAllowed(currency.clone()))?;
+            if request.amount.amount > limits.per_payment {
+                return Err(LedgerError::OverPerPayment {
+                    limit: limits.per_payment,
+                });
+            }
         }
 
         self.release_lapsed(now);
 
-        for window in Window::ALL {
-            let limit = limits.window(window);
-            let (used, payments) = self.usage_since(currency, window.start(now))?;
-            let remaining = limit.amount.saturating_sub(used);
-            if request.amount.amount > remaining {
-                return Err(LedgerError::OverAmount { window, remaining });
-            }
-            if payments >= limit.count {
-                return Err(LedgerError::OverCount { window });
+        for (policy, under) in &checks {
+            let Some(limits) = policy.limits_for(currency) else {
+                return Err(LedgerError::CurrencyNotAllowed(currency.clone()));
+            };
+            for window in Window::ALL {
+                let limit = limits.window(window);
+                let (used, payments) = self.usage_since(currency, window.start(now), *under)?;
+                let remaining = limit.amount.saturating_sub(used);
+                if request.amount.amount > remaining {
+                    return Err(LedgerError::OverAmount { window, remaining });
+                }
+                if payments >= limit.count {
+                    return Err(LedgerError::OverCount { window });
+                }
             }
         }
 
@@ -243,6 +277,7 @@ impl Ledger {
                 expires_at: request.expires_at,
                 state: EntryState::Held,
                 refunded: 0,
+                mandate: request.mandate.clone(),
             },
         );
         Ok(Authorized::Placed)
@@ -318,7 +353,7 @@ impl Ledger {
         now: DateTime<Utc>,
     ) -> Option<WindowUsage> {
         let limit = policy.limits_for(currency)?.window(window);
-        let (used, payments) = self.usage_since(currency, window.start(now)).ok()?;
+        let (used, payments) = self.usage_since(currency, window.start(now), None).ok()?;
         Some(WindowUsage {
             used,
             remaining: limit.amount.saturating_sub(used),
@@ -326,15 +361,21 @@ impl Ledger {
         })
     }
 
+    /// What was spent, and how many payments, in `currency` since `since`:
+    /// every entry, or with `under` only those held under that mandate.
     fn usage_since(
         &self,
         currency: &Currency,
         since: DateTime<Utc>,
+        under: Option<&str>,
     ) -> Result<(u64, u32), LedgerError> {
         let mut used: u64 = 0;
         let mut payments: u32 = 0;
         for entry in self.entries.values() {
             if &entry.amount.currency != currency || entry.placed_at < since {
+                continue;
+            }
+            if under.is_some_and(|mandate| entry.mandate.as_deref() != Some(mandate)) {
                 continue;
             }
             used = used
@@ -402,6 +443,7 @@ mod tests {
             amount: Money::new(amount, usd()),
             seller: "seller-1".to_owned(),
             expires_at: now() + Duration::minutes(15),
+            mandate: None,
         }
     }
 

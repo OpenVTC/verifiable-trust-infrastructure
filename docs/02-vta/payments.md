@@ -353,6 +353,14 @@ pnm payments credentials revoke <card> order-1
  "sellers": {"kind": "anyVerified"}}
 ```
 
+A payment under a mandate is checked against both: the card's limits count
+everything paid with the card, and the mandate's count only what was paid
+under that mandate, so one agent's spending never uses another's budget. An
+agent holding several mandates on one card names the one it pays under
+(`pnm payments pay … --mandate <id>`, `mandateId` in `payments/pay`); a
+named mandate covers the payment alone, and the same reference under another
+mandate is refused as reused.
+
 Also: `cards limits`, `cards move`, `cards unfreeze`, `cards suspend`,
 `cards resume`, `cards delete`, `cards retention`, `mandates list`,
 `mandates revoke`, `cancel`, `history export`, `history receipt`,

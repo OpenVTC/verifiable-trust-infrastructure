@@ -30,6 +30,10 @@
       "maxLength": 2048,
       "pattern": "^(https://|did:)",
       "description": "What is bought: an HTTPS address the Wallet fetches the seller's payment request from, or a seller's DID with `surface` and `point` (and optionally `request`) in its query, which the Wallet asks with the `payments/seller/*` tasks."
+    },
+    "mandateId": {
+      "$ref": "../../_shared/0.1/common.schema.json#/$defs/MandateId",
+      "description": "The open mandate this payment draws on. OPTIONAL. Given, no other open mandate covers the payment, and it is counted against this mandate's limits. An agent holding several mandates on one instrument (a community's service paying for each of its groups) names the one it pays under."
     }
   },
   "$defs": {

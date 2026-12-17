@@ -38,7 +38,18 @@ async fn dispatch(
             reference,
             context,
             target,
-        } => pay::cmd_pay(client, &card, &reference, &context, &target).await,
+            mandate,
+        } => {
+            pay::cmd_pay(
+                client,
+                &card,
+                &reference,
+                &context,
+                &target,
+                mandate.as_deref(),
+            )
+            .await
+        }
         C::Status { card, reference } => pay::cmd_status(client, &card, &reference).await,
         C::Cancel { card, reference } => pay::cmd_cancel(client, &card, &reference).await,
         C::History { command } => match command {

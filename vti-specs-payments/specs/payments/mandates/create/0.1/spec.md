@@ -183,7 +183,7 @@ The payload is the sub-schema reachable via `$anchor: "response"` in [`payload.s
 
 ## Rules
 
-1. An open mandate's limits narrow the instrument's limits and MUST NOT widen them: a payment is checked against the lower of the two for every limit.
+1. An open mandate's limits narrow the instrument's limits and MUST NOT widen them: a payment under it is checked against both. The instrument's limits count every payment made with the instrument; the mandate's count only the payments made under that mandate, so one agent's spending never uses another's budget.
 2. A closed mandate MUST cover only a payment with exactly its `reference`, `seller` and `amount`. If the seller's terms change after it is given, the payment goes back to the owner.
 3. For a closed mandate, the Wallet MUST refuse with `payments:notApprovable` unless a payment with that reference is `awaitingApproval` on the instrument for the same seller and amount: an owner approves what the Wallet fetched from the seller, never an agent's description of it. It MUST also refuse with `payments:notApprovable` while the instrument is `frozen` or `suspended`: the owner lifts the stop first.
 4. A mandate whose `notAfter` is not in the future MUST be refused as malformed.

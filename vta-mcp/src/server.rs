@@ -525,6 +525,10 @@ pub struct PaymentsPayParams {
     /// The address of what is bought. The person's VTA fetches the seller's
     /// payment request from it; you never state an amount or a seller.
     pub target: String,
+    /// The open mandate to pay under, when you hold several on this
+    /// instrument. Omit it to be covered by any of yours.
+    #[serde(default)]
+    pub mandate_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1561,12 +1565,15 @@ impl VtaMcp {
         Parameters(p): Parameters<PaymentsPayParams>,
         peer: Peer<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let payload = json!({
+        let mut payload = json!({
             "reference": p.reference,
             "instrumentId": p.instrument_id,
             "context": p.context,
             "target": p.target,
         });
+        if let Some(mandate) = p.mandate_id {
+            payload["mandateId"] = json!(mandate);
+        }
         self.payments_task("payments_pay", wire::PAYMENTS_PAY, payload, &peer)
             .await
     }

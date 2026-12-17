@@ -1724,3 +1724,85 @@ async fn every_administrator_of_a_community_card_reads_its_history_and_one_who_l
         Err(ServiceError::Declared(codes::PAYMENT_NOT_FOUND))
     ));
 }
+
+impl World {
+    async fn pay_under(
+        &self,
+        caller: &Caller<'_>,
+        instrument: &str,
+        reference: &str,
+        mandate: &str,
+    ) -> Result<Value, ServiceError> {
+        self.payments
+            .pay(
+                caller,
+                &wire(json!({
+                    "reference": reference, "instrumentId": instrument,
+                    "context": "home/shopping", "target": TARGET, "mandateId": mandate,
+                })),
+                now(),
+            )
+            .await
+            .map(|response| json_of(&response))
+    }
+}
+
+#[tokio::test]
+async fn one_agents_spending_never_uses_another_agents_mandate() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    // Each mandate: 3,000 a day; each payment 1,250.
+    world.open_mandate(&id, AGENT).await;
+    world.open_mandate(&id, OTHER_AGENT).await;
+    for reference in ["a-1", "a-2"] {
+        assert_eq!(
+            world.pay(&agent(AGENT), &id, reference).await["next"],
+            "paid"
+        );
+    }
+    // Counted against the card as a whole, 2,500 spent would leave the
+    // other agent's 3,000 a day room for none; it is the other's own.
+    for reference in ["b-1", "b-2"] {
+        let paid = world.pay(&agent(OTHER_AGENT), &id, reference).await;
+        assert_eq!(paid["next"], "paid", "{paid:#}");
+    }
+    let third = world.pay(&agent(AGENT), &id, "a-3").await;
+    assert_eq!(third["payment"]["reason"], "overBudget", "{third:#}");
+}
+
+#[tokio::test]
+async fn a_payment_named_under_a_mandate_draws_on_that_mandate_alone() {
+    let world = World::new();
+    let id = world.enrolled().await;
+    let first = world.open_mandate(&id, AGENT).await;
+    let second = world.open_mandate(&id, AGENT).await;
+    let others = world.open_mandate(&id, OTHER_AGENT).await;
+    let me = agent(AGENT);
+
+    for reference in ["a-1", "a-2"] {
+        let paid = world.pay_under(&me, &id, reference, &first).await.unwrap();
+        assert_eq!(paid["payment"]["mandateId"], first.as_str(), "{paid:#}");
+    }
+    // The first is spent for the day; the second is not drawn on for it.
+    let over = world.pay_under(&me, &id, "a-3", &first).await.unwrap();
+    assert_eq!(over["payment"]["reason"], "overBudget", "{over:#}");
+    let paid = world.pay_under(&me, &id, "b-1", &second).await.unwrap();
+    assert_eq!(paid["payment"]["mandateId"], second.as_str());
+
+    // Only an open mandate of the caller's on this card can be named.
+    for named in ["mnd_nobody", others.as_str()] {
+        assert!(matches!(
+            world.pay_under(&me, &id, "c-1", named).await,
+            Err(ServiceError::Declared(codes::MANDATE_NOT_FOUND))
+        ));
+    }
+    // A reference is one payment: under another mandate it is another.
+    assert!(matches!(
+        world.pay_under(&me, &id, "b-1", &first).await,
+        Err(ServiceError::Declared(codes::REFERENCE_REUSED))
+    ));
+    assert!(matches!(
+        world.try_pay(&me, &id, "b-1", TARGET).await,
+        Err(ServiceError::Declared(codes::REFERENCE_REUSED))
+    ));
+}

@@ -327,10 +327,14 @@ pub async fn cmd_pay(
     reference: &str,
     context: &str,
     target: &str,
+    mandate: Option<&str>,
 ) -> CliResult {
     let mut v = payment(id, reference);
     v["context"] = json!(context);
     v["target"] = json!(target);
+    if let Some(mandate) = mandate {
+        v["mandateId"] = json!(mandate);
+    }
     let req = payload::<pay::pay::v0_1::Payload>("payments/pay", v)?;
     show(&client.payments_pay(&req).await?)
 }

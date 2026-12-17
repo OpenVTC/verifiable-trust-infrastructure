@@ -267,6 +267,9 @@ pub mod codes {
     pub const PAYMENT_NOT_FOUND: &str = "payments:paymentNotFound";
     /// The reference names another payment.
     pub const REFERENCE_REUSED: &str = "payments:referenceReused";
+    /// `pay`'s `mandateId` names no open mandate of the caller's on the
+    /// instrument.
+    pub const MANDATE_NOT_FOUND: &str = "payments:mandateNotFound";
     /// A payment on the instrument has not ended.
     pub const PAYMENTS_OUTSTANDING: &str = "payments:paymentsOutstanding";
     /// A credential may exist, so the payment runs its course.
@@ -1886,6 +1889,10 @@ impl Payments {
         }
         let reference = PaymentReference::new(text(&payload, "reference")?)
             .map_err(|_| ServiceError::Malformed("not a payment reference"))?;
+        let under = payload
+            .get("mandateId")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
         // Visible means usable in this context by this caller.
         self.visible(caller, id, Some(context)).await?;
 
@@ -1926,12 +1933,30 @@ impl Payments {
                     if record.context != context
                         || record.target != target
                         || record.agent != caller.did
+                        || record.under != under
                     {
                         return Err(ServiceError::Declared(codes::REFERENCE_REUSED));
                     }
                     record
                 }
-                None => PaymentRecord::new(reference.clone(), id, context, caller.did, target, now),
+                None => {
+                    // A named mandate is an open one of this caller's here.
+                    if let Some(under) = &under {
+                        let held = mandates.iter().any(|mandate| {
+                            &mandate.id == under
+                                && mandate.agent == caller.did
+                                && mandate.instrument == id
+                                && matches!(mandate.terms, MandateTerms::Open { .. })
+                        });
+                        if !held {
+                            return Err(ServiceError::Declared(codes::MANDATE_NOT_FOUND));
+                        }
+                    }
+                    let mut record =
+                        PaymentRecord::new(reference.clone(), id, context, caller.did, target, now);
+                    record.under = under.clone();
+                    record
+                }
             };
             let before = record.history.len();
             let mut ledger = read.ledger.clone();
