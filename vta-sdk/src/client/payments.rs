@@ -246,6 +246,19 @@ impl VtaClient {
         .await
     }
 
+    /// `payments/governance/set/0.1`.
+    pub async fn payments_governance_set(
+        &self,
+        req: &pay::governance::set::v0_1::Payload,
+    ) -> Result<pay::governance::set::v0_1::Response, VtaError> {
+        self.payments_call(
+            trust_tasks::TASK_PAYMENTS_GOVERNANCE_SET_0_1,
+            req,
+            PAYMENTS_TT_TIMEOUT,
+        )
+        .await
+    }
+
     /// `payments/receipts/get/0.1`.
     pub async fn payments_receipts_get(
         &self,

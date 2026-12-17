@@ -42,6 +42,13 @@ digest = "sha256:5f9b0021c0551689e86299ec3735275756f5d390607a3ac1eb2c3c96a29fde9
 
 [[task]]
 source = "affinidi"
+slug = "payments/governance/set"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/governance/set/0.1"
+digest = "sha256:1303cafb71029db43e0fb4d5e4877ab0929fb2c9b2871b4b9258a1b11f567978"
+
+[[task]]
+source = "affinidi"
 slug = "payments/instruments/delete"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/delete/0.1"

@@ -444,6 +444,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_PAYMENTS_BUDGET_USAGE_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_TRANSACTIONS_LIST_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_SCOPE_SET_0_1,
+    vta_sdk::trust_tasks::TASK_PAYMENTS_GOVERNANCE_SET_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_RECEIPTS_GET_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_TRANSACTIONS_EXPORT_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_FREEZE_0_1,
@@ -4807,6 +4808,9 @@ dispatch_table! {
     #[cfg(feature = "payments")]
     payments::uris::TRANSACTIONS_LIST => payments::handle_transactions_list
         [ None Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::GOVERNANCE_SET => payments::handle_governance_set
+        [ Mutating Metadata false ],
     #[cfg(feature = "payments")]
     payments::uris::SCOPE_SET => payments::handle_scope_set
         [ Mutating Metadata false ],

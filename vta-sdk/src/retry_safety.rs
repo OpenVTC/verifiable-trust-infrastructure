@@ -1549,6 +1549,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_PAYMENTS_TRANSACTIONS_LIST_0_1, ReadOnly),
     // The scope given replaces the scope held.
     (trust_tasks::TASK_PAYMENTS_SCOPE_SET_0_1, RetrySafe),
+    // Sets the governance whole: the same request again changes nothing.
+    (trust_tasks::TASK_PAYMENTS_GOVERNANCE_SET_0_1, RetrySafe),
     (trust_tasks::TASK_PAYMENTS_RECEIPTS_GET_0_1, ReadOnly),
     // A second execution returns the same copy and adds one audit row.
     (

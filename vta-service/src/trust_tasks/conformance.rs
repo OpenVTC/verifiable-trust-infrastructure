@@ -9550,6 +9550,18 @@ fn payments_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            p::GOVERNANCE_SET,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "governance": {"kind": "administrators", "approvals": 2}}),
+                parses::<w::governance::set::v0_1::Payload>,
+                validates::<w::governance::set::v0_1::Payload>,
+            ),
+            (
+                json!({"instrument": {"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "kind": "ownerCard", "owner": "did:key:z6MkPaymentsOwnerExample", "label": "Everyday card", "scope": {"kind": "context", "path": "home"}, "status": "active", "rails": ["org.openvtc.payments.simulated"], "governance": {"kind": "administrators", "approvals": 2, "paymentApprovals": 1}}}),
+                parses::<w::governance::set::v0_1::Response>,
+            ),
+        ),
+        (
             p::RECEIPTS_GET,
             (
                 json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "reference": "order-1"}),

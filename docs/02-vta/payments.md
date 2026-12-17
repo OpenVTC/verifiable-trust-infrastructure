@@ -383,8 +383,19 @@ command again to make it.
 
 Run exactly the same command again: the approvals are for that request.
 
-Not built yet for community cards: no wallet app shows these requests yet,
-and a card's governance cannot be changed after it is enrolled.
+### Changing who decides
+
+```sh
+pnm payments cards governance <card> --community --approvals 3   # make it, or change its numbers
+pnm payments cards governance <card> --mine                     # make it yours alone
+```
+
+A change is decided under the rules in force before it: on a card with
+several administrators it needs their approval like any other change. You
+can only hand a card to administrators you are one of. Making a card yours
+takes it from the others; its limits, mandates and history stay.
+
+Not built yet for community cards: no wallet app shows these requests yet.
 
 ## Not built yet
 

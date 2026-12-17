@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/governance/set/0.1",
+  "title": "Payments — Set Governance — payload",
+  "description": "The request payload of payments/governance/set. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "instrumentId",
+    "governance"
+  ],
+  "properties": {
+    "instrumentId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The instrument."
+    },
+    "governance": {
+      "description": "Who decides for the instrument from now on: its scope's administrators (a community instrument), or the issuer alone.",
+      "oneOf": [
+        {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Governance"
+        },
+        {
+          "$ref": "#/$defs/SingleOwner"
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "SingleOwner": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kind"
+      ],
+      "description": "The issuer alone owns the instrument, as one enrolled without governance.",
+      "properties": {
+        "kind": {
+          "const": "owner",
+          "description": "The kind of governance."
+        }
+      }
+    },
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Set Governance — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "instrument"
+      ],
+      "properties": {
+        "instrument": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Instrument",
+          "description": "The instrument, with the governance now in force."
+        }
+      }
+    }
+  }
+}

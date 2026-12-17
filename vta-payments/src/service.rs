@@ -309,6 +309,8 @@ pub mod actions {
     pub const PAYMENT_CANCEL: &str = "payments.payment.cancel";
     /// An instrument's scope was replaced.
     pub const SCOPE_SET: &str = "payments.scope.set";
+    /// Who decides for an instrument was changed.
+    pub const GOVERNANCE_SET: &str = "payments.governance.set";
     /// An instrument was frozen by a party that may use or administer it.
     pub const INSTRUMENT_FREEZE: &str = "payments.instrument.freeze";
     /// A frozen instrument was put back into use by its owner.
@@ -341,6 +343,7 @@ pub mod actions {
         PAYMENT_STEP,
         PAYMENT_CANCEL,
         SCOPE_SET,
+        GOVERNANCE_SET,
         HISTORY_EXPORT,
         INSTRUMENT_FREEZE,
         INSTRUMENT_UNFREEZE,
@@ -433,6 +436,18 @@ fn policy_from_wire(value: &Value) -> Result<Policy, ServiceError> {
 /// The approval rules in `value`'s `approval`. Absent is no rules: every
 /// approval then needs the proof.
 /// `governance` of an enrolment: absent, the owner decides alone.
+/// Governance as an audit row records it.
+fn governance_to_wire(governance: Option<&Governance>, owner: &str) -> Value {
+    match governance {
+        Some(g) => json!({
+            "kind": "administrators",
+            "approvals": g.approvals,
+            "paymentApprovals": g.payment_approvals,
+        }),
+        None => json!({"kind": "owner", "owner": owner}),
+    }
+}
+
 fn governance_from_wire(value: &Value) -> Result<Option<Governance>, ServiceError> {
     let Some(governance) = value.get("governance") else {
         return Ok(None);
@@ -1629,6 +1644,83 @@ impl Payments {
             id,
             "success",
             json!({"before": before, "after": record.instrument.scope}),
+        )
+        .await?;
+        self.stores.put_instrument(&record).await?;
+        to_wire(json!({ "instrument": self.shown(&record, caller.did).await }))
+    }
+
+    /// `payments/governance/set`: who decides for the instrument from now on.
+    /// Decided under the governance in force before the change.
+    pub async fn set_governance(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::governance::set::v0_1::Payload,
+    ) -> Result<wire::governance::set::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let action = actions::GOVERNANCE_SET;
+        let governance = match payload["governance"]["kind"].as_str() {
+            Some("owner") => None,
+            Some("administrators") => governance_from_wire(&payload)?,
+            _ => return Err(ServiceError::Malformed("an unknown kind of governance")),
+        };
+        let owned = self
+            .owned(
+                caller,
+                id,
+                caller.capabilities.instrument_manage,
+                action,
+                Change::Widens,
+            )
+            .await;
+        // Unchanged: the same numbers, or one person's already the issuer's.
+        // Asked by one who decides for it, it is answered as it stands,
+        // without collecting approvals for a change that is not made.
+        let unchanged = |record: &InstrumentRecord| {
+            governance == record.governance
+                && (governance.is_some() || record.instrument.owner == caller.did)
+        };
+        let mut record = match owned {
+            Err(error @ ServiceError::NeedsApprovals { .. }) => {
+                let record = self.visible(caller, id, None).await?;
+                if record.instrument.status != InstrumentStatus::Deleted && unchanged(&record) {
+                    return to_wire(json!({ "instrument": self.shown(&record, caller.did).await }));
+                }
+                return Err(error);
+            }
+            other => other?,
+        };
+        if record.instrument.status == InstrumentStatus::Deleted {
+            return Err(ServiceError::Declared(codes::INSTRUMENT_NOT_FOUND));
+        }
+        if unchanged(&record) {
+            return to_wire(json!({ "instrument": self.shown(&record, caller.did).await }));
+        }
+        let before = governance_to_wire(record.governance.as_ref(), &record.instrument.owner);
+        record.governance = governance;
+        match governance {
+            // Never handed to a group the issuer is not in.
+            Some(_) => {
+                if !self
+                    .governors(&record)
+                    .await
+                    .iter()
+                    .any(|d| d == caller.did)
+                {
+                    return Err(self.refused(caller, action, id).await);
+                }
+            }
+            // One person's again: the issuer's, alone.
+            None => record.instrument.owner = caller.did.to_owned(),
+        }
+        let after = governance_to_wire(record.governance.as_ref(), &record.instrument.owner);
+        self.audit(
+            caller,
+            action,
+            id,
+            "success",
+            json!({"before": before, "after": after}),
         )
         .await?;
         self.stores.put_instrument(&record).await?;

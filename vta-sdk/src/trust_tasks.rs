@@ -5611,6 +5611,12 @@ pub const TASK_PAYMENTS_SCOPE_SET_0_1: &str = spec_uri!(
     vti_specs::affinidi::payments::scope::set::v0_1::Payload,
     "https://trust-tasks.affinidi.com/spec/payments/scope/set/0.1"
 );
+/// `payments/governance/set/0.1`.
+pub const TASK_PAYMENTS_GOVERNANCE_SET_0_1: &str = spec_uri!(
+    payments,
+    vti_specs::affinidi::payments::governance::set::v0_1::Payload,
+    "https://trust-tasks.affinidi.com/spec/payments/governance/set/0.1"
+);
 /// `payments/receipts/get/0.1`.
 pub const TASK_PAYMENTS_RECEIPTS_GET_0_1: &str = spec_uri!(
     payments,
@@ -5734,6 +5740,7 @@ pub const PAYMENTS_URIS: &[&str] = &[
     TASK_PAYMENTS_BUDGET_USAGE_0_1,
     TASK_PAYMENTS_TRANSACTIONS_LIST_0_1,
     TASK_PAYMENTS_SCOPE_SET_0_1,
+    TASK_PAYMENTS_GOVERNANCE_SET_0_1,
     TASK_PAYMENTS_RECEIPTS_GET_0_1,
     TASK_PAYMENTS_TRANSACTIONS_EXPORT_0_1,
     TASK_PAYMENTS_FREEZE_0_1,
@@ -6404,6 +6411,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_PAYMENTS_BUDGET_USAGE_0_1,
     TASK_PAYMENTS_TRANSACTIONS_LIST_0_1,
     TASK_PAYMENTS_SCOPE_SET_0_1,
+    TASK_PAYMENTS_GOVERNANCE_SET_0_1,
     TASK_PAYMENTS_RECEIPTS_GET_0_1,
     TASK_PAYMENTS_TRANSACTIONS_EXPORT_0_1,
     TASK_PAYMENTS_FREEZE_0_1,
@@ -6509,7 +6517,7 @@ mod tests {
 
     #[test]
     fn payments_uris_are_catalogued_payments_tasks() {
-        assert_eq!(PAYMENTS_URIS.len(), 27);
+        assert_eq!(PAYMENTS_URIS.len(), 28);
         for uri in PAYMENTS_URIS {
             assert!(ALL_URIS.contains(uri), "{uri} is not in ALL_URIS");
             assert!(uri.starts_with(PAYMENTS_SPEC_PREFIX), "{uri}");

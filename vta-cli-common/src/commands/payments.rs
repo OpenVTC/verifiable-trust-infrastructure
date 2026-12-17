@@ -187,6 +187,31 @@ pub async fn cmd_cards_move(client: &VtaClient, id: &str, scope: &str) -> CliRes
     show(&client.payments_scope_set(&req).await?)
 }
 
+/// `cards governance` — make a card a community card (`Some`), or yours
+/// alone again (`None`).
+pub async fn cmd_cards_governance(
+    client: &VtaClient,
+    id: &str,
+    governance: Option<Governance>,
+) -> CliResult {
+    let mut v = card(id);
+    v["governance"] = match governance {
+        Some(governance) => {
+            let mut g = json!({"kind": "administrators"});
+            if let Some(n) = governance.approvals {
+                g["approvals"] = json!(n);
+            }
+            if let Some(n) = governance.payment_approvals {
+                g["paymentApprovals"] = json!(n);
+            }
+            g
+        }
+        None => json!({"kind": "owner"}),
+    };
+    let req = payload::<pay::governance::set::v0_1::Payload>("payments/governance/set", v)?;
+    show(&client.payments_governance_set(&req).await?)
+}
+
 /// `cards limits`.
 pub async fn cmd_cards_limits(
     client: &VtaClient,

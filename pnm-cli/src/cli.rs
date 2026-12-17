@@ -1392,6 +1392,23 @@ pub(crate) enum PaymentCardCommands {
         #[arg(long, value_name = "JSON|@FILE")]
         approval: Option<String>,
     },
+    /// Change who decides for a card: `--community` makes it its scope's
+    /// administrators' (changing their numbers, if it already is), `--mine`
+    /// makes it yours alone. On a community card this needs the other
+    /// administrators' approval.
+    Governance {
+        card: String,
+        #[arg(long, conflicts_with = "mine", required_unless_present = "mine")]
+        community: bool,
+        #[arg(long)]
+        mine: bool,
+        /// With `--community`: administrators a widening change needs (2–16).
+        #[arg(long, requires = "community", value_name = "N")]
+        approvals: Option<u32>,
+        /// With `--community`: administrators a waiting payment needs (1–16).
+        #[arg(long, requires = "community", value_name = "N")]
+        payment_approvals: Option<u32>,
+    },
     /// Change where a card may be used: `vta`, `context:<path>` or `tree:<path>`.
     Move {
         card: String,

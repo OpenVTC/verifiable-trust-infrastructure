@@ -1583,3 +1583,87 @@ async fn unfreezing_a_community_card_needs_its_quorum_and_the_asker_proven_prese
     let card = ok(&handle_instruments_get(&state, &admin, get).await);
     assert_eq!(card["instrument"]["status"], "active", "{card:#}");
 }
+
+#[tokio::test]
+async fn a_cards_governance_changes_under_the_governance_before_it() {
+    let (state, _dir, id) = community_world(Some(
+        json!({"lines": [{"currency": "USD", "proof": "never"}]}),
+    ))
+    .await;
+    let (first, second) = (did_for_seed(OWNER_SEED).0, did_for_seed(OTHER_OWNER_SEED).0);
+    let set = |governance: Value| {
+        doc(
+            uris::GOVERNANCE_SET,
+            json!({"instrumentId": id, "governance": governance}),
+        )
+    };
+
+    // Two administrators: making it one person's is held for the other.
+    let admin = claims(&second, Role::Admin);
+    let mine = set(json!({"kind": "owner"}));
+    let held = handle_governance_set(&state, &admin, mine.clone()).await;
+    assert_eq!(
+        held.status,
+        axum::http::StatusCode::ACCEPTED,
+        "{}",
+        body(&held)
+    );
+    let asked = consent_requests(&state);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].0, first);
+    decide(&state, OWNER_SEED, &asked[0].1, "approve").await;
+    let theirs = ok(&handle_governance_set(&state, &admin, mine).await);
+    assert_eq!(theirs["instrument"]["owner"], second.as_str(), "{theirs:#}");
+    assert!(
+        theirs["instrument"].get("governance").is_none(),
+        "{theirs:#}"
+    );
+
+    // Now theirs alone: the other administrator has no say.
+    let other = claims(&first, Role::Admin);
+    let refused = handle_policy_set(
+        &state,
+        &other,
+        doc(
+            uris::POLICY_SET,
+            json!({"instrumentId": id, "policy": limits()}),
+        ),
+    )
+    .await;
+    assert!(!refused.status.is_success(), "{}", body(&refused));
+
+    // And they make it a community card again, alone: it was theirs.
+    let community = set(json!({"kind": "administrators", "approvals": 2}));
+    let back = ok(&handle_governance_set(&state, &admin, community.clone()).await);
+    assert_eq!(back["instrument"]["governance"]["approvals"], 2, "{back:#}");
+    // The same again changes nothing, and needs nobody.
+    ok(&handle_governance_set(&state, &admin, community).await);
+    assert!(consent_requests(&state).is_empty());
+}
+
+#[tokio::test]
+async fn an_owner_cannot_hand_a_card_to_administrators_they_are_not_among() {
+    let (state, _dir, id, _request) = waiting_world().await;
+    // The owner administers no context but `home`'s card is scoped there and
+    // the owner is the fixture's admin of it; narrow them to another context.
+    let owner = did_for_seed(OWNER_SEED).0;
+    let mut entry = vti_common::acl::get_acl_entry(&state.acl_ks, &owner)
+        .await
+        .unwrap()
+        .unwrap();
+    entry.allowed_contexts = vec!["work".to_string()];
+    store_acl_entry(&state.acl_ks, &entry).await.unwrap();
+    let out = handle_governance_set(
+        &state,
+        &claims(&owner, Role::Admin),
+        doc(
+            uris::GOVERNANCE_SET,
+            json!({"instrumentId": id, "governance": {"kind": "administrators"}}),
+        ),
+    )
+    .await;
+    assert!(!out.status.is_success(), "{}", body(&out));
+    let get = doc(uris::INSTRUMENTS_GET, json!({"instrumentId": id}));
+    let card = ok(&handle_instruments_get(&state, &claims(&owner, Role::Admin), get).await);
+    assert!(card["instrument"].get("governance").is_none(), "{card:#}");
+}

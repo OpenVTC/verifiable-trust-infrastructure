@@ -372,10 +372,13 @@ Design: payments.md §10, *Who governs a community instrument*.
   (context, `approvals`, `paymentApprovals`), `Directory::administrators_of`,
   and `owned` resolving who decides: the owner, the one administrator, or a
   quorum (`ServiceError::NeedsApprovals`). Stops by any one administrator.
-- [ ] **C2 — The wire.** Done: `governance` on `instruments/enrol` and on
+- [x] **C2 — The wire.** `governance` on `instruments/enrol` and on
   `Instrument`; the host's `VtaDirectory::administrators_of` (live admin
-  entries whose act scope covers the context). Open: a task
-  to change `governance` on an instrument that exists.
+  entries whose act scope covers the context); `governance/set/0.1`
+  (decided under the governance before it, as `Widens`; to a community
+  only by one of its administrators; back to one person, the issuer; an
+  unchanged request answered without collecting approvals);
+  `pnm payments cards governance`.
 - [x] **C3 — Collecting approvals.** `approval::{Quorum, ask_administrators}`:
   a change that needs more administrators is answered held
   (`trust-task-next-step`, resubmit) and put once to the context's other

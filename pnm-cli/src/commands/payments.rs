@@ -128,6 +128,19 @@ async fn cards(client: &VtaClient, command: Cards) -> Result<(), Box<dyn std::er
             approval,
         } => pay::cmd_cards_limits(client, &card, &limits, approval.as_deref()).await,
         Cards::Move { card, scope } => pay::cmd_cards_move(client, &card, &scope).await,
+        Cards::Governance {
+            card,
+            community,
+            mine: _,
+            approvals,
+            payment_approvals,
+        } => {
+            let governance = community.then_some(pay::Governance {
+                approvals,
+                payment_approvals,
+            });
+            pay::cmd_cards_governance(client, &card, governance).await
+        }
         Cards::Usage { card, currency } => pay::cmd_cards_usage(client, &card, &currency).await,
         Cards::Freeze {
             card,

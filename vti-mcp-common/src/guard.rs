@@ -485,6 +485,8 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     // A copy of every payment, history and receipt leaves the VTA.
     ("payments/transactions/export", Risk::Sensitive),
     ("payments/scope/set", Risk::Mutating),
+    // Changes who decides for an instrument: as consequential as its scope.
+    ("payments/governance/set", Risk::Mutating),
     // Stops an instrument: it can only reduce what may be spent.
     ("payments/freeze", Risk::Mutating),
     ("payments/unfreeze", Risk::Mutating),

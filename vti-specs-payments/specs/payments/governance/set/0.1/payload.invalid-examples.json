@@ -1,0 +1,27 @@
+[
+  {
+    "note": "Missing `governance`.",
+    "payload": {
+      "instrumentId": "ins_1"
+    }
+  },
+  {
+    "note": "An unknown kind of governance.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "governance": {
+        "kind": "everyone"
+      }
+    }
+  },
+  {
+    "note": "A single owner named in the payload: the owner is the issuer.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "governance": {
+        "kind": "owner",
+        "owner": "did:web:someone.example"
+      }
+    }
+  }
+]
