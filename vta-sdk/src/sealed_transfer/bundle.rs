@@ -76,6 +76,17 @@ pub enum SealedPayloadV1 {
     /// this until someone deliberately provisions from a template asking for
     /// keys that opener cannot install.
     TemplateBootstrapV2(Box<super::template_bootstrap::TemplateBootstrapPayloadV2>),
+    /// An integration minted from a key-role template (`schemaVersion` 3) at
+    /// key assurance level 2: its keys by role, and only its `operational`
+    /// and `messaging` keys (VTI-VTA-033) — its `attestation` and `update`
+    /// keys stay in the VTA (VTI-KEY-110 – 113).
+    ///
+    /// Additive variant — no existing variant changes. **A producer emits it
+    /// only for a key-role template**; every other template keeps producing
+    /// [`Self::TemplateBootstrap`] or [`Self::TemplateBootstrapV2`]
+    /// byte-identically, and an opener that predates it is refused it by name.
+    /// See [`super::template_bootstrap::TemplateBootstrapKeyRolesPayload`].
+    TemplateBootstrapKeyRoles(Box<super::template_bootstrap::TemplateBootstrapKeyRolesPayload>),
     /// Admin-DID rotation only — no integration DID. Carries the
     /// VTA-issued admin authorization VC + freshly-minted admin DID
     /// key material + VTA trust anchor. Produced by the

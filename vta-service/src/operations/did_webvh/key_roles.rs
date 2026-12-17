@@ -1779,3 +1779,246 @@ pub async fn create_own_identity(
         preview_id,
     })
 }
+
+// ---------------------------------------------------------------------------
+// An integration's level-2 identity, minted by provision-integration from a
+// key-role template (services at level 2, slice 2; VTI-KEY-180, VTI-VTA-033).
+// ---------------------------------------------------------------------------
+
+/// Where and from what [`create_provisioned_identity`] mints an integration's
+/// key-role `did:webvh`: what a provisioning request's template variables
+/// said, as the `vta/dids/create` request a network caller would have sent.
+#[derive(Debug, Clone)]
+pub(crate) struct ProvisionedKeyRoleRequest {
+    /// The context the integration lives in.
+    pub context_id: String,
+    /// The key-role template (`schemaVersion` 3), looked up context first,
+    /// then global, then built-in.
+    pub template: String,
+    /// The caller's template variables, transport metadata (`WEBVH_*`,
+    /// `DID_METHOD`) already taken out; checked against the template's
+    /// declaration and rendered by the same code a creation renders with.
+    pub template_vars: serde_json::Map<String, Value>,
+    /// A registered hosting service publishes the log (`WEBVH_SERVER`).
+    pub server_id: Option<String>,
+    /// The holder publishes the log at this URL itself (serverless).
+    pub url: Option<String>,
+    /// The hosting service's tenant domain (`WEBVH_DOMAIN`).
+    pub domain: Option<String>,
+    /// The hosting service's path label (`WEBVH_PATH`).
+    pub path: Option<String>,
+}
+
+/// What [`create_provisioned_identity`] minted.
+#[derive(Debug, Clone)]
+pub(crate) struct ProvisionedKeyRoleIdentity {
+    /// The integration's `did:webvh` DID.
+    pub did: String,
+    /// Its published document (`keyRoles`, `keyAssurance`, the role keys'
+    /// verification methods).
+    pub document: Value,
+    /// Its first log entry, the integration's `did.jsonl`.
+    pub log_entry: String,
+    /// Its level, as its document declares it.
+    pub level: KeyAssuranceLevel,
+    /// The keys a provisioning bundle may carry (VTI-VTA-033), each as its
+    /// role and its record id (`<did>#<fragment>`): the `operational` and
+    /// `messaging` keys in force. Never an `attestation` or `update` key.
+    pub deliverable: Vec<(IdentityKeyRole, String)>,
+}
+
+/// Mint an integration's `did:webvh` at key assurance level 2 from a key-role
+/// template, for provision-integration (`provision/integration/*`): the same
+/// creation `vta/dids/create/1.4` performs — the same context, `KeyMint`,
+/// eligibility (`vta_key_roles::require_eligible`), `methodParameters`,
+/// level, template, level-floor and layout checks, the layout minted fresh
+/// through key custody, the document rendered from the layout and the role
+/// registry with `keyAssurance`, the first entry signed by the new `update`
+/// key committing its successor, published first and only then committed
+/// (R2.1) — in one call.
+///
+/// **No step-up beyond the provisioning itself (decision D5, 2026-12-16).**
+/// VTI-KEY-180 makes a step-up bound to a preview a SHOULD, not a MUST, before
+/// creating a level-2 identity. Provisioning already rests on an out-of-band
+/// decision by the operator: the caller is an administrator of the context
+/// (and a holder's ephemeral `did:key` acts only because one granted it, out
+/// of band, for this provisioning), and the bundle reaches the holder only
+/// against a digest carried out of band too (VTI-VTA-031). That grant counts
+/// as the step-up; a second, in-band one would be approved by the same
+/// operator for the same act. The plan is still computed, held and applied
+/// exactly as a creation's, so the identity published is the one previewed
+/// and nothing else; only the hold for the plan-bound step-up is skipped. The
+/// [`ProvisioningGrant`] parameter keeps that skip to provisioning: only
+/// `operations::provision_integration` can make one.
+///
+/// A level-3 template is refused (no level-3 key is mintable here), as a
+/// creation refuses it. The `did:scid` presentation is refused for now, as a
+/// network creation refuses `presentAs: scid`.
+///
+/// [`ProvisioningGrant`]: crate::operations::provision_integration::ProvisioningGrant
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
+pub(crate) async fn create_provisioned_identity(
+    deps: &CreateDidWebvhDeps<'_>,
+    plans_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    _grant: &crate::operations::provision_integration::ProvisioningGrant,
+    req: ProvisionedKeyRoleRequest,
+) -> Result<ProvisionedKeyRoleIdentity, KeyRoleCreateError> {
+    // The level the template states, else 2 (the only level a key-role
+    // identity is created at here; a 3 is refused by `requested_level`).
+    let template_record = match super::resolve_template_for_render(
+        deps.did_templates_ks,
+        &req.template,
+        Some(&req.context_id),
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(AppError::NotFound(m)) => return Err(refused(TEMPLATE_NOT_FOUND, m)),
+        Err(e) => return Err(e.into()),
+    };
+    let asked_level = template_record
+        .template
+        .defaults
+        .get("keyAssurance")
+        .and_then(|k| k.get("level"))
+        .and_then(Value::as_u64)
+        .unwrap_or(u64::from(KeyAssuranceLevel::RoleSeparated.number()));
+
+    let mut method_parameters = serde_json::Map::new();
+    for (k, v) in [
+        ("serverId", &req.server_id),
+        ("url", &req.url),
+        ("domain", &req.domain),
+        ("path", &req.path),
+    ] {
+        if let Some(v) = v {
+            method_parameters.insert(k.into(), json!(v));
+        }
+    }
+    // As a level-1 provisioning asks; a template saying `portable: false`
+    // still binds.
+    method_parameters.insert("portable".into(), json!(true));
+
+    let type_uri = vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_4;
+    let mut raw = json!({
+        "contextId": req.context_id,
+        "method": "webvh",
+        "template": req.template,
+        "templateContext": req.context_id,
+        "assuranceLevel": asked_level,
+        "methodParameters": Value::Object(method_parameters),
+    });
+    if !req.template_vars.is_empty() {
+        raw["templateVars"] = Value::Object(req.template_vars.clone());
+    }
+    let payload: spec::Payload = serde_json::from_value(raw.clone())
+        .map_err(|e| AppError::Validation(format!("the integration's creation: {e}")))?;
+    let request = Request {
+        raw: raw.clone(),
+        payload,
+        type_uri: type_uri.to_string(),
+        // The template's layout decides the keys, as for the VTA's own
+        // identity: an ML-KEM-1024 `messaging` key is minted when the
+        // template lists one.
+        posture: CryptoPosture::Classical,
+    };
+
+    // The checks of `create_key_role_identity`, in its order.
+    let context_id = request.payload.context_id.as_str();
+    let ctx = crate::contexts::get_context(deps.contexts_ks, context_id).await?;
+    let Some(ctx) = ctx.filter(|_| auth.has_context_access(context_id)) else {
+        return Err(refused(
+            NOT_FOUND,
+            format!("context `{context_id}` does not exist or the caller cannot reach it"),
+        ));
+    };
+    ensure_may_mint(deps.acl_ks, auth).await?;
+    let level = requested_level(&request)?;
+    let profile = vta_key_roles::require_eligible(request.payload.method.as_str())?;
+    let params = request
+        .payload
+        .method_parameters
+        .as_ref()
+        .map(|m| Value::Object(m.clone()));
+    profile.validate_create_parameters(params.as_ref())?;
+    let params = WebvhCreateParameters::read(params.as_ref())?;
+    let template = resolve_key_role_template(deps, &request).await?;
+    check_level_floor(&template.template, level)?;
+    let requests = layout_requests(&template.template)?;
+    refuse_unlisted_key_types(type_uri, &requests)?;
+
+    let now = Utc::now().timestamp();
+    let response = preview(
+        deps, plans_ks, auth, &request, &ctx, level, &template, &requests, &params, now, false,
+    )
+    .await?;
+    let preview_id = response["preview"]["previewId"]
+        .as_str()
+        .ok_or_else(|| AppError::Internal("the creation preview names no plan".into()))?
+        .to_string();
+
+    // D5: claimed without the plan-bound step-up (see above).
+    let plans = PlanStore::new(plans_ks);
+    let digest = digest(&request)?;
+    let claimed = plans
+        .claim(
+            &preview_id,
+            &ApplyRequest {
+                type_uri,
+                caller: &auth.did,
+                request_digest: &digest,
+                current_version_id: None,
+            },
+            now,
+        )
+        .await
+        .map_err(|e| match e {
+            ClaimError::Refused(r) => apply_refusal(r),
+            ClaimError::Store(e) => e.into(),
+        })?;
+    let prepared: Prepared = match claimed.plan().prepared.clone().map(serde_json::from_value) {
+        Some(Ok(p)) => p,
+        _ => {
+            plans.release(claimed).await?;
+            return Err(AppError::Internal("the creation plan holds no entry".into()).into());
+        }
+    };
+    let plan = claimed.plan().clone();
+
+    // R2.1: the remote effect first. A failed publish leaves nothing
+    // committed; the plan goes back and lapses, its pending keys with it.
+    if let Err(e) = publish(deps, &prepared).await {
+        plans.release(claimed).await?;
+        return Err(e.into());
+    }
+    commit(deps, plans_ks, auth, claimed, &prepared, level).await?;
+
+    let mut deliverable = Vec::new();
+    for key in plan
+        .pending_keys
+        .iter()
+        .filter(|k| k.slot == KeySlot::Current)
+    {
+        let role: IdentityKeyRole =
+            convert(&key.role).map_err(|e| AppError::Internal(e.to_string()))?;
+        // VTI-VTA-033: only these two. The attestation keys stay with the VTA
+        // (VTI-KEY-110, VTI-KEY-111), and so does the update key (VTI-KEY-113).
+        if matches!(
+            role,
+            IdentityKeyRole::Operational | IdentityKeyRole::Messaging
+        ) {
+            let fragment = key
+                .fragment()
+                .map_err(|e| AppError::Internal(format!("a role key's fragment: {e}")))?;
+            deliverable.push((role, format!("{}#{fragment}", prepared.did)));
+        }
+    }
+    Ok(ProvisionedKeyRoleIdentity {
+        did: prepared.did.clone(),
+        document: prepared.response["preview"]["document"].clone(),
+        log_entry: prepared.log_entry.clone(),
+        level,
+        deliverable,
+    })
+}

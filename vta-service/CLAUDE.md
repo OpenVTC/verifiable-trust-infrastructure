@@ -623,6 +623,19 @@ When adding a flow, add it here and a line to the root index.
   VTA's own identity (a super-admin, in practice); refused before minting,
   with `pnm acl update <did> --capabilities-all` in the error. Level 1 is
   unchanged.
+- **Key-role templates mint a level-2 integration** (services at level 2,
+  slice 2): a `schemaVersion` 3 template goes through
+  `did_webvh::key_roles::create_provisioned_identity` — the creation's own
+  checks, preview, publish and commit — and seals
+  `SealedPayloadV1::TemplateBootstrapKeyRoles` with the integration's
+  `operational` and `messaging` keys only (VTI-VTA-033); its `attestation` and
+  `update` keys are never read, let alone sealed. The plan is claimed without a
+  step-up because the operator's out-of-band context grant counts as one
+  (decision D5, VTI-KEY-180 SHOULD); that path is reachable only with a
+  `ProvisioningGrant`, whose field is private to `provision_integration` —
+  never add a constructor elsewhere. Authority stays a context admin.
+  `DID_METHOD=webs|scid` and `SCID_ALSO_KNOWN_AS=true` are refused before the
+  mint. Level-1 templates take their old paths unchanged.
 - **Agents sign nothing as the person**: a template of kind `ai-agent` (`ai-agent`,
   `ai-agent-peer`) gets its administrator entry written with the admin role less
   every `PERSONA_SIGNING_CAPABILITIES` member (`AdminGrant::WithoutPersonaSigning`,

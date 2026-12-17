@@ -385,6 +385,273 @@ impl SlotKeyPair {
     }
 }
 
+/// The `operational` role (VTI-KEY-081): the node's own operational material,
+/// bound under `authentication`. A provisioning bundle may carry it
+/// (VTI-VTA-033).
+pub const ROLE_OPERATIONAL: &str = "operational";
+/// The `messaging` role: key agreement for encrypted transports, bound under
+/// `keyAgreement`. A provisioning bundle may carry it (VTI-VTA-033).
+pub const ROLE_MESSAGING: &str = "messaging";
+
+/// The only roles a provisioning bundle carries (VTI-VTA-033): never
+/// `attestation` (VTI-KEY-110, VTI-KEY-111) or `update` (VTI-KEY-113), which
+/// stay in the VTA.
+pub const DELIVERABLE_ROLES: &[&str] = &[ROLE_OPERATIONAL, ROLE_MESSAGING];
+
+/// Top-level payload for `SealedPayloadV1::TemplateBootstrapKeyRoles`: an
+/// integration minted from a key-role template (`schemaVersion` 3), at key
+/// assurance level 2.
+///
+/// # Why a new variant
+///
+/// A key-role identity's keys are not a signing key and a key-agreement key:
+/// they are keys **by role**, and the roles decide where each may live. The
+/// [`DidKeyMaterialV2`] pair says "the primary signing key — the key the DID's
+/// log is signed with", which a key-role identity's `operational` key is not
+/// (its log is signed by an `update` key the VTA keeps, VTI-KEY-113), and it
+/// has no place for a second key-agreement key (an ML-KEM-1024 `messaging`
+/// key, VTI-KEY-223). Reusing it would have to misname one key or drop the
+/// other. Both existing payloads deny unknown fields, so the workspace rule
+/// applies: an additive variant, which an opener that predates it refuses by
+/// name (`unknown variant `template_bootstrap_key_roles``).
+///
+/// # What it carries
+///
+/// The integration's `operational` and `messaging` keys and nothing else
+/// (VTI-VTA-033): its `attestation` keys stay in the VTA, which signs every
+/// attestation artefact for the node on request (VTI-KEY-110, VTI-KEY-111,
+/// VTI-KEY-115), and so does its `update` key and its committed successor
+/// (VTI-KEY-113, VTI-KEY-116). An opener refuses a payload carrying any other
+/// role ([`RoleKeyMaterial::check_deliverable`]).
+///
+/// A producer emits this only for a key-role template; every other template
+/// keeps sealing [`TemplateBootstrapPayload`] or [`TemplateBootstrapPayloadV2`]
+/// byte-identically.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateBootstrapKeyRolesPayload {
+    /// VTA-issued `VtaAuthorizationCredential`, as in the other variants.
+    pub authorization: serde_json::Value,
+    /// The integration DID's role keys.
+    pub integration: RoleKeyMaterial,
+    /// Key material for any other DID minted in the same provisioning — a
+    /// rolled-over admin DID, which keeps the historical pair. Empty, and
+    /// absent on the wire, when there is none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, DidKeyMaterialV2>,
+    /// Non-credential first-boot configuration, unchanged from the other
+    /// variants: the integration's document carries its `keyRoles` and
+    /// `keyAssurance`, and `outputs` its `did.jsonl`.
+    pub config: TemplateBootstrapConfig,
+}
+
+/// The role keys of one key-role DID that a bundle hands its holder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleKeyMaterial {
+    /// The DID these keys are for.
+    pub did: String,
+    /// The DID's key assurance level, as its document declares it
+    /// (`keyAssurance.level`).
+    pub assurance_level: u8,
+    /// The keys, each tagged with its role. At least one Ed25519
+    /// `operational` key and one X25519 `messaging` key.
+    pub keys: Vec<RoleKeyPair>,
+}
+
+/// A keypair together with the role it serves and the algorithm it is.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleKeyPair {
+    /// The role (`operational`, `messaging`).
+    pub role: String,
+    /// The algorithm, as the `keyType` vocabulary spells it (`ed25519`,
+    /// `x25519`, `mlkem1024`, …): carried from the VTA's record, never
+    /// inferred.
+    pub key_type: crate::keys::KeyType,
+    /// DID URL with fragment: the `verificationMethod` id the published
+    /// document gives this key.
+    pub key_id: String,
+    /// Multibase-encoded public key.
+    pub public_key_multibase: String,
+    /// Multibase-encoded private key, zeroized on drop and never printed.
+    pub private_key_multibase: SealedPrivateKey,
+}
+
+/// A private key as a sealed bundle carries it (multibase text).
+///
+/// Every copy is zeroized when dropped, `Debug` prints `<redacted>`, and it
+/// serializes only through the impls below, written by hand: the one place
+/// it is written is the sealed payload, inside HPKE. It is the type the
+/// secret census (`vta-sdk/tests/secret_debug_census.rs`) asks a new carrier
+/// to use instead of deriving `Clone` / `Serialize` over a `String`.
+pub struct SealedPrivateKey(Zeroizing<String>);
+
+impl SealedPrivateKey {
+    /// Take ownership of a private key's multibase text.
+    pub fn new(private_key_multibase: String) -> Self {
+        Self(Zeroizing::new(private_key_multibase))
+    }
+
+    /// The multibase text, borrowed, at the moment it is used.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Written by hand: the copy is a [`Zeroizing`] buffer, cleared on drop.
+impl Clone for SealedPrivateKey {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+/// Written by hand so the key never reaches a log.
+impl std::fmt::Debug for SealedPrivateKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// Written by hand, not derived: serialized only into a sealed payload.
+impl Serialize for SealedPrivateKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for SealedPrivateKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer).map(Self::new)
+    }
+}
+
+/// Written by hand so the private key never reaches a log.
+impl std::fmt::Debug for RoleKeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoleKeyPair")
+            .field("role", &self.role)
+            .field("key_type", &self.key_type)
+            .field("key_id", &self.key_id)
+            .field("public_key_multibase", &self.public_key_multibase)
+            .field("private_key_multibase", &"<redacted>")
+            .finish()
+    }
+}
+
+impl RoleKeyPair {
+    /// Take the private key out into a [`Zeroizing`] buffer, at the moment it
+    /// is used.
+    pub fn private_zeroizing(&self) -> Zeroizing<String> {
+        Zeroizing::new(self.private_key_multibase.expose().to_string())
+    }
+
+    fn as_slot(&self) -> SlotKeyPair {
+        SlotKeyPair {
+            slot: self.role.clone(),
+            key_type: self.key_type.clone(),
+            key_id: self.key_id.clone(),
+            public_key_multibase: self.public_key_multibase.clone(),
+            private_key_multibase: self.private_key_multibase.expose().to_string(),
+        }
+    }
+}
+
+impl RoleKeyMaterial {
+    /// The keys of `role`, in the order the VTA listed them.
+    pub fn keys_of<'a>(&'a self, role: &'a str) -> impl Iterator<Item = &'a RoleKeyPair> + 'a {
+        self.keys.iter().filter(move |k| k.role == role)
+    }
+
+    fn first(&self, role: &str, key_type: crate::keys::KeyType) -> Option<&RoleKeyPair> {
+        self.keys
+            .iter()
+            .find(|k| k.role == role && k.key_type == key_type)
+    }
+
+    /// Refuse material a provisioning bundle must never carry (VTI-VTA-033):
+    /// a key of any role but `operational` and `messaging` — an `attestation`
+    /// or `update` key leaving the VTA is the failure VTI-KEY-110 – 115 exist
+    /// to prevent, so the holder does not install it even if a producer sent
+    /// it — or material without the Ed25519 `operational` key it authenticates
+    /// with and the X25519 `messaging` key it decrypts with.
+    pub fn check_deliverable(&self) -> Result<(), String> {
+        if let Some(k) = self
+            .keys
+            .iter()
+            .find(|k| !DELIVERABLE_ROLES.contains(&k.role.as_str()))
+        {
+            return Err(format!(
+                "the bundle carries a `{}` key ({}) for {}; a provisioning bundle carries only \
+                 `operational` and `messaging` keys (VTI-VTA-033), and refusing it is safer \
+                 than installing it",
+                k.role, k.key_id, self.did
+            ));
+        }
+        if self
+            .first(ROLE_OPERATIONAL, crate::keys::KeyType::Ed25519)
+            .is_none()
+        {
+            return Err(format!(
+                "the bundle carries no Ed25519 `operational` key for {}",
+                self.did
+            ));
+        }
+        if self
+            .first(ROLE_MESSAGING, crate::keys::KeyType::X25519)
+            .is_none()
+        {
+            return Err(format!(
+                "the bundle carries no X25519 `messaging` key for {}",
+                self.did
+            ));
+        }
+        Ok(())
+    }
+
+    /// The material as the pair-shaped [`DidKeyMaterialV2`] a consumer that
+    /// predates key roles reads: `signing_key` is the Ed25519 `operational`
+    /// key (slot `operational`), `ka_key` the X25519 `messaging` key (slot
+    /// `messaging`), and nothing else — no other key of either role has a
+    /// place there (`additional_signing_keys` holds attestation-proof keys to
+    /// such a consumer, which this DID's holder has none of). **Lossy**: the
+    /// full set stays in `self`. `None` when [`Self::check_deliverable`]
+    /// would refuse.
+    pub fn as_pair(&self) -> Option<DidKeyMaterialV2> {
+        let operational = self.first(ROLE_OPERATIONAL, crate::keys::KeyType::Ed25519)?;
+        let messaging = self.first(ROLE_MESSAGING, crate::keys::KeyType::X25519)?;
+        Some(DidKeyMaterialV2 {
+            did: self.did.clone(),
+            signing_key: operational.as_slot(),
+            ka_key: messaging.as_slot(),
+            additional_signing_keys: Vec::new(),
+        })
+    }
+
+    /// The integration's working [`DidSecretsBundle`](crate::did_secrets::DidSecretsBundle):
+    /// every key here under the ids `document` gives them, led by the key it
+    /// lists for authentication (the `operational` key, VTI-KEY-150).
+    pub fn secrets_bundle(
+        &self,
+        document: &serde_json::Value,
+    ) -> crate::did_secrets::DidSecretsBundle {
+        let mut bundle = crate::did_secrets::DidSecretsBundle {
+            did: self.did.clone(),
+            secrets: self
+                .keys
+                .iter()
+                .map(|k| crate::did_secrets::SecretEntry {
+                    key_id: k.key_id.clone(),
+                    key_type: k.key_type.clone(),
+                    private_key_multibase: k.private_key_multibase.expose().to_string(),
+                })
+                .collect(),
+        };
+        bundle.lead_with_trust_task_signing_key(document);
+        bundle
+    }
+}
+
 /// First-boot configuration carried alongside the authorization VC.
 /// Non-credential data: template metadata, rendered DID document,
 /// template-declared side outputs, connect URL, VTA trust material.
@@ -1052,5 +1319,96 @@ mod v2_tests {
             !json.contains("template_bootstrap_v2"),
             "a V1 payload must not acquire the V2 tag: {json}"
         );
+    }
+
+    fn role_key(role: &str, key_type: crate::keys::KeyType, fragment: &str) -> RoleKeyPair {
+        RoleKeyPair {
+            role: role.into(),
+            key_type,
+            key_id: format!("did:webvh:scid:vtc.example#{fragment}"),
+            public_key_multibase: format!("z-pub-{fragment}"),
+            private_key_multibase: SealedPrivateKey::new(format!("z-priv-{fragment}")),
+        }
+    }
+
+    fn role_material() -> RoleKeyMaterial {
+        RoleKeyMaterial {
+            did: "did:webvh:scid:vtc.example".into(),
+            assurance_level: 2,
+            keys: vec![
+                role_key("operational", crate::keys::KeyType::Ed25519, "op"),
+                role_key("messaging", crate::keys::KeyType::X25519, "msg"),
+                role_key("messaging", crate::keys::KeyType::MlKem1024, "msg-pq"),
+            ],
+        }
+    }
+
+    /// VTI-VTA-033, VTI-KEY-110, VTI-KEY-113: the holder refuses a bundle
+    /// carrying an attestation or update key rather than install it.
+    #[test]
+    fn vti_vta_033_a_bundle_with_an_attestation_or_update_key_is_refused() {
+        role_material().check_deliverable().expect("deliverable");
+        for role in ["attestation", "update"] {
+            let mut m = role_material();
+            m.keys
+                .push(role_key(role, crate::keys::KeyType::Ed25519, role));
+            let err = m.check_deliverable().unwrap_err();
+            assert!(err.contains(role) && err.contains("VTI-VTA-033"), "{err}");
+        }
+        let mut m = role_material();
+        m.keys.retain(|k| k.role != "operational");
+        assert!(m.check_deliverable().is_err(), "no operational key");
+        assert!(m.as_pair().is_none());
+    }
+
+    /// The pair a pre-key-role consumer reads: operational + X25519
+    /// messaging, nothing else; the full set stays on the material.
+    #[test]
+    fn the_lifted_pair_is_operational_and_messaging_only() {
+        let pair = role_material().as_pair().unwrap();
+        assert_eq!(pair.signing_key.slot, "operational");
+        assert!(pair.signing_key.key_id.ends_with("#op"));
+        assert_eq!(pair.ka_key.slot, "messaging");
+        assert!(pair.ka_key.key_id.ends_with("#msg"));
+        assert!(pair.additional_signing_keys.is_empty());
+    }
+
+    /// The new variant round-trips under its own tag, leaves `secrets` off
+    /// the wire when empty, and never prints a private key in `Debug`.
+    #[test]
+    fn the_key_roles_variant_round_trips_under_its_own_tag() {
+        let payload = SealedPayloadV1::TemplateBootstrapKeyRoles(Box::new(
+            TemplateBootstrapKeyRolesPayload {
+                authorization: json!({}),
+                integration: role_material(),
+                secrets: BTreeMap::new(),
+                config: config(),
+            },
+        ));
+        let json = serde_json::to_string(&payload).unwrap();
+        assert!(json.contains("\"template_bootstrap_key_roles\""), "{json}");
+        assert!(!json.contains("\"secrets\""), "{json}");
+        let SealedPayloadV1::TemplateBootstrapKeyRoles(back) =
+            serde_json::from_str::<SealedPayloadV1>(&json).unwrap()
+        else {
+            panic!("variant");
+        };
+        assert_eq!(back.integration.keys.len(), 3);
+        assert_eq!(back.integration.assurance_level, 2);
+        assert!(!format!("{payload:?}").contains("z-priv-"));
+    }
+
+    /// An opener that predates the variant is refused it by name, never
+    /// handed a payload it would half-install: its V1 shape does not parse
+    /// as the new tag's body.
+    #[test]
+    fn a_v1_payload_body_is_not_a_key_roles_body() {
+        let v1 = serde_json::to_value(TemplateBootstrapPayload {
+            authorization: json!({}),
+            secrets: BTreeMap::new(),
+            config: config(),
+        })
+        .unwrap();
+        assert!(serde_json::from_value::<TemplateBootstrapKeyRolesPayload>(v1).is_err());
     }
 }

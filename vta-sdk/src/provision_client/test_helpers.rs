@@ -177,6 +177,7 @@ pub fn sample_provision_result_v2(rolled_over: bool, pq: bool) -> ProvisionResul
             secrets,
             config: v1.payload.config,
         },
+        role_keys: None,
     }
 }
 

@@ -272,6 +272,47 @@ new update key is constrained to the committed `nextKeyHashes`), and the use
 gates on bound keys above, built separately; this step must not merge before
 them. (The raise was built in step 8c-iii, below.)
 
+**Services at level 2, slice 2, as built (provision-integration mints
+key-role templates).** `provision/integration` accepts a `schemaVersion` 3
+template and creates a level-2 `did:webvh` integration through the creation
+above — `did_webvh::key_roles::create_provisioned_identity`: the same checks
+`create_key_role_identity` makes (context access, `KeyMint`, eligibility,
+`methodParameters`, the level floor and the layout), the same `preview` (keys
+minted pending, the first entry signed by the new `update` key, its successor
+committed), then claim, publish (hosting service, else serverless at `URL`)
+and commit. No wire member changes; `DID_METHOD=webs`, `DID_METHOD=scid` and
+`SCID_ALSO_KNOWN_AS=true` are refused before anything is minted.
+
+- **The step-up (decision D5).** VTI-KEY-180 says a step-up SHOULD precede a
+  level-2 creation. A provisioning already rests on the operator's
+  out-of-band context grant to the holder, and that grant counts as the
+  step-up: the plan is claimed without one. Only provision-integration can
+  claim this way — `create_provisioned_identity` takes a
+  `provision_integration::ProvisioningGrant`, whose field is private to that
+  module.
+- **Authority.** Unchanged: an admin of the target context (a super-admin
+  included). The specification makes no level-2 creation super-admin only;
+  the separate rule that a VTA whose own identity is at level 2 signs the
+  authorization credential through `vta/dids/attest` (`sign-attestation`)
+  still applies, and is about the VTA's level, not the integration's.
+- **The bundle.** `SealedPayloadV1::TemplateBootstrapKeyRoles`, additive: the
+  integration's keys by role (`RoleKeyMaterial`) — the `operational` and
+  `messaging` keys only, ML-KEM-1024 included when the template has it, each
+  read back through `get_key_secret` on the sealed channel — plus the
+  document (`keyRoles`, `keyAssurance`) and the `did.jsonl`. Never the
+  `attestation` or `update` key or the committed successor (VTI-VTA-033,
+  VTI-KEY-110, VTI-KEY-111, VTI-KEY-113, VTI-KEY-115): those are
+  never-exportable and stay in the VTA, which keeps the DID's history.
+  Producer and opener both run `RoleKeyMaterial::check_deliverable`. The
+  bundle seals at the version the request names (v1, v2 or v3).
+- **Consumers.** `vta_sdk::provision_client::response_to_result_v2` accepts
+  the variant: `ProvisionResultV2::role_keys` carries the full set, and the
+  pair an older consumer reads is lifted from it (operational as the signing
+  key, X25519 messaging as the key-agreement key). The VTC's setup consumes
+  such a bundle, but its default template is unchanged: a level-2 VTC has no
+  attestation key to sign credentials with until slice 3, and its local
+  derivation root would be its operational key (VTI-KEY-114).
+
 **Step 8, split.** Its tasks are not one change. `keys/list` reads; `update`,
 `keys/add` and `upgrade` each append a key-role log entry — under did:webvh
 every entry reveals the committed update key, signs with it (through
