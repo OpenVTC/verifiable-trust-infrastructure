@@ -38,15 +38,27 @@ not, or no longer, on the allow list at every step; a short provider session, so
 without a second wallet approval (§3.7; one setting turns it off); key handling; the threat model; the dependency rule.
 
 **Not in scope.** Dynamic client registration; the implicit and hybrid flows; `request` and `request_uri` objects;
-logout (RP-Initiated and Back-Channel Logout); token revocation and introspection (RFC 7009, RFC 7662); SAML;
-provisioning; API tokens; any change to the VTA or to a specification; any change to a shared crate beyond step 0's
+RP-Initiated Logout; Back-Channel Logout in the core (it follows as plan step 5, below); token revocation and introspection (RFC 7009, RFC 7662); SAML;
+provisioning; API tokens; in the core, any change to the VTA or to a specification, and any change to a shared crate beyond step 0's
 (§3.8). None of these is required of an OP with a static client set (§3.13).
 
 **What it does not claim.** The provider is a full identity provider for the apps behind it: whoever controls it can
-sign in as any of their users (§3.11). It does not end a session an app has already made; short app sessions do.
+sign in as any of their users (§3.11). The core does not end a session an app has already made; short app sessions do.
 
-**Possible follow-ups, each separate and optional.** Community membership and roles from a VTC; ending app sessions when
-membership ends; provisioning, non-OIDC apps and API access. Each would be its own proposal and plugs in, where it needs
+**The wallet shows the person the provider, not the app behind it.** It shows the name it holds for the provider and the
+provider's origin (VTI-LNK-104), and no `auth/oob` member carries the app, so naming the app in the wallet needs the
+specification changes §3.14 proposes. Until then, where one provider serves several apps, the wallet approval does not
+say which. The provider's confirmation page does (§3.2 rule 6), and the person can refuse there, before the app receives
+anything.
+
+**A later step: back-channel logout (plan step 5).** After the core, the provider tells an app to end its session with a
+signed logout token (OpenID Connect Back-Channel Logout 1.0) when it removes a person from the allow list or ends their
+provider session early. It helps only an app that can receive a logout token and is reachable from the provider. It does
+nothing for other apps, for API tokens or data an app already holds, or for a change the provider does not learn of, such
+as one made in the wallet or the VTA. Short app sessions are still needed.
+
+**Possible follow-ups, each separate and optional.** Community membership and roles from a VTC; a relay that ends
+sessions in apps that cannot receive a logout token; provisioning, non-OIDC apps and API access. Each would be its own proposal and plugs in, where it needs
 to, through the one interface in §3.4. None is needed for the core to build, run or be tested.
 
 ## 2. How it works today (read at `origin/main` `2ea752cb3`, 2026-12-17)
@@ -140,9 +152,9 @@ sequenceDiagram
     B->>P: GET /authorize
     P-->>B: sign-in page, sets the authorization cookie
     B->>P: auth/oob request (page origin = provider origin)
-    P-->>B: request id, number; QR as SVG from /signin/qr/<id>
-    W->>P: claim; prove carrying identify (gate Known, Proved); respond carrying grant (gate Decided)
-    P-->>B: redeem answers (long poll); complete checks the cookie, sets the session cookie
+    P-->>B: request id, number, QR as SVG from /signin/qr/<id>
+    W->>P: claim, prove carrying identify (gate Known, Proved), respond carrying grant (gate Decided)
+    P-->>B: redeem answers (long poll), complete checks the cookie, sets the session cookie
     B->>P: GET /authorize/resume (cookie)
     P-->>B: confirmation: the signed-in DID and the app, continue or "not me"
     B->>P: POST /authorize/resume (continue)
@@ -384,7 +396,8 @@ The subject secret is backed up; losing it re-identifies every person as new.
   authority." VTI-SES-022: "A node MUST NOT rely on authority captured at authentication when performing an operation
   later in the session, where this specification requires the authority to be current", which is why a refresh asks
   admission again rather than trusting the sign-in. The provider holds itself to both for its own sessions and tokens.
-- What this does not reach: a session the app made from an earlier ID token.
+- What this does not reach: a session the app made from an earlier ID token. Plan step 5 ends it for apps that accept a
+  logout token (§1).
 
 ### 3.8 Keys and secrets
 
@@ -462,7 +475,7 @@ domain is refused (VTI-LNK-060, VTI-LNK-084), as the VTC's `sign_in_link_host` i
 | Person approves a code shown by an attacker's page | number match and the portal origin in the wallet (VTI-LNK-104, -105); the authorization cookie binds the code to the browser that started it; `state`, PKCE |
 | Code interception, open redirect | exact redirect URIs; one-use 60 s codes; client authentication; `iss` in the response |
 | Email-based account takeover in the app | no `email_verified`; synthetic address only on request; linking by `sub` only |
-| A DID removed from the allow list keeps access | `decide` at every step (§3.7); short app sessions |
+| A DID removed from the allow list keeps access | `decide` at every step (§3.7); short app sessions; from plan step 5, a logout token to apps that accept one |
 | Someone else at a shared browser uses the provider session | at most an hour and never past the grant; "Not me" ends it; `session_max_secs = 0` turns it off (§3.7) |
 | Silent sign-in to an app the person never chose | `prompt=none` only for clients confirmed in the session, else `consent_required` (§3.2 rule 1) |
 | Session fixation, or a forged confirmation post | a fresh session id at every `complete`, old row deleted; `Origin` required and the form's authorization id must equal the cookie's (§3.2 rules 5, 6) |
@@ -520,7 +533,8 @@ is listed at the end.
 and `oidcc-config-certification-test-plan` as published on 2026-12-17; and, for the wallet side, the VTI
 specification (`spec/07a-links.md`, `spec/06-sessions-auth.md`, `spec/04-identity-keys.md`) and `auth/oob`
 `request` 0.2, `redeem` 0.2 and `grant` 0.3 at the versions `vti-oob-server` serves. RFC 7009, RFC 7662,
-RP-Initiated Logout 1.0 and Back-Channel Logout 1.0 were read only to place them out of scope (§1).
+RP-Initiated Logout 1.0 was read only to place it out of scope (§1); Back-Channel Logout 1.0 to scope plan step 5,
+whose design has not been checked against it requirement by requirement.
 
 | Area | Requirement | Where met |
 |---|---|---|
@@ -554,6 +568,33 @@ implemented, which is allowed for an OP with pre-configured clients.
 and a real app interoperate (task 1e). The full matrix, with every MUST and SHOULD considered, is kept with the
 proposal's working notes, not in the repository.
 
+### 3.14 Naming the app in the wallet: specification changes (proposed)
+
+The wallet's approval is where a person decides, and today it cannot say which app the sign-in is for. These are
+proposals, read against `trustoverip/dtgwg-vti-spec` `b72a2f2` and `trustoverip/dtgwg-trust-tasks-tf` `221112ab`; none
+is opened.
+
+| Where | Today | Change proposed |
+|---|---|---|
+| `auth/oob/prove` (`dtgwg-trust-tasks-tf`, `specs/auth/oob/prove/`; a new version after 0.5) | The signed step 2 names the service, origin, purpose, requester signals, identity and signing scope. Its payload is closed (`additionalProperties: false`), and only `deviceEnrol` names a `client` | An optional `application` member (a name and an origin) on a `login` step 2. The service takes it from its own configuration, never from the browser's or the app's request. A wallet shows it, as what the service says, before the person decides |
+| VTI-LNK-104 (`dtgwg-vti-spec`, `spec/07a-links.md`) | Before the first request a reader shows the contact's recorded name and portal origin | Add, under an identifier the editors assign or in VTI-LNK-104: where a signed reply names an application the person is being signed in to, a reader MUST show it before approval, beside the recorded name and origin and never in place of them |
+
+- **No change needed to `auth/oob/grant`.** The grant's `contextDigest` already covers the whole signed step 2, so the
+  approval is bound to the app that was shown.
+- **VTI-LNK-106 then follows.** It already requires a reader to show "what the exchange's tasks require to be shown"
+  before approval.
+- **Adding the provider on first use needs no change by our reading.** VTI-LNK-101 lets a reader add a service and
+  continue with the same link. If the maintainers read it otherwise (G3), a clarification there is needed too.
+- **What follows the specifications.** The task pin in `vti-specs-core`, the new version served by `vti-oob-server` with
+  a way for a host to name the app (a shared-crate change), the provider filling it in, and the wallet showing it.
+- **What works without them.** Everything in the core: sign-in, admission, pairwise subjects, and the app's name on the
+  provider's confirmation page. A wallet or service at an older version carries no app name, and sign-in is unchanged.
+- **What waits on them.** Only the app's name on the wallet's approval. A second app reached through a live provider
+  session involves no wallet approval at all (§3.7), so the confirmation page remains its consent step.
+- **Fallback.** An operator who needs the wallet to name the app sooner runs one provider per app, each named after its
+  app. It costs a DID, keys and a wallet record per app.
+- **What it does not prove.** The name is the provider's statement. It does not verify the app.
+
 ## 4. Constraints (cited)
 
 - OpenID Connect Discovery 1.0, `id_token_signing_alg_values_supported`: "The algorithm RS256 MUST be included."
@@ -573,7 +614,8 @@ proposal's working notes, not in the repository.
   VTI-LNK link credentials (`spec/07a-links.md`: "`EdDSA` … or `ES256`"), is about credentials, not ID tokens. No
   divergence entry and no specification change is needed.
 
-**Where each change is specified.** Nothing here changes a specification or a pinned task. The provider consumes
+**Where each change is specified.** The core (plan steps 0 to 4) changes no specification and no pinned task; naming
+the app in the wallet would change both (§3.14). The provider consumes
 `auth/oob/*` at the versions `vti-oob-server` serves, and adds no new `ext` name or other wire name (§3.2 rule 3).
 
 ## 5. Decisions for the maintainers
@@ -608,12 +650,17 @@ published only in that provider's JWKS, never in a DID, and signs only ID tokens
 more exception to read. Alternative: treat it as a foreign-protocol identity key under the existing exception, which
 fits its reason but not its curve list or its "the VTA still mints and custodies the key".
 
+**G5. Naming the app in the wallet.** Recommendation: take the two specification changes of §3.14 after the core, as
+their own proposals; the core does not wait for them. Alternative: leave the app's name to the provider's confirmation
+page, and run one provider per app where the wallet must name it.
+
 ## 6. Assumptions (collected)
 
 | Assumption | Where | Fallback |
 |---|---|---|
 | The maintainers want to own `vta-signing` changes, so step 0 is written for them to take or hand back | §3.8, G2 | we write step 0 as its own PR for their review |
 | ES256 is left out of the core (RS256 is the only algorithm OIDC requires) | §3.8 | add it later with `vta-signing`'s existing P-256 key; no library change |
+| The core is useful before the wallet can name the app | §3.14 | one provider per app |
 | A static, small client set per provider | §1 | none needed in the core; dynamic registration is out of scope |
 | A hand-written provider layer, tested against the OpenID conformance suite, is safer than any available provider crate | §7, plan §2 | fix our layer case by case; broker it behind an existing identity provider where an operator wants a certified front |
 | The door's task-local is visible in `audit` and `complete` (nothing between spawns a task) | §3.2 rule 3 | a prerequisite `vti-oob-server` change: inbound cookies on `HttpContext` |

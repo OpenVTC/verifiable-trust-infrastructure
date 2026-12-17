@@ -22,7 +22,8 @@ wins and this plan is the bug.
 - **Step 0 comes first and is separate.** It adds RS256 to `vta-signing` (note §3.8, G2) as its own PR, before any
   provider code. It is written so the maintainers can take it themselves or hand it to us; either way it is reviewed
   as a change to the signing core, not as part of the provider.
-- **The core stands alone.** Nothing in this plan depends on, or mentions in code, any follow-up named in the note §1.
+- **The core stands alone.** Steps 0 to 4 are the core. Nothing in this plan depends on, or mentions in code, any
+  follow-up named in the note §1. Steps 5 and 6 are later steps that the core does not need.
 
 ### 0.1 Commands every step uses
 
@@ -297,6 +298,8 @@ flowchart LR
     S1e --> S2["2 safe identity"]
     S2 --> S3["3 conformance"]
     S3 --> S4["4 operations"]
+    S4 --> S5["5 back-channel logout (later)"]
+    S4 --> S6["6 app named in the wallet (later, waits on specs)"]
 ```
 *Step 0 and tasks 1a, 1b can run in parallel; 1c needs step 0 merged (or its branch, by a path dependency, for
 local work only). Tasks 1b and 1c can run in parallel after 1a; 1b' and 1d can run in parallel after 1b.*
@@ -643,6 +646,38 @@ binding, gates and `complete`) is the production code.
   `previous_dids`.
 - Acceptance: a restore from backup keeps every `sub` (test with a copied secret); probes tested.
 
+### Step 5: back-channel logout (later)
+
+**Goal.** An app that can receive a logout token ends its session when the provider withdraws access (note §1), per
+OpenID Connect Back-Channel Logout 1.0. Size: small to medium.
+
+- Task 5a (PR): per client, an optional `backchannel_logout_uri` (`https`) and the longest session the app keeps; a
+  `sid` claim in ID tokens; `backchannel_logout_supported` and `backchannel_logout_session_supported` in discovery; a
+  record of which `sub` and `sid` each client was given, kept for that longest session, which outlasts the provider
+  session.
+- Task 5b (PR): on an allow-list removal (checked at start and whenever the list is reloaded) or an early end of a
+  provider session, POST a `logout_token` to each recorded client: signed as ID tokens are, `typ` `logout+jwt`, with
+  `iss`, `aud`, `sub`, `sid`, `iat`, `exp`, `jti` and `events`, and no `nonce`. Sent with the workspace's HTTP client to
+  the configured URI only; retried only after a failure that may pass.
+- **Assumption:** an app's longest session can be stated in its client entry; fallback: keep the record for a
+  provider-wide limit.
+- Acceptance: a removed DID produces one valid token per recorded client with a URI; a client with none is sent nothing;
+  an unreachable client does not block the others or the removal; the README says which apps this does not reach.
+
+### Step 6: name the app in the wallet (later, waits on specifications)
+
+**Goal.** The wallet's approval names the app (note §3.14, G5). Starts only once the `auth/oob/prove` version and the
+VTI-LNK change are accepted. Size: small here; the wallet change is separate.
+
+- Task 6a (PR): pin the new task version and serve it in `vti-oob-server`, with a way for the host to name the
+  application for a request; hosts that name none are unchanged.
+- Task 6b (PR): the provider names the app from the client's configuration, never from request parameters.
+- The wallet shows it (a separate Keyring change).
+- Acceptance: step 2 carries the configured name and origin of the client that started the request and no other; a grant
+  over an altered step 2 is refused; a wallet at an older version signs in as before.
+
+**Fallback:** the app's name on the provider's confirmation page; one provider per app where the wallet must name it.
+
 ## 5. Testing summary
 
 | Claim | Proved by | Where |
@@ -657,6 +692,8 @@ binding, gates and `complete`) is the production code.
 | Each requirement of the design review (note §3.13) | 1d tests named for their section | `tests/` |
 | The test wallet cannot ship | 3a | `tests/no_test_wallet.rs`; `cargo tree -i` in CI |
 | RS256 reproduces RFC 7515 A.2 and RFC 7520 §4.1; short keys and forbidden header members refused | step 0 | `vta-signing` unit |
+| A withdrawn person's session is ended in apps that accept a logout token, and only there | step 5 | `tests/` with a fake app |
+| The wallet is told only the app that started the request | step 6 | `vti-oob-server` and `tests/` |
 | No `rsa`, no OpenSSL, no dependency new to the workspace without approval (§2.1) | `cargo deny check`, `cargo tree` | CI, review |
 
 Requested testing requirements: none beyond the acceptance tests above.
@@ -667,7 +704,7 @@ Every PR of this plan opens with the same short motivation, then its own content
 
 - Wallet sign-in (`auth/oob`) reaches only services that implement it. The web apps people already use will not be
   rewritten for it, but almost all of them accept a generic OpenID Connect provider by configuration.
-- This crate is that provider: an optional sidecar, `publish = false`, off unless deployed. It changes no
+- This crate is that provider: an optional sidecar, `publish = false`, off unless deployed. The core changes no
   specification and nothing in the VTA, and it keeps an inbound OIDC surface out of the VTA. Its one shared-crate need,
   RS256 in `vta-signing` behind an off-by-default feature, is step 0's own PR.
 - It is closed by default (an allow list of DIDs), never asserts a verified email, gives each app a pairwise subject, and
@@ -677,7 +714,10 @@ Every PR of this plan opens with the same short motivation, then its own content
 - It is tested without any other VTI service, and against the OpenID conformance suite.
 - Until a wallet offers to add a sign-in service it has not met (note G3), each person must first add the provider to
   their wallet's records by hand: VTI-LNK-101 is a MUST.
-- Anything beyond this core (membership and roles from a community, ending app sessions, provisioning, other protocols)
+- The wallet's approval names the provider, not the app behind it. Naming the app needs a new `auth/oob/prove` version
+  and a VTI-LNK change (note §3.14); that is step 6.
+- Back-channel logout follows as step 5, for apps that can receive a logout token. Anything else beyond this core
+  (membership and roles from a community, a relay for apps without back-channel logout, provisioning, other protocols)
   would be a separate, optional proposal.
 
 ## 7. Blocked on whom
@@ -687,4 +727,5 @@ Every PR of this plan opens with the same short motivation, then its own content
 | G1 code location | VTI maintainers | task 1a path | assumed in-tree |
 | G2 RS256 in `vta-signing`, and who writes it | VTI maintainers | step 0, then task 1c | step 0 written for either to take |
 | G3 wallet signs in to a service it has not met (VTI-LNK-101) | a separate wallet change | use beyond the lab without a manual add | vault entry by hand (1e step 2) |
+| G5 specification changes to name the app (note §3.14) | specification editors (`dtgwg-trust-tasks-tf`, `dtgwg-vti-spec`), then Keyring | step 6 | the confirmation page; one provider per app |
 | G4 a recorded exception under "Default to DIDs" | VTI maintainers | nothing in code | proposed wording in the note |
