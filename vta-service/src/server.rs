@@ -1563,6 +1563,9 @@ pub async fn run_with(
         // The plan sweep destroys a reaped plan's pending role keys, checking
         // the custodian records kept beside the key records (key-roles step 5).
         let storage_keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
+        // The provisioning answer sweep spends an expired answer's nonce
+        // before it drops the answer (#3387 review, L3).
+        let storage_sealed_nonces_ks = store.keyspace(crate::keyspaces::SEALED_NONCES)?;
         let storage_notifications_ks = store.keyspace(crate::keyspaces::NOTIFICATIONS)?;
         let storage_notifications_retain_days = config.notifications.retain_lapsed_days;
         let storage_room_groups_ks = store.keyspace(crate::keyspaces::ROOM_GROUPS)?;
@@ -2327,6 +2330,7 @@ pub async fn run_with(
                     storage_witness_sessions_ks,
                     storage_dids_plans_ks,
                     storage_keys_ks,
+                    storage_sealed_nonces_ks,
                     storage_notifications_ks,
                     storage_notifications_retain_days,
                     storage_room_groups_ks,
@@ -2542,6 +2546,7 @@ fn run_storage_thread(
     witness_sessions_ks: KeyspaceHandle,
     dids_plans_ks: KeyspaceHandle,
     keys_ks: KeyspaceHandle,
+    #[cfg_attr(not(feature = "webvh"), allow(unused_variables))] sealed_nonces_ks: KeyspaceHandle,
     notifications_ks: KeyspaceHandle,
     notifications_retain_days: u32,
     room_groups_ks: KeyspaceHandle,
@@ -2778,11 +2783,13 @@ fn run_storage_thread(
                             Err(e) => warn!("dids plan sweeper error: {e}"),
                         }
                         // Drop key-role provisioning answers kept past their
-                        // expiry (#3378 re-review, L-A); a creation not yet
-                        // sealed is left for its request to resume.
+                        // expiry (#3378 re-review, L-A), each nonce spent
+                        // first (#3387 review, L3); a creation not yet sealed
+                        // is left for its request to resume.
                         #[cfg(feature = "webvh")]
                         match crate::operations::did_webvh::key_roles::sweep_sealed_provisions(
                             &dids_plans_ks,
+                            &sealed_nonces_ks,
                             crate::clock::now_secs(),
                         )
                         .await

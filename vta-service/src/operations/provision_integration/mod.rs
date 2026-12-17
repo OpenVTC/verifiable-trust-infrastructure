@@ -47,6 +47,7 @@ mod answered;
 mod key_role_tests;
 mod mint;
 mod preconditions;
+pub(crate) mod rollover;
 mod seal;
 mod templates;
 mod vta_keys;
@@ -612,6 +613,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
         {
             return answer_again(
                 state,
+                auth,
                 &client_did,
                 &context,
                 &bundle_id,
@@ -756,6 +758,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
                         .ok_or_else(|| AppError::Internal("no request fingerprint".into()))?;
                     return answer_again(
                         state,
+                        auth,
                         &client_did,
                         &context,
                         &bundle_id,
@@ -1257,7 +1260,10 @@ async fn provision_integration_inner<W: WebsHostSource>(
             .await
             .unwrap_or_else(|_| "integration".to_string());
 
-    register_admin(
+    // A key-role provisioning keeps its answer for a resubmission, so its
+    // holder hands off only once that answer is recorded (#3387 review, S1):
+    // here the hand-off is checked in full and nothing is written.
+    let deferred_handoff = register_admin(
         state,
         auth,
         &client_did,
@@ -1266,12 +1272,15 @@ async fn provision_integration_inner<W: WebsHostSource>(
         allowed_contexts_for(admin_scope, &context),
         &context,
         AdminGrant::for_template_kind(&template_kind),
+        use_key_roles,
     )
     .await?;
 
     // The ephemeral `client_did` is retired after an admin rollover only
-    // once the bundle is sealed (step 8.5, `retire_after_seal`): until then
-    // a failure leaves the holder able to send the same request again.
+    // once the bundle is sealed (step 8.5, `retire_after_seal`), and on the
+    // key-role path handed off or retired only once the answer is recorded
+    // (`rollover`): until then a failure leaves the holder able to send the
+    // same request again.
 
     // ── 6. Build + sign the VTA authorization VC ────────────────────
     let config = state.config.read().await;
@@ -1473,7 +1482,23 @@ async fn provision_integration_inner<W: WebsHostSource>(
         let fingerprint = key_role_fingerprint
             .as_deref()
             .ok_or_else(|| AppError::Internal("no request fingerprint".into()))?;
-        let sealed = answered::record(&output, fingerprint, crate::clock::now_secs())?;
+        let now = crate::clock::now_secs();
+        let sealed = answered::record(&output, fingerprint, now)?;
+        // The admin rollover still owed, recorded with the answer (#3387
+        // review, S1, L1): the hand-off checked above, or the holder's
+        // retirement.
+        let owed = (admin_did != client_did)
+            .then(|| {
+                serde_json::to_value(rollover::PendingRollover {
+                    holder: client_did.clone(),
+                    admin_did: admin_did.clone(),
+                    context: context.clone(),
+                    handoff: deferred_handoff.as_ref().map(rollover::HandOffSpec::of),
+                    recorded_at: now,
+                    attempted_at: None,
+                })
+            })
+            .transpose()?;
         // Compare-and-set over the creation record: of two copies of the
         // request that both sealed, one records its bundle and the other
         // answers with it, discarding its own unsent (L-B).
@@ -1482,6 +1507,7 @@ async fn provision_integration_inner<W: WebsHostSource>(
             &client_did,
             &bundle_id_hex,
             sealed,
+            owed.as_ref(),
         )
         .await?
         {
@@ -1504,8 +1530,16 @@ async fn provision_integration_inner<W: WebsHostSource>(
                 }
             }
             super::did_webvh::key_roles::RecordedSeal::AlreadySealed(first) => {
-                return answer_again(state, &client_did, &context, &bundle_id, first, fingerprint)
-                    .await;
+                return answer_again(
+                    state,
+                    auth,
+                    &client_did,
+                    &context,
+                    &bundle_id,
+                    first,
+                    fingerprint,
+                )
+                .await;
             }
         }
     }
@@ -1530,7 +1564,23 @@ async fn provision_integration_inner<W: WebsHostSource>(
     // (R2.1) holds: the hand-off is the local half that follows the bundle;
     // dying before it leaves the ephemeral its operator-granted row until
     // that row's own expiry, and a key-role resubmission retires it then.
-    retire_after_seal(state, &client_did, &admin_did, &context).await;
+    //
+    // A key-role provisioning settles the rollover recorded with its answer
+    // (#3387 review, S1): the hand-off, or the retirement, after the record.
+    // A failure is left recorded for the reconciler to retry (L1).
+    if use_key_roles {
+        settle_recorded_rollover(
+            state,
+            auth,
+            &client_did,
+            &bundle_id_hex,
+            &admin_did,
+            &context,
+        )
+        .await;
+    } else {
+        retire_after_seal(state, &client_did, &admin_did, &context).await;
+    }
 
     info!(
         client_did = %client_did,
@@ -1550,9 +1600,11 @@ async fn provision_integration_inner<W: WebsHostSource>(
 /// Answer a key-role provisioning request again with the bundle recorded for
 /// it (#3378 re-review, L-A): the same armored bundle and summary, never a
 /// second seal. Finishes what the first answer may not have: the nonce spent
-/// and, after a rollover, the ephemeral retired.
+/// and, after a rollover, the holder handed off or retired — the rollover
+/// recorded with the answer, idempotently (#3387 review, S1).
 async fn answer_again(
     state: &ProvisionIntegrationDeps,
+    auth: &AuthClaims,
     client_did: &str,
     context: &str,
     bundle_id: &[u8; 16],
@@ -1561,7 +1613,15 @@ async fn answer_again(
 ) -> Result<ProvisionIntegrationOutput, AppError> {
     let output = answered::answer(sealed, fingerprint, crate::clock::now_secs())?;
     seal::spend_nonce(state, bundle_id).await?;
-    retire_after_seal(state, client_did, &output.summary.admin_did, context).await;
+    settle_recorded_rollover(
+        state,
+        auth,
+        client_did,
+        &hex_lower(bundle_id),
+        &output.summary.admin_did,
+        context,
+    )
+    .await;
     info!(
         client_did = %client_did,
         integration_did = ?output.summary.integration_did,
@@ -1569,6 +1629,33 @@ async fn answer_again(
         "provision-integration request answered again with its recorded bundle"
     );
     Ok(output)
+}
+
+/// Settle the admin rollover recorded with a key-role answer
+/// ([`rollover::settle_now`]); an answer recorded before rollovers were
+/// recorded retires the holder as before ([`retire_after_seal`]). Never fails
+/// the answer, which exists: a failure stays recorded, alerted, for the
+/// reconciler to retry.
+async fn settle_recorded_rollover(
+    state: &ProvisionIntegrationDeps,
+    auth: &AuthClaims,
+    client_did: &str,
+    request_id: &str,
+    admin_did: &str,
+    context: &str,
+) {
+    match rollover::settle_now(state, auth, client_did, request_id).await {
+        Ok(true) => {}
+        Ok(false) => retire_after_seal(state, client_did, admin_did, context).await,
+        Err(e) => tracing::error!(
+            security_alert = true,
+            from = %client_did,
+            to = %admin_did,
+            error = %e,
+            "the admin rollover recorded with a provisioning answer could not be read; the \
+             reconciler retries it"
+        ),
+    }
 }
 
 /// [`retire_ephemeral_after_rollover`] once the bundle is sealed: a failure
@@ -1682,6 +1769,13 @@ impl AdminGrant {
 ///   expiring ephemeral without a marker is refused here (VTI-ACL-058), and
 ///   the ephemeral is retired afterwards by
 ///   [`retire_ephemeral_after_rollover`].
+///
+/// `defer_handoff` (a key-role provisioning, which keeps its answer for a
+/// resubmission): the hand-off is checked in full and returned, not
+/// exercised, for [`rollover`] to exercise once the answer is recorded — the
+/// holder keeps its entry until then, so it can still send the request again
+/// (#3387 review, S1).
+#[allow(clippy::too_many_arguments)]
 async fn register_admin(
     state: &ProvisionIntegrationDeps,
     auth: &AuthClaims,
@@ -1691,7 +1785,8 @@ async fn register_admin(
     allowed_contexts: Vec<String>,
     context: &str,
     grant: AdminGrant,
-) -> Result<(), AppError> {
+    defer_handoff: bool,
+) -> Result<Option<super::acl::HandOffSuccessor>, AppError> {
     let rolling_over_itself = admin_did != client_did && auth.did == client_did;
     if rolling_over_itself && super::acl::holds_handoff(&state.acl_ks, client_did).await? {
         let capabilities = get_acl_entry(&state.acl_ks, client_did)
@@ -1699,19 +1794,36 @@ async fn register_admin(
             .map(|e| e.capabilities)
             .unwrap_or_default();
         let capabilities = grant.narrow(capabilities)?;
+        let successor = super::acl::HandOffSuccessor {
+            did: admin_did.to_string(),
+            role: Role::Admin,
+            label,
+            allowed_contexts,
+            capabilities,
+        };
+        if defer_handoff {
+            // Checked in full, written after the answer is recorded
+            // (`rollover`; #3387 review, S1): refused here, before the seal,
+            // exactly as the commit would refuse it.
+            super::acl::check_handoff(
+                &state.acl_ks,
+                &state.audit,
+                &state.keys_ks,
+                &state.contexts_ks,
+                auth,
+                &successor,
+                "provision-integration",
+            )
+            .await?;
+            return Ok(Some(successor));
+        }
         super::acl::exercise_handoff(
             &state.acl_ks,
             &state.audit,
             &state.keys_ks,
             &state.contexts_ks,
             auth,
-            super::acl::HandOffSuccessor {
-                did: admin_did.to_string(),
-                role: Role::Admin,
-                label,
-                allowed_contexts,
-                capabilities,
-            },
+            successor,
             "provision-integration",
             Some(context),
         )
@@ -1724,7 +1836,7 @@ async fn register_admin(
             admin_did,
         )
         .await;
-        return Ok(());
+        return Ok(None);
     }
     if rolling_over_itself {
         refuse_unmarked_expiring_rollover(state, client_did, context).await?;
@@ -1756,7 +1868,7 @@ async fn register_admin(
     )
     .await
     {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(None),
         // Re-running provision-integration against the same admin_did while
         // its row already exists is a retry or an operator-driven refresh:
         // carry on without bumping the row. Only here — a hand-off that lost a
@@ -1773,7 +1885,7 @@ async fn register_admin(
                 context = %context,
                 "ACL row already exists — reusing for provision-integration"
             );
-            Ok(())
+            Ok(None)
         }
         Err(e) => Err(e),
     }
@@ -2057,6 +2169,9 @@ async fn provision_admin_rotation(
         // An admin rotation names no integration template, so its kind is not
         // known here; a hand-off still carries the ephemeral's narrowing.
         AdminGrant::AsRole,
+        // No answer is kept for an admin rotation, so nothing could be
+        // fetched after a deferred hand-off: it hands off here, as before.
+        false,
     )
     .await?;
 

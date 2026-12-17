@@ -1571,6 +1571,22 @@ pub const DIDS_PLANS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"provision:",
             segments: &[Segment::hidden_rest()],
         },
+        // `absent:<previewId>`: a creation's host read serving nothing at its
+        // slot, and whether a second read the grace later confirmed it
+        // (`dids::plans::PlanStore::record_absent`).
+        Family {
+            name: "absent",
+            head: b"absent:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `rollover:<holder>\0<request id>`: a key-role provisioning's admin
+        // rollover owed once its answer is recorded
+        // (`provision_integration::rollover`).
+        Family {
+            name: "rollover",
+            head: b"rollover:",
+            segments: &[Segment::hidden_rest()],
+        },
     ],
 };
 

@@ -51,6 +51,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/passkey_requirement.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/preconditions.rs",
+            "vta-service/src/operations/provision_integration/rollover.rs",
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_issuance.rs",
@@ -180,6 +181,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/provision_integration/mint.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/preconditions.rs",
+            "vta-service/src/operations/provision_integration/rollover.rs",
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_issuance.rs",
@@ -228,6 +230,7 @@ const REACH: &[(&str, &[&str])] = &[
             // created through the `vta/dids/create` plan (services at level 2,
             // slice 2).
             "vta-service/src/operations/provision_integration/mod.rs",
+            "vta-service/src/operations/provision_integration/rollover.rs",
             "vta-service/src/trust_tasks/dids_create.rs",
             // `vta/dids/keys/list`: a plan's pending keys and change records.
             "vta-service/src/trust_tasks/dids_keys.rs",
@@ -327,6 +330,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/protocol/mod.rs",
             "vta-service/src/operations/provision_integration/mint.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
+            "vta-service/src/operations/provision_integration/rollover.rs",
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_issuance.rs",

@@ -628,6 +628,37 @@ impl<'a> WebvhHostClient<'a> {
         fetch_public_log(&url).await
     }
 
+    /// Both reads of a slot from one `did/info/0.1` answer: the head the host
+    /// names, if it names one, and what its public log URL serves
+    /// ([`SlotReading`]). `logSummary` and its `latestVersionId` are optional,
+    /// and a host may leave them out while it serves the log (the Affinidi
+    /// host does when its stored log's last line does not parse), so a missing
+    /// head is never read as nothing published: only the public URL answering
+    /// not-found is (#3387 review, M1).
+    pub async fn slot_reading(
+        &self,
+        mnemonic: &str,
+        domain: Option<&str>,
+    ) -> Result<SlotReading, AppError> {
+        let mut body = serde_json::json!({ "mnemonic": mnemonic });
+        if let Some(d) = domain {
+            body["domain"] = d.into();
+        }
+        let request: dm::did::info::v0_1::Payload = payload("did/info", body)?;
+        let response = self.call(&request).await?;
+        let head = response
+            .log_summary
+            .and_then(|summary| summary.latest_version_id);
+        let served = match response.record.did_url {
+            None => ServedLog::NoUrl,
+            Some(url) => match fetch_public_log(&url).await? {
+                None => ServedLog::NotFound,
+                Some(log) => ServedLog::Log(log),
+            },
+        };
+        Ok(SlotReading { head, served })
+    }
+
     /// Delete a slot (`did/delete/0.1`).
     pub async fn delete_did(&self, mnemonic: &str, domain: Option<&str>) -> Result<(), AppError> {
         let mut body = serde_json::json!({ "mnemonic": mnemonic });
@@ -940,6 +971,27 @@ fn project_check_name(
         mnemonic: record.mnemonic,
         did_id: record.did_id,
     })
+}
+
+/// What [`WebvhHostClient::slot_reading`] read of a slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotReading {
+    /// The `versionId` the host's `did/info` names as its head; `None` when
+    /// it names none, which says nothing about what it serves.
+    pub head: Option<String>,
+    /// What its public log URL serves.
+    pub served: ServedLog,
+}
+
+/// What a slot's public log URL served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServedLog {
+    /// The host's record names no URL to read.
+    NoUrl,
+    /// The URL answered not-found (404).
+    NotFound,
+    /// The URL served this log.
+    Log(String),
 }
 
 /// Fetch the log served at `url` (a did:webvh log's `did.jsonl`), as a
