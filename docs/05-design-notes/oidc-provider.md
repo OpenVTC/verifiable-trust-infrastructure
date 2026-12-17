@@ -2,7 +2,8 @@
 
 Status: **proposal for review, not a plan.** Nothing is built. It asks for no change to the VTA. It asks for one change
 to a shared crate, RS256 signing in `vta-signing` behind an off-by-default feature (§3.8), as a separate prerequisite
-step the maintainers may take themselves (G2). The questions for the maintainers are in §5.
+step the maintainers may take themselves (G2). It needs no change to `vti-oob-server` (§3.2 rule 3). The questions for
+the maintainers are in §5.
 Companion to: [`oidc-provider-plan.md`](oidc-provider-plan.md) (the steps, and the dependency rule with its evidence).
 Owner: Brendan A. Miller (proposer).
 Last updated: 2026-12-17.
@@ -36,10 +37,10 @@ subjects that survive a DID rotation the operator records; explicit account link
 not, or no longer, on the allow list at every step; key handling; the threat model; the dependency rule.
 
 **Not in scope.** Dynamic client registration; the implicit and hybrid flows; logout; SAML; provisioning; API tokens; any
-change to the VTA, to a shared crate or to a specification.
+change to the VTA or to a specification; any change to a shared crate beyond step 0's (§3.8).
 
 **What it does not claim.** The provider is a full identity provider for the apps behind it: whoever controls it can
-sign in as any of their users (§3.10). It does not end a session an app has already made; short app sessions do.
+sign in as any of their users (§3.11). It does not end a session an app has already made; short app sessions do.
 
 **Possible follow-ups, each separate and optional.** Community membership and roles from a VTC; ending app sessions when
 membership ends; provisioning, non-OIDC apps and API access. Each would be its own proposal and plugs in, where it needs
@@ -59,6 +60,23 @@ to, through the one interface in §3.4. None is needed for the core to build, ru
   `Approved { subject, not_after, record, http, .. }`; `not_after` is the grant's `sessionEndsAt` ("Whatever the host
   issues must end by it") and `record.start_key` is the browser's key `K_b`. `vti-oob-server/tests/flow.rs` is a minimal
   host; `vtc-service/src/trust_tasks/oob_tasks.rs` is the full one in the workspace.
+- **Flow names and outcomes.** The wallet posts `claim`, then `prove` carrying the signed `identify` (`Gate::Known`
+  before its proof is verified, `Gate::Proved` after), then `respond` carrying the signed `grant` (`Gate::Decided`);
+  `grant` and `identify` are never posted alone (`vti-oob-server/src/tasks.rs`). A refusal that may be told is
+  `Eligibility::RefusedTelling { reason, told, message }`. `complete` answers `Completion::Issued { display_name,
+  ends_at }` (`ends_at` no later than `not_after`), `NotAuthorized` or `Declined { told }` (`src/host.rs`).
+- **What the host sees, and when.** `HttpContext` (`src/http.rs`) is a tokio task-local the host's own HTTPS door enters
+  with `HttpContext::scope` around the library call (`vtc-service/src/routes/trust_tasks.rs`; `tests/flow.rs`). It
+  carries the client address, `User-Agent`, `Origin`, `Host` and the cookies a handler asks the door to *set*; it carries
+  no inbound cookies. `handle_request` creates the record and then calls `audit` with stage `requested` and the record
+  (its `request_id`), inside that same scope; `redeem` calls `complete` inside the scope of the `redeem` call, with
+  `Approved.record.request_id`. Nothing in `vti-oob-server` or `vti-trust-task-server`'s request path spawns a task, so a
+  task-local the door enters is visible in both hooks. The audience is `Copy` and read only from
+  `ext["org.openvtc.session"]` (`src/audience.rs`), so it cannot carry a per-request value.
+- **Clocks** (`src/record.rs`): `CLAIM_WINDOW_SECS` = 120 from `request`; a claim starts `DECISION_WINDOW_SECS` = 120.
+- **Trigger-link host.** `trigger_link(link_host, …)` takes the host as its first argument; `DEFAULT_LINK_HOST` is
+  `link.trustoverip.org`, and `check_link_host` refuses a host on the portal's own domain (VTI-LNK-060, VTI-LNK-084;
+  `src/util.rs`). The VTC configures it as `sign_in_link_host` (`vtc-service/src/config.rs`).
 - **Served `auth/oob` versions** (`vti-oob-server/src/types.rs`): `request`, `claim`, `redeem` 0.2; `prove`, `respond`,
   `grant` 0.3; `identify`, `cancel` 0.1. Newer revisions are pinned in `vti-specs-core/trust-tasks.toml`; the comment in
   `types.rs` says the served set moves to them together with the wallet. The provider follows whatever
@@ -87,7 +105,7 @@ to, through the one interface in §3.4. None is needed for the core to build, ru
 ### 3.1 Architecture
 
 ```text
-  phone: wallet ---- auth/oob claim, identify, prove, grant (HTTPS) -----+
+  phone: wallet ---- auth/oob claim, prove, respond (HTTPS) -------------+
   (person's VTA signs identify/grant)                                     |
                                                                           v
   browser --- GET /authorize ---> +-----------------------------------------------+
@@ -120,8 +138,8 @@ sequenceDiagram
     P-->>B: sign-in page, sets the authorization cookie
     B->>P: auth/oob request (page origin = provider origin)
     P-->>B: request id, number; QR as SVG from /signin/qr/<id>
-    W->>P: claim, identify, prove (gate Known, Proved), grant (gate Decided)
-    P-->>B: redeem answers (long poll), complete checks the cookie
+    W->>P: claim; prove carrying identify (gate Known, Proved); respond carrying grant (gate Decided)
+    P-->>B: redeem answers (long poll); complete checks the cookie
     B->>P: GET /authorize/resume (cookie)
     P-->>B: 302 to redirect_uri with a one-use code, state and iss
     A->>P: POST /token (client authentication, code, code_verifier)
@@ -138,44 +156,64 @@ Rules:
    person), `max_age`, `nonce`. Errors before the redirect URI is trusted are shown on the provider's own page, never
    redirected.
 2. It stores an **authorization request** under a random 128-bit id, sets it in a `__Host-` cookie (`Secure`,
-   `HttpOnly`, `SameSite=Lax`, path `/`, lifetime the `auth/oob` claim window), and serves the sign-in page.
-3. The page creates `K_b` and sends `auth/oob/request` with the authorization request id in
-   `ext["org.openvtc.provider"].authz` (**Assumption:** a reverse-DNS `ext` key on `request` that `vti-oob-server`
-   ignores is acceptable, since `ext` is open; it is a new `org.openvtc.*` name, so it is G3 in §5. Fallback: a
-   provider-side map from the `auth/oob` request id to the authorization request, written when `request` is accepted.)
+   `HttpOnly`, `SameSite=Lax`, path `/`), and serves the sign-in page. The cookie and the authorization request live
+   `CLAIM_WINDOW_SECS + DECISION_WINDOW_SECS` plus a 60 s margin to reach `/authorize/resume`: 300 s at the library's
+   current constants, computed from them, not copied.
+3. **Binding the `auth/oob` request to the browser, with no library change.** The page creates `K_b` and sends
+   `auth/oob/request` to the provider's own `/v1/trust-tasks` door (§3.3). That door reads the `__Host-` cookie from the
+   request headers. For a `request` document it refuses before dispatch unless the cookie names a live authorization
+   request not yet approved. It then runs the library call inside `HttpContext::scope` and, around it, a provider-owned
+   tokio task-local holding the cookie value. `vti-oob-server` calls `audit` with stage `requested` after it creates the
+   record and inside that scope (§2), so there the provider writes `request_id` → authorization request id (keyspace
+   `oob_bindings`). If that write fails, the library's request stands but can never complete (rule 5): fail closed. The
+   `request` carries no new `ext` member, and `vti-oob-server` is unchanged. **Assumption:** the task-local is visible in
+   `audit` and `complete` because nothing between the door and the hooks spawns a task (read in `vti-oob-server` and
+   `vti-trust-task-server` at the baseline); task 1b's tests hold it (`complete_requires_the_authorization_cookie`), and
+   if it ever fails the fallback is a prerequisite change to `vti-oob-server` adding inbound cookies to `HttpContext`.
 4. The page shows the QR as an SVG image from `GET /signin/qr/<request id>`: the provider renders
-   `vti_oob_server::trigger_link` for a request it holds and has not yet seen claimed, and nothing else, so there is no
+   `vti_oob_server::trigger_link` (with the configured `link_host`, §2) for a request it holds and has not yet seen
+   claimed, and nothing else, so there is no
    endpoint that turns arbitrary text into a QR code. The number is shown beside it.
-5. The wallet completes `claim`, `identify`, `prove`, `grant`; `gate` answers from admission (§3.4). The page's
-   `redeem` long poll, signed with `K_b`, ends the exchange: `vti-oob-server` checks that `K_b` sent it and that the
-   grant's `sessionEndsAt` has not passed, then calls `complete` with `Approved`, whose `http` is the browser's own
-   connection. In `complete` the provider asks admission again (`decide`), requires that connection to carry the
-   authorization cookie of the request the `auth/oob` request named, records the subject DID, `not_after` and
-   `auth_time` against it, and returns `Completion::Issued`; a refusal is `Completion::Refused`.
+5. The wallet posts `claim`, then `prove` carrying `identify`, then `respond` carrying `grant`; `gate` answers from
+   admission (§3.4). The page's `redeem` long poll, signed with `K_b` and sent through the same door (so inside the same
+   task-local, now holding the `redeem` connection's cookie), ends the exchange: `vti-oob-server` checks that `K_b` sent
+   it and that the grant's `sessionEndsAt` has not passed, then calls `complete` with `Approved`. In `complete` the
+   provider requires the task-local cookie to equal the authorization request id bound to `approved.record.request_id`,
+   asks admission again (`decide`), records the subject DID, `not_after` and `auth_time` against that authorization
+   request, and returns `Completion::Issued { display_name, ends_at }`, with `display_name` the provider's
+   `service_name` and `ends_at` the authorization request's expiry, never later than `not_after`. A missing or different
+   cookie, a missing binding or `Unavailable` is `Completion::NotAuthorized`; `Refuse` is `Completion::Declined { told:
+   "notAdmitted" }`.
 6. The page navigates to `/authorize/resume`. The provider requires the cookie and an approved record for it, asks
    admission again, mints a one-use code (60 s), and redirects with `code`, `state` and `iss` (RFC 9207).
 7. `/token` authenticates the client (`client_secret_basic` or `client_secret_post`, as registered; §3.8), checks code,
-   redirect URI and `code_verifier`, deletes the code (a second use revokes the tokens issued from it), asks admission
+   redirect URI and `code_verifier`, marks the code used (kept until it expires, so a second use is detected and revokes
+   the tokens issued from it), asks admission
    again, and returns the ID token, an access token and, for clients configured for it, a refresh token.
 
 ### 3.3 The `auth/oob` side
 
 | `OobHost` item | Provider behaviour |
 |---|---|
-| `Audience` | one variant, `Provider` |
+| `Audience` | one audience, the default (a `request` with no `ext["org.openvtc.session"]`), so responses carry no `ext` |
 | `records`, `accepted_ids` | keyspaces in the provider's own `vti-common` `Store` |
 | `service_did`, `public_url`, `service_name` | from configuration; `public_url` is the origin of the `SignInPortal` service in the provider's DID document |
 | `sign_step` | `eddsa-jcs-2022` with the provider DID's `assertionMethod` key, through `vta-sdk`'s `trust_task_sign` |
-| `verify_authentication`, `verify_assertion` | `vti_trust_task_server::verify` over a `TrustTaskVmResolver` with the configured DID resolver |
-| `gate(Known, did)` | `Admission::known(did)`: in memory, no I/O; `false` is `Refused` (vague, as the contract requires) |
-| `gate(Proved / Decided, did)` | `Admission::decide(did)`: `Admit` is `Eligible`; `Refuse` is `RefusedTelling` with `told = "notAdmitted"` (the DID has proved it is the signer's, so saying so tells a bystander nothing); `Unavailable` is `Refused` (fail closed) |
+| `verify_authentication`, `verify_assertion` | `vti_trust_task_server::verify::verify_received_proof` and `verify_received_approval_proof` over a `TrustTaskVmResolver` with the configured DID resolver, as `vtc-service/src/trust_tasks/helpers.rs` calls them |
+| `gate(Known, did)` | `Admission::known(did)`: in memory, no I/O; `false` is `Refused { reason }` (vague, as the contract requires) |
+| `gate(Proved / Decided, did)` | `Admission::decide(did)`: `Admit` is `Eligible`; `Refuse` is `RefusedTelling { reason, told: "notAdmitted", message }` (the DID has proved it is the signer's, so saying so tells a bystander nothing); `Unavailable` is `Refused` (fail closed) |
+| `told_message` | `"notAdmitted"` → "This account is not allowed to sign in here." |
 | `signing_scope` | `None`: nothing is signed for the app through the wallet |
-| `audit` | a structured log line per event, DIDs as references, never tokens |
+| `audit` | a structured log line per event, DIDs as references, never tokens; at stage `requested`, also the `request_id` → authorization request binding (§3.2 rule 3) |
 | `complete` | §3.2 rule 5 |
 
 Inbound transport is HTTPS only: `request` and `redeem` come from the browser on the provider's origin, and the wallet
-posts the others to the provider's `TrustTaskHTTPS` endpoint, `POST /v1/trust-tasks`, the receive pipeline of
-`vti-trust-task-server`. TSP and DIDComm are not needed: the provider has no peer of its own to reach (§3.11).
+posts the others to the provider's `TrustTaskHTTPS` endpoint. That service's endpoint in the DID document is the
+Trust-Task base `<public_url>/v1`, and wallets post to `<base>/trust-tasks` (HTTPS binding 0.2 §6, as
+`vta-sdk/src/did_templates/sign_in_portal.rs` and `vtc-host.json`'s `TRUST_TASKS_BASE` compose it), so the door is
+`POST /v1/trust-tasks`. The provider builds that door itself on the receive pipeline of `vti-trust-task-server`, as
+`vtc-service/src/routes/trust_tasks.rs` does, because it must read the authorization cookie there (§3.2 rule 3). TSP
+and DIDComm are not needed: the provider has no peer of its own to reach (§3.12).
 
 ### 3.4 Admission: the allow list, and the one interface
 
@@ -231,7 +269,7 @@ The core ships one implementation, `AllowList`. There is no plug-in registry and
 | `auth_time` | time of the wallet grant | for `max_age` |
 | `nonce` | echoed when sent | |
 | `groups` | the allow-list entry's static `groups`, for clients configured `groups = true` | from nowhere else |
-| `email` | only for clients with `email = "synthetic"`: `u-<lowercase hex of the first 16 bytes of the sub>@<synthetic_email_domain>` | never from the wallet or the person |
+| `email` | only for clients with `email = "synthetic"`: `u-<lowercase hex of the first 16 bytes of the HMAC output the sub encodes>@<synthetic_email_domain>` | never from the wallet or the person |
 | `email_verified` | **never sent** | not `true`, not `false`, not a string |
 | `name`, `preferred_username` | absent | |
 
@@ -249,7 +287,7 @@ subject_key))`, 43 characters. `sector` is the client's `sector_identifier` (def
 OIDC Core 1.0 §8.1). `subject_key` comes from admission: for the allow list, the **oldest** DID in the entry's
 `previous_dids`, or `did` when there is none. So when a person's DID rotates, the operator moves the old DID into
 `previous_dids` and the person keeps the same `sub` in every app; nothing else is stored for it. Two clients on one
-sector share a `sub`; others never do (VTI-KEY-005's distinct-identifier rule applied on the app side).
+sector share a `sub`; others never do (OIDC Core 1.0 §8.1).
 
 The provider never links accounts; the app does, on (issuer, `sub`). **Never by email.** For an existing account, the
 person signs in once and the provider's `/link` page (served only for ten minutes after a sign-in, from the provider's
@@ -266,7 +304,9 @@ The subject secret is backed up; losing it re-identifies every person as new.
 - Admission is asked at `gate(Proved)`, `gate(Decided)`, `complete`, `/authorize/resume`, `/token` and `/userinfo`. A DID
   removed from the allow list gets no further code, token, refresh or userinfo answer. VTI-SES-021: "A node MUST NOT
   establish or continue a session for a subject whose entry has been removed, has expired, or no longer confers any
-  authority." The provider holds itself to it for its own sessions and tokens.
+  authority." VTI-SES-022: "A node MUST NOT rely on authority captured at authentication when performing an operation
+  later in the session, where this specification requires the authority to be current", which is why a refresh asks
+  admission again rather than trusting the sign-in. The provider holds itself to both for its own sessions and tokens.
 - What this does not reach: a session the app made from an earlier ID token.
 
 ### 3.8 Keys and secrets
@@ -297,8 +337,9 @@ plan step 0. Who writes it is the maintainers' call (G2).
 - **ES256 is not in the core.** OIDC requires RS256 only. `vta-signing` already signs ES256 (`SigningSecret::p256_from_slice`),
   so a per-client ES256 option later needs no library change.
 - The RSA key (2048 bits) is generated by the provider's `keys generate` with `aws-lc-rs` (`rsa::KeyPair::generate`,
-  exported as PKCS#8), stored as PKCS#8 PEM, mode 0600, and loaded into `RsaSigningKey`. Generating a key is not
-  signing; `vta-signing` makes no keys of its own today (the VTA derives them), so generation stays in the provider.
+  exported as PKCS#8 DER), written to the provider's secret store (§3.9), never to `provider.toml` or a loose file, and
+  loaded into `RsaSigningKey`. Generating a key is not signing; `vta-signing` makes no keys of its own today (the VTA
+  derives them), so generation stays in the provider.
 - Every ID token is `vta_signing::sign_jws(&key, header, JwsPayload::Json(&claims), refuse_x5c)` with header
   `{"typ": "JWT", "kid": …}`; `alg` is written from the key. The JWKS publishes `kid`, `use = "sig"` and the public
   JWK only. The provider never verifies a JWT in production, which is why no JWT library is used (plan §2).
@@ -306,18 +347,34 @@ plan step 0. Who writes it is the maintainers' call (G2).
   configuration holds only their SHA-256, compared in constant time. A random 256-bit secret needs no password hash.
 - Rotation: publish the new `kid`, wait longer than the longest JWKS cache an app is configured with, sign with it, drop
   the old public key after the longest token signed with it has expired; on suspicion drop it at once.
-- The signing key, the service identity key and the subject secret are three separate secrets.
+- The signing key, the service identity key and the subject secret are three separate secrets, held in one store.
 
-### 3.9 Service identity
+### 3.9 Service identity and where its keys live
 
-The provider needs a DID a wallet accepts as a contact: `did:webvh` (or `did:web`), qualifying by route A of the contact
-rule (VTI-LNK-119), with an `assertionMethod` Ed25519 key, a `TrustTaskHTTPS` service at `public_url` and a
-`SignInPortal` service whose origin is `public_url`'s (VTI-LNK-102). The endpoint is HTTPS on a DNS name with no port.
-**Assumption:** the operator mints it with their VTA from a DID template, as other integrations are; the template is
-chosen at implementation. Fallback: a `did:web` document served by the provider with a key generated by the operator's
-VTA and delivered by `sealed_transfer`.
+The provider needs a DID a wallet accepts as a contact: `did:webvh`, qualifying by route A of the contact rule
+(VTI-LNK-119), with an Ed25519 key in `authentication` and `assertionMethod`, a `TrustTaskHTTPS` service at the
+Trust-Task base `<public_url>/v1` (§3.3) and a `SignInPortal` service at `<public_url>/signin`, whose origin is
+`public_url`'s (VTI-LNK-102). The endpoint is HTTPS on a DNS name with no port.
 
-### 3.10 Threat model
+It is provisioned the way the other host services are (`vti-witness/CLAUDE.md`, *Setup*):
+
+- **A template the crate ships**, `vti-oidc-provider/templates/oidc-provider.json` (kind `oidc-provider`): the Ed25519
+  key, the two services above from `{URL}`, no messaging service and no `VTARest`. The operator uploads it to their VTA
+  with `pnm did-templates create --file`; it is not a `vta-sdk` built-in, so no `vta-sdk` change.
+- **Two-phase setup**, as `vti-witness`: `vti-oidc-provider setup --setup-key-out <path>` → a `pnm` grant →
+  `vti-oidc-provider setup --from <toml>`, one `provision-integration` with that template. The VTA mints the key and
+  delivers it by `sealed_transfer`.
+- **One secret store.** The opened bundle goes to the `[secrets]` backend through `vti_secrets::create_seed_store`, as
+  one versioned blob (the shape of `vti-witness/src/keys.rs`) that also holds the RS256 keys by `kid` and the subject
+  secret. `provider.toml` holds no secret.
+
+### 3.10 The trigger-link host
+
+`server.link_host`, default `vti_oob_server::DEFAULT_LINK_HOST` (`link.trustoverip.org`), the first argument of
+`trigger_link`. `check --config` runs `check_link_host` against `public_url`'s host, so a host on the provider's own
+domain is refused (VTI-LNK-060, VTI-LNK-084), as the VTC's `sign_in_link_host` is.
+
+### 3.11 Threat model
 
 | Threat | Mitigation |
 |---|---|
@@ -333,7 +390,7 @@ VTA and delivered by `sealed_transfer`.
 | Flood at `/authorize` or `request` | per-IP limits on every unauthenticated route; a cap on pending requests; 1 MB body cap |
 | Logs | never codes, tokens, secrets or keys; DIDs only as references |
 
-### 3.11 Repository rules this follows
+### 3.12 Repository rules this follows
 
 - **Transport** (`CLAUDE.md`, "Prefer TSP, then DIDComm, then REST"): the provider's inbound HTTPS doors are
   foreign-protocol interfaces (OAuth / OIDC) and the declared HTTPS binding of `auth/oob`. It makes no
@@ -357,7 +414,7 @@ VTA and delivered by `sealed_transfer`.
   protocol fixes […] may hold P-256 (or secp256k1) keys", and "In both cases the VTA still mints and custodies the
   key, from the seed". The provider's RS256 key matches the first exception's reason (OIDC Discovery fixes RS256), but
   not its letter: it is RSA, it is generated by the provider rather than minted by the VTA from the seed, and it is
-  published in a JWKS rather than in a DID. Whether that needs a recorded exception is G5.
+  published in a JWKS rather than in a DID. Whether that needs a recorded exception is G4.
 - **Crypto** (`CLAUDE.md`, "Versioning & publishing"): "crypto deps (`ed25519-dalek`, `hpke`, `jsonwebtoken`,
   `aes-gcm`, `aws-lc-rs`) pin a minimum patch. Don't reintroduce `rsa`." `vta-signing` takes `aws-lc-rs` from the
   workspace pin (`1.19.0`); no `rsa`, no OpenSSL (`deny.toml`); `cargo tree -i rsa` stays empty.
@@ -384,7 +441,7 @@ VTA and delivered by `sealed_transfer`.
   divergence entry and no specification change is needed.
 
 **Where each change is specified.** Nothing here changes a specification or a pinned task. The provider consumes
-`auth/oob/*` at the versions `vti-oob-server` serves. The one new name is the `ext` key of §3.2 rule 3 (G3).
+`auth/oob/*` at the versions `vti-oob-server` serves, and adds no new `ext` name or other wire name (§3.2 rule 3).
 
 ## 5. Decisions for the maintainers
 
@@ -403,20 +460,30 @@ Con: RSA enters a published shared crate, though off by default. Alternatives: t
 `aws-lc-rs` (no shared-crate change, but a second signing input, against the rule); RS256 in the VTA (RSA keys in the
 trust anchor, not proposed).
 
-**G3. `ext["org.openvtc.provider"]` on `auth/oob/request`.** Recommendation: allow it. If not, the provider uses the
-fallback map of §3.2 rule 3, which costs one keyspace.
+**G3. A wallet signing in to a service it has not met before.** The provider is a sign-in service the person has no
+prior relationship with, and VTI-LNK-101 is a MUST: "For `sign-in`, a reader MUST act only for a service already in its
+own records. For one that is not, it MUST send nothing to it until the person has added it to those records." So until
+a wallet offers to add such a service as part of the sign-in (the requirement's own SHOULD and MAY), every person must
+first add the provider to their wallet's records by hand before they can sign in. That wallet change is separate and
+not part of this proposal; the lab adds the record by hand (plan step 1e). Recommendation: confirm that a wallet adding
+the service on an explicit consent screen, before it sends anything, meets VTI-LNK-101.
 
-**G4. A wallet signing in to a service it has not met before.** The provider is a sign-in service the person has no
-prior relationship with. Whether a wallet adds it to its records on first use, and how VTI-LNK-101 reads for that case,
-is a separate wallet change, not part of this proposal; until it lands, the lab uses a wallet whose records already hold
-the provider (plan step 1e).
-
-**G5. The RS256 key under "Default to DIDs".** Recommendation: record it, with this line under "What the workspace mints
+**G4. The RS256 key under "Default to DIDs".** Recommendation: record it, with this line under "What the workspace mints
 stays Ed25519 / X25519", if the maintainers agree it is needed: "An **OIDC provider's ID-token signing key** — RS256,
 which OpenID Connect Discovery requires — may be RSA. The provider generates and holds it, never the VTA; it is
 published only in that provider's JWKS, never in a DID, and signs only ID tokens." Pro: the rule stays exact. Con: one
 more exception to read. Alternative: treat it as a foreign-protocol identity key under the existing exception, which
 fits its reason but not its curve list or its "the VTA still mints and custodies the key".
+
+**G5. The QR encoder: our own, or the workspace's `qrcode`.** Recommendation (ours, for the maintainers to overrule):
+write a small encoder in the provider (`src/qr.rs`: byte mode, level M, versions 1-11, since a trigger link is at most
+251 bytes), because the plan's dependency rule asks for more than one maintainer and `qrcode` has one. The case for
+reuse is real and we state it plainly: `qrcode` 0.15 (features `std`, `svg`) is already a workspace dependency, used by
+`vtc-service` (it renders server-side QR in `vtc-service/src/routes/community/did_qr.rs`) and by `vta-cli-common`; it is
+widely used, has no advisories, and reusing it adds nothing to the build and saves about 450 lines of Reed-Solomon,
+masking and placement code plus its golden-matrix tests, which the maintainers would otherwise review and keep. Pro of
+our own: no new direct dependency of a single-maintainer crate in a security-relevant service. Con: more code to own
+for a well-solved problem. Either choice leaves the rest of the plan unchanged (task 1b' only changes size).
 
 ## 6. Assumptions (collected)
 
@@ -426,22 +493,23 @@ fits its reason but not its curve list or its "the VTA still mints and custodies
 | ES256 is left out of the core (RS256 is the only algorithm OIDC requires) | §3.8 | add it later with `vta-signing`'s existing P-256 key; no library change |
 | A static, small client set per provider | §1 | none needed in the core; dynamic registration is out of scope |
 | A hand-written provider layer, tested against the OpenID conformance suite, is safer than any available provider crate | §7, plan §2 | fix our layer case by case; broker it behind an existing identity provider where an operator wants a certified front |
-| `ext` key on `request` | §3.2 | request-id map |
-| The provider DID is template-minted by the operator's VTA | §3.9 | `did:web` served by the provider, key by `sealed_transfer` |
-| We write our own QR encoder (plan §2: `qrcode` has one maintainer) | §3.2 rule 4 | reuse the workspace's existing `qrcode` pin, with the maintainers' approval |
+| The door's task-local is visible in `audit` and `complete` (nothing between spawns a task) | §3.2 rule 3 | a prerequisite `vti-oob-server` change: inbound cookies on `HttpContext` |
+| The provider DID is minted by the operator's VTA from the crate's own template, uploaded by the operator | §3.9 | the template becomes a `vta-sdk` built-in, if the maintainers prefer |
+| We write our own QR encoder (plan §2: `qrcode` has one maintainer) | §3.2 rule 4, G5 | reuse the workspace's existing `qrcode` pin (already used by `vtc-service` and `vta-cli-common`), if the maintainers prefer |
 
 ## 7. Rejected alternatives
 
 - **A Rust OIDC provider crate as the base.** `openidconnect` (a client crate) and several provider crates depend on
-  `rsa`, banned by `deny.toml`; `oxide-auth` issues no ID tokens; the one candidate that fits the crypto rule is very
-  young, used by almost nobody and kept by one person. Plan §2 has the evidence.
-- **`jsonwebtoken` for signing.** In the workspace already, but kept by one person in a personal repository, with three
-  advisories in 2026, two on the verification side. The provider only signs, and `vta-signing` already does that.
+  `rsa`, which `deny.toml` bans here; `oxide-auth` issues no ID tokens; the one candidate that fits the crypto rule was
+  first published very recently and is not yet widely used, so it does not meet the plan's dependency rule. Plan §2 has
+  the facts.
+- **`jsonwebtoken` for signing.** In the workspace already and widely used. The provider only signs, and the workspace
+  rule is that `vta-signing` makes signatures, so a JWT library would add a second signing path for no gain.
 - **A JWS module of the provider's own on `aws-lc-rs`.** Small, but a second JWS signing input beside `vta-signing`'s,
   which the root `CLAUDE.md` forbids ("Signatures are made by `vta-signing`").
-- **Ory Hydra with a login and consent app.** A mature issuer, but Go, a SQL database and its own key store, and its
-  public repository has had no commit since 2026-07-29 and no release since 2026-03-20. It would put the token issuer
-  outside the dependency rule. Not kept as a fallback.
+- **Ory Hydra with a login and consent app.** A mature, certified issuer, but a separate Go service with a SQL database
+  and its own key store, which would put the token issuer outside this workspace's review, CI and dependency rule. Not
+  kept as a fallback; an operator who wants such an issuer in front can broker this provider behind one.
 - **A Keycloak authenticator or a Dex connector.** Java or Go code in someone else's internal plugin interface.
   Brokering *behind* such a provider, configuring this one as its upstream, needs no code and remains a supported
   deployment.
