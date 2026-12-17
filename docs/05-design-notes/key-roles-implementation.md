@@ -309,13 +309,34 @@ and commit. No wire member changes; `DID_METHOD=webs`, `DID_METHOD=scid` and
   (`APPLY_LEASE_SECS`) may still be live, then resumed, publishing the same
   entry again and committing; a committed identity (plan spent, DID record
   present) is returned as created and sealed; only a plan that lapsed or was
-  set aside unpublished is minted afresh. The record is dropped once the
-  bundle is sealed, and a request whose nonce is spent is refused before
-  anything is minted. A failure between the commit and the seal is audited
-  (`provision.integration` failure) and logged naming the live DID. An
-  abandoned request — one never resubmitted — still leaves its claimed plan
-  reported by the sweep as `stuck_applying`; extending the reconciler and the
-  operator discard to creation plans is not done here.
+  set aside unpublished is minted afresh. The record carries the request's
+  digest, and a request whose id was first used for a different request is
+  refused `previewStale` on every branch, a committed identity's included
+  (#3378 re-review, L-C). Once the bundle is sealed the record keeps it
+  (`sealed`, an hour) and the same request gets that bundle again, never one
+  sealed again (L-A); the record is written by compare-and-set before the
+  nonce is spent (the seal itself only checks the nonce is unspent), so a
+  racing copy finds the first answer and returns it (L-B), and a process that
+  dies between the seal and the record leaves the request answerable. The
+  storage sweeper drops expired answers (`sweep_sealed_provisions`); a request
+  whose nonce is spent and whose answer is gone is refused before anything is
+  minted. With an admin rollover the holder's grant is retired after the seal,
+  not before (L-D): a failure before the seal leaves the holder able to send
+  the request again, and a failed retirement is alerted and audited, never
+  failing the answer. A failure between the commit and the seal is audited
+  (`provision.integration` failure) and logged naming the live DID.
+- **Abandoned creations** (#3378 review, S2). `PlanStore::stalled` returns
+  creation plans too. The reconciler (`reconcile_creation`) leaves one until
+  its claim is `APPLY_LEASE_SECS + CREATION_GRACE_SECS` old, then: a DID
+  record here means the commit stopped after its publish, so it finishes the
+  commit; a self-published creation (whose entry leaves the VTA only in the
+  answer) or a hosted one whose host serves nothing at its slot is set aside,
+  and the plan sweep destroys its pending keys; one whose host serves its
+  entry is kept, claimed, and alerted (`Reconciled::Published`), never
+  dropped — the same request commits it. `vta key-roles plans discard` takes
+  a stalled creation only when nothing can have published it (self-published,
+  not committed); a hosted one is left to the running reconciler, which reads
+  the host.
 - **Authority.** Otherwise unchanged: an admin of the target context (a
   super-admin included), who is also the holder. The specification makes no level-2 creation super-admin only;
   the separate rule that a VTA whose own identity is at level 2 signs the

@@ -191,6 +191,11 @@ pub const REPUBLISH_ATTEMPTS: u32 = 5;
 /// (R1.1).
 pub const DISCARD_QUIESCENCE_SECS: i64 = 600;
 
+/// How long past the apply lease a claimed creation is left before the
+/// reconciler judges it abandoned: as long as the discard's quiescence, so a
+/// publish its request sent has long since landed or not (R1.1).
+pub const CREATION_GRACE_SECS: i64 = DISCARD_QUIESCENCE_SECS;
+
 /// How long a stuck or diverged plan stays quiet after an alert.
 pub const REALERT_SECS: i64 = 86_400;
 
@@ -264,6 +269,14 @@ pub enum Reconciled {
         /// The revocation it was set aside for.
         superseded_by: String,
     },
+    /// A creation whose request stopped and was never sent again, found
+    /// unpublished past the lease and [`CREATION_GRACE_SECS`]: set aside, so
+    /// the sweep destroys its pending keys (#3378 review, S2).
+    Abandoned,
+    /// A creation whose entry its host serves and whose DID was never
+    /// committed here: left claimed with its keys, reported for an operator,
+    /// never dropped. The same request sent again commits it.
+    Published { version_id: String },
 }
 
 impl Reconciled {
@@ -273,15 +286,23 @@ impl Reconciled {
             | Self::Completed { .. }
             | Self::Adopted { .. }
             | Self::Superseded { .. }
-            | Self::Restored { .. } => "success",
+            | Self::Restored { .. }
+            | Self::Abandoned => "success",
             Self::Waiting { .. } => "pending",
-            Self::Diverged { .. } | Self::Unreadable { .. } | Self::SetAside => "failure",
+            Self::Diverged { .. }
+            | Self::Unreadable { .. }
+            | Self::SetAside
+            | Self::Published { .. } => "failure",
         }
     }
 
     fn detail(&self) -> String {
         match self {
             Self::Released => "outcome=released".into(),
+            Self::Abandoned => "outcome=abandoned reason=creationUnpublished".into(),
+            Self::Published { version_id } => {
+                format!("outcome=published reason=creationUncommitted versionId={version_id}")
+            }
             Self::SetAside => "outcome=setAside reason=raiseSignatureSpent".into(),
             Self::Completed { version_id } => format!("outcome=completed versionId={version_id}"),
             Self::Waiting {
@@ -309,7 +330,7 @@ impl Reconciled {
     /// Whether the plan is stuck where only an operator moves it on.
     fn is_stuck(&self) -> bool {
         match self {
-            Self::Diverged { .. } | Self::Unreadable { .. } => true,
+            Self::Diverged { .. } | Self::Unreadable { .. } | Self::Published { .. } => true,
             Self::Waiting { attempts, .. } => *attempts >= REPUBLISH_ATTEMPTS,
             _ => false,
         }
@@ -612,6 +633,18 @@ pub async fn reconcile_stalled(
         }
     }
     for plan in plans.stalled(clock(), APPLY_LEASE_SECS).await? {
+        if matches!(plan.subject, PlanSubject::Creation { .. }) {
+            match reconcile_creation(deps, &plan.preview_id, clock).await {
+                Ok(Some(r)) => out.push((plan.preview_id, r)),
+                Ok(None) => {}
+                Err(e) => warn!(
+                    preview_id = %plan.preview_id,
+                    error = %e,
+                    "a stalled key-role creation could not be reconciled this pass"
+                ),
+            }
+            continue;
+        }
         // A held raise of this VTA's own identity is settled by `own_raise`,
         // which switches the running VTA to its keys as it commits: a commit
         // here would leave it signing with the retired level-1 keys.
@@ -660,6 +693,123 @@ pub async fn reconcile_one(
     Ok(Some(outcome))
 }
 
+/// Settle the stalled creation plan `preview_id` (#3378 review, S2), once it
+/// has been claimed for [`APPLY_LEASE_SECS`] + [`CREATION_GRACE_SECS`] — long
+/// past any publish its request sent, so a host read is evidence (R1.1).
+/// `None` when it is not (yet) stalled that long, or someone else holds it.
+///
+/// | DID record here | published | what it does |
+/// |---|---|---|
+/// | yes | (it committed only after publishing) | finish the commit: keys activated, plan spent |
+/// | no | self-published: the entry leaves only in the answer to the request that commits it | set aside; the sweep destroys its keys |
+/// | no | the host serves nothing at its slot | set aside; the sweep destroys its keys |
+/// | no | the host serves its entry | left claimed with its keys, alerted and audited; the request sent again commits it |
+/// | no | the host serves something else | left, alerted |
+/// | no | no answer | wait |
+///
+/// A creation never holds an identity against anything (no identity exists
+/// until it commits), so nothing here signs or publishes.
+pub async fn reconcile_creation(
+    deps: &AppendDeps<'_>,
+    preview_id: &str,
+    clock: Clock<'_>,
+) -> Result<Option<Reconciled>, AppError> {
+    let plans = PlanStore::new(deps.plans_ks);
+    let Some(plan) = plans.get(preview_id).await? else {
+        return Ok(None);
+    };
+    match plan.state {
+        PlanState::Applying { since }
+            if clock().saturating_sub(since) >= APPLY_LEASE_SECS + CREATION_GRACE_SECS => {}
+        _ => return Ok(None),
+    }
+    let target = super::key_roles::creation_target(&plan);
+    let Some(claimed) = plans
+        .take_over(preview_id, clock(), APPLY_LEASE_SECS)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let Some(target) = target else {
+        warn!(preview_id, "a stalled creation plan's entry cannot be read");
+        let outcome = Reconciled::Unreadable {
+            host_version_id: None,
+        };
+        report(deps, &plans, preview_id, "unknown", &outcome, clock).await;
+        return Ok(Some(outcome));
+    };
+    let outcome = if crate::webvh_store::get_did(deps.webvh_ks, &target.did)
+        .await?
+        .is_some()
+    {
+        // The commit stopped after writing the record: published, finish it.
+        let log_entry =
+            super::key_roles::finish_creation(deps.webvh_ks, deps.keys_ks, &plans, claimed).await?;
+        plans.forget_observation(preview_id).await?;
+        super::refresh_resolver_doc_from_log(
+            deps.did_resolver,
+            &target.did,
+            &log_entry,
+            "reconciler",
+        )
+        .await;
+        Reconciled::Completed {
+            version_id: target.version_id.clone(),
+        }
+    } else {
+        let served = match &target.host {
+            None => Ok(None),
+            Some(h) => {
+                super::key_role_append::host_head_at(
+                    deps,
+                    &h.server_id,
+                    &h.path_label,
+                    h.domain.as_deref(),
+                    &target.did,
+                )
+                .await
+            }
+        };
+        match served {
+            Ok(None) => {
+                if !plans.set_aside(claimed, clock()).await? {
+                    return Err(AppError::Conflict(format!(
+                        "the stalled creation {preview_id} changed before it was set aside"
+                    )));
+                }
+                plans.forget_observation(preview_id).await?;
+                warn!(
+                    did = %target.did,
+                    preview_id,
+                    "an abandoned key-role creation was never published; it is set aside and \
+                     its pending keys go with the next plan sweep"
+                );
+                Reconciled::Abandoned
+            }
+            Ok(Some(v)) => {
+                let mut obs = plans.observation(preview_id).await?;
+                obs.host_version_id = Some(v.clone());
+                obs.host_read_at = Some(clock());
+                plans.observe(preview_id, &obs).await?;
+                if v == target.version_id {
+                    Reconciled::Published { version_id: v }
+                } else {
+                    Reconciled::Diverged {
+                        head: format!("host:{v}"),
+                    }
+                }
+            }
+            // No answer: nothing is known, the claim stays.
+            Err(_) => Reconciled::Waiting {
+                host_version_id: None,
+                attempts: 0,
+            },
+        }
+    };
+    report(deps, &plans, preview_id, &target.did, &outcome, clock).await;
+    Ok(Some(outcome))
+}
+
 /// Log, alert and audit one outcome; a stuck plan once, then at most every
 /// [`REALERT_SECS`].
 async fn report(
@@ -683,7 +833,19 @@ async fn report(
         if let Err(e) = plans.observe(preview_id, &obs).await {
             warn!(preview_id, error = %e, "a stuck plan's alert time was not recorded");
         }
-        error!(
+        if matches!(outcome, Reconciled::Published { .. }) {
+            error!(
+                security_alert = true,
+                did,
+                preview_id,
+                outcome = %outcome.detail(),
+                "a key-role creation is published at its host and was never committed here: \
+                 its request stopped after the publish. Its plan and pending keys are kept, never \
+                 dropped; the same request sent again commits it. `vta key-roles plans discard` \
+                 refuses it while the host serves it"
+            );
+        } else {
+            error!(
             security_alert = true,
             did,
             preview_id,
@@ -693,7 +855,8 @@ async fn report(
              attempt; it holds the identity against routine changes until an operator \
              discards it (`vta key-roles plans discard`). A revocation for compromise is not \
              held by it (VTI-KEY-182)"
-        );
+            );
+        }
     }
     vta_audit::record_with_detail_best_effort(
         deps.audit,
@@ -1398,10 +1561,15 @@ pub enum DiscardRefusal {
     #[error("no plan `{0}` is held")]
     NotFound(String),
     #[error(
-        "plan `{0}` is not a change being applied to an existing identity; the plan sweep \
-         sets aside every other plan when it lapses"
+        "plan `{0}` is not a change or creation being applied; the plan sweep sets aside \
+         every other plan when it lapses"
     )]
     NotStalled(String),
+    #[error(
+        "the creation's entry {0} was read served by its host: the identity is published and \
+         never discarded. Send the request that created it again to commit it"
+    )]
+    CreationPublished(String),
     #[error(
         "plan `{0}` was claimed {1} seconds ago and an apply may still be running; wait for \
          the apply lease ({APPLY_LEASE_SECS} seconds) to pass"
@@ -1571,6 +1739,9 @@ pub enum Discarded {
     /// its host serving the pre-raise log: quarantined with its keys, and the
     /// level-1 records' retirement marks lifted (#3342 review, S2).
     OwnRaiseWithdrawn(Box<Plan>),
+    /// A stalled creation nothing published: set aside, its pending keys
+    /// destroyed by the next plan sweep (#3378 review, S2).
+    CreationSetAside(Box<Plan>),
 }
 
 /// Discard the stalled plan `preview_id` — the operator escape (see the
@@ -1588,6 +1759,9 @@ pub async fn discard(
         .get(preview_id)
         .await?
         .ok_or_else(|| DiscardRefusal::NotFound(preview_id.to_string()))?;
+    if matches!(plan.subject, PlanSubject::Creation { .. }) {
+        return discard_creation(stores, &plans, plan, actor, reason, now).await;
+    }
     let PlanSubject::Identity { did } = &plan.subject else {
         return Err(DiscardRefusal::NotStalled(preview_id.to_string()).into());
     };
@@ -1719,6 +1893,143 @@ pub async fn discard(
     }
     plans.forget_observation(preview_id).await?;
     Ok(Discarded::Quarantined(Box::new(plan)))
+}
+
+/// Whether the stalled creation `plan` may be discarded at `now`, given
+/// whether its DID is committed here and what was recorded of its host. Pure.
+///
+/// Only a creation nothing can have published: past the apply lease, its DID
+/// not committed here, and self-published (its entry leaves the VTA only in
+/// the answer to the request that commits it). A hosted creation is judged by
+/// the running VTA's reconciler, which reads the host and sets an unpublished
+/// one aside itself ([`reconcile_creation`]); one whose entry the host was
+/// read serving is never discarded (#3378 review, S2).
+pub fn creation_discardable(
+    plan: &Plan,
+    committed_here: bool,
+    obs: &Observation,
+    now: i64,
+) -> Result<(), DiscardRefusal> {
+    let id = plan.preview_id.clone();
+    let PlanState::Applying { since } = plan.state else {
+        return Err(DiscardRefusal::NotStalled(id));
+    };
+    let age = now.saturating_sub(since);
+    if age < APPLY_LEASE_SECS {
+        return Err(DiscardRefusal::WithinLease(id, age));
+    }
+    let Some(target) = super::key_roles::creation_target(plan) else {
+        return Err(DiscardRefusal::NoHostEvidence(
+            "the creation's entry cannot be read by this build, so where it was published \
+             cannot be told"
+                .into(),
+        ));
+    };
+    if committed_here {
+        return Err(DiscardRefusal::EntryCommitted(target.version_id));
+    }
+    if target.host.is_none() {
+        return Ok(());
+    }
+    if obs.host_version_id.as_deref() == Some(target.version_id.as_str()) {
+        return Err(DiscardRefusal::CreationPublished(target.version_id));
+    }
+    Err(DiscardRefusal::NoHostEvidence(format!(
+        "the creation is published through a hosting service, and only the running VTA reads \
+         it: start the VTA, and its reconciler sets the creation aside once it is \
+         {}s past its claim and the host serves nothing at its slot",
+        APPLY_LEASE_SECS + CREATION_GRACE_SECS
+    )))
+}
+
+/// [`discard`] for a creation plan: set aside on the evidence
+/// [`creation_discardable`] requires, audited, so the plan sweep destroys its
+/// pending keys.
+async fn discard_creation(
+    stores: &DiscardStores<'_>,
+    plans: &PlanStore<'_>,
+    plan: Plan,
+    actor: &str,
+    reason: &str,
+    now: i64,
+) -> Result<Discarded, DiscardError> {
+    let preview_id = plan.preview_id.clone();
+    let did = super::key_roles::creation_target(&plan)
+        .map(|t| t.did)
+        .unwrap_or_else(|| "unknown".into());
+    let committed_here = crate::webvh_store::get_did(stores.webvh_ks, &did)
+        .await?
+        .is_some();
+    let obs = plans.observation(&preview_id).await?;
+    if let Err(refusal) = creation_discardable(&plan, committed_here, &obs, now) {
+        vta_audit::record_with_detail_best_effort(
+            stores.audit,
+            DISCARD_ACTION,
+            actor,
+            Some(&did),
+            "denied",
+            Some("cli"),
+            None,
+            Some(&format!(
+                "previewId={preview_id} creation refused: {refusal}"
+            )),
+        )
+        .await;
+        return Err(refusal.into());
+    }
+    // Audited before it happens: unaudited, it does not.
+    vta_audit::record_with_detail(
+        stores.audit,
+        DISCARD_ACTION,
+        actor,
+        Some(&did),
+        "success",
+        Some("cli"),
+        None,
+        Some(&format!(
+            "previewId={preview_id} creation caller={} pendingKeys=[{}] reason={reason}",
+            plan.caller,
+            pending_key_paths(&plan),
+        )),
+    )
+    .await
+    .map_err(|e| {
+        AppError::Internal(format!(
+            "the discard of {preview_id} was not made: its audit row could not be written ({e})"
+        ))
+    })?;
+    let set_aside = match plans.take_over(&preview_id, now, APPLY_LEASE_SECS).await? {
+        Some(claimed) => plans.set_aside(claimed, now).await?,
+        None => false,
+    };
+    if !set_aside {
+        // It changed since it was read: what the audit row above announced
+        // did not happen, and this row says so.
+        vta_audit::record_with_detail_best_effort(
+            stores.audit,
+            DISCARD_ACTION,
+            actor,
+            Some(&did),
+            "failure",
+            Some("cli"),
+            None,
+            Some(&format!(
+                "previewId={preview_id} creation not set aside: it changed"
+            )),
+        )
+        .await;
+        return Err(DiscardRefusal::NotStalled(preview_id).into());
+    }
+    plans.forget_observation(&preview_id).await?;
+    warn!(
+        security_alert = true,
+        did = %did,
+        preview_id = %preview_id,
+        actor,
+        "a stalled key-role creation was discarded by an operator; its pending keys go with \
+         the next plan sweep"
+    );
+    Ok(Discarded::CreationSetAside(Box::new(plan)))
 }
 
 /// Whether `plan` raises this VTA's own identity `did`: the raise marker names

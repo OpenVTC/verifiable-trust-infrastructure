@@ -15,9 +15,10 @@
 //!   with its entry and keys until its identity has provably moved on
 //!   ([`PlanStore::quarantine`]).
 //! - `provision:<holder>\0<request id>` — the creation a key-role
-//!   provisioning started, for a resubmission of the request to resume
+//!   provisioning started, for a resubmission of the request to resume, and
+//!   then its sealed answer until it expires
 //!   (`did_webvh::key_roles::create_provisioned_identity`, which reads and
-//!   writes it; nothing here iterates it).
+//!   writes it, and `sweep_sealed_provisions`; nothing here iterates it).
 //!
 //! Every change is one [`Batch`] whose preconditions are the rows as they were
 //! read, so two requests racing on one plan cannot both win: one batch is
@@ -596,14 +597,17 @@ impl<'a> PlanStore<'a> {
         Ok(out)
     }
 
-    /// Every identity plan claimed at least `lease_secs` before `now` — whose
-    /// applying request has stopped, or should have (the reconciler,
-    /// `operations::did_webvh::key_role_reconcile`).
+    /// Every plan claimed at least `lease_secs` before `now` — whose applying
+    /// request has stopped, or should have (the reconciler,
+    /// `operations::did_webvh::key_role_reconcile`): changes to an identity
+    /// and, since the #3378 review (S2), creations, which a request that is
+    /// never sent again would otherwise leave claimed for good with their
+    /// pending keys held. Callers tell the two apart by
+    /// [`Plan::subject`].
     pub async fn stalled(&self, now: i64, lease_secs: i64) -> Result<Vec<Plan>, AppError> {
         let mut out = Vec::new();
         for (_, raw) in self.ks.prefix_iter_raw(PLAN_PREFIX).await? {
             if let Ok(plan) = serde_json::from_slice::<Plan>(&raw)
-                && matches!(plan.subject, PlanSubject::Identity { .. })
                 && matches!(plan.state, PlanState::Applying { since }
                     if now.saturating_sub(since) >= lease_secs)
             {

@@ -946,8 +946,19 @@ is minted; grant the holder the context (`pnm acl create --did <holder>
 --role admin --contexts <context> --expires 1h`) and let it send the request,
 or create the identity with `vta/dids/create`, which holds for the step-up.
 A resubmission of the same signed request resumes a creation an earlier
-submission left unfinished rather than minting a second DID; once a bundle is
-sealed, the request is spent. `DID_METHOD=webs`,
+submission left unfinished rather than minting a second DID. Once a bundle is
+sealed it is kept for an hour, and the same request sent again in that time
+(a response lost on the way back) gets that same bundle, never one sealed
+again; after the hour the request is refused and the holder signs a new one.
+A request reusing an earlier one's nonce for another context, template,
+variables or recipient key is refused `vta/dids:previewStale`, never answered
+with the earlier identity. With an admin rollover the holder's own grant is
+retired only after the bundle is sealed, so a failure before that leaves the
+holder able to send the request again. A request that is never sent again
+leaves its creation to the reconciler: once its claim is
+`APPLY_LEASE_SECS` + 600 seconds old, a creation nothing published is set
+aside and its keys destroyed; one its hosting service serves is kept and
+alerted for an operator, never dropped. `DID_METHOD=webs`,
 `DID_METHOD=scid` and `SCID_ALSO_KNOWN_AS=true` are refused for a key-role
 template. A level-1 template is provisioned exactly as before.
 

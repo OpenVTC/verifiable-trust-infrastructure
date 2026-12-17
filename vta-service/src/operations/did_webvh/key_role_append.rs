@@ -1765,16 +1765,39 @@ pub(super) async fn served_log(
         .await
 }
 
+/// The `versionId` the hosting service `server_id` names as the head of the
+/// slot `path_label` (in `domain`) — for a creation, which has no DID record
+/// yet (`key_role_reconcile`). `None` when it serves nothing there.
+pub(super) async fn host_head_at(
+    deps: &AppendDeps<'_>,
+    server_id: &str,
+    path_label: &str,
+    domain: Option<&str>,
+    did: &str,
+) -> Result<Option<String>, AppError> {
+    host_client_for(deps, server_id, did)
+        .await?
+        .latest_version_id(path_label, domain)
+        .await
+}
+
 async fn host_client<'a>(
     deps: &AppendDeps<'a>,
     record: &WebvhDidRecord,
 ) -> Result<crate::webvh_host::WebvhHostClient<'a>, AppError> {
-    let server = webvh_store::get_server(deps.webvh_ks, &record.server_id)
+    host_client_for(deps, &record.server_id, &record.did).await
+}
+
+async fn host_client_for<'a>(
+    deps: &AppendDeps<'a>,
+    server_id: &str,
+    did: &str,
+) -> Result<crate::webvh_host::WebvhHostClient<'a>, AppError> {
+    let server = webvh_store::get_server(deps.webvh_ks, server_id)
         .await?
         .ok_or_else(|| {
             AppError::NotFound(format!(
-                "webvh server `{}` referenced by {} is missing",
-                record.server_id, record.did
+                "webvh server `{server_id}` referenced by {did} is missing"
             ))
         })?;
     super::create_path_host_client(
