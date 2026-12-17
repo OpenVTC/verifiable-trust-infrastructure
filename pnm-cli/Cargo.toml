@@ -85,3 +85,9 @@ unsafe_code = "deny"
 needless_pass_by_value = "allow"
 too_many_arguments = "allow"
 type_complexity = "allow"
+
+# Not called from this crate: `libdbus-sys` is named only so the
+# `vendored-dbus` feature can turn on its `vendored` feature (the keyring's
+# Linux store is what links it).
+[package.metadata.cargo-machete]
+ignored = ["libdbus-sys"]
