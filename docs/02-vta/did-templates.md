@@ -589,8 +589,8 @@ Only `vta/did-templates/*/3.2` stores or returns one; 3.1 callers never see it.
 Built-ins: `vtc-key-roles`, `vtn-key-roles`, `vta-key-roles` and
 `persona-key-roles` (`vta_sdk::did_templates::KEY_ROLE_BUILTIN_NAMES`).
 `vta-key-roles` is also the layout of a VTA's own identity: setup mints it
-there at level 2, the default for a new VTA (`key_assurance_level = 1`
-opts out, see [non-interactive setup](non-interactive-setup.md)), adding the ML-KEM-1024
+there at level 2 when asked (`key_assurance_level = 2`; level 1 is the
+default, see [non-interactive setup](non-interactive-setup.md)), adding the ML-KEM-1024
 `messaging` key and the VTA's services, and `vta/dids/upgrade/1.3` raises a
 level-1 VTA to it.
 

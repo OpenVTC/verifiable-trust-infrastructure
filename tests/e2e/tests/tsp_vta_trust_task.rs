@@ -147,7 +147,7 @@ async fn upsert_with_tsp_secret(
     let mut doc: TrustTask<Value> = serde_json::from_value(json!({
         "id": id,
         "type": TASK_VAULT_UPSERT_0_4,
-        "issuedAt": chrono::Utc::now().to_rfc3339(),
+        "issuedAt": vta_sdk::tt_time::rfc3339_offset(std::time::SystemTime::now()).unwrap(),
         "issuer": issuer,
         "recipient": recipient,
         "payload": {

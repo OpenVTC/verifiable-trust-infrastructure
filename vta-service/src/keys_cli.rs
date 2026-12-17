@@ -4,15 +4,7 @@ use crate::cli_store::CliStore;
 use crate::config::AppConfig;
 use crate::keys::seed_store::create_seed_store;
 use crate::keys::{self, KeyRecord, KeyStatus};
-
-/// Format a UTC `DateTime` as a readable local-timezone string with ISO offset.
-///
-/// Internal representation stays UTC; CLI output converts to operator locale.
-fn format_local_datetime(dt: chrono::DateTime<chrono::Utc>) -> String {
-    dt.with_timezone(&chrono::Local)
-        .format("%Y-%m-%d %H:%M:%S %:z")
-        .to_string()
-}
+use vta_cli_common::time_fmt::{Layout, format_local};
 
 pub async fn run_keys_list(
     config_path: Option<PathBuf>,
@@ -155,13 +147,10 @@ pub async fn run_keys_seeds_list(
         eprintln!("  Status:      {status}");
         eprintln!(
             "  Created:     {}",
-            format_local_datetime(record.created_at.into())
+            format_local(record.created_at, Layout::Full)
         );
         if let Some(retired_at) = record.retired_at {
-            eprintln!(
-                "  Retired:     {}",
-                format_local_datetime(retired_at.into())
-            );
+            eprintln!("  Retired:     {}", format_local(retired_at, Layout::Full));
         }
         if record.seed_hex.is_some() {
             eprintln!("  Storage:     archived in local store");
@@ -232,7 +221,7 @@ fn print_key_record(record: &KeyRecord) {
     }
     eprintln!(
         "  Created:     {}",
-        format_local_datetime(chrono::DateTime::<chrono::Utc>::from(record.created_at))
+        format_local(record.created_at, Layout::Full)
     );
     eprintln!();
 }

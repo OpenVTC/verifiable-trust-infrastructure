@@ -1180,8 +1180,9 @@ interleaved because D4 pulls them forward.
    the bindings its attestation key was signable through
    `keys/sign-document`.) Its `messaging` key, which signs nothing, is not
    bound yet.
-   *Slice 6, as built (decision B; the default is now level 2, by the
-   user's decision of 2026-12-16):* a new install mints its own did:webvh
+   *Slice 6, as built (decision B; the default was level 2 by the user's
+   decision of 2026-12-16, and is level 1 again since 2026-12-17 — see the
+   reversal below):* a new install mints its own did:webvh
    (and its did:scid:vh alias) at level 2 (VTI-KEY-196, VTI-KEY-197,
    VTI-KEY-223, VTI-KEY-224, VTI-VTA-008) unless it opts out with
    `key_assurance_level = 1` on `[vta_did] kind = "create_webvh"` in a
@@ -1249,6 +1250,27 @@ interleaved because D4 pulls them forward.
    document whose keys a rotation may have retired, so boot refuses instead. A
    backup restore carries the marker as an ordinary `webvh` row beside the
    two TEE rows.
+   *The default reversed (the user's decision of 2026-12-17):* the 12-17
+   nightlies showed the level-2 default breaking the operator guides. On a
+   level-2 VTA, provisioning an integration signs the authorization
+   credential through `vta/dids/attest` as the VTA's own identity
+   (VTI-VTA-009), which needs `sign-attestation` for the VTA's DID, i.e. a
+   super-admin — while `vtc setup` (and OpenVTC's setup) told the operator to
+   run a grant scoped to one context, which can never pass. And the nightly
+   mediator, DID host, trust registry and OpenVTC still embed vta-sdk
+   0.111.0, which cannot verify a level-2 VTA's proof sets. So new VTAs
+   default to level 1 again, in `vta setup` (the wizard's prompt lists
+   Level 1 first, and an unset `key_assurance_level` in a `--from` file is 1,
+   with `portable`, `pre_rotation_count` and the advanced modes accepted as
+   before) and in the enclave (an unset `[tee.kms] key_assurance_level` is
+   1). Level 2 stays available by choosing it explicitly, with the same
+   refusals beside it. Existing level-2 VTAs and their raise marker are
+   untouched: only the default for new installs changed. `vtc setup`'s hint
+   now prints the super-admin grant (`pnm acl create --did <did> --role admin
+   --expires 1h --handoff`, no `--contexts`) when the VTA's own DID is a
+   key-role identity, and on the VTA's refusal. This holds until peers ship
+   vta-sdk 0.112.0 or later and the VTC can run against a level-2 VTA
+   (services slices 3–4).
    *Slice 7, as built (decisions B and C: opt-in, no restart, no new DID):*
    `vta/dids/upgrade/1.3` raises the VTA's own did:webvh or did:scid identity
    in place (VTI-KEY-147); 1.1 and 1.2 still refuse it, naming 1.3, the only

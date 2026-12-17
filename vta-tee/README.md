@@ -13,8 +13,8 @@ local/dev VTA builds it behind the `tee` feature.
   carve-out.
 - **`did_autogen`** — first-boot identity reconciliation (store wins, a baked
   `vta_did` is persisted, template and did:webs together are refused) and the
-  level-1 did:webvh mint (`[tee.kms] key_assurance_level = 1`). Level 2, the
-  default, is minted above this crate, by `vta_service::tee_webvh`.
+  level-1 did:webvh mint (`[tee.kms] key_assurance_level = 1`, the default).
+  Level 2, opt-in, is minted above this crate, by `vta_service::tee_webvh`.
 - **`mnemonic_guard`** — the one-shot, timed, zeroized mnemonic export window.
 
 Depends only on the extracted leaf/foundation crates (`vti-common`,

@@ -151,7 +151,15 @@ async fn collect_interactive(
     //    before asking them anything else).
     let setup_key = EphemeralSetupKey::generate()
         .map_err(|e| AppError::Internal(format!("failed to generate ephemeral setup key: {e}")))?;
-    print_acl_step(&inputs, &setup_key);
+    // A VTA whose own identity is at key assurance level 2 provisions only
+    // for a super-admin (VTI-VTA-009): read it off its DID document so the
+    // grant printed is one that can pass. Unknown (the document did not
+    // resolve) prints the scoped form, and the VTA's refusal names the fix.
+    let needs_super_admin =
+        vta_sdk::provision_client::grant::vta_provisioning_needs_super_admin(&inputs.vta_did)
+            .await
+            .unwrap_or(false);
+    print_acl_step(&inputs, &setup_key, needs_super_admin);
     if !Confirm::new()
         .with_prompt("Has the ACL grant been created at the VTA?")
         .default(false)
@@ -2113,7 +2121,15 @@ fn provision_failed(msg: &str) -> AppError {
         "failed to send message",
     ];
     let lower = msg.to_ascii_lowercase();
-    let hint = if TRANSPORT_MARKERS.iter().any(|m| lower.contains(m)) {
+    let hint = if lower.contains("sign-attestation") {
+        // A level-2 VTA's refusal (VTI-VTA-009): the SDK's message already
+        // carries the corrected commands; the scoped hint below would
+        // contradict them.
+        "This VTA's own identity is at key assurance level 2: the ephemeral DID needs the \
+         super-admin grant (`pnm acl create --did <did> --role admin --expires 1h --handoff`, \
+         no --contexts), not one scoped to the context. Alternatively, provision against a VTA \
+         at key assurance level 1."
+    } else if TRANSPORT_MARKERS.iter().any(|m| lower.contains(m)) {
         "The VTA accepted the request but could not complete it — this is a transport failure \
          between the VTA and one of its peers (its DID-hosting server or mediator), not an \
          authorization problem. Check the VTA's own logs for the operation that stalled, and \
@@ -2160,6 +2176,24 @@ mod provision_failed_tests {
             rendered.contains("pnm contexts create"),
             "the default hint must survive: {rendered}"
         );
+    }
+
+    /// A level-2 VTA's refusal names the super-admin grant, never the scoped
+    /// one it refused (VTI-VTA-009).
+    #[test]
+    fn a_level_two_refusal_names_the_super_admin_grant() {
+        let err = provision_failed(
+            "Provisioning failed after auth. (provision-integration call failed: forbidden: \
+             provisioning an integration issues its authorization credential as this VTA's own \
+             identity, which is at key assurance level 2 or 3, so the caller must hold \
+             sign-attestation for it)",
+        );
+        let rendered = format!("{err:?}");
+        assert!(
+            rendered.contains("pnm acl create --did <did> --role admin --expires 1h --handoff"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("pnm contexts create"), "{rendered}");
     }
 
     /// A genuine permission failure keeps the ACL hint too — "forbidden" is
@@ -2396,32 +2430,131 @@ fn intro_banner() {
     println!();
 }
 
-fn print_acl_step(inputs: &WizardInputs, setup_key: &EphemeralSetupKey) {
+fn print_acl_step(inputs: &WizardInputs, setup_key: &EphemeralSetupKey, needs_super_admin: bool) {
     println!();
     println!("\x1b[1;33m── Operator action required ──\x1b[0m");
-    println!();
-    println!("Authorize this ephemeral DID at the VTA before continuing:");
-    println!();
-    println!("  DID:      {}", setup_key.did);
-    println!("  Context:  {}", inputs.context);
-    println!();
-    println!(
-        "Run on a machine with PNM admin access to the VTA ({}):",
-        inputs.vta_did
+    print!(
+        "{}",
+        acl_step_text(
+            &inputs.context,
+            &inputs.vta_did,
+            &setup_key.did,
+            needs_super_admin
+        )
     );
-    println!();
-    println!(
-        "  {}",
-        VtcHostMessages.pnm_admin_command_hint(&inputs.context, &setup_key.did)
+}
+
+/// What the operator runs at the VTA to authorize the ephemeral setup DID.
+///
+/// At level 1 that is the context-scoped grant. At level 2 the VTA signs the
+/// community's authorization credential as its own identity (VTI-VTA-009),
+/// which needs `sign-attestation` for it — a super-admin's — so a grant
+/// scoped to the context can never pass: print the super-admin form, no
+/// `--contexts`, with why and the level-1 alternative.
+fn acl_step_text(context: &str, vta_did: &str, setup_did: &str, needs_super_admin: bool) -> String {
+    use std::fmt::Write as _;
+    use vta_sdk::provision_client::grant;
+
+    let mut out = String::new();
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Authorize this ephemeral DID at the VTA before continuing:"
     );
-    println!();
-    println!("  If the context already exists, grant admin access to the ephemeral DID instead:");
-    println!();
-    println!(
-        "  pnm acl create --did {} \\\n    --role admin --contexts {} --expires 1h --handoff",
-        setup_key.did, inputs.context,
+    let _ = writeln!(out);
+    let _ = writeln!(out, "  DID:      {setup_did}");
+    let _ = writeln!(out, "  Context:  {context}");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Run on a machine with PNM admin access to the VTA ({vta_did}):"
     );
-    println!();
+    let _ = writeln!(out);
+    if needs_super_admin {
+        let _ = writeln!(
+            out,
+            "  This VTA's own identity is at key assurance level 2, so the ephemeral DID needs a"
+        );
+        let _ = writeln!(
+            out,
+            "  super-admin grant (no --contexts). Create the context if it does not exist yet:"
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  pnm contexts create --id {context} --name \"VTC\"");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  then grant the ephemeral DID:");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "  {}",
+            grant::super_admin_grant_command(setup_did, true, false)
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  Why: {}.", grant::SUPER_ADMIN_GRANT_WHY);
+        let _ = writeln!(out, "  {}", grant::LEVEL_ONE_ALTERNATIVE);
+    } else {
+        let _ = writeln!(
+            out,
+            "  {}",
+            VtcHostMessages.pnm_admin_command_hint(context, setup_did)
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "  If the context already exists, grant admin access to the ephemeral DID instead:"
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "  pnm acl create --did {setup_did} \\\n    --role admin --contexts {context} --expires 1h --handoff"
+        );
+    }
+    let _ = writeln!(out);
+    out
+}
+
+#[cfg(test)]
+mod acl_step_tests {
+    use super::acl_step_text;
+
+    const SETUP: &str = "did:key:z6MkSetup";
+    const VTA: &str = "did:webvh:QmVta:vta.example";
+
+    /// A level-1 VTA: the context-scoped grant, as before.
+    #[test]
+    fn a_level_one_vta_gets_the_context_scoped_grant() {
+        let text = acl_step_text("vtc", VTA, SETUP, false);
+        assert!(text.contains("--admin-did did:key:z6MkSetup"), "{text}");
+        assert!(text.contains("--role admin --contexts vtc"), "{text}");
+    }
+
+    /// VTI-VTA-009: against a level-2 VTA the hint prints the super-admin
+    /// form — no `--contexts` anywhere — with why and the level-1
+    /// alternative.
+    #[test]
+    fn a_level_two_vta_gets_the_super_admin_grant() {
+        let text = acl_step_text("vtc", VTA, SETUP, true);
+        assert!(
+            text.contains(
+                "  pnm acl create --did did:key:z6MkSetup --role admin --expires 1h --handoff\n"
+            ),
+            "{text}"
+        );
+        // No command carries `--contexts` (the why names the flag).
+        assert!(
+            text.lines()
+                .filter(|l| l.trim_start().starts_with("pnm "))
+                .all(|l| !l.contains("--contexts")),
+            "{text}"
+        );
+        assert!(!text.contains("--admin-did"), "{text}");
+        assert!(
+            text.contains("pnm contexts create --id vtc --name \"VTC\"\n"),
+            "{text}"
+        );
+        assert!(text.contains("VTI-VTA-009"), "{text}");
+        assert!(text.contains("key assurance level 1"), "{text}");
+    }
 }
 
 fn default_data_dir_for(config_path: &std::path::Path) -> PathBuf {

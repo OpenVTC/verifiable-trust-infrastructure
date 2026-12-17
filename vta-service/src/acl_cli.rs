@@ -4,7 +4,6 @@ use crate::acl::{
 };
 use crate::cli_store::CliStore;
 use crate::config::AppConfig;
-use chrono::{TimeZone, Utc};
 use dialoguer::Confirm;
 #[allow(unused_imports)]
 use std::ops::Deref as _;
@@ -566,12 +565,14 @@ fn format_role(entry: &AclEntry) -> String {
     }
 }
 
+/// `epoch` (Unix seconds) in the operator's local time; the bare number where it
+/// is past what the layout writes (the year 9999).
 fn format_timestamp(epoch: u64) -> String {
-    match Utc.timestamp_opt(epoch as i64, 0) {
-        chrono::LocalResult::Single(dt) => dt
-            .with_timezone(&chrono::Local)
-            .format("%Y-%m-%d %H:%M:%S %:z")
-            .to_string(),
+    use vta_cli_common::time_fmt::{Layout, format_local};
+    // 9999-12-31T23:59:59Z: later instants have no four-digit year.
+    const LAST: u64 = 253_402_300_799;
+    match std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(epoch)) {
+        Some(at) if epoch <= LAST => format_local(at, Layout::Full),
         _ => format!("{epoch}"),
     }
 }

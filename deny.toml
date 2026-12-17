@@ -99,11 +99,12 @@ ignore = [
 
   { id = "RUSTSEC-2026-0543", reason = """
   chrono is unmaintained (chronotope/chrono#1768); all versions, no fix, and
-  no vulnerability is reported, only the status. It is pervasive: the
-  workspace's own crates use it directly, and it arrives again through
-  affinidi-tdk, affinidi-data-integrity, the mediator and regorus, so it
-  cannot leave the graph until those move too. Drop when the workspace and
-  the affinidi-tdk-rs stack have migrated to `jiff` or `time`.
+  no vulnerability is reported, only the status. No workspace crate depends
+  on it (they keep time in std types, with affinidi-time and jiff); it is
+  reached only through third-party crates: regorus (Rego's time builtins,
+  kept by decision, since operators upload Rego that may use `time.*`),
+  object_store, and rmcp / schemars in the MCP bridges. Drop when those
+  leave chrono.
   """ },
 
   { id = "RUSTSEC-2026-0555", reason = """
@@ -165,13 +166,12 @@ ignore = [
 
   { id = "RUSTSEC-2026-0543", reason = """
   chrono is unmaintained (informational; no vulnerability, no patched
-  release). It is not removable here alone: 36 workspace crates use it
-  directly, and the Affinidi TDK, messaging SDK, mediator, data-integrity
-  and didwebvh-rs crates all expose it in their APIs, so every one of them
-  must move first. "Unmaintained" is the only flagged risk.
+  release). No workspace crate depends on it any more; it is reached only
+  through regorus (Rego's time builtins, kept by decision), object_store,
+  and rmcp / schemars in the MCP bridges. "Unmaintained" is the only
+  flagged risk.
 
-  Drop when the workspace and those dependencies have migrated to jiff or
-  time (the advisory's recommended alternatives).
+  Drop when those dependencies leave chrono.
   """ },
 
   { id = "RUSTSEC-2026-0555", reason = """

@@ -447,8 +447,9 @@ async fn main() {
     }
 
     // ── Mint the did:webvh at key assurance level 2 on first boot ──
-    // The default for `[tee.kms] vta_did_template` (VTI-KEY-196;
-    // `key_assurance_level = 1` leaves the mint to `did_autogen` above). After
+    // Only when `[tee.kms] key_assurance_level = 2` asks for it (VTI-KEY-196;
+    // level 1, the default again since 2026-12-17, leaves the mint to
+    // `did_autogen` above, and this step does nothing). After
     // the reconciliation, which restores an established identity; through the
     // creation `vta setup` runs, on the first-boot authority only this call
     // site holds. Fail-closed like the steps above.
