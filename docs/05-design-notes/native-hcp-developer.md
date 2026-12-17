@@ -1,8 +1,8 @@
 # A developer kit for native HCP and wallet sign-in
 
-Status: **proposal for review, not a plan.** Nothing is built. **Most of the code it describes would live in a new
-repository that does not exist yet** (proposed: `vta-developer-kit` under `OpenVTC`, Apache-2.0), and this note asks the
-maintainers to create it (§5, G1). This repository would take only the Rust client gaps (§3.9) and, under its own
+Status: **proposal for review, not a plan.** Nothing is built. The maintainers have reviewed it and agreed it as a
+design, with the changes recorded in §5. **Most of the code it describes would live in a new repository that does not
+exist yet** (`vta-developer-kit` under `OpenVTC`, Apache-2.0), which the maintainers will create. This repository would take only the Rust client gaps (§3.9) and, under its own
 proposal, the OIDC provider ([draft pull request #3389][oidc]). This note and its plan move to the new repository once
 it exists.
 Companion to: [`native-hcp-developer-plan.md`](native-hcp-developer-plan.md) (the steps).
@@ -67,9 +67,9 @@ wallet; an operator running the application's server.
 
 | Tier | What works at its end |
 |---|---|
-| P0 | A TypeScript app connects a visitor from one code, reads what they approved, keeps the temporary grant over a restart until it expires, and stops on revoke |
-| P1 | Apps also sign a visitor in, including an app the wallet has not met, in TypeScript and Rust; the Rust client gaps R1 to R3 |
-| P2 | A connection the person chooses to keep, one scan with no number, a checked app name, a Python client on the VTI team's planned Trust Tasks library; the connect service |
+| P0 | A TypeScript app connects a visitor from one code, with a number to type (a stopgap, §3.3), reads what they approved, keeps the temporary grant over a restart until it expires, and stops on revoke |
+| P1 | The visitor connects with one scan and no number; apps also sign a visitor in, including an app the wallet has not met, in TypeScript and Rust; the Rust client gaps R1 to R4 |
+| P2 | A connection the person chooses to keep, a checked app name, a Python client on the VTI team's planned Trust Tasks library; the connect service |
 
 ## 2. How it works today (read on 2026-12-17)
 
@@ -128,7 +128,8 @@ This repository at `main` `27fd872f4`; the VTI specification at `trustoverip/dtg
 6. Each module says, in its README and discovery answer, where end-to-end proof stops.
 7. A module never substitutes for a native library. A supported language is one that has a native library.
 8. All of the kit's native work is built before its modules. The one exception is native work that waits on an upstream
-   library (the Python client), which does not hold the connect service back.
+   library (the Python client), which does not hold the connect service back. The maintainers set the same order across
+   proposals: the native libraries are built before the OIDC provider and the connect service.
 
 ### 3.2 The SDK interface
 
@@ -165,7 +166,8 @@ Sign-in is not an HCP operation, and has two halves (§3.4).
 
 ### 3.3 The connect scan
 
-A site starts knowing no VTA.
+A site starts knowing no VTA. There are two ways: the **connect scan** below, which works with the wallet as it is and is
+the P0 stopgap, and **one scan** (P1), which replaces it.
 
 1. The client mints a `did:key` (the grant client), a request id (a lower-case v4 UUID) and a `did:peer` on the site's
    mediator for the answer.
@@ -177,16 +179,22 @@ A site starts knowing no VTA.
 4. The client sends `hcp/grants/request` on thread `urn:uuid:<request id>`.
 5. The site shows a match number: the first 4 bytes of `SHA-256(UTF-8(threadId) || 0x00 || UTF-8(clientVid))` as an
    unsigned big-endian integer, modulo 10000, written as 4 digits with leading zeros. The person types it in the wallet
-   and approves.
+   and approves. The number is Keyring's convention: it is computed from what the code carries, so it does not stop a
+   code relayed to another page, and it can be skipped (§3.8). It is not to be made a requirement.
 
 **None of this is in a specification, and P0 departs from one requirement.** VTI-LNK-046 says a new flow is added to the
 links specification's registry. The `vta-ask` flow and the connect flow the wallet goes on to
-(`https://link.trustoverip.org/vti/flow/hcp-connect/0.1`) are not registered; the answer's message type and the match
-number are Keyring's own conventions. The resolution is G3 (§5); until then the departure belongs in the
-specification's divergence register (Appendix F).
-**Assumption:** the TypeScript library uses them as they are in P0 and moves when G3 is answered. A flow URI on a host
-the kit controls, which VTI-LNK-040's absolute `_type` form allows, was not chosen: the kit has no such host, and Keyring would have to change to accept it.
-Fallback: the visitor gives the site their VTA's address by hand, which has no code and no number.
+(`https://link.trustoverip.org/vti/flow/hcp-connect/0.1`) are not registered, and the answer is a private,
+unauthenticated DIDComm message type. The maintainers agreed to specify the scan (§5, G3): register the two flows, and
+define the VTA's answer as a signed Trust Task that replaces `keyring/hcp/vta-answer/1.0`, so any wallet and client can
+interoperate. The number stays a Keyring convention. Until then the departure belongs in the specification's divergence
+register (Appendix F).
+A signature shows which DID answered and that the answer was not altered; it does not show that the answerer is the
+person at the screen, so the visitor's confirmation of §3.2 stays.
+**Assumption:** the TypeScript library uses Keyring's conventions as they are in P0 and moves to the signed task when it
+is published. A flow URI on a host the kit controls, which VTI-LNK-040's absolute `_type` form allows, was not chosen:
+the kit has no such host, and Keyring would have to change to accept it. Fallback: the visitor gives the site their
+VTA's address by hand, which has no code and no number.
 
 The client takes the first answer and ignores the rest. The same phone scanning twice is told the code was already
 answered. A second phone is not told: its answer is ignored and it ends at the number or at expiry.
@@ -195,9 +203,26 @@ answered. A second phone is not told: its answer is ignored and it ends at the n
 person elects (`hcp/grants/elect`, [`hcp.md`](hcp.md)), and the wallet asks them then. It needs the wallet to stop
 declining such requests and to send the election (§3.10).
 
-**One scan (P2).** The site shows one `hcp-fetch` code, the wallet sends `hcp/grants/fetch-request/0.2`, the VTA
-fetches the site's signed request and pushes the grant after approval. There is no number. Because the VTA contacts the
-site before approval, the wallet asks "tell this site your VTA's address?" before sending, as it does today.
+**One scan (P1).** The site shows one `hcp-fetch` code, the wallet sends `hcp/grants/fetch-request/0.2` to the person's
+own VTA, the VTA fetches the site's signed request and pushes the grant after approval. There is no number and no private
+message type, and the person approves in their own wallet. Because the VTA contacts the site before approval, the wallet
+asks "tell this site your VTA's address?" before sending. What it needs, read against the published task and the code:
+
+- **The task exists and the VTA serves it.** `fetch-request` 0.2 does not require the site to know the VTA when it shows
+  the code: the site learns it from the fetch.
+- **The Rust client does (R4).** `vta-hcp-client` 0.9.0 needs the VTA's DID before it makes the code, takes a fetch only
+  from that VTA, and speaks TSP only. R4 is a code made before the VTA is known, the site on a mediator of its own, over
+  DIDComm as well as TSP. The TypeScript library does the same.
+- **The wallet sends it.** Keyring does not send `fetch-request` today (§3.10).
+- **The flow is registered.** `https://link.trustoverip.org/vti/flow/hcp-fetch/0.1` is not in the links specification's
+  registry (VTI-LNK-046).
+- **It is proven.** The client's one-scan start has not yet run against a live VTA and mediator.
+
+**One scan does not by itself stop a relayed code.** A code copied from the real site to another page still names the
+session that first showed it, so an approval fills that session. The published task's own security section covers
+someone else fetching first, not this. What would let a person notice it is a checked app name on the approval (R5, P2),
+and §5 asks about that (G4). Anyone who sees the code can also fetch it first with their own VTA, so the visitor's
+confirmation of §3.2 stays.
 
 ### 3.4 Sign-in
 
@@ -212,9 +237,9 @@ two halves:
 **Binding rule.** The server binds each sign-in request to the browser that started it and gives the session only to
 a `redeem` from that browser, so a sign-in started in one browser cannot set a session in another.
 
-- `vti-oob-server` hands a host no inbound cookie, so the Rust server uses the mechanism of #3389 §3.2 rule 3 (the
-  host's own door reads the cookie, and the library's `audit` hook records the binding). Fallback: a `vti-oob-server`
-  change that passes inbound cookies to the host.
+- `vti-oob-server` hands a host no inbound cookie today. A small, additive prerequisite change adds them to its
+  `HttpContext`, and the Rust server binds on that. It is step 0a of the OIDC provider's plan ([#3389][oidc]); the kit's
+  Rust sign-in needs it first, so it is built with the Rust sign-in and does not wait for the provider.
 - The cookie is `__Host-`, `Secure`, `HttpOnly`, `SameSite=Lax`. A fresh session id is issued at `redeem`; an id the
   browser brought is never reused.
 - The browser key is a non-extractable WebCrypto key.
@@ -224,17 +249,19 @@ TypeScript. Fallback: the kit implements its own.
 
 ### 3.5 Keeping grants across restarts
 
-The grant store is the existing `vta-sdk` `SessionStore`, not a new one: it already picks a backend (OS keyring, Azure
-Key Vault, a file only by explicit choice, or refusal) and `ClientSecrets` already keeps the client identity in it. It
-is extended with a grant record per handle: VTA DID, thread id, grant id, the grant as answered without its token,
+Grants are kept where `vta-sdk`'s `SessionStore` already keeps the client identity (`ClientSecrets`): it picks a backend
+(OS keyring, Azure Key Vault, a file only by explicit choice, or refusal). `SessionStore` is shaped around sessions, so
+`vta-sdk` gets a general **sealed-record** API over the same backends, which knows nothing of HCP. The HCP grant record
+type lives in `vta-hcp-client`, one per handle: VTA DID, thread id, grant id, the grant as answered without its token,
 whether it is confirmed, the token and its end. TypeScript follows the same rules.
 
 - **Surviving a restart** means: a temporary grant is used again after the restart until it expires (24 hours at most).
   Then the person connects again.
 - **Secret-store backends** (keyring, Azure) protect the record themselves.
 - **The plaintext file backend** takes a grant record only with a seal key the operator supplies: the client's key and the
-  token are sealed with AES-256-GCM (the workspace's `aes-gcm`, as `vti-common/src/store/encryption.rs` uses it), with the
-  record's key as associated data. With no seal key no grant is written, and after a restart the person connects again.
+  token are sealed with AES-256-GCM (the workspace's `aes-gcm`, as `vti-common/src/store/encryption.rs` uses it), with a
+  fresh random 96-bit nonce on every write, never reused when a record is rewritten, and the record's key as associated
+  data. With no seal key no grant is written, and after a restart the person connects again.
   Keeping an identity alone (`ClientSecrets::store`) is unchanged.
 - A persistent grant (P2) stores no token: the client's key renews it. It lapses past the renewal horizon.
 - The record is written before a grant is reported as granted. After a restart each grant is read (`read-own`) before it
@@ -246,8 +273,8 @@ whether it is confirmed, the token and its end. TypeScript follows the same rule
 handles and tokens; the OIDC provider its service identity and token-signing keys. **A person's keys stay in their
 VTA.**
 
-**Connect service** (in the kit, Rust). For a language with no native library yet, and the fallback for Python until the
-Python client exists. A process beside the application that
+**Connect service** (in the kit, Rust). For a language with no native library. Python is to be a native language (the
+kit's Python client builds on the VTI team's library, P2) and uses the service only until then. A process beside the application that
 holds them and offers the interface as JSON over a Unix socket or loopback, one
 `POST /v1/<operation>` each. Callers authenticate with a configured secret; the application's name comes from its
 configuration. It serves loopback only and needs a bearer secret, as `--listen` does in `vti-mcp-common`
@@ -256,8 +283,8 @@ configuration. It serves loopback only and needs a bearer secret, as `--listen` 
 **OIDC provider** ([#3389][oidc]). For software that only speaks OpenID Connect. That proposal is the authority and is
 not repeated here. What connects the two:
 
-- **First sign-in.** The provider is a service the person has not met. Its G3 asks whether adding it on a consent screen
-  meets VTI-LNK-101; §3.7 is that screen. Until then a linked agent needs a vault entry for it made by hand (§3.7).
+- **First sign-in.** The provider is a service the person has not met. The maintainers agreed that adding it on a consent
+  screen meets VTI-LNK-101; §3.7 is that screen. Until then a linked agent needs a vault entry for it made by hand (§3.7).
 - **Admission.** The provider admits only DIDs on an allow list, so a person given a new identity must be able to send it
   to the operator first (§3.7).
 - **The app behind it.** The wallet's approval names the provider, not the app. That proposal lists the specification
@@ -304,7 +331,7 @@ A Keyring change, needed by both the kit's sign-in and the OIDC provider.
 |---|---|---|
 | The application's server is taken over | only what was granted; revocation stops new reads | what was read is gone |
 | The grant store is copied | secrets sealed (§3.5) | the seal key and the running process |
-| **A connect code is copied to another page**, so a person approves for the wrong app | short lifetime | **The match number does not help**: it is computed from what the code carries. The label is the app's own claim until a checked name exists (P2) |
+| **A connect or one-scan code is copied to another page**, so a person approves for someone else's session | short lifetime | **Neither the match number nor one scan stops it** (§3.3). The label is the app's own claim until a checked name exists (P2) |
 | **The number step is skipped** | the connect screen requires it | It is Keyring's convention only: approving the same request from the wallet's ordinary Requests screen asks no number, and another wallet need not ask one |
 | **Someone else answers a "which VTA?" code first** with their own VTA, and the visitor's page fills with their data | the code is shown only on the visitor's screen; the visitor MUST confirm what arrived (§3.2) | **The answer is not authenticated**: confirmation relies on the visitor noticing |
 | The answer names a hostile or internal host | host rules on the VTA DID and mediator (§3.3) | a public host of the attacker's choosing is still contacted |
@@ -321,13 +348,16 @@ Gaps in `vta-hcp-client`, each useful on its own; the kit's TypeScript path need
 
 | Gap | Tier |
 |---|---|
-| R1. A host-supplied grant store, with §3.5's rules | P1 |
-| R2. The "which VTA?" connect scan of §3.3, once the asks of §5, G3, are answered | P1 |
+| R1. A host-supplied grant store, with §3.5's rules; with it, the general sealed-record API in `vta-sdk` | P1 |
+| R2. The "which VTA?" connect scan of §3.3, with the signed answer task | P1 |
 | R3. Create (`hcp/entries/create`) | P1 |
+| R4. One scan with a code made before the VTA is known, over DIDComm as well as TSP (§3.3) | P1 |
 
-Two later items are not client gaps alone and are not asked for here: a one-scan offer made before the VTA is known, and
-over DIDComm as well as TSP (R4), and an application identity in a grant request that the VTA and wallet can check (R5).
-Each touches the specification or the VTA and would come as its own proposal.
+The maintainers agreed to R1 to R3. R4 came forward with their request to bring one scan forward. **Assumption:** they
+take it here on the same terms; fallback: the Rust path keeps the connect scan.
+
+One later item is not a client gap alone and is not asked for here: an application identity in a grant request that the
+VTA and wallet can check (R5). It touches the specification and the VTA and would come as its own proposal.
 
 ### 3.10 Wallet changes (Keyring)
 
@@ -335,7 +365,8 @@ Each touches the specification or the VTA and would come as its own proposal.
 |---|---|---|
 | Add a new sign-in service on first use, making its identity (§3.7) | P1 | a hand-made vault entry, or joined communities only |
 | Keep a connection: accept a persistent request and send `hcp/grants/elect` | P2 | temporary grants, 24 hours at most |
-| Send `hcp/grants/fetch-request` for one scan | P2 | the connect scan with its number |
+| Send `hcp/grants/fetch-request` for one scan, after asking whether to tell the site the VTA's address | P1 | the connect scan with its number |
+| Send the VTA's answer as the signed task, once published | P1 | Keyring's private message type |
 | Show a checked app name on the approval | P2 | the app's own label |
 
 ## 4. Constraints (cited)
@@ -347,36 +378,38 @@ Each touches the specification or the VTA and would come as its own proposal.
 - `vta-hcp-client/src/lib.rs`: "`hcp/*` is refused over REST, so a VTA advertising neither is
   `VtaError::NoMatchingProtocol`, never a downgrade."
 - VTI-LNK-040, -046, -050, -060, -101, -102, -104, -105, -118, -119, -120 (`spec/07a-links.md`), as in §2, §3.3, §3.7
-  and §3.8. No requirement changes; §3.3 departs from VTI-LNK-046 in P0.
+  and §3.8. No requirement changes; §3.3 departs from VTI-LNK-046 until the flows are registered.
 
-## 5. Decisions for the maintainers
+## 5. Decisions
 
-Recommendation first in each.
+Taken by the maintainers in review:
 
-**G1. Create the developer kit repository.** Recommendation: `vta-developer-kit` under `OpenVTC`, Apache-2.0, with the
-proposer able to push branches and open pull requests; the proposer is an organisation member and cannot create
-repositories. Pro: the libraries, contract tests and module change together, and belong to no existing repository.
-Con: one more repository to own and set up CI for. Alternative: start under another organisation and transfer it later.
+- **G1.** They will create `vta-developer-kit` under `OpenVTC`: Apache-2.0, signed commits with DCO.
+- **G2.** Yes to the Rust client gaps R1 to R3, written by us and reviewed here. A general sealed-record API goes into
+  `vta-sdk`; the HCP grant record type stays in `vta-hcp-client`.
+- **G3.** Yes to specifying the connect scan: the VTA's answer becomes a signed Trust Task. The match number is not made
+  a requirement. One scan is brought forward and the connect scan is the P0 stopgap.
+- **Python.** The VTI team builds a Python Trust Tasks library with DIDComm and TSP; the kit's Python client builds on
+  it.
+- **Sign-in binding.** Depend on the `vti-oob-server` inbound-cookies change.
+- **Order.** Design both proposals now; build the native libraries before the OIDC provider and the connect service.
+  TypeScript before the Rust gaps is fine.
 
-**G2. Take the Rust client gaps R1 to R3 (§3.9) here.** Recommendation: yes, as ordinary pull requests to `vta-hcp-client`; the
-proposer can write them for review. Pro: every consumer of the published crate gets them. Con: review load, and a store
-of secrets becomes part of a published interface. Alternative: keep them in the kit, which forks the client's behaviour.
+Still open:
 
-**G3. Specify the connect scan.** Recommendation: register the `vta-ask` and `hcp-connect` flows in the links
-specification, with the match number, and define a Trust Task for the VTA answer to replace
-`keyring/hcp/vta-answer/1.0`. Pro: any wallet and client can interoperate, and the number becomes a requirement. Con:
-specification work, and Keyring moves. This repository's own rule is one client surface, Trust Tasks
-(`CLAUDE.md:293-305`), and the answer is today a private DIDComm message type outside it. Alternative: they stay Keyring conventions, and R2 is not taken here.
+**G4. A relayed code.** Recommendation: take one scan for what it does give (one step, no private message type, approval
+in the person's own wallet), do not count on it against a relayed code (§3.3), and design the checked app name (R5) next,
+since it is what would show a person the mismatch. Pro: honest about what is protected, and nothing waits on R5. Con: the
+exposure stays until R5. Alternative: bring R5 into P1 ahead of one scan, which puts a specification and VTA change in
+front of it.
 
-The OIDC provider is asked about in [#3389][oidc], not here.
-
-The proposer's own choices, with their fallbacks, are in §6; comment is welcome.
+The OIDC provider is decided in [#3389][oidc], not here.
 
 ## 6. Assumptions (collected)
 
 | Assumption | Where | Fallback |
 |---|---|---|
-| The maintainers create the repository | G1 | the kit starts elsewhere and is transferred |
+| R4 is taken into `vta-hcp-client` as R1 to R3 are | §3.9 | the Rust path keeps the connect scan |
 | No consumer needs the HCP HTTP Binding or OAuth before P2 | §1 | a further module |
 | An application's name is checked through a DID on its own domain | §3.9, R5 | the label stays the app's own claim |
 | A new app sees an identity made for it | §3.7 | the person picks an existing identity |
@@ -384,6 +417,7 @@ The proposer's own choices, with their fallbacks, are in §6; comment is welcome
 | A temporary grant's token is stored, protected as §3.5 says | §3.5 | not stored; the person connects again after a restart |
 | The wallet can mint a persona for a new app | §3.7 | the person picks an existing identity |
 | P0 can use Keyring's unregistered connect conventions | §3.3 | the visitor gives their VTA's address by hand |
+| One scan needs no new Trust Task version | §3.3 | a new `fetch-request` version, which keeps one scan waiting |
 | A hand-made vault entry signs in, as the code reads | §3.7 | sign-in only for joined communities and Farms |
 | A community is told apart by its DID document | §3.7 | offer "add" for both |
 | The VTI team's Python Trust Tasks library arrives in time for P2 | §1 | Python applications use the connect service |

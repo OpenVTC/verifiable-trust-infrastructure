@@ -1,7 +1,7 @@
 # Plan: the native HCP and sign-in developer kit
 
-Status: **proposal for review, not a plan.** Becomes "plan, no step done (steps 1-14)" if
-[`native-hcp-developer.md`](native-hcp-developer.md) is accepted. It moves to the developer kit repository once that
+Status: **proposal for review, not a plan.** The maintainers have agreed [`native-hcp-developer.md`](native-hcp-developer.md)
+as a design; no step is done. It moves to the developer kit repository once that
 exists; that repository does not exist yet (note §5, G1).
 Companion to: [`native-hcp-developer.md`](native-hcp-developer.md) (design and decisions).
 Owner: Brendan A. Miller (proposer).
@@ -16,8 +16,10 @@ the note's section n.
   work builds on `main` until Ginkgo); VTI specification `b72a2f2`; `OpenVTC/openvti-keyring` `154b29f`;
   `OpenVTC/rp-sdk-js` `77aa04a`; `dtgwg-trust-tasks-tf` `221112ab`; all read on 2026-12-17. Nothing has been run.
 - **Tiers.** P0, P1 and P2 each work on their own, and none depends on a later one (note §1).
-- **Order.** Every native step comes before the connect service (step 13). The OIDC provider has its own plan
-  ([#3389](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3389)).
+- **Order.** Every native step comes before the connect service (step 13) and before the OIDC provider is built. The
+  provider has its own plan ([#3389](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3389)); its step
+  0a, inbound cookies on `vti-oob-server`'s `HttpContext`, is needed by step 7 and is built with it.
+- **Before steps 2, 3, 6 and 10**, re-read `vta-hcp-client` against current `main`; this plan was read at the baseline.
 - **Changes in this repository** follow its rules: conventional titles, signed and signed-off commits, no `version =`
   edits, `#[non_exhaustive]` for types that will grow.
 
@@ -34,8 +36,7 @@ flowchart LR
     S1 --> S8["8 wallet adds an app"]
     S4 --> S9["9 TypeScript sign-in"]
     S7 --> S9
-    S3 --> S10["10 one scan"]
-    S4 --> S10
+    S4 --> S10["10 one scan"]
     S8 --> S11["11 checked name"]
     S4 --> S12["12 Python client"]
     S2 --> S13["13 connect service"]
@@ -49,7 +50,7 @@ flowchart LR
 ```
 
 *A longest chain is 1, 4, 9, 13. Steps 2 and 3 do not block step 4, since the TypeScript library does both itself and
-takes its link and number vectors from step 1. Step 12 waits on an upstream library, so step 13 does not wait on it.*
+takes its link and number vectors from step 1. Step 10 replaces the connect scan of step 4 as the usual way in. Step 12 waits on an upstream library, so step 13 does not wait on it.*
 
 | Step | What | Tier | Repository | Who |
 |---|---|---|---|---|
@@ -62,7 +63,7 @@ takes its link and number vectors from step 1. Step 12 waits on an upstream libr
 | 7 | Rust sign-in: server and browser halves | P1 | developer kit | kit maintainers |
 | 8 | The wallet adds a new sign-in service | P1 | Keyring | Keyring maintainers |
 | 9 | TypeScript sign-in: server and browser halves | P1 | developer kit | kit maintainers |
-| 10 | One scan (R4) | P2 | Keyring, kit, its own proposal | Keyring and kit maintainers |
+| 10 | One scan (R4) | P1 | this one, Keyring, kit; specification | proposer; Keyring and VTI maintainers review |
 | 11 | A checked app name (R5) | P2 | Keyring, its own proposal | Keyring maintainers |
 | 12 | Python client | P2 | developer kit | kit maintainers |
 | 13 | Connect service | P2 | developer kit | kit maintainers |
@@ -73,25 +74,30 @@ The kit maintainers are the proposer until the repository has others.
 ### Step 1: interface and demo (P0)
 
 `spec/` with the interface of §3.2, TypeScript and Rust bindings, an in-memory fake, contract tests, link and number
-vectors taken from Keyring's, and a demo site.
+vectors taken from Keyring's, and a demo site. The number vectors test compatibility with Keyring; the number is not
+part of the interface.
 - Contract tests cover every operation and error code, including that an unconfirmed connection refuses writes. The demo's source holds no task URI, key or token.
 - CI deletes `modules/` and runs the native tests.
 
 ### Step 2: grant store (P1)
 
-§3.5's grant record added to `vta-sdk`'s `SessionStore` and used by `vta-hcp-client`.
+A general sealed-record API in `vta-sdk`, over the backends `SessionStore` uses and with no HCP type in it; §3.5's grant
+record type in `vta-hcp-client`, stored through it.
 - Dropping the client and building a new one over the store reads under the same temporary grant until it expires.
 - On the file backend a raw read shows no private key or token in the clear, and with no seal key no grant is written.
+- Two writes of one record use different nonces, and a record moved to another key does not open.
 - A revocation made while the client was down ends the handle.
 
 **Fallback:** a Rust application keeps the client alive, and after a restart asks the person to connect again.
 
 ### Step 3: connect scan (P1)
 
-§3.3 in `vta-hcp-client`, passing step 1's vectors, with the host rules on the answered VTA DID and mediator. Depends on
-the specification asks of §5, G3.
+§3.3 in `vta-hcp-client`, passing step 1's vectors, with the host rules on the answered VTA DID and mediator. The VTA's
+answer is read as the signed task of §5, G3, which is to be written first (`dtgwg-trust-tasks-tf`), with the two flows
+registered in the links specification.
 - Passes the link and number vectors; a second answer to one code changes nothing.
 - An answered VTA DID or mediator that breaks VTI-LNK-060 is not contacted.
+- An answer with no proof, or a proof that does not verify, is ignored.
 
 **Fallback:** the Rust application takes a typed VTA address and calls `request_access`. There is then no code and no
 number: the person approves from the wallet's Requests screen.
@@ -145,13 +151,23 @@ first. If it fails, sign-in works only for joined communities and Farms.
 Both halves, passing step 7's vectors and binding test, with no Rust process. It brings `@openvtc/rp-sdk` up to the
 served `auth/oob` versions and depends on it. **Fallback:** the kit implements its own.
 
-### Step 10: one scan (P2)
+### Step 10: one scan (P1)
 
-The wallet sends `hcp/grants/fetch-request/0.2`, after asking whether to tell the site; libraries offer a code before
-they know the VTA. The client's one-scan start is not yet proven against a live VTA and mediator, so that comes first.
-- On a real phone, one scan and one approval fill the site, with no number; refusing to tell the site sends nothing; a
-  declined approval pushes no grant.
+§3.3, "One scan". In order:
 
+- **10a.** Prove the existing one-scan start (VTA known, TSP) against a live VTA and mediator, and record the result.
+- **10b.** R4 in `vta-hcp-client`: a site with its own mediator makes a code before it knows a VTA, takes the first fetch
+  whose sender proves itself as the VTA it names, over TSP or DIDComm, and holds the push to that VTA. The host rules of
+  VTI-LNK-060 apply before the site contacts it.
+- **10c.** Keyring sends `hcp/grants/fetch-request/0.2`, after asking whether to tell the site the VTA's address.
+- **10d.** The TypeScript library offers the same code.
+- **Specification:** register the `hcp-fetch` flow (VTI-LNK-046).
+
+Done when, on a real phone, one scan and one approval fill the site with no number; refusing to tell the site sends
+nothing; a declined approval pushes no grant; a second fetch of one code gets nothing; and the visitor confirms what
+arrived before it is used.
+
+**Assumption:** `fetch-request` 0.2 needs no change for a site that does not yet know the VTA (read, not run).
 **Fallback:** the connect scan with the number.
 
 ### Step 11: a checked app name (P2)
@@ -203,10 +219,12 @@ The camera scan and the phone's owner check are proved only on a real phone. Not
 
 | Item | On whom | Blocks | Meanwhile |
 |---|---|---|---|
-| G1 developer kit repository | VTI maintainers | steps 1, 4, 5, 7, 9, 12, 13 | prototype under `openvti-starter` `examples/` |
+| G1 developer kit repository (agreed, not yet created) | VTI maintainers | steps 1, 4, 5, 7, 9, 12, 13 | prototype under `openvti-starter` `examples/` |
 | G2 client gaps reviewed here | VTI maintainers | steps 2, 3, 6 | each step's fallback |
-| G3 connect scan in the specification | specification editors | step 3 | Keyring's conventions; a typed address in Rust |
+| G3 signed answer task and flow registration | proposer to draft, specification editors | step 3 | Keyring's conventions; a typed address in Rust |
 | Wallet changes | Keyring maintainers | steps 8, 10, 11, 14 | each step's fallback |
 | Python Trust Tasks library with DIDComm and TSP bindings | VTI team (planned; timing to follow) | step 12 | the connect service (step 13) |
+| R4 reviewed here; the `hcp-fetch` flow registered | VTI maintainers, specification editors | step 10 | the connect scan |
+| Inbound cookies on `HttpContext` (#3389 step 0a) | VTI maintainers review | step 7 | no Rust sign-in until it lands |
 | Served `auth/oob` versions in `@openvtc/rp-sdk` | `rp-sdk-js` maintainers | step 9 | the kit implements its own |
 | OIDC provider | [#3389](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3389) | nothing here | |
