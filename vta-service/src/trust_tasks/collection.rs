@@ -62,8 +62,9 @@ fn respond<R: serde::de::DeserializeOwned + serde::Serialize>(
     }
 }
 
-fn rfc3339(t: chrono::DateTime<chrono::Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+/// Whole seconds with `Z`. Takes the engine's instants as they are.
+fn rfc3339(t: impl Into<std::time::SystemTime>) -> String {
+    crate::clock::rfc3339_secs(t.into())
 }
 
 async fn audit(state: &AppState, action: &str, actor: &str, context: &str, detail: &str) {
@@ -109,7 +110,7 @@ pub(super) async fn handle_claim(
         &context,
         &identifier,
         duration,
-        std::time::SystemTime::from(chrono::Utc::now()),
+        crate::clock::now(),
     )
     .await
     {
@@ -123,13 +124,13 @@ pub(super) async fn handle_claim(
                     "{} {} until {}",
                     if grant.renewed { "renewed" } else { "granted" },
                     grant.identifier,
-                    rfc3339(chrono::DateTime::<chrono::Utc>::from(grant.ends_at))
+                    rfc3339(grant.ends_at)
                 ),
             )
             .await;
             let mut body = json!({
                 "identifier": grant.identifier,
-                "endsAt": rfc3339(chrono::DateTime::<chrono::Utc>::from(grant.ends_at)),
+                "endsAt": rfc3339(grant.ends_at),
             });
             if grant.renewed {
                 body["renewed"] = json!(true);
@@ -175,15 +176,7 @@ pub(super) async fn handle_release(
     let p = &doc.payload;
     let context = str_of(p, "contextId").unwrap_or_default().to_string();
     let identifier = str_of(p, "identifier").unwrap_or_default().to_string();
-    match engine::release(
-        state,
-        auth,
-        &context,
-        &identifier,
-        std::time::SystemTime::from(chrono::Utc::now()),
-    )
-    .await
-    {
+    match engine::release(state, auth, &context, &identifier, crate::clock::now()).await {
         Ok(released) => {
             let mut body = json!({ "identifier": released.identifier });
             if let (Some(ends_at), Some(claimant)) = (released.ends_at, &released.claimant) {
@@ -196,11 +189,11 @@ pub(super) async fn handle_release(
                     &format!(
                         "released {} held by {claimant}; ends {}",
                         released.identifier,
-                        rfc3339(chrono::DateTime::<chrono::Utc>::from(ends_at))
+                        rfc3339(ends_at)
                     ),
                 )
                 .await;
-                body["endsAt"] = json!(rfc3339(chrono::DateTime::<chrono::Utc>::from(ends_at)));
+                body["endsAt"] = json!(rfc3339(ends_at));
             }
             respond::<t::Response>(&doc, body)
         }
@@ -244,7 +237,7 @@ pub(super) async fn handle_list(
         &filter,
         str_of(p, "cursor"),
         limit,
-        std::time::SystemTime::from(chrono::Utc::now()),
+        crate::clock::now(),
     )
     .await
     {
@@ -321,7 +314,7 @@ pub(super) async fn handle_settings_set(
         auth,
         &context,
         parsed.collect_by_default,
-        std::time::SystemTime::from(chrono::Utc::now()),
+        crate::clock::now(),
     )
     .await
     {
@@ -468,7 +461,7 @@ pub(crate) async fn answer_collected(
     // One bound for the node, whatever identifier a message was collected for
     // (VTI-NTF-088): a sender with no entry here counts against the bound for
     // senders without standing.
-    let now_unix = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or_default();
+    let now_unix = crate::clock::now_secs_u64();
     let has_standing = vti_common::acl::get_acl_entry(&state.acl_ks, sender)
         .await
         .ok()
@@ -486,9 +479,8 @@ pub(crate) async fn answer_collected(
         if refused.scope == super::operation_budget::Scope::Unauthenticated {
             return None;
         }
-        let retry_after = chrono::Duration::from_std(refused.retry_after)
-            .ok()
-            .and_then(|d| chrono::Utc::now().checked_add_signed(d))
+        let retry_after = crate::clock::now()
+            .checked_add(refused.retry_after)
             .and_then(|t| vta_sdk::tt_time::to_timestamp(t).ok());
         let outcome = super::reject_trust_task(body, RejectReason::Unavailable { retry_after });
         return as_persona(me, recipient.as_deref(), outcome).await;
@@ -618,7 +610,7 @@ async fn take_delivery(
         Ok(d) => d,
         Err(e) => return super::notifications::refuse_chain(doc, &e, relay),
     };
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     // This node's own receipt checks, at the time of collection in the place
     // of the hand-over (VTI-NTF-055 as VTI-NTF-086 applies it).
     let first_seen = match super::admit_carried_document(state, doc, now).await {
@@ -628,7 +620,7 @@ async fn take_delivery(
     let notification_id = delivery.notification().notification_id.to_string();
     let revision = delivery.notification().revision.get();
     if let Some(claim) = first_seen {
-        match held::receive(state, &delivery, std::time::SystemTime::from(now)).await {
+        match held::receive(state, &delivery, now).await {
             Ok(disposition) => {
                 claim.completed(None).await;
                 vta_audit::record_with_detail_best_effort(

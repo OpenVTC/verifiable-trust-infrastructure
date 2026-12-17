@@ -46,8 +46,7 @@ fn tee_type_wire(tee_type: &str) -> &'static str {
 
 /// Unix seconds as the RFC 3339 `generatedAt` the specifications carry.
 fn rfc3339(secs: u64) -> Option<String> {
-    chrono::DateTime::from_timestamp(i64::try_from(secs).ok()?, 0)
-        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    crate::clock::from_unix_secs(i64::try_from(secs).ok()?).map(crate::clock::rfc3339_secs)
 }
 
 /// Build the response through the generated type, so what goes out is checked
@@ -440,10 +439,7 @@ async fn signed_by_the_caller(
         }
         _ => return Err(refuse("the request's recipient must be this VTA's DID")),
     }
-    if let Err(reason) = doc.validate_freshness(
-        std::time::SystemTime::from(chrono::Utc::now()),
-        &super::freshness_policy(),
-    ) {
+    if let Err(reason) = doc.validate_freshness(affinidi_time::now(), &super::freshness_policy()) {
         return Err(Box::new(reject_with(doc, reason)));
     }
     Ok(())
@@ -539,7 +535,7 @@ mod tests {
         let issuer = did_for_seed(req.signer.unwrap_or(TEST_ADMIN_SEED[0])).0;
         doc.issuer = Some(issuer);
         doc.recipient = state.config.read().await.vta_did.clone();
-        doc.issued_at = Some(vta_sdk::tt_time::stamp(chrono::Utc::now()));
+        doc.issued_at = Some(vta_sdk::tt_time::stamp(crate::clock::now()));
         if let Some(seed) = req.signer {
             sign_as_for(seed, req.purpose, &mut doc);
         }
@@ -913,7 +909,7 @@ mod tests {
             "type": type_uri,
             // The spec leaves it optional; this agent requires it on every
             // document, to bound its duplicate-execution record (SPEC §7.2).
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         });
         if let Some(vta_did) = state.config.read().await.vta_did.clone() {

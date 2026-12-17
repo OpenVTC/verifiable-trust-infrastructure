@@ -321,10 +321,8 @@ fn ml_kem_1024_key() -> String {
     "A".repeat(2091)
 }
 
-fn dt() -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::parse_from_rfc3339(TS)
-        .expect("valid ts")
-        .with_timezone(&chrono::Utc)
+fn dt() -> std::time::SystemTime {
+    affinidi_time::parse_rfc3339(TS).expect("valid ts")
 }
 
 /// A live application-state record, with a version deliberately not 1: versions
@@ -414,8 +412,8 @@ fn key_record() -> KeyRecord {
         seed_id: Some(1),
         origin: KeyOrigin::Derived,
         purpose: None,
-        created_at: std::time::SystemTime::from(dt()),
-        updated_at: std::time::SystemTime::from(dt()),
+        created_at: dt(),
+        updated_at: dt(),
     }
 }
 
@@ -441,7 +439,7 @@ fn key_result() -> CreateKeyResultBody {
         status: KeyStatus::Active,
         label: Some("app signing key".into()),
         origin: KeyOrigin::Derived,
-        created_at: std::time::SystemTime::from(dt()),
+        created_at: dt(),
     }
 }
 
@@ -449,11 +447,11 @@ fn key_result() -> CreateKeyResultBody {
 fn acl_entry() -> AclEntry {
     let mut entry = AclEntry::new(SUBJECT.into(), "reader".into(), vec!["ctx-a".into()]);
     entry.label = Some("build agent".into());
-    entry.created_at = Some(std::time::SystemTime::from(dt()));
+    entry.created_at = Some(dt());
     entry.created_by = Some("did:key:z6MkAdmin".into());
-    entry.updated_at = Some(std::time::SystemTime::from(dt()));
+    entry.updated_at = Some(dt());
     entry.updated_by = Some("did:key:z6MkAdmin".into());
-    entry.expires_at = Some(std::time::SystemTime::from(dt()));
+    entry.expires_at = Some(dt());
     entry.step_up = Some(StepUp {
         approver: Some("did:key:z6MkApprover".into()),
         require: Some("delegated".into()),
@@ -491,11 +489,11 @@ fn acl_entry_v0_2() -> v0_2::AclEntry {
     e.approve_capabilities = Some(v0_2::ApproveCapabilityScope::Ceiling);
     e.delegated_by = Some("did:key:z6MkAdmin".into());
     e.label = Some("build agent".into());
-    e.created_at = Some(std::time::SystemTime::from(dt()));
+    e.created_at = Some(dt());
     e.created_by = Some("did:key:z6MkAdmin".into());
-    e.updated_at = Some(std::time::SystemTime::from(dt()));
+    e.updated_at = Some(dt());
     e.updated_by = Some("did:key:z6MkAdmin".into());
-    e.expires_at = Some(std::time::SystemTime::from(dt()));
+    e.expires_at = Some(dt());
     e.step_up = Some(StepUp {
         approver: Some("did:key:z6MkApprover".into()),
         require: Some("delegated".into()),
@@ -621,7 +619,7 @@ fn external_record() -> vta_external::model::AccountRecord {
         public_material: None,
         secret: Some(SecretInfo {
             fingerprint: vta_external::fingerprint::of(&[7; 32], b"secret"),
-            set_at: dt().into(),
+            set_at: dt(),
             seed_id: 0,
         }),
         bindings: vec![Binding {
@@ -634,12 +632,12 @@ fn external_record() -> vta_external::model::AccountRecord {
             max_ttl_seconds: 900,
             rate_per_minute: 60,
             source_cidrs: vec![],
-            granted_at: Some(dt().into()),
+            granted_at: Some(dt()),
         }],
         provider_setup_required: false,
         last_probe: None,
-        created_at: dt().into(),
-        updated_at: dt().into(),
+        created_at: dt(),
+        updated_at: dt(),
     }
 }
 
@@ -1172,7 +1170,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         keys: vec!["tenant-key-a".into()],
                     },
                     "label": "renamed",
-                    "expiresAt": dt(),
+                    "expiresAt": TS,
                     "stepUp": v0_2::StepUpReplacement {
                         approver: Some(Some("did:key:z6MkApprover".into())),
                         require: Some(None),
@@ -1458,7 +1456,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 }),
                 to_v(RenameKeyResultBody {
                     key_id: "app-signing-key-2026".into(),
-                    updated_at: std::time::SystemTime::from(dt()),
+                    updated_at: dt(),
                 })
             ),
         ),
@@ -1475,7 +1473,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 to_v(RevokeKeyResultBody {
                     key_id: "app-signing-key".into(),
                     status: KeyStatus::Revoked,
-                    updated_at: std::time::SystemTime::from(dt()),
+                    updated_at: dt(),
                 })
             ),
         ),
@@ -1532,8 +1530,8 @@ fn table() -> Vec<(&'static str, Conformance)> {
                         exportable: Some(false),
                         origin: vta_sdk::keys::KeyOrigin::Derived,
                         purpose: None,
-                        created_at: std::time::SystemTime::from(dt()),
-                        updated_at: std::time::SystemTime::from(dt()),
+                        created_at: dt(),
+                        updated_at: dt(),
                     },
                 })
             ),
@@ -1814,7 +1812,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 }),
                 to_v(RenameKeyResultBody {
                     key_id: "app-signing-key-2026".into(),
-                    updated_at: std::time::SystemTime::from(dt()),
+                    updated_at: dt(),
                 })
             ),
         ),
@@ -1831,7 +1829,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 to_v(RevokeKeyResultBody {
                     key_id: "app-signing-key".into(),
                     status: KeyStatus::Revoked,
-                    updated_at: std::time::SystemTime::from(dt()),
+                    updated_at: dt(),
                 })
             ),
         ),
@@ -2529,8 +2527,8 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 specs::audit::list::v0_2::Payload,
                 specs::audit::list::v0_2::Response,
                 to_v(ListAuditLogsBody {
-                    from: Some(std::time::SystemTime::from(dt())),
-                    to: Some(std::time::SystemTime::from(dt())),
+                    from: Some(dt()),
+                    to: Some(dt()),
                     action: Some("acl.update".into()),
                     actor: Some(SUBJECT.into()),
                     outcome: Some("success".into()),
@@ -2677,8 +2675,8 @@ fn table() -> Vec<(&'static str, Conformance)> {
                             claims: vec!["givenName".into()],
                         }],
                         purpose: "age verification".into(),
-                        created_at: std::time::SystemTime::from(dt()),
-                        expires_at: std::time::SystemTime::from(dt()),
+                        created_at: dt(),
+                        expires_at: dt(),
                     }],
                 })
             ),
@@ -4776,7 +4774,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     invitee: PEV_INVITEE.into(),
                     revision: 2,
                     state: crate::operations::invited_events::InvitedState::InForce,
-                    received_at: std::time::SystemTime::from(chrono::Utc::now()),
+                    received_at: crate::clock::now(),
                     opened: true,
                     registration: Some("going".into()),
                 }.to_wire()] })
@@ -4864,7 +4862,7 @@ fn table() -> Vec<(&'static str, Conformance)> {
                     request_id: ft_sample().request_id,
                     invited: PEV_INVITEE.into(),
                     status: "open",
-                    received_at: std::time::SystemTime::from(chrono::Utc::now()),
+                    received_at: crate::clock::now(),
                     answered_by: "agent".into(),
                 }.to_wire()] })
             ),
@@ -9482,7 +9480,7 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
         "record": { "provenance": { "source": "person-input" } },
     });
     let cats = vec!["preferences".to_string()];
-    let until = fixtures::use_until(std::time::SystemTime::from(now), None);
+    let until = fixtures::use_until(now, None);
     let grant = json!({
         "grantId": fixtures::GRANT_ID,
         "subject": { "id": "urn:vti:hcp:subject:00" },
@@ -9781,15 +9779,7 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 validates::<hcp::entries::query::v0_1::Payload>,
             ),
             (
-                to_v(
-                    fixtures::query_response(
-                        "ref-1",
-                        &cats,
-                        until,
-                        std::time::SystemTime::from(now),
-                    )
-                    .expect("query fixture"),
-                ),
+                to_v(fixtures::query_response("ref-1", &cats, until, now).expect("query fixture")),
                 parses::<hcp::entries::query::v0_1::Response>,
             ),
         ),
@@ -9840,10 +9830,7 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 validates::<hcp::audit::read::v0_1::Payload>,
             ),
             (
-                to_v(
-                    fixtures::audit_response(&policy, std::time::SystemTime::from(now))
-                        .expect("audit fixture"),
-                ),
+                to_v(fixtures::audit_response(&policy, now).expect("audit fixture")),
                 parses::<hcp::audit::read::v0_1::Response>,
             ),
         ),
@@ -9855,10 +9842,7 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 validates::<hcp::disclosures::summary::v0_1::Payload>,
             ),
             (
-                to_v(
-                    fixtures::summary_response(&policy, std::time::SystemTime::from(now))
-                        .expect("summary fixture"),
-                ),
+                to_v(fixtures::summary_response(&policy, now).expect("summary fixture")),
                 parses::<hcp::disclosures::summary::v0_1::Response>,
             ),
         ),
@@ -9871,10 +9855,8 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
             (
                 {
-                    let mut v = to_v(
-                        fixtures::summary_response(&policy, std::time::SystemTime::from(now))
-                            .expect("summary fixture"),
-                    );
+                    let mut v =
+                        to_v(fixtures::summary_response(&policy, now).expect("summary fixture"));
                     v["clients"][0]["grants"][0] = json!({
                         "grantId": v["clients"][0]["grants"][0]["grantId"].clone(),
                         "status": "revoked",
@@ -11710,9 +11692,7 @@ fn backup_and_management_witnesses() -> Vec<(&'static str, ReqParts, RespParts)>
 /// with neither.
 fn did_summaries() -> Vec<Value> {
     use crate::operations::dids::DidSummary;
-    let at = chrono::DateTime::parse_from_rfc3339("2026-11-17T10:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let at = affinidi_time::parse_rfc3339("2026-11-17T10:00:00Z").unwrap();
     let base = |did: &str, method: &'static str| DidSummary {
         did: did.into(),
         method,
@@ -11726,8 +11706,8 @@ fn did_summaries() -> Vec<Value> {
         signing_key_id: None,
         key_agreement_key_id: None,
         also_known_as: Vec::new(),
-        created_at: std::time::SystemTime::from(at),
-        updated_at: std::time::SystemTime::from(at),
+        created_at: at,
+        updated_at: at,
         method_details: None,
     };
     let mut webvh = base("did:webvh:QmScid:example.com:personal", "webvh");
@@ -12450,16 +12430,16 @@ fn pev_event(status: &str) -> Value {
                  "when": pev_when(), "placeSummary": "Leeds",
                  "registration": { "mode": "open", "capacity": 6 }, "roster": "visible",
                  "access": { "notes": "Ring the top bell." }, "suggestedReminderMinutes": [1440] }),
-        std::time::SystemTime::from(chrono::Utc::now()),
+        crate::clock::now(),
     );
     e.event_id = PEV_EVENT.into();
     e.status = status.into();
     if status != "draft" {
-        e.published_at = Some(std::time::SystemTime::from(chrono::Utc::now()));
+        e.published_at = Some(crate::clock::now());
     }
     if status == "cancelled" {
         e.sequence = 1;
-        e.cancelled_at = Some(std::time::SystemTime::from(chrono::Utc::now()));
+        e.cancelled_at = Some(crate::clock::now());
         e.cancel_reason = Some("Snowed in.".into());
     }
     e.to_wire(true)
@@ -12472,7 +12452,7 @@ fn pev_invitation() -> Value {
     let mut i = crate::operations::hosted_invitations::new_invitation(
         &serde_json::from_value(pev_record()).expect("a hosted event"),
         PEV_INVITEE,
-        std::time::SystemTime::from(chrono::Utc::now()),
+        crate::clock::now(),
     );
     i.invitation_id = "inv_Gr4ceDinner000001".into();
     i.to_wire()
@@ -12483,7 +12463,7 @@ fn pev_record() -> Value {
         &json!({ "contextId": "friends", "host": PEV_HOST, "title": "Friday dinner",
                  "when": pev_when(), "registration": { "mode": "open", "capacity": 6 },
                  "roster": "visible" }),
-        std::time::SystemTime::from(chrono::Utc::now()),
+        crate::clock::now(),
     );
     e.event_id = PEV_EVENT.into();
     e.status = "published".into();
@@ -12492,7 +12472,7 @@ fn pev_record() -> Value {
 
 /// A `VtaEventRegistration` as this VTA answers it.
 fn pev_registration() -> Value {
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     crate::operations::hosted_invitations::Registration {
         registration_id: "reg_Gr4ceDinner000001".into(),
         event_id: PEV_EVENT.into(),
@@ -12507,8 +12487,8 @@ fn pev_registration() -> Value {
         roster: "visible".into(),
         event_sequence: 1,
         note: None,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     }
     .to_wire(None)
 }
@@ -12533,10 +12513,7 @@ fn ft_create_payload() -> Value {
 /// A request with answers given, by the module's own projections.
 fn ft_sample() -> crate::operations::findtime::FindTime {
     use crate::operations::findtime as ft;
-    let mut r = ft::new_request(
-        &ft_create_payload(),
-        std::time::SystemTime::from(chrono::Utc::now()),
-    );
+    let mut r = ft::new_request(&ft_create_payload(), crate::clock::now());
     let ans = |a: &[(&str, &str)]| {
         Some(
             a.iter()
@@ -12550,7 +12527,7 @@ fn ft_sample() -> crate::operations::findtime::FindTime {
         ans(&[("sat-am", "yes"), ("sun-pm", "no")]),
         "agent",
         None,
-        std::time::SystemTime::from(chrono::Utc::now()),
+        crate::clock::now(),
     )
     .unwrap();
     ft::take_answer(
@@ -12559,7 +12536,7 @@ fn ft_sample() -> crate::operations::findtime::FindTime {
         ans(&[("sat-am", "ifNeedBe")]),
         "invitee",
         Some("Alan".into()),
-        std::time::SystemTime::from(chrono::Utc::now()),
+        crate::clock::now(),
     )
     .unwrap();
     r
@@ -12568,11 +12545,7 @@ fn ft_sample() -> crate::operations::findtime::FindTime {
 /// [`ft_sample`], closed on a chosen time with its draft named.
 fn ft_closed() -> crate::operations::findtime::FindTime {
     let mut r = ft_sample();
-    crate::operations::findtime::close(
-        &mut r,
-        Some("sat-am"),
-        std::time::SystemTime::from(chrono::Utc::now()),
-    );
+    crate::operations::findtime::close(&mut r, Some("sat-am"), crate::clock::now());
     r.event_id = Some(PEV_EVENT.into());
     r
 }
@@ -12584,7 +12557,7 @@ fn ft_setting() -> crate::operations::findtime::Setting {
         enabled: true,
         also_count: vec!["work".into()],
         updated_by: "did:key:z6MkPrincipalClient".into(),
-        updated_at: std::time::SystemTime::from(chrono::Utc::now()),
+        updated_at: crate::clock::now(),
     }
 }
 

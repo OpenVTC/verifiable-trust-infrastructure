@@ -45,7 +45,7 @@ pub(super) async fn handle_ping(
     };
 
     let mut body = json!({
-        "respondedAt": chrono::Utc::now().to_rfc3339(),
+        "respondedAt": vta_sdk::tt_time::now_rfc3339_offset(),
         "status": "ok",
         "protocols": protocols,
     });

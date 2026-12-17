@@ -737,7 +737,7 @@ pub(super) async fn write(
             intended,
             &sp.principal.did,
             profile_value,
-            std::time::SystemTime::from(chrono::Utc::now()),
+            crate::clock::now(),
             authority.clone(),
         );
         let signed = profile::sign_padded(body, |b| {

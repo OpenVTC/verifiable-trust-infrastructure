@@ -218,7 +218,7 @@ fn signed_doc(ctx: &TestContext, seed: u8, id: &str, type_uri: &str, payload: Va
         "type": type_uri,
         "issuer": did,
         "recipient": ctx.inner.vta_did,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     }))
     .expect("envelope deserialises");
@@ -538,9 +538,7 @@ async fn acl_end_times_and_cap_are_bounded_by_the_granters_own() {
     let (app, ctx) = TestApp::new().await;
     let scoped = ctx.login(SEED_SCOPED, "admin", vec!["ctx1".into()]).await;
     let end = "2030-01-01T00:00:00Z";
-    let end_epoch = chrono::DateTime::parse_from_rfc3339(end)
-        .unwrap()
-        .timestamp() as u64;
+    let end_epoch = affinidi_time::unix_seconds(affinidi_time::parse_rfc3339(end).unwrap()) as u64;
     let mut mine = vti_common::acl::get_acl_entry(ctx.acl_ks(), &scoped.did)
         .await
         .unwrap()
@@ -1962,7 +1960,7 @@ async fn operations_create_audit_entries() {
         .as_str()
         .expect("recordedAt is a string");
     assert!(
-        chrono::DateTime::parse_from_rfc3339(recorded_at).is_ok(),
+        affinidi_time::parse_rfc3339(recorded_at).is_ok(),
         "recordedAt should be RFC 3339, got {recorded_at}"
     );
     assert!(entry["action"].is_string());

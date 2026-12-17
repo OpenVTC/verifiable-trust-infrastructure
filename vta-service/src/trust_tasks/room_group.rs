@@ -2356,9 +2356,13 @@ pub(super) fn now() -> u64 {
 }
 
 fn rfc3339(unix_seconds: u64) -> String {
-    chrono::DateTime::from_timestamp(unix_seconds as i64, 0)
-        .unwrap_or_else(|| chrono::DateTime::from_timestamp(0, 0).expect("epoch is in range"))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    i64::try_from(unix_seconds)
+        .ok()
+        .and_then(crate::clock::from_unix_secs)
+        .map_or_else(
+            || crate::clock::rfc3339_secs(std::time::UNIX_EPOCH),
+            crate::clock::rfc3339_secs,
+        )
 }
 
 /// Audit one group operation.
@@ -2843,7 +2847,6 @@ mod file_key_refusal_tests {
 mod persona_invitation_tests {
     use super::*;
     use crate::operations::persona::test_fixture::{self as personas, Persona};
-    use chrono::{Duration as Span, Utc};
     use dtg_credentials::DTGCredential;
     use trust_tasks_rs::TypeUri;
     use vti_rooms_dtg::test_support::Party;
@@ -2901,13 +2904,13 @@ mod persona_invitation_tests {
 
     /// The room's invitation to `subject`, as JSON text.
     async fn invitation(room: &Party, subject: &str) -> String {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut vic = DTGCredential::new_vic(
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
-            (now - Span::minutes(1)).into(),
-            Some((now + Span::hours(1)).into()),
+            now - std::time::Duration::from_mins(1),
+            Some(now + std::time::Duration::from_hours(1)),
         )
         .with_id(format!("urn:uuid:{}", uuid::Uuid::new_v4()));
         vic.sign(&room.secret, None)
@@ -3166,7 +3169,6 @@ mod per_member_tests {
     use crate::operations::room_groups::Member;
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-    use chrono::{Duration as Span, Utc};
     use dtg_credentials::DTGCredential;
     use trust_tasks_rs::TypeUri;
     use vti_rooms::mls::RoomGroup;
@@ -3235,13 +3237,13 @@ mod per_member_tests {
     }
 
     async fn invitation(room: &Party, subject: &str) -> String {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut vic = DTGCredential::new_vic(
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
-            (now - Span::minutes(1)).into(),
-            Some((now + Span::hours(1)).into()),
+            now - std::time::Duration::from_mins(1),
+            Some(now + std::time::Duration::from_hours(1)),
         )
         .with_id(format!("urn:uuid:{}", uuid::Uuid::new_v4()));
         vic.sign(&room.secret, None).await.expect("sign");
@@ -3493,9 +3495,11 @@ mod per_member_tests {
         );
         // It outlives the week the community keeps the Welcome from the admission.
         let expires =
-            chrono::DateTime::parse_from_rfc3339(portal["payload"]["expiresAt"].as_str().unwrap())
-                .unwrap();
-        assert!(expires > Utc::now() + Span::days(13), "{portal}");
+            crate::clock::parse(portal["payload"]["expiresAt"].as_str().unwrap()).unwrap();
+        assert!(
+            expires > crate::clock::now() + crate::clock::days(13),
+            "{portal}"
+        );
 
         let kp = B64
             .decode(portal["payload"]["keyPackage"].as_str().unwrap())
@@ -3989,15 +3993,15 @@ mod per_member_tests {
         actions: &[&str],
         before_epoch: u32,
     ) -> Value {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut vac = DTGCredential::new_vac(
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             granted_to.to_string(),
             room.did.clone(),
             actions.iter().map(|a| a.to_string()).collect(),
-            (now - Span::minutes(1)).into(),
-            (now + Span::days(30)).into(),
+            now - std::time::Duration::from_mins(1),
+            now + crate::clock::days(30),
         )
         .unwrap()
         .with_id(format!("urn:example:vac:{granted_to}"));

@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex as StdMutex};
 use axum::body::Bytes;
 use axum::http::{HeaderMap, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use trust_tasks_rs::{TrustTask, TypeUri};
 use vta_sdk::trust_tasks as uris;
@@ -166,13 +165,13 @@ async fn fake(
         }
         if rest == "/freeBusy" {
             f.freebusy_reads += 1;
-            let start = (Utc::now() + Duration::days(1))
-                .date_naive()
-                .and_hms_opt(9, 7, 0)
-                .unwrap()
-                .and_utc();
+            let start = crate::clock::parse(&format!(
+                "{}T09:07:00Z",
+                crate::clock::utc_layout(crate::clock::in_days(1), "%Y-%m-%d")
+            ))
+            .unwrap();
             return Json(json!({ "calendars": { "primary": { "busy": [
-                { "start": start.to_rfc3339(), "end": (start + Duration::minutes(50)).to_rfc3339() }
+                { "start": crate::clock::rfc3339_offset(start), "end": crate::clock::rfc3339_offset(start + std::time::Duration::from_mins(50)) }
             ] } } }))
             .into_response();
         }
@@ -340,7 +339,7 @@ async fn fake(
             return StatusCode::UNAUTHORIZED.into_response();
         }
         let parts: Vec<&str> = rest.trim_start_matches('/').split('/').collect();
-        let day = (Utc::now() + Duration::days(1)).format("%Y-%m-%d");
+        let day = crate::clock::utc_layout(crate::clock::in_days(1), "%Y-%m-%d");
         return match (method.as_str(), parts.as_slice()) {
             ("GET", ["calendars"]) => {
                 // `$filter` on the marker's extended property (VTI-CAL-108): only the calendar
@@ -514,7 +513,7 @@ async fn fake(
             }
             ("REPORT", "/home/work/") => {
                 f.freebusy_reads += 1;
-                let day = (Utc::now() + Duration::days(1)).format("%Y%m%d");
+                let day = crate::clock::utc_layout(crate::clock::in_days(1), "%Y%m%d");
                 ms(format!(r#"<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/home/work/1.ics</d:href><d:propstat><d:prop><c:calendar-data>BEGIN:VCALENDAR
 BEGIN:VEVENT
 DTSTART:{day}T090000Z
@@ -635,10 +634,7 @@ async fn put_entry_in(
     days: i64,
     status: &str,
 ) {
-    let start = (Utc::now() + Duration::days(days))
-        .naive_utc()
-        .format("%Y-%m-%dT%H:00:00")
-        .to_string();
+    let start = crate::clock::utc_layout(crate::clock::in_days(days), "%Y-%m-%dT%H:00:00");
     let e = Entry {
         context_id: ctx.into(),
         community: did_for_seed(51).0,
@@ -650,7 +646,7 @@ async fn put_entry_in(
             "status": "published", "sequence": 1,
         }),
         registration: json!({ "status": status }),
-        read_at: std::time::SystemTime::from(Utc::now()),
+        read_at: crate::clock::now(),
         host_held: false,
         fired_sequence: 0,
         fired: Vec::new(),
@@ -790,7 +786,7 @@ async fn vti_cal_101_a_google_connector_grants_writes_and_reads_back() {
     );
 
     // Busy mode: times, no title (VTI-CAL-103, 104).
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let written = |fake: &Shared| -> Vec<Value> {
@@ -828,18 +824,11 @@ async fn vti_cal_101_a_google_connector_grants_writes_and_reads_back() {
     let counted = conn::busy_counted(&state, CTX).await.unwrap();
     assert_eq!(counted.len(), 1);
     assert_eq!(
-        chrono::DateTime::<chrono::Utc>::from(counted[0].0)
-            .format("%M")
-            .to_string(),
+        crate::clock::utc_layout(counted[0].0, "%M"),
         "00",
         "widened to a quarter hour"
     );
-    assert_eq!(
-        chrono::DateTime::<chrono::Utc>::from(counted[0].1)
-            .format("%M")
-            .to_string(),
-        "00"
-    );
+    assert_eq!(crate::clock::utc_layout(counted[0].1, "%M"), "00");
     assert!(
         conn::busy_counted(&state, OTHER).await.unwrap().is_empty(),
         "nowhere else"
@@ -863,7 +852,7 @@ async fn vti_cal_101_a_google_connector_grants_writes_and_reads_back() {
         ),
     )
     .await);
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert_eq!(written(&fake)[0]["summary"], "Soldering night");
@@ -876,7 +865,7 @@ async fn vti_cal_101_a_google_connector_grants_writes_and_reads_back() {
         ),
     )
     .await);
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert!(written(&fake).is_empty(), "off removes what was written");
@@ -904,7 +893,7 @@ async fn vti_cal_101_a_google_connector_grants_writes_and_reads_back() {
     )
     .await);
     assert_eq!(removing["connector"]["state"], "removing");
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let deleted = fake.lock().unwrap().calendars_deleted.clone();
@@ -1139,7 +1128,7 @@ async fn vti_cal_106_a_caldav_connector_takes_its_password_sealed() {
         "neither credential nor account is answered"
     );
 
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let ics: Vec<String> = fake
@@ -1199,7 +1188,7 @@ async fn vti_cal_106_a_caldav_connector_takes_its_password_sealed() {
     .await);
     let out = update(json!({ "connectorId": id, "label": "x" })).await;
     assert_eq!(code(&out), "vta/calendar/connectors/update:removing");
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert!(
@@ -1257,7 +1246,7 @@ async fn vti_cal_108_update_refuses_and_a_revoked_grant_stops_the_connector() {
     .await;
     // The provider no longer honours the grant (VTI-CAL-108).
     fake.lock().unwrap().refresh_refused = true;
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let shown = ok(&handle_show(
@@ -1281,7 +1270,7 @@ async fn vti_cal_108_update_refuses_and_a_revoked_grant_stops_the_connector() {
     conn::settle_one(
         &state,
         &id,
-        std::time::SystemTime::from(Utc::now() + Duration::hours(2)),
+        crate::clock::now() + std::time::Duration::from_hours(2),
     )
     .await
     .unwrap();
@@ -1323,7 +1312,7 @@ async fn vti_cal_107_an_unreachable_server_is_retryable() {
     // Let the pass the creation started finish first, so it cannot write the record back over
     // the change below.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     // The server moves out of reach.
@@ -1418,7 +1407,7 @@ async fn vti_cal_102_a_grant_uses_the_client_its_redirect_names() {
     .await);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     conn::forget_access(&id).await;
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
 
@@ -1483,7 +1472,7 @@ async fn vti_cal_107_a_built_in_client_is_offered_and_kept_until_turned_off() {
 
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     conn::forget_access(&id).await;
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let seen = fake.lock().unwrap().token_clients.clone();
@@ -1505,7 +1494,7 @@ async fn vti_cal_107_a_built_in_client_is_offered_and_kept_until_turned_off() {
         .builtin_clients = false;
     let before = fake.lock().unwrap().token_clients.len();
     conn::forget_access(&id).await;
-    let _ = conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now())).await;
+    let _ = conn::settle_one(&state, &id, crate::clock::now()).await;
     assert_eq!(fake.lock().unwrap().token_clients.len(), before);
     let out = create_google_at(&state, "http://127.0.0.1:53124/callback").await;
     assert_eq!(
@@ -1598,7 +1587,7 @@ async fn vti_cal_105_a_microsoft_connector_grants_writes_and_reads_back() {
     let active = ok(&complete(&state, &id, &st, json!({ "code": "good" })).await);
     assert_eq!(active["connector"]["state"], "active");
     // Its calendar is made by the pass, before anything is written into it (VTI-CAL-128).
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let own: Vec<String> = fake
@@ -1611,7 +1600,7 @@ async fn vti_cal_105_a_microsoft_connector_grants_writes_and_reads_back() {
         .collect();
     assert_eq!(own.len(), 1, "one calendar of its own");
 
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let e = ms_events(&fake);
@@ -1635,7 +1624,7 @@ async fn vti_cal_105_a_microsoft_connector_grants_writes_and_reads_back() {
         ),
     )
     .await);
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let e = ms_events(&fake);
@@ -1645,18 +1634,8 @@ async fn vti_cal_105_a_microsoft_connector_grants_writes_and_reads_back() {
     // Busy time from the work calendar, never the VTA's own, free time not at all.
     let counted = conn::busy_counted(&state, CTX).await.unwrap();
     assert_eq!(counted.len(), 1, "{counted:?}");
-    assert_eq!(
-        chrono::DateTime::<chrono::Utc>::from(counted[0].0)
-            .format("%H:%M")
-            .to_string(),
-        "09:00"
-    );
-    assert_eq!(
-        chrono::DateTime::<chrono::Utc>::from(counted[0].1)
-            .format("%H:%M")
-            .to_string(),
-        "10:00"
-    );
+    assert_eq!(crate::clock::utc_layout(counted[0].0, "%H:%M"), "09:00");
+    assert_eq!(crate::clock::utc_layout(counted[0].1, "%H:%M"), "10:00");
 
     // Off removes what was written.
     ok(&handle_update(
@@ -1668,7 +1647,7 @@ async fn vti_cal_105_a_microsoft_connector_grants_writes_and_reads_back() {
         ),
     )
     .await);
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert!(ms_events(&fake).is_empty());
@@ -1694,7 +1673,7 @@ async fn vti_cal_105_a_microsoft_connector_grants_writes_and_reads_back() {
         ),
     )
     .await);
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert!(
@@ -1720,7 +1699,7 @@ async fn vti_cal_108_a_google_calendar_is_found_again_not_made_twice() {
             .insert("made-before".into(), conn::context_marker(&id, CTX));
     }
     ok(&complete(&state, &id, &st, json!({ "code": "good" })).await);
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert_eq!(fake.lock().unwrap().google_created, 0, "none made");
@@ -1758,13 +1737,9 @@ async fn vti_cal_108_a_caldav_creation_that_does_not_finish_is_undone() {
     .await);
     assert_eq!(listed["connectors"], json!([]));
     for c in conn::all(&state.calendar_ks).await.unwrap() {
-        conn::settle_one(
-            &state,
-            &c.connector_id,
-            std::time::SystemTime::from(Utc::now()),
-        )
-        .await
-        .unwrap();
+        conn::settle_one(&state, &c.connector_id, crate::clock::now())
+            .await
+            .unwrap();
     }
     assert!(conn::all(&state.calendar_ks).await.unwrap().is_empty());
     assert!(
@@ -1782,7 +1757,7 @@ async fn vti_cal_108_a_caldav_creation_that_does_not_finish_is_undone() {
         .to_string();
     // Let the pass the creation started finish, so it cannot mark the record active again.
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let mut rec = conn::get(&state.calendar_ks, &id).await.unwrap().unwrap();
@@ -1790,7 +1765,7 @@ async fn vti_cal_108_a_caldav_creation_that_does_not_finish_is_undone() {
     rec.state = conn::ConnectorState::Authorizing;
     conn::put(&state.calendar_ks, &rec).await.unwrap();
     // Within the time a creation takes it is left alone, and answered to no one.
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert!(conn::get(&state.calendar_ks, &id).await.unwrap().is_some());
@@ -1808,7 +1783,7 @@ async fn vti_cal_108_a_caldav_creation_that_does_not_finish_is_undone() {
     conn::settle_one(
         &state,
         &id,
-        std::time::SystemTime::from(Utc::now() + Duration::minutes(11)),
+        crate::clock::now() + std::time::Duration::from_mins(11),
     )
     .await
     .unwrap();
@@ -2063,7 +2038,7 @@ async fn vti_cal_120_the_vta_takes_a_device_code_grant_itself() {
     )
     .await;
 
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     let (id, p) = create_device(&state).await;
     let d = &p["deviceAuthorization"];
     assert_eq!(d["userCode"], "FJ3K8PLMN");
@@ -2093,52 +2068,32 @@ async fn vti_cal_120_the_vta_takes_a_device_code_grant_itself() {
     assert!(v1["connector"].get("flow").is_none());
 
     // Not before the interval.
-    conn::settle_one(
-        &state,
-        &id,
-        std::time::SystemTime::from(t0 + Duration::seconds(2)),
-    )
-    .await
-    .unwrap();
+    conn::settle_one(&state, &id, t0 + std::time::Duration::from_secs(2))
+        .await
+        .unwrap();
     assert_eq!(fake.lock().unwrap().ms_device_polls, 0);
     // Pending, then slow down: the interval grows by five seconds.
     fake.lock()
         .unwrap()
         .ms_device_answers
         .extend(["pending", "slow_down", "granted"]);
-    conn::settle_one(
-        &state,
-        &id,
-        std::time::SystemTime::from(t0 + Duration::seconds(6)),
-    )
-    .await
-    .unwrap();
-    conn::settle_one(
-        &state,
-        &id,
-        std::time::SystemTime::from(t0 + Duration::seconds(12)),
-    )
-    .await
-    .unwrap();
+    conn::settle_one(&state, &id, t0 + std::time::Duration::from_secs(6))
+        .await
+        .unwrap();
+    conn::settle_one(&state, &id, t0 + std::time::Duration::from_secs(12))
+        .await
+        .unwrap();
     assert_eq!(fake.lock().unwrap().ms_device_polls, 2);
     let c = conn::get(&state.calendar_ks, &id).await.unwrap().unwrap();
     assert_eq!(c.device.as_ref().unwrap().interval_secs, 10);
     // Ten seconds, not five, after the slow-down.
-    conn::settle_one(
-        &state,
-        &id,
-        std::time::SystemTime::from(t0 + Duration::seconds(18)),
-    )
-    .await
-    .unwrap();
+    conn::settle_one(&state, &id, t0 + std::time::Duration::from_secs(18))
+        .await
+        .unwrap();
     assert_eq!(fake.lock().unwrap().ms_device_polls, 2);
-    conn::settle_one(
-        &state,
-        &id,
-        std::time::SystemTime::from(t0 + Duration::seconds(23)),
-    )
-    .await
-    .unwrap();
+    conn::settle_one(&state, &id, t0 + std::time::Duration::from_secs(23))
+        .await
+        .unwrap();
     assert_eq!(fake.lock().unwrap().ms_device_polls, 3);
 
     // Granted: active, the device code gone, writing begins.
@@ -2157,7 +2112,7 @@ async fn vti_cal_120_the_vta_takes_a_device_code_grant_itself() {
             .is_none(),
         "the device code is erased once the grant is taken"
     );
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert_eq!(ms_events(&fake).len(), 1, "written once granted");
@@ -2165,7 +2120,7 @@ async fn vti_cal_120_the_vta_takes_a_device_code_grant_itself() {
     conn::settle_one(
         &state,
         &id,
-        std::time::SystemTime::from(Utc::now() + Duration::minutes(2)),
+        crate::clock::now() + std::time::Duration::from_mins(2),
     )
     .await
     .unwrap();
@@ -2181,7 +2136,7 @@ async fn vti_cal_116_removing_closes_an_open_device_authorization() {
     let (state, _dir) = state().await;
     with_microsoft_device(&state).await;
 
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     let (id, p) = create_device(&state).await;
     assert_eq!(p["connector"]["state"], "awaitingUser");
 
@@ -2208,13 +2163,9 @@ async fn vti_cal_116_removing_closes_an_open_device_authorization() {
 
     // The removal finishes, and the device code is never polled.
     fake.lock().unwrap().ms_device_answers.extend(["granted"]);
-    conn::settle_one(
-        &state,
-        &id,
-        std::time::SystemTime::from(t0 + Duration::seconds(30)),
-    )
-    .await
-    .unwrap();
+    conn::settle_one(&state, &id, t0 + std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
     assert_eq!(fake.lock().unwrap().ms_device_polls, 0);
     assert!(conn::get(&state.calendar_ks, &id).await.unwrap().is_none());
 }
@@ -2229,15 +2180,11 @@ async fn vti_cal_122_a_refused_device_authorization_keeps_or_needs_a_grant() {
     with_microsoft_device(&state).await;
 
     // A first grant that lapses.
-    let t0 = Utc::now();
+    let t0 = crate::clock::now();
     let (lapsed, _) = create_device(&state).await;
-    conn::settle_one(
-        &state,
-        &lapsed,
-        std::time::SystemTime::from(t0 + Duration::minutes(16)),
-    )
-    .await
-    .unwrap();
+    conn::settle_one(&state, &lapsed, t0 + std::time::Duration::from_mins(16))
+        .await
+        .unwrap();
     let shown = show_v2(&state, &lapsed).await;
     assert_eq!(shown["state"], "reauthorizationRequired");
     assert_eq!(shown["lastFault"]["code"], "authorizationExpired");
@@ -2248,7 +2195,7 @@ async fn vti_cal_122_a_refused_device_authorization_keeps_or_needs_a_grant() {
     conn::settle_one(
         &state,
         &declined,
-        std::time::SystemTime::from(Utc::now() + Duration::seconds(6)),
+        crate::clock::now() + std::time::Duration::from_secs(6),
     )
     .await
     .unwrap();
@@ -2271,7 +2218,7 @@ async fn vti_cal_122_a_refused_device_authorization_keeps_or_needs_a_grant() {
     conn::settle_one(
         &state,
         &id,
-        std::time::SystemTime::from(Utc::now() + Duration::seconds(6)),
+        crate::clock::now() + std::time::Duration::from_secs(6),
     )
     .await
     .unwrap();
@@ -2302,7 +2249,7 @@ async fn vti_cal_122_a_refused_device_authorization_keeps_or_needs_a_grant() {
     conn::settle_one(
         &state,
         &id,
-        std::time::SystemTime::from(Utc::now() + Duration::minutes(1)),
+        crate::clock::now() + std::time::Duration::from_mins(1),
     )
     .await
     .unwrap();
@@ -2322,12 +2269,8 @@ async fn vti_cal_122_a_refused_device_authorization_keeps_or_needs_a_grant() {
 /// A published calendar from tomorrow: a weekly series of three (the second moved by an
 /// override), a free event and a cancelled one, each with what the VTA must not keep.
 fn published_calendar() -> String {
-    let day = (Utc::now() + Duration::days(1))
-        .format("%Y%m%d")
-        .to_string();
-    let next = (Utc::now() + Duration::days(8))
-        .format("%Y%m%d")
-        .to_string();
+    let day = crate::clock::utc_layout(crate::clock::in_days(1), "%Y%m%d");
+    let next = crate::clock::utc_layout(crate::clock::in_days(8), "%Y%m%d");
     format!(
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Example//EN\r\n\
          BEGIN:VEVENT\r\nUID:standup\r\nSUMMARY:Private standup\r\nLOCATION:Room 4\r\n\
@@ -2429,17 +2372,13 @@ async fn vti_cal_123_busy_time_from_a_private_ics_address() {
     }
 
     // Read for times alone: the series (one moved), not the free or cancelled events.
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let counted = conn::busy_counted(&state, CTX).await.unwrap();
     let hours: Vec<String> = counted
         .iter()
-        .map(|(s, _)| {
-            chrono::DateTime::<chrono::Utc>::from(*s)
-                .format("%H:%M")
-                .to_string()
-        })
+        .map(|(s, _)| crate::clock::utc_layout(*s, "%H:%M"))
         .collect();
     assert_eq!(hours, ["09:00", "14:00", "09:00"], "{counted:?}");
     {
@@ -2510,7 +2449,7 @@ async fn vti_cal_123_busy_time_from_a_private_ics_address() {
     conn::settle_one(
         &state,
         &id,
-        std::time::SystemTime::from(Utc::now() + Duration::minutes(61)),
+        crate::clock::now() + std::time::Duration::from_mins(61),
     )
     .await
     .unwrap();
@@ -2522,7 +2461,7 @@ async fn vti_cal_123_busy_time_from_a_private_ics_address() {
     let fresh = sealed_address(&state, &address).await;
     let replaced = ok(&up(json!({ "connectorId": id, "icsAddress": fresh })).await);
     assert_eq!(replaced["connector"]["state"], "active");
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert_eq!(conn::busy_counted(&state, CTX).await.unwrap().len(), 3);
@@ -2556,7 +2495,7 @@ async fn vti_cal_123_busy_time_from_a_private_ics_address() {
         body(&removed)["payload"]["connector"]["provider"],
         "icsBusy"
     );
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert!(conn::get(&state.calendar_ks, &id).await.unwrap().is_none());
@@ -2706,7 +2645,7 @@ async fn vti_cal_127_one_grant_writes_each_context_into_its_own_calendar() {
         "Bob's events"
     );
 
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let cals = google_by_name(&fake);
@@ -2813,7 +2752,7 @@ async fn vti_cal_128_a_context_added_dropped_or_renamed() {
     .await;
     let (id, _) =
         create_shared_google(&state, json!([{ "contextId": CTX, "write": "busy" }])).await;
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert_eq!(google_by_name(&fake).len(), 1);
@@ -2859,7 +2798,7 @@ async fn vti_cal_128_a_context_added_dropped_or_renamed() {
         calendars_of(&added["connector"])[1],
         (OTHER.into(), "VTI \u{2014} Bob".into(), "creating".into())
     );
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let cals = google_by_name(&fake);
@@ -2874,7 +2813,7 @@ async fn vti_cal_128_a_context_added_dropped_or_renamed() {
             { "contextId": OTHER, "write": "titles", "calendarName": "Board (VTI)" }] }),
     )
     .await);
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let bob_cal = cals["VTI \u{2014} Bob"].0.clone();
@@ -2893,7 +2832,7 @@ async fn vti_cal_128_a_context_added_dropped_or_renamed() {
         calendars_of(&dropped["connector"])[1],
         (OTHER.into(), "Board (VTI)".into(), "removing".into())
     );
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert!(fake.lock().unwrap().calendars_deleted.contains(&bob_cal));
@@ -2950,7 +2889,7 @@ async fn vti_cal_129_standing_lost_stops_a_context() {
         .to_string();
     let st = made["authorization"]["state"].as_str().unwrap().to_string();
     ok(&complete_as(&state, &both(), &id, &st, json!({ "code": "good" })).await);
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert_eq!(google_by_name(&fake).len(), 2);
@@ -2962,7 +2901,7 @@ async fn vti_cal_129_standing_lost_stops_a_context() {
         "busy time stops counting at once"
     );
     assert_eq!(conn::busy_counted(&state, CTX).await.unwrap().len(), 1);
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let left = google_by_name(&fake);
@@ -2996,7 +2935,7 @@ async fn vti_cal_129_remove_deletes_every_calendar_unless_kept() {
     };
 
     let (id, _) = create_shared_google(&state, coverage.clone()).await;
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     // One context dropped, its calendar not yet deleted (no pass has run since).
@@ -3014,7 +2953,7 @@ async fn vti_cal_129_remove_deletes_every_calendar_unless_kept() {
         calendars_of(&removing["connector"])[1],
         (OTHER.into(), "VTI \u{2014} Bob".into(), "removing".into())
     );
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert_eq!(fake.lock().unwrap().calendars_deleted.len(), 2);
@@ -3022,11 +2961,11 @@ async fn vti_cal_129_remove_deletes_every_calendar_unless_kept() {
     assert!(conn::get(&state.calendar_ks, &id).await.unwrap().is_none());
 
     let (id, _) = create_shared_google(&state, coverage).await;
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     remove(id.clone(), true).await;
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     assert_eq!(fake.lock().unwrap().calendars_deleted.len(), 2, "kept");
@@ -3063,7 +3002,7 @@ async fn vti_cal_127_a_single_calendar_connector_is_migrated() {
     .await;
     let (id, _) =
         create_shared_google(&state, json!([{ "contextId": CTX, "write": "busy" }])).await;
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let ks = &state.calendar_ks;
@@ -3097,7 +3036,7 @@ async fn vti_cal_127_a_single_calendar_connector_is_migrated() {
     let events_before = fake.lock().unwrap().google[&legacy].len();
     assert_eq!(events_before, 1);
 
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let rec = conn::get(ks, &id).await.unwrap().unwrap();
@@ -3167,7 +3106,7 @@ async fn vti_cal_127_a_microsoft_calendar_per_context_found_again() {
             .insert("mscal-lost".into(), conn::context_marker(&id, OTHER));
     }
     ok(&complete_as(&state, &both(), &id, &st, json!({ "code": "good" })).await);
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let names: Vec<String> = fake
@@ -3202,7 +3141,7 @@ async fn vti_cal_127_a_microsoft_calendar_per_context_found_again() {
         ),
     )
     .await);
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let renamed = fake.lock().unwrap().ms_renamed.clone();
@@ -3271,7 +3210,7 @@ async fn vti_cal_127_a_caldav_calendar_per_context() {
         ),
     )
     .await);
-    conn::settle_one(&state, &id, std::time::SystemTime::from(Utc::now()))
+    conn::settle_one(&state, &id, crate::clock::now())
         .await
         .unwrap();
     let f = fake.lock().unwrap();

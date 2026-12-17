@@ -203,7 +203,7 @@ fn drive<'a>(
         // second gate that would swallow the run just as quietly.
         doc.issuer = Some(super_admin_claims().did);
         doc.recipient = state.config.read().await.vta_did.clone();
-        doc.issued_at = Some(vta_sdk::tt_time::stamp(chrono::Utc::now()));
+        doc.issued_at = Some(vta_sdk::tt_time::stamp(crate::trust_tasks::clock::now()));
         crate::test_support::sign_as_test_admin(&mut doc);
 
         // Driven through `dispatch_trust_task_core`, NOT `dispatch_typed`.

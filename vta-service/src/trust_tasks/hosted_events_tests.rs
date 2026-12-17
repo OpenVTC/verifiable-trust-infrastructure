@@ -74,10 +74,7 @@ fn assert_not_found(out: &TrustTaskOutcome, task: &str) {
 
 /// A local start `days` from now, in UTC.
 fn start_in(days: i64) -> String {
-    (Utc::now() + Duration::days(days))
-        .naive_utc()
-        .format("%Y-%m-%dT%H:%M:%S")
-        .to_string()
+    crate::clock::utc_layout(crate::clock::in_days(days), "%Y-%m-%dT%H:%M:%S")
 }
 
 fn create_payload(ctx: &str, host: &str, days: i64) -> Value {
@@ -386,10 +383,10 @@ async fn vti_pev_001_show_answers_access_and_a_listing_never_does() {
     let out = list(json!({ "statuses": ["draft"], "cursor": cursor })).await;
     assert_eq!(code(&out), "malformedRequest");
 
-    let from = (Utc::now() + Duration::days(10)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let from = crate::clock::rfc3339_secs(crate::clock::now() + crate::clock::days(10));
     let window = ok(&list(json!({ "from": from })).await);
     assert_eq!(window["items"].as_array().unwrap().len(), 1);
-    let to = (Utc::now() + Duration::days(500)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let to = crate::clock::rfc3339_secs(crate::clock::now() + crate::clock::days(500));
     let out = list(json!({ "from": from, "to": to })).await;
     assert_eq!(code(&out), "vta/events/list:rangeInvalid");
 }

@@ -5,7 +5,6 @@
 
 use std::sync::{Arc, Mutex};
 
-use chrono::Utc;
 use serde_json::{Value, json};
 use trust_tasks_rs::{TrustTask, TypeUri};
 use vta_sdk::trust_tasks as uris;
@@ -43,12 +42,11 @@ fn code(out: &TrustTaskOutcome) -> String {
 }
 
 fn day(days: i64, hour: u32) -> String {
-    (Utc::now() + chrono::Duration::days(days))
-        .date_naive()
-        .and_hms_opt(hour, 0, 0)
-        .unwrap()
-        .format("%Y-%m-%dT%H:%M:%S")
-        .to_string()
+    format!(
+        "{}T{:02}:00:00",
+        crate::clock::utc_layout(crate::clock::in_days(days), "%Y-%m-%d"),
+        hour
+    )
 }
 
 fn slot(id: &str, start: &str) -> Value {
@@ -600,7 +598,7 @@ async fn hold(state: &AppState, r: &ftop::FindTime, me: &str) {
         withdrawn: false,
         valid_until: None,
         state: HeldState::Active,
-        received_at: std::time::SystemTime::from(Utc::now()),
+        received_at: crate::clock::now(),
         dismissed_at: None,
         lapsed_at: None,
         document: json!({}),
@@ -671,7 +669,7 @@ async fn vti_pev_060_063_end_to_end_between_two_vtas() {
 
     // VTI-PEV-060: nothing is answered until the principal chooses so for this host.
     assert_eq!(
-        ftop::settle_invitee(&guest, CTX, std::time::SystemTime::from(Utc::now()))
+        ftop::settle_invitee(&guest, CTX, crate::clock::now())
             .await
             .unwrap(),
         0
@@ -709,7 +707,7 @@ async fn vti_pev_060_063_end_to_end_between_two_vtas() {
 
     // A second pass with nothing changed sends no new answer.
     let before = host.received.lock().unwrap().len();
-    ftop::settle_invitee(&guest, CTX, std::time::SystemTime::from(Utc::now()))
+    ftop::settle_invitee(&guest, CTX, crate::clock::now())
         .await
         .unwrap();
     let after: Vec<Value> = host.received.lock().unwrap()[before..].to_vec();
@@ -755,7 +753,7 @@ async fn vti_pev_060_063_end_to_end_between_two_vtas() {
     .await);
     assert_eq!(listed["requests"][0]["answeredBy"], "invitee");
     let before = host.received.lock().unwrap().len();
-    ftop::settle_invitee(&guest, CTX, std::time::SystemTime::from(Utc::now()))
+    ftop::settle_invitee(&guest, CTX, crate::clock::now())
         .await
         .unwrap();
     assert_eq!(

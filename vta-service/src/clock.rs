@@ -152,6 +152,82 @@ pub(crate) fn parse(text: &str) -> Option<SystemTime> {
     affinidi_time::parse_rfc3339(text).ok()
 }
 
+/// [`now_secs`], zero before the epoch (`u64::try_from(..timestamp())
+/// .unwrap_or(0)`).
+pub(crate) fn now_secs_u64() -> u64 {
+    u64::try_from(now_secs()).unwrap_or(0)
+}
+
+/// `n` whole days, saturating.
+pub(crate) const fn days(n: u64) -> Duration {
+    Duration::from_secs(n.saturating_mul(86_400))
+}
+
+/// When a refused caller may retry: `now + wait`, or an hour from `now` when
+/// that is past what RFC 3339 can write. The hour is the fallback the Trust
+/// Task handlers took when chrono could not represent the wait, kept so a huge
+/// `wait` (one a provider or remote party chose) never reads as "do not
+/// retry".
+#[cfg(any(feature = "hcp", test))]
+pub(crate) fn retry_at(now: SystemTime, wait: Duration) -> SystemTime {
+    now.checked_add(wait)
+        .filter(|t| *t <= latest())
+        .unwrap_or_else(|| add(now, RETRY_FALLBACK))
+}
+
+/// What [`retry_at`] answers for a wait it cannot represent.
+#[cfg(any(feature = "hcp", test))]
+const RETRY_FALLBACK: Duration = Duration::from_hours(1);
+
+/// An optional instant as chrono's `Debug` wrote an `Option<DateTime<Utc>>`
+/// (`Some(2026-12-13T05:00:00Z)`, the digits of [`rfc3339`], or `None`): the
+/// form cursor bindings made with `{:?}` were keyed by, so a cursor issued
+/// before still reads.
+pub(crate) fn debug_opt(t: Option<SystemTime>) -> String {
+    match t {
+        Some(t) => format!("Some({})", rfc3339(t)),
+        None => "None".to_string(),
+    }
+}
+
+/// Now, `days` whole days ahead (behind when negative). Tests only.
+#[cfg(test)]
+pub(crate) fn in_days(days: i64) -> SystemTime {
+    let span = self::days(days.unsigned_abs());
+    if days >= 0 {
+        add(now(), span)
+    } else {
+        sub(now(), span)
+    }
+}
+
+/// `t` in UTC laid out by a strftime subset (`%Y %m %d %H %M %S`, anything
+/// else literal), as chrono's `format` wrote it. Tests only.
+#[cfg(test)]
+pub(crate) fn utc_layout(t: SystemTime, layout: &str) -> String {
+    // `YYYY-MM-DDTHH:MM:SSZ`
+    let text = rfc3339_secs(t);
+    let mut out = String::new();
+    let mut chars = layout.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        let range = match chars.next() {
+            Some('Y') => 0..4,
+            Some('m') => 5..7,
+            Some('d') => 8..10,
+            Some('H') => 11..13,
+            Some('M') => 14..16,
+            Some('S') => 17..19,
+            other => panic!("utc_layout does not know %{other:?}"),
+        };
+        out.push_str(&text[range]);
+    }
+    out
+}
+
 /// For the fixture tests of stored and wire records: `template` (compact JSON, in field
 /// order, with `{T}` where an instant goes) read and written again byte for byte, with every
 /// instant as chrono's serde wrote it — no fraction, and 3, 6 and 9 digits.
@@ -235,5 +311,55 @@ mod tests {
         assert_eq!(secs_between(at(3, 500_000_000), at(1, 0)), 2);
         assert_eq!(secs(-1), None);
         assert_eq!(secs(5), Some(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn writes_the_forms_the_trust_task_handlers_wrote() {
+        let t = at(1_797_138_000, 500_000_000);
+        assert_eq!(rfc3339_secs(t), "2026-12-13T05:00:00Z");
+        assert_eq!(rfc3339(t), "2026-12-13T05:00:00.500Z");
+        assert_eq!(rfc3339_offset(t), "2026-12-13T05:00:00.500+00:00");
+        assert_eq!(
+            rfc3339_secs(latest() + Duration::from_secs(1)),
+            "9999-12-31T23:59:59Z"
+        );
+        assert_eq!(days(u64::MAX), Duration::from_secs(u64::MAX));
+        assert_eq!(days(2), Duration::from_secs(172_800));
+        assert!(now_secs_u64() > 1_700_000_000);
+    }
+
+    #[test]
+    fn a_retry_after_too_large_to_represent_is_an_hour_from_now() {
+        let now = at(1_797_138_000, 0);
+        let hour = Duration::from_hours(1);
+        assert_eq!(
+            retry_at(now, Duration::from_secs(30)),
+            now + Duration::from_secs(30)
+        );
+        assert_eq!(retry_at(now, Duration::MAX), now + hour);
+        assert_eq!(retry_at(now, Duration::from_secs(u64::MAX)), now + hour);
+        // Past year 9999, though `SystemTime` could hold it.
+        assert_eq!(retry_at(now, days(3_000_000)), now + hour);
+        assert_eq!(
+            retry_at(latest() - Duration::from_secs(5), Duration::from_secs(10)),
+            latest()
+        );
+    }
+
+    #[test]
+    fn writes_the_debug_form_chrono_wrote() {
+        assert_eq!(
+            debug_opt(Some(at(1_797_138_000, 250_000_000))),
+            "Some(2026-12-13T05:00:00.250Z)"
+        );
+        assert_eq!(debug_opt(None), "None");
+        assert_eq!(
+            display(at(1_797_138_000, 250_000_000)),
+            "2026-12-13 05:00:00.250 UTC"
+        );
+        assert_eq!(
+            utc_layout(at(1_797_138_000, 0), "%Y%m%d|%Y-%m-%dT%H:%M:%S|%H:%M"),
+            "20261213|2026-12-13T05:00:00|05:00"
+        );
     }
 }

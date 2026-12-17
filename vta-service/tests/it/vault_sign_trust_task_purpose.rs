@@ -34,7 +34,7 @@ const SIGN_TT: &str = "https://trusttasks.org/spec/vault/sign-trust-task/0.2";
 const KEYS_CREATE: &str = "https://trusttasks.org/spec/keys/create/0.1";
 
 fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    vta_sdk::tt_time::now_rfc3339_secs()
 }
 
 fn signed_doc(type_uri: &str, payload: Value) -> Value {

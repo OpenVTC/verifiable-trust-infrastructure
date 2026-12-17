@@ -77,7 +77,7 @@ async fn setup() -> (AppState, tempfile::TempDir, CollectedIdentity) {
 }
 
 fn signed(type_uri: &str, seed: u8, recipient: &str, payload: Value) -> Value {
-    let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = vta_sdk::tt_time::now_rfc3339_secs();
     let mut doc = json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
@@ -91,8 +91,7 @@ fn signed(type_uri: &str, seed: u8, recipient: &str, payload: Value) -> Value {
 }
 
 fn notification() -> Value {
-    let until = (chrono::Utc::now() + chrono::Duration::days(7))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let until = crate::clock::rfc3339_secs(crate::clock::now() + crate::clock::days(7));
     json!({
         "notificationId": "ntf-collected-1",
         "revision": 1,
@@ -164,7 +163,7 @@ async fn vti_ntf_086_a_collected_notification_is_held_and_answered_as_the_person
         &Default::default(),
         None,
         None,
-        std::time::SystemTime::from(chrono::Utc::now()),
+        crate::clock::now(),
     )
     .await
     .unwrap();

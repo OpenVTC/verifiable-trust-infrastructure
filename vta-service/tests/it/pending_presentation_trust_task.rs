@@ -115,7 +115,7 @@ fn tt(id: &str, type_uri: &str, issuer: &str, payload: Value) -> Value {
     let mut doc: trust_tasks_rs::TrustTask<Value> = serde_json::from_value(json!({
         "id": id,
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": issuer,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": payload,

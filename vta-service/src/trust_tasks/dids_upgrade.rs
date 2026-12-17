@@ -116,10 +116,7 @@ pub(super) async fn handle_upgrade(
         DidStores::from_state(state),
         auth,
         &type_uri,
-        doc.issued_at
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
-            .map(std::time::SystemTime::from),
+        doc.issued_at.as_ref().map(|t| t.system_time()),
         &doc.payload,
     )
     .await;

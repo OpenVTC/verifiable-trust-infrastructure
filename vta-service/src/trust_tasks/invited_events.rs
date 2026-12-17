@@ -10,7 +10,6 @@
 //! ([`crate::operations::invited_events`]). Audited by reference only — the host and the event's
 //! identifier, never a title, an answer or the host's reply (VTI-PEV-036).
 
-use chrono::Utc;
 use serde_json::{Value, json};
 use trust_tasks_rs::{DeclaredErrorCode, RejectReason, TrustTask, TrustTaskCode};
 use vti_specs::vta::events::invited as spec;
@@ -133,7 +132,7 @@ pub(super) async fn handle_list(state: &AppState, auth: &AuthClaims, doc: Doc) -
         })
         .filter(|v: &Vec<InvitedState>| !v.is_empty())
         .unwrap_or_else(|| vec![InvitedState::InForce]);
-    let all = match inv::invitations(state, &ctx, std::time::SystemTime::from(Utc::now())).await {
+    let all = match inv::invitations(state, &ctx, crate::clock::now()).await {
         Ok(v) => v,
         Err(e) => return app_error_to_reject(&doc, e),
     };

@@ -90,7 +90,7 @@ fn create_doc_as(seed: u8, envelope_id: &str, label: &str, idempotency_key: Opti
     let mut doc = json!({
         "id": format!("urn:uuid:{envelope_id}"),
         "type": KEYS_CREATE,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": vta_service::test_support::did_for_seed(seed).0,
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": {
@@ -134,7 +134,7 @@ async fn key_count(router: &axum::Router, token: &str) -> usize {
     let doc = json!({
         "id": format!("urn:uuid:{}", uuid_ish()),
         "type": KEYS_LIST,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": caller(),
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "payload": { "contextId": CONTEXT },
@@ -295,7 +295,7 @@ async fn the_same_key_on_a_different_task_is_refused() {
     let other = json!({
         "id": "urn:uuid:e2",
         "type": "https://trusttasks.org/spec/vta/webvh/dids/create/1.2",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": caller(),
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "idempotencyKey": "urn:uuid:idem-cross",
@@ -332,7 +332,7 @@ async fn a_key_on_a_retry_safe_task_is_ignored_not_rejected() {
     let doc = json!({
         "id": "urn:uuid:g1",
         "type": KEYS_LIST,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": caller(),
         "recipient": "did:key:z6MkfMo6gxqdBhaHMNnmfhgZFBjpCDTkmJMJLoypsBZS9PwD",
         "idempotencyKey": "urn:uuid:idem-on-a-read",
@@ -472,13 +472,13 @@ async fn idempotency_record(
 /// Put back the record a process leaves when it dies after the handler
 /// committed its effect but before `record_outcome` ran: the claim, in flight,
 /// no response — exactly what `claim` wrote, `claimed_ago` in the past.
-async fn interrupt_after_effect(ctx: &TestAppContext, key: &str, claimed_ago: chrono::Duration) {
+async fn interrupt_after_effect(ctx: &TestAppContext, key: &str, claimed_ago: std::time::Duration) {
     let mut entry = idempotency_record(ctx, key).await;
     entry.state = EntryState::InFlight;
     entry.response_status = 0;
     entry.response_headers.clear();
     entry.response_body.clear();
-    entry.created_at = std::time::SystemTime::from(chrono::Utc::now() - claimed_ago);
+    entry.created_at = affinidi_time::now() - claimed_ago;
     IdempotencyStore::new(ctx.state.idempotency_ks.clone())
         .put(&Principal::Did(caller()).hash(), &entry)
         .await
@@ -576,7 +576,7 @@ async fn vti_ops_061_an_attempt_interrupted_after_its_effect_is_never_rerun() {
     let (s, first) = post(&router, &token, &create_doc("i1", "interrupted", Some(KEY))).await;
     assert_eq!(s, StatusCode::OK, "{first}");
     assert_eq!(key_count(&router, &token).await, 1);
-    interrupt_after_effect(&ctx, KEY, chrono::Duration::zero()).await;
+    interrupt_after_effect(&ctx, KEY, std::time::Duration::ZERO).await;
     shut_down(dir.path(), router, ctx);
 
     let (router, ctx, token) = app_at(dir.path()).await;
@@ -592,7 +592,7 @@ async fn vti_ops_061_an_attempt_interrupted_after_its_effect_is_never_rerun() {
 
     // Past the grace: the attempt is dead and its outcome unknown. Asked
     // twice, because the answer must not turn into a reclaim.
-    interrupt_after_effect(&ctx, KEY, chrono::Duration::minutes(11)).await;
+    interrupt_after_effect(&ctx, KEY, std::time::Duration::from_mins(11)).await;
     for envelope in ["i3", "i4"] {
         let (s, unknown) = post(
             &router,

@@ -468,7 +468,7 @@ async fn maybe_wake_consent_approver(
         "type": CONSENT_APPROVE_REQUEST_TYPE,
         "issuer": vta_did,
         "recipient": approver,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": prompt_payload,
     });
     // Fail closed: a document that cannot be authenticated must not be the one
@@ -686,11 +686,10 @@ pub(super) async fn handle_decision(
         scope,
         granted_by: auth.did.clone(),
         granted_at: now,
-        expires_at: payload.expires_at.as_ref().map(|at| {
-            chrono::DateTime::<chrono::Utc>::from(at.system_time())
-                .timestamp()
-                .max(0) as u64
-        }),
+        expires_at: payload
+            .expires_at
+            .as_ref()
+            .map(|at| affinidi_time::unix_seconds(at.system_time()).max(0) as u64),
         evidence: evidence.to_string(),
         // The context of the request this answers, so withdrawal can be scoped
         // to it (VTI-CTX-001/002).

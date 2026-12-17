@@ -47,7 +47,7 @@ fn doc_with(caller: &str, type_uri: &str, payload: Value) -> TrustTask<Value> {
     serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": caller,
         "recipient": "did:web:vta.example",
         "payload": payload,
@@ -555,7 +555,7 @@ async fn an_interrupted_apply_is_resumed_and_blocks_every_other_change_r2_1() {
 
     // A claim whose apply died before it got anywhere, older than the lease.
     let digest = request_digest(UPDATE, &apply).unwrap();
-    let then = chrono::Utc::now().timestamp() - 600;
+    let then = affinidi_time::unix_seconds(crate::clock::now()) - 600;
     h.plans()
         .claim(
             &preview_id,
@@ -604,7 +604,7 @@ async fn a_claim_within_its_lease_is_not_resumed() {
                 request_digest: &digest,
                 current_version_id: Some(&at),
             },
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
         )
         .await
         .unwrap();
@@ -667,7 +667,7 @@ async fn an_unconfirmed_publish_keeps_the_plan_and_resumes_the_same_entry_r1_1_r
         &h.state.dids_plans_ks,
         &h.state.keys_ks,
         &h.state.audit_sink,
-        chrono::Utc::now().timestamp() + 86_400 * 365,
+        affinidi_time::unix_seconds(crate::clock::now()) + 86_400 * 365,
     )
     .await
     .unwrap();
@@ -689,7 +689,7 @@ async fn an_unconfirmed_publish_keeps_the_plan_and_resumes_the_same_entry_r1_1_r
     // After it, the same request resumes and publishes the held entry.
     let mut lapsed = h.plans().get(&preview_id).await.unwrap().unwrap();
     lapsed.state = vta_key_roles::plan::PlanState::Applying {
-        since: chrono::Utc::now().timestamp() - 600,
+        since: affinidi_time::unix_seconds(crate::clock::now()) - 600,
     };
     h.state
         .dids_plans_ks
@@ -907,7 +907,8 @@ impl Skew {
         self.0.fetch_add(secs, std::sync::atomic::Ordering::SeqCst);
     }
     fn now(&self) -> i64 {
-        chrono::Utc::now().timestamp() + self.0.load(std::sync::atomic::Ordering::SeqCst)
+        affinidi_time::unix_seconds(crate::clock::now())
+            + self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn clock(&self) -> impl Fn() -> i64 + Send + Sync + 'static {
         let s = self.clone();
@@ -1041,7 +1042,7 @@ async fn the_reconciler_releases_a_claim_that_signed_nothing() {
                 request_digest: &digest,
                 current_version_id: Some(&at),
             },
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
         )
         .await
         .unwrap();
@@ -1266,7 +1267,7 @@ async fn a_published_or_committed_entry_is_never_discarded() {
     let entry = plan.prepared.clone().unwrap();
     let entry_version = entry["versionId"].as_str().unwrap().to_string();
     let head = h.head(&did).await;
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
 
     assert!(matches!(
         discardable(&plan, Some(&head), &Observation::default(), now, false),
@@ -1695,7 +1696,7 @@ async fn compromise_change_on(
             },
             new_preview_id(),
             None,
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
             600,
             // Held past a plan in flight, as a revocation's preview is.
             true,
@@ -2023,7 +2024,7 @@ async fn each_stuck_state_has_an_operator_exit_3240() {
         .unwrap()
         .to_string();
     let head = h.head(&did).await;
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
     let served = |v: &str| Observation {
         publish_attempts: 1,
         last_publish_at: Some(0),
@@ -2214,7 +2215,7 @@ async fn claimed_unsigned(h: &H, did: &str, at: &str) -> String {
                 request_digest: &digest,
                 current_version_id: Some(at),
             },
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
         )
         .await
         .unwrap();
@@ -2350,7 +2351,7 @@ async fn an_undone_set_aside_puts_the_plan_back_exactly() {
     let stuck = claimed_unsigned(&h, &did, &at).await;
     let plan = h.plans().get(&stuck).await.unwrap().unwrap();
     let rows = open_rows(&h).await;
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
     let obs = h.plans().record_publish_attempt(&stuck, now).await.unwrap();
     let own = "pv_revocation_not_held_001";
 

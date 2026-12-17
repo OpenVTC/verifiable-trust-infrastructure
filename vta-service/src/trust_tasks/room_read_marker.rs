@@ -207,7 +207,7 @@ pub(crate) async fn moved_recipients(
     member: &str,
     setter: &str,
 ) -> Result<Vec<(String, String, String)>, AppError> {
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let mut out: Vec<(String, String, String)> = Vec::new();
     for w in state.room_key_watches.all().await? {
         if w.room_id != room_id
@@ -255,7 +255,7 @@ pub(crate) fn moved_document(
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": moved_type(member),
         "recipient": recipient,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": {
             "roomId": room_id,
             "member": member,

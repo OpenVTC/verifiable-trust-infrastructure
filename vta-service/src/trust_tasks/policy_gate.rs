@@ -1052,7 +1052,7 @@ mod tests {
                 set.to_string(),
                 members.iter().map(|m| (*m).to_string()).collect::<Vec<_>>(),
             )]),
-            &chrono::Utc::now().to_rfc3339(),
+            &vta_sdk::tt_time::now_rfc3339_offset(),
         )
         .await
         .expect("seed the declarative row");
@@ -1153,7 +1153,7 @@ mod tests {
             "type": type_uri,
             "issuer": crate::test_support::test_admin_did().0,
             "recipient": "did:example:vta",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": { "contextId": "default" }
         }))
         .expect("valid trust task")
@@ -2107,7 +2107,7 @@ mod tests {
                 "ops".to_string(),
                 vec!["did:key:zApprover".to_string()],
             )]),
-            &chrono::Utc::now().to_rfc3339(),
+            &vta_sdk::tt_time::now_rfc3339_offset(),
         )
         .await
         .unwrap();

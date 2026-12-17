@@ -383,7 +383,7 @@ mod tests {
         let doc = serde_json::json!({
             "id": "urn:uuid:2",
             "type": "https://trusttasks.org/spec/trust-task-error/0.3",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": { "code": "permission_denied", "reason": "nope" }
         });
         let outcome = TrustTaskOutcome {
@@ -430,7 +430,7 @@ mod tests {
         let doc = serde_json::json!({
             "id": "urn:uuid:9",
             "type": "https://trusttasks.org/spec/vault/list/0.4#response",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {
                 "entries": [
                     { "id": "v1", "label": "oauth-tokens", "secretKind": "oauth-tokens",
@@ -465,7 +465,7 @@ mod tests {
         let doc = serde_json::json!({
             "id": "urn:uuid:7",
             "type": "https://trusttasks.org/spec/vault/release/0.2#response",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {
                 "sealedSecret": { "envelope": "didcomm-authcrypt", "jwe": "opaque.jwe.bytes" },
                 "secretKind": "oauth-tokens",
@@ -499,7 +499,7 @@ mod tests {
         let doc = serde_json::json!({
             "id": "urn:uuid:8",
             "type": "https://trusttasks.org/spec/vault/proxy-login/0.2#response",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {
                 "sealedSessionBlob": { "envelope": "didcomm-authcrypt", "jwe": "opaque" },
                 "sessionId": "s1",

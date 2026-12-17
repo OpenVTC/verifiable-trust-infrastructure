@@ -57,7 +57,6 @@
 //! 0.8 completes 0.6's host-bound types and the newer versions 0.7 adds, and the room's
 //! retention requests as `admin` with a presentation ([`room_act::ACT_TABLE_0_8`]).
 
-use chrono::Utc;
 use serde_json::Value;
 use trust_tasks_rs::TrustTask;
 use vti_common::acl::{Capability, ConsumerKind, Role, ServiceKind};
@@ -78,10 +77,10 @@ use super::room_group::declared;
 /// How old a document's `issuedAt` may be when it is completed. A document is signed to be
 /// sent now (`rooms/keys/act/0.2` recipient item 8), and a host applies its own window on
 /// top of this one.
-const MAX_AGE: chrono::Duration = chrono::Duration::minutes(5);
+const MAX_AGE: std::time::Duration = std::time::Duration::from_mins(5);
 
 /// How far ahead of this VTA's clock an `issuedAt` may be — clock skew, not scheduling.
-const MAX_SKEW: chrono::Duration = chrono::Duration::minutes(2);
+const MAX_SKEW: std::time::Duration = std::time::Duration::from_mins(2);
 
 /// Whether the caller is a party the member delegated to, rather than the member's own
 /// client.
@@ -447,20 +446,20 @@ async fn handle_act(
     };
 
     // Item 8: signed to be sent now, and never over a presentation somebody else chose.
-    let now = Utc::now();
+    let now = crate::clock::now();
     // As instants, whatever offset the completed document spells them in.
-    let issued_at = chrono::DateTime::<chrono::Utc>::from(req.document.issued_at.system_time());
-    if issued_at < now - MAX_AGE || issued_at > now + MAX_SKEW {
+    let issued_at = req.document.issued_at.system_time();
+    if issued_at < crate::clock::sub(now, MAX_AGE) || issued_at > crate::clock::add(now, MAX_SKEW) {
         return malformed_request_response(format!(
             "the document was issued at {}; a document is completed to be sent now",
-            issued_at.to_rfc3339()
+            crate::clock::rfc3339_offset(issued_at)
         ));
     }
     if req
         .document
         .expires_at
         .as_ref()
-        .is_some_and(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()) <= now)
+        .is_some_and(|t| t.system_time() <= now)
     {
         return malformed_request_response("the document has already expired".into());
     }
@@ -771,7 +770,7 @@ async fn complete_offer(
                     &state.room_groups_ks,
                     &member,
                     &bytes,
-                    u64::try_from(Utc::now().timestamp()).unwrap_or(0),
+                    crate::clock::now_secs_u64(),
                 )
                 .await
                 .map_err(|e| app_error_to_reject(doc, e))?
@@ -1143,7 +1142,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use base64::Engine as _;
-    use chrono::Duration as Span;
     use dtg_credentials::DTGCredential;
     use serde_json::json;
     use trust_tasks_rs::TypeUri;
@@ -1235,15 +1233,15 @@ mod tests {
 
     /// The room's VAC (conferring `actions`) and VMC to `subject`, stored context-less.
     async fn grant(state: &AppState, room: &Party, subject: &str, tag: &str, actions: &[&str]) {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut vac = DTGCredential::new_vac(
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
             room.did.clone(),
             actions.iter().map(|a| a.to_string()).collect(),
-            (now - Span::minutes(1)).into(),
-            (now + Span::days(30)).into(),
+            now - std::time::Duration::from_mins(1),
+            now + crate::clock::days(30),
         )
         .expect("the room's grant")
         .with_id(format!("urn:uuid:vac-{tag}"));
@@ -1252,8 +1250,8 @@ mod tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
-            (now - Span::minutes(1)).into(),
-            Some((now + Span::days(30)).into()),
+            now - std::time::Duration::from_mins(1),
+            Some(now + crate::clock::days(30)),
             false,
         );
         vmc.sign(&room.secret, None).await.expect("sign the VMC");
@@ -1313,7 +1311,7 @@ mod tests {
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": type_uri,
             "recipient": host,
-            "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         })
     }
@@ -1369,7 +1367,7 @@ mod tests {
     }
 
     fn unix_now() -> u64 {
-        u64::try_from(Utc::now().timestamp()).unwrap()
+        u64::try_from(affinidi_time::unix_seconds(crate::clock::now())).unwrap()
     }
 
     /// `rooms/keys/act/0.3`: an offer type is completed as its named `issuer`, with no
@@ -2891,21 +2889,27 @@ mod tests {
         let valid_until = |m: &crate::operations::room_oracle::MintedPresentation| {
             let leaf: Value =
                 serde_json::from_str(m.presentation["authority"][0].as_str().unwrap()).unwrap();
-            let t: chrono::DateTime<chrono::Utc> =
-                leaf["validUntil"].as_str().unwrap().parse().unwrap();
-            let told: chrono::DateTime<chrono::Utc> = m.expires_at.parse().unwrap();
+            let t: std::time::SystemTime =
+                crate::clock::parse(leaf["validUntil"].as_str().unwrap()).unwrap();
+            let told: std::time::SystemTime = crate::clock::parse(&m.expires_at).unwrap();
             assert_eq!(t, told, "the leaf and expiresAt agree");
             t
         };
-        let near = |a: chrono::DateTime<chrono::Utc>, b: chrono::DateTime<chrono::Utc>| {
-            (a - b).num_seconds().abs() <= 5
+        let near = |a: std::time::SystemTime, b: std::time::SystemTime| {
+            a.duration_since(b)
+                .unwrap_or_else(|e| e.duration())
+                .as_secs()
+                <= 5
         };
-        let now = chrono::Utc::now;
+        let now = crate::clock::now;
 
         // No end time, no cap: the four-hour leaf as before.
         store(None, None).await;
         let m = present().await.expect("mint");
-        assert!(near(valid_until(&m), now() + chrono::Duration::hours(4)));
+        assert!(near(
+            valid_until(&m),
+            now() + std::time::Duration::from_hours(4)
+        ));
         assert_eq!(m.room_until, None);
         assert_eq!(m.lifetime_cap_secs, None);
 
@@ -2913,12 +2917,12 @@ mod tests {
         let end = vti_common::auth::session::now_epoch() + 30 * 60;
         store(Some(end), None).await;
         let m = present().await.expect("mint");
-        let end_t = chrono::DateTime::<chrono::Utc>::from_timestamp(end as i64, 0).unwrap();
+        let end_t = crate::clock::from_unix_secs(end as i64).unwrap();
         assert_eq!(valid_until(&m), end_t);
         let detail: Value = serde_json::from_str(&m.audit_detail()).unwrap();
         assert_eq!(
             detail["roomUntil"],
-            json!(end_t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            json!(crate::clock::rfc3339_secs(end_t)),
             "the audit row records the end time applied: {detail}"
         );
         assert_eq!(detail["validUntil"], json!(m.expires_at));
@@ -2927,7 +2931,10 @@ mod tests {
         // too, the earlier of the two.
         store(None, Some(3_600)).await;
         let m = present().await.expect("mint");
-        assert!(near(valid_until(&m), now() + chrono::Duration::hours(1)));
+        assert!(near(
+            valid_until(&m),
+            now() + std::time::Duration::from_hours(1)
+        ));
         assert_eq!(
             serde_json::from_str::<Value>(&m.audit_detail()).unwrap()["lifetimeCapSecs"],
             json!(3_600)
@@ -3034,13 +3041,15 @@ mod tests {
     }
 
     /// The minted leaf's `validUntil`, checked against the `expiresAt` the caller is told.
-    fn leaf_until(out: &Value) -> chrono::DateTime<Utc> {
+    fn leaf_until(out: &Value) -> std::time::SystemTime {
         let p = &out["payload"];
         let leaf: Value =
             serde_json::from_str(p["presentation"]["authority"][0].as_str().expect("a leaf"))
                 .unwrap();
-        let t: chrono::DateTime<Utc> = leaf["validUntil"].as_str().unwrap().parse().unwrap();
-        let told: chrono::DateTime<Utc> = p["expiresAt"].as_str().unwrap().parse().unwrap();
+        let t: std::time::SystemTime =
+            crate::clock::parse(leaf["validUntil"].as_str().unwrap()).unwrap();
+        let told: std::time::SystemTime =
+            crate::clock::parse(p["expiresAt"].as_str().unwrap()).unwrap();
         assert_eq!(t, told, "the leaf and expiresAt agree: {out}");
         t
     }
@@ -3073,16 +3082,19 @@ mod tests {
         rows.into_iter().map(|(_, o, d)| (o, d)).collect()
     }
 
-    fn whole(t: chrono::DateTime<Utc>) -> chrono::DateTime<Utc> {
-        chrono::DateTime::from_timestamp(t.timestamp(), 0).unwrap()
+    fn whole(t: std::time::SystemTime) -> std::time::SystemTime {
+        vta_sdk::tt_time::truncate_to_seconds(t)
     }
 
-    fn rfc3339(t: chrono::DateTime<Utc>) -> String {
-        t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    fn rfc3339(t: std::time::SystemTime) -> String {
+        crate::clock::rfc3339_secs(t)
     }
 
-    fn near(a: chrono::DateTime<Utc>, b: chrono::DateTime<Utc>) -> bool {
-        (a - b).num_seconds().abs() <= 5
+    fn near(a: std::time::SystemTime, b: std::time::SystemTime) -> bool {
+        a.duration_since(b)
+            .unwrap_or_else(|e| e.duration())
+            .as_secs()
+            <= 5
     }
 
     /// `rooms/keys/present/0.3` *Leaf lifetime*: an earlier `validUntil` is the leaf's end,
@@ -3091,7 +3103,7 @@ mod tests {
     #[tokio::test]
     async fn present_0_3_valid_until_only_narrows_the_leaf() {
         let f = fixture(&["read", "write"]).await;
-        let ask = |auth: AuthClaims, until: chrono::DateTime<Utc>| {
+        let ask = |auth: AuthClaims, until: std::time::SystemTime| {
             let f = &f;
             async move {
                 present_doc(
@@ -3106,29 +3118,55 @@ mod tests {
 
         // No entry limits: an end 30 minutes away is the leaf's end, exactly.
         let auth = present_caller(&f, None, None).await;
-        let end = whole(Utc::now() + Span::minutes(30));
+        let end = whole(crate::clock::now() + std::time::Duration::from_mins(30));
         assert_eq!(leaf_until(&ask(auth.clone(), end).await), end);
         // Ten hours away is later than the four-hour maximum: nothing changes.
-        let out = ask(auth.clone(), Utc::now() + Span::hours(10)).await;
-        assert!(near(leaf_until(&out), Utc::now() + Span::hours(4)), "{out}");
+        let out = ask(
+            auth.clone(),
+            crate::clock::now() + std::time::Duration::from_hours(10),
+        )
+        .await;
+        assert!(
+            near(
+                leaf_until(&out),
+                crate::clock::now() + std::time::Duration::from_hours(4)
+            ),
+            "{out}"
+        );
 
         // The room's end time (20 minutes) is earlier than the request's 30: it wins.
-        let room_end = Utc::now() + Span::minutes(20);
-        let auth = present_caller(&f, Some(room_end.timestamp() as u64), None).await;
+        let room_end = crate::clock::now() + std::time::Duration::from_mins(20);
+        let auth =
+            present_caller(&f, Some(affinidi_time::unix_seconds(room_end) as u64), None).await;
         assert_eq!(leaf_until(&ask(auth.clone(), end).await), whole(room_end));
         // A request for 10 minutes is earlier than the room's 20: it wins.
-        let ten = whole(Utc::now() + Span::minutes(10));
+        let ten = whole(crate::clock::now() + std::time::Duration::from_mins(10));
         assert_eq!(leaf_until(&ask(auth, ten).await), ten);
 
         // A one-hour cap is earlier than a request for two hours: the cap wins.
         let auth = present_caller(&f, None, Some(3_600)).await;
-        let out = ask(auth.clone(), Utc::now() + Span::hours(2)).await;
-        assert!(near(leaf_until(&out), Utc::now() + Span::hours(1)), "{out}");
+        let out = ask(
+            auth.clone(),
+            crate::clock::now() + std::time::Duration::from_hours(2),
+        )
+        .await;
+        assert!(
+            near(
+                leaf_until(&out),
+                crate::clock::now() + std::time::Duration::from_hours(1)
+            ),
+            "{out}"
+        );
         // A request for 30 minutes is earlier than the cap: it wins.
         assert_eq!(leaf_until(&ask(auth, end).await), end);
 
         // All three: the room's 20 minutes is the earliest of request, room end and cap.
-        let auth = present_caller(&f, Some(room_end.timestamp() as u64), Some(3_600)).await;
+        let auth = present_caller(
+            &f,
+            Some(affinidi_time::unix_seconds(room_end) as u64),
+            Some(3_600),
+        )
+        .await;
         assert_eq!(leaf_until(&ask(auth, end).await), whole(room_end));
     }
 
@@ -3139,9 +3177,9 @@ mod tests {
         let f = fixture(&["read"]).await;
         let auth = present_caller(&f, None, None).await;
         for until in [
-            Utc::now() - Span::seconds(1),
-            Utc::now() - Span::days(1),
-            whole(Utc::now()),
+            crate::clock::now() - std::time::Duration::from_secs(1),
+            crate::clock::now() - crate::clock::days(1),
+            whole(crate::clock::now()),
         ] {
             let out = present_doc(
                 &f,
@@ -3166,7 +3204,7 @@ mod tests {
         let f = fixture(&["read"]).await;
         let auth = present_caller(&f, None, None).await;
         let grant = "6f1c2a9e-4b7d-4c1e-9a53-2f8d0b7e1c44";
-        let end = whole(Utc::now() + Span::minutes(45));
+        let end = whole(crate::clock::now() + std::time::Duration::from_mins(45));
         let out = present_doc(
             &f,
             &auth,
@@ -3319,7 +3357,13 @@ mod tests {
             out["type"].as_str().unwrap().starts_with(PRESENT_0_2),
             "{out}"
         );
-        assert!(near(leaf_until(&out), Utc::now() + Span::hours(4)), "{out}");
+        assert!(
+            near(
+                leaf_until(&out),
+                crate::clock::now() + std::time::Duration::from_hours(4)
+            ),
+            "{out}"
+        );
         let rows = present_rows(&f.state).await;
         assert_eq!(rows.len(), 1);
         assert!(rows[0].1.get("grantId").is_none());
@@ -3331,7 +3375,7 @@ mod tests {
             PRESENT_0_2,
             json!({
                 "roomId": f.room.did, "action": "read",
-                "validUntil": rfc3339(Utc::now() + Span::minutes(5)),
+                "validUntil": rfc3339(crate::clock::now() + std::time::Duration::from_mins(5)),
             }),
         )
         .await;
@@ -3678,7 +3722,7 @@ mod tests {
                         "type": format!("{task}#response"),
                         "issuer": host_did,
                         "recipient": req["issuer"],
-                        "issuedAt": Utc::now().to_rfc3339(),
+                        "issuedAt": vta_sdk::tt_time::now_rfc3339_offset(),
                         "threadId": req["id"],
                         "payload": payload,
                     }))

@@ -8,8 +8,9 @@
 //! context the caller has no standing in is `permissionDenied`, before anything is read.
 //! The domain logic is [`crate::operations::calendar`].
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::{RejectReason, TrustTask};
 use vti_specs::vta::calendar as spec;
 
@@ -46,10 +47,8 @@ fn minutes(v: &Value, key: &str) -> Option<Vec<u32>> {
     })
 }
 
-fn instant(v: &Value, key: &str) -> Option<DateTime<Utc>> {
-    str_of(v, key)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+fn instant(v: &Value, key: &str) -> Option<SystemTime> {
+    str_of(v, key).and_then(clock::parse)
 }
 
 fn denied(doc: &Doc, why: &str) -> TrustTaskOutcome {
@@ -232,10 +231,10 @@ async fn list_body(
     range_invalid: trust_tasks_rs::DeclaredErrorCode,
 ) -> Result<Value, TrustTaskOutcome> {
     let p = doc.payload.clone();
-    let now = Utc::now();
+    let now = clock::now();
     let from = instant(&p, "from").unwrap_or(now);
-    let to = instant(&p, "to").unwrap_or(from + Duration::days(60));
-    if to <= from || to - from > Duration::days(400) {
+    let to = instant(&p, "to").unwrap_or_else(|| clock::add(from, clock::days(60)));
+    if to <= from || clock::since(to, from) > clock::days(400) {
         return Err(reject_declared(
             doc,
             range_invalid,
@@ -247,18 +246,15 @@ async fn list_body(
         .await
         .map_err(|e| app_error_to_reject(doc, e))?;
     let tiers = strings(&p, "tiers").unwrap_or_default();
-    let all = cal::list(
-        state,
-        &contexts,
-        std::time::SystemTime::from(from),
-        std::time::SystemTime::from(to),
-        &tiers,
-        with_0_3,
-        with_0_4,
-    )
-    .await
-    .map_err(|e| app_error_to_reject(doc, e))?;
-    let binding = format!("list|{with_0_3}|{with_0_4}|{contexts:?}|{from}|{to}|{tiers:?}");
+    let all = cal::list(state, &contexts, from, to, &tiers, with_0_3, with_0_4)
+        .await
+        .map_err(|e| app_error_to_reject(doc, e))?;
+    // chrono's `Display` for the instants, which earlier cursors were bound to.
+    let binding = format!(
+        "list|{with_0_3}|{with_0_4}|{contexts:?}|{}|{}|{tiers:?}",
+        clock::display(from),
+        clock::display(to)
+    );
     let Ok(offset) = offset_of(auth, &binding, str_of(&p, "cursor")) else {
         return Err(foreign_cursor(doc));
     };
@@ -287,7 +283,7 @@ pub(super) async fn handle_sync(state: &AppState, auth: &AuthClaims, doc: Doc) -
     };
     let mut results = Vec::new();
     for ctx in contexts {
-        match cal::sync_context(state, &ctx, std::time::SystemTime::from(Utc::now())).await {
+        match cal::sync_context(state, &ctx, clock::now()).await {
             Ok(r) => results.extend(r),
             Err(e) => return app_error_to_reject(&doc, e),
         }
@@ -363,7 +359,7 @@ pub(super) async fn handle_settings_update(
         p.get("sync").and_then(Value::as_bool),
         minutes(&p, "defaultReminderMinutes"),
         quiet,
-        std::time::SystemTime::from(Utc::now()),
+        clock::now(),
     )
     .await
     {
@@ -498,9 +494,9 @@ pub(super) async fn handle_feeds_create(
             "a feed covers only contexts the caller has standing in",
         );
     }
-    let now = Utc::now();
+    let now = clock::now();
     let Some(expires) =
-        instant(&p, "expiresAt").filter(|e| *e > now && *e <= now + Duration::days(365))
+        instant(&p, "expiresAt").filter(|e| *e > now && *e <= clock::add(now, clock::days(365)))
     else {
         return reject_declared(
             &doc,
@@ -517,12 +513,7 @@ pub(super) async fn handle_feeds_create(
         );
     };
     match cal::feeds(&state.calendar_ks).await {
-        Ok(f)
-            if f.iter()
-                .filter(|x| x.live(std::time::SystemTime::from(now)))
-                .count()
-                >= cal::MAX_LIVE_FEEDS =>
-        {
+        Ok(f) if f.iter().filter(|x| x.live(now)).count() >= cal::MAX_LIVE_FEEDS => {
             return reject_declared(
                 &doc,
                 t::error_codes::LIMIT_REACHED,
@@ -536,14 +527,7 @@ pub(super) async fn handle_feeds_create(
     let tiers = strings(&p, "tiers").unwrap_or_else(|| vec!["mine".into()]);
     let label = str_of(&p, "label").unwrap_or_default().to_string();
     let (feed, token) = match cal::create_feed(
-        state,
-        &auth.did,
-        &label,
-        contexts,
-        &detail,
-        tiers,
-        std::time::SystemTime::from(expires),
-        std::time::SystemTime::from(now),
+        state, &auth.did, &label, contexts, &detail, tiers, expires, now,
     )
     .await
     {
@@ -572,7 +556,7 @@ pub(super) async fn handle_feeds_list(
         return r;
     }
     let p = doc.payload.clone();
-    let now = Utc::now();
+    let now = clock::now();
     let include_revoked = p
         .get("includeRevoked")
         .and_then(Value::as_bool)
@@ -580,9 +564,7 @@ pub(super) async fn handle_feeds_list(
     let mut all: Vec<cal::Feed> = match cal::feeds(&state.calendar_ks).await {
         Ok(f) => f
             .into_iter()
-            .filter(|f| {
-                covers_all(auth, f) && (include_revoked || f.live(std::time::SystemTime::from(now)))
-            })
+            .filter(|f| covers_all(auth, f) && (include_revoked || f.live(now)))
             .collect(),
         Err(e) => return app_error_to_reject(&doc, e),
     };
@@ -627,7 +609,7 @@ pub(super) async fn handle_feeds_revoke(
             "this feed was already revoked",
         );
     }
-    feed.revoked_at = Some(std::time::SystemTime::from(Utc::now()));
+    feed.revoked_at = Some(clock::now());
     if let Err(e) = cal::put_feed(state, &feed).await {
         return app_error_to_reject(&doc, e);
     }
@@ -670,29 +652,14 @@ pub(super) async fn handle_export(
         Ok(c) => c,
         Err(e) => return app_error_to_reject(&doc, e),
     };
-    let lo = from.unwrap_or(DateTime::<Utc>::MIN_UTC);
-    let hi = to.unwrap_or(DateTime::<Utc>::MAX_UTC);
-    let listed = match cal::list(
-        state,
-        &contexts,
-        std::time::SystemTime::from(lo),
-        std::time::SystemTime::from(hi),
-        &["mine".into()],
-        false,
-        false,
-    )
-    .await
-    {
+    let lo = from.unwrap_or_else(clock::earliest);
+    let hi = to.unwrap_or_else(clock::latest);
+    let listed = match cal::list(state, &contexts, lo, hi, &["mine".into()], false, false).await {
         Ok(l) => l,
         Err(e) => return app_error_to_reject(&doc, e),
     };
-    let now = Utc::now();
-    let ics = cal::to_ics(
-        &listed,
-        "titles",
-        &auth.did,
-        std::time::SystemTime::from(now),
-    );
+    let now = clock::now();
+    let ics = cal::to_ics(&listed, "titles", &auth.did, now);
     let mut body = json!({ "ics": ics });
     if p.get("includeReceipts")
         .and_then(Value::as_bool)
@@ -706,8 +673,8 @@ pub(super) async fn handle_export(
             }
         }
         all.retain(|r| {
-            from.is_none_or(|f| r.received_at >= std::time::SystemTime::from(f))
-                && to.is_none_or(|t| r.received_at < std::time::SystemTime::from(t))
+            let at = r.received_at;
+            from.is_none_or(|f| at >= f) && to.is_none_or(|t| at < t)
         });
         all.sort_by(|a, b| (b.received_at, &b.receipt_id).cmp(&(a.received_at, &a.receipt_id)));
         let binding = format!("export|{contexts:?}|{from:?}|{to:?}");
@@ -780,14 +747,7 @@ pub(super) async fn handle_receipts_deposit(
         .and_then(|p| p.get("document"))
         .cloned()
         .unwrap_or(Value::Null);
-    match cal::deposit_receipt(
-        state,
-        &ctx,
-        &document,
-        std::time::SystemTime::from(Utc::now()),
-    )
-    .await
-    {
+    match cal::deposit_receipt(state, &ctx, &document, clock::now()).await {
         Ok((receipt, already)) => respond::<t::Response>(
             &doc,
             json!({ "receipt": receipt.to_wire(), "alreadyKept": already }),
@@ -858,7 +818,7 @@ pub(super) async fn handle_busy_share(
         enabled,
         last_shared_at: prior.and_then(|s| s.last_shared_at),
         updated_by: auth.did.clone(),
-        updated_at: std::time::SystemTime::from(Utc::now()),
+        updated_at: clock::now(),
     };
     if let Err(e) = cal::set_busy_share(state, &share).await {
         return app_error_to_reject(&doc, e);
@@ -875,9 +835,7 @@ pub(super) async fn handle_busy_share(
     // at the next sync pass, which remains the retry owner (VTI-CAL-060).
     let background = state.clone();
     tokio::spawn(async move {
-        if let Err(e) =
-            cal::supply_busy(&background, &ctx, std::time::SystemTime::from(Utc::now())).await
-        {
+        if let Err(e) = cal::supply_busy(&background, &ctx, clock::now()).await {
             tracing::warn!(context = %ctx, error = %e, "busy times could not be supplied; the next sync pass tries again");
         }
     });
@@ -947,7 +905,7 @@ pub(super) async fn handle_polls_settings_set(
         enabled,
         also_count,
         updated_by: auth.did.clone(),
-        updated_at: std::time::SystemTime::from(Utc::now()),
+        updated_at: clock::now(),
     };
     if let Err(e) = pa::set_choice(&state.calendar_ks, &choice).await {
         return app_error_to_reject(&doc, e);
@@ -968,9 +926,7 @@ pub(super) async fn handle_polls_settings_set(
     if enabled {
         let background = state.clone();
         tokio::spawn(async move {
-            if let Err(e) =
-                pa::settle(&background, &ctx, std::time::SystemTime::from(Utc::now())).await
-            {
+            if let Err(e) = pa::settle(&background, &ctx, clock::now()).await {
                 tracing::warn!(context = %ctx, error = %e, "scheduling polls could not be answered; the next sync pass tries again");
             }
         });

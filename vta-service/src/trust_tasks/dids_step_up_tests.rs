@@ -40,7 +40,7 @@ fn create_doc(caller: &str) -> TrustTask<Value> {
     serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": CREATE,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": caller,
         "recipient": "did:web:vta.example",
         "payload": payload(),
@@ -90,7 +90,7 @@ fn answer_doc(sk: &SigningKey, issuer: &str, payload: Value) -> TrustTask<Value>
     let mut doc: TrustTask<Value> = serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": APPROVE_RESPONSE,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": issuer,
         "recipient": "did:web:vta.example",
         "payload": payload,
@@ -161,7 +161,7 @@ async fn create_1_2_a_plan_is_held_for_a_step_up_bound_to_it() {
     let plan = PlanStore::new(&state.dids_plans_ks)
         .preview(
             draft(&caller, creation()),
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
             DEFAULT_PLAN_TTL_SECS,
         )
         .await
@@ -228,7 +228,7 @@ async fn vti_key_180_an_approval_marks_the_plan_and_elevates_no_session() {
     let plan = plans
         .preview(
             draft(&caller, creation()),
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
             DEFAULT_PLAN_TTL_SECS,
         )
         .await
@@ -272,7 +272,7 @@ async fn create_1_2_a_declined_step_up_marks_the_plan_declined() {
     let plan = plans
         .preview(
             draft(&caller, creation()),
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
             DEFAULT_PLAN_TTL_SECS,
         )
         .await
@@ -306,7 +306,7 @@ async fn vti_key_180_an_approval_for_a_replaced_plan_authorizes_nothing() {
     let sk = SigningKey::from_bytes(&[84u8; 32]);
     let caller = did_key(&sk).0;
     let plans = PlanStore::new(&state.dids_plans_ks);
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
     let first = plans
         .preview(draft(&caller, creation()), now, DEFAULT_PLAN_TTL_SECS)
         .await
@@ -350,7 +350,7 @@ async fn conventions_6_2_only_a_step_up_bound_to_the_plan_marks_it() {
     let plan = plans
         .preview(
             draft(&caller, creation()),
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
             DEFAULT_PLAN_TTL_SECS,
         )
         .await
@@ -402,7 +402,7 @@ async fn conventions_6_3_the_identity_itself_is_not_offered_a_step_up() {
                     did: caller.clone(),
                 },
             ),
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
             DEFAULT_PLAN_TTL_SECS,
         )
         .await
@@ -432,7 +432,7 @@ async fn a_reason_that_never_fits_is_refused_never_cut() {
     let plan = PlanStore::new(&state.dids_plans_ks)
         .preview(
             draft(&caller, creation()),
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
             DEFAULT_PLAN_TTL_SECS,
         )
         .await
