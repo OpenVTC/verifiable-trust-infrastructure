@@ -7,8 +7,8 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
 use vti_common::error::AppError;
@@ -110,7 +110,7 @@ impl RetentionSweeper {
                 &accepted_ids_ks,
                 &step_up_marks_ks,
                 config.retention_days,
-                Utc::now(),
+                vti_rooms::clock::now(),
             )
             .await
             {
@@ -132,7 +132,7 @@ impl RetentionSweeper {
                             &accepted_ids_ks,
                             &step_up_marks_ks,
                             config.retention_days,
-                            Utc::now(),
+                            vti_rooms::clock::now(),
                         )
                         .await
                         {
@@ -160,7 +160,7 @@ async fn sweep_backup_bundles(ks: &KeyspaceHandle, blob_dir: &std::path::Path) {
 /// Drop lapsed step-up passkey invites and ceremonies. Its own pass for the
 /// same reason as [`sweep_backup_bundles`].
 async fn sweep_step_up_passkeys(ks: &KeyspaceHandle) {
-    match crate::step_up_passkey::sweep_expired(ks, Utc::now()).await {
+    match crate::step_up_passkey::sweep_expired(ks, chrono::Utc::now()).await {
         Ok(0) => {}
         Ok(n) => info!(
             expired = n,
@@ -208,7 +208,7 @@ async fn sweep_passkey_ceremonies(
 }
 
 fn now_secs() -> u64 {
-    Utc::now().timestamp().max(0) as u64
+    vti_rooms::clock::unix_secs(vti_rooms::clock::now())
 }
 
 /// One full retention pass across all five stale-row kinds. Each sub-sweep is
@@ -221,7 +221,7 @@ async fn sweep_all(
     accepted_ids_ks: &KeyspaceHandle,
     step_up_marks_ks: &KeyspaceHandle,
     retention_days: u32,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     sweep_once(join_requests_ks, retention_days, now).await?;
     let challenges =
@@ -239,12 +239,13 @@ async fn sweep_all(
     // VTI-OPS-026: the accepted-id record is bounded by the acceptance window.
     // Its deadline (~11 minutes) is far shorter than this sweep's cadence, which
     // costs only storage — `claim` already treats an expired record as absent.
-    let accepted_ids = crate::trust_tasks::accepted_ids::sweep_expired(
-        accepted_ids_ks,
-        std::time::SystemTime::from(now),
+    let accepted_ids =
+        crate::trust_tasks::accepted_ids::sweep_expired(accepted_ids_ks, now).await?;
+    let step_up_marks = crate::acl::bound_step_up::sweep_expired(
+        step_up_marks_ks,
+        chrono::DateTime::<chrono::Utc>::from(now),
     )
     .await?;
-    let step_up_marks = crate::acl::bound_step_up::sweep_expired(step_up_marks_ks, now).await?;
     if challenges + offers + failed_jobs + accepted_ids + step_up_marks > 0 {
         info!(
             expired_challenges = challenges,
@@ -264,9 +265,12 @@ async fn sweep_all(
 async fn sweep_once(
     ks: &KeyspaceHandle,
     retention_days: u32,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
-    let cutoff = now - ChronoDuration::days(retention_days as i64);
+    let cutoff = vti_rooms::clock::sub(
+        now,
+        std::time::Duration::from_secs(u64::from(retention_days) * 86_400),
+    );
     let rows = list_join_requests(ks).await?;
     let mut purged = 0usize;
     for row in rows {
@@ -298,7 +302,6 @@ mod tests {
     use super::*;
     use crate::join::storage::store_join_request;
     use crate::join::{JoinRequest, JoinStatus};
-    use chrono::{Duration as ChronoDuration, Utc};
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
 
@@ -312,7 +315,7 @@ mod tests {
         (ks, dir)
     }
 
-    fn at(submitted_at: chrono::DateTime<Utc>, status: JoinStatus) -> JoinRequest {
+    fn at(submitted_at: SystemTime, status: JoinStatus) -> JoinRequest {
         JoinRequest {
             submitted_at,
             status,
@@ -323,14 +326,32 @@ mod tests {
     #[tokio::test]
     async fn sweep_purges_old_rejected_rows() {
         let (ks, _dir) = temp_ks().await;
-        let old = at(Utc::now() - ChronoDuration::days(31), JoinStatus::Rejected);
-        let recent = at(Utc::now() - ChronoDuration::days(7), JoinStatus::Rejected);
-        let pending_old = at(Utc::now() - ChronoDuration::days(60), JoinStatus::Pending);
+        let old = at(
+            vti_rooms::clock::sub(
+                vti_rooms::clock::now(),
+                std::time::Duration::from_secs(2678400),
+            ),
+            JoinStatus::Rejected,
+        );
+        let recent = at(
+            vti_rooms::clock::sub(
+                vti_rooms::clock::now(),
+                std::time::Duration::from_secs(604800),
+            ),
+            JoinStatus::Rejected,
+        );
+        let pending_old = at(
+            vti_rooms::clock::sub(
+                vti_rooms::clock::now(),
+                std::time::Duration::from_secs(5184000),
+            ),
+            JoinStatus::Pending,
+        );
         for r in [&old, &recent, &pending_old] {
             store_join_request(&ks, r).await.unwrap();
         }
 
-        sweep_once(&ks, 30, Utc::now()).await.unwrap();
+        sweep_once(&ks, 30, vti_rooms::clock::now()).await.unwrap();
 
         let remaining = list_join_requests(&ks).await.unwrap();
         let dids: Vec<_> = remaining.iter().map(|r| r.id).collect();
@@ -348,9 +369,15 @@ mod tests {
     #[tokio::test]
     async fn sweep_purges_old_withdrawn_rows() {
         let (ks, _dir) = temp_ks().await;
-        let old = at(Utc::now() - ChronoDuration::days(45), JoinStatus::Withdrawn);
+        let old = at(
+            vti_rooms::clock::sub(
+                vti_rooms::clock::now(),
+                std::time::Duration::from_secs(3888000),
+            ),
+            JoinStatus::Withdrawn,
+        );
         store_join_request(&ks, &old).await.unwrap();
-        sweep_once(&ks, 30, Utc::now()).await.unwrap();
+        sweep_once(&ks, 30, vti_rooms::clock::now()).await.unwrap();
         assert!(
             list_join_requests(&ks).await.unwrap().is_empty(),
             "old Withdrawn rows must be purged"
@@ -360,9 +387,15 @@ mod tests {
     #[tokio::test]
     async fn sweep_does_not_purge_approved_rows() {
         let (ks, _dir) = temp_ks().await;
-        let approved = at(Utc::now() - ChronoDuration::days(365), JoinStatus::Approved);
+        let approved = at(
+            vti_rooms::clock::sub(
+                vti_rooms::clock::now(),
+                std::time::Duration::from_secs(31536000),
+            ),
+            JoinStatus::Approved,
+        );
         store_join_request(&ks, &approved).await.unwrap();
-        sweep_once(&ks, 30, Utc::now()).await.unwrap();
+        sweep_once(&ks, 30, vti_rooms::clock::now()).await.unwrap();
         assert_eq!(list_join_requests(&ks).await.unwrap().len(), 1);
     }
 
@@ -387,12 +420,15 @@ mod tests {
         let step_up_marks_ks = store
             .keyspace(crate::store::keyspaces::STEP_UP_MARKS)
             .unwrap();
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
 
         // --- stale rows (all must be purged) ---
         store_join_request(
             &join_ks,
-            &at(now - ChronoDuration::days(31), JoinStatus::Rejected),
+            &at(
+                vti_rooms::clock::sub(now, std::time::Duration::from_secs(2678400)),
+                JoinStatus::Rejected,
+            ),
         )
         .await
         .unwrap();
@@ -402,7 +438,7 @@ mod tests {
             "did:web:v",
             None,
             present_challenge::DEFAULT_CHALLENGE_TTL,
-            now - ChronoDuration::minutes(10),
+            vti_rooms::clock::sub(now, std::time::Duration::from_secs(600)),
         )
         .await
         .unwrap();
@@ -413,13 +449,16 @@ mod tests {
             serde_json::json!({ "vc": 1 }),
             "did:key:zHolder",
             exchange::DEFAULT_OFFER_TTL,
-            now - ChronoDuration::hours(1),
+            vti_rooms::clock::sub(now, std::time::Duration::from_secs(3600)),
         )
         .await
         .unwrap();
         let mut failed = SyncJob::fresh(SyncJobKind::PublishMember, "did:key:zMember");
         failed.state = SyncJobState::Failed;
-        failed.last_attempted_at = Some(now - ChronoDuration::days(40));
+        failed.last_attempted_at = Some(vti_rooms::clock::sub(
+            now,
+            std::time::Duration::from_secs(3456000),
+        ));
         store_sync_job(&sync_ks, &failed).await.unwrap();
 
         // --- fresh rows (all must survive) ---

@@ -1713,7 +1713,7 @@ allow if {
                 "https://vtc.example.com/v1/status-lists/revocation",
                 4,
             ),
-            chrono::Duration::days(365),
+            std::time::Duration::from_secs(365 * 86_400),
         )
         .await
         .expect("issue the community's vetted/1 statement");

@@ -67,7 +67,7 @@ fn failed_job() -> SyncJob {
     let mut job = SyncJob::fresh(SyncJobKind::PublishMember, "did:key:z6MkStranded");
     job.state = SyncJobState::Failed;
     job.attempts = 3;
-    job.last_attempted_at = Some(chrono::Utc::now());
+    job.last_attempted_at = Some(vti_rooms::clock::now());
     job
 }
 

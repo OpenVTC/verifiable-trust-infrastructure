@@ -29,6 +29,7 @@
 //! sweep; the sweep removes the row and records the lapse.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::SystemTime;
 
 use tracing::{info, warn};
 use vti_common::error::AppError;
@@ -44,9 +45,9 @@ use super::store::{self, Snapshot};
 /// How long a bridge-mode binding may wait for its forge-side proof before
 /// the pending namespace is discarded. The bridge's nonce is valid for
 /// fifteen minutes (design §4.1); a day is generous and bounded.
-const PENDING_BIND_HOURS: i64 = 24;
+const PENDING_BIND_HOURS: u64 = 24;
 /// How long a finished link attempt is remembered for `link-status`.
-const LINK_MEMORY_DAYS: i64 = 7;
+const LINK_MEMORY_DAYS: u64 = 7;
 
 /// Run every sweep once. Returns whether anything changed.
 pub async fn sweep(state: &AppState) -> Result<bool, AppError> {
@@ -108,7 +109,7 @@ pub async fn sweep_departures(state: &AppState) -> Result<bool, AppError> {
     let lifetime = crate::admin_actions::setting(state, crate::config_store::ACTION_LIFETIME)
         .await
         .unwrap_or(7 * 24 * 3600);
-    let deadline = t + chrono::Duration::seconds(lifetime.min(i64::MAX as u64) as i64);
+    let deadline = vti_rooms::clock::add(t, std::time::Duration::from_secs(lifetime));
     let vtc = vtc_actor(state).await;
     let mut raised: BTreeMap<String, Vec<ReviewItem>> = BTreeMap::new();
     for (scope, set) in &snap.rights {
@@ -140,8 +141,8 @@ pub async fn sweep_departures(state: &AppState) -> Result<bool, AppError> {
                 (None, true) => {
                     row.review = Some(crate::acl::resource_grant::GrantReview {
                         granter: row.granted_by.clone(),
-                        raised_at: t,
-                        deadline,
+                        raised_at: chrono::DateTime::<chrono::Utc>::from(t),
+                        deadline: chrono::DateTime::<chrono::Utc>::from(deadline),
                     });
                     touched = true;
                     raised
@@ -154,7 +155,7 @@ pub async fn sweep_departures(state: &AppState) -> Result<bool, AppError> {
                             scope: scope.clone(),
                         });
                 }
-                (Some(r), true) if r.deadline <= t => {
+                (Some(r), true) if SystemTime::from(r.deadline) <= t => {
                     gone.push((row.clone(), "granterDeparted"));
                     continue;
                 }
@@ -220,12 +221,7 @@ pub struct ReviewItem {
 
 /// Raise the `acl.grants.review` item for `granter`'s git grants. A failure is
 /// logged: the sweep still withdraws them at the deadline.
-async fn raise_review(
-    state: &AppState,
-    granter: &str,
-    items: &[ReviewItem],
-    deadline: chrono::DateTime<chrono::Utc>,
-) {
+async fn raise_review(state: &AppState, granter: &str, items: &[ReviewItem], deadline: SystemTime) {
     warn!(
         granter,
         grants = items.len(),
@@ -236,7 +232,7 @@ async fn raise_review(
         state,
         granter,
         items,
-        deadline.timestamp().max(0) as u64,
+        vti_rooms::clock::unix_secs(deadline),
     )
     .await
     {
@@ -564,7 +560,10 @@ pub async fn sweep_pending(state: &AppState) -> Result<bool, AppError> {
     let mut changed = false;
     for ns in store::list_namespaces(&state.git_ns.ks).await? {
         if ns.state == NamespaceState::Pending
-            && ns.requested_at + chrono::Duration::hours(PENDING_BIND_HOURS) < t
+            && vti_rooms::clock::add(
+                ns.requested_at,
+                std::time::Duration::from_secs(PENDING_BIND_HOURS * 3600),
+            ) < t
         {
             store::delete_namespace(&state.git_ns.ks, &ns.id).await?;
             audit(
@@ -590,9 +589,10 @@ pub async fn sweep_pending(state: &AppState) -> Result<bool, AppError> {
             link.finished_at = Some(t);
             store::put_link(&state.git_ns.ks, &link).await?;
         } else if link.state != LinkState::Pending
-            && link
-                .finished_at
-                .is_some_and(|f| f + chrono::Duration::days(LINK_MEMORY_DAYS) < t)
+            && link.finished_at.is_some_and(|f| {
+                vti_rooms::clock::add(f, std::time::Duration::from_secs(LINK_MEMORY_DAYS * 86_400))
+                    < t
+            })
         {
             store::delete_link(&state.git_ns.ks, &link.id).await?;
         }

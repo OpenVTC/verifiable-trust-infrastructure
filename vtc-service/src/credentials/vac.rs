@@ -31,7 +31,7 @@
 //! stays consistent.
 
 use affinidi_vc::VerifiableCredential;
-use chrono::Duration;
+use std::time::Duration;
 use vti_common::error::AppError;
 
 use crate::acl::VtcRole;
@@ -44,7 +44,7 @@ pub const VAC_TYPE: &str = vta_sdk::protocols::members::AUTHORITY_CREDENTIAL_TYP
 
 /// Default validity for a freshly-minted role VAC. Mirrors the
 /// VMC default (30d). Operators tighten via configuration.
-pub const DEFAULT_ROLE_VAC_VALIDITY: Duration = Duration::days(30);
+pub const DEFAULT_ROLE_VAC_VALIDITY: Duration = Duration::from_secs(2592000);
 
 /// Parameters for [`build_role_vac`].
 #[derive(Debug, Clone)]

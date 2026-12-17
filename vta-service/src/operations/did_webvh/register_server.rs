@@ -19,7 +19,6 @@
 //! - Local `did.jsonl` is the source of truth and is pushed
 //!   verbatim; the host's prior content (if any) is overwritten.
 
-use chrono::Utc;
 use didwebvh_rs::url::WebVHURL;
 use thiserror::Error;
 use tracing::info;
@@ -272,7 +271,7 @@ pub async fn register_did_with_server(
     //    (including the `services` runtime mutations) using this mnemonic.
     record.server_id = params.server_id.clone();
     record.mnemonic = response.mnemonic;
-    record.updated_at = std::time::SystemTime::from(Utc::now());
+    record.updated_at = crate::clock::now();
     let log_entry_count = record.log_entry_count;
     webvh_store::store_did(deps.webvh_ks, &record).await?;
 
@@ -373,7 +372,7 @@ mod tests {
     }
 
     fn serverless_record(did: &str) -> WebvhDidRecord {
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         WebvhDidRecord {
             did: did.into(),
             server_id: "serverless".into(),
@@ -384,19 +383,19 @@ mod tests {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 1,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         }
     }
 
     fn server_record(id: &str) -> WebvhServerRecord {
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         WebvhServerRecord {
             id: id.into(),
             did: format!("did:web:{id}.example"),
             label: None,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         }
     }
 

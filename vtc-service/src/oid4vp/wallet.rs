@@ -186,9 +186,13 @@ pub async fn start(
     };
 
     // Rule 1: a criterion the community publishes, or still honours.
-    let served = crate::join::criteria::served_by_digest(state, criterion_digest, now)
-        .await?
-        .ok_or(StartRefusal::CriterionNotFound)?;
+    let served = crate::join::criteria::served_by_digest(
+        state,
+        criterion_digest,
+        std::time::SystemTime::from(now),
+    )
+    .await?
+    .ok_or(StartRefusal::CriterionNotFound)?;
     let query = served.stored.dcql()?;
     let published_query = served
         .json
@@ -590,7 +594,7 @@ async fn verify_answer(
                 &session.nonce,
                 state.did_resolver.as_ref(),
                 &state.x509_trust_anchors,
-                now,
+                std::time::SystemTime::from(now),
             )
             .await
             .map_err(|e| invalid("presentation", &e))?;

@@ -216,7 +216,7 @@ pub(super) async fn handle_revoke(
                 &room_id,
                 held.as_ref(),
                 &added,
-                signed_at,
+                std::time::SystemTime::from(signed_at),
             )
             .await
             {

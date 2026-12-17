@@ -71,8 +71,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, SystemTime};
 use vta_sdk::notifications::identity;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -130,10 +130,12 @@ pub struct ClaimRecord {
     /// The ACL subject the claim was granted to. Carried to its successor on a
     /// rollover or a key swap (VTI-NTF-084, [`carry_claims`]).
     pub claimant: String,
-    pub granted_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub granted_at: SystemTime,
     /// When the claim ends unless renewed. A release by the claimant moves it
     /// to the instant of the release.
-    pub ends_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub ends_at: SystemTime,
     /// Who released the claim, when someone did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released_by: Option<String>,
@@ -143,7 +145,7 @@ impl ClaimRecord {
     /// In force: not yet at its end (VTI-NTF-084). A claim released by its
     /// claimant ended at the release.
     #[must_use]
-    pub fn in_force(&self, now: DateTime<Utc>) -> bool {
+    pub fn in_force(&self, now: SystemTime) -> bool {
         now < self.ends_at
     }
 
@@ -168,8 +170,9 @@ impl ClaimRecord {
     /// clock-skew tolerance — the claimant stops by its own clock, not the
     /// VTA's (VTI-NTF-084).
     #[must_use]
-    pub fn keeps_vta_off(&self, now: DateTime<Utc>, skew: Duration) -> bool {
-        self.in_force(now) || (!self.released_by_claimant() && now < self.ends_at + skew)
+    pub fn keeps_vta_off(&self, now: SystemTime, skew: Duration) -> bool {
+        self.in_force(now)
+            || (!self.released_by_claimant() && now < crate::clock::add(self.ends_at, skew))
     }
 }
 
@@ -183,7 +186,8 @@ impl ClaimRecord {
 pub struct ConflictRecord {
     pub context_id: String,
     pub log_did: String,
-    pub since: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub since: SystemTime,
     /// How many times another connection closed the VTA's before it stopped.
     pub closures: u32,
 }
@@ -198,14 +202,16 @@ pub struct ContextSetting {
     pub collect_by_default: bool,
     /// The subject of the ACL entry that last changed it.
     pub changed_by: String,
-    pub changed_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub changed_at: SystemTime,
 }
 
 /// What [`backfill_provisioned`] did, kept so it runs once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackfillRecord {
-    pub ran_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub ran_at: SystemTime,
     /// The identifiers it recorded as provisioned for another party.
     pub recorded: Vec<String>,
 }
@@ -886,7 +892,7 @@ pub struct PlanInputs<'a> {
     pub suspended: bool,
     pub max_identifiers: usize,
     pub skew: Duration,
-    pub now: DateTime<Utc>,
+    pub now: SystemTime,
 }
 
 /// Who collects for each candidate. The bound of VTI-NTF-088 is applied in the
@@ -927,7 +933,7 @@ pub fn plan(candidates: &[Candidate], inputs: &PlanInputs<'_>) -> Vec<Assignment
 /// The plan for every candidate, read from the store and the configuration.
 pub async fn current_plan(
     state: &AppState,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<(Candidate, Assignment)>, AppError> {
     let candidates = cached_candidates(state).await?;
     let claims = all_claims(&state.collection_ks).await?;
@@ -937,7 +943,7 @@ pub async fn current_plan(
         let config = state.config.read().await;
         (
             config.collection.max_identifiers,
-            Duration::seconds(config.collection.clock_skew_secs as i64),
+            std::time::Duration::from_secs(config.collection.clock_skew_secs),
         )
     };
     let assignments = plan(
@@ -984,13 +990,13 @@ impl From<AppError> for CollectionError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
     pub identifier: String,
-    pub ends_at: DateTime<Utc>,
+    pub ends_at: SystemTime,
     pub renewed: bool,
 }
 
 /// Whole seconds, so the end the VTA answers with is the end it keeps.
-fn whole_seconds(t: DateTime<Utc>) -> DateTime<Utc> {
-    DateTime::from_timestamp(t.timestamp(), 0).unwrap_or(t)
+fn whole_seconds(t: SystemTime) -> SystemTime {
+    crate::clock::from_unix_secs(crate::clock::unix_secs(t)).unwrap_or(t)
 }
 
 /// `vta/collection/claim/0.1` (VTI-NTF-082): grant or renew a claim, having
@@ -1001,7 +1007,7 @@ pub async fn claim(
     context: &str,
     did: &str,
     duration_seconds: Option<i64>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Grant, CollectionError> {
     if !auth.has_context_access(context) {
         return Err(CollectionError::PermissionDenied);
@@ -1020,7 +1026,10 @@ pub async fn claim(
         .and_then(|d| u64::try_from(d).ok())
         .unwrap_or(default);
     let granted = wanted.clamp(60, stated_max);
-    let ends_at = whole_seconds(now + Duration::seconds(granted as i64));
+    let ends_at = whole_seconds(crate::clock::add(
+        now,
+        std::time::Duration::from_secs(granted),
+    ));
 
     let _guard = state.collection.lock_identifier(&cand.log_did).await;
     let existing = get_claim(&state.collection_ks, context, &cand.log_did).await?;
@@ -1067,7 +1076,7 @@ pub async fn claim(
 pub struct Released {
     pub identifier: String,
     /// Absent when no claim was in force.
-    pub ends_at: Option<DateTime<Utc>>,
+    pub ends_at: Option<SystemTime>,
     /// The claimant of the claim released, for the audit trail.
     pub claimant: Option<String>,
 }
@@ -1078,7 +1087,7 @@ pub async fn release(
     auth: &AuthClaims,
     context: &str,
     did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Released, CollectionError> {
     if !auth.has_context_access(context) {
         return Err(CollectionError::PermissionDenied);
@@ -1144,7 +1153,7 @@ impl Entry {
                 "collector": "client",
                 "claim": {
                     "claimant": c.claimant,
-                    "endsAt": c.ends_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "endsAt": crate::clock::rfc3339_secs(c.ends_at),
                     "renewable": self.renewable,
                 },
             }),
@@ -1176,7 +1185,7 @@ pub async fn renewable(state: &AppState, claim: &ClaimRecord) -> Result<bool, Ap
     if claim.released_by_other() {
         return Ok(false);
     }
-    let now_unix = u64::try_from(Utc::now().timestamp()).unwrap_or_default();
+    let now_unix = u64::try_from(crate::clock::now_secs()).unwrap_or_default();
     Ok(
         vti_common::acl::get_acl_entry(&state.acl_ks, &claim.claimant)
             .await?
@@ -1230,7 +1239,7 @@ pub async fn list(
     filter: &ListFilter,
     cursor: Option<&str>,
     limit: Option<usize>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Page, CollectionError> {
     use base64::Engine;
     if !auth.has_context_access(context) {
@@ -1355,9 +1364,9 @@ pub async fn carry_claims(ks: &KeyspaceHandle, from: &str, to: &str) -> Result<u
 pub async fn sweep(
     state: &AppState,
     candidates: &[Candidate],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<usize, AppError> {
-    let skew = Duration::seconds(state.config.read().await.collection.clock_skew_secs as i64);
+    let skew = std::time::Duration::from_secs(state.config.read().await.collection.clock_skew_secs);
     let live: HashSet<(String, String)> = candidates
         .iter()
         .map(|c| (c.context_id.clone(), identity(&c.log_did)))
@@ -1434,7 +1443,7 @@ pub struct SettingView {
     pub collect_by_default: bool,
     pub suspended_by_operator: bool,
     /// Who last changed it and when; `None` while it never has been.
-    pub changed: Option<(String, DateTime<Utc>)>,
+    pub changed: Option<(String, SystemTime)>,
 }
 
 impl SettingView {
@@ -1458,8 +1467,7 @@ impl SettingView {
         });
         if let Some((by, at)) = &self.changed {
             v["changedBy"] = serde_json::json!(by);
-            v["changedAt"] =
-                serde_json::json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            v["changedAt"] = serde_json::json!(crate::clock::rfc3339_secs(*at));
         }
         v
     }
@@ -1537,7 +1545,7 @@ pub async fn set_setting(
     auth: &AuthClaims,
     context: &str,
     collect_by_default: bool,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<SettingChange, CollectionError> {
     if !administers(auth, context) {
         return Err(CollectionError::PermissionDenied);
@@ -1838,7 +1846,7 @@ pub async fn backfill_provisioned(state: &AppState) -> Result<Option<BackfillRec
         recorded.push(did);
     }
     let record = BackfillRecord {
-        ran_at: whole_seconds(Utc::now()),
+        ran_at: whole_seconds(crate::clock::now()),
         recorded,
     };
     vta_audit::record_with_detail_best_effort(

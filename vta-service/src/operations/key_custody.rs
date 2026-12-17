@@ -1261,7 +1261,7 @@ pub async fn require_raise_key_use(
     let marker = RaiseMarker {
         base_version_id: head.version_id.to_string(),
         preview_id: preview_id.to_string(),
-        at: chrono::Utc::now().timestamp(),
+        at: crate::clock::now_secs(),
     };
     if !plans_ks
         .insert_if_absent(raise_marker(did, public_key), &marker)
@@ -2038,7 +2038,7 @@ pub async fn key_out_of_force(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<
         Ok(Some(schedule)) => vta_key_roles::rotate::check_schedule(
             &schedule,
             vta_key_roles::key_use::KeyUse::GeneralSigning,
-            chrono::Utc::now().timestamp(),
+            crate::clock::now_secs(),
         )
         .err()
         .map(|refusal| refusal.to_string()),
@@ -2132,7 +2132,6 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use chrono::Utc;
     use vta_sdk::keys::{KeyStatus, KeyType};
     use vta_sdk::protocols::audit_management::list::AuditLogEntry;
     use vti_common::acl::Role;
@@ -2168,8 +2167,8 @@ mod tests {
             seed_id: None,
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: std::time::SystemTime::from(Utc::now()),
-            updated_at: std::time::SystemTime::from(Utc::now()),
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
         }
     }
 
@@ -2192,8 +2191,8 @@ mod tests {
                     parent: None,
                     base_path: base.into(),
                     index,
-                    created_at: std::time::SystemTime::from(Utc::now()),
-                    updated_at: std::time::SystemTime::from(Utc::now()),
+                    created_at: crate::clock::now(),
+                    updated_at: crate::clock::now(),
                     context_policy: None,
                 },
             )

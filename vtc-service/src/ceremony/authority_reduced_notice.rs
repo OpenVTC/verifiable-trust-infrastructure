@@ -20,8 +20,8 @@
 //! reduction has already happened, and a delivery problem must not undo it or
 //! make the requester believe it failed.
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tracing::{info, warn};
 use vti_common::capability_client::build_document;
 use vti_specs::vtc::members::authority_reduced_notice::v0_1 as notice;
@@ -61,7 +61,7 @@ pub async fn send(
     after: Option<&VtcAclEntry>,
     agreement: Agreement,
     decided_by: &str,
-    decided_at: DateTime<Utc>,
+    decided_at: SystemTime,
     reason: Option<&str>,
 ) {
     if let Err(e) = try_send(
@@ -84,7 +84,7 @@ async fn try_send(
     after: Option<&VtcAclEntry>,
     agreement: Agreement,
     decided_by: &str,
-    decided_at: DateTime<Utc>,
+    decided_at: SystemTime,
     reason: Option<&str>,
 ) -> Result<(), AppError> {
     let vtc_did = state
@@ -117,7 +117,7 @@ async fn try_send(
     vti_common::trust_task_push::state_delivery_expiry(
         &mut doc_value,
         deliver_by,
-        std::time::SystemTime::from(chrono::Utc::now()),
+        vti_rooms::clock::now(),
     )?;
     signer.sign_operational_doc(&mut doc_value).await?;
     crate::member_push::push_trust_task(state, &prior.did, doc_value, deliver_by).await?;
@@ -163,7 +163,7 @@ pub(crate) fn notice_payload(
     after: Option<&VtcAclEntry>,
     agreement: Agreement,
     decided_by: &str,
-    decided_at: DateTime<Utc>,
+    decided_at: SystemTime,
     reason: Option<&str>,
 ) -> Result<Value, AppError> {
     let mut v = json!({
@@ -173,7 +173,7 @@ pub(crate) fn notice_payload(
         // was of (vtc-admin-roles.md §6).
         "previousRole": crate::acl::ops::role_string(prior),
         "agreement": agreement.wire(),
-        "decidedAt": decided_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "decidedAt": vti_rooms::clock::rfc3339_secs(decided_at),
         "decidedBy": decided_by,
     });
     // Absent exactly when revoked.
@@ -216,10 +216,8 @@ mod tests {
         }
     }
 
-    fn at() -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339("2026-10-03T09:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc)
+    fn at() -> SystemTime {
+        vti_rooms::clock::parse_rfc3339("2026-10-03T09:00:00Z").unwrap()
     }
 
     #[test]

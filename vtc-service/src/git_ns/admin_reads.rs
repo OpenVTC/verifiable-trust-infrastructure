@@ -1372,7 +1372,7 @@ pub(crate) async fn activity_list(
         named.as_deref(),
         activity_list::error_codes::NOT_ADMINISTRATOR.code,
     )?;
-    let mut items: Vec<(chrono::DateTime<chrono::Utc>, GitNsActivityItem)> = Vec::new();
+    let mut items: Vec<(std::time::SystemTime, GitNsActivityItem)> = Vec::new();
     // Only the git-namespace rows, through the audit index — never a decode of
     // the whole audit log per read (#2599).
     for env in
@@ -1392,9 +1392,9 @@ pub(crate) async fn activity_list(
             continue;
         }
         items.push((
-            chrono::DateTime::<chrono::Utc>::from(env.timestamp),
+            env.timestamp,
             GitNsActivityItem {
-                occurred_at: wire::timestamp(chrono::DateTime::<chrono::Utc>::from(env.timestamp)),
+                occurred_at: wire::timestamp(env.timestamp),
                 action: d.action,
                 source: "audit".into(),
                 namespace: d.namespace,

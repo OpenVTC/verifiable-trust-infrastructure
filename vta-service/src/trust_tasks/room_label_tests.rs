@@ -645,8 +645,8 @@ async fn racing_writes_to_different_details_both_land() {
     };
     let now = chrono::Utc::now();
     let (a, b) = tokio::join!(
-        room_groups::set_label(ks, &member, &rename, now),
-        room_groups::set_label(ks, &member, &notes, now),
+        room_groups::set_label(ks, &member, &rename, std::time::SystemTime::from(now)),
+        room_groups::set_label(ks, &member, &notes, std::time::SystemTime::from(now)),
     );
     a.unwrap();
     b.unwrap();

@@ -40,9 +40,8 @@
 //! every minute and runs a sweep when one is enabled and due.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration as StdDuration;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -71,7 +70,7 @@ pub const LAST_SWEEP_STORAGE_KEY: &[u8] = b"vetting/auto-grant/last-sweep";
 pub const DECISION_QUERY: &str = "data.vtc.vetter_eligibility.decision";
 
 /// How often the sweeper wakes to see whether a sweep is due.
-const TICK: StdDuration = StdDuration::from_secs(60);
+const TICK: Duration = Duration::from_secs(60);
 
 /// The stored configuration, defaults applied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,7 +225,7 @@ struct Admission {
 /// The eligibility facts of every active member.
 pub async fn eligibility_facts(
     state: &AppState,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<EligibilityFacts>, AppError> {
     let members: Vec<_> = list_members(&state.members_ks)
         .await?
@@ -311,7 +310,10 @@ pub async fn eligibility_facts(
             did: member.did.clone(),
             status: "active".into(),
             roles,
-            tenure_days: (now - member.joined_at).num_days().max(0),
+            tenure_days: i64::try_from(
+                vti_rooms::clock::since(now, SystemTime::from(member.joined_at)).as_secs() / 86_400,
+            )
+            .unwrap_or(i64::MAX),
             admitted_via: admission.via,
             under_review: admission.under_review,
             depth,
@@ -411,7 +413,7 @@ pub async fn run_sweep(state: &AppState) -> Result<AutoGrantSweep, AppError> {
     )
     .await?;
 
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let (mut granted, mut revoked, mut errors) = (0u32, 0u32, 0u32);
     for facts in eligibility_facts(state, now).await? {
         match decide(&policy, &facts) {
@@ -462,7 +464,7 @@ pub async fn run_sweep(state: &AppState) -> Result<AutoGrantSweep, AppError> {
     }
 
     let sweep = AutoGrantSweep {
-        ran_at: std::time::SystemTime::from(Utc::now()),
+        ran_at: vti_rooms::clock::now(),
         granted,
         revoked,
         errors,
@@ -490,8 +492,12 @@ pub async fn run_sweep(state: &AppState) -> Result<AutoGrantSweep, AppError> {
 }
 
 /// Is a sweep due, `sweep_minutes` after the last?
-pub fn sweep_due(sweep_minutes: u32, last: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
-    last.is_none_or(|ran| now - ran >= Duration::minutes(i64::from(sweep_minutes)))
+pub fn sweep_due(sweep_minutes: u32, last: Option<SystemTime>, now: SystemTime) -> bool {
+    // A last sweep recorded after `now` (the clock stepped back) is not due.
+    last.is_none_or(|ran| {
+        now.duration_since(ran)
+            .is_ok_and(|d| d >= Duration::from_secs(u64::from(sweep_minutes) * 60))
+    })
 }
 
 /// Owns the sweeper task.
@@ -531,8 +537,8 @@ async fn tick(state: &AppState) -> Result<(), AppError> {
     let last = load_last_sweep(&state.community_ks).await?;
     if sweep_due(
         config.sweep_minutes,
-        (last.map(|s| s.ran_at)).map(chrono::DateTime::<chrono::Utc>::from),
-        Utc::now(),
+        last.map(|s| s.ran_at),
+        vti_rooms::clock::now(),
     ) {
         run_sweep(state).await?;
     }
@@ -673,9 +679,23 @@ mod tests {
 
     #[test]
     fn a_sweep_is_due_after_its_interval() {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         assert!(sweep_due(60, None, now));
-        assert!(!sweep_due(60, Some(now - Duration::minutes(59)), now));
-        assert!(sweep_due(60, Some(now - Duration::minutes(60)), now));
+        assert!(!sweep_due(
+            60,
+            Some(vti_rooms::clock::sub(
+                now,
+                std::time::Duration::from_secs(3540)
+            )),
+            now
+        ));
+        assert!(sweep_due(
+            60,
+            Some(vti_rooms::clock::sub(
+                now,
+                std::time::Duration::from_secs(3600)
+            )),
+            now
+        ));
     }
 }

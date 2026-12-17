@@ -124,7 +124,7 @@ pub(super) async fn handle_invitations_send(
             Ok(e) => e,
             Err(r) => return r,
         };
-        if event.ended(now) {
+        if event.ended(std::time::SystemTime::from(now)) {
             return reject_declared(&doc, t::error_codes::EVENT_ENDED, "the event has ended");
         }
         if event.status != "published" {
@@ -166,15 +166,16 @@ pub(super) async fn handle_invitations_send(
                 Ok(Some(mut held)) if !held.active() => {
                     // Re-activated: a fresh notification.
                     held.status = "active".into();
-                    held.updated_at = now;
-                    held.notice = hi::new_invitation(&event, who, now).notice;
+                    held.updated_at = std::time::SystemTime::from(now);
+                    held.notice =
+                        hi::new_invitation(&event, who, std::time::SystemTime::from(now)).notice;
                     held
                 }
                 Ok(Some(held)) => {
                     out.push(held.to_wire());
                     continue;
                 }
-                Ok(None) => hi::new_invitation(&event, who, now),
+                Ok(None) => hi::new_invitation(&event, who, std::time::SystemTime::from(now)),
                 Err(e) => return app_error_to_reject(&doc, e),
             };
             if let Err(e) = hi::put_invitation(&state.calendar_ks, &inv).await {
@@ -220,7 +221,7 @@ pub(super) async fn handle_invitations_revoke(
         };
         if inv.active() {
             inv.status = "revoked".into();
-            inv.updated_at = Utc::now();
+            inv.updated_at = std::time::SystemTime::from(Utc::now());
             if let Err(e) = hi::put_invitation(&state.calendar_ks, &inv).await {
                 return app_error_to_reject(&doc, e);
             }
@@ -376,7 +377,7 @@ pub(super) async fn handle_registrations_decide(
                 regs[i].status = "going".into();
             } else if waitlist {
                 regs[i].status = "waitlisted".into();
-                regs[i].waitlisted_at = Some(now);
+                regs[i].waitlisted_at = Some(std::time::SystemTime::from(now));
             } else {
                 return reject_declared(&doc, t::error_codes::FULL, "the event is full");
             }
@@ -388,10 +389,14 @@ pub(super) async fn handle_registrations_decide(
         }
     }
     regs[i].note = note;
-    regs[i].updated_at = now;
+    regs[i].updated_at = std::time::SystemTime::from(now);
     regs[i].event_sequence = event.sequence;
     let mut changed = vec![regs[i].registration_id.clone()];
-    changed.extend(hi::promote(&event, &mut regs, now));
+    changed.extend(hi::promote(
+        &event,
+        &mut regs,
+        std::time::SystemTime::from(now),
+    ));
     for r in regs.iter().filter(|r| changed.contains(&r.registration_id)) {
         if let Err(e) = hi::put_registration(&state.calendar_ks, r).await {
             return app_error_to_reject(&doc, e);
@@ -624,8 +629,13 @@ pub(crate) async fn handle_invitee_register(
             "the event takes no registrations",
         );
     }
-    let opens = instant(&settings["opensAt"]).or(e.published_at);
-    let closes = instant(&settings["closesAt"]).or_else(|| e.period().map(|(s, _)| s));
+    let opens =
+        instant(&settings["opensAt"]).or(e.published_at.map(chrono::DateTime::<chrono::Utc>::from));
+    let closes = instant(&settings["closesAt"]).or_else(|| {
+        e.period()
+            .map(|(s, _)| s)
+            .map(chrono::DateTime::<chrono::Utc>::from)
+    });
     if opens.is_some_and(|o| now < o) || closes.is_some_and(|c| now >= c) {
         return reject_declared(
             &doc,
@@ -705,8 +715,8 @@ pub(crate) async fn handle_invitee_register(
                 roster: e.roster.clone(),
                 event_sequence: e.sequence,
                 note: None,
-                created_at: now,
-                updated_at: now,
+                created_at: std::time::SystemTime::from(now),
+                updated_at: std::time::SystemTime::from(now),
             });
             regs.len() - 1
         }
@@ -742,7 +752,7 @@ pub(crate) async fn handle_invitee_register(
     {
         let r = &mut regs[i];
         if new_status == "waitlisted" && r.status != "waitlisted" {
-            r.waitlisted_at = Some(now);
+            r.waitlisted_at = Some(std::time::SystemTime::from(now));
         } else if new_status != "waitlisted" {
             r.waitlisted_at = None;
         }
@@ -762,9 +772,9 @@ pub(crate) async fn handle_invitee_register(
         a == before
     };
     if !unchanged {
-        regs[i].updated_at = now;
+        regs[i].updated_at = std::time::SystemTime::from(now);
         let mut changed = vec![regs[i].registration_id.clone()];
-        changed.extend(hi::promote(&e, &mut regs, now));
+        changed.extend(hi::promote(&e, &mut regs, std::time::SystemTime::from(now)));
         for r in regs.iter().filter(|r| changed.contains(&r.registration_id)) {
             if let Err(err) = hi::put_registration(&state.calendar_ks, r).await {
                 return app_error_to_reject(&doc, err);
@@ -833,11 +843,11 @@ pub(crate) async fn handle_invitee_withdraw(
     }
     regs[i].status = "withdrawn".into();
     regs[i].waitlisted_at = None;
-    regs[i].updated_at = now;
+    regs[i].updated_at = std::time::SystemTime::from(now);
     regs[i].event_sequence = e.sequence;
     let mut changed = vec![regs[i].registration_id.clone()];
     if e.status != "cancelled" {
-        changed.extend(hi::promote(&e, &mut regs, now));
+        changed.extend(hi::promote(&e, &mut regs, std::time::SystemTime::from(now)));
     }
     for r in regs.iter().filter(|r| changed.contains(&r.registration_id)) {
         if let Err(err) = hi::put_registration(&state.calendar_ks, r).await {
@@ -955,8 +965,9 @@ pub(crate) async fn handle_invitee_mine_list(
         .iter()
         .filter(|e| identity(&e.host) == identity(call.host) && e.status != "draft")
         .filter(|e| {
-            e.period()
-                .is_some_and(|(start, end)| end > from && start < to)
+            e.period().is_some_and(|(start, end)| {
+                end > std::time::SystemTime::from(from) && start < std::time::SystemTime::from(to)
+            })
         })
     {
         let regs = match hi::registrations(&state.calendar_ks, e).await {

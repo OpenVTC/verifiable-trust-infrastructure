@@ -514,14 +514,14 @@ async fn provision_vta_signing_identity(
         .await
         .expect("write test seed to plaintext store");
 
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     save_seed_record(
         keys_ks,
         &SeedRecord {
             id: 0,
             seed_hex: None,
             seed_enc: None,
-            created_at: now.into(),
+            created_at: now,
             retired_at: None,
         },
     )
@@ -1372,8 +1372,7 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
     // now refuse to reference unregistered contexts (see
     // `operations::acl::require_contexts_exist`).
     {
-        use chrono::Utc;
-        let now = Utc::now();
+        let now = crate::clock::now();
         crate::contexts::store_context(
             &contexts_ks,
             &crate::contexts::ContextRecord {
@@ -1384,8 +1383,8 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
                 parent: None,
                 base_path: "m/26'/2'/0'".into(),
                 index: 0,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
                 context_policy: None,
             },
         )
@@ -1803,14 +1802,13 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
 /// `StubWebvhHost` and registers a resolvable server DID pointing at it.
 #[cfg(feature = "webvh")]
 pub async fn seed_webvh_server(webvh_ks: &KeyspaceHandle, id: &str, server_did: &str) {
-    use chrono::Utc;
-    let now = Utc::now();
+    let now = crate::clock::now();
     let record = vta_sdk::webvh::WebvhServerRecord {
         id: id.to_string(),
         did: server_did.to_string(),
         label: Some(format!("test server {id}")),
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     crate::webvh_store::store_server(webvh_ks, &record)
         .await
@@ -1892,7 +1890,8 @@ pub fn sign_received_as(seed: u8, purpose: &str, created: &str, doc: &mut serde_
 /// Now, on a whole second, as JavaScript's `toISOString()` writes it:
 /// `2026-09-25T12:37:33.000Z` (VTI-45).
 pub fn javascript_whole_second_now() -> String {
-    format!("{}.000Z", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S"))
+    let secs = crate::clock::rfc3339_secs(crate::clock::now());
+    format!("{}.000Z", secs.trim_end_matches('Z'))
 }
 
 /// Attach an `eddsa-jcs-2022` proof made by `seed`'s key under the
@@ -1914,11 +1913,7 @@ pub fn sign_with_vm(
         vm.to_string(),
         purpose.to_string(),
         None,
-        Some(
-            chrono::Utc::now()
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                .to_string(),
-        ),
+        Some(vta_sdk::tt_time::now_rfc3339_secs()),
         None,
     );
     doc.proof = None;
@@ -2235,7 +2230,7 @@ pub async fn seed_held_credential(
         &body,
         None,
         None,
-        chrono::Utc::now(),
+        crate::clock::now(),
     )
     .await
     .expect("receive the issued credential");
@@ -2291,8 +2286,8 @@ pub async fn seed_holder_key(
         exportable: None,
         origin: KeyOrigin::Derived,
         purpose: None,
-        created_at: std::time::SystemTime::from(chrono::Utc::now()),
-        updated_at: std::time::SystemTime::from(chrono::Utc::now()),
+        created_at: crate::clock::now(),
+        updated_at: crate::clock::now(),
     };
     state
         .keys_ks
@@ -2314,18 +2309,17 @@ pub async fn seed_room_membership(
     member: &str,
     actions: &[&str],
 ) {
-    use chrono::{Duration, Utc};
     use dtg_credentials::DTGCredential;
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let mut vac = DTGCredential::new_vac(
         room_did.to_string(),
         dtg_credentials::IssuerScope::Public,
         member.to_string(),
         room_did.to_string(),
         actions.iter().map(|a| a.to_string()).collect(),
-        (now - Duration::minutes(1)).into(),
-        (now + Duration::days(30)).into(),
+        now - std::time::Duration::from_secs(60),
+        now + std::time::Duration::from_secs(30 * 86_400),
     )
     .expect("an authority credential")
     .with_id(format!("urn:example:vac:{member}"));
@@ -2336,8 +2330,8 @@ pub async fn seed_room_membership(
         room_did.to_string(),
         dtg_credentials::IssuerScope::Public,
         member.to_string(),
-        (now - Duration::minutes(1)).into(),
-        Some((now + Duration::days(30)).into()),
+        now - std::time::Duration::from_secs(60),
+        Some(now + std::time::Duration::from_secs(30 * 86_400)),
         false,
     );
     vmc.sign(room_secret, None)
@@ -2363,7 +2357,7 @@ pub async fn seed_room_membership(
                 status: CredentialStatus::Unknown,
                 valid_from: None,
                 valid_until: None,
-                received_at: now.to_rfc3339(),
+                received_at: crate::clock::rfc3339_offset(now),
                 source: None,
                 tags: Default::default(),
                 body: serde_json::to_vec(cred).expect("serialize the credential"),

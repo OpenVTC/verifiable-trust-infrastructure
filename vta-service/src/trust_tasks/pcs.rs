@@ -1151,7 +1151,7 @@ pub(super) async fn handle_vote(
         &value_of(&doc, "parameters"),
         &manifest,
         &value_of(&doc, "ballot"),
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     )
     .await
     {
@@ -1284,7 +1284,7 @@ pub(super) async fn handle_vote_encrypted(
         &manifest,
         &value_of(&doc, "ceremony"),
         &value_of(&doc, "ballot"),
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     )
     .await
     {
@@ -1406,7 +1406,7 @@ pub(super) async fn handle_trustee_deal(
         &trustee,
         &value_of(&doc, "manifest"),
         &value_of(&doc, "ceremony"),
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     )
     .await
     {
@@ -1446,7 +1446,7 @@ pub(super) async fn handle_trustee_keys(
         &trustee,
         &value_of(&doc, "manifest"),
         &value_of(&doc, "ceremony"),
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     )
     .await
     {
@@ -1488,7 +1488,7 @@ pub(super) async fn handle_trustee_justify(
         &value_of(&doc, "manifest"),
         &value_of(&doc, "ceremony"),
         recipient,
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     )
     .await
     {
@@ -1591,7 +1591,7 @@ pub(super) async fn handle_trustee_decrypt(
         &trustee,
         &value_of(&doc, "targets"),
         &value_of(&doc, "authorization"),
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     )
     .await
     {

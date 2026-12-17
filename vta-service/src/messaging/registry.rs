@@ -46,8 +46,8 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use chrono::{DateTime, Utc};
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 use thiserror::Error;
 use tokio::sync::RwLock;
 
@@ -77,7 +77,7 @@ pub struct MediatorBinding {
 pub struct DrainEntry {
     pub mediator_did: String,
     pub endpoint: String,
-    pub drains_until: DateTime<Utc>,
+    pub drains_until: SystemTime,
     /// Monotonically increasing counter, incremented on every
     /// transition that touches this mediator. Reconnect tasks that
     /// race with a registry mutation can detect they are stale by
@@ -96,7 +96,7 @@ pub struct PendingResponse {
 
 /// Hard upper bound on a drain TTL. Spec: 30 days. Operator may
 /// renew via `migrate --to <same>` if a longer drain is needed.
-pub const MAX_DRAIN_TTL: chrono::Duration = chrono::Duration::days(30);
+pub const MAX_DRAIN_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 86_400);
 
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
@@ -109,8 +109,8 @@ pub enum RegistryError {
     AlreadyDraining(String),
     #[error("mediator `{0}` is the active mediator and cannot be cancelled (use disable instead)")]
     CannotCancelActive(String),
-    #[error("drain deadline must be in the future (got `{0}`)")]
-    DrainDeadlineInPast(chrono::DateTime<chrono::Utc>),
+    #[error("drain deadline must be in the future (got `{}`)", crate::clock::display(*.0))]
+    DrainDeadlineInPast(SystemTime),
     #[error("drain TTL exceeds the {max_days}-day cap")]
     DrainTtlExceeded { max_days: i64 },
     #[error("drain persistence failed: {0}")]
@@ -191,7 +191,7 @@ impl RegistryState {
         &mut self,
         mediator_did: &str,
         endpoint: String,
-        drains_until: DateTime<Utc>,
+        drains_until: SystemTime,
     ) -> Result<u64, RegistryError> {
         if let Some(ref a) = self.active
             && a.mediator_did == mediator_did
@@ -238,7 +238,7 @@ impl RegistryState {
     /// Caller (e.g. the TTL sweeper task in P2.2) translates each
     /// dropped entry into a `remove_listener` upstream call plus a
     /// `MediatorDrainExpire` telemetry event.
-    pub fn expire_drains(&mut self, now: DateTime<Utc>) -> Vec<DrainEntry> {
+    pub fn expire_drains(&mut self, now: SystemTime) -> Vec<DrainEntry> {
         let expired: Vec<String> = self
             .drains
             .iter()
@@ -380,7 +380,7 @@ impl MediatorListenerRegistry {
         self.state.read().await.drains().count()
     }
 
-    pub async fn drain_deadline(&self, mediator_did: &str) -> Option<DateTime<Utc>> {
+    pub async fn drain_deadline(&self, mediator_did: &str) -> Option<SystemTime> {
         self.state
             .read()
             .await
@@ -419,7 +419,7 @@ impl MediatorListenerRegistry {
         &self,
         mediator_did: &str,
         endpoint: String,
-        drains_until: DateTime<Utc>,
+        drains_until: SystemTime,
     ) -> Result<u64, RegistryError> {
         let generation = {
             let mut s = self.state.write().await;
@@ -430,7 +430,10 @@ impl MediatorListenerRegistry {
             .record(
                 TelemetryEvent::new(TelemetryKind::MediatorDrainStart)
                     .with_mediator(mediator_did)
-                    .with_field("drains_until", JsonValue::from(drains_until.to_rfc3339()))
+                    .with_field(
+                        "drains_until",
+                        JsonValue::from(crate::clock::rfc3339_offset(drains_until)),
+                    )
                     .with_field("generation", JsonValue::from(generation)),
             )
             .await;
@@ -466,15 +469,15 @@ impl MediatorListenerRegistry {
         ks: &KeyspaceHandle,
         mediator_did: &str,
         endpoint: String,
-        drains_until: DateTime<Utc>,
+        drains_until: SystemTime,
     ) -> Result<u64, RegistryError> {
-        let now = Utc::now();
+        let now = crate::clock::now();
         if drains_until <= now {
             return Err(RegistryError::DrainDeadlineInPast(drains_until));
         }
-        if drains_until - now > MAX_DRAIN_TTL {
+        if crate::clock::since(drains_until, now) > MAX_DRAIN_TTL {
             return Err(RegistryError::DrainTtlExceeded {
-                max_days: MAX_DRAIN_TTL.num_days(),
+                max_days: (MAX_DRAIN_TTL.as_secs() / 86_400) as i64,
             });
         }
 
@@ -503,7 +506,10 @@ impl MediatorListenerRegistry {
             .record(
                 TelemetryEvent::new(TelemetryKind::MediatorDrainStart)
                     .with_mediator(mediator_did)
-                    .with_field("drains_until", JsonValue::from(drains_until.to_rfc3339()))
+                    .with_field(
+                        "drains_until",
+                        JsonValue::from(crate::clock::rfc3339_offset(drains_until)),
+                    )
                     .with_field("generation", JsonValue::from(generation))
                     .with_field("persisted", JsonValue::from(true)),
             )
@@ -546,7 +552,7 @@ impl MediatorListenerRegistry {
     pub async fn record_expiries_persisted(
         &self,
         ks: &KeyspaceHandle,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Vec<DrainEntry>, RegistryError> {
         let dropped = {
             let mut s = self.state.write().await;
@@ -579,7 +585,7 @@ impl MediatorListenerRegistry {
     /// re-registered entries (the caller — the P2.2 sweeper — uses
     /// this list to arm TTL timers).
     pub async fn replay_drains(&self, ks: &KeyspaceHandle) -> Result<Vec<DrainEntry>, AppError> {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let persisted = drain_store::list_drains(ks).await?;
         let mut live = Vec::with_capacity(persisted.len());
         for entry in persisted {
@@ -627,7 +633,7 @@ impl MediatorListenerRegistry {
 
     /// Apply TTL expiry, returning the dropped entries. Caller (the
     /// P2.2 sweeper) tears down the upstream listeners.
-    pub async fn record_expiries(&self, now: DateTime<Utc>) -> Vec<DrainEntry> {
+    pub async fn record_expiries(&self, now: SystemTime) -> Vec<DrainEntry> {
         let dropped = {
             let mut s = self.state.write().await;
             s.expire_drains(now)
@@ -700,7 +706,7 @@ impl MediatorListenerRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+
     use std::sync::Arc;
     use vti_common::telemetry::{RingBufferTelemetry, TelemetryFilter};
 
@@ -720,8 +726,8 @@ mod tests {
         }
     }
 
-    fn now_plus(secs: i64) -> DateTime<Utc> {
-        Utc::now() + Duration::seconds(secs)
+    fn now_plus(secs: i64) -> SystemTime {
+        crate::clock::add_secs(crate::clock::now(), secs)
     }
 
     // ---------- pure state machine ----------
@@ -816,7 +822,7 @@ mod tests {
         s.start_drain("did:m:B", "wss://B".into(), now_plus(60))
             .unwrap();
 
-        let dropped = s.expire_drains(Utc::now());
+        let dropped = s.expire_drains(crate::clock::now());
         assert_eq!(dropped.len(), 1);
         assert_eq!(dropped[0].mediator_did, "did:m:A");
         assert!(s.drain_for("did:m:A").is_none());
@@ -936,7 +942,7 @@ mod tests {
         s.start_drain("did:m:A", "wss://A".into(), now_plus(-10))
             .unwrap();
         s.buffer_outbound("did:m:A", pending("did:peer:1")).unwrap();
-        s.expire_drains(Utc::now());
+        s.expire_drains(crate::clock::now());
         assert_eq!(s.outbound_len("did:m:A"), 0);
     }
 
@@ -1023,7 +1029,7 @@ mod tests {
         reg.record_drain("did:m:B", "wss://B".into(), now_plus(-5))
             .await
             .unwrap();
-        let dropped = reg.record_expiries(Utc::now()).await;
+        let dropped = reg.record_expiries(crate::clock::now()).await;
         assert_eq!(dropped.len(), 2);
         let events = sink
             .query(&TelemetryFilter::new().kind(TelemetryKind::MediatorDrainExpire))
@@ -1124,7 +1130,7 @@ mod tests {
                 &ks,
                 "did:m:A",
                 "wss://A".into(),
-                Utc::now() + Duration::days(31),
+                crate::clock::now() + std::time::Duration::from_secs(31 * 86_400),
             )
             .await
             .unwrap_err();
@@ -1149,7 +1155,7 @@ mod tests {
                 &ks,
                 "did:m:A",
                 "wss://A".into(),
-                Utc::now() + Duration::days(29),
+                crate::clock::now() + std::time::Duration::from_secs(29 * 86_400),
             )
             .await;
         assert!(result.is_ok(), "29 days under the 30-day cap");
@@ -1195,7 +1201,7 @@ mod tests {
         // Persist two drains with very short TTL (a fraction of a
         // second) so the expiry sweep below picks them up
         // deterministically without sleeping.
-        let almost_now = Utc::now() + Duration::milliseconds(1);
+        let almost_now = crate::clock::now() + std::time::Duration::from_millis(1);
         // Sub-second TTL is below the test's tolerance for the
         // drains_until check; instead, set deadlines in the very
         // recent past — the TTL-bound check requires future, so we
@@ -1219,7 +1225,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 
         let dropped = reg
-            .record_expiries_persisted(&ks, Utc::now())
+            .record_expiries_persisted(&ks, crate::clock::now())
             .await
             .unwrap();
         assert_eq!(dropped.len(), 1);
@@ -1264,7 +1270,7 @@ mod tests {
             &PersistedDrainEntry {
                 mediator_did: "did:m:expired".into(),
                 endpoint: "wss://expired".into(),
-                drains_until: Utc::now() - Duration::seconds(60),
+                drains_until: crate::clock::now() - std::time::Duration::from_secs(60),
             },
         )
         .await
@@ -1274,7 +1280,7 @@ mod tests {
             &PersistedDrainEntry {
                 mediator_did: "did:m:live".into(),
                 endpoint: "wss://live".into(),
-                drains_until: Utc::now() + Duration::seconds(3600),
+                drains_until: crate::clock::now() + std::time::Duration::from_secs(3600),
             },
         )
         .await

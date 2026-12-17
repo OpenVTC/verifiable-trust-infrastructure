@@ -444,7 +444,7 @@ async fn handle_enroll(
                 .accepted_ids()
                 .claim(
                     inner,
-                    super::retain_until(inner, now).map(std::time::SystemTime::from),
+                    super::retain_until(inner, std::time::SystemTime::from(now)),
                     std::time::SystemTime::from(now),
                 )
                 .await

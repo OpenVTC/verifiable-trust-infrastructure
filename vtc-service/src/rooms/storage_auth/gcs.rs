@@ -19,10 +19,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use object_store::ObjectStore;
 use object_store::gcp::{GcpCredential, GoogleCloudStorageBuilder};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::blob_store::object::ObjectStoreBlobs;
 use vti_common::blob_store::{BackendRef, BlobKey, BlobStore, Deletion, Health};
 use vti_common::error::AppError;
@@ -107,7 +107,7 @@ pub fn access_boundary(bucket: &str, object_prefix: &str, access: Access) -> Val
 #[async_trait]
 pub trait SourceToken: Send + Sync {
     /// A source token and, when known, its expiry.
-    async fn token(&self) -> Result<(Zeroizing<String>, Option<DateTime<Utc>>), String>;
+    async fn token(&self) -> Result<(Zeroizing<String>, Option<SystemTime>), String>;
 }
 
 /// `ambient`: application default credentials — impersonating the operator's named
@@ -128,7 +128,7 @@ impl AmbientSource {
 
 #[async_trait]
 impl SourceToken for AmbientSource {
-    async fn token(&self) -> Result<(Zeroizing<String>, Option<DateTime<Utc>>), String> {
+    async fn token(&self) -> Result<(Zeroizing<String>, Option<SystemTime>), String> {
         use google_cloud_auth::credentials::{Builder, impersonated};
         let creds = self
             .creds
@@ -200,7 +200,7 @@ impl ServiceAccountSource {
     /// The signed assertion: RS256, for Google's token endpoint, 15 minutes.
     fn assertion(&self) -> Result<Zeroizing<String>, String> {
         use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-        let now = Utc::now().timestamp();
+        let now = affinidi_time::unix_seconds(vti_rooms::clock::now());
         let mut header = Header::new(Algorithm::RS256);
         header.kid = Some(self.private_key_id.clone());
         let claims = json!({
@@ -220,7 +220,7 @@ impl ServiceAccountSource {
 
 #[async_trait]
 impl SourceToken for ServiceAccountSource {
-    async fn token(&self) -> Result<(Zeroizing<String>, Option<DateTime<Utc>>), String> {
+    async fn token(&self) -> Result<(Zeroizing<String>, Option<SystemTime>), String> {
         let assertion = self.assertion()?;
         let res = self
             .http
@@ -241,7 +241,7 @@ impl SourceToken for ServiceAccountSource {
 async fn token_response(
     res: reqwest::Response,
     from: &str,
-) -> Result<(Zeroizing<String>, Option<DateTime<Utc>>), String> {
+) -> Result<(Zeroizing<String>, Option<SystemTime>), String> {
     let status = res.status();
     let body: Value = res
         .json()
@@ -257,9 +257,13 @@ async fn token_response(
     let token = body["access_token"]
         .as_str()
         .ok_or_else(|| format!("{from} answered with no access_token"))?;
-    let expiry = body["expires_in"]
-        .as_i64()
-        .map(|s| Utc::now() + chrono::Duration::seconds(s));
+    // A negative lifetime is already expired: it must never wrap into a far-future one.
+    let expiry = body["expires_in"].as_i64().map(|s| {
+        let now = vti_rooms::clock::now();
+        u64::try_from(s).map_or(now, |s| {
+            vti_rooms::clock::add(now, std::time::Duration::from_secs(s))
+        })
+    });
     Ok((Zeroizing::new(token.to_string()), expiry))
 }
 
@@ -330,13 +334,13 @@ impl GcsBackend {
     }
 
     pub fn rooms_holding(&self) -> usize {
-        self.cache.rooms_holding(Utc::now())
+        self.cache.rooms_holding(vti_rooms::clock::now())
     }
 
     /// A downscoped token for `(scope, access)`, minted when none is held. Never the
     /// source token in its place (rule 8).
     pub async fn token(&self, scope: &Scope, access: Access) -> Result<Arc<GcpCredential>, String> {
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         if let Some(held) = self.cache.get(scope, access, now) {
             return Ok(held.credential);
         }
@@ -385,7 +389,7 @@ impl GcsBackend {
             config = %self.target.config_id,
             scope = scope.tag(),
             access = ?access,
-            expires = %held.stop_at,
+            expires = %vta_sdk::tt_time::display_utc(held.stop_at),
             "room-scoped storage credential issued"
         );
         self.cache.put(scope.clone(), access, held.clone());
@@ -579,7 +583,7 @@ mod tests {
     struct Fixed;
     #[async_trait]
     impl SourceToken for Fixed {
-        async fn token(&self) -> Result<(Zeroizing<String>, Option<DateTime<Utc>>), String> {
+        async fn token(&self) -> Result<(Zeroizing<String>, Option<SystemTime>), String> {
             Ok((Zeroizing::new("source-token".into()), None))
         }
     }

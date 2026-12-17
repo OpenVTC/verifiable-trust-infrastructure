@@ -373,7 +373,9 @@ async fn owner_until(fix: &Fixture, room: &str) -> DateTime<Utc> {
 }
 
 async fn sweep(fix: &Fixture, now: DateTime<Utc>) -> SweepReport {
-    community_renewal::sweep(&fix.vtc.state, now).await.unwrap()
+    community_renewal::sweep(&fix.vtc.state, now.into())
+        .await
+        .unwrap()
 }
 
 async fn audit_rows(fix: &Fixture) -> String {

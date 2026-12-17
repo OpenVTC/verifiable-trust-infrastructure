@@ -114,9 +114,10 @@ fn job_wire(job: &SyncJob, retention_days: u32) -> Result<list_spec::v0_2::Job, 
         .attempts(u64::from(job.attempts))
         .created_at(vta_sdk::tt_time::stamp(job.created_at))
         .last_attempted_at(job.last_attempted_at.map(vta_sdk::tt_time::stamp))
-        .purge_due_at(Some(vta_sdk::tt_time::stamp(
-            gave_up + chrono::Duration::days(i64::from(retention_days)),
-        )));
+        .purge_due_at(Some(vta_sdk::tt_time::stamp(vti_rooms::clock::add(
+            gave_up,
+            std::time::Duration::from_secs(u64::from(retention_days) * 86_400),
+        ))));
     if job.state != SyncJobState::Failed {
         builder = builder.next_attempt_at(Some(vta_sdk::tt_time::stamp(job.next_attempt_at)));
     }
@@ -228,7 +229,7 @@ pub(crate) async fn sync_jobs_retry(
         // Every pending job not already due, held ones included so the answer
         // says they were held rather than leaving them out silently.
         (None, None, Some(true)) => {
-            let now = chrono::Utc::now();
+            let now = vti_rooms::clock::now();
             list_sync_jobs(&state.sync_queue_ks)
                 .await?
                 .into_iter()
@@ -250,7 +251,7 @@ pub(crate) async fn sync_jobs_retry(
             .map_err(|e| AppError::Internal(format!("skip does not fit its schema: {e}")))
     };
 
-    let now = chrono::Utc::now();
+    let now = vti_rooms::clock::now();
     let mut requeued = Vec::new();
     let mut skipped = Vec::new();
 
@@ -281,7 +282,7 @@ pub(crate) async fn sync_jobs_retry(
         };
         // The same mutation `vtc sync-jobs retry` applies: attempts reset,
         // due now, `rtbf_batched` left as it is.
-        requeue(&mut job, now);
+        requeue(&mut job, chrono::DateTime::<chrono::Utc>::from(now));
         store_sync_job(&state.sync_queue_ks, &job).await?;
         info!(
             job_id = %job.id,
@@ -574,8 +575,8 @@ pub(crate) async fn records_list(
 mod tests {
     use std::sync::Arc;
 
-    use chrono::Utc;
     use serde_json::json;
+    use vti_rooms::clock;
 
     use super::*;
     use crate::git_ns::projection::{Published, Tuple, mirror_put};
@@ -614,9 +615,9 @@ mod tests {
             &RegistryRecord {
                 member_did: MEMBER.into(),
                 status: RegistryStatus::Active,
-                active_from: Utc::now(),
+                active_from: clock::now(),
                 active_to: None,
-                last_synced_at: Utc::now(),
+                last_synced_at: clock::now(),
                 directory_card: None,
             },
         )
@@ -634,7 +635,7 @@ mod tests {
                 &vtc.state,
                 &Published {
                     tuple: t,
-                    published_at: Utc::now(),
+                    published_at: clock::now(),
                 },
             )
             .await

@@ -398,6 +398,8 @@ keyring-core = { workspace = true, optional = true }
 uuid = { workspace = true }
 chrono = { workspace = true }
 affinidi-time = { workspace = true }
+# Civil dates and times (calendar recurrence, fixed layouts) without chrono.
+time = { workspace = true, features = ["formatting", "parsing", "macros"] }
 clap = { workspace = true }
 didwebvh-rs = { workspace = true, optional = true }
 affinidi-did-webs = { workspace = true, optional = true }

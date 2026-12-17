@@ -7710,7 +7710,7 @@ mod response_coverage {
                 &state.drains_ks,
                 mediator_did,
                 "wss://drained.example".into(),
-                chrono::Utc::now() + chrono::Duration::minutes(30),
+                std::time::SystemTime::from(chrono::Utc::now() + chrono::Duration::minutes(30)),
             )
             .await
             .expect("seed an active drain");

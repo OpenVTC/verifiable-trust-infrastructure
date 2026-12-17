@@ -609,7 +609,7 @@ async fn settle_sources(
                         &record.room_id,
                         &record.member,
                         DepartureCause::LeftGroup,
-                        now,
+                        std::time::SystemTime::from(now),
                     )
                     .await?;
                 report

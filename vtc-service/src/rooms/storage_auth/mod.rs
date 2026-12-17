@@ -35,7 +35,7 @@ use std::hash::Hash;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 
 use crate::config::StorageAuthHostConfig;
 
@@ -155,14 +155,14 @@ impl Access {
 #[derive(Clone)]
 pub struct Held<C> {
     pub credential: C,
-    pub stop_at: DateTime<Utc>,
+    pub stop_at: SystemTime,
 }
 
 /// When a credential obtained at `obtained` and expiring (by the provider's word) at
 /// `provider_expiry` stops being used: whichever comes first of that expiry and
 /// [`MAX_LIFETIME`] after it was obtained (rule 6).
-pub fn stop_at(obtained: DateTime<Utc>, provider_expiry: Option<DateTime<Utc>>) -> DateTime<Utc> {
-    let cap = obtained + chrono::Duration::from_std(MAX_LIFETIME).expect("15 minutes fits");
+pub fn stop_at(obtained: SystemTime, provider_expiry: Option<SystemTime>) -> SystemTime {
+    let cap = vti_rooms::clock::add(obtained, MAX_LIFETIME);
     match provider_expiry {
         Some(e) if e < cap => e,
         _ => cap,
@@ -188,24 +188,23 @@ impl<C> Default for CredentialCache<C> {
 
 impl<C: Clone> CredentialCache<C> {
     /// A credential for `(scope, access)` still good for a while, if one is held.
-    pub fn get(&self, scope: &Scope, access: Access, now: DateTime<Utc>) -> Option<Held<C>> {
-        let margin = chrono::Duration::from_std(RENEW_MARGIN).expect("fits");
+    pub fn get(&self, scope: &Scope, access: Access, now: SystemTime) -> Option<Held<C>> {
         let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         map.get(&(scope.clone(), access))
-            .filter(|h| h.stop_at - margin > now)
+            .filter(|h| h.stop_at.checked_sub(RENEW_MARGIN).is_some_and(|t| t > now))
             .cloned()
     }
 
     pub fn put(&self, scope: Scope, access: Access, held: Held<C>) {
         let mut map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         map.retain(|_, h| h.stop_at > now);
         map.insert((scope, access), held);
     }
 
     /// How many rooms hold a live credential now (`CredentialState.
     /// roomsHoldingCredentials`); the probe's scope is not a room.
-    pub fn rooms_holding(&self, now: DateTime<Utc>) -> usize {
+    pub fn rooms_holding(&self, now: SystemTime) -> usize {
         let map = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut rooms: Vec<&Scope> = map
             .iter()
@@ -247,15 +246,30 @@ mod tests {
 
     #[test]
     fn a_credential_stops_at_fifteen_minutes_or_its_expiry_whichever_is_first() {
-        let t = Utc::now();
-        assert_eq!(stop_at(t, None), t + chrono::Duration::minutes(15));
+        let t = vti_rooms::clock::now();
         assert_eq!(
-            stop_at(t, Some(t + chrono::Duration::hours(1))),
-            t + chrono::Duration::minutes(15)
+            stop_at(t, None),
+            vti_rooms::clock::add(t, std::time::Duration::from_secs(900))
         );
         assert_eq!(
-            stop_at(t, Some(t + chrono::Duration::minutes(5))),
-            t + chrono::Duration::minutes(5)
+            stop_at(
+                t,
+                Some(vti_rooms::clock::add(
+                    t,
+                    std::time::Duration::from_secs(3600)
+                ))
+            ),
+            vti_rooms::clock::add(t, std::time::Duration::from_secs(900))
+        );
+        assert_eq!(
+            stop_at(
+                t,
+                Some(vti_rooms::clock::add(
+                    t,
+                    std::time::Duration::from_secs(300)
+                ))
+            ),
+            vti_rooms::clock::add(t, std::time::Duration::from_secs(300))
         );
     }
 
@@ -272,7 +286,7 @@ mod tests {
     #[test]
     fn the_cache_keeps_one_credential_per_scope_and_access_until_it_must_stop() {
         let cache: CredentialCache<u32> = CredentialCache::default();
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         let a = Scope::room("did:key:zA");
         let b = Scope::room("did:key:zB");
         cache.put(
@@ -280,7 +294,7 @@ mod tests {
             Access::Read,
             Held {
                 credential: 1,
-                stop_at: now + chrono::Duration::minutes(15),
+                stop_at: vti_rooms::clock::add(now, std::time::Duration::from_secs(900)),
             },
         );
         assert_eq!(cache.get(&a, Access::Read, now).unwrap().credential, 1);
@@ -290,7 +304,11 @@ mod tests {
         // Not reused in its last minutes.
         assert!(
             cache
-                .get(&a, Access::Read, now + chrono::Duration::minutes(14))
+                .get(
+                    &a,
+                    Access::Read,
+                    vti_rooms::clock::add(now, std::time::Duration::from_secs(840))
+                )
                 .is_none()
         );
         cache.put(
@@ -298,7 +316,7 @@ mod tests {
             Access::Write,
             Held {
                 credential: 2,
-                stop_at: now + chrono::Duration::minutes(15),
+                stop_at: vti_rooms::clock::add(now, std::time::Duration::from_secs(900)),
             },
         );
         cache.put(
@@ -306,7 +324,7 @@ mod tests {
             Access::Write,
             Held {
                 credential: 3,
-                stop_at: now + chrono::Duration::minutes(15),
+                stop_at: vti_rooms::clock::add(now, std::time::Duration::from_secs(900)),
             },
         );
         assert_eq!(cache.rooms_holding(now), 1, "the probe is not a room");

@@ -292,7 +292,6 @@ pub async fn sign_as_room(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
     use vti_secrets::SeedStore;
 
     /// The property the whole module exists for: a credential signed through the oracle
@@ -359,7 +358,7 @@ mod tests {
             room_did.clone(),
             dtg_credentials::IssuerScope::Public,
             "did:key:zInvitee".into(),
-            Utc::now().into(),
+            crate::clock::now(),
             None,
         )
         .with_id("urn:uuid:11111111-1111-4111-8111-111111111111");
@@ -414,7 +413,7 @@ mod tests {
                 "did:key:zRoom".into(),
                 dtg_credentials::IssuerScope::Public,
                 "did:key:zInvitee".into(),
-                Utc::now().into(),
+                crate::clock::now(),
                 None,
             ),
         )

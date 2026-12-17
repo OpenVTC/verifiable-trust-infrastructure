@@ -694,7 +694,7 @@ pub(crate) async fn provision_integration_with<W: WebsHostSource>(
     if (use_did_key || use_did_peer) && set_primary {
         let mut ctx = ctx_before_mint.clone();
         ctx.did = Some(integration_did.clone());
-        ctx.updated_at = std::time::SystemTime::from(chrono::Utc::now());
+        ctx.updated_at = crate::clock::now();
         crate::contexts::store_context(&state.contexts_ks, &ctx)
             .await
             .map_err(|e| {
@@ -1934,7 +1934,6 @@ mod tests {
         bootstrap_test_vta, open_test_store, signed_request, signed_request_with_vars,
         super_admin_claims, test_deps,
     };
-    use chrono::Utc;
     use vta_sdk::webvh::WebvhServerRecord;
 
     /// Open a fresh tempdir-backed store and return its `webvh` keyspace
@@ -1957,8 +1956,8 @@ mod tests {
             id: id.into(),
             did: format!("did:webvh:{id}"),
             label: None,
-            created_at: std::time::SystemTime::from(Utc::now()),
-            updated_at: std::time::SystemTime::from(Utc::now()),
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
         }
     }
 

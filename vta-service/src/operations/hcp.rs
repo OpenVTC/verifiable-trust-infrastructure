@@ -340,7 +340,7 @@ pub async fn sweep_holds(state: &crate::server::AppState) {
         Ok(n) => tracing::debug!(tokens = n, "forgot the token hashes of ended hcp grants"),
         Err(e) => tracing::warn!(error = %e, "hcp token sweep failed; retrying next pass"),
     }
-    apply_due_removals(state, chrono::Utc::now()).await;
+    apply_due_removals(state, crate::clock::now()).await;
     match vta_hcp::management_client::sweep_removal_notices(
         &state.hcp.stores,
         std::time::SystemTime::now(),
@@ -368,7 +368,7 @@ pub async fn sweep_holds(state: &crate::server::AppState) {
 /// and its target ([`notify_removal_events`]), best effort.
 pub(crate) async fn apply_due_removals(
     state: &crate::server::AppState,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) {
     let configured = state.config.read().await.hcp.management_client.clone();
     let candidates = match crate::trust_tasks::hcp::management_candidates(state).await {
@@ -384,7 +384,7 @@ pub(crate) async fn apply_due_removals(
         configured.as_deref(),
         &candidates,
         &state.hcp.policy,
-        std::time::SystemTime::from(now),
+        now,
     )
     .await
     {
@@ -540,17 +540,17 @@ async fn queue_removal_notice(
     let Some(vta_did) = vta_did else {
         return Err("no VTA DID".into());
     };
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let deliver_by = delivery
         .gives_up_at
-        .duration_since(std::time::SystemTime::from(now))
+        .duration_since(now)
         .map_err(|_| "past its 24 hours".to_string())?;
     let mut doc = serde_json::json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": removal_notice_type(&delivery.payload),
         "issuer": vta_did,
         "recipient": delivery.recipient.as_str(),
-        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": crate::clock::rfc3339_secs(now),
         "threadId": delivery.thread_id,
         "payload": delivery.payload,
     });
@@ -755,7 +755,7 @@ fn hcp_to_app(e: HcpError) -> AppError {
 pub(crate) async fn management_candidates_in(
     acl_ks: &KeyspaceHandle,
 ) -> Result<Vec<Vid>, HcpError> {
-    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let now = u64::try_from(crate::clock::now_secs()).unwrap_or(0);
     let entries = crate::acl::list_acl_entries(acl_ks)
         .await
         .map_err(|e| HcpError::Internal(format!("acl: {e}")))?;
@@ -1036,9 +1036,7 @@ pub async fn context_items(
                 .iter()
                 .filter_map(|r| {
                     classify(&setting.sources, &source.context_id, &r.key).map(|c| {
-                        let at = chrono::DateTime::parse_from_rfc3339(&r.updated_at)
-                            .ok()
-                            .map(std::time::SystemTime::from);
+                        let at = affinidi_time::parse_rfc3339(&r.updated_at).ok();
                         (r.key.as_str(), r.version, c.to_owned(), at)
                     })
                 })

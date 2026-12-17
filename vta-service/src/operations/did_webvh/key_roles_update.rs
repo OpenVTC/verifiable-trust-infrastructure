@@ -36,7 +36,6 @@
 //! refused with its code (CONVENTIONS §12) — and a stored preview
 //! `did.keys.preview`.
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::plan::{
@@ -382,9 +381,7 @@ fn check_document(doc: &Value, head: &IdentityHead) -> Result<(), KeyRoleUpdateE
 }
 
 fn rfc3339(secs: i64) -> String {
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
+    crate::clock::unix_rfc3339_secs(secs)
 }
 
 fn digest(request: &Request<'_>) -> Result<String, KeyRoleUpdateError> {
@@ -415,7 +412,7 @@ async fn preview(
     let successor = mint_successor(deps, auth, context_id, level).await?;
     let commitment = commitment_of(&successor.public_key_multibase)?;
 
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let preview_id = new_preview_id();
     let expires_at = now.saturating_add(DEFAULT_PLAN_TTL_SECS);
     let mut warnings = vec!["noWitnesses", "roleKeysInBackups"];

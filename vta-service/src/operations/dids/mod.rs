@@ -21,8 +21,8 @@ pub mod role_keys;
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -53,8 +53,8 @@ pub struct DidSummary {
     pub signing_key_id: Option<String>,
     pub key_agreement_key_id: Option<String>,
     pub also_known_as: Vec<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: SystemTime,
+    pub updated_at: SystemTime,
     /// The method profile's Summary details, the inner object only.
     pub method_details: Option<Map<String, Value>>,
 }
@@ -70,8 +70,8 @@ impl DidSummary {
             "primary": self.primary,
             "deactivated": self.deactivated,
             "alsoKnownAs": self.also_known_as,
-            "createdAt": self.created_at.to_rfc3339(),
-            "updatedAt": self.updated_at.to_rfc3339(),
+            "createdAt": crate::clock::rfc3339_offset(self.created_at),
+            "updatedAt": crate::clock::rfc3339_offset(self.updated_at),
         });
         let o = v.as_object_mut().expect("an object literal");
         let mut put = |k: &str, val: &Option<String>| {
@@ -399,8 +399,8 @@ impl WebvhEngine {
             server_id: (record.server_id != "serverless").then(|| record.server_id.clone()),
             label: None,
             also_known_as,
-            created_at: chrono::DateTime::<chrono::Utc>::from(record.created_at),
-            updated_at: chrono::DateTime::<chrono::Utc>::from(record.updated_at),
+            created_at: record.created_at,
+            updated_at: record.updated_at,
             method_details: Some(details),
         })
     }
@@ -574,11 +574,7 @@ impl WebsEngine {
             "didJsonUrl".into(),
             json!(format!("https://{domain}/{}/did.json", record.mnemonic)),
         );
-        let parse = |s: &str| {
-            DateTime::parse_from_rfc3339(s)
-                .map(|t| t.with_timezone(&Utc))
-                .unwrap_or_default()
-        };
+        let parse = |s: &str| affinidi_time::parse_rfc3339(s).unwrap_or(std::time::UNIX_EPOCH);
         Ok(DidSummary {
             primary: primaries.any(&[record.did.as_str()]),
             did: record.did.clone(),
@@ -730,8 +726,8 @@ impl KeyEngine {
             signing_key_id: Some(record.key_id.clone()),
             key_agreement_key_id: None,
             also_known_as: Vec::new(),
-            created_at: chrono::DateTime::<chrono::Utc>::from(record.created_at),
-            updated_at: chrono::DateTime::<chrono::Utc>::from(record.updated_at),
+            created_at: record.created_at,
+            updated_at: record.updated_at,
             method_details: None,
         }
     }

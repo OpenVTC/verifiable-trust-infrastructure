@@ -22,9 +22,9 @@
 //! Recording converges: a repeated notice returns the time the first was
 //! recorded and writes nothing.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use tracing::info;
 
 use vta_sdk::protocols::vetting::CheckShape;
@@ -61,7 +61,8 @@ pub struct RevocationNotice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<RevocationReason>,
     /// When the first notice was recorded.
-    pub recorded_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub recorded_at: SystemTime,
 }
 
 /// The storage key: a domain-separated hash over the issuer, the statement id,
@@ -108,7 +109,7 @@ pub async fn record(
     ks: &KeyspaceHandle,
     issuer: &str,
     body: &RevokeStatement,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(RevocationNotice, bool), AppError> {
     body.check_shape()
         .map_err(|e| AppError::Validation(e.to_string()))?;
@@ -165,8 +166,13 @@ pub async fn withdraw(
             ),
         ));
     }
-    let (notice, created) =
-        record(&state.vetting_revocations_ks, vetter_did, body, Utc::now()).await?;
+    let (notice, created) = record(
+        &state.vetting_revocations_ks,
+        vetter_did,
+        body,
+        vti_rooms::clock::now(),
+    )
+    .await?;
     if created {
         if let Some(writer) = state.audit_writer.as_ref() {
             writer
@@ -228,7 +234,7 @@ mod tests {
             &ks,
             "did:key:zCarol",
             &body("urn:uuid:s1", &digest),
-            Utc::now(),
+            vti_rooms::clock::now(),
         )
         .await
         .unwrap();
@@ -257,7 +263,10 @@ mod tests {
     async fn repeating_a_notice_converges_on_the_first() {
         let (_d, _s, ks) = ks().await;
         let digest = digest_of(json!({ "statement": 1 }));
-        let first_time = Utc::now() - chrono::Duration::hours(1);
+        let first_time = vti_rooms::clock::sub(
+            vti_rooms::clock::now(),
+            std::time::Duration::from_secs(3600),
+        );
         let (first, created) = record(
             &ks,
             "did:key:zCarol",
@@ -271,7 +280,7 @@ mod tests {
             &ks,
             "did:key:zCarol",
             &body("urn:uuid:s1", &digest),
-            Utc::now(),
+            vti_rooms::clock::now(),
         )
         .await
         .unwrap();
@@ -290,7 +299,7 @@ mod tests {
             &ks,
             "did:key:zCarol",
             &body("urn:uuid:s1", undecodable),
-            Utc::now(),
+            vti_rooms::clock::now(),
         )
         .await
         .unwrap_err();
@@ -315,5 +324,23 @@ mod tests {
                 "{id} / {digest}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod chrono_fixtures {
+    use super::*;
+
+    /// Reads `json` as chrono wrote it and writes it back: it must come out unchanged.
+    fn round_trips<T: serde::Serialize + serde::de::DeserializeOwned>(json: &str) {
+        let parsed: T = serde_json::from_str(json).expect(json);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn a_stored_revocation_notice_written_by_chrono_round_trips() {
+        round_trips::<RevocationNotice>(
+            r#"{"issuer":"did:key:zVetter","statementId":"urn:uuid:s-1","statementDigestMultibase":"zDigest","recordedAt":"2026-03-04T05:06:07.123456Z"}"#,
+        );
     }
 }

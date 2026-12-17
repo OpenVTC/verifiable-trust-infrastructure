@@ -27,13 +27,13 @@ const AUDIT_VERIFY_SCAN_BATCH_SIZE: usize = 500;
 /// tell which rows they had actually asked for.
 fn matches(params: &ListAuditLogsBody, entry: &AuditLogEntry) -> bool {
     if let Some(from) = params.from
-        && (entry.timestamp as i64) < chrono::DateTime::<chrono::Utc>::from(from).timestamp()
+        && (entry.timestamp as i64) < crate::clock::unix_secs(from)
     {
         return false;
     }
     // Canonical: `to` is exclusive.
     if let Some(to) = params.to
-        && (entry.timestamp as i64) >= chrono::DateTime::<chrono::Utc>::from(to).timestamp()
+        && (entry.timestamp as i64) >= crate::clock::unix_secs(to)
     {
         return false;
     }
@@ -78,18 +78,8 @@ fn cursor_binding(params: &ListAuditLogsBody, caller_did: &str) -> Vec<u8> {
         out.extend_from_slice(bytes);
     };
     field(Some(caller_did));
-    field(
-        params
-            .from
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
-            .as_deref(),
-    );
-    field(
-        params
-            .to
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t).to_rfc3339())
-            .as_deref(),
-    );
+    field(params.from.map(crate::clock::rfc3339_offset).as_deref());
+    field(params.to.map(crate::clock::rfc3339_offset).as_deref());
     field(params.action.as_deref());
     field(params.actor.as_deref());
     field(params.outcome.as_deref());
@@ -336,8 +326,7 @@ fn flatten(env: &vta_audit::VtaAuditEnvelope) -> AuditLogEntry {
 
     AuditLogEntry {
         id: env.event_id.to_string(),
-        timestamp: u64::try_from(chrono::DateTime::<chrono::Utc>::from(env.timestamp).timestamp())
-            .unwrap_or(0),
+        timestamp: u64::try_from(crate::clock::unix_secs(env.timestamp)).unwrap_or(0),
         action,
         actor: env.actor_did_plain.clone().unwrap_or_default(),
         // A DID-shaped resource travels in the envelope's hashed members, so

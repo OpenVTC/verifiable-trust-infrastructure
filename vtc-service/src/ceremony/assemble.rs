@@ -8,8 +8,6 @@
 //! genuinely differs per purpose — the evidence, and how the subject's role is
 //! sourced.
 
-use chrono::Utc;
-
 use vti_common::error::AppError;
 
 use crate::acl::get_acl_entry;
@@ -52,7 +50,7 @@ pub async fn assemble_facts(state: &AppState, inputs: FactsInputs) -> Result<Fac
         .unwrap_or_default();
     Ok(Facts {
         purpose: inputs.purpose,
-        now: Utc::now(),
+        now: vti_rooms::clock::now(),
         actor: Actor {
             did: inputs.actor_did,
             role: inputs.actor_role,
@@ -97,7 +95,9 @@ pub fn member_state(role: String, member: Option<&Member>) -> MemberState {
             })
             .unwrap_or("active")
             .to_string(),
-        joined_at: member.map(|m| m.joined_at).unwrap_or_else(Utc::now),
+        joined_at: member
+            .map(|m| std::time::SystemTime::from(m.joined_at))
+            .unwrap_or_else(vti_rooms::clock::now),
         personhood: None,
     }
 }

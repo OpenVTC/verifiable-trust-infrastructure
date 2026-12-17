@@ -585,7 +585,7 @@ mod tests {
             "type": "https://example.org/t/0.1#request",
             "issuer": did,
             "recipient": "did:example:peer",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         })
     }

@@ -118,7 +118,8 @@ pub(super) async fn handle_upgrade(
         &type_uri,
         doc.issued_at
             .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
+            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()))
+            .map(std::time::SystemTime::from),
         &doc.payload,
     )
     .await;

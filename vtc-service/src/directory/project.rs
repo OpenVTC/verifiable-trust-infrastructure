@@ -331,7 +331,7 @@ fn narrow_by_policy(
 ) -> Result<Narrowing, AppError> {
     let facts = Facts {
         purpose: Purpose::Directory,
-        now: ctx.now,
+        now: std::time::SystemTime::from(ctx.now),
         actor: Actor {
             did: viewer.did.clone(),
             role: viewer.role.clone(),
@@ -369,7 +369,7 @@ fn narrow_by_policy(
             subject_member: Some(MemberState {
                 role: subject.role.clone(),
                 status: if subject.active { "active" } else { "removed" }.to_string(),
-                joined_at: subject.joined_at,
+                joined_at: std::time::SystemTime::from(subject.joined_at),
                 personhood: None,
             }),
         },

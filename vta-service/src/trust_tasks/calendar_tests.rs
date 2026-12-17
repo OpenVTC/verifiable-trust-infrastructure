@@ -67,7 +67,7 @@ async fn put_entry(state: &AppState, ctx: &str, event_id: &str, title: &str, day
             "sequence": 1,
         }),
         registration: json!({ "status": "going" }),
-        read_at: Utc::now(),
+        read_at: std::time::SystemTime::from(Utc::now()),
         host_held: false,
         fired_sequence: 0,
         fired: Vec::new(),
@@ -720,10 +720,10 @@ async fn hosted(state: &AppState, host: &str, days: i64) -> String {
                  "when": { "start": start, "timeZone": "Etc/UTC", "duration": "PT3H" },
                  "placeSummary": "Leeds", "registration": { "mode": "open" }, "roster": "hidden",
                  "access": { "notes": "Ring the top bell." }, "suggestedReminderMinutes": [60] }),
-        Utc::now(),
+        std::time::SystemTime::from(Utc::now()),
     );
     e.status = "published".into();
-    e.published_at = Some(Utc::now());
+    e.published_at = Some(std::time::SystemTime::from(Utc::now()));
     crate::operations::hosted_events::put(&state.calendar_ks, &e)
         .await
         .unwrap();
@@ -810,7 +810,7 @@ async fn vti_cal_024_an_action_item_is_shown_at_its_due_date() {
                               "title": "Circulate the minutes", "assignee": "ent_Alice",
                               "status": "open", "dueAt": due,
                               "createdAt": now_secs(), "updatedAt": now_secs() }),
-                read_at: Utc::now(),
+                read_at: std::time::SystemTime::from(Utc::now()),
             },
         )
         .await
@@ -893,7 +893,7 @@ async fn going_to(state: &AppState, community: &str, identifier: &str, event: &s
                            "sequence": 1,
                            "when": { "start": start, "timeZone": "Etc/UTC", "duration": "PT8H" } }),
             registration: json!({ "status": "going" }),
-            read_at: Utc::now(),
+            read_at: std::time::SystemTime::from(Utc::now()),
             host_held: false,
             fired_sequence: 0,
             fired: Vec::new(),
@@ -1316,7 +1316,9 @@ async fn vti_cal_015_a_persona_is_read_as_itself_alone() {
         .unwrap();
 
     // One pass reads one persona at this community, signed as that persona and nothing else.
-    let results = cal::sync_personas(&state, CTX, Utc::now()).await.unwrap();
+    let results = cal::sync_personas(&state, CTX, std::time::SystemTime::from(Utc::now()))
+        .await
+        .unwrap();
     assert_eq!(results.len(), 1, "one persona per community per pass");
     assert_eq!(results[0].status, "read");
     let asked = test_seam::signed_as(&community);
@@ -1332,9 +1334,13 @@ async fn vti_cal_015_a_persona_is_read_as_itself_alone() {
     );
 
     // The next pass reads the other persona; what the first holds is not taken over.
-    cal::sync_personas(&state, CTX, Utc::now() + Duration::minutes(15))
-        .await
-        .unwrap();
+    cal::sync_personas(
+        &state,
+        CTX,
+        std::time::SystemTime::from(Utc::now() + Duration::minutes(15)),
+    )
+    .await
+    .unwrap();
     let asked = test_seam::signed_as(&community);
     assert_eq!(asked.len(), 2, "{asked:?}");
     assert_ne!(
@@ -1349,12 +1355,20 @@ async fn vti_cal_015_a_persona_is_read_as_itself_alone() {
     test_seam::stand_in(&community, "did:key:z6MkTheMember", |_, _| {
         Asked::Refused("permissionDenied".into())
     });
-    cal::sync_personas(&state, CTX, Utc::now() + Duration::minutes(30))
-        .await
-        .unwrap();
-    cal::sync_personas(&state, CTX, Utc::now() + Duration::minutes(45))
-        .await
-        .unwrap();
+    cal::sync_personas(
+        &state,
+        CTX,
+        std::time::SystemTime::from(Utc::now() + Duration::minutes(30)),
+    )
+    .await
+    .unwrap();
+    cal::sync_personas(
+        &state,
+        CTX,
+        std::time::SystemTime::from(Utc::now() + Duration::minutes(45)),
+    )
+    .await
+    .unwrap();
     assert!(
         cal::persona_reads(&state.calendar_ks, CTX)
             .await
@@ -1370,7 +1384,7 @@ async fn vti_cal_015_a_persona_is_read_as_itself_alone() {
     sync_on(&state, false).await;
     let before = test_seam::signed_as(&community).len();
     assert!(
-        cal::sync_personas(&state, CTX, Utc::now())
+        cal::sync_personas(&state, CTX, std::time::SystemTime::from(Utc::now()))
             .await
             .unwrap()
             .is_empty()

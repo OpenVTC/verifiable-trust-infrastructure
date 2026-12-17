@@ -247,7 +247,7 @@ pub(super) async fn handle_offer(
         &own_authority(state).await,
         &body.credential_offer,
         &subject_did,
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     )
     .await
     {
@@ -291,7 +291,7 @@ pub(super) async fn handle_issue(
         &body,
         state.did_resolver.as_ref(),
         Some(auth.did.clone()),
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     )
     .await
     {
@@ -355,7 +355,7 @@ pub(super) async fn handle_query(
         &verifier_did,
         &policy,
         state.status_list_resolver.as_deref(),
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     )
     .await
     {
@@ -405,7 +405,7 @@ pub(super) async fn handle_query(
                     &verifier_did,
                     requested,
                     &body,
-                    chrono::Utc::now(),
+                    std::time::SystemTime::from(chrono::Utc::now()),
                 )
                 .await
                 {
@@ -471,8 +471,8 @@ fn summarize(record: pending::PendingPresentation) -> PendingPresentationSummary
             .map(summarize_requested)
             .collect(),
         purpose: record.purpose,
-        created_at: std::time::SystemTime::from(record.created_at),
-        expires_at: std::time::SystemTime::from(record.expires_at),
+        created_at: record.created_at,
+        expires_at: record.expires_at,
     }
 }
 
@@ -505,7 +505,10 @@ pub(super) async fn handle_pending_list(
     let now = chrono::Utc::now();
     let pending_out: Vec<PendingPresentationSummary> = records
         .into_iter()
-        .filter(|r| r.status == pending::PendingStatus::Pending && r.expires_at > now)
+        .filter(|r| {
+            r.status == pending::PendingStatus::Pending
+                && r.expires_at > std::time::SystemTime::from(now)
+        })
         .map(summarize)
         .collect();
 
@@ -561,7 +564,7 @@ pub(super) async fn handle_pending_approve(
         auth,
         &body.id,
         state.status_list_resolver.as_deref(),
-        chrono::Utc::now(),
+        std::time::SystemTime::from(chrono::Utc::now()),
     )
     .await
     {

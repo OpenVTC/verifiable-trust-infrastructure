@@ -371,7 +371,7 @@ async fn a_vetter_enrols_draws_and_an_applicant_gets_a_challenge() {
         record.reissues = vec![ReissueRecord {
             label: format!("vetter/{PERIOD}"),
             count: MAX_REISSUES_PER_LABEL,
-            last_at: Utc::now(),
+            last_at: vti_rooms::clock::now(),
         }];
         ks.insert(key, &record).await.unwrap();
     }
@@ -517,8 +517,8 @@ const EVENT_DRIP: usize = 20;
 fn summit(approved_by: Option<&str>) -> vtc_service::vetting::pcs::HiddenVettingEvent {
     vtc_service::vetting::pcs::HiddenVettingEvent {
         event_id: EVENT.into(),
-        start_date: Utc::now().date_naive(),
-        end_date: Utc::now().date_naive() + Duration::days(2),
+        start_date: vti_rooms::clock::Day::today(),
+        end_date: vti_rooms::clock::Day::today().saturating_add_days(2),
         grace_days: 14,
         group_floor: 3,
         tiers: vec![vtc_service::vetting::pcs::HiddenVettingTier {
@@ -850,8 +850,8 @@ async fn an_event_request_refuses_with_the_codes_it_declares() {
     let mut config = h.publish().await;
     let past = vtc_service::vetting::pcs::HiddenVettingEvent {
         event_id: "last-years-summit".into(),
-        start_date: Utc::now().date_naive() - Duration::days(30),
-        end_date: Utc::now().date_naive() - Duration::days(28),
+        start_date: vti_rooms::clock::Day::today().saturating_sub_days(30),
+        end_date: vti_rooms::clock::Day::today().saturating_sub_days(28),
         grace_days: 14,
         group_floor: 3,
         tiers: vec![vtc_service::vetting::pcs::HiddenVettingTier {
@@ -1292,14 +1292,14 @@ async fn a_refused_challenge_says_which_way() {
     assert_eq!(reason(&body), reasons::GONE, "{body}");
 
     // 4. A challenge whose window has closed, with when.
-    let issued_at = Utc::now() - Duration::hours(1);
+    let issued_at = vti_rooms::clock::now() - std::time::Duration::from_secs(3600);
     vtc_service::vetting::pcs_challenge::record(
         &h.tv.state.join_requests_ks,
         &applicant,
         f["extensions"]["hiddenVetting"]["challenge"]
             .as_str()
             .unwrap(),
-        Duration::minutes(15),
+        std::time::Duration::from_secs(15 * 60),
         issued_at,
     )
     .await
@@ -1311,15 +1311,15 @@ async fn a_refused_challenge_says_which_way() {
         "{body}"
     );
     assert_eq!(reason(&body), reasons::GONE, "{body}");
-    let expired_at: chrono::DateTime<Utc> = body
-        .pointer("/payload/details/expiredAt")
-        .and_then(Value::as_str)
-        .expect("an expired challenge says when")
-        .parse()
-        .unwrap();
+    let expired_at = vti_rooms::clock::parse_rfc3339(
+        body.pointer("/payload/details/expiredAt")
+            .and_then(Value::as_str)
+            .expect("an expired challenge says when"),
+    )
+    .unwrap();
     assert_eq!(
-        expired_at.timestamp(),
-        (issued_at + Duration::minutes(15)).timestamp()
+        vti_rooms::clock::unix_secs(expired_at),
+        vti_rooms::clock::unix_secs(issued_at + std::time::Duration::from_secs(15 * 60))
     );
 }
 
@@ -1427,8 +1427,8 @@ async fn a_refused_supplement_challenge_says_which_way() {
         f["extensions"]["hiddenVetting"]["challenge"]
             .as_str()
             .unwrap(),
-        Duration::minutes(15),
-        Utc::now() - Duration::hours(1),
+        std::time::Duration::from_secs(15 * 60),
+        vti_rooms::clock::now() - std::time::Duration::from_secs(3600),
     )
     .await
     .unwrap();

@@ -30,7 +30,7 @@ async fn seed_did_key(state: &crate::server::AppState, mb: &str, context: Option
 #[cfg(feature = "webvh")]
 async fn seed_webvh(state: &crate::server::AppState, scid: &str, context: &str) -> String {
     let did = format!("did:webvh:{scid}:host.example:{context}");
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let record = vta_sdk::webvh::WebvhDidRecord {
         did: did.clone(),
         server_id: "prod".into(),
@@ -41,8 +41,8 @@ async fn seed_webvh(state: &crate::server::AppState, scid: &str, context: &str) 
         log_entry_count: 1,
         pre_rotation_count: 0,
         next_fragment_id: 2,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     crate::webvh_store::store_did(&state.webvh_ks, &record)
         .await

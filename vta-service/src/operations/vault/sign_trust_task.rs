@@ -147,8 +147,8 @@ pub async fn sign_envelope(
     // expiresAt (if present) must be a future RFC-3339 timestamp.
     if let Some(exp_v) = envelope_obj.get("expiresAt") {
         let exp_str = exp_v.as_str().unwrap_or_default();
-        match chrono::DateTime::parse_from_rfc3339(exp_str) {
-            Ok(exp) if exp < chrono::Utc::now() => {
+        match affinidi_time::parse_rfc3339(exp_str) {
+            Ok(exp) if exp < crate::clock::now() => {
                 return Err(SignTrustTaskError::Expired {
                     value: exp_str.to_string(),
                 });

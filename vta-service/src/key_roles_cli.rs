@@ -54,8 +54,8 @@ pub async fn run_list(config_path: Option<PathBuf>) -> CliResult {
             continue;
         };
         let since = match plan.state {
-            PlanState::Applying { since } => chrono::DateTime::from_timestamp(since, 0)
-                .map(|t| t.to_rfc3339())
+            PlanState::Applying { since } => affinidi_time::from_unix_seconds(since)
+                .and_then(|t| vta_sdk::tt_time::rfc3339_offset(t).ok())
                 .unwrap_or_default(),
             _ => String::new(),
         };
@@ -125,7 +125,7 @@ pub async fn run_discard(
         &preview_id,
         BREAK_GLASS_ACTOR,
         &reason,
-        chrono::Utc::now().timestamp(),
+        affinidi_time::unix_seconds(affinidi_time::now()),
         identity_missing,
     )
     .await;

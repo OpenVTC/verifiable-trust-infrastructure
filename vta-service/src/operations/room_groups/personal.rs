@@ -2,6 +2,7 @@
 //! personal label for the room, and its read marker.
 
 use super::*;
+use std::time::SystemTime;
 
 /// How many `(headVersion, root)` observations to keep per room.
 ///
@@ -175,7 +176,8 @@ pub struct PersonalLabel {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags: Option<Vec<String>>,
     /// When a detail last changed. A request that changed nothing does not move it.
-    pub updated_at: chrono::DateTime<chrono::Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 impl PersonalLabel {
@@ -264,7 +266,7 @@ pub async fn set_label(
     groups: &KeyspaceHandle,
     member: &Member,
     change: &LabelChange,
-    now: chrono::DateTime<chrono::Utc>,
+    now: SystemTime,
 ) -> Result<LabelOutcome, AppError> {
     let read = |e: AppError| AppError::Internal(format!("read a personal label: {e}"));
     for _ in 0..LABEL_WRITE_ATTEMPTS {
@@ -381,7 +383,7 @@ impl ReadMarker {
     /// A marker from what a request carried: `created_at` must be an RFC 3339 instant.
     pub fn new(version: u64, created_at: Option<String>) -> Result<Self, AppError> {
         if let Some(t) = &created_at {
-            chrono::DateTime::parse_from_rfc3339(t).map_err(|_| {
+            affinidi_time::parse_rfc3339(t).map_err(|_| {
                 AppError::Validation("`readMarker.createdAt` is not an RFC 3339 date-time".into())
             })?;
         }
@@ -392,17 +394,15 @@ impl ReadMarker {
     }
 
     /// `createdAt` as an instant; an absent one is earlier than any present one.
-    fn instant(&self) -> Option<chrono::DateTime<chrono::Utc>> {
-        self.created_at.as_deref().and_then(|t| {
-            chrono::DateTime::parse_from_rfc3339(t)
-                .ok()
-                .map(|d| d.with_timezone(&chrono::Utc))
-        })
+    fn instant(&self) -> Option<SystemTime> {
+        self.created_at
+            .as_deref()
+            .and_then(|t| affinidi_time::parse_rfc3339(t).ok())
     }
 
     /// The total order *Further on* defines: `version`, then `createdAt` as an instant, an
     /// absent `createdAt` before any present one (`Option`'s order is exactly that).
-    pub fn position(&self) -> (u64, Option<chrono::DateTime<chrono::Utc>>) {
+    pub fn position(&self) -> (u64, Option<SystemTime>) {
         (self.version, self.instant())
     }
 
@@ -622,6 +622,16 @@ mod root_memory_tests {
             observe_head(&ks, &member(), 412, B).await.unwrap(),
             RootVerdict::NoneHeld,
             "nothing survived the removal to compare against"
+        );
+    }
+}
+
+#[cfg(test)]
+mod chrono_form_tests {
+    #[test]
+    fn personal_labels_keep_their_chrono_form() {
+        crate::clock::assert_chrono_forms_round_trip::<super::PersonalLabel>(
+            r#"{"label":"l","tags":["t"],"updatedAt":"{T}"}"#,
         );
     }
 }

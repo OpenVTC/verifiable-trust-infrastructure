@@ -9,8 +9,8 @@
 //! for race detection between reconnect tasks and registry mutations,
 //! and starts fresh at each boot.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 use crate::error::AppError;
 use crate::store::KeyspaceHandle;
@@ -21,7 +21,8 @@ const PREFIX: &str = "drain:";
 pub struct PersistedDrainEntry {
     pub mediator_did: String,
     pub endpoint: String,
-    pub drains_until: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub drains_until: SystemTime,
 }
 
 fn drain_key(mediator_did: &str) -> String {
@@ -50,7 +51,7 @@ pub async fn list_drains(ks: &KeyspaceHandle) -> Result<Vec<PersistedDrainEntry>
 mod tests {
     use super::*;
     use crate::store::Store;
-    use chrono::Duration;
+
     use tempfile::tempdir;
     use vti_common::config::StoreConfig;
 
@@ -69,7 +70,7 @@ mod tests {
         PersistedDrainEntry {
             mediator_did: did.into(),
             endpoint: format!("wss://{did}/ws"),
-            drains_until: Utc::now() + Duration::seconds(secs),
+            drains_until: crate::clock::add_secs(crate::clock::now(), secs),
         }
     }
 

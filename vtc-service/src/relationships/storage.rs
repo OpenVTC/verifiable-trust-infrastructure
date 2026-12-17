@@ -238,7 +238,8 @@ pub async fn record_lifecycle_event(
     now: DateTime<Utc>,
 ) -> Result<Relationship, LifecycleRecordError> {
     update_relationship_with(primary, id, |rel| {
-        rel.lifecycle.record(kind.clone(), now)?;
+        rel.lifecycle
+            .record(kind.clone(), std::time::SystemTime::from(now))?;
         Ok::<_, LifecycleRecordError>(true)
     })
     .await?
@@ -291,7 +292,7 @@ pub async fn supersede_prior_edges(
                     LifecycleEventKind::Superseded {
                         by: by_digest.to_string(),
                     },
-                    now,
+                    std::time::SystemTime::from(now),
                 )?;
             }
             Ok(recorded)
@@ -1022,7 +1023,7 @@ mod tests {
                 LifecycleEventKind::Superseded {
                     by: "zFirstReplacement".into(),
                 },
-                earlier,
+                std::time::SystemTime::from(earlier),
             )
             .unwrap();
         store_relationship(&primary, &index, &already)

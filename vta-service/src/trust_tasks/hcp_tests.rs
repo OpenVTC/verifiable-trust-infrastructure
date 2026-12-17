@@ -5788,7 +5788,9 @@ async fn hcp_management_client_keys_add_primary_remove() {
 async fn settle_due(vta: &Vta) {
     crate::operations::hcp::apply_due_removals(
         &vta.state,
-        chrono::Utc::now() + chrono::Duration::hours(24) + chrono::Duration::minutes(1),
+        std::time::SystemTime::from(
+            chrono::Utc::now() + chrono::Duration::hours(24) + chrono::Duration::minutes(1),
+        ),
     )
     .await;
 }
@@ -5825,7 +5827,8 @@ async fn hcp_management_client_removals_are_held_under_config() {
 
     vta.state.config.write().await.hcp.management_client = None;
     let released = chrono::Utc::now() + chrono::Duration::hours(48);
-    crate::operations::hcp::apply_due_removals(&vta.state, released).await;
+    crate::operations::hcp::apply_due_removals(&vta.state, std::time::SystemTime::from(released))
+        .await;
     let got = management_client_get(&vta, ADMIN).await;
     assert_eq!(got["payload"]["source"], "store", "{got}");
     assert_eq!(got["payload"]["keys"].as_array().unwrap().len(), 2, "{got}");
@@ -5835,7 +5838,9 @@ async fn hcp_management_client_removals_are_held_under_config() {
     );
     crate::operations::hcp::apply_due_removals(
         &vta.state,
-        released + chrono::Duration::hours(24) + chrono::Duration::minutes(1),
+        std::time::SystemTime::from(
+            released + chrono::Duration::hours(24) + chrono::Duration::minutes(1),
+        ),
     )
     .await;
     let got = management_client_get(&vta, SECOND_ADMIN).await;
@@ -6886,7 +6891,18 @@ async fn hcp_14_a_vc_evidence_entry_lives_in_the_one_store() {
     .await;
     let (token, subject) = grant_with_subject(&vta, "urn:uuid:thread-vc").await;
     let now = chrono::Utc::now();
-    let cred = signed(credential(AGENT, &subject, "Member", None, now), AGENT, now).await;
+    let cred = signed(
+        credential(
+            AGENT,
+            &subject,
+            "Member",
+            None,
+            std::time::SystemTime::from(now),
+        ),
+        AGENT,
+        std::time::SystemTime::from(now),
+    )
+    .await;
     let mut body = vc_write(&cred, &subject);
     body["accessToken"] = json!(token);
     let doc = document(&vta, AGENT, uris::TASK_HCP_ENTRIES_CREATE_0_1, body, None);
@@ -6922,9 +6938,15 @@ async fn hcp_14_a_vc_evidence_entry_lives_in_the_one_store() {
     // The issuer revises it with a new credential.
     let now = chrono::Utc::now();
     let cred2 = signed(
-        credential(AGENT, &subject, "Officer", None, now),
+        credential(
+            AGENT,
+            &subject,
+            "Officer",
+            None,
+            std::time::SystemTime::from(now),
+        ),
         AGENT,
-        now,
+        std::time::SystemTime::from(now),
     )
     .await;
     let revise = document(
@@ -7145,7 +7167,7 @@ async fn hcp_management_client_held_and_resumed_removals_are_told() {
     vta.state.config.write().await.hcp.management_client = None;
     crate::operations::hcp::apply_due_removals(
         &vta.state,
-        chrono::Utc::now() + chrono::Duration::hours(48),
+        std::time::SystemTime::from(chrono::Utc::now() + chrono::Duration::hours(48)),
     )
     .await;
     one_event(

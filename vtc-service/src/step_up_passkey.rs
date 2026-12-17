@@ -1053,7 +1053,7 @@ pub async fn redeem_finish(
         crate::ceremony::step_up_passkey_notice::Event::Enrolled,
         &hex_id,
         &c.invited_by,
-        registered_at,
+        std::time::SystemTime::from(registered_at),
         None,
     )
     .await;
@@ -1293,7 +1293,7 @@ pub async fn revoke_finish(
         crate::ceremony::step_up_passkey_notice::Event::Revoked,
         &r.credential_id,
         producer_did,
-        revoked_at,
+        std::time::SystemTime::from(revoked_at),
         None,
     )
     .await;

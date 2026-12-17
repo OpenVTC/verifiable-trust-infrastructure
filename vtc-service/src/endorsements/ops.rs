@@ -36,7 +36,7 @@
 //!   issuer. Flips the status-list bit + emits both `CustomEndorsementRevoked`
 //!   and `StatusListFlipped`.
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use tracing::{error, info, warn};
@@ -499,7 +499,7 @@ async fn mint_and_record(
     let credential_id = format!("urn:uuid:{id}");
     let validity = body
         .validity_seconds
-        .map(|s| Duration::seconds(i64::try_from(s.get()).unwrap_or(i64::MAX)))
+        .map(|s| std::time::Duration::from_secs(s.get()))
         .unwrap_or(DEFAULT_STATEMENT_VALIDITY);
     let credential_value = if community_check {
         crate::credentials::dtg::issue_vetted_statement(

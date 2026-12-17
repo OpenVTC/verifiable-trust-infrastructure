@@ -13,8 +13,8 @@
 //! of the document's proof, verified by the dispatch spine against the
 //! document as received. Nothing here reads an identity from a payload.
 
-use chrono::{DateTime, Timelike, Utc};
 use serde_json::json;
+use std::time::SystemTime;
 use vtc_audit::{AuditEvent, GitNsOperationData};
 use vti_common::error::AppError;
 use vti_specs::git_ns::account::{
@@ -149,9 +149,8 @@ pub type OpResult<T> = Result<T, OpError>;
 
 /// Now, to the second — the resolution every record and every response
 /// carries, so a record read back compares equal to the one written.
-pub fn now() -> DateTime<Utc> {
-    let n = Utc::now();
-    n.with_nanosecond(0).unwrap_or(n)
+pub fn now() -> SystemTime {
+    vta_sdk::tt_time::truncate_to_seconds(vti_rooms::clock::now())
 }
 
 // ── who is asking ───────────────────────────────────────────────────────────
@@ -275,7 +274,7 @@ pub struct PolicyInput<'a> {
     pub right: Option<Right>,
     pub subject: Option<(&'a Standing, Vec<Right>)>,
     pub visibility: Option<Visibility>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<SystemTime>,
     pub namespace: Option<&'a Namespace>,
     /// The fixed rules' admission of this request. Without one there is no
     /// policy evaluation, so there is no way to reach the policy first.
@@ -818,9 +817,13 @@ pub async fn unbind(
     if !handed.is_empty() {
         crate::hooks::enqueue_grants(
             &state.hooks_queue_ks,
-            &format!("git-ns-unbind:{}:{}", ns.id, t.to_rfc3339()),
+            &format!(
+                "git-ns-unbind:{}:{}",
+                ns.id,
+                vta_sdk::tt_time::stamp_offset(t)
+            ),
             &handed,
-            t,
+            chrono::DateTime::<chrono::Utc>::from(t),
         )
         .await?;
     }
@@ -1088,7 +1091,7 @@ async fn admin_record_history(
         if d.namespace.as_deref() != Some(ns_id) || d.right.as_deref() != Some("git.ns.admin") {
             continue;
         }
-        let at = wire::timestamp(chrono::DateTime::<chrono::Utc>::from(env.timestamp));
+        let at = wire::timestamp(env.timestamp);
         let entry = match (d.action.as_str(), d.detail.as_deref()) {
             ("gitNs.right.lapsed", _) => json!({ "ended": "lapsed", "at": at }),
             ("gitNs.right.revoked", Some("departed" | "granterDeparted")) => {
@@ -1747,7 +1750,7 @@ pub async fn repo_transfer(
     let live_own =
         |r: &RightRow, who: &str| r.subject == who && r.right == Right::RepoOwn && r.is_live(t);
     // `None` is permanent; otherwise the latest expiry among live records.
-    let durability = |who: &str| -> Option<Option<chrono::DateTime<chrono::Utc>>> {
+    let durability = |who: &str| -> Option<Option<SystemTime>> {
         let rows: Vec<&RightRow> = set.rows.iter().filter(|r| live_own(r, who)).collect();
         if rows.is_empty() {
             None
@@ -2120,10 +2123,7 @@ async fn right_grant_record(
         .into());
     }
     consent_gate(state, &actor, "right.grant", Some(right)).await?;
-    let expires_at = p
-        .expires_at
-        .as_ref()
-        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()));
+    let expires_at = p.expires_at.as_ref().map(|t| t.system_time());
     let version = check_policy_via(
         state,
         PolicyInput {
@@ -2175,7 +2175,7 @@ async fn right_grant_record(
     set.rows
         .retain(|r| !(r.subject == subject && r.right == right));
     let mut row = new_row(&subject, right, &actor.did, subject_standing.member);
-    row.expires_at = expires_at.map(|e| e.with_nanosecond(0).unwrap_or(e));
+    row.expires_at = expires_at.map(vta_sdk::tt_time::truncate_to_seconds);
     row.reason = p.reason.as_ref().map(|r| r.to_string());
     row.granter_was_member = actor.member;
     row.single_admin = mark;
@@ -2463,7 +2463,7 @@ pub async fn account_link(
         job_id: job_id.clone(),
         state: LinkState::Pending,
         created_at: now(),
-        expires_at: chrono::DateTime::<chrono::Utc>::from(next.expires_at.system_time()),
+        expires_at: next.expires_at.system_time(),
         account: None,
         finished_at: None,
     };
@@ -2481,7 +2481,7 @@ pub async fn account_link(
     let mut out = json!({
         "linkId": attempt.id,
         "url": next.url,
-        "expiresAt": wire::timestamp(chrono::DateTime::<chrono::Utc>::from(next.expires_at.system_time())),
+        "expiresAt": wire::timestamp(next.expires_at.system_time()),
     });
     if let Some(code) = next.user_code {
         out["userCode"] = json!(code.to_string());

@@ -7,7 +7,6 @@
 //! lazily at publish/fetch time by `webvh_host::WebvhHostClient`.
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use chrono::Utc;
 use tracing::info;
 
 use crate::auth::AuthClaims;
@@ -57,7 +56,7 @@ pub async fn register_webvh_server(
         if let Some(lbl) = label {
             record.label = if lbl.is_empty() { None } else { Some(lbl) };
         }
-        record.updated_at = std::time::SystemTime::from(Utc::now());
+        record.updated_at = crate::clock::now();
         webvh_store::store_server(webvh_ks, &record).await?;
 
         info!(channel, id = %id, "webvh server updated");
@@ -79,13 +78,13 @@ pub async fn register_webvh_server(
         did_resolver.ok_or_else(|| AppError::Internal("DID resolver not available".into()))?;
     validate_server_did(did_resolver, server_did).await?;
 
-    let now = Utc::now();
+    let now = crate::clock::now();
     let record = WebvhServerRecord {
         id: id.to_string(),
         did: server_did.to_string(),
         label,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     webvh_store::store_server(webvh_ks, &record).await?;
 
@@ -144,10 +143,7 @@ pub async fn list_webvh_server_domains(
                 // The generated enum displays as the spec's string.
                 status: d.status.to_string(),
                 label: d.label,
-                created_at: Some(
-                    chrono::DateTime::<chrono::Utc>::from(d.created_at.system_time())
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-                ),
+                created_at: Some(crate::clock::rfc3339_secs(d.created_at.system_time())),
             })
             .collect(),
         default: resp.default.flatten(),
@@ -376,8 +372,8 @@ mod reconcile_tests {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 2,
-            created_at: std::time::SystemTime::from(chrono::Utc::now()),
-            updated_at: std::time::SystemTime::from(chrono::Utc::now()),
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
         }
     }
 
@@ -752,8 +748,8 @@ mod retire_orphan_tests {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 2,
-            created_at: std::time::SystemTime::from(chrono::Utc::now()),
-            updated_at: std::time::SystemTime::from(chrono::Utc::now()),
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
         }
     }
 

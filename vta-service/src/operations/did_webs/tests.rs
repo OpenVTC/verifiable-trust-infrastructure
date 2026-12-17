@@ -884,7 +884,7 @@ async fn rotating_this_vtas_own_role_keys_switches_to_the_new_ids_in_process() {
         "type": "https://example.org/t/0.1#request",
         "issuer": created.did,
         "recipient": "did:example:peer",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": {},
     });
     assert!(
@@ -914,7 +914,7 @@ async fn rotating_this_vtas_own_role_keys_switches_to_the_new_ids_in_process() {
         "type": "https://example.org/t/0.1#request",
         "issuer": created.did,
         "recipient": "did:example:peer",
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": {},
     });
     assert!(
@@ -992,7 +992,7 @@ async fn an_unreadable_own_document_after_a_rotation_leaves_the_old_keys_refused
             "type": "https://example.org/t/0.1#request",
             "issuer": created.did,
             "recipient": "did:example:peer",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         })
     };
@@ -1850,7 +1850,7 @@ async fn a_did_webs_persona_signs_a_trust_task_a_verifier_accepts() {
         );
         task.issuer = Some(did.to_string());
         task.recipient = Some("did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into());
-        task.issued_at = Some(vta_sdk::tt_time::stamp(chrono::Utc::now()));
+        task.issued_at = Some(vta_sdk::tt_time::stamp(crate::clock::now()));
         let mut doc = serde_json::to_value(&task).unwrap();
         let signer = VtaKeySigner::new(
             SigningContext {

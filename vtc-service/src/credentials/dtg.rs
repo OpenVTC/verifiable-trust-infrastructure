@@ -39,10 +39,9 @@
 //! is never exported. `issuer = signer.issuer_did()` for every credential.
 
 use affinidi_vc::VerifiableCredential;
-use chrono::{DateTime, Duration, Utc};
 use dtg_credentials::{DTGCredential, StatementObject};
 use serde_json::Value;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use vti_common::error::AppError;
 
 use crate::acl::VtcRole;
@@ -70,8 +69,8 @@ pub fn into_typed(doc: Value, kind: &str) -> Result<VerifiableCredential, AppErr
 /// `[validFrom, validUntil]` for a credential minted `now` with `validity`,
 /// as the instants `dtg-credentials` takes.
 fn window(validity: Duration) -> (SystemTime, SystemTime) {
-    let now = Utc::now();
-    (now.into(), (now + validity).into())
+    let now = vti_rooms::clock::now();
+    (now, vti_rooms::clock::add(now, validity))
 }
 
 /// Serialize a catalog credential's body, splice the optional `id` +
@@ -190,8 +189,8 @@ pub async fn issue_role_action(
         role,
         id,
         status_ref,
-        valid_from.into(),
-        valid_until.into(),
+        valid_from,
+        valid_until,
     )
     .await
 }
@@ -204,16 +203,16 @@ pub async fn issue_role_action_in(
     role: &str,
     id: Option<&str>,
     status_ref: Option<&CredentialStatusRef>,
-    valid_from: DateTime<Utc>,
-    valid_until: DateTime<Utc>,
+    valid_from: SystemTime,
+    valid_until: SystemTime,
 ) -> Result<Value, AppError> {
     let dtg = DTGCredential::new_community_role_vac(
         signer.issuer_did().to_string(),
         signer.issuer_scope(),
         member_did.to_string(),
         role,
-        valid_from.into(),
-        valid_until.into(),
+        valid_from,
+        valid_until,
     )
     .and_then(|vac| vac.with_max_attenuation(ROLE_VAC_MAX_ATTENUATION))
     .map_err(|e| AppError::Validation(format!("role credential: {e}")))?;
@@ -365,7 +364,7 @@ mod tests {
             "did:key:zMember",
             Some("urn:uuid:vmc-1"),
             None,
-            Duration::days(30),
+            Duration::from_secs(2592000),
             false,
         )
         .await
@@ -393,9 +392,16 @@ mod tests {
     #[tokio::test]
     async fn personhood_membership_adds_type() {
         let s = signer();
-        let doc = issue_membership(&s, "did:key:zM", None, None, Duration::days(30), true)
-            .await
-            .unwrap();
+        let doc = issue_membership(
+            &s,
+            "did:key:zM",
+            None,
+            None,
+            Duration::from_secs(2592000),
+            true,
+        )
+        .await
+        .unwrap();
         let types: Vec<String> = serde_json::from_value(doc["type"].clone()).unwrap();
         assert!(
             types.iter().any(|t| t == "PersonhoodCredential"),
@@ -431,9 +437,16 @@ mod tests {
             let docs = [
                 (
                     "VMC",
-                    issue_membership(&s, "did:key:zM", None, None, Duration::days(30), false)
-                        .await
-                        .unwrap(),
+                    issue_membership(
+                        &s,
+                        "did:key:zM",
+                        None,
+                        None,
+                        Duration::from_secs(2592000),
+                        false,
+                    )
+                    .await
+                    .unwrap(),
                 ),
                 (
                     "role VAC",
@@ -443,7 +456,7 @@ mod tests {
                         &VtcRole::Admin,
                         None,
                         None,
-                        Duration::days(30),
+                        Duration::from_secs(2592000),
                     )
                     .await
                     .unwrap(),
@@ -457,16 +470,23 @@ mod tests {
                         serde_json::json!({ "skill": "moderation" }),
                         None,
                         None,
-                        Duration::days(30),
+                        Duration::from_secs(2592000),
                     )
                     .await
                     .unwrap(),
                 ),
                 (
                     "VIC",
-                    issue_invitation(&s, "did:key:zI", None, None, Duration::days(7), &[])
-                        .await
-                        .unwrap(),
+                    issue_invitation(
+                        &s,
+                        "did:key:zI",
+                        None,
+                        None,
+                        Duration::from_secs(604800),
+                        &[],
+                    )
+                    .await
+                    .unwrap(),
                 ),
             ];
             for (kind, doc) in docs {
@@ -511,7 +531,7 @@ mod tests {
             &VtcRole::Admin,
             Some("urn:uuid:vac-1"),
             None,
-            Duration::days(30),
+            Duration::from_secs(2592000),
         )
         .await
         .expect("issue role VAC");
@@ -540,7 +560,7 @@ mod tests {
             serde_json::json!({ "community": TEST_DID }),
             None,
             None,
-            Duration::days(30),
+            Duration::from_secs(2592000),
         )
         .await
         .expect_err("vetted/1 cannot be issued without a task citation");
@@ -558,7 +578,7 @@ mod tests {
             "did:key:zInvitee",
             Some("urn:uuid:vic-1"),
             Some(&status),
-            Duration::days(7),
+            Duration::from_secs(604800),
             &[],
         )
         .await
@@ -588,7 +608,7 @@ mod tests {
             serde_json::json!({ "skill": "rust" }),
             None,
             Some(&status),
-            Duration::days(30),
+            Duration::from_secs(2592000),
         )
         .await
         .expect("issue VSC with status");
@@ -664,7 +684,7 @@ mod catalog_wire_shape {
             "did:key:zM",
             None,
             None,
-            Duration::days(30),
+            Duration::from_secs(2592000),
             true,
         )
         .await
@@ -701,7 +721,7 @@ mod catalog_wire_shape {
             "did:key:zM",
             None,
             None,
-            Duration::days(30),
+            Duration::from_secs(2592000),
             false,
         )
         .await
@@ -725,7 +745,7 @@ mod catalog_wire_shape {
             &VtcRole::Member,
             None,
             None,
-            Duration::days(30),
+            Duration::from_secs(2592000),
         )
         .await
         .expect("issue role VAC");
@@ -757,7 +777,7 @@ mod catalog_wire_shape {
             serde_json::json!({ "skill": "rust" }),
             None,
             None,
-            Duration::days(30),
+            Duration::from_secs(2592000),
         )
         .await
         .expect("issue VSC");
@@ -794,7 +814,7 @@ mod catalog_wire_shape {
     /// rejected by a VTC that still compiles and still passes its own tests.
     #[test]
     fn persona_credential_wire_shape() {
-        let (valid_from, valid_until) = super::window(Duration::days(30));
+        let (valid_from, valid_until) = super::window(Duration::from_secs(2592000));
         let dtg = dtg_credentials::DTGCredential::new_vpc(
             "did:key:zPersona".into(),
             dtg_credentials::IssuerScope::Directed,
@@ -822,9 +842,16 @@ mod catalog_wire_shape {
 
     #[tokio::test]
     async fn invitation_credential_wire_shape() {
-        let doc = issue_invitation(&signer(), "did:key:zM", None, None, Duration::days(30), &[])
-            .await
-            .expect("issue VIC");
+        let doc = issue_invitation(
+            &signer(),
+            "did:key:zM",
+            None,
+            None,
+            Duration::from_secs(2592000),
+            &[],
+        )
+        .await
+        .expect("issue VIC");
         assert_shape(
             &doc,
             &[

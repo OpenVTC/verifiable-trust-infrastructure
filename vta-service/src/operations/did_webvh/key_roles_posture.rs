@@ -25,7 +25,6 @@
 //! - **The operational ML-DSA-65 key** and **the `mlkem768x25519` TSP key**:
 //!   see `vta_key_roles::posture`.
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::plan::{
@@ -464,9 +463,7 @@ fn step_up(change: &RoleKeyChange) -> bool {
 }
 
 fn rfc3339(secs: i64) -> String {
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
+    crate::clock::unix_rfc3339_secs(secs)
 }
 
 fn digest(request: &Request<'_>) -> Result<String, KeyRolePostureError> {
@@ -588,7 +585,7 @@ async fn preview(
 ) -> Result<Value, KeyRolePostureError> {
     let did = &head.record.did;
     let level = KeyAssuranceLevel::RoleSeparated;
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let preview_id = new_preview_id();
     let expires_at = now.saturating_add(DEFAULT_PLAN_TTL_SECS);
     // Conformance item 8: a posture already held previews no change, and
