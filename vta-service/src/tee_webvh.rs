@@ -981,11 +981,68 @@ mod tests {
         );
     }
 
+    /// #3385 review, S1: a level-1 first boot that died after setting the
+    /// `vta` context's DID but before `tee:vta_did` (separate keyspaces, so
+    /// no one batch) left no raise marker and published nothing: the next
+    /// level-1 boot mints again rather than refusing, and the new identity
+    /// is the one recorded everywhere.
+    #[tokio::test]
+    async fn an_interrupted_level_one_first_boot_mints_again() {
+        let enclave = Enclave::new(None);
+        let first = enclave.boot().await.unwrap().vta_did.unwrap();
+        // Back to the state of a boot that died between the context write
+        // and the stored identity: the context names `first`, the store and
+        // both log copies do not.
+        let keys = enclave.keyspace(crate::keyspaces::KEYS);
+        keys.remove(VTA_DID_STORE_KEY).await.unwrap();
+        keys.remove(TEE_DID_LOG_STORE_KEY).await.unwrap();
+        let bootstrap = enclave.store.keyspace(crate::keyspaces::BOOTSTRAP).unwrap();
+        bootstrap.remove(TEE_DID_LOG_STORE_KEY).await.unwrap();
+        let webvh = enclave.keyspace(crate::keyspaces::WEBVH);
+        assert!(!webvh_store::own_raised(&webvh, &first).await.unwrap());
+
+        let config = enclave
+            .boot()
+            .await
+            .expect("an interrupted level-1 first boot is not refused");
+        let did = config.vta_did.expect("an identity");
+        assert_eq!(
+            enclave.raw(&keys, VTA_DID_STORE_KEY).await.as_deref(),
+            Some(did.as_str())
+        );
+        assert_eq!(
+            crate::contexts::get_context(&enclave.keyspace(crate::keyspaces::CONTEXTS), "vta")
+                .await
+                .unwrap()
+                .and_then(|c| c.did)
+                .as_deref(),
+            Some(did.as_str()),
+            "the context names the identity the store records"
+        );
+        let log = enclave.webvh_log(&did).await;
+        assert_eq!(
+            enclave.raw(&keys, TEE_DID_LOG_STORE_KEY).await,
+            Some(log.clone())
+        );
+        assert_eq!(
+            enclave.raw(&bootstrap, TEE_DID_LOG_STORE_KEY).await,
+            Some(log.clone()),
+            "the parent proxy serves the new identity's log"
+        );
+        let doc = verified_document(&log);
+        assert_eq!(ids(&doc, "authentication"), [format!("{did}#key-0")]);
+
+        // And the boot after restores it.
+        let again = enclave.boot().await.expect("third boot");
+        assert_eq!(again.vta_did.as_deref(), Some(did.as_str()));
+    }
+
     /// #3382 review, L1: a level-2 first boot that died after the commit but
     /// before `tee:vta_did` was written, then boots with the level left out
     /// (the default, 1), is refused: `did_autogen` does not mint a level-1
-    /// identity over the one the `vta` context names, and the refusal names
-    /// both recoveries. Setting the level back to 2 adopts what was minted.
+    /// identity over the one the `vta` context names (it carries the raise
+    /// marker), and the refusal names the recovery. Setting the level back to
+    /// 2 adopts what was minted.
     #[tokio::test]
     async fn an_interrupted_level_two_first_boot_is_not_reminted_at_level_one() {
         let level_two = Enclave::new(Some(2));
@@ -1024,7 +1081,6 @@ mod tests {
         let text = refused.to_string();
         assert!(text.contains(&did), "{text}");
         assert!(text.contains("key_assurance_level = 2"), "{text}");
-        assert!(text.contains("backup"), "{text}");
         assert_eq!(level_one.raw(&keys, VTA_DID_STORE_KEY).await, None);
         assert_eq!(
             crate::contexts::get_context(&level_one.keyspace(crate::keyspaces::CONTEXTS), "vta")

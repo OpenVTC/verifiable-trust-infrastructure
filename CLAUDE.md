@@ -128,7 +128,7 @@ Layer 7 (longest internal chain 7):
                            vta-support, vti-common
   vta-external           → vta-keys, vta-sdk, vti-common, vti-specs
   vta-tee                → vta-config, vta-keys, vta-keyspaces, vta-support,
-                           vti-common
+                           vta-webvh, vti-common
   vtc-service            → vta-sdk, vtc-audit, vti-common, vti-oob-server,
                            vti-passkey, vti-rooms, vti-rooms-dtg,
                            vti-rooms-host, vti-secrets, vti-specs,

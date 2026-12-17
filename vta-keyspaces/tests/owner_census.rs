@@ -230,6 +230,11 @@ const REACHES: &[(&str, &str, &str)] = &[
         "keys",
         "TEE bootstrap mints the VTA's own DID keys and the first administrator's key (TEE, set aside under D10)",
     ),
+    (
+        "vta-tee",
+        "webvh",
+        "the level-1 first boot reads the own-raise marker (`webvh_store::own_raised`) to tell an interrupted level-2 boot from its own (TEE, set aside under D10)",
+    ),
 ];
 
 fn workspace_root() -> PathBuf {

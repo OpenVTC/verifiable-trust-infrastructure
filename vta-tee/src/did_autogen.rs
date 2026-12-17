@@ -30,7 +30,7 @@ use vta_keys::seeds::{get_active_seed_id, load_seed_bytes};
 use vta_support::contexts;
 use vta_support::version_time::next_version_time;
 use vti_common::error::AppError;
-use vti_common::store::{KeyspaceHandle, Store};
+use vti_common::store::{Batch, KeyspaceHandle, Store};
 
 /// Well-known store key for the auto-generated VTA DID.
 ///
@@ -61,8 +61,9 @@ pub const DID_LOG_STORE_KEY: &str = "tee:did_log";
 /// Returns `Ok(())` on success or if no template is configured (no-op).
 ///
 /// Refuses (`Config`) a level-1 mint when the `vta` context already names a
-/// DID the store does not record: an interrupted earlier first boot, whose
-/// identity a new mint would orphan.
+/// key-role DID (the own-raise marker) the store does not record: an
+/// interrupted level-2 first boot, whose identity a new mint would orphan.
+/// An interrupted level-1 first boot, with no marker, is minted again.
 pub async fn maybe_generate_vta_did(
     config: &mut AppConfig,
     seed_store: &dyn SeedStore,
@@ -178,19 +179,35 @@ pub async fn maybe_generate_vta_did(
         }
     }
 
-    // Fail closed on an interrupted first boot. The store names no identity
-    // (`VTA_DID_STORE_KEY`, checked above), yet the `vta` context already
-    // names one: an earlier first boot committed an identity and died before
-    // recording it. Most likely a level-2 boot (`maybe_generate_key_role_vta_did`
-    // sets the context's DID before this key), now booting at the default
-    // level 1. Minting a level-1 DID over it would orphan that identity, its
-    // keys, its raise marker and any log already published.
+    // An interrupted first boot. The store names no identity
+    // (`VTA_DID_STORE_KEY`, checked above), yet the `vta` context may already
+    // name one: an earlier first boot set it and died before recording it.
+    // The two writes are in different keyspaces, which no store batch spans.
+    //
+    // - The DID carries the own-raise marker (`webvh_store::own_raised`):
+    //   a level-2 boot (`maybe_generate_key_role_vta_did`) minted it, now
+    //   booting at the default level 1. Fail closed: minting a level-1 DID
+    //   over it would orphan that identity, its keys, its raise marker and
+    //   any log already published. Level 2 adopts it (`tee_webvh::adopt`).
+    // - No marker: this path's own interrupted mint. Nothing was published
+    //   (the log copy the parent proxy serves is written after
+    //   `VTA_DID_STORE_KEY`), so mint again below, as before; the new DID
+    //   replaces the context's.
     let contexts_ks = apply_enc(store.keyspace(vta_keyspaces::CONTEXTS)?);
     if let Some(existing) = contexts::get_context(&contexts_ks, "vta")
         .await?
         .and_then(|ctx| ctx.did)
     {
-        return Err(refuse_interrupted_first_boot(&existing));
+        let webvh_ks = apply_enc(store.keyspace(vta_keyspaces::WEBVH)?);
+        if vta_webvh::webvh_store::own_raised(&webvh_ks, &existing).await? {
+            return Err(refuse_interrupted_level_two_boot(&existing));
+        }
+        warn!(
+            did = %existing,
+            "the vta context names a did:webvh the store does not record: an earlier \
+             level-1 first boot stopped before recording it, before anything was \
+             published. Minting the level-1 identity again"
+        );
     }
 
     // First boot: generate the DID
@@ -333,7 +350,12 @@ pub async fn maybe_generate_vta_did(
         .map_err(|e| AppError::Internal(format!("{e}")))?;
     }
 
-    // Update context with the new DID
+    // Update context with the new DID. Written before `VTA_DID_STORE_KEY`,
+    // which is in another keyspace (no store batch spans two): a boot that
+    // dies between them leaves a context DID with no stored identity, which
+    // the next boot mints again (above). The other order would leave a stored
+    // identity the next boot restores ("store wins") with a context that names
+    // no DID.
     let mut ctx = ctx;
     ctx.did = Some(final_did.clone());
     ctx.updated_at = affinidi_time::now();
@@ -341,15 +363,14 @@ pub async fn maybe_generate_vta_did(
         .await
         .map_err(|e| AppError::Internal(format!("{e}")))?;
 
-    // Persist the DID in a well-known key for subsequent boots
-    keys_ks
+    // Persist the DID in a well-known key for subsequent boots, and did.jsonl
+    // in the encrypted keyspace for REST API access, as one batch: a stored
+    // identity never lacks its log.
+    let mut identity = Batch::new();
+    identity
         .insert_raw(VTA_DID_STORE_KEY, final_did.as_bytes().to_vec())
-        .await?;
-
-    // Store did.jsonl in encrypted keyspace for REST API access
-    keys_ks
-        .insert_raw(DID_LOG_STORE_KEY, log_content.as_bytes().to_vec())
-        .await?;
+        .insert_raw(DID_LOG_STORE_KEY, log_content.as_bytes().to_vec());
+    keys_ks.apply_batch(identity).await?;
 
     // Also store in bootstrap keyspace (no encryption) so the parent proxy
     // can read it and write did.jsonl to disk for the operator.
@@ -374,22 +395,22 @@ pub async fn maybe_generate_vta_did(
 }
 
 /// The refusal of a level-1 first boot whose `vta` context already names
-/// `existing` while the store names no identity: an earlier first boot
-/// committed an identity and died before recording it. Logged as a security
-/// alert, since an altered store reads the same way.
-fn refuse_interrupted_first_boot(existing: &str) -> AppError {
+/// `existing`, raised to key roles (the own-raise marker), while the store
+/// names no identity: an earlier level-2 first boot committed it and died
+/// before recording it. Logged as a security alert, since an altered store
+/// reads the same way.
+fn refuse_interrupted_level_two_boot(existing: &str) -> AppError {
     tracing::error!(
         did = %existing,
         security_alert = true,
-        "the vta context already names an identity the store does not record \
+        "the vta context already names a level-2 identity the store does not record \
          (`{VTA_DID_STORE_KEY}`); refusing to mint a level-1 did:webvh over it"
     );
     AppError::Config(format!(
-        "the vta context already names {existing}, but the store records no identity \
-         (`{VTA_DID_STORE_KEY}`): an earlier first boot committed it and stopped before \
-         recording it. Refusing to mint a level-1 did:webvh over it, which would orphan it. \
-         If that boot was at key assurance level 2, set `[tee.kms] key_assurance_level = 2` \
-         to finish it; otherwise restore a backup (`vta/backup/*`)"
+        "the vta context already names {existing}, a key-role (level-2) identity, but the \
+         store records no identity (`{VTA_DID_STORE_KEY}`): an earlier level-2 first boot \
+         committed it and stopped before recording it. Refusing to mint a level-1 did:webvh \
+         over it, which would orphan it. Set `[tee.kms] key_assurance_level = 2` to finish it"
     ))
 }
 
