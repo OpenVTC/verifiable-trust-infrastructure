@@ -752,6 +752,26 @@ pub async fn run(
              VMC issuance + GET /v1/status-lists/* return 503 until set"
         );
     }
+    // Settle what a stopped process left reserved on any stored list, before
+    // anything is served (L-B): an issued slot is left, any other kept with
+    // its bit set, since the VTA may have signed a credential naming it. Run
+    // whether or not `public_url` is set (a list stored earlier still issues),
+    // and a boot that cannot settle them does not start.
+    let swept = crate::status_list::pending::sweep(&status_lists_ks, &members_ks, &invitations_ks)
+        .await
+        .map_err(|e| {
+            AppError::Internal(format!(
+                "status-list reservations left by a stopped process could not be \
+                     settled; refusing to start: {e}"
+            ))
+        })?;
+    if swept != Default::default() {
+        info!(
+            settled = swept.settled,
+            kept = swept.kept,
+            "status-list reservations left by a stopped process settled"
+        );
+    }
 
     let registry_health = crate::registry::RegistryHealth::new();
     let registry_drift = crate::registry::DriftState::new();

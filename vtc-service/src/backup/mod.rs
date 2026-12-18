@@ -462,6 +462,30 @@ pub async fn import_backup(
     {
         tracing::warn!(error = %e, "backup import: the relationship digest index could not be rebuilt; boot rebuilds it");
     }
+    // A restored list carries the reservations pending when the backup was
+    // taken. They are settled by the boot sweep, not here: issuance is live
+    // during an import, and a sweep now could take a reservation made since
+    // the replay for an abandoned one and revoke a new member's credential
+    // (rev3398 should-fix 2). Until the restart those slots read not revoked.
+    match crate::status_list::list_states(&state.status_lists_ks).await {
+        Ok(lists) => {
+            let pending: usize = lists.iter().map(|l| l.pending.len()).sum();
+            if pending > 0 {
+                tracing::warn!(
+                    security_alert = true,
+                    pending,
+                    "backup import: the restored status lists hold reservations whose \
+                     issuance was not settled when the backup was taken; restart the service \
+                     to settle them"
+                );
+            }
+        }
+        Err(e) => tracing::warn!(
+            error = %e,
+            "backup import: the restored status lists could not be read for pending \
+             reservations; restart the service to settle any"
+        ),
+    }
     // A backup taken before #2382 holds its room rows in the earlier key layout. Boot
     // runs the same migration, so a failure here is logged and finished there.
     if let Err(e) = crate::rooms::migrate_room_keys(state, "backup import").await {

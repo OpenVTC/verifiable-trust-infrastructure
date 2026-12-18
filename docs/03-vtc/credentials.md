@@ -244,6 +244,28 @@ the running count. Each kept slot costs one slot of capacity, so a count that
 keeps rising means the VTA link is failing: fix it. The occupancy warning
 (`status_list_occupancy_warning`) reports `members` and `kept_slots` apart.
 
+Each reservation is also listed on the list's own row (`pending`, never
+published) until it is settled: released or kept as above, or confirmed once
+the member record or invitation naming the slot is stored. Every one of those
+changes is the same row write as the slot's, so the record can never outlive
+the reservation. If the service stops in between, the next start settles what
+it left before serving anything, whether or not `public_url` is set, and
+refuses to start if it cannot. A slot a member or invitation records was
+issued and is left alone. Any other is kept exactly as an ambiguous failure
+is (bit set, counted, `status_list_slot_kept`), because whether the VTA signed
+a credential naming it cannot be known. A request cancelled while it holds a
+reservation (a timeout, a client gone) keeps the slot at once, the same way.
+A backup import does not settle the restored list's reservations, because
+issuance is live during an import. It logs a `security_alert` when there are
+any, and they are settled at the next start, so restart after restoring.
+Rolling back to a binary older than this drops the record on its next write
+to the list, so roll back only with no admission in flight.
+
+Only admissions and invitations reserve this way. Badges, event tickets,
+endorsements, group authority and vetter grants still allocate their slot
+directly and sign before recording it, so a crash in between leaves that slot
+assigned with its bit clear.
+
 When signing fails — at level 2, the community's VTA unreachable or refusing
 — the last signed copy keeps being served, the failure is logged as a
 `security_alert` (a revocation since then is not yet published), the
