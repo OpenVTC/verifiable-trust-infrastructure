@@ -1678,7 +1678,7 @@ When adding a flow, add it here and a line to the root index.
   that does not resolve loads nothing, and after `UNRESOLVED_PARK_AFTER` failures in a row is
   parked (`PARKED_RETRY_DELAY`, one warning with the delete command); a held session is closed
   after `HELD_CLOSE_AFTER` failures in a row (#3179). A pass where nothing resolved is
-  `Failure::Outage`: backed off, never counted or reset. Never delete an identifier for not
+  `Failure::Outage`: backed off, counted apart towards `OUTAGE_PARK_AFTER`, never resetting the plain count. Never delete an identifier for not
   resolving.
 - **Code**: `vta-service/src/operations/collection.rs` (+ `_tests.rs`),
   `vta-service/src/messaging/collector.rs`, `vta-service/src/trust_tasks/collection.rs`

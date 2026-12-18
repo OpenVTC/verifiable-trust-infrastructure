@@ -209,7 +209,7 @@ pnm collection list    --context personal [--collector none]
   warning naming the identifier and the command that deletes it, then tries it only every
   **6 hours**, so it starts collecting again by itself if the identifier comes back. A pass in
   which no identifier resolves at all (two or more tried) is read as the resolver or the VTA's
-  network being down: it backs off but counts towards nothing. A session already open is closed
+  network being down: it backs off, and counts only towards parking after **36** such passes (about six hours), so a VTA whose only collected identifiers are all gone still parks them. A session already open is closed
   only after its identifier fails to resolve **3** times in a row, counted at most once per retry interval. A VTA collecting for a single identifier cannot tell an outage from a retired identifier, so its failures always count. The VTA never deletes an identifier
   because it does not resolve: a log that is no longer served looks the same as a host that is
   down. The usual case is a purged community room whose DID the community could not retire

@@ -99,6 +99,11 @@ pub const PARKED_RETRY_DELAY: Duration = Duration::from_secs(6 * 3600);
 /// Failures in a row to resolve a held session's identifier after which the
 /// session is closed: one failed resolution is a blip, not a retirement.
 pub const HELD_CLOSE_AFTER: u32 = 3;
+/// Outage passes in a row after which an identifier is parked (or a held
+/// session closed) anyway: about six hours at [`MAX_RETRY_DELAY`]. A VTA whose
+/// only collected identifiers are all gone sees every pass as an outage, and
+/// the exemption must not keep it trying them for ever.
+pub const OUTAGE_PARK_AFTER: u32 = 36;
 
 /// Why a session would not open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,8 +111,9 @@ enum Failure {
     /// The identifier did not resolve, so no key was loaded.
     Unresolved,
     /// The identifier did not resolve, but neither did any other this pass:
-    /// the resolver, or this VTA's network, is down. Backed off, never counted
-    /// towards parking — and not a reset of a count already running.
+    /// the resolver, or this VTA's network, is down. Backed off and counted
+    /// apart, towards the much later [`OUTAGE_PARK_AFTER`] — not a reset of
+    /// a running count of plain failures.
     Outage,
     /// Anything else.
     Other,
@@ -118,6 +124,7 @@ enum Failure {
 struct Backoff {
     failures: u32,
     unresolved_in_a_row: u32,
+    outages_in_a_row: u32,
 }
 
 impl Backoff {
@@ -125,17 +132,20 @@ impl Backoff {
     /// whether this failure parked the identifier (true once, on the failure
     /// that reaches [`UNRESOLVED_PARK_AFTER`]).
     fn fail(&mut self, why: Failure) -> (Duration, bool) {
+        let was_parked = self.parked();
         self.failures = self.failures.saturating_add(1);
-        self.unresolved_in_a_row = match why {
-            Failure::Unresolved => self.unresolved_in_a_row.saturating_add(1),
-            Failure::Outage => self.unresolved_in_a_row,
-            Failure::Other => 0,
-        };
+        match why {
+            Failure::Unresolved => {
+                self.unresolved_in_a_row = self.unresolved_in_a_row.saturating_add(1);
+            }
+            Failure::Outage => self.outages_in_a_row = self.outages_in_a_row.saturating_add(1),
+            Failure::Other => {
+                self.unresolved_in_a_row = 0;
+                self.outages_in_a_row = 0;
+            }
+        }
         if self.parked() {
-            return (
-                PARKED_RETRY_DELAY,
-                self.unresolved_in_a_row == UNRESOLVED_PARK_AFTER,
-            );
+            return (PARKED_RETRY_DELAY, !was_parked);
         }
         let delay = RECONCILE_INTERVAL
             .saturating_mul(1 << self.failures.min(5))
@@ -145,6 +155,7 @@ impl Backoff {
 
     fn parked(&self) -> bool {
         self.unresolved_in_a_row >= UNRESOLVED_PARK_AFTER
+            || self.outages_in_a_row >= OUTAGE_PARK_AFTER
     }
 }
 
@@ -317,25 +328,22 @@ async fn reconcile(
     // [`HELD_CLOSE_AFTER`] failures in a row and retried like a session that
     // would not open.
     for (key, identifier, e) in held_unresolved {
-        if outage {
-            debug!(identifier = %identifier, error = %e,
-                "a held identifier did not resolve, nor did any other: kept open");
-            continue;
-        }
         // Counted at most once per retry interval, so a burst of kicked passes
         // cannot close a session within seconds.
         if retry.get(&key).is_some_and(|(at, _)| Instant::now() < *at) {
             continue;
         }
         let mut backoff = retry.get(&key).map(|(_, b)| *b).unwrap_or_default();
-        let (delay, _) = backoff.fail(Failure::Unresolved);
+        let (delay, _) = backoff.fail(why);
         retry.insert(key.clone(), (Instant::now() + delay, backoff));
-        if backoff.unresolved_in_a_row >= HELD_CLOSE_AFTER {
+        if backoff.unresolved_in_a_row >= HELD_CLOSE_AFTER
+            || backoff.outages_in_a_row >= OUTAGE_PARK_AFTER
+        {
             let _guard = state.collection.lock_identifier(&key).await;
             state.collection.stop(&key).await;
             warn!(identifier = %identifier, error = %e,
-                "closed a collection connection: its identifier has not resolved \
-                 {HELD_CLOSE_AFTER} times in a row");
+                "closed a collection connection: its identifier has not resolved for too \
+                 long");
         } else {
             debug!(identifier = %identifier, error = %e,
                 "a held identifier did not resolve; kept open for now");
@@ -401,7 +409,7 @@ fn note_failure(
     } else if why == Failure::Outage {
         warn!(identifier = %identifier, error = %error, retry_in = ?delay,
             "could not open a collection connection: no identifier resolves (the resolver or \
-             this VTA's network may be down); not counted towards parking");
+             this VTA's network may be down); parked only after {OUTAGE_PARK_AFTER} such passes");
     } else {
         warn!(identifier = %identifier, error = %error, retry_in = ?delay,
             "could not open a collection connection");
@@ -980,14 +988,27 @@ mod tests {
         assert_eq!(parked_reports, 1, "the parking is reported once");
     }
 
-    /// A pass in which nothing resolved (the resolver is down) backs off but
-    /// neither counts towards parking nor resets a count already running.
+    /// A pass in which nothing resolved (the resolver is down) backs off, does
+    /// not reset a count already running, and parks only after
+    /// [`OUTAGE_PARK_AFTER`] such passes — so identifiers that are all gone are
+    /// still parked in the end (#3179 review).
     #[test]
-    fn an_outage_neither_parks_nor_resets_the_count() {
+    fn an_outage_parks_only_much_later_and_keeps_the_count() {
         let mut b = Backoff::default();
-        for _ in 0..50 {
+        let mut reports = 0;
+        for n in 1..=OUTAGE_PARK_AFTER + 2 {
             let (delay, parked_now) = b.fail(Failure::Outage);
-            assert!(!parked_now && delay <= MAX_RETRY_DELAY);
+            reports += usize::from(parked_now);
+            if n < OUTAGE_PARK_AFTER {
+                assert!(delay <= MAX_RETRY_DELAY && !b.parked(), "pass {n}");
+            } else {
+                assert_eq!(delay, PARKED_RETRY_DELAY, "pass {n}");
+            }
+        }
+        assert_eq!(reports, 1, "parking is reported once");
+        let mut b = Backoff::default();
+        for _ in 0..5 {
+            b.fail(Failure::Outage);
         }
         assert!(!b.parked());
         for _ in 1..UNRESOLVED_PARK_AFTER {
