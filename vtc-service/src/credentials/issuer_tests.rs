@@ -972,3 +972,80 @@ async fn a_revocation_is_not_held_up_by_an_admission_being_signed() {
         "the failed admission's slot is released"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Level-1 availability: the community's own unreadable document
+// ---------------------------------------------------------------------------
+
+/// A community whose bundle has no key roles and which was never read above
+/// level 1 keeps signing with its one key while nothing can read its document
+/// (no local log, the resolver down), and is read again once it answers.
+#[tokio::test]
+async fn an_unreadable_document_of_a_role_less_community_is_level_1() {
+    let resolver = Scripted::new(None);
+    let tv = level_2_community(IssuanceContext::detect_from(
+        resolver.clone(),
+        Duration::ZERO,
+    ))
+    .await;
+    let issuer = Issuer::of(&tv.state).await.expect("assumed level 1");
+    assert_eq!(issuer.level(), KeyAssuranceLevel::SingleKey);
+    assert!(
+        community_checkpoint_key(&tv.state).await.unwrap().is_some(),
+        "the checkpoint emitter is not stopped either"
+    );
+    // Nothing recorded: the assumption is no read.
+    assert_eq!(recorded_floor(&tv.state, L2_DID).await.unwrap(), None);
+    // Strict readers are unchanged.
+    assert!(tv.state.issuance.level_of(&tv.state, L2_DID).await.is_err());
+
+    // The document answers level 2: refused from then on, even once it is
+    // unreadable again (the recorded floor).
+    resolver.set(Some(document_at(2)));
+    assert_refuses_local(&tv.state).await;
+    resolver.set(None);
+    let err = Issuer::of(&tv.state)
+        .await
+        .expect_err("a community once read at level 2 is never assumed level 1");
+    assert!(
+        err.to_string().contains("last read at key assurance"),
+        "{err}"
+    );
+}
+
+/// A bundle with key roles is never assumed to be level 1.
+#[tokio::test]
+async fn an_unreadable_document_of_a_key_role_community_fails_closed() {
+    let l2 = Level2::new();
+    let signer = LocalSigner::from_ed25519_seed(L2_DID.into(), &[0x5A; 32])
+        .with_authentication_key(l2.operational.clone());
+    assert!(signer.has_key_roles());
+    let tv = crate::test_support::TestVtc::builder()
+        .vtc_did(L2_DID)
+        .with_credential_signer(Arc::new(signer))
+        .with_issuance(IssuanceContext::detect_from(
+            Scripted::new(None),
+            Duration::ZERO,
+        ))
+        .build()
+        .await;
+    let err = Issuer::of(&tv.state)
+        .await
+        .expect_err("a key-role bundle fails closed");
+    assert!(err.to_string().contains("key roles"), "{err}");
+    assert!(community_checkpoint_key(&tv.state).await.is_err());
+}
+
+/// A document that answers but cannot be used is not "unreadable": no
+/// assumption.
+#[tokio::test]
+async fn an_unusable_document_is_not_assumed_level_1() {
+    let mut doc = document_at(2);
+    doc["keyAssurance"] = json!({ "level": 9 });
+    let tv = level_2_community(IssuanceContext::detect_from(
+        Scripted::new(Some(doc)),
+        Duration::ZERO,
+    ))
+    .await;
+    assert!(Issuer::of(&tv.state).await.is_err());
+}

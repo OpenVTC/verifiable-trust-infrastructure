@@ -240,6 +240,14 @@ impl IssuanceContext {
     /// [`Self::level_of`], with the keys the document lists for
     /// `assertionMethod`.
     pub async fn observe(&self, state: &AppState, did: &str) -> Result<Observation, String> {
+        self.observe_or_why(state, did)
+            .await
+            .map_err(LevelError::into_message)
+    }
+
+    /// [`Self::observe`], telling a document nothing could read from any
+    /// other failure.
+    async fn observe_or_why(&self, state: &AppState, did: &str) -> Result<Observation, LevelError> {
         if let Some(level) = self.inner.fixed {
             return Ok(Observation {
                 level,
@@ -256,7 +264,9 @@ impl IssuanceContext {
             return Ok(cached);
         }
         let read = self.read(state, did).await?;
-        let observation = raise_floor(state, did, read).await?;
+        let observation = raise_floor(state, did, read)
+            .await
+            .map_err(LevelError::Other)?;
         self.inner
             .levels
             .lock()
@@ -275,23 +285,23 @@ impl IssuanceContext {
     /// Read `did`'s document: for this community's own DID, from its local
     /// log **and** the resolver, the higher level winning (a tie goes to the
     /// resolved document, which verifiers read); otherwise from the resolver.
-    async fn read(&self, state: &AppState, did: &str) -> Result<Observation, String> {
+    async fn read(&self, state: &AppState, did: &str) -> Result<Observation, LevelError> {
         let resolved = self.resolve(state, did).await;
         let local = match own_log_document(state, did).await {
-            Some(doc) => Some(observation_of(did, &doc)?),
+            Some(doc) => Some(observation_of(did, &doc).map_err(LevelError::Other)?),
             None => None,
         };
         let resolved = match resolved {
-            Ok(doc) => Ok(observation_of(did, &doc)?),
+            Ok(doc) => Ok(observation_of(did, &doc).map_err(LevelError::Other)?),
             Err(e) => Err(e),
         };
         match (resolved, local) {
             (Ok(r), Some(l)) if l.level > r.level => Ok(l),
             (Ok(r), _) => Ok(r),
             (Err(_), Some(l)) => Ok(l),
-            (Err(why), None) => Err(format!(
+            (Err(why), None) => Err(LevelError::Unreadable(format!(
                 "the key assurance level of {did} could not be read from its DID document: {why}"
-            )),
+            ))),
         }
     }
 
@@ -325,6 +335,78 @@ impl IssuanceContext {
         Ok(Arc::new(
             vta_sdk::trust_task_proof::TrustTaskVmResolver::new(cache),
         ))
+    }
+}
+
+/// Why a level could not be read.
+enum LevelError {
+    /// No document answered: neither the local log nor the resolver.
+    Unreadable(String),
+    /// A document answered and could not be used, or the floor could not be
+    /// kept.
+    Other(String),
+}
+
+impl LevelError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Unreadable(m) | Self::Other(m) => m,
+        }
+    }
+}
+
+/// The community's own level, for its own credentials and checkpoints: as
+/// [`IssuanceContext::observe`] reads it, except that **a community whose
+/// document nothing can read** is taken to be at level 1 when it cannot be
+/// anything else — its bundle carries no key roles (no attestation key ids,
+/// no separate operational key), and no level of 2 or more was ever recorded
+/// for it. Such a community has only ever had its one key, and refusing it
+/// would stop every credential it issues while a host or resolver is down.
+///
+/// Everything else still fails closed: a key-role bundle, a recorded level of
+/// 2 or more, a document that answered but cannot be used, and every DID but
+/// the community's own ([`sign_held`] — group, event and badge identities —
+/// never comes here). A wrong guess signs with a level-2 community's
+/// operational key, whose proofs verify against nothing it publishes for
+/// `assertionMethod` (VTI-VTA-033 keeps the attestation key out of the
+/// bundle), and the recorded floor closes even that once a level-2 document
+/// has been read. Not cached: the next issuance reads the document again.
+async fn community_observation(
+    state: &AppState,
+    signer: &LocalSigner,
+) -> Result<Observation, String> {
+    let did = signer.issuer_did();
+    let why = match state.issuance.observe_or_why(state, did).await {
+        Ok(observation) => return Ok(observation),
+        Err(LevelError::Other(why)) => return Err(why),
+        Err(LevelError::Unreadable(why)) => why,
+    };
+    if signer.has_key_roles() {
+        return Err(format!(
+            "{why}; its key bundle has key roles, so it is not assumed to be at level 1"
+        ));
+    }
+    match recorded_floor(state, did).await {
+        Ok(Some(floor)) if floor >= KeyAssuranceLevel::RoleSeparated => Err(format!(
+            "{why}; it was last read at key assurance {floor}, so it is not assumed to be \
+             at level 1"
+        )),
+        Ok(_) => {
+            tracing::warn!(
+                did,
+                reason = %why,
+                "key_assurance_assumed_level_1: the community's DID document could not be \
+                 read; its bundle has no key roles and no higher level was ever recorded, so \
+                 it signs with its one key"
+            );
+            Ok(Observation {
+                level: KeyAssuranceLevel::SingleKey,
+                attestation_keys: Vec::new(),
+            })
+        }
+        Err(e) => Err(format!(
+            "{why}; and its recorded level could not be read: {e}"
+        )),
     }
 }
 
@@ -605,9 +687,7 @@ impl Issuer {
             .clone()
             .ok_or_else(|| AppError::Internal("credential signer not configured".into()))?;
         let did = signer.issuer_did().to_string();
-        let observation = state
-            .issuance
-            .observe(state, &did)
+        let observation = community_observation(state, &signer)
             .await
             .map_err(unavailable)?;
         let level = observation.level;
@@ -826,7 +906,7 @@ pub async fn community_checkpoint_key(
     let Some(signer) = state.credential_signer.clone() else {
         return Ok(None);
     };
-    let level = state.issuance.level_of(state, signer.issuer_did()).await?;
+    let level = community_observation(state, &signer).await?.level;
     Ok(checkpoint_key_at(&signer, level))
 }
 

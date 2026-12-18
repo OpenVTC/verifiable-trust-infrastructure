@@ -187,6 +187,17 @@ impl LocalSigner {
         self
     }
 
+    /// Whether the bundle carries key roles: attestation key ids, or an
+    /// operational key apart from the primary. A level-1 `did:webs` bundle
+    /// that only records its document's own key ids has none.
+    pub fn has_key_roles(&self) -> bool {
+        self.authentication.is_some()
+            || self
+                .key_role_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.attestation.is_empty())
+    }
+
     /// The ids a key-role identity's bundle gives its keys, if it is one.
     pub fn key_role_ids(&self) -> Option<&vta_sdk::node_keys::NodeKeyIds> {
         self.key_role_ids.as_ref()

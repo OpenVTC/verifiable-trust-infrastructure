@@ -196,6 +196,13 @@ locally again. For its own DID the community reads both its local log and
 the resolved document and takes the higher level. A read is used for at most
 five minutes; a raise re-reads at once.
 
+One exception keeps a level-1 community issuing while its document cannot
+be read at all (no local log, the resolver down): if its key bundle has no
+key roles and no level of 2 or more was ever recorded for it, it signs with
+its one key, and logs `key_assurance_assumed_level_1`. A key-role bundle, a
+recorded level of 2 or more, and every identity the VTA holds (groups,
+events, badges) still fail closed.
+
 ### Signed when it changes, served as stored
 
 A status list is signed when it changes, not when it is fetched. Every
