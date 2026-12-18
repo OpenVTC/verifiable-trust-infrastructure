@@ -161,18 +161,20 @@ served `auth/oob` versions and depends on it. **Fallback:** the kit implements i
   VTI-LNK-060 apply before the site contacts it.
 - **10c.** Keyring sends `hcp/grants/fetch-request/0.2`, after asking whether to tell the site the VTA's address.
 - **10d.** The TypeScript library offers the same code.
-- **Specification:** register the `hcp-fetch` flow (VTI-LNK-046).
+- **Specification:** we open the pull request registering the `hcp-fetch` flow (VTI-LNK-046) alongside 10b.
 
 Done when, on a real phone, one scan and one approval fill the site with no number; refusing to tell the site sends
-nothing; a declined approval pushes no grant; a second fetch of one code gets nothing; and the visitor confirms what
-arrived before it is used.
+nothing; a declined approval pushes no grant; a second fetch of one code gets nothing; the visitor confirms what
+arrived before it is used; and the new connection is listed in the wallet, where revoking it ends the reads. A relayed
+code stays a stated risk (note §3.3).
 
 **Assumption:** `fetch-request` 0.2 needs no change for a site that does not yet know the VTA (read, not run).
 **Fallback:** the connect scan with the number.
 
 ### Step 11: a checked app name (P2)
 
-First a short design tying a per-visitor client key to the application's DID. Then the approval shows the checked domain,
+Its design follows step 10. It guards against a false label, not against a relayed code (note §3.3). First a short
+design tying a per-visitor client key to the application's DID. Then the approval shows the checked domain,
 and a code whose tie fails is refused. **Fallback:** the label is shown as the app's own claim, as today.
 
 ### Step 12: Python client (P2)
@@ -224,7 +226,7 @@ The camera scan and the phone's owner check are proved only on a real phone. Not
 | G3 signed answer task and flow registration | proposer to draft, specification editors | step 3 | Keyring's conventions; a typed address in Rust |
 | Wallet changes | Keyring maintainers | steps 8, 10, 11, 14 | each step's fallback |
 | Python Trust Tasks library with DIDComm and TSP bindings | VTI team (planned; timing to follow) | step 12 | the connect service (step 13) |
-| R4 reviewed here; the `hcp-fetch` flow registered | VTI maintainers, specification editors | step 10 | the connect scan |
+| R4 reviewed here; our `hcp-fetch` registration merged | VTI maintainers, specification editors | step 10 | the connect scan |
 | Inbound cookies on `HttpContext` (#3389 step 0a) | VTI maintainers review | step 7 | no Rust sign-in until it lands |
 | Served `auth/oob` versions in `@openvtc/rp-sdk` | `rp-sdk-js` maintainers | step 9 | the kit implements its own |
 | OIDC provider | [#3389](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3389) | nothing here | |

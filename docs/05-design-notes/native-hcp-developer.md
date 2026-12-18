@@ -215,14 +215,25 @@ asks "tell this site your VTA's address?" before sending. What it needs, read ag
   DIDComm as well as TSP. The TypeScript library does the same.
 - **The wallet sends it.** Keyring does not send `fetch-request` today (§3.10).
 - **The flow is registered.** `https://link.trustoverip.org/vti/flow/hcp-fetch/0.1` is not in the links specification's
-  registry (VTI-LNK-046).
+  registry (VTI-LNK-046). We open the specification pull request that registers it alongside R4.
 - **It is proven.** The client's one-scan start has not yet run against a live VTA and mediator.
 
-**One scan does not by itself stop a relayed code.** A code copied from the real site to another page still names the
-session that first showed it, so an approval fills that session. The published task's own security section covers
-someone else fetching first, not this. What would let a person notice it is a checked app name on the approval (R5, P2),
-and §5 asks about that (G4). Anyone who sees the code can also fetch it first with their own VTA, so the visitor's
-confirmation of §3.2 stays.
+**A relayed code is a stated risk.** A code copied from the real site to another page still names the session that first
+showed it, so an approval fills that session. Neither the match number nor one scan stops this, and nor does a checked
+app name: the code really is the real site's, so the wallet would show the real site's name, which looks right to someone
+on the other page. A checked name protects against a false label, not against relay. Sign-in has the same risk for a
+camera scan, which cannot tell which page showed the code (rationale of VTI-LNK-105). It is limited, not prevented:
+
+- the code is short-lived (at most 10 minutes) and the site hands its request over once;
+- a grant is temporary by default (4 hours, 24 at most) unless the person separately chooses to keep it;
+- the wallet lists the new connection, so the person can revoke it. Keyring lists HCP grants and revokes them; a grant
+  made by one scan has to appear there too. Revoking stops new reads and does not recall what was read.
+
+Where the wallet sees the page the link was activated on (the same device), a page-origin check like VTI-LNK-105's can
+refuse a relayed page. That requirement covers `sign-in` only and compares with a portal origin from the service's DID
+document. A connect or one-scan code names a `did:peer` with no origin, so using the check here needs a verified origin
+for the site, which is part of the checked-name design (R5), and a rule for these flows. Keyring does not make the check
+today. Anyone who sees a code can also fetch it first with their own VTA, so the visitor's confirmation of §3.2 stays.
 
 ### 3.4 Sign-in
 
@@ -331,7 +342,8 @@ A Keyring change, needed by both the kit's sign-in and the OIDC provider.
 |---|---|---|
 | The application's server is taken over | only what was granted; revocation stops new reads | what was read is gone |
 | The grant store is copied | secrets sealed (§3.5) | the seal key and the running process |
-| **A connect or one-scan code is copied to another page**, so a person approves for someone else's session | short lifetime | **Neither the match number nor one scan stops it** (§3.3). The label is the app's own claim until a checked name exists (P2) |
+| **A connect or one-scan code is relayed to another page**, so a person approves for someone else's session | a short-lived code handed over once; temporary grants by default; the connection is listed in the wallet and revocable | **A stated risk** (§3.3): neither the match number, one scan nor a checked name stops it, and what was read is gone |
+| **A site claims a name that is not its own** | the person's own judgement of the label | the label is the app's own claim until a checked name exists (R5, P2) |
 | **The number step is skipped** | the connect screen requires it | It is Keyring's convention only: approving the same request from the wallet's ordinary Requests screen asks no number, and another wallet need not ask one |
 | **Someone else answers a "which VTA?" code first** with their own VTA, and the visitor's page fills with their data | the code is shown only on the visitor's screen; the visitor MUST confirm what arrived (§3.2) | **The answer is not authenticated**: confirmation relies on the visitor noticing |
 | The answer names a hostile or internal host | host rules on the VTA DID and mediator (§3.3) | a public host of the attacker's choosing is still contacted |
@@ -353,8 +365,8 @@ Gaps in `vta-hcp-client`, each useful on its own; the kit's TypeScript path need
 | R3. Create (`hcp/entries/create`) | P1 |
 | R4. One scan with a code made before the VTA is known, over DIDComm as well as TSP (§3.3) | P1 |
 
-The maintainers agreed to R1 to R3. R4 came forward with their request to bring one scan forward. **Assumption:** they
-take it here on the same terms; fallback: the Rust path keeps the connect scan.
+The maintainers agreed to R1 to R3, and to R4 on the same terms: written by us and reviewed here. R4 came forward with
+their request to bring one scan forward.
 
 One later item is not a client gap alone and is not asked for here: an application identity in a grant request that the
 VTA and wallet can check (R5). It touches the specification and the VTA and would come as its own proposal.
@@ -385,8 +397,9 @@ VTA and wallet can check (R5). It touches the specification and the VTA and woul
 Taken by the maintainers in review:
 
 - **G1.** They will create `vta-developer-kit` under `OpenVTC`: Apache-2.0, signed commits with DCO.
-- **G2.** Yes to the Rust client gaps R1 to R3, written by us and reviewed here. A general sealed-record API goes into
-  `vta-sdk`; the HCP grant record type stays in `vta-hcp-client`.
+- **G2.** Yes to the Rust client gaps R1 to R3, and then R4 on the same terms, written by us and reviewed here. A
+  general sealed-record API goes into `vta-sdk`; the HCP grant record type stays in `vta-hcp-client`. We open the
+  specification pull request registering the `hcp-fetch` flow alongside R4.
 - **G3.** Yes to specifying the connect scan: the VTA's answer becomes a signed Trust Task. The match number is not made
   a requirement. One scan is brought forward and the connect scan is the P0 stopgap.
 - **Python.** The VTI team builds a Python Trust Tasks library with DIDComm and TSP; the kit's Python client builds on
@@ -395,13 +408,9 @@ Taken by the maintainers in review:
 - **Order.** Design both proposals now; build the native libraries before the OIDC provider and the connect service.
   TypeScript before the Rust gaps is fine.
 
-Still open:
-
-**G4. A relayed code.** Recommendation: take one scan for what it does give (one step, no private message type, approval
-in the person's own wallet), do not count on it against a relayed code (§3.3), and design the checked app name (R5) next,
-since it is what would show a person the mismatch. Pro: honest about what is protected, and nothing waits on R5. Con: the
-exposure stays until R5. Alternative: bring R5 into P1 ahead of one scan, which puts a specification and VTA change in
-front of it.
+- **G4. A relayed code.** Ship one scan and design the checked app name (R5) next. Relay is a stated risk, limited as
+  §3.3 says; a checked name does not stop it. **Assumption:** "next" means R5's design follows one scan and R5 stays in
+  P2; fallback: move it to P1.
 
 The OIDC provider is decided in [#3389][oidc], not here.
 
@@ -409,7 +418,6 @@ The OIDC provider is decided in [#3389][oidc], not here.
 
 | Assumption | Where | Fallback |
 |---|---|---|
-| R4 is taken into `vta-hcp-client` as R1 to R3 are | §3.9 | the Rust path keeps the connect scan |
 | No consumer needs the HCP HTTP Binding or OAuth before P2 | §1 | a further module |
 | An application's name is checked through a DID on its own domain | §3.9, R5 | the label stays the app's own claim |
 | A new app sees an identity made for it | §3.7 | the person picks an existing identity |
