@@ -2094,37 +2094,49 @@ digest = "sha256:59ec172a93cec88cea4334206d4223070e1f1829c121ecfd90a3d1e31214033
 slug = "vtc/rooms/community/get"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/get/0.3"
-digest = "sha256:6a23a6b7efcb4b11624f10318f9d4da7d21e4c487c620b1b211dd4f423568560"
+digest = "sha256:38b9fd85401fb7ac0046847c24fabbc386329adfd43c78a77424f53b7b624b66"
 
 [[task]]
 slug = "vtc/rooms/community/get"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/get/0.4"
-digest = "sha256:3f49faa84746cecd2cc3b99b5a692f7ff17993face0b284728e0091944ada6dc"
+digest = "sha256:80a7e15981c559a0df6918e336ea9867f5761f21023b8ea96241dfb0a27e35aa"
 
 [[task]]
 slug = "vtc/rooms/community/get"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/get/0.5"
-digest = "sha256:168e2790244a26b4bc67801fb70051850ef0bd3380c22a5cabdf0a8be791dbb5"
+digest = "sha256:ed1e8dea39a9c6f9fc4efa0c56ac2e783e91eb4ddfd876ec3a65b71e15c59343"
 
 [[task]]
 slug = "vtc/rooms/community/get"
 version = "0.6"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/get/0.6"
-digest = "sha256:bbcdf789ec2c770b636ca8053e65c2b451c3592e59f0b84adcb7dfe26a48b689"
+digest = "sha256:98a1f15de0c9090c55c36b6f2220a8d9dd1a6dc113a08c220050aed66282258e"
+
+[[task]]
+slug = "vtc/rooms/community/get"
+version = "0.7"
+type_uri = "https://trusttasks.org/spec/vtc/rooms/community/get/0.7"
+digest = "sha256:f1676c96c93080b23b8b73788eac8c099cd961b9906e3adaf575224f4f8f2b53"
 
 [[task]]
 slug = "vtc/rooms/community/list"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/list/0.3"
-digest = "sha256:8881990df4c1308e454171d623631ec32f6acb02e26ee35770a0cd68424e4872"
+digest = "sha256:59a12274f9b4a7709989d186d54a1831af16b9e35157d90a013a5c72b9a6dc42"
 
 [[task]]
 slug = "vtc/rooms/community/list"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/list/0.4"
-digest = "sha256:8bfa102cad912d6cd7543a00a53429b0caa0bec58123b178a18c37ca00d65c15"
+digest = "sha256:929ca882d7fa01205dcf1bb07d2e85bd47e4180352688ed60164063aacf1c058"
+
+[[task]]
+slug = "vtc/rooms/community/list"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/vtc/rooms/community/list/0.5"
+digest = "sha256:71f7fc6ba71da3d38256f5815c12ba851d2626747a3f15221a3594d3ed325db7"
 
 [[task]]
 slug = "vtc/rooms/community/members/add"
@@ -2154,13 +2166,37 @@ digest = "sha256:72866c9ce3050974c85e99676fe8ea3257169333d0b0aca8985aac7d484d143
 slug = "vtc/rooms/community/removal/cancel"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/removal/cancel/0.1"
-digest = "sha256:2bc82d6f9ef542e4defca9aa5e143f13db8d9c8c207e577d0f3ff34c63f2b95b"
+digest = "sha256:347cf5723ac9e53db05845732ddcf355c0c0513174070d85c706e58355ed3242"
+
+[[task]]
+slug = "vtc/rooms/community/removal/cancel"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/rooms/community/removal/cancel/0.2"
+digest = "sha256:f854a5ecc5c72b87822fdca85c39a7f0a79f4c543053c92bdcff37cdffc2b34f"
+
+[[task]]
+slug = "vtc/rooms/community/removal/settings/show"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/rooms/community/removal/settings/show/0.1"
+digest = "sha256:3cb1b61aea56e8d69a88cadec3091346538cb1a0d0ccc0f10cc5bb805391250e"
+
+[[task]]
+slug = "vtc/rooms/community/removal/settings/update"
+version = "0.1"
+type_uri = "https://trusttasks.org/spec/vtc/rooms/community/removal/settings/update/0.1"
+digest = "sha256:626a48e97a0756f70e30248fa1eaa0d437d0b4ee0cf50533945e491250bdbc6a"
 
 [[task]]
 slug = "vtc/rooms/community/remove"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/rooms/community/remove/0.1"
-digest = "sha256:17d46de99391749379104668485c77613406ce47dc685db37d1d3a8e3db307a8"
+digest = "sha256:80c9d8959006b14ce5eba0416a1efb8fa36aa09998170097c464da8afb1deee4"
+
+[[task]]
+slug = "vtc/rooms/community/remove"
+version = "0.2"
+type_uri = "https://trusttasks.org/spec/vtc/rooms/community/remove/0.2"
+digest = "sha256:f9b83537dbb09e0d0fe05642b55cf75e0920ccbc2082f0a0a9c90d1e51f1b0c2"
 
 [[task]]
 slug = "vtc/rooms/community/unarchive"
