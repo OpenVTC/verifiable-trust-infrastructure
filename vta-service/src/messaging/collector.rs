@@ -396,9 +396,9 @@ fn note_failure(
     retry.insert(key, (Instant::now() + delay, backoff));
     if parked_now {
         warn!(identifier = %identifier, error = %error, retry_in = ?delay,
-            "an identifier this VTA collects for has not resolved {UNRESOLVED_PARK_AFTER} times \
-             in a row; trying it only every {}h from now. If it is retired (a purged room's DID, \
-             say), delete it: pnm did-mgmt dids delete {identifier} --yes",
+            "an identifier this VTA collects for has kept failing to resolve; trying it only \
+             every {}h from now. If it is retired (a purged room's DID, say), delete it: \
+             pnm did-mgmt dids delete {identifier} --yes",
             PARKED_RETRY_DELAY.as_secs() / 3600);
     } else if was_parked {
         debug!(identifier = %identifier, error = %error, retry_in = ?delay,
