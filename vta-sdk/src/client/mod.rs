@@ -163,6 +163,7 @@ impl ClientIdentity {
     /// bundle holds no Ed25519 signing key.
     ///
     /// [`DidSecretsBundle`]: crate::did_secrets::DidSecretsBundle
+    #[cfg(feature = "session")]
     #[must_use]
     pub fn from_bundle(
         bundle: &crate::did_secrets::DidSecretsBundle,
