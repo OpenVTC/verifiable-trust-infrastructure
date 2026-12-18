@@ -360,7 +360,7 @@ pub async fn restrict_purposes(
     let to: Option<Vec<String>> = payload
         .permitted_purposes
         .as_ref()
-        .map(|p| p.iter().map(|q| q.0.clone()).collect());
+        .map(|p| p.iter().map(|q| q.to_string()).collect());
     let person = person_subject_id(ctx, by).await?;
 
     // Durable before the change (HCP 8.4), failing closed.

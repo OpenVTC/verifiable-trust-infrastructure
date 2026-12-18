@@ -346,7 +346,7 @@ async fn a_wallet_presentation_becomes_evidence_the_applicant_can_read() {
             .append_pair("request_uri", &request_uri)
             .finish()
     );
-    assert_eq!(started.wallet_uri, expected_uri);
+    assert_eq!(started.wallet_uri.as_str(), expected_uri);
     // Consumer rule 6: the criterion's query, unchanged.
     assert_eq!(
         Value::Object(started.dcql_query.clone())["credentials"][0]["meta"]["vct_values"][0],
@@ -578,7 +578,7 @@ async fn an_eudi_wallet_is_asked_under_the_access_certificate() {
     assert!(
         started.wallet_uri.starts_with("haip-vp://?"),
         "{}",
-        started.wallet_uri
+        started.wallet_uri.as_str()
     );
     let session_id = started.session_id.to_string();
 

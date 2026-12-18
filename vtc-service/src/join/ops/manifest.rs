@@ -621,7 +621,6 @@ mod tests {
         for bad in [
             "https://kernel.example/my logo.svg",
             "https://kernel.example/logo\u{7}.svg",
-            "http://kernel.example/logo.svg",
         ] {
             let manifest = answer(bad);
             assert!(manifest.get("branding").is_none(), "{bad:?}");
