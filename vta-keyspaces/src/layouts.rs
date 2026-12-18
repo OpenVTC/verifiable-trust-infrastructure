@@ -107,6 +107,15 @@ pub const KEYS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"retired_material:",
             segments: &[Segment::hidden_rest()],
         },
+        // `room_retiring:{did,key,ns,scid}:<…>` → the room: a retiring mark
+        // (`rooms/owner/retire/0.1`, VTI-VTA-021). The room's keys are out of
+        // force from the retirement's first write, for every use but the
+        // retirement's own. Read by exact key; never removed.
+        Family {
+            name: "room_retiring",
+            head: b"room_retiring:",
+            segments: &[Segment::hidden_rest()],
+        },
         // `owner_did:<did>` → handle and `owner_handle:<handle>` → DID: the
         // owner index of free-standing keys (`vta_keys::owner`, VTI-B084).
         Family {

@@ -18,8 +18,11 @@
 //!    checking the caller as for any request — the key is gone by then, so its name and
 //!    trust context are checked against the record instead.
 //! 2. `noSigningKey`, `noAuthority`, `notDeactivatable`, before anything is signed.
-//! 3. The retirement is recorded ([`room_retirement`]). From here every other
-//!    `rooms/owner/*` act for the room is refused (`room_owner::refuse_retired_room`).
+//! 3. The room's keys are marked retiring — the first write, so from it every door refuses
+//!    them but the retirement's own signatures, run under its [`RetirementPass`](crate::operations::room_retirement::RetirementPass)
+//!    — and the retirement is recorded ([`room_retirement`]). From here every other
+//!    `rooms/owner/*` act for the room is refused (`room_owner::refuse_retired_room`), and
+//!    one past that gate already signs nothing as the room.
 //! 4. The final list — the held list plus one `room` withdrawal, `revokedAt` the time it is
 //!    signed — is signed under the room's signing lock through the gated oracle and kept, in
 //!    the room's list slot and the record, before it goes anywhere.
@@ -94,12 +97,18 @@ pub(super) async fn handle_retire(
         Ok(h) => h,
         Err(e) => return app_error_to_reject(&doc, e),
     };
+    // One answer for every `noSigningKey`, whatever the cause — an unknown key, one out of
+    // the caller's reach, or one that does not match a retirement this agent holds — so the
+    // answer never says that a retirement exists. The cause goes to the log.
     let no_signing_key = |why: String| {
+        tracing::info!(room = %room_id, key = %signing_key_id, reason = %why,
+            "rooms/owner/retire refused: noSigningKey");
         reject_with_code(
             &doc,
             declared(codes::NO_SIGNING_KEY),
             format!(
-                "this agent will not act as room `{room_id}` with key `{signing_key_id}`: {why}"
+                "this agent holds no key `{signing_key_id}` that the caller may name to act as \
+                 room `{room_id}`. Nothing was signed"
             ),
             None,
         )
@@ -112,10 +121,21 @@ pub(super) async fn handle_retire(
             if r.signing_key_id != signing_key_id {
                 return no_signing_key("it is not the key the room was retired with".into());
             }
-            if let Some(ctx) = &r.key_context
-                && let Err(e) = auth.require_context(ctx)
-            {
-                return no_signing_key(e.to_string());
+            // The key's trust context, as the record kept it; a key with none was
+            // reachable only with unrestricted authority, and still is.
+            match &r.key_context {
+                Some(ctx) => {
+                    if let Err(e) = auth.require_context(ctx) {
+                        return no_signing_key(e.to_string());
+                    }
+                }
+                None if !auth.is_super_admin() => {
+                    return no_signing_key(
+                        "the key had no trust context, so only unrestricted authority names it"
+                            .into(),
+                    );
+                }
+                None => {}
             }
             None
         }
@@ -179,9 +199,13 @@ pub(super) async fn handle_retire(
         );
     }
 
-    // Item 3: recorded before anything is signed.
-    let mut rec = match held {
-        Some(r) => r,
+    // Item 3: the room's keys marked retiring and the retirement recorded, before anything
+    // is signed. The pass is what lets the retirement's own signatures through the marks.
+    let (mut rec, pass) = match held {
+        Some(r) => match retirement::resume(&state.keys_ks, &state.webvh_ks, &r).await {
+            Ok(pass) => (r, pass),
+            Err(e) => return app_error_to_reject(&doc, e),
+        },
         None => {
             let Some(k) = &key else {
                 return app_error_to_reject(
@@ -204,21 +228,40 @@ pub(super) async fn handle_retire(
                 deactivation: None,
                 keys_retired: false,
             };
-            if let Err(e) = retirement::keep(&state.room_groups_ks, &r).await {
-                return app_error_to_reject(&doc, e);
-            }
+            let pass =
+                match retirement::begin(&state.room_groups_ks, &state.keys_ks, &state.webvh_ks, &r)
+                    .await
+                {
+                    Ok(pass) => pass,
+                    Err(e) => return app_error_to_reject(&doc, e),
+                };
             record(state, "rooms.owner.retire.recorded", auth, &room_id).await;
             bulk_signal(&auth.did, &room_id);
-            r
+            (r, pass)
         }
     };
 
     // Item 4: the final list, signed once and kept with the record before it goes anywhere.
     if rec.list.is_none() {
-        let list = match final_list(state, auth, &rec).await {
+        let list = match pass.run(final_list(state, auth, &rec)).await {
             Ok(l) => l,
             Err(e) => {
-                return no_signing_key(format!("could not sign the room's final list: {e}"));
+                // The retirement is recorded and the room's keys refuse every other use: say
+                // so, and that a repeat resumes it — never a code meaning nothing happened.
+                tracing::warn!(room = %room_id, error = %e,
+                    "the room's final revocation list could not be signed; the retirement is \
+                     recorded and a repeat resumes it");
+                return super::helpers::reject_with(
+                    &doc,
+                    trust_tasks_rs::RejectReason::TaskFailed {
+                        reason: format!(
+                            "this agent could not sign the final revocation list of room \
+                             `{room_id}`. The retirement is recorded and the room acts for \
+                             nothing more; repeat the request to resume"
+                        ),
+                        details: None,
+                    },
+                );
             }
         };
         rec.list = Some(list.raw().clone());
@@ -235,7 +278,10 @@ pub(super) async fn handle_retire(
 
     // Item 6: the deactivating entry, kept before it is published.
     if rec.deactivation.is_none() {
-        let d = match deactivate(state, &resolver, &room_id, &auth.did).await {
+        let d = match pass
+            .run(deactivate(state, &resolver, &room_id, &auth.did))
+            .await
+        {
             Ok(d) => d,
             Err(why) => {
                 // Checked before the retirement was recorded; a failure now leaves the

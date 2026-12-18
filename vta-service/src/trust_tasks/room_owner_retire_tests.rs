@@ -151,11 +151,11 @@ async fn record(r: &Retiring) -> Option<room_retirement::Retirement> {
 }
 
 /// VTI-VTA-021, VTI-KEY-064, `rooms/owner/retire/0.1` items 3 – 9: the final list withdraws
-/// the room and is in force at the host, the log ends in a deactivation (pre-rotation ended
-/// first), the group state is forgotten, and the room's keys are gone for good.
+/// the room and is in force at the host, the log ends in a deactivation, the group state is
+/// forgotten, and the room's keys are gone for good.
 #[tokio::test]
 async fn rooms_owner_retire_0_1_vti_vta_021_retires_the_room_end_to_end() {
-    let r = retiring(1, true).await;
+    let r = retiring(0, true).await;
     // Group state the retirement must forget.
     let created = body(
         handle_create(
@@ -205,8 +205,8 @@ async fn rooms_owner_retire_0_1_vti_vta_021_retires_the_room_end_to_end() {
     let entry: Value =
         serde_json::from_str(p["deactivation"]["logEntry"].as_str().unwrap()).unwrap();
     assert_eq!(entry, head);
-    // Pre-rotation was on: the teardown entry, then the deactivation.
-    assert!(head["versionId"].as_str().unwrap().starts_with("3-"), "{head}");
+    // One entry: the deactivation after the genesis entry.
+    assert!(head["versionId"].as_str().unwrap().starts_with("2-"), "{head}");
     // The identifier's record and log stay: withdrawing them is an administrator's act.
     assert!(
         crate::webvh_store::get_did(&r.state.webvh_ks, &r.room)
@@ -471,4 +471,354 @@ async fn rooms_owner_retire_0_1_vti_key_064_refuses_a_room_it_cannot_deactivate(
     );
     assert!(held_list(&o).await.is_none());
     assert!(o.host.state.lock().unwrap().lists.is_empty());
+}
+
+/// Item 2, VTI-KEY-064: a serverless room whose log uses pre-rotation would take two entries
+/// to deactivate, and the answer carries one `logEntry` — the party serving the log could not
+/// append a valid chain from it. `notDeactivatable`, before anything is signed or recorded.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_key_064_refuses_a_serverless_room_under_pre_rotation() {
+    let r = retiring(1, true).await;
+    let out = retire(&r).await;
+    assert_eq!(
+        out["payload"]["code"], "rooms/owner/retire:notDeactivatable",
+        "{out}"
+    );
+    assert!(
+        out["payload"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pre-rotation"),
+        "{out}"
+    );
+    assert!(record(&r).await.is_none());
+    assert_ne!(log_head(&r).await["parameters"]["deactivated"], true);
+    assert!(r.host.state.lock().unwrap().lists.is_empty());
+    // Nothing marked: the room's key still signs.
+    assert!(
+        crate::operations::key_custody::key_out_of_force(&r.state.keys_ks, &r.room_key)
+            .await
+            .is_none()
+    );
+}
+
+/// A credential as the room, signed through the gated oracle — what every `rooms/owner/*`
+/// issuing task does once past its gate.
+async fn sign_as_the_room(r: &Retiring) -> Result<(String, String), vti_common::error::AppError> {
+    let auth = crate::test_support::super_admin_claims();
+    let mut vic = DTGCredential::new_vic(
+        r.room.clone(),
+        dtg_credentials::IssuerScope::Public,
+        r.member.clone(),
+        std::time::SystemTime::now(),
+        None,
+    );
+    crate::operations::room_issuance::sign_as_room(
+        crate::operations::room_issuance::SigningContext::of(&r.state, &auth),
+        &r.room_key,
+        &r.room,
+        &mut vic,
+    )
+    .await
+}
+
+async fn begin_retirement(r: &Retiring) -> room_retirement::RetirementPass {
+    let key = crate::operations::keys::require_key_nameable(
+        &r.state.keys_ks,
+        &r.state.acl_ks,
+        &crate::test_support::super_admin_claims(),
+        &r.room_key,
+    )
+    .await
+    .unwrap();
+    room_retirement::begin(
+        &r.state.room_groups_ks,
+        &r.state.keys_ks,
+        &r.state.webvh_ks,
+        &room_retirement::Retirement {
+            room_id: r.room.clone(),
+            retired_at: vta_sdk::tt_time::now_rfc3339_secs(),
+            signing_key_id: r.room_key.clone(),
+            signing_key_record: key.key_id.clone(),
+            key_context: key.context_id.clone(),
+            persona: r.member.clone(),
+            list: None,
+            deactivation: None,
+            keys_retired: false,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// VTI-VTA-021, VTI-KEY-125: from the retirement's first write the room's keys are refused
+/// at every door — a signature as the room, the generic oracle, an export, any key under the
+/// room's DID (one made after the marks included) — and only the retirement's own pass
+/// signs with them.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_the_room_keys_refuse_every_door_while_retiring() {
+    let r = retiring(0, true).await;
+    assert!(sign_as_the_room(&r).await.is_ok());
+    let pass = begin_retirement(&r).await;
+    let auth = crate::test_support::super_admin_claims();
+
+    // A credential as the room: refused.
+    let refused = sign_as_the_room(&r).await;
+    assert!(refused.is_err(), "the room signed a credential while retiring");
+    // The generic oracle.
+    let oracle = crate::operations::keys::sign_payload(
+        &r.state.keys_ks,
+        &r.state.imported_ks,
+        &r.state.internal_ks,
+        &r.state.contexts_ks,
+        &r.state.acl_ks,
+        &r.state.key_engine,
+        &r.state.audit_sink,
+        &auth,
+        &r.room_key,
+        b"anything",
+        &vta_sdk::protocols::key_management::sign::SignAlgorithm::EdDSA,
+        vta_sdk::protocols::key_management::sign::SigningDomain::Opaque,
+        "test",
+    )
+    .await;
+    let e = oracle.expect_err("keys/sign signed with a retiring room key");
+    assert!(e.to_string().contains("being retired"), "{e}");
+    // An export.
+    let export = crate::operations::keys::get_key_secret(
+        &r.state.keys_ks,
+        &r.state.imported_ks,
+        &r.state.contexts_ks,
+        &r.state.acl_ks,
+        &r.state.key_engine,
+        &r.state.audit_sink,
+        &auth,
+        &r.room_key,
+        crate::operations::keys::ExportChannel::Local("test"),
+    )
+    .await;
+    let e = export.expect_err("a retiring room key was exported");
+    assert!(e.to_string().contains("being retired"), "{e}");
+    // Every key under the room's DID, whatever its name — and the derivation every door
+    // passes refuses it.
+    for id in [format!("{}#key-0", r.room), format!("{}#later-key", r.room)] {
+        assert!(
+            crate::operations::key_custody::key_out_of_force(&r.state.keys_ks, &id)
+                .await
+                .is_some(),
+            "{id} is not refused"
+        );
+    }
+    let record: crate::keys::KeyRecord = r
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&r.room_key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        crate::operations::key_custody::derive_record_key(
+            &r.state.contexts_ks,
+            &r.state.keys_ks,
+            &r.state.key_engine,
+            &r.state.audit_sink,
+            &auth.did,
+            &record,
+            "test",
+        )
+        .await
+        .is_err()
+    );
+
+    // The retirement's own pass signs; outside it, nothing does.
+    assert!(pass.run(sign_as_the_room(&r)).await.is_ok());
+    assert!(sign_as_the_room(&r).await.is_err());
+}
+
+/// MUST-FIX race (VTI-VTA-021, `rooms/owner/retire/0.1` item 3): an owner task that passed
+/// the room's gate before the retirement began cannot sign as the room after it — the
+/// chokepoint refuses the marked key, so no credential postdates the final list.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_an_owner_task_past_the_gate_signs_nothing_after() {
+    let r = retiring(0, true).await;
+    let doc = request(
+        vta_sdk::trust_tasks::TASK_ROOMS_OWNER_INVITE_0_1,
+        serde_json::json!({ "roomId": r.room, "signingKeyId": r.room_key, "subject": r.member }),
+    );
+    // The gate, as the task runs it before signing: passed.
+    assert!(
+        crate::trust_tasks::room_owner::refuse_retired_room(&r.state, &doc, &r.room)
+            .await
+            .is_ok()
+    );
+    // The retirement begins between the gate and the signature.
+    let _pass = begin_retirement(&r).await;
+    assert!(
+        sign_as_the_room(&r).await.is_err(),
+        "an owner task signed as the room after its retirement began"
+    );
+    // And a task arriving now is refused at the gate.
+    assert!(
+        crate::trust_tasks::room_owner::refuse_retired_room(&r.state, &doc, &r.room)
+            .await
+            .is_err()
+    );
+}
+
+/// Item 8 (#3406 review, S4): every key record under the room's DID is destroyed, whatever
+/// its name or number — not only `#key-N` / `#pre-rotation-N` / `#mlkem1024-N` below a cap.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_key_125_destroys_every_key_under_the_room_did() {
+    let r = retiring(0, true).await;
+    let mut record: crate::keys::KeyRecord = r
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&r.room_key))
+        .await
+        .unwrap()
+        .unwrap();
+    let extra = [format!("{}#key-2000", r.room), format!("{}#odd-name", r.room)];
+    for id in &extra {
+        record.key_id = id.clone();
+        r.state
+            .keys_ks
+            .insert(crate::keys::store_key(id), &record)
+            .await
+            .unwrap();
+    }
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    for id in &extra {
+        assert!(
+            r.state
+                .keys_ks
+                .get_raw(crate::keys::store_key(id))
+                .await
+                .unwrap()
+                .is_none(),
+            "{id} survived the retirement"
+        );
+    }
+    let left: Vec<String> = r
+        .state
+        .keys_ks
+        .prefix_iter_raw("key:")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(k, _)| String::from_utf8(k).ok())
+        .filter(|k| k.starts_with(&format!("key:{}#", r.room)))
+        .collect();
+    assert!(left.is_empty(), "keys of the room survived: {left:?}");
+}
+
+/// A held collection session that records whether it was closed.
+struct ClosedFlag {
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::operations::collection::CollectingSession for ClosedFlag {
+    fn close(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {})
+    }
+    fn fingerprint(&self) -> &str {
+        "test"
+    }
+}
+
+/// Item 7: the VTA stops acting for the room — the collection session it held for the room's
+/// identifier is closed and the identifier is no candidate for another, every watch on the
+/// room is forgotten, and every member's read marker goes with the group state.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_stops_collection_watches_and_read_markers() {
+    let r = retiring(0, true).await;
+    let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    r.state
+        .collection
+        .insert(
+            &r.room,
+            std::sync::Arc::new(ClosedFlag {
+                closed: closed.clone(),
+            }),
+        )
+        .unwrap();
+    // Group state, and a read marker in it.
+    let created = body(
+        handle_create(
+            &r.state,
+            &crate::test_support::super_admin_claims(),
+            request(
+                vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_CREATE_0_1,
+                serde_json::json!({
+                    "roomId": r.room, "signingKeyId": r.room_key, "member": r.member,
+                }),
+            ),
+        )
+        .await,
+    );
+    assert!(created["type"].as_str().unwrap().ends_with("#response"), "{created}");
+    let members = crate::operations::room_groups::holders(&r.state.room_groups_ks, &r.room)
+        .await
+        .unwrap();
+    let member = members.first().expect("the group is held").clone();
+    crate::operations::room_groups::set_read_marker(
+        &r.state.room_groups_ks,
+        &member,
+        &crate::operations::room_groups::ReadMarker::new(3, None).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        crate::operations::room_groups::read_marker(&r.state.room_groups_ks, &member)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // A watch armed on the room, and one on another room.
+    let watch = crate::operations::room_key_watch::RoomKeyWatches::new_record(
+        "did:key:zClient",
+        &r.member,
+        &r.room,
+        &r.host.did,
+        "did:example:mediator",
+        affinidi_time::unix_seconds(crate::clock::now()) + 3600,
+    )
+    .unwrap();
+    r.state.room_key_watches.put(&watch).await.unwrap();
+    let other = crate::operations::room_key_watch::RoomKeyWatches::new_record(
+        "did:key:zClient",
+        &r.member,
+        "did:example:another-room",
+        &r.host.did,
+        "did:example:mediator",
+        affinidi_time::unix_seconds(crate::clock::now()) + 3600,
+    )
+    .unwrap();
+    r.state.room_key_watches.put(&other).await.unwrap();
+
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+
+    assert!(!r.state.collection.is_collecting(&r.room));
+    assert!(closed.load(std::sync::atomic::Ordering::SeqCst), "the session was not closed");
+    assert!(
+        !crate::operations::collection::candidates(&r.state, None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.log_did == r.room),
+        "the retired room is still a candidate for collection"
+    );
+    let watches = r.state.room_key_watches.all().await.unwrap();
+    assert!(!watches.iter().any(|w| w.room_id == r.room), "a watch on the room survived");
+    assert!(watches.iter().any(|w| w.room_id == "did:example:another-room"));
+    assert!(
+        crate::operations::room_groups::read_marker(&r.state.room_groups_ks, &member)
+            .await
+            .unwrap()
+            .is_none(),
+        "the read marker survived"
+    );
 }

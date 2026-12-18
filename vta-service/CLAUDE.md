@@ -1157,9 +1157,21 @@ When adding a flow, add it here and a line to the root index.
   context-admin authority over the room's DID (VTI-VTA-021), and nothing in
   `did_webvh::deactivation` checks who asks, so no other caller may reach it without
   deciding that itself. Order is the spec's: `noSigningKey`, `noAuthority`,
-  `notDeactivatable` before anything is signed; the retirement record
-  (`operations::room_retirement`, `room_groups` ▸ `room-retired/<roomId>`, backed up,
-  never removed) written **before** signing; then the final list signed under
+  `notDeactivatable` before anything is signed (a serverless log under pre-rotation is
+  `notDeactivatable`: its deactivation is two entries and `logEntry` carries one); the
+  room's keys marked **retiring** as the first write (`room_retirement::begin`: one
+  `keys` batch of `room_retiring:{did,key,ns,scid}:` marks — the room DID, so every
+  `<room DID>#…` record whatever its name, the signing record, the DID's owner
+  namespace, the log's SCID — never removed), then the retirement record
+  (`room_groups` ▸ `room-retired/<roomId>`, backed up, never removed), all **before**
+  signing. A marked key is out of force at every door: `key_custody::key_out_of_force`
+  (signing of every kind, export, key agreement, derivation; `sign_payload_bytes`
+  reads it again after the signature is made and drops one a mark overtook) and
+  `did_webvh::update::keys::derive_secret_for_handle` for the log. Only a
+  `RetirementPass` — private field, made only by `room_retirement::{begin,resume}` —
+  admits the room's keys, only for the future its `run` scopes (a task-local, never a
+  spawned task): the final list and the deactivation. Never add a constructor, never
+  run anything else under it, never clear the marks; then the final list signed under
   `room_revocation::signing_lock` and kept in the record before delivery; each delivery
   retained before it is attempted; the deactivating entry signed and kept before it is
   published; keys retired last. From the record's existence every other `rooms/owner/*`
@@ -1170,13 +1182,15 @@ When adding a flow, add it here and a line to the root index.
   against the record's key name and trust context, and redelivers the kept list; a
   part-finished retirement resumes from the record and never signs a second final list
   or entry (`RetrySafe`). `room_list_delivery` is the one retry owner for both the
-  list's deliveries and a hosted deactivation's publish (`republish_due`). Keys: the
-  signing key's record and the DID's `#key-N` / `#pre-rotation-N` / `#mlkem1024-N`
-  records through `key_custody::delete_key_record`, every log handle's derivation path
+  list's deliveries and a hosted deactivation's publish (`republish_due`). A final
+  list that fails to sign after the record is `taskFailed` saying the retirement is
+  recorded, never `noSigningKey`; every `noSigningKey` is one message, never saying
+  a retirement exists. Keys: the signing key's record and every record under the
+  room DID or in its owner namespace (`room_retirement::room_key_records`, the whole
+  of `key:` read, no name pattern or cap) through `key_custody::delete_key_record`, every log handle's derivation path
   tombstoned (`key_custody::retire_derivation_path`) and superseded — the webvh record
   and log are kept (withdrawing them is an administrator's act). `reason` is never
-  stored, logged or audited. Not gated: a generic `keys/sign` naming the room key in the
-  window between the record and the key's destruction.
+  stored, logged or audited.
 - **Code**: `vta-service/src/trust_tasks/room_owner_retire.rs` (+ `room_owner_retire_tests.rs`),
   `vta-service/src/operations/room_retirement.rs`,
   `vta-service/src/operations/did_webvh/update/deactivate.rs`,

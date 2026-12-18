@@ -378,6 +378,21 @@ pub(in crate::operations::did_webvh) async fn derive_secret_for_handle(
     base_path: &str,
     handle: &WebvhKeyHandle,
 ) -> Result<Secret, UpdateDidWebvhError> {
+    // A room being retired signs its log only for its own deactivation, under
+    // the retirement's pass (`room_retirement`, VTI-VTA-021): no other update
+    // of the identifier is signed from its first write on.
+    if let Some(reason) =
+        crate::operations::room_retirement::log_key_refusal(keys_ks, &handle.scid).await
+    {
+        tracing::error!(
+            audit = true,
+            security_alert = true,
+            scid = %handle.scid,
+            reason = %reason,
+            "a key out of force was refused a use",
+        );
+        return Err(UpdateDidWebvhError::Forbidden(reason));
+    }
     // Through key custody: the handle's path must lie under the DID's context
     // base, as every key minted for it was (VTI-KEY-030).
     let mut secret = crate::keys::custody::derive_secret_in_base(

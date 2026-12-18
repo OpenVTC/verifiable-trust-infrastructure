@@ -17,6 +17,26 @@
 //! The record lives in `room_groups` beside the room's list, which is backed up and encrypted
 //! like the group secrets; nothing here removes it (`room_groups::forget` takes only member
 //! rows).
+//!
+//! # The room's keys are retiring from the first write
+//!
+//! The record cannot share a write with the keys (it lives in another keyspace), so the
+//! retirement's **first** write is in `keys`: one batch of *retiring marks*
+//! ([`MARK_PREFIX`]) naming the room's DID (every `<room DID>#…` record, whatever its name,
+//! including one made later), the signing key's record, the room DID's owner namespace, and
+//! its `did:webvh` log's SCID. From that batch on, [`is_retiring`] answers yes, and every
+//! door that loads a key refuses a marked one: `key_custody::key_out_of_force` (signing of
+//! every kind, export, key agreement, derivation, and the re-check after a signature is
+//! made, so a signature in flight across the batch is dropped) and the log's own key
+//! derivation (`did_webvh::update::keys::derive_secret_for_handle`). Refusals are audited and
+//! logged with `security_alert`, as every key-out-of-force refusal is.
+//!
+//! The only uses let through are the retirement's own — the final list's signature and the
+//! deactivating entry — and only while a [`RetirementPass`] runs them. A pass is made here
+//! alone ([`begin`], [`resume`]: its field is private and it has no other constructor), only
+//! once the marks are written and the record kept, and it admits only its own room, only in
+//! the task it scopes. The marks are never removed: once the keys are destroyed (item 8)
+//! they go on refusing anything that would name the room's keys again.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
@@ -25,7 +45,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use vti_common::error::AppError;
-use vti_common::store::KeyspaceHandle;
+use vti_common::store::{Batch, KeyspaceHandle};
 
 /// Prefix of a room's retirement record in `room_groups`: `room-retired/<roomId>`.
 const PREFIX: &str = "room-retired/";
@@ -87,10 +107,188 @@ pub async fn get(groups: &KeyspaceHandle, room_id: &str) -> Result<Option<Retire
 }
 
 /// Whether `room_id` is being retired or is retired here: every other act for it is refused
-/// (`rooms/owner/retire/0.1` item 3). A row that does not read counts as retiring — the
-/// refusal fails closed.
-pub async fn is_retiring(groups: &KeyspaceHandle, room_id: &str) -> Result<bool, AppError> {
-    Ok(groups.get_raw(key(room_id)).await?.is_some())
+/// (`rooms/owner/retire/0.1` item 3). True from the retiring marks' batch — the retirement's
+/// first write — as well as from the record. A row that does not read counts as retiring —
+/// the refusal fails closed.
+pub async fn is_retiring(
+    groups: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    room_id: &str,
+) -> Result<bool, AppError> {
+    Ok(groups.get_raw(key(room_id)).await?.is_some()
+        || keys_ks.get_raw(did_mark(room_id)).await?.is_some())
+}
+
+/// Prefix of a retiring mark in `keys` (see the module docs), one of
+/// `room_retiring:did:<room DID>`, `room_retiring:key:<key id>`,
+/// `room_retiring:ns:<owner handle>` and `room_retiring:scid:<SCID>`, each → `{"roomId"}`.
+pub const MARK_PREFIX: &str = "room_retiring:";
+
+fn did_mark(did: &str) -> String {
+    format!("{MARK_PREFIX}did:{did}")
+}
+
+fn key_mark(key_id: &str) -> String {
+    format!("{MARK_PREFIX}key:{key_id}")
+}
+
+fn ns_mark(handle: &str) -> String {
+    format!("{MARK_PREFIX}ns:{handle}")
+}
+
+fn scid_mark(scid: &str) -> String {
+    format!("{MARK_PREFIX}scid:{scid}")
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Mark {
+    room_id: String,
+}
+
+tokio::task_local! {
+    /// The room whose retirement the running task is doing, set only by
+    /// [`RetirementPass::run`].
+    static RETIRING_AS: String;
+}
+
+/// The capability to use a retiring room's keys for the retirement itself: the final list's
+/// signature and the deactivating entry (`rooms/owner/retire/0.1` items 4 and 6). Made only
+/// by [`begin`] and [`resume`], once the room's keys are marked retiring and its record kept;
+/// the field is private and there is no other constructor. It admits its own room only, and
+/// only for the future [`run`](Self::run) is given: never a spawned task, never another room.
+pub struct RetirementPass {
+    room_id: String,
+}
+
+impl RetirementPass {
+    /// Run `f` with the room's retiring keys admitted to the retirement's own uses.
+    pub async fn run<F: std::future::Future>(&self, f: F) -> F::Output {
+        RETIRING_AS.scope(self.room_id.clone(), f).await
+    }
+}
+
+/// Whether the running task holds the [`RetirementPass`] of `room_id`.
+fn admitted(room_id: &str) -> bool {
+    RETIRING_AS.try_with(|r| r == room_id).unwrap_or(false)
+}
+
+/// Why the mark at `mark_key` refuses a use, if one is there and the running task does not
+/// hold its room's pass. A mark that does not read refuses.
+async fn refusal_of(keys_ks: &KeyspaceHandle, mark_key: String, what: &str) -> Option<String> {
+    let raw = match keys_ks.get_raw(mark_key).await {
+        Ok(None) => return None,
+        Ok(Some(raw)) => raw,
+        Err(_) => {
+            return Some(format!(
+                "whether {what} belongs to a room being retired cannot be read; it is used for \
+                 nothing while that stands"
+            ));
+        }
+    };
+    match serde_json::from_slice::<Mark>(&raw) {
+        Ok(m) if admitted(&m.room_id) => None,
+        Ok(m) => Some(format!(
+            "{what} belongs to room `{}`, which is being retired; it is used for nothing \
+             (VTI-VTA-021, VTI-KEY-125)",
+            m.room_id
+        )),
+        Err(_) => Some(format!(
+            "{what} carries a retiring mark that cannot be read; it is used for nothing"
+        )),
+    }
+}
+
+/// Why key `key_id` is refused every use because the room it belongs to is being retired, if
+/// it is: a record under a marked DID, a marked record, or one in a marked owner namespace.
+/// Read by `key_custody::key_out_of_force`, which every door that loads a key passes.
+pub(crate) async fn key_refusal(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
+    let what = format!("key `{key_id}`");
+    if let Some(r) = refusal_of(keys_ks, key_mark(key_id), &what).await {
+        return Some(r);
+    }
+    if vta_keys::owner::is_did_url(key_id) {
+        let did = key_id.split('#').next().unwrap_or_default();
+        return refusal_of(keys_ks, did_mark(did), &what).await;
+    }
+    let handle = key_id.split_once('/').map(|(h, _)| h)?;
+    refusal_of(keys_ks, ns_mark(handle), &what).await
+}
+
+/// Why a key of the `did:webvh` log with `scid` is refused, if the identifier is a room being
+/// retired: only the retirement's own deactivation, under its pass, signs that log again.
+pub(crate) async fn log_key_refusal(keys_ks: &KeyspaceHandle, scid: &str) -> Option<String> {
+    refusal_of(
+        keys_ks,
+        scid_mark(scid),
+        &format!("the update key of the log `{scid}`"),
+    )
+    .await
+}
+
+/// Write the room's retiring marks in one batch (see the module docs). Idempotent.
+async fn mark_retiring(
+    keys_ks: &KeyspaceHandle,
+    #[cfg_attr(not(feature = "webvh"), allow(unused_variables))] webvh_ks: &KeyspaceHandle,
+    room_id: &str,
+    signing_key_record: &str,
+) -> Result<(), AppError> {
+    let mark = Mark {
+        room_id: room_id.to_string(),
+    };
+    let mut batch = Batch::new();
+    batch.insert(did_mark(room_id), &mark)?;
+    batch.insert(key_mark(signing_key_record), &mark)?;
+    if let Some(handle) = vta_keys::owner::handle_of(keys_ks, room_id, None).await?
+        && handle != vta_keys::owner::VTA_HANDLE
+    {
+        batch.insert(ns_mark(&handle), &mark)?;
+    }
+    #[cfg(feature = "webvh")]
+    if let Some(record) = crate::webvh_store::get_did(webvh_ks, room_id).await? {
+        batch.insert(scid_mark(&record.scid), &mark)?;
+    }
+    keys_ks.apply_batch(batch).await?;
+    keys_ks.persist().await
+}
+
+/// Begin `record`'s retirement (item 3): the room's keys marked retiring — the first write —
+/// then the record kept. Returns the pass the retirement's own signatures run under.
+pub async fn begin(
+    groups: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    webvh_ks: &KeyspaceHandle,
+    record: &Retirement,
+) -> Result<RetirementPass, AppError> {
+    mark_retiring(
+        keys_ks,
+        webvh_ks,
+        &record.room_id,
+        &record.signing_key_record,
+    )
+    .await?;
+    keep(groups, record).await?;
+    Ok(RetirementPass {
+        room_id: record.room_id.clone(),
+    })
+}
+
+/// Resume the retirement `record` holds: its marks written again (idempotent), and its pass.
+pub async fn resume(
+    keys_ks: &KeyspaceHandle,
+    webvh_ks: &KeyspaceHandle,
+    record: &Retirement,
+) -> Result<RetirementPass, AppError> {
+    mark_retiring(
+        keys_ks,
+        webvh_ks,
+        &record.room_id,
+        &record.signing_key_record,
+    )
+    .await?;
+    Ok(RetirementPass {
+        room_id: record.room_id.clone(),
+    })
 }
 
 /// Keep `record` durably, replacing the one held.
@@ -151,14 +349,16 @@ pub async fn lock(room_id: &str) -> OwnedMutexGuard<()> {
 }
 
 /// Retire every key this VTA holds for the room (`rooms/owner/retire/0.1` item 8): the
-/// signing key named, and — for a `did:webvh` it holds — the identifier's every
-/// verification-method, pre-rotation and ML-KEM key record (each leaving the tombstone
+/// signing key named, every key record under the room's DID (`<room DID>#…`, whatever its
+/// name or number — verification-method, pre-rotation, ML-KEM or any other) and every key in
+/// the room DID's owner namespace, each leaving the tombstone
 /// [`key_custody::delete_key_record`](crate::operations::key_custody::delete_key_record)
-/// writes) and the derivation path of every key that ever authorized its log. Called only
-/// after the final list and the deactivation are kept, so nothing needs a key again; a key
-/// a seed derives is destroyed by refusing ever to derive it again (VTI-KEY-125). The
-/// identifier's record and log stay: withdrawing them is an administrator's act
-/// (VTI-VTA-021). Idempotent.
+/// writes; and — for a `did:webvh` it holds — the derivation path of every key that ever
+/// authorized its log. Found by reading every key record, never by name pattern or count.
+/// Called only after the final list and the deactivation are kept, so nothing needs a key
+/// again; a key a seed derives is destroyed by refusing ever to derive it again
+/// (VTI-KEY-125). The identifier's record and log stay: withdrawing them is an
+/// administrator's act (VTI-VTA-021). Idempotent.
 pub async fn retire_keys(
     keys_ks: &KeyspaceHandle,
     #[cfg_attr(not(feature = "webvh"), allow(unused_variables))] webvh_ks: &KeyspaceHandle,
@@ -166,32 +366,11 @@ pub async fn retire_keys(
     signing_key_record: &str,
 ) -> Result<(), AppError> {
     use crate::operations::key_custody::delete_key_record;
-    delete_key_record(keys_ks, signing_key_record).await?;
+    for key_id in room_key_records(keys_ks, room_id, signing_key_record).await? {
+        delete_key_record(keys_ks, &key_id).await?;
+    }
     #[cfg(feature = "webvh")]
     if let Some(record) = crate::webvh_store::get_did(webvh_ks, room_id).await? {
-        for i in 0..record.next_fragment_id.clamp(2, 1024) {
-            delete_key_record(keys_ks, &format!("{room_id}#key-{i}")).await?;
-        }
-        for i in 0..std::cmp::max(record.pre_rotation_count, 32) {
-            let id = format!("{room_id}#pre-rotation-{i}");
-            if keys_ks
-                .get_raw(crate::keys::store_key(&id))
-                .await?
-                .is_some()
-            {
-                delete_key_record(keys_ks, &id).await?;
-            }
-        }
-        for i in 0..32 {
-            let id = format!("{room_id}#mlkem1024-{i}");
-            if keys_ks
-                .get_raw(crate::keys::store_key(&id))
-                .await?
-                .is_some()
-            {
-                delete_key_record(keys_ks, &id).await?;
-            }
-        }
         use crate::operations::did_webvh::webvh_keys;
         for handle in webvh_keys::all_handles(keys_ks, &record.scid).await? {
             crate::operations::key_custody::retire_derivation_path(
@@ -199,12 +378,60 @@ pub async fn retire_keys(
                 &handle.derivation_path,
                 &format!("{room_id} ({})", handle.label),
                 &handle.public_key,
+                key_type_of(&handle.public_key).as_ref(),
             )
             .await?;
         }
         webvh_keys::supersede_all(keys_ks, &record.scid).await?;
     }
     Ok(())
+}
+
+/// The key type a multibase public key's multicodec names, where it is one this VTA mints.
+#[cfg(feature = "webvh")]
+fn key_type_of(public_key: &str) -> Option<vta_sdk::keys::KeyType> {
+    use vta_sdk::keys::KeyType;
+    let m = crate::operations::dids::role_keys::material(public_key)?;
+    match m.get(..2)? {
+        [0xed, 0x01] => Some(KeyType::Ed25519),
+        [0xec, 0x01] => Some(KeyType::X25519),
+        [0x80, 0x24] => Some(KeyType::P256),
+        _ => None,
+    }
+}
+
+/// The storage id of every key record the room owns: the signing key's record, every record
+/// under `<room DID>#`, and every record in the room DID's owner namespace. Read from the
+/// whole of `key:`, with no cap and no assumption about names. A record that does not read is
+/// taken by its storage id alone.
+pub(crate) async fn room_key_records(
+    keys_ks: &KeyspaceHandle,
+    room_id: &str,
+    signing_key_record: &str,
+) -> Result<Vec<String>, AppError> {
+    let did_prefix = format!("{room_id}#");
+    let namespace = vta_keys::owner::handle_of(keys_ks, room_id, None)
+        .await?
+        .filter(|h| h != vta_keys::owner::VTA_HANDLE);
+    let mut out = vec![signing_key_record.to_string()];
+    for (raw_key, value) in keys_ks.prefix_iter_raw("key:").await? {
+        let Some(id) = std::str::from_utf8(&raw_key)
+            .ok()
+            .and_then(|k| k.strip_prefix("key:"))
+        else {
+            continue;
+        };
+        let in_namespace = namespace.as_deref().is_some_and(|ns| {
+            id.strip_prefix(ns)
+                .is_some_and(|rest| rest.starts_with('/'))
+                || serde_json::from_slice::<crate::keys::KeyRecord>(&value)
+                    .is_ok_and(|r| r.owner_handle.as_deref() == Some(ns))
+        });
+        if (id.starts_with(&did_prefix) || in_namespace) && !out.iter().any(|o| o == id) {
+            out.push(id.to_string());
+        }
+    }
+    Ok(out)
 }
 
 /// End everything this VTA does for `room_id` on its principal's behalf

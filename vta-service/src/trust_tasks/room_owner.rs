@@ -87,8 +87,12 @@ pub(super) async fn refuse_retired_room(
     doc: &TrustTask<Value>,
     room_id: &str,
 ) -> Result<(), TrustTaskOutcome> {
-    let retiring =
-        crate::operations::room_retirement::is_retiring(&state.room_groups_ks, room_id).await;
+    let retiring = crate::operations::room_retirement::is_retiring(
+        &state.room_groups_ks,
+        &state.keys_ks,
+        room_id,
+    )
+    .await;
     if matches!(retiring, Ok(false)) {
         return Ok(());
     }

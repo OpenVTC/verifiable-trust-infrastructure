@@ -93,6 +93,19 @@ async fn signing_handle(
         .as_ref()
         .map(|a| a.iter().map(|m| m.as_ref().to_string()).collect())
         .unwrap_or_default();
+    // A serverless log under pre-rotation takes two entries to deactivate — the teardown of
+    // pre-rotation, then the deactivation (`didwebvh-rs` appends both) — and
+    // `rooms/owner/retire/0.1` returns one `logEntry`, the final line, for the party serving
+    // the log to append. Given only that line it would serve a broken chain, so such a log
+    // is refused before anything is signed rather than answered with half of what it needs.
+    if !next_hashes.is_empty() && record.server_id == super::super::SERVERLESS_SERVER_ID {
+        return Err(NotDeactivatable(format!(
+            "{} is serverless and uses pre-rotation: deactivating it appends two log entries \
+             (the end of pre-rotation, then the deactivation), and the answer carries only \
+             the final one, so the party serving the log could not append a valid chain",
+            record.did
+        )));
+    }
     let handle = if next_hashes.is_empty() {
         let update_keys: Vec<Multibase> = (*params.active_update_keys).clone();
         load_active_update_key(
