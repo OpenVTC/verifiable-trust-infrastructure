@@ -194,12 +194,13 @@ pub async fn maybe_generate_vta_did(
     //   `VTA_DID_STORE_KEY`), so mint again below, as before; the new DID
     //   replaces the context's.
     let contexts_ks = apply_enc(store.keyspace(vta_keyspaces::CONTEXTS)?);
+    let mut interrupted = None;
     if let Some(existing) = contexts::get_context(&contexts_ks, "vta")
         .await?
         .and_then(|ctx| ctx.did)
     {
         let webvh_ks = apply_enc(store.keyspace(vta_keyspaces::WEBVH)?);
-        if vta_webvh::webvh_store::own_raised(&webvh_ks, &existing).await? {
+        if interrupted_level_two(&webvh_ks, &existing).await? {
             return Err(refuse_interrupted_level_two_boot(&existing));
         }
         warn!(
@@ -208,6 +209,7 @@ pub async fn maybe_generate_vta_did(
              level-1 first boot stopped before recording it, before anything was \
              published. Minting the level-1 identity again"
         );
+        interrupted = Some(existing);
     }
 
     // First boot: generate the DID
@@ -372,6 +374,13 @@ pub async fn maybe_generate_vta_did(
         .insert_raw(DID_LOG_STORE_KEY, log_content.as_bytes().to_vec());
     keys_ks.apply_batch(identity).await?;
 
+    // The interrupted attempt's key records, saved before its context write,
+    // are never used again: retired once the new identity is recorded, so a
+    // boot dying before this leaves the next one to re-mint and retire.
+    if let Some(old) = interrupted.filter(|old| *old != final_did) {
+        retire_interrupted_keys(&keys_ks, &old).await?;
+    }
+
     // Also store in bootstrap keyspace (no encryption) so the parent proxy
     // can read it and write did.jsonl to disk for the operator.
     let bootstrap_ks = store.keyspace(vta_keyspaces::BOOTSTRAP)?;
@@ -392,6 +401,61 @@ pub async fn maybe_generate_vta_did(
 
     config.vta_did = Some(final_did);
     Ok(())
+}
+
+/// Whether the `vta` context's DID `existing`, which the store does not
+/// record, is an interrupted level-2 first boot's: the own-raise marker is
+/// on its log DID. A `did:scid` presentation (VTI-KEY-166) is mapped to the
+/// log DID first, as `tee_webvh::adopt` does (#3385 review, L1); one that
+/// maps to nothing is not this path's either (a level-1 mint records a
+/// did:webvh), so it is refused as level 2's rather than minted over.
+async fn interrupted_level_two(
+    webvh_ks: &KeyspaceHandle,
+    existing: &str,
+) -> Result<bool, AppError> {
+    match vta_webvh::webvh_store::log_did_for(webvh_ks, existing).await? {
+        Some(log_did) => vta_webvh::webvh_store::own_raised(webvh_ks, &log_did).await,
+        None => Ok(true),
+    }
+}
+
+/// Retire every key record an interrupted level-1 mint saved for `old_did`
+/// (`#key-0`, `#key-1`, `#sealed-transfer-0`, `#pre-rotation-*`): that
+/// identity was never recorded or published, so nothing may use its keys
+/// (a retired key is never usable). Its paths are never re-allocated, so the
+/// new identity's keys differ.
+pub(crate) async fn retire_interrupted_keys(
+    keys_ks: &KeyspaceHandle,
+    old_did: &str,
+) -> Result<usize, AppError> {
+    // The whole family is scanned: a scan prefix may not end inside a key id
+    // (the store's key census).
+    let prefix = keys::store_key(&format!("{old_did}#"));
+    let mut retired = 0;
+    for (key, raw) in keys_ks.prefix_iter_raw(keys::store_key("")).await? {
+        if !key.starts_with(prefix.as_bytes()) {
+            continue;
+        }
+        let Ok(mut record) = serde_json::from_slice::<keys::KeyRecord>(&raw) else {
+            warn!(key = %String::from_utf8_lossy(&key), "an interrupted mint's key record cannot be read; left as it is");
+            continue;
+        };
+        if record.status == keys::KeyStatus::Revoked {
+            continue;
+        }
+        record.status = keys::KeyStatus::Revoked;
+        record.updated_at = affinidi_time::now();
+        let mut batch = Batch::new();
+        batch.require_unchanged(key.clone(), raw);
+        batch.insert(key, &record)?;
+        if keys_ks.apply_batch(batch).await?.is_applied() {
+            retired += 1;
+        }
+    }
+    if retired > 0 {
+        info!(did = %old_did, retired, "retired the key records of an interrupted level-1 first boot");
+    }
+    Ok(retired)
 }
 
 /// The refusal of a level-1 first boot whose `vta` context already names

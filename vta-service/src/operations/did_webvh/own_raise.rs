@@ -361,10 +361,7 @@ fn classify(served: Option<&str>, base_log: &str, full_log: &str) -> HostLog {
 /// Where the log of `did` (a did:webvh log DID) is served: the URL a
 /// resolver fetches.
 fn log_url(did: &str) -> Result<String, String> {
-    didwebvh_rs::url::WebVHURL::parse_did_url(did)
-        .and_then(|u| u.get_http_url(None))
-        .map(|u| u.to_string())
-        .map_err(|e| format!("{did} names no log URL: {e}"))
+    crate::webvh_host::did_log_url(did)
 }
 
 /// The log `did` serves publicly, read as a resolver reads it, unsigned.
