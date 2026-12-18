@@ -4,9 +4,11 @@
 //! their key and delivered out-of-band (the relayer≠holder / air-gap pattern;
 //! the transport itself is Phase 3). This module is the **issuance op**: it
 //! allocates a revocation-list slot (so the invite is revocable), issues the
-//! VIC through the DTG catalog ([`super::dtg::issue_invitation`]) signed by the
-//! community's local key, and persists the status-list state only after the VIC
-//! builds — so a build failure never permanently burns a slot.
+//! VIC through the DTG catalog ([`super::dtg::issue_invitation`]) through the
+//! community's issuer ([`super::Issuer::sign_invitation`]). The slot is
+//! reserved under the status-list lock and the VIC signed outside it
+//! ([`crate::status_list::reserve`], S3); a build failure releases the slot, so
+//! it is never permanently burned.
 
 use affinidi_status_list::StatusPurpose;
 use serde_json::Value;
@@ -41,54 +43,42 @@ pub async fn issue_invitation(
     validity: Duration,
     role: Option<&str>,
 ) -> Result<Value, AppError> {
-    // Hold the status-list write lock across allocate → build → store
-    // (P0.1). The raw guard (not `with_locked`) is needed because the VIC
-    // build sits between the allocate and the store so a build failure
-    // doesn't burn the slot (see below) — the guard keeps a concurrent
-    // writer from clobbering this allocation in that window.
-    let _sl_guard = status_list::lock().await;
-    let mut row = status_list::get_state(status_lists_ks, StatusPurpose::Revocation)
-        .await?
-        .ok_or_else(|| {
-            AppError::Internal(
-                "revocation status list not provisioned — set `public_url` + restart".into(),
-            )
-        })?;
+    // Reserve the slot under the status-list lock and let the lock go before
+    // signing (S3): the slot is persisted as assigned (which publishes
+    // nothing), so no concurrent writer can hand it out, and a revocation
+    // never waits on this credential's signature. A failed build or schema
+    // check gives the slot back, so it is not burned.
+    let (slot, list_id) = status_list::reserve(status_lists_ks, StatusPurpose::Revocation).await?;
+    let issued = async {
+        let status_ref = CredentialStatusRef::revocation(list_id, slot);
+        let id = format!("urn:uuid:{}", Uuid::new_v4());
 
-    let slot = status_list::allocate(&mut row).ok_or_else(|| {
-        AppError::Internal(format!(
-            "revocation status list exhausted (capacity = {})",
-            row.capacity
-        ))
-    })?;
+        // An optional role grant rides in `credentialSubject.scopes` as
+        // `role:<name>` — the join policy reads it to admit the invitee at that
+        // role (bounded by the host's no-admin-via-join privilege ceiling).
+        let scopes: Vec<String> = role.map(|r| vec![format!("role:{r}")]).unwrap_or_default();
 
-    let status_ref = CredentialStatusRef::revocation(row.list_credential_id.clone(), slot);
-    let id = format!("urn:uuid:{}", Uuid::new_v4());
+        let vic = dtg::issue_invitation(
+            issuer,
+            subject_did,
+            Some(&id),
+            Some(&status_ref),
+            validity,
+            &scopes,
+        )
+        .await?;
 
-    // An optional role grant rides in `credentialSubject.scopes` as
-    // `role:<name>` — the join policy reads it to admit the invitee at that
-    // role (bounded by the host's no-admin-via-join privilege ceiling).
-    let scopes: Vec<String> = role.map(|r| vec![format!("role:{r}")]).unwrap_or_default();
-
-    // Build first; persist the burned slot only on success.
-    let vic = dtg::issue_invitation(
-        issuer,
-        subject_did,
-        Some(&id),
-        Some(&status_ref),
-        validity,
-        &scopes,
-    )
-    .await?;
-
-    // Issue-time schema validation (task 2.3): if an InvitationCredential schema
-    // is registered in the schema store, the VIC must conform before the slot is
-    // committed — so a non-conforming invite never burns a revocation slot.
-    crate::schemas::validate_issued(schemas_ks, &vic).await?;
-
-    status_list::store_state(status_lists_ks, &row).await?;
-
-    Ok(vic)
+        // Issue-time schema validation (task 2.3): if an InvitationCredential
+        // schema is registered in the schema store, the VIC must conform — so a
+        // non-conforming invite never keeps a revocation slot.
+        crate::schemas::validate_issued(schemas_ks, &vic).await?;
+        Ok::<_, AppError>(vic)
+    }
+    .await;
+    if issued.is_err() {
+        status_list::release(status_lists_ks, StatusPurpose::Revocation, slot).await;
+    }
+    issued
 }
 
 #[cfg(test)]

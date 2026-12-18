@@ -208,11 +208,13 @@ static STATUS_LIST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 /// Acquire the status-list write lock. Hold the returned guard across the
 /// entire `get_state` → mutate → `store_state` sequence.
 ///
-/// Most callers want [`with_locked`]. Reach for the raw guard only when
-/// async work must sit between the allocate and the store while still
-/// excluding other writers — e.g. the admit path builds the VMC/VAC
-/// between allocating a slot and persisting it, so a build failure
-/// doesn't burn the slot.
+/// Most callers want [`with_locked`]. Reach for the raw guard only for
+/// local reads and writes that must not interleave with another writer.
+/// **Never hold it across a remote call** (S3): at key assurance level 2
+/// a credential's signature is a VTA round trip, and every other writer —
+/// revocations and suspensions included — would queue behind it. A slot a
+/// credential needs is [`reserve`]d, the credential signed outside the
+/// lock, and the slot [`release`]d if signing fails.
 ///
 /// Not re-entrant: never call [`with_locked`] (or `lock` again) while
 /// already holding the guard — it would deadlock.
@@ -245,6 +247,65 @@ where
     store_state(ks, &state).await?;
     super::maybe_emit_occupancy_warning(&state);
     Ok(out)
+}
+
+/// Allocate a slot in `purpose`'s list and persist the allocation, under the
+/// lock, then let it go: the credential naming the slot is signed afterwards,
+/// outside the lock, so a VTA round trip never holds up a revocation (S3).
+/// Returns the slot and the list's credential URL.
+///
+/// The `assigned` mask is not published ([`super::publish::list_digest`]), so
+/// a reservation signs nothing. **Remote first (R2.1):** if the process dies
+/// after this and before the credential is signed or [`release`]d, the slot
+/// stays assigned with its bit clear and no credential naming it — one wasted
+/// slot, never handed out again, never a slot two holders share.
+pub async fn reserve(
+    ks: &KeyspaceHandle,
+    purpose: StatusPurpose,
+) -> Result<(u32, String), AppError> {
+    let _guard = lock().await;
+    let mut row = get_state(ks, purpose.clone()).await?.ok_or_else(|| {
+        AppError::Internal(format!(
+            "{purpose} status list not provisioned — set `public_url` + restart"
+        ))
+    })?;
+    let slot = super::allocate(&mut row).ok_or_else(|| {
+        AppError::Internal(format!(
+            "{purpose} status list exhausted (capacity = {})",
+            row.capacity
+        ))
+    })?;
+    store_state(ks, &row).await?;
+    super::maybe_emit_occupancy_warning(&row);
+    Ok((slot, row.list_credential_id))
+}
+
+/// Give back a slot [`reserve`] handed out whose credential was never issued
+/// — signing failed, or the credential did not validate — so it can be
+/// allocated again. Under the lock, and only while the slot's bit is clear:
+/// a slot whose bit is set is never reused.
+///
+/// A failure to release leaves the slot reserved (wasted, never shared), and is
+/// logged rather than returned: the caller is already returning the error that
+/// made it release.
+pub async fn release(ks: &KeyspaceHandle, purpose: StatusPurpose, slot: u32) {
+    let released = with_locked(ks, purpose.clone(), |row| {
+        let i = slot as usize;
+        if i < row.capacity && row.assigned[i] && !row.is_set(i) {
+            row.assigned[i] = false;
+        }
+        Ok(())
+    })
+    .await;
+    if let Err(e) = released {
+        tracing::warn!(
+            purpose = %purpose,
+            slot,
+            error = %e,
+            "a reserved status-list slot whose credential was never issued could not be \
+             released; it stays reserved and unused"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

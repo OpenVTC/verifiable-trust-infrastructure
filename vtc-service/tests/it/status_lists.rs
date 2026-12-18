@@ -46,9 +46,16 @@ async fn build_fixture(with_signer: bool) -> Fixture {
     // Seed both status lists like `server::run` does at boot.
     for purpose in [StatusPurpose::Revocation, StatusPurpose::Suspension] {
         let url = format!("{PUBLIC_URL}/v1/status-lists/{purpose}");
-        status_list::ensure_initial(&vtc.state.status_lists_ks, purpose, url)
+        status_list::ensure_initial(&vtc.state.status_lists_ks, purpose.clone(), url)
             .await
             .unwrap();
+        // And signed, as the publisher `server::run` spawns does: a request
+        // serves the stored copy and never signs (decision D7).
+        if with_signer {
+            status_list::publish::publish_if_stale(&vtc.state, purpose)
+                .await
+                .unwrap();
+        }
     }
 
     Fixture {

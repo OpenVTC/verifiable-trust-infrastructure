@@ -4084,7 +4084,7 @@
             "items": {
               "$ref": "#/components/schemas/PublicationStatus"
             },
-            "description": "Publication of the signed status lists (decision D7): each list is\nsigned when it changes and served as stored. `current: false` means the\nlist changed, signing it failed (at key assurance level 2, the\ncommunity's VTA did not answer or refused), and verifiers are being\nserved the last signed copy — a revocation or suspension since then is\nnot yet published. Driven by each attempt, so it goes `true` again once\na signature lands (R6.2)."
+            "description": "Publication of the signed status lists (decision D7): each list is\nsigned when it changes and served as stored. `current` is `true` only\nwhen the publisher's last look found the stored copy's digest equal to\nthe digest of the list and of the issuer now signing it; `false` before\nthe first look, while a change is unsigned (at key assurance level 2,\nthe community's VTA did not answer or refused — verifiers get the last\nsigned copy, so a revocation since then is not yet published), and\nafter a key rotation or raise until the list is signed again. Derived\nat each look, so it goes `true` again once a signature lands (R6.2)."
           },
           "transportFindings": {
             "type": "array",
@@ -5003,7 +5003,7 @@
           },
           "current": {
             "type": "boolean",
-            "description": "`false` while the served copy is older than the list and the last\nattempt to sign it failed. Goes `true` again once a signature lands."
+            "description": "`true` only when the publisher's last look found the stored copy's\ndigest equal to the digest of the list as it stands and the issuer\nthat now signs it; `false` before any look, while the list is unsigned,\nand after a rotation or raise until it is signed again. Goes `true`\nagain once a signature lands (R6.2)."
           },
           "failingSince": {
             "type": [

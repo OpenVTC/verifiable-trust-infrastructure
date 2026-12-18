@@ -404,6 +404,16 @@ impl LocalSigner {
             .map(|b| ed25519_dalek::SigningKey::from_bytes(&b))
     }
 
+    /// Each signing key as `"<verification method id> <public key, hex>"`, in
+    /// signing order: what identifies the keys a credential signed here is
+    /// signed by, without exposing any of them. A rotation changes it.
+    pub fn key_fingerprints(&self) -> Vec<String> {
+        self.secrets
+            .iter()
+            .map(|s| format!("{} {}", s.id, hex::encode(s.get_public_bytes())))
+            .collect()
+    }
+
     /// The public key this VTC authenticates with (see
     /// [`Self::authentication_ed25519_key`]).
     pub fn authentication_public_bytes(&self) -> &[u8] {

@@ -40,7 +40,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use affinidi_vc::VerifiableCredential;
 use serde_json::{Map, Value, json};
@@ -62,34 +62,96 @@ const LEVEL_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
 // Reading an identity's level
 // ---------------------------------------------------------------------------
 
+/// How long a level read from a DID document is used before the document is
+/// read again. Bounded, so a raise is seen within this long even if nothing
+/// calls [`IssuanceContext::refresh`]; never a reason to sign below the
+/// recorded floor, which no expiry lowers.
+pub const LEVEL_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Where the highest level ever read for a DID is kept, in the `community`
+/// keyspace (backed up with it): `key_assurance_floor:<did>` → the level's
+/// number.
+const FLOOR_PREFIX: &str = "key_assurance_floor:";
+
+/// Serialises each floor's read-raise-write, so two concurrent reads can never
+/// write a lower floor over a higher one. Held only across local store calls.
+static FLOOR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Where an identity's DID document is read from, in place of the state's DID
+/// resolver — tests, which publish nothing.
+#[async_trait::async_trait]
+pub(crate) trait DocumentSource: Send + Sync {
+    /// `did`'s current document, as a resolver would answer it.
+    async fn resolve(&self, did: &str) -> Result<Value, String>;
+}
+
+/// What one read of an identity's DID document says about how it signs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Observation {
+    /// The level the identity's document declares (VTI-KEY-197), never below
+    /// the highest level recorded for it.
+    pub level: KeyAssuranceLevel,
+    /// The keys the document lists under `assertionMethod`, each as
+    /// `"<verification method id> <publicKeyMultibase>"`, sorted. What a level-2
+    /// artefact's proof must name: a stored status list signed under another
+    /// set is signed again (`status_list::publish`).
+    pub attestation_keys: Vec<String>,
+}
+
 /// What the issuance paths need beside the keys: each identity's key assurance
-/// level, read once from its DID document and kept, and the resolver the VTA's
-/// attestations are verified with.
+/// level, read from its DID document, and the resolver the VTA's attestations
+/// are verified with.
 ///
-/// Cheap to clone; every clone shares one cache. A level is cached only once it
-/// has been read: a document that could not be read is asked for again at the
-/// next issuance, and that issuance fails closed meanwhile.
+/// **The level only ever goes up** (S1). The highest level ever read for a DID
+/// is recorded in the `community` keyspace, and every answer is at least that:
+/// a resolver that later serves a truncated log prefix, a stale local
+/// `did.jsonl`, or a resolution an attacker makes fail cannot bring a level-2
+/// identity back to local signing. A read is cached for at most
+/// [`LEVEL_CACHE_TTL`]; [`Self::refresh`] re-reads at once.
+///
+/// Cheap to clone; every clone shares one cache. A document that could not be
+/// read is asked for again at the next issuance, and that issuance fails
+/// closed meanwhile.
 #[derive(Clone, Default)]
 pub struct IssuanceContext {
     inner: Arc<Inner>,
 }
 
-#[derive(Default)]
 struct Inner {
     /// Every identity at this level, without reading a document — tests, which
     /// have none to read.
     fixed: Option<KeyAssuranceLevel>,
-    /// Levels read so far, by DID. Never held across an await.
-    levels: Mutex<HashMap<String, KeyAssuranceLevel>>,
+    /// Reads so far, by DID, with when each was made. Never held across an
+    /// await.
+    levels: Mutex<HashMap<String, (Observation, Instant)>>,
+    /// How long a read is used ([`LEVEL_CACHE_TTL`] in production).
+    ttl: Duration,
     /// The resolver attestations are verified with, when not one built from
     /// the state's DID cache — tests, whose identities publish nowhere.
     attest_resolver: Option<Arc<dyn PurposeVmResolver>>,
+    /// Where documents are read from, when not the state's DID resolver —
+    /// tests.
+    documents: Option<Arc<dyn DocumentSource>>,
+}
+
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            fixed: None,
+            levels: Mutex::default(),
+            ttl: LEVEL_CACHE_TTL,
+            attest_resolver: None,
+            documents: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for IssuanceContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IssuanceContext")
             .field("fixed", &self.inner.fixed)
+            .field("ttl", &self.inner.ttl)
             .finish_non_exhaustive()
     }
 }
@@ -126,50 +188,127 @@ impl IssuanceContext {
         }
     }
 
-    /// Forget `did`'s level, so the next issuance reads its document again —
-    /// after its level is raised.
+    /// Read documents from `documents` instead of the state's DID resolver,
+    /// keeping each read for `ttl`. For tests.
+    #[cfg(test)]
+    pub(crate) fn detect_from(documents: Arc<dyn DocumentSource>, ttl: Duration) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                ttl,
+                documents: Some(documents),
+                ..Inner::default()
+            }),
+        }
+    }
+
+    /// Forget `did`'s cached read, so the next issuance reads its document
+    /// again. The recorded floor stays: forgetting never lowers a level.
+    ///
+    /// **The raise calls this** (services slice 6): a raise publishes a
+    /// level-2 document, then calls [`Self::refresh`] (or this) so that
+    /// nothing issued after it is signed at the old level for up to
+    /// [`LEVEL_CACHE_TTL`]. Until then the TTL bounds the window.
     pub fn forget(&self, did: &str) {
         self.inner.levels.lock().expect("levels lock").remove(did);
     }
 
+    /// Forget `did`'s cached read and read its document again now, recording
+    /// a higher level if it declares one. The hook a raise calls once its
+    /// document is published (slice 6). An error when the document cannot be
+    /// read: the next issuance then reads it again, and fails closed meanwhile.
+    pub async fn refresh(&self, state: &AppState, did: &str) -> Result<KeyAssuranceLevel, String> {
+        self.forget(did);
+        self.level_of(state, did).await
+    }
+
     /// `did`'s key assurance level, as its own DID document declares it
-    /// (VTI-KEY-197). The declaration, not an established level: this is the
-    /// identity deciding how to sign as itself, and a document that declares
-    /// level 2 is one whose `attestation` keys the VTA holds, whatever a
-    /// verifier will later establish of it (VTI-KEY-199). A `did:key` or
-    /// `did:peer` is level 1: it binds one key and no roles.
+    /// (VTI-KEY-197), never below the highest level recorded for it. The
+    /// declaration, not an established level: this is the identity deciding
+    /// how to sign as itself, and a document that declares level 2 is one
+    /// whose `attestation` keys the VTA holds, whatever a verifier will later
+    /// establish of it (VTI-KEY-199). A `did:key` or `did:peer` is level 1: it
+    /// binds one key and no roles.
     ///
-    /// The document is read through the state's DID resolver — what every
-    /// verifier reads — and, for this community's own DID, from the log it
-    /// keeps locally when that fails. An error when neither answers: the
-    /// caller fails closed.
+    /// For this community's own DID the document is read from both the log it
+    /// keeps locally and the state's DID resolver, and the higher of the two
+    /// levels is taken; any other DID is read through the resolver — what every
+    /// verifier reads. An error when nothing answers: the caller fails closed.
     pub async fn level_of(&self, state: &AppState, did: &str) -> Result<KeyAssuranceLevel, String> {
+        Ok(self.observe(state, did).await?.level)
+    }
+
+    /// [`Self::level_of`], with the keys the document lists for
+    /// `assertionMethod`.
+    pub async fn observe(&self, state: &AppState, did: &str) -> Result<Observation, String> {
         if let Some(level) = self.inner.fixed {
-            return Ok(level);
+            return Ok(Observation {
+                level,
+                attestation_keys: Vec::new(),
+            });
         }
         if did.starts_with("did:key:") || did.starts_with("did:peer:") {
-            return Ok(KeyAssuranceLevel::SingleKey);
+            return Ok(Observation {
+                level: KeyAssuranceLevel::SingleKey,
+                attestation_keys: Vec::new(),
+            });
         }
-        if let Some(level) = self
-            .inner
-            .levels
-            .lock()
-            .expect("levels lock")
-            .get(did)
-            .copied()
-        {
-            return Ok(level);
+        if let Some(cached) = self.cached(did) {
+            return Ok(cached);
         }
-        let document = read_document(state, did).await?;
-        let level = read_declaration(&document)
-            .map_err(|e| format!("the DID document of {did} has an unreadable keyAssurance: {e}"))?
-            .level;
+        let read = self.read(state, did).await?;
+        let observation = raise_floor(state, did, read).await?;
         self.inner
             .levels
             .lock()
             .expect("levels lock")
-            .insert(did.to_string(), level);
-        Ok(level)
+            .insert(did.to_string(), (observation.clone(), Instant::now()));
+        Ok(observation)
+    }
+
+    /// The cached read of `did`, while younger than the TTL.
+    fn cached(&self, did: &str) -> Option<Observation> {
+        let levels = self.inner.levels.lock().expect("levels lock");
+        let (observation, at) = levels.get(did)?;
+        (at.elapsed() < self.inner.ttl).then(|| observation.clone())
+    }
+
+    /// Read `did`'s document: for this community's own DID, from its local
+    /// log **and** the resolver, the higher level winning (a tie goes to the
+    /// resolved document, which verifiers read); otherwise from the resolver.
+    async fn read(&self, state: &AppState, did: &str) -> Result<Observation, String> {
+        let resolved = self.resolve(state, did).await;
+        let local = match own_log_document(state, did).await {
+            Some(doc) => Some(observation_of(did, &doc)?),
+            None => None,
+        };
+        let resolved = match resolved {
+            Ok(doc) => Ok(observation_of(did, &doc)?),
+            Err(e) => Err(e),
+        };
+        match (resolved, local) {
+            (Ok(r), Some(l)) if l.level > r.level => Ok(l),
+            (Ok(r), _) => Ok(r),
+            (Err(_), Some(l)) => Ok(l),
+            (Err(why), None) => Err(format!(
+                "the key assurance level of {did} could not be read from its DID document: {why}"
+            )),
+        }
+    }
+
+    /// `did`'s document through the override or the state's DID resolver.
+    async fn resolve(&self, state: &AppState, did: &str) -> Result<Value, String> {
+        if let Some(source) = &self.inner.documents {
+            return source.resolve(did).await;
+        }
+        let Some(resolver) = state.did_resolver.as_ref() else {
+            return Err("no DID resolver is configured".into());
+        };
+        match tokio::time::timeout(LEVEL_RESOLVE_TIMEOUT, resolver.resolve(did)).await {
+            Ok(Ok(resolved)) => serde_json::to_value(&resolved.doc)
+                .map_err(|e| format!("the DID document of {did} does not serialise: {e}")),
+            Ok(Err(e)) => Err(format!("{did} did not resolve: {e}")),
+            Err(_) => Err(format!("resolving {did} timed out")),
+        }
     }
 
     /// The resolver the VTA's attestations are verified with: the override,
@@ -189,20 +328,131 @@ impl IssuanceContext {
     }
 }
 
-/// `did`'s current DID document: resolved, or — for this community's own DID —
-/// the last entry of the log it serves.
-async fn read_document(state: &AppState, did: &str) -> Result<Value, String> {
-    let mut why = String::from("no DID resolver is configured");
-    if let Some(resolver) = state.did_resolver.as_ref() {
-        match tokio::time::timeout(LEVEL_RESOLVE_TIMEOUT, resolver.resolve(did)).await {
-            Ok(Ok(resolved)) => {
-                return serde_json::to_value(&resolved.doc)
-                    .map_err(|e| format!("the DID document of {did} does not serialise: {e}"));
+/// The highest level recorded for `did`, if any.
+pub async fn recorded_floor(
+    state: &AppState,
+    did: &str,
+) -> Result<Option<KeyAssuranceLevel>, String> {
+    let raw = state
+        .community_ks
+        .get_raw(format!("{FLOOR_PREFIX}{did}"))
+        .await
+        .map_err(|e| format!("the recorded key assurance level of {did} cannot be read: {e}"))?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let number: u64 = serde_json::from_slice(&raw)
+        .map_err(|e| format!("the recorded key assurance level of {did} is unreadable: {e}"))?;
+    KeyAssuranceLevel::from_number(number)
+        .map(Some)
+        .ok_or_else(|| format!("the recorded key assurance level of {did} is {number}"))
+}
+
+/// Record `read`'s level for `did` if it is above the recorded floor, and
+/// answer at least the floor: the level never goes down (S1). An unreadable
+/// floor is an error, never "no floor".
+async fn raise_floor(
+    state: &AppState,
+    did: &str,
+    mut read: Observation,
+) -> Result<Observation, String> {
+    let _floor = FLOOR_LOCK.lock().await;
+    let floor = recorded_floor(state, did).await?;
+    match floor {
+        Some(floor) if floor >= read.level => {
+            if floor > read.level {
+                tracing::warn!(
+                    security_alert = true,
+                    event = "key_assurance_downgrade_refused",
+                    did,
+                    read = read.level.number(),
+                    recorded = floor.number(),
+                    "a DID document declares a lower key assurance level than was recorded for \
+                     it (a truncated log, a stale local log, or a rollback): keeping the \
+                     recorded level"
+                );
             }
-            Ok(Err(e)) => why = format!("{did} did not resolve: {e}"),
-            Err(_) => why = format!("resolving {did} timed out"),
+            read.level = floor;
+        }
+        _ => {
+            state
+                .community_ks
+                .insert(format!("{FLOOR_PREFIX}{did}"), &read.level.number())
+                .await
+                .map_err(|e| format!("recording the key assurance level of {did}: {e}"))?;
         }
     }
+    Ok(read)
+}
+
+/// The level and attestation keys `document` declares for `did`.
+fn observation_of(did: &str, document: &Value) -> Result<Observation, String> {
+    let level = read_declaration(document)
+        .map_err(|e| format!("the DID document of {did} has an unreadable keyAssurance: {e}"))?
+        .level;
+    Ok(Observation {
+        level,
+        attestation_keys: attestation_keys(did, document),
+    })
+}
+
+/// The keys `document` lists under `assertionMethod`, as
+/// `"<id> <publicKeyMultibase>"`, sorted; a reference to a method the document
+/// does not embed is kept with an empty key.
+fn attestation_keys(did: &str, document: &Value) -> Vec<String> {
+    let absolute = |id: &str| {
+        if id.starts_with('#') {
+            format!("{did}{id}")
+        } else {
+            id.to_string()
+        }
+    };
+    let methods: Vec<&Value> = document
+        .get("verificationMethod")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
+    let key_of = |id: &str| -> String {
+        methods
+            .iter()
+            .find(|m| m.get("id").and_then(Value::as_str).map(absolute).as_deref() == Some(id))
+            .and_then(|m| m.get("publicKeyMultibase").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_string()
+    };
+    let mut out: Vec<String> = document
+        .get("assertionMethod")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|e| match e {
+                    Value::String(id) => {
+                        let id = absolute(id);
+                        let key = key_of(&id);
+                        Some(format!("{id} {key}"))
+                    }
+                    Value::Object(m) => {
+                        let id = absolute(m.get("id")?.as_str()?);
+                        let key = m
+                            .get("publicKeyMultibase")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        Some(format!("{id} {key}"))
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// For this community's own DID, the document of the last entry of the log it
+/// keeps locally; `None` for any other DID, or when there is no readable log.
+async fn own_log_document(state: &AppState, did: &str) -> Option<Value> {
     let (own, data_dir) = {
         let config = state.config.read().await;
         (
@@ -210,17 +460,14 @@ async fn read_document(state: &AppState, did: &str) -> Result<Value, String> {
             config.store.data_dir.clone(),
         )
     };
-    if own
-        && let Some(label) = crate::routes::did_log::did_log_label(did)
-        && let Ok(log) =
-            tokio::fs::read_to_string(data_dir.join("did").join(format!("{label}.jsonl"))).await
-        && let Some(document) = last_log_state(&log)
-    {
-        return Ok(document);
+    if !own {
+        return None;
     }
-    Err(format!(
-        "the key assurance level of {did} could not be read from its DID document: {why}"
-    ))
+    let label = crate::routes::did_log::did_log_label(did)?;
+    let log = tokio::fs::read_to_string(data_dir.join("did").join(format!("{label}.jsonl")))
+        .await
+        .ok()?;
+    last_log_state(&log)
 }
 
 /// The document of a `did:webvh` log's last entry.
@@ -236,6 +483,7 @@ fn last_log_state(log: &str) -> Option<Value> {
 
 /// Why the VTA did not attest an artefact.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum AttestFailure {
     /// The VTA was not reached, or answered something unreadable.
     Unavailable(String),
@@ -330,6 +578,10 @@ pub struct Issuer {
     signer: Arc<LocalSigner>,
     level: KeyAssuranceLevel,
     route: Route,
+    /// At level 2 or 3, the keys the community's document lists for
+    /// `assertionMethod` when its level was read ([`Observation`]); empty at
+    /// level 1, where the local keys are the attestation keys.
+    attestation_keys: Vec<String>,
 }
 
 impl std::fmt::Debug for Issuer {
@@ -353,11 +605,12 @@ impl Issuer {
             .clone()
             .ok_or_else(|| AppError::Internal("credential signer not configured".into()))?;
         let did = signer.issuer_did().to_string();
-        let level = state
+        let observation = state
             .issuance
-            .level_of(state, &did)
+            .observe(state, &did)
             .await
             .map_err(unavailable)?;
+        let level = observation.level;
         if level == KeyAssuranceLevel::SingleKey {
             return Ok(Self::local(signer));
         }
@@ -369,7 +622,9 @@ impl Issuer {
             ))
         })?;
         let resolver = state.issuance.attest_resolver(state).map_err(unavailable)?;
-        Ok(Self::through_vta(signer, level, holder, resolver))
+        let mut issuer = Self::through_vta(signer, level, holder, resolver);
+        issuer.attestation_keys = observation.attestation_keys;
+        Ok(issuer)
     }
 
     /// A level-1 issuer over `signer`. For tests, and for [`Self::of`].
@@ -378,6 +633,7 @@ impl Issuer {
             signer,
             level: KeyAssuranceLevel::SingleKey,
             route: Route::Local,
+            attestation_keys: Vec::new(),
         }
     }
 
@@ -393,6 +649,7 @@ impl Issuer {
             signer,
             level,
             route: Route::Vta { holder, resolver },
+            attestation_keys: Vec::new(),
         }
     }
 
@@ -409,6 +666,26 @@ impl Issuer {
     /// The community's key assurance level.
     pub fn level(&self) -> KeyAssuranceLevel {
         self.level
+    }
+
+    /// Who signs this issuer's attestation artefacts, as a list of lines: its
+    /// DID, its level, and its attestation keys — the local keys (method and
+    /// public key) at level 1, the keys its document lists for
+    /// `assertionMethod` at level 2 or 3. A stored artefact signed under a
+    /// different binding was signed by a key that is no longer the issuer's
+    /// (a rotation) or at another level (a raise), and is signed again
+    /// (`status_list::publish`, S2).
+    pub fn binding(&self) -> Vec<String> {
+        let mut out = vec![
+            format!("issuer {}", self.issuer_did()),
+            format!("level {}", self.level.number()),
+        ];
+        let keys = match self.route {
+            Route::Local => self.signer.key_fingerprints(),
+            Route::Vta { .. } => self.attestation_keys.clone(),
+        };
+        out.extend(keys.into_iter().map(|k| format!("key {k}")));
+        out
     }
 
     /// The local keys, for what is not an attestation artefact (Trust Task

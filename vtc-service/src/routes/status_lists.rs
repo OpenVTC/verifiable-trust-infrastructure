@@ -15,7 +15,16 @@
 //!   `suspension`, or when the daemon has not provisioned that
 //!   purpose yet (pre-`public_url` deployment).
 //! - `503` when the list has never been signed (at key assurance level 2,
-//!   the community's VTA has not answered since the list was created).
+//!   the community's VTA has not answered since the list was created), when
+//!   the stored copy does not match the digest stored with it, or when the
+//!   list changed and has stayed unsigned longer than
+//!   `status_list::publish::UNPUBLISHED_BOUND` (a verifier then reports
+//!   `STATUS_RETRIEVAL_ERROR`, never a revoked credential as valid).
+//!
+//! A request never signs and never waits for a signature: it reads the stored
+//! copy and checks it (one keyspace read and a decode), which is why the route
+//! stays off the unauthenticated governor, like the logo — verifiers poll it,
+//! often many from one address, and a 1-per-5-s refill would fail them.
 //!
 //! `Cache-Control: no-store` is set on every response — flips
 //! land in real time and a stale cached copy would mask a
@@ -81,10 +90,10 @@ pub async fn show(
         )));
     }
 
-    // The stored signed copy, signed again only if the list changed since
-    // (decision D7): never a signature per request. While signing fails the
-    // last signed copy is served and the failure is alerted
-    // (`status_list::publish`).
+    // The stored signed copy, served at once (decision D7): never a signature
+    // or a wait per request — the publisher signs a list when it changes. While
+    // signing fails the last signed copy is served and the failure alerted, up
+    // to a bound (`status_list::publish`).
     let body = status_list::publish::serve(&state, purpose.clone())
         .await?
         .ok_or_else(|| AppError::ServiceError {

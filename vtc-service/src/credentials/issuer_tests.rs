@@ -137,6 +137,8 @@ pub(crate) enum Answer {
     Down,
     /// With a key the identity does not list for `assertionMethod`.
     WrongKey,
+    /// Not until [`FakeVta::unstall`], then unreachable: a VTA that hangs.
+    Stall,
 }
 
 /// The community's VTA, scripted.
@@ -145,6 +147,7 @@ pub(crate) struct FakeVta {
     pub answer: Mutex<Answer>,
     attestation: Secret,
     wrong: Secret,
+    unstalled: tokio::sync::Notify,
 }
 
 impl FakeVta {
@@ -154,6 +157,7 @@ impl FakeVta {
             answer: Mutex::new(answer),
             attestation: l2.attestation.clone(),
             wrong: l2.operational.clone(),
+            unstalled: tokio::sync::Notify::new(),
         })
     }
 
@@ -168,6 +172,11 @@ impl FakeVta {
 
     pub(crate) fn set(&self, answer: Answer) {
         *self.answer.lock().unwrap() = answer;
+    }
+
+    /// Let a stalled request go (it then fails as unreachable).
+    pub(crate) fn unstall(&self) {
+        self.unstalled.notify_one();
     }
 }
 
@@ -197,6 +206,10 @@ impl VtaChannel for FakeVta {
             .unwrap()
             .push((type_uri.to_string(), payload.clone()));
         let answer = *self.answer.lock().unwrap();
+        if answer == Answer::Stall {
+            self.unstalled.notified().await;
+            return Err(PeerError::Transient("no answer within the timeout".into()));
+        }
         if answer == Answer::Down {
             return Err(PeerError::Transient("no answer within the timeout".into()));
         }
@@ -649,4 +662,313 @@ async fn a_level_2_community_without_a_vta_link_gets_no_issuer() {
         .set_key_holder(vta.clone() as Arc<dyn VtaChannel>);
     let issuer = Issuer::of(&tv.state).await.unwrap();
     assert_eq!(issuer.level(), KeyAssuranceLevel::RoleSeparated);
+}
+
+// ---------------------------------------------------------------------------
+// S1: the level never goes down
+// ---------------------------------------------------------------------------
+
+/// A resolver whose answer each test sets: a document, or a failure.
+pub(crate) struct Scripted {
+    doc: Mutex<Option<Value>>,
+}
+
+impl Scripted {
+    pub(crate) fn new(doc: Option<Value>) -> Arc<Self> {
+        Arc::new(Self {
+            doc: Mutex::new(doc),
+        })
+    }
+
+    pub(crate) fn set(&self, doc: Option<Value>) {
+        *self.doc.lock().unwrap() = doc;
+    }
+}
+
+#[async_trait]
+impl DocumentSource for Scripted {
+    async fn resolve(&self, did: &str) -> Result<Value, String> {
+        self.doc
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| format!("{did} did not resolve"))
+    }
+}
+
+/// The level-2 identity's document at `level` (1: no `keyAssurance`, as a
+/// level-1 log entry before the raise reads).
+pub(crate) fn document_at(level: u8) -> Value {
+    let mut doc = json!({
+        "id": L2_DID,
+        "verificationMethod": [{
+            "id": format!("{L2_DID}#attestation-0"),
+            "type": "Multikey",
+            "controller": L2_DID,
+            "publicKeyMultibase": "z6MkAttestation",
+        }],
+        "assertionMethod": [format!("{L2_DID}#attestation-0")],
+    });
+    if level > 1 {
+        doc["keyAssurance"] = json!({ "level": level });
+    }
+    doc
+}
+
+/// Write the community's local `did.jsonl` as these states, in order.
+pub(crate) fn write_local_log(tv: &crate::test_support::TestVtc, states: &[Value]) {
+    let dir = tv.data_dir().join("did");
+    std::fs::create_dir_all(&dir).unwrap();
+    let log: String = states
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            format!(
+                "{}\n",
+                json!({ "versionId": format!("{}-x", i + 1), "state": s })
+            )
+        })
+        .collect();
+    let label = crate::routes::did_log::did_log_label(L2_DID).unwrap();
+    std::fs::write(dir.join(format!("{label}.jsonl")), log).unwrap();
+}
+
+async fn level_2_community(issuance: IssuanceContext) -> crate::test_support::TestVtc {
+    crate::test_support::TestVtc::builder()
+        .vtc_did(L2_DID)
+        .with_credential_signer(Level2::new().signer())
+        .with_issuance(issuance)
+        .build()
+        .await
+}
+
+/// Local signing is refused: the issuer is not level 1 (this community has
+/// no VTA link, so a level-2 issuer cannot be built at all).
+async fn assert_refuses_local(state: &AppState) {
+    let err = Issuer::of(state)
+        .await
+        .expect_err("a level-2 identity never gets a local issuer");
+    assert!(err.to_string().contains("no link"), "{err}");
+}
+
+/// **A truncated log cannot downgrade** (S1 (b)): a resolver serving a log
+/// prefix from before the raise reads level 1, the local log reads level 2,
+/// and the higher wins.
+#[tokio::test]
+async fn a_truncated_log_does_not_downgrade_the_level() {
+    let resolver = Scripted::new(Some(document_at(1)));
+    let tv = level_2_community(IssuanceContext::detect_from(
+        resolver.clone(),
+        LEVEL_CACHE_TTL,
+    ))
+    .await;
+    write_local_log(&tv, &[document_at(1), document_at(2)]);
+    assert_eq!(
+        tv.state.issuance.level_of(&tv.state, L2_DID).await.unwrap(),
+        KeyAssuranceLevel::RoleSeparated
+    );
+    assert_refuses_local(&tv.state).await;
+    assert_eq!(
+        recorded_floor(&tv.state, L2_DID).await.unwrap(),
+        Some(KeyAssuranceLevel::RoleSeparated)
+    );
+}
+
+/// **A failing resolver and a stale local log cannot downgrade** (S1 (c)):
+/// once level 2 has been read, an attacker who makes resolution fail and
+/// leaves a local log from before the raise still gets level 2 — in this
+/// process and in the next one (a new context over the same store).
+#[tokio::test]
+async fn a_failing_resolver_with_a_stale_local_log_does_not_downgrade() {
+    let resolver = Scripted::new(Some(document_at(2)));
+    let tv = level_2_community(IssuanceContext::detect_from(
+        resolver.clone(),
+        Duration::ZERO,
+    ))
+    .await;
+    assert_refuses_local(&tv.state).await;
+
+    resolver.set(None);
+    write_local_log(&tv, &[document_at(1)]);
+    assert_eq!(
+        tv.state.issuance.level_of(&tv.state, L2_DID).await.unwrap(),
+        KeyAssuranceLevel::RoleSeparated
+    );
+    assert_refuses_local(&tv.state).await;
+
+    // A restart: a fresh cache, the same recorded floor.
+    let mut state = tv.state.clone();
+    state.issuance = IssuanceContext::detect_from(resolver.clone(), LEVEL_CACHE_TTL);
+    assert_refuses_local(&state).await;
+    // And a resolver now answering the old document does not move it either.
+    resolver.set(Some(document_at(1)));
+    state.issuance.forget(L2_DID);
+    assert_refuses_local(&state).await;
+}
+
+/// **A level 1 cached before a raise does not outlive it** (S1 (a)): the
+/// raise's `refresh` re-reads at once, and without it the TTL bounds how long
+/// the old level is used.
+#[tokio::test]
+async fn a_cached_level_1_does_not_survive_a_raise() {
+    let resolver = Scripted::new(Some(document_at(1)));
+    let tv = level_2_community(IssuanceContext::detect_from(
+        resolver.clone(),
+        LEVEL_CACHE_TTL,
+    ))
+    .await;
+    assert_eq!(
+        Issuer::of(&tv.state).await.unwrap().level(),
+        KeyAssuranceLevel::SingleKey
+    );
+
+    // The raise publishes a level-2 document; within the TTL the cache would
+    // still say level 1, so the raise refreshes.
+    resolver.set(Some(document_at(2)));
+    assert_eq!(
+        Issuer::of(&tv.state).await.unwrap().level(),
+        KeyAssuranceLevel::SingleKey,
+        "cached: what `refresh` exists for"
+    );
+    assert_eq!(
+        tv.state.issuance.refresh(&tv.state, L2_DID).await.unwrap(),
+        KeyAssuranceLevel::RoleSeparated
+    );
+    assert_refuses_local(&tv.state).await;
+
+    // Without a refresh, an expired read is read again.
+    let resolver = Scripted::new(Some(document_at(1)));
+    let tv = level_2_community(IssuanceContext::detect_from(
+        resolver.clone(),
+        Duration::ZERO,
+    ))
+    .await;
+    assert!(Issuer::of(&tv.state).await.is_ok());
+    resolver.set(Some(document_at(2)));
+    assert_refuses_local(&tv.state).await;
+}
+
+/// The issuer's binding names its DID, level and attestation keys: the local
+/// keys at level 1, the document's `assertionMethod` keys at level 2 (S2).
+#[tokio::test]
+async fn the_binding_follows_the_signing_keys_and_level() {
+    let one = Arc::new(LocalSigner::from_ed25519_seed(L1_DID.into(), &[0x11; 32]));
+    let two = Arc::new(LocalSigner::from_ed25519_seed(L1_DID.into(), &[0x12; 32]));
+    assert_ne!(
+        Issuer::local(one.clone()).binding(),
+        Issuer::local(two).binding(),
+        "a rotation changes the binding"
+    );
+    let l2 = Level2::new();
+    let vta = FakeVta::new(&l2, Answer::Attest);
+    let raised = Issuer::through_vta(
+        l2.signer(),
+        KeyAssuranceLevel::RoleSeparated,
+        holder(vta),
+        l2.resolver(),
+    );
+    assert!(raised.binding().contains(&"level 2".to_string()));
+    assert!(
+        Issuer::local(one)
+            .binding()
+            .contains(&"level 1".to_string())
+    );
+
+    let resolver = Scripted::new(Some(document_at(2)));
+    let tv = level_2_community(IssuanceContext::detect_from(resolver, LEVEL_CACHE_TTL)).await;
+    let observed = tv.state.issuance.observe(&tv.state, L2_DID).await.unwrap();
+    assert_eq!(
+        observed.attestation_keys,
+        vec![format!("{L2_DID}#attestation-0 z6MkAttestation")]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// S3: no VTA round trip under the status-list lock
+// ---------------------------------------------------------------------------
+
+/// **A revocation is not held up by an admission being signed** (S3): with
+/// the VTA hanging on the admission's VMC, a revocation takes the status-list
+/// lock at once; the admission's slot is reserved meanwhile and released when
+/// its signing fails.
+#[tokio::test]
+async fn a_revocation_is_not_held_up_by_an_admission_being_signed() {
+    use crate::status_list::{StatusPurpose, ensure_initial, get_state, with_locked};
+
+    let l2 = Level2::new();
+    let vta = FakeVta::new(&l2, Answer::Stall);
+    let tv = crate::test_support::TestVtc::builder()
+        .vtc_did(L2_DID)
+        .with_credential_signer(l2.signer())
+        .with_community_key_holder(vta.clone() as Arc<dyn VtaChannel>)
+        .with_issuance(IssuanceContext::fixed_with_resolver(
+            KeyAssuranceLevel::RoleSeparated,
+            l2.resolver(),
+        ))
+        .build()
+        .await;
+    let ks = tv.state.status_lists_ks.clone();
+    ensure_initial(
+        &ks,
+        StatusPurpose::Revocation,
+        "https://vtc.example/v1/status-lists/revocation".into(),
+    )
+    .await
+    .unwrap();
+    let assigned = || async {
+        get_state(&ks, StatusPurpose::Revocation)
+            .await
+            .unwrap()
+            .unwrap()
+            .count_assigned()
+    };
+    let before = assigned().await;
+
+    let state = tv.state.clone();
+    let admission = tokio::spawn(async move {
+        crate::ceremony::execute::issue_member_credentials(
+            &state,
+            "did:key:z6MkAdmitted",
+            crate::acl::VtcRole::Member,
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while vta.calls_to("vta/dids/attest") == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the admission asks the VTA");
+    assert_eq!(assigned().await, before + 1, "the slot is reserved");
+
+    // The revocation: another member's slot, flipped while the VTA hangs.
+    let revoked = tokio::time::timeout(
+        Duration::from_secs(2),
+        with_locked(&ks, StatusPurpose::Revocation, |row| {
+            let i = (0..row.capacity)
+                .find(|&i| !row.assigned[i] && !row.is_set(i))
+                .unwrap();
+            crate::status_list::flip(row, i as u32, true).unwrap();
+            Ok(i)
+        }),
+    )
+    .await;
+    assert!(
+        revoked.is_ok(),
+        "a revocation must not queue behind a VTA round trip"
+    );
+    revoked.unwrap().unwrap();
+
+    vta.unstall();
+    let err = admission
+        .await
+        .unwrap()
+        .expect_err("the VTA did not answer");
+    assert!(err.to_string().contains("could not be reached"), "{err}");
+    assert_eq!(
+        assigned().await,
+        before,
+        "the failed admission's slot is released"
+    );
 }
