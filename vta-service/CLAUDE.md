@@ -145,10 +145,15 @@ When adding a flow, add it here and a line to the root index.
   checks and mints level 1 only, refusing (`Config`, `security_alert`) when
   the `vta` context already names a DID the store does not record **and**
   that DID carries the raise marker — an interrupted level-2 first boot,
-  never minted over (#3382 review, L1). Without the marker it is its own
+  never minted over (#3382 review, L1). The marker is read on the log DID: a
+  `did:scid` context DID is mapped with `webvh_store::log_did_for` first, as
+  `adopt` does, and one that maps to nothing is refused too (#3385 review,
+  L1). Without the marker it is its own
   interrupted level-1 mint (the context DID is written before `tee:vta_did`,
   in another keyspace, and nothing is published before `tee:vta_did` and the
-  KEYS log copy, one batch): it mints again, no alert (#3385 review, S1). At
+  KEYS log copy, one batch): it mints again, no alert (#3385 review, S1), and
+  retires the first attempt's key records once the new identity is recorded
+  (`retire_interrupted_keys`; a retired key is never usable). At
   level 2 it returns and
   `tee_webvh::maybe_generate_key_role_vta_did` (after `tee_webs`) mints
   through the same `create_own_identity` setup calls, its
@@ -666,10 +671,19 @@ When adding a flow, add it here and a line to the root index.
   (`acl::check_handoff`), written from the `rollover:` row recorded with the
   answer (`provision_integration::rollover`), settled by the resubmission or
   retried by the reconciler — never exercise a key-role hand-off before the
-  record. A creation never resubmitted is settled by the reconciler past the
+  record. The row names the marker it was checked against
+  (`rollover::HandOffBinding`) and exercises only that one; an entry carrying
+  another marker, or a marked entry or granter bound that has expired, is
+  terminal — alerted and audited once, the row dropped, never retried (#3388
+  review, L2, L3). The creation's preview, record and claim run under a lock
+  keyed per holder and context (`provision_lock_key`, the scope a creation
+  plan supersedes within), never a process-wide one: the preview may wait on
+  a hosting service (#3388 review, S1). A creation never resubmitted is settled by the reconciler past the
   lease and `CREATION_GRACE_SECS`: finished when committed here, kept and
   alerted when its host serves it, set aside only when self-published or on
-  positive evidence of absence (no head **and** a public 404, two reads the
+  positive evidence of absence (no head **and** a 404 at both the host
+  record's URL and the DID's own resolution URL, `webvh_host::did_log_url`
+  (#3388 review, L1), two reads the
   grace apart, `judge_creation`) — never on an absent field, an error or a
   lapse alone; a creation whose publish was attempted is kept by the plan
   sweep until that evidence.

@@ -635,10 +635,16 @@ impl<'a> WebvhHostClient<'a> {
     /// host does when its stored log's last line does not parse), so a missing
     /// head is never read as nothing published: only the public URL answering
     /// not-found is (#3387 review, M1).
+    ///
+    /// `did` is the slot's did:webvh log DID: its own resolution URL, derived
+    /// by the method's rule ([`did_log_url`]), is read too, so absence is never
+    /// the host's word alone (#3388 review, L1). It is fetched once when the
+    /// host's record names the same URL.
     pub async fn slot_reading(
         &self,
         mnemonic: &str,
         domain: Option<&str>,
+        did: &str,
     ) -> Result<SlotReading, AppError> {
         let mut body = serde_json::json!({ "mnemonic": mnemonic });
         if let Some(d) = domain {
@@ -649,14 +655,24 @@ impl<'a> WebvhHostClient<'a> {
         let head = response
             .log_summary
             .and_then(|summary| summary.latest_version_id);
-        let served = match response.record.did_url {
+        let host_url = response.record.did_url;
+        let served = match &host_url {
             None => ServedLog::NoUrl,
-            Some(url) => match fetch_public_log(&url).await? {
-                None => ServedLog::NotFound,
-                Some(log) => ServedLog::Log(log),
-            },
+            Some(url) => served_at(url).await?,
         };
-        Ok(SlotReading { head, served })
+        let resolved = match did_log_url(did) {
+            Err(e) => {
+                tracing::warn!(did, error = %e, "a slot's DID names no resolution URL");
+                ServedLog::NoUrl
+            }
+            Ok(url) if host_url.as_deref() == Some(url.as_str()) => served.clone(),
+            Ok(url) => served_at(&url).await?,
+        };
+        Ok(SlotReading {
+            head,
+            served,
+            resolved,
+        })
     }
 
     /// Delete a slot (`did/delete/0.1`).
@@ -975,16 +991,33 @@ fn project_check_name(
 
 /// What [`WebvhHostClient::slot_reading`] read of a slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SlotReading {
     /// The `versionId` the host's `did/info` names as its head; `None` when
     /// it names none, which says nothing about what it serves.
     pub head: Option<String>,
-    /// What its public log URL serves.
+    /// What the public log URL the host's record names serves.
     pub served: ServedLog,
+    /// What the DID's own resolution URL serves — where resolvers fetch it,
+    /// derived from the DID by the method's rule, not taken from the host
+    /// (#3388 review, L1).
+    pub resolved: ServedLog,
+}
+
+impl SlotReading {
+    /// A reading of `head`, `served` and `resolved`.
+    pub fn new(head: Option<String>, served: ServedLog, resolved: ServedLog) -> Self {
+        Self {
+            head,
+            served,
+            resolved,
+        }
+    }
 }
 
 /// What a slot's public log URL served.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ServedLog {
     /// The host's record names no URL to read.
     NoUrl,
@@ -992,6 +1025,23 @@ pub enum ServedLog {
     NotFound,
     /// The URL served this log.
     Log(String),
+}
+
+/// Where the log of `did` (a did:webvh log DID) is served: the URL a resolver
+/// fetches, by the method's rule (`didwebvh_rs`).
+pub fn did_log_url(did: &str) -> Result<String, String> {
+    didwebvh_rs::url::WebVHURL::parse_did_url(did)
+        .and_then(|u| u.get_http_url(None))
+        .map(|u| u.to_string())
+        .map_err(|e| format!("{did} names no log URL: {e}"))
+}
+
+/// What `url` serves, as a [`ServedLog`].
+async fn served_at(url: &str) -> Result<ServedLog, AppError> {
+    Ok(match fetch_public_log(url).await? {
+        None => ServedLog::NotFound,
+        Some(log) => ServedLog::Log(log),
+    })
 }
 
 /// Fetch the log served at `url` (a did:webvh log's `did.jsonl`), as a

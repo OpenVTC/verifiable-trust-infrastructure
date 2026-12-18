@@ -1778,7 +1778,7 @@ pub(super) async fn slot_reading_at(
 ) -> Result<crate::webvh_host::SlotReading, AppError> {
     host_client_for(deps, server_id, did)
         .await?
-        .slot_reading(path_label, domain)
+        .slot_reading(path_label, domain, did)
         .await
 }
 

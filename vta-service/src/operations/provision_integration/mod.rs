@@ -1493,7 +1493,10 @@ async fn provision_integration_inner<W: WebsHostSource>(
                     holder: client_did.clone(),
                     admin_did: admin_did.clone(),
                     context: context.clone(),
-                    handoff: deferred_handoff.as_ref().map(rollover::HandOffSpec::of),
+                    handoff: deferred_handoff
+                        .as_ref()
+                        .map(|d| rollover::HandOffSpec::of(&d.successor)),
+                    marker: deferred_handoff.as_ref().and_then(|d| d.binding.clone()),
                     recorded_at: now,
                     attempted_at: None,
                 })
@@ -1754,6 +1757,14 @@ impl AdminGrant {
     }
 }
 
+/// A key-role provisioning's hand-off, checked before the seal and exercised
+/// once the answer is recorded ([`rollover`]): the successor, and the marker
+/// it was checked against.
+struct DeferredHandOff {
+    successor: super::acl::HandOffSuccessor,
+    binding: Option<rollover::HandOffBinding>,
+}
+
 /// Write the long-term admin's ACL row.
 ///
 /// Two ways, chosen by who is asking:
@@ -1786,13 +1797,14 @@ async fn register_admin(
     context: &str,
     grant: AdminGrant,
     defer_handoff: bool,
-) -> Result<Option<super::acl::HandOffSuccessor>, AppError> {
+) -> Result<Option<DeferredHandOff>, AppError> {
     let rolling_over_itself = admin_did != client_did && auth.did == client_did;
     if rolling_over_itself && super::acl::holds_handoff(&state.acl_ks, client_did).await? {
-        let capabilities = get_acl_entry(&state.acl_ks, client_did)
-            .await?
-            .map(|e| e.capabilities)
-            .unwrap_or_default();
+        let holder_entry = get_acl_entry(&state.acl_ks, client_did).await?;
+        // The marker checked below, bound into the rollover recorded with the
+        // answer, so only it is ever exercised (#3388 review, L3).
+        let binding = holder_entry.as_ref().and_then(rollover::HandOffBinding::of);
+        let capabilities = holder_entry.map(|e| e.capabilities).unwrap_or_default();
         let capabilities = grant.narrow(capabilities)?;
         let successor = super::acl::HandOffSuccessor {
             did: admin_did.to_string(),
@@ -1815,7 +1827,7 @@ async fn register_admin(
                 "provision-integration",
             )
             .await?;
-            return Ok(Some(successor));
+            return Ok(Some(DeferredHandOff { successor, binding }));
         }
         super::acl::exercise_handoff(
             &state.acl_ks,

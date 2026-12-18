@@ -25,6 +25,14 @@
 //! holder may still resubmit for the answer). Every step is idempotent: an
 //! entry already handed off or retired settles it.
 //!
+//! **Terminal failures** (#3388 review, L2): a hand-off whose marked entry
+//! or whose granter's recorded authority has expired can never be exercised
+//! again (VTI-ACL-055), and neither can one whose entry no longer carries the
+//! marker the answer was checked against (L3: [`HandOffBinding`]) — a later
+//! re-grant of the same holder DID is another operator decision, never this
+//! answer's. Those are alerted and audited once, with the grant the operator
+//! must make by hand, and the row is dropped; every other failure is retried.
+//!
 //! **The limit**: once the hand-off or the retirement has happened the holder
 //! no longer authenticates, so a response lost **after** it cannot be fetched
 //! again by that holder, though the bundle is kept for the hour. Keeping the
@@ -70,11 +78,39 @@ pub(crate) struct PendingRollover {
     /// `None` when its entry is retired after the successor was granted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handoff: Option<HandOffSpec>,
+    /// The hand-off marker the successor was checked against before the
+    /// seal: only that marker is exercised (#3388 review, L3). `None` on a
+    /// retirement, and on a row recorded before this member existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marker: Option<HandOffBinding>,
     /// Unix seconds the answer was recorded.
     pub recorded_at: i64,
     /// Unix seconds of the last attempt that failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempted_at: Option<i64>,
+}
+
+/// Which hand-off marker a rollover was checked against: its granter and
+/// when it was set, and when the marked entry was created. A re-grant of the
+/// same holder DID writes a new entry and a new marker, so a row still owed
+/// never exercises it (#3388 review, L3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct HandOffBinding {
+    pub granted_by: String,
+    pub granted_at: u64,
+    pub entry_created_at: u64,
+}
+
+impl HandOffBinding {
+    /// The binding of `entry`'s marker; `None` when it carries none.
+    pub(crate) fn of(entry: &AclEntry) -> Option<Self> {
+        entry.handoff.as_ref().map(|m| Self {
+            granted_by: m.granted_by.clone(),
+            granted_at: m.granted_at,
+            entry_created_at: entry.created_at,
+        })
+    }
 }
 
 /// What a hand-off's successor holds, as checked before the seal.
@@ -170,15 +206,44 @@ async fn settle(
     rollover: PendingRollover,
 ) -> bool {
     match perform(state, auth, &rollover).await {
-        Ok(()) => {
-            let mut batch = Batch::new();
-            batch.require_unchanged(key.clone(), raw);
-            batch.remove(key);
-            if let Err(e) = state.dids_plans_ks.apply_batch(batch).await {
-                warn!(error = %e, "a settled admin rollover's record could not be dropped; the \
-                     next pass settles it again, which changes nothing");
-            }
+        Ok(Performed::Done) => {
+            drop_row(state, key, raw).await;
             true
+        }
+        Ok(Performed::Never(reason)) => {
+            let PendingRollover {
+                holder,
+                admin_did,
+                context,
+                ..
+            } = &rollover;
+            // Alerted once: the row goes, so no later pass repeats it.
+            error!(
+                security_alert = true,
+                from = %holder,
+                to = %admin_did,
+                context = %context,
+                reason = %reason,
+                "the bundle is sealed, and the admin rollover can never be completed: \
+                 {reason}. The bundle names {admin_did}, which has no entry here; grant it \
+                 with `pnm acl create --did {admin_did} --role admin --contexts {context}` \
+                 if it should administer, and remove {holder} with `pnm acl delete {holder}` \
+                 if it still has an entry. It is not retried"
+            );
+            let detail = format!("never completed: {reason}");
+            audit::record_with_detail_best_effort(
+                &state.audit,
+                "acl.handoff",
+                holder,
+                Some(admin_did),
+                "failure",
+                Some(CHANNEL),
+                Some(context),
+                Some(&detail),
+            )
+            .await;
+            drop_row(state, key, raw).await;
+            false
         }
         Err(e) => {
             let PendingRollover {
@@ -232,24 +297,75 @@ async fn settle(
     }
 }
 
+/// Drop a settled rollover's row, over the bytes it was read as.
+async fn drop_row(state: &ProvisionIntegrationDeps, key: String, raw: Vec<u8>) {
+    let mut batch = Batch::new();
+    batch.require_unchanged(key.clone(), raw);
+    batch.remove(key);
+    if let Err(e) = state.dids_plans_ks.apply_batch(batch).await {
+        warn!(error = %e, "a settled admin rollover's record could not be dropped; the \
+             next pass settles it again, which changes nothing");
+    }
+}
+
+/// How a rollover ended.
+#[derive(Debug)]
+enum Performed {
+    /// Done, now or earlier.
+    Done,
+    /// Can never succeed (#3388 review, L2, L3): why.
+    Never(String),
+}
+
+/// Why the hand-off `binding` names can no longer be exercised from `entry`
+/// at `now`, if it cannot: the entry carries another marker than the one the
+/// answer was checked against, or the marked entry or the granter's recorded
+/// authority expired (VTI-ACL-055). `None` for an entry with no marker. Pure.
+pub(crate) fn never_exercisable(
+    entry: &AclEntry,
+    binding: Option<&HandOffBinding>,
+    now: u64,
+) -> Option<String> {
+    let marker = entry.handoff.as_ref()?;
+    if let Some(b) = binding
+        && HandOffBinding::of(entry).as_ref() != Some(b)
+    {
+        return Some(format!(
+            "the holder's entry carries a hand-off granted by {} at {}, not the one this \
+             answer was checked against (granted by {} at {})",
+            marker.granted_by, marker.granted_at, b.granted_by, b.granted_at
+        ));
+    }
+    if entry.is_expired(now) {
+        return Some("the holder's hand-off entry has expired".into());
+    }
+    if marker.bound.expires_at.is_some_and(|t| t <= now) {
+        return Some("the granter's authority the hand-off is bounded by has expired".into());
+    }
+    None
+}
+
 /// The rollover itself, idempotently.
 async fn perform(
     state: &ProvisionIntegrationDeps,
     auth: Option<&AuthClaims>,
     rollover: &PendingRollover,
-) -> Result<(), AppError> {
+) -> Result<Performed, AppError> {
     let PendingRollover {
         holder,
         admin_did,
         context,
         handoff,
+        marker,
         ..
     } = rollover;
     if holder == admin_did {
-        return Ok(());
+        return Ok(Performed::Done);
     }
     let Some(spec) = handoff else {
-        return super::retire_ephemeral_after_rollover(state, holder, admin_did, context).await;
+        return super::retire_ephemeral_after_rollover(state, holder, admin_did, context)
+            .await
+            .map(|()| Performed::Done);
     };
     let Some(entry) = get_acl_entry(&state.acl_ks, holder).await? else {
         // Exercised already — by another settle — or the entry is gone.
@@ -264,7 +380,7 @@ async fn perform(
                  {admin_did} --role admin --contexts {context}`"
             );
         }
-        return Ok(());
+        return Ok(Performed::Done);
     };
     if entry.handoff.is_none() {
         error!(
@@ -276,7 +392,10 @@ async fn perform(
              so its successor cannot be written from it; grant {admin_did} and remove {holder} \
              by hand"
         );
-        return Ok(());
+        return Ok(Performed::Done);
+    }
+    if let Some(reason) = never_exercisable(&entry, marker.as_ref(), crate::clock::now_secs_u64()) {
+        return Ok(Performed::Never(reason));
     }
     let claims = match auth {
         Some(a) => a.clone(),
@@ -305,14 +424,14 @@ async fn perform(
             .await;
             info!(from = %holder, to = %admin_did, context = %context,
                 "provision-integration handed the holder off to its successor after the answer");
-            Ok(())
+            Ok(Performed::Done)
         }
         // A concurrent settle won: done.
         Err(e) => {
             if get_acl_entry(&state.acl_ks, holder).await?.is_none()
                 && get_acl_entry(&state.acl_ks, admin_did).await?.is_some()
             {
-                Ok(())
+                Ok(Performed::Done)
             } else {
                 Err(e)
             }
