@@ -340,6 +340,33 @@ pub(super) async fn handle_dids_get(
     }
 }
 
+/// `vta/webvh/dids/delete/1.0`'s refusal: a DID not held, or held in a context
+/// the caller cannot reach, is the declared `vta/webvh/dids/delete:notFound`
+/// (with `details.reason`, so a client reading only that still gets a typed
+/// not-found); everything else as any task's. A party retiring an identity
+/// reads `notFound` as "nothing left to delete" (#3179), so it must be the code
+/// the specification declares, not `taskFailed`.
+fn delete_reject(doc: &TrustTask<Value>, err: AppError) -> TrustTaskOutcome {
+    use vti_specs::vta::webvh::dids::delete::v1_0 as delete_v1_0;
+    match err {
+        AppError::NotFound(message) => {
+            let code = delete_v1_0::error_codes::NOT_FOUND;
+            vti_trust_task_server::reject::reject_with_code_because(
+                doc,
+                trust_tasks_rs::TrustTaskCode::Extended {
+                    slug: code.namespace().to_string(),
+                    local: code.local().to_string(),
+                },
+                message,
+                None,
+                vta_sdk::protocols::trust_task_reject_reasons::NOT_FOUND,
+            )
+            .into()
+        }
+        other => app_error_to_reject(doc, other),
+    }
+}
+
 /// `webvh/dids/delete/1.0` — delete a DID locally (+ remote cleanup
 /// when hosted). Admin role on the DID's context.
 pub(super) async fn handle_dids_delete(
@@ -351,9 +378,20 @@ pub(super) async fn handle_dids_delete(
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let log_did = match log_did_of(state, &doc, &req.did).await {
-        Ok(did) => did,
-        Err(reject) => return reject,
+    // A DID this VTA holds no log for is the task's declared `notFound`, as a
+    // DID held in a context the caller cannot reach is (one answer, no oracle).
+    if let Some(reject) = reject_malformed_did(&doc, &req.did) {
+        return reject;
+    }
+    let log_did = match vta_webvh::webvh_store::log_did_for(&state.webvh_ks, &req.did).await {
+        Ok(Some(log_did)) => log_did,
+        Ok(None) => {
+            return delete_reject(
+                &doc,
+                AppError::NotFound(operations::did_webvh::DID_NOT_REACHABLE.into()),
+            );
+        }
+        Err(e) => return app_error_to_reject(&doc, e),
     };
     let did_resolver = match state.did_resolver.as_ref() {
         Some(r) => r,
@@ -376,7 +414,7 @@ pub(super) async fn handle_dids_delete(
     .await
     {
         Ok(body) => success_response(&doc, body),
-        Err(e) => app_error_to_reject(&doc, e),
+        Err(e) => delete_reject(&doc, e),
     }
 }
 
@@ -1242,6 +1280,32 @@ mod tests {
             rendered.contains("invalid character"),
             "the reason must name what is wrong with the argument: {rendered}"
         );
+    }
+
+    /// A DID this VTA does not hold is the declared
+    /// `vta/webvh/dids/delete:notFound`, with the `notFound` discriminator kept
+    /// in `details.reason`. A community retiring a room's DID reads that code as
+    /// "nothing left to delete" (#3179); `taskFailed` read as a refusal for ever.
+    #[test]
+    fn delete_of_a_did_not_held_is_the_declared_not_found() {
+        let did = "did:webvh:QmGone:example.com:room";
+        let outcome = delete_reject(
+            &doc(did),
+            AppError::NotFound(operations::did_webvh::DID_NOT_REACHABLE.into()),
+        );
+        let body: Value = serde_json::from_slice(&outcome.body).expect("JSON body");
+        let rendered = body.to_string();
+        assert!(
+            rendered.contains("vta/webvh/dids/delete:notFound"),
+            "must be the declared code: {rendered}"
+        );
+        assert!(
+            rendered.contains(vta_sdk::protocols::trust_task_reject_reasons::NOT_FOUND),
+            "must keep the reason discriminator: {rendered}"
+        );
+        // Anything else is answered as any task's refusal.
+        let other = delete_reject(&doc(did), AppError::Forbidden("no".into()));
+        assert!(String::from_utf8_lossy(&other.body).contains("permissionDenied"));
     }
 
     /// Other ways an argument fails to be a DID, each refused here rather than

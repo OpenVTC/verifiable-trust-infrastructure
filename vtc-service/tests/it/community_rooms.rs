@@ -4639,7 +4639,7 @@ async fn a_refused_retirement_raises_an_item_with_instructions_and_approving_ret
     assert_eq!(p["message"], "refused by the stand-in");
     assert_eq!(
         p["command"],
-        format!("pnm did-mgmt dids delete {room}"),
+        format!("pnm did-mgmt dids delete {room} --yes"),
         "{p}"
     );
     let how = p["instructions"].as_str().unwrap();

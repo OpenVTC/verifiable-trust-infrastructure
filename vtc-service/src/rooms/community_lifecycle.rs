@@ -1082,20 +1082,42 @@ async fn retire_did(state: &AppState, did: &str) -> Retirement {
         Err(e) => return Retirement::Unavailable(format!("the request could not be formed: {e}")),
     };
     match holder
-        .ask(
+        .ask_answered(
             <did_delete::Payload as Payload>::TYPE_URI,
             payload,
             super::community::SIGN_TIMEOUT,
         )
         .await
     {
-        Ok(_) => Retirement::Retired("retired: the VTA deleted the room's DID and its keys".into()),
+        Ok(Ok(_)) => {
+            Retirement::Retired("retired: the VTA deleted the room's DID and its keys".into())
+        }
         // Nothing left to delete: someone deleted it already (`pnm did-mgmt dids delete`).
-        Err(HolderError::Refused { code, .. }) if code == DID_DELETE_NOT_FOUND => {
+        Ok(Err(error)) if is_did_not_held(&error) => {
             Retirement::Retired("retired: the VTA no longer holds the room's DID".into())
         }
-        Err(HolderError::Refused { code, message }) => Retirement::Refused { code, message },
+        Ok(Err(error)) => Retirement::Refused {
+            code: error["code"].as_str().unwrap_or("unknown").to_string(),
+            message: error["message"].as_str().unwrap_or("").to_string(),
+        },
         Err(HolderError::Unavailable(m)) => Retirement::Unavailable(m),
+        Err(HolderError::Refused { code, message }) => Retirement::Refused { code, message },
+    }
+}
+
+/// Whether a VTA's refusal of `webvh/dids/delete/1.0` says it holds no such DID: the
+/// declared `notFound`, or — from a VTA before it answered that — `taskFailed` with
+/// `details.reason` `notFound`. Either is "nothing left to delete".
+///
+/// The specification's `notFound` also covers a DID held in a context the caller cannot
+/// reach. The community's entry reaches the room's context — it minted the DID there — so
+/// for it the answer means the DID is gone; an entry moved out of that context would read it
+/// as retired while the VTA still holds the DID, which the VTA's own collection then bounds.
+pub fn is_did_not_held(error: &serde_json::Value) -> bool {
+    match error["code"].as_str() {
+        Some(DID_DELETE_NOT_FOUND) => true,
+        Some("taskFailed") => error["details"]["reason"].as_str() == Some("notFound"),
+        _ => false,
     }
 }
 
@@ -1181,7 +1203,7 @@ impl PendingRetirement {
 
 /// The command a VTA administrator runs to delete `did` by hand.
 pub fn retirement_command(did: &str) -> String {
-    format!("pnm did-mgmt dids delete {did}")
+    format!("pnm did-mgmt dids delete {did} --yes")
 }
 
 /// What to do about a room DID the VTA will not delete for this community.
@@ -1673,5 +1695,22 @@ mod tests {
         assert_eq!(backoff(1), Duration::from_secs(30));
         assert_eq!(backoff(3), Duration::from_secs(120));
         assert_eq!(backoff(40), Duration::from_secs(3600));
+    }
+
+    /// Both shapes of "the VTA holds no such DID" count as retired: the declared code, and
+    /// an older VTA's `taskFailed` with `details.reason: notFound` (#3179). Any other
+    /// refusal does not.
+    #[test]
+    fn a_did_not_held_is_recognised_in_both_shapes() {
+        use serde_json::json;
+        assert!(is_did_not_held(&json!({ "code": DID_DELETE_NOT_FOUND })));
+        assert!(is_did_not_held(
+            &json!({ "code": "taskFailed", "details": { "reason": "notFound" } })
+        ));
+        assert!(!is_did_not_held(
+            &json!({ "code": "taskFailed", "details": { "reason": "conflict" } })
+        ));
+        assert!(!is_did_not_held(&json!({ "code": "taskFailed" })));
+        assert!(!is_did_not_held(&json!({ "code": "permissionDenied" })));
     }
 }

@@ -458,7 +458,7 @@ is refused only the ciphertext.
   administrator of its context, and the community's entry there is `initiator` (above), so
   expect a refusal until the specification gives the room's owner a way to retire the room's
   identity (under discussion; it would deactivate the DID rather than delete it). A VTA that
-  answers `notFound` holds nothing left to delete, which counts as done. Otherwise the
+  answers `notFound` (or, before it declared that code, `taskFailed` with `details.reason` `notFound`) holds nothing left to delete, which counts as done. The specification's `notFound` also covers a DID in a context the asker cannot reach; the community's entry minted the DID in that context, so for it the answer means the DID is gone. Otherwise the
   outcome is recorded under `ext["org.openvtc"].lifecycle` (`didRetirement`, and
   `didRetirementPending` with the attempts, the next attempt and the VTA's refusal) and the
   lifecycle worker asks again by itself: from five minutes, doubling with jitter to a day,
@@ -468,7 +468,7 @@ is refused only the ciphertext.
   action-list item per room DID (kind `rooms.didRetirement.review`) for holders of
   `vtc.rooms.manage`. It names the room, its DID, the VTA's code and message, and the fix: a
   VTA administrator of `[rooms.community] context` runs
-  `pnm did-mgmt dids delete <room DID>`, or gives the community's entry what the delete
+  `pnm did-mgmt dids delete <room DID> --yes`, or gives the community's entry what the delete
   needs. **Approve** asks the VTA again at once (the item stays open if it refuses again);
   **decline** dismisses the item for good — the community keeps retrying in the background
   but never raises it for that DID again. The item closes itself when a retry succeeds

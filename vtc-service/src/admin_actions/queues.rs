@@ -1038,7 +1038,12 @@ pub(crate) async fn reconcile(state: &AppState) -> Result<(), AppError> {
         if let Some(pending) = crate::rooms::community_lifecycle::needs_review(&room, now)
             && !open.contains(&room_did_key(&pending.did))
         {
-            raise_room_did_retirement(state, &room, pending).await?;
+            // One room's failure leaves the others' items still raised; the next
+            // reconcile tries it again.
+            if let Err(e) = raise_room_did_retirement(state, &room, pending).await {
+                tracing::warn!(room = %room.room_id, error = %e,
+                    "could not raise the review of a removed room's DID");
+            }
         }
     }
     Ok(())

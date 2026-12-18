@@ -1676,8 +1676,10 @@ When adding a flow, add it here and a line to the root index.
   drop claims on DIDs no longer collectable. Keyspace `collection` is backed up (settings included).
   An identifier is resolved before its keys are loaded (each load is a `key.internal_use` row); one
   that does not resolve loads nothing, and after `UNRESOLVED_PARK_AFTER` failures in a row is
-  parked (`PARKED_RETRY_DELAY`, one warning with the delete command); a held session whose
-  identifier stops resolving is closed (#3179). Never delete an identifier for not resolving.
+  parked (`PARKED_RETRY_DELAY`, one warning with the delete command); a held session is closed
+  after `HELD_CLOSE_AFTER` failures in a row (#3179). A pass where nothing resolved is
+  `Failure::Outage`: backed off, never counted or reset. Never delete an identifier for not
+  resolving.
 - **Code**: `vta-service/src/operations/collection.rs` (+ `_tests.rs`),
   `vta-service/src/messaging/collector.rs`, `vta-service/src/trust_tasks/collection.rs`
   (+ `_tests.rs`), `vta_sdk::client` (`collection_*`), `vta-cli-common/src/commands/collection.rs`.

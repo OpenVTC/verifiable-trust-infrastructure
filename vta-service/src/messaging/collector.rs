@@ -96,12 +96,19 @@ const MAX_RETRY_DELAY: Duration = Duration::from_secs(600);
 pub const UNRESOLVED_PARK_AFTER: u32 = 6;
 /// How often a parked identifier is tried again.
 pub const PARKED_RETRY_DELAY: Duration = Duration::from_secs(6 * 3600);
+/// Failures in a row to resolve a held session's identifier after which the
+/// session is closed: one failed resolution is a blip, not a retirement.
+pub const HELD_CLOSE_AFTER: u32 = 3;
 
 /// Why a session would not open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Failure {
     /// The identifier did not resolve, so no key was loaded.
     Unresolved,
+    /// The identifier did not resolve, but neither did any other this pass:
+    /// the resolver, or this VTA's network, is down. Backed off, never counted
+    /// towards parking — and not a reset of a count already running.
+    Outage,
     /// Anything else.
     Other,
 }
@@ -121,6 +128,7 @@ impl Backoff {
         self.failures = self.failures.saturating_add(1);
         self.unresolved_in_a_row = match why {
             Failure::Unresolved => self.unresolved_in_a_row.saturating_add(1),
+            Failure::Outage => self.unresolved_in_a_row,
             Failure::Other => 0,
         };
         if self.parked() {
@@ -239,8 +247,12 @@ async fn reconcile(
     // its document, or the rotation phase of one of its keys: a switch is a
     // schedule, not a document change, and from it the retiring key is used
     // no more (VTI-KEY-122).
+    // Resolution failures are judged together at the end of the pass: when no
+    // identifier resolved at all, the resolver (or this VTA's network) is
+    // down, and nothing is counted towards closing or parking (#3179 review).
+    let mut any_resolved = false;
+    let mut held_unresolved: Vec<(String, String, String)> = Vec::new();
     for held in state.collection.collecting() {
-        let mut unresolved = None;
         let stale = match desired.get(&held) {
             None => true,
             Some(c) => {
@@ -250,13 +262,14 @@ async fn reconcile(
                 if state.collection.session_fingerprint(&held).as_deref() != Some(current.as_str())
                 {
                     true
-                } else if let Err(e) = identifier_resolves(state, c).await {
-                    // Its token refresh would fail and re-authenticate in a
-                    // loop; closed, and retried like a session that would not
-                    // open (#3179).
-                    unresolved = Some((c.identifier.clone(), e));
-                    true
                 } else {
+                    match identifier_resolves(state, c).await {
+                        Ok(()) => {
+                            any_resolved = true;
+                            retry.remove(&held);
+                        }
+                        Err(e) => held_unresolved.push((held.clone(), c.identifier.clone(), e)),
+                    }
                     false
                 }
             }
@@ -266,28 +279,70 @@ async fn reconcile(
             state.collection.stop(&held).await;
             debug!(identifier = %held, "collection connection closed");
         }
-        if let Some((identifier, e)) = unresolved {
-            note_failure(retry, held, &identifier, Failure::Unresolved, &e);
-        }
     }
     retry.retain(|k, _| desired.contains_key(k));
 
-    for (key, cand) in desired {
+    // Resolved before the keys are loaded: each load is an audit row, and the
+    // mediator authenticates the session by resolving the identifier, so one
+    // that does not resolve cannot open (#3179).
+    let mut ready: Vec<(String, &Candidate)> = Vec::new();
+    let mut due_unresolved: Vec<(String, String, String)> = Vec::new();
+    for (key, cand) in &desired {
         if shutdown.is_cancelled() {
             break;
         }
-        if state.collection.is_collecting(&key) {
+        if state.collection.is_collecting(key) {
             continue;
         }
-        if retry.get(&key).is_some_and(|(at, _)| Instant::now() < *at) {
+        if retry.get(key).is_some_and(|(at, _)| Instant::now() < *at) {
             continue;
         }
-        // Resolved before the keys are loaded: each load is an audit row, and
-        // the mediator authenticates the session by resolving the identifier,
-        // so one that does not resolve cannot open (#3179).
-        if let Err(e) = identifier_resolves(state, cand).await {
-            note_failure(retry, key, &cand.identifier, Failure::Unresolved, &e);
+        match identifier_resolves(state, cand).await {
+            Ok(()) => {
+                any_resolved = true;
+                ready.push((key.clone(), *cand));
+            }
+            Err(e) => due_unresolved.push((key.clone(), cand.identifier.clone(), e)),
+        }
+    }
+    let outage = !any_resolved && held_unresolved.len() + due_unresolved.len() >= 2;
+    let why = if outage {
+        Failure::Outage
+    } else {
+        Failure::Unresolved
+    };
+
+    // A held session whose identifier keeps failing to resolve: its token
+    // refresh would fail and re-authenticate in a loop, so it is closed after
+    // [`HELD_CLOSE_AFTER`] failures in a row and retried like a session that
+    // would not open.
+    for (key, identifier, e) in held_unresolved {
+        if outage {
+            debug!(identifier = %identifier, error = %e,
+                "a held identifier did not resolve, nor did any other: kept open");
             continue;
+        }
+        let mut backoff = retry.get(&key).map(|(_, b)| *b).unwrap_or_default();
+        let (delay, _) = backoff.fail(Failure::Unresolved);
+        retry.insert(key.clone(), (Instant::now() + delay, backoff));
+        if backoff.unresolved_in_a_row >= HELD_CLOSE_AFTER {
+            let _guard = state.collection.lock_identifier(&key).await;
+            state.collection.stop(&key).await;
+            warn!(identifier = %identifier, error = %e,
+                "closed a collection connection: its identifier has not resolved \
+                 {HELD_CLOSE_AFTER} times in a row");
+        } else {
+            debug!(identifier = %identifier, error = %e,
+                "a held identifier did not resolve; kept open for now");
+        }
+    }
+    for (key, identifier, e) in due_unresolved {
+        note_failure(retry, key, &identifier, why, &e);
+    }
+
+    for (key, cand) in ready {
+        if shutdown.is_cancelled() {
+            break;
         }
         let _guard = state.collection.lock_identifier(&key).await;
         // Re-read under the lock: a grant that landed since the plan was made
@@ -338,6 +393,10 @@ fn note_failure(
     } else if why == Failure::Unresolved {
         warn!(identifier = %identifier, error = %error, retry_in = ?delay,
             "could not open a collection connection: the identifier does not resolve");
+    } else if why == Failure::Outage {
+        warn!(identifier = %identifier, error = %error, retry_in = ?delay,
+            "could not open a collection connection: no identifier resolves (the resolver or \
+             this VTA's network may be down); not counted towards parking");
     } else {
         warn!(identifier = %identifier, error = %error, retry_in = ?delay,
             "could not open a collection connection");
@@ -914,6 +973,24 @@ mod tests {
             }
         }
         assert_eq!(parked_reports, 1, "the parking is reported once");
+    }
+
+    /// A pass in which nothing resolved (the resolver is down) backs off but
+    /// neither counts towards parking nor resets a count already running.
+    #[test]
+    fn an_outage_neither_parks_nor_resets_the_count() {
+        let mut b = Backoff::default();
+        for _ in 0..50 {
+            let (delay, parked_now) = b.fail(Failure::Outage);
+            assert!(!parked_now && delay <= MAX_RETRY_DELAY);
+        }
+        assert!(!b.parked());
+        for _ in 1..UNRESOLVED_PARK_AFTER {
+            b.fail(Failure::Unresolved);
+        }
+        b.fail(Failure::Outage);
+        let (_, parked_now) = b.fail(Failure::Unresolved);
+        assert!(parked_now, "the outage left the running count alone");
     }
 
     /// Only failures to resolve, in a row, park: any other failure resets the
