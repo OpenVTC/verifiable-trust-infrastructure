@@ -1,0 +1,34 @@
+[
+  {
+    "note": "Missing `code`.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "state": "kT9xQ2mV7pL4sR8wZ1nB5cD3"
+    }
+  },
+  {
+    "note": "A `state` too short to be one the Wallet made.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "state": "abc",
+      "code": "c_1"
+    }
+  },
+  {
+    "note": "A `code` with a space.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "state": "kT9xQ2mV7pL4sR8wZ1nB5cD3",
+      "code": "c 1"
+    }
+  },
+  {
+    "note": "Unknown member.",
+    "payload": {
+      "instrumentId": "ins_1",
+      "state": "kT9xQ2mV7pL4sR8wZ1nB5cD3",
+      "code": "c_1",
+      "redirectUri": "https://wallet.example/cb"
+    }
+  }
+]

@@ -19,8 +19,8 @@ use crate::link::{GrantRecord, LinkConfig, LinkGrants, LinkRail, PendingGrant};
 use crate::model::PaymentReference;
 use crate::money::{Currency, Money};
 use crate::rail::{
-    EnrolOutcome, EnrolRequest, MintOutcome, MintRequest, ProviderState, Rail, RailError,
-    RevokeOutcome,
+    EnrolOutcome, EnrolRequest, EnrolReturn, MintOutcome, MintRequest, ProviderState, Rail,
+    RailError, RevokeOutcome,
 };
 
 const OWNER: &str = "did:example:owner";
@@ -373,10 +373,7 @@ async fn linked<'a>(
     };
     link.state.lock().unwrap().challenge = Some(query_value(&url, "code_challenge"));
     let state = query_value(&url, "state");
-    assert_eq!(
-        rail.finish_authorization(&state, "code-1").await.unwrap(),
-        "enr-1"
-    );
+    finish(&rail, "enr-1", &state, "code-1").await.unwrap();
     let Ok(EnrolOutcome::Enrolled {
         provider_reference, ..
     }) = enrol().await
@@ -384,6 +381,22 @@ async fn linked<'a>(
         panic!("not enrolled");
     };
     (rail, provider_reference)
+}
+
+/// Hands the rail what Link returned for an enrolment of the owner's.
+async fn finish<H: HttpFetch, G: LinkGrants>(
+    rail: &LinkRail<H, G>,
+    enrolment: &str,
+    state: &str,
+    code: &str,
+) -> Result<(), RailError> {
+    rail.finish_enrolment(EnrolReturn {
+        owner: OWNER.to_owned(),
+        idempotency_key: enrolment.to_owned(),
+        state: state.to_owned(),
+        code: Zeroizing::new(code.to_owned()),
+    })
+    .await
 }
 
 fn request(reference: &str, key: &str) -> MintRequest {
@@ -461,8 +474,8 @@ async fn enrolment_is_an_oauth_consent_with_pkce_and_chooses_the_eligible_defaul
     link.state.lock().unwrap().challenge = Some(query_value(&url, "code_challenge"));
     let state = query_value(&url, "state");
     // A wrong code ends the attempt: the state is single use.
-    assert!(rail.finish_authorization(&state, "code-x").await.is_err());
-    assert!(rail.finish_authorization(&state, "code-1").await.is_err());
+    assert!(finish(&rail, "enr-1", &state, "code-x").await.is_err());
+    assert!(finish(&rail, "enr-1", &state, "code-1").await.is_err());
 
     // A new attempt: a new page with a new state.
     let Ok(EnrolOutcome::Continue { url: again }) = enrol(OWNER).await else {
@@ -470,7 +483,7 @@ async fn enrolment_is_an_oauth_consent_with_pkce_and_chooses_the_eligible_defaul
     };
     assert_ne!(query_value(&again, "state"), state);
     link.state.lock().unwrap().challenge = Some(query_value(&again, "code_challenge"));
-    rail.finish_authorization(&query_value(&again, "state"), "code-1")
+    finish(&rail, "enr-1", &query_value(&again, "state"), "code-1")
         .await
         .unwrap();
     let token_call = link
@@ -511,7 +524,7 @@ async fn an_account_outside_the_configured_countries_is_refused_and_unlinked() {
         panic!("no consent page");
     };
     link.state.lock().unwrap().challenge = Some(query_value(&url, "code_challenge"));
-    rail.finish_authorization(&query_value(&url, "state"), "code-1")
+    finish(&rail, "enr-1", &query_value(&url, "state"), "code-1")
         .await
         .unwrap();
     assert!(matches!(enrol().await, Err(RailError::Rejected(_))));
@@ -653,5 +666,69 @@ async fn a_charged_or_finished_spend_request_is_already_gone_when_revoked() {
         ProviderState::Used {
             charge: "lsrq_1".to_owned()
         }
+    );
+}
+
+#[tokio::test]
+async fn a_state_answers_only_for_its_own_enrolment_and_a_repeat_after_success_converges() {
+    let link = FakeLink::new();
+    let grants = Grants::default();
+    let rail = LinkRail::new(&link, &grants, config()).unwrap();
+    let start = |key: &str| {
+        rail.enrol(EnrolRequest {
+            owner: OWNER.to_owned(),
+            idempotency_key: key.to_owned(),
+        })
+    };
+    let Ok(EnrolOutcome::Continue { url: first }) = start("enr-1").await else {
+        panic!("no consent page");
+    };
+    let Ok(EnrolOutcome::Continue { url: second }) = start("enr-2").await else {
+        panic!("no consent page");
+    };
+    link.state.lock().unwrap().challenge = Some(query_value(&first, "code_challenge"));
+    let state = query_value(&first, "state");
+    // The first enrolment's state, handed in for the second: refused, and
+    // neither authorization is used up by it.
+    assert!(matches!(
+        finish(&rail, "enr-2", &state, "code-1").await,
+        Err(RailError::Rejected(_))
+    ));
+    assert!(grants.pending.lock().unwrap().contains_key(&state));
+    assert!(
+        grants
+            .pending
+            .lock()
+            .unwrap()
+            .contains_key(&query_value(&second, "state"))
+    );
+    // Another owner under the right enrolment and state: refused too.
+    assert!(matches!(
+        rail.finish_enrolment(EnrolReturn {
+            owner: "did:example:other".to_owned(),
+            idempotency_key: "enr-1".to_owned(),
+            state: state.clone(),
+            code: Zeroizing::new("code-1".to_owned()),
+        })
+        .await,
+        Err(RailError::Rejected(_))
+    ));
+    finish(&rail, "enr-1", &state, "code-1").await.unwrap();
+    // The reply was lost and the owner's app sends it again.
+    finish(&rail, "enr-1", &state, "code-1").await.unwrap();
+    let exchanges = link
+        .sent()
+        .iter()
+        .filter(|r| form_value(&r.body, "grant_type").as_deref() == Some("authorization_code"))
+        .count();
+    assert_eq!(exchanges, 1, "the code is exchanged once");
+
+    // Deleting the instrument ends the grant at Link and here.
+    rail.forget_enrolment("enr-1").await.unwrap();
+    assert!(!grants.grants.lock().unwrap().contains_key("enr-1"));
+    assert!(
+        link.sent()
+            .iter()
+            .any(|r| r.url == "https://login.link.com/auth/revoke")
     );
 }

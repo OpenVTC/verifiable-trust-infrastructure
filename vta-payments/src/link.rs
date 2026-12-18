@@ -8,8 +8,9 @@
 //! - `login.link.com`, as the operator's own OAuth confidential client
 //!   (decision 1: each operator registers one). **enrol** sends the owner's
 //!   device to Link's consent page (authorization code with PKCE `S256`); the
-//!   host's callback hands the code to [`LinkRail::finish_authorization`],
-//!   which exchanges it. The refresh token is kept in [`LinkGrants`], never
+//!   owner's application hands the returned state and code back
+//!   (`payments/instruments/authorize`, [`Rail::finish_enrolment`]), and the
+//!   rail exchanges the code itself. The refresh token is kept in [`LinkGrants`], never
 //!   here, and is replaced on every refresh because Link rotates it.
 //! - `api.link.com`, with the owner's access token. **mint** creates a spend
 //!   request for a `shared_payment_token` only (the default kind may be a
@@ -46,8 +47,9 @@ use crate::model::{DeploymentMode, PaymentReference, RailId};
 use crate::money::Currency;
 use crate::rail::{
     Credential, CredentialKind, CredentialRef, CredentialSecret, Cursor, EnrolOutcome,
-    EnrolRequest, EnrolmentKind, EventPage, MintOutcome, MintRequest, ProviderEnforcement,
-    ProviderRecord, ProviderState, Rail, RailDescriptor, RailError, Reporting, RevokeOutcome,
+    EnrolRequest, EnrolReturn, EnrolmentKind, EventPage, MintOutcome, MintRequest,
+    ProviderEnforcement, ProviderRecord, ProviderState, Rail, RailDescriptor, RailError, Reporting,
+    RevokeOutcome,
 };
 
 /// The rail's identifier.
@@ -577,14 +579,28 @@ impl<H: HttpFetch, G: LinkGrants> LinkRail<H, G> {
         )
     }
 
-    /// Finishes an authorization: the host's redirect callback passes the
-    /// `state` and `code` Link sent back. The state is single use. Returns
-    /// the enrolment's idempotency key, so the host can tell the owner's app
-    /// to repeat its enrolment.
-    pub async fn finish_authorization(&self, state: &str, code: &str) -> Result<String, RailError> {
-        let Some(pending) = self.grants.take_pending(state).await? else {
+    /// Takes the state and code Link returned for an enrolment, and
+    /// exchanges the code. The state must be the one this enrolment's
+    /// authorization was started under, and is used once: it is taken
+    /// before the code is sent.
+    async fn exchange(&self, enrolment: EnrolReturn) -> Result<(), RailError> {
+        let grant = grant_name(&enrolment.idempotency_key)?;
+        let waiting = self.grants.pending_for(grant).await?;
+        let ours = waiting.as_ref().is_some_and(|(state, pending)| {
+            *state == enrolment.state && pending.owner == enrolment.owner
+        });
+        if !ours {
+            // A repeat after success finds the state used and the grant made.
+            return match self.grants.grant(grant).await? {
+                Some(record) if record.owner == enrolment.owner && waiting.is_none() => Ok(()),
+                _ => Err(RailError::Rejected(
+                    "no Link authorization of this enrolment is waiting under that state".into(),
+                )),
+            };
+        }
+        let Some(pending) = self.grants.take_pending(&enrolment.state).await? else {
             return Err(RailError::Rejected(
-                "no Link authorization is waiting under that state".into(),
+                "no Link authorization of this enrolment is waiting under that state".into(),
             ));
         };
         let answer = self
@@ -592,7 +608,7 @@ impl<H: HttpFetch, G: LinkGrants> LinkRail<H, G> {
                 &[
                     ("grant_type", "authorization_code"),
                     ("redirect_uri", self.config.redirect_uri.as_str()),
-                    ("code", code),
+                    ("code", enrolment.code.as_str()),
                     ("code_verifier", pending.verifier.as_str()),
                 ],
                 "/auth/token",
@@ -600,9 +616,8 @@ impl<H: HttpFetch, G: LinkGrants> LinkRail<H, G> {
             .await;
         match answer {
             Answer::Ok(tokens) => {
-                self.keep_tokens(&pending.enrolment, pending.owner, &tokens)
-                    .await?;
-                Ok(pending.enrolment)
+                self.keep_tokens(grant, pending.owner, &tokens).await?;
+                Ok(())
             }
             Answer::Refused { code, .. } => Err(RailError::Rejected(format!(
                 "Link refused the authorization: {code}"
@@ -787,6 +802,14 @@ impl<H: HttpFetch, G: LinkGrants> Rail for LinkRail<H, G> {
             )
             .await?;
         Ok(EnrolOutcome::Continue { url })
+    }
+
+    async fn finish_enrolment(&self, enrolment: EnrolReturn) -> Result<(), RailError> {
+        self.exchange(enrolment).await
+    }
+
+    async fn forget_enrolment(&self, idempotency_key: &str) -> Result<(), RailError> {
+        self.unlink(grant_name(idempotency_key)?).await
     }
 
     async fn mint(&self, request: MintRequest) -> Result<MintOutcome, RailError> {

@@ -93,6 +93,48 @@ pub struct PaymentsConfig {
     /// The Stripe rail (`[payments.stripe]`). Absent, no Stripe rail runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stripe: Option<StripePaymentsConfig>,
+    /// The Stripe Link rail (`[payments.link]`). Absent, no Link rail runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<LinkPaymentsConfig>,
+}
+
+/// The Stripe Link rail (`[payments.link]`): Shared Payment Tokens from an
+/// owner's own Link wallet, each approved by the owner in Link
+/// (docs/05-design-notes/payments-link-rail.md).
+///
+/// This VTA's operator registers its own Link OAuth client with Stripe. Its
+/// client secret is **not** here: it is the secret of an external account
+/// (`external/accounts/*`, model `static-secret`, driver
+/// `stripe-link-oauth-client`) named below, read each time the rail is used.
+/// Until it is set, and again after a restore, the rail answers
+/// "unavailable".
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct LinkPaymentsConfig {
+    /// The trust context of the external account holding the client secret.
+    pub context: String,
+    /// That account's id.
+    pub account: String,
+    /// The OAuth client's id, from the Stripe Dashboard.
+    pub client_id: String,
+    /// The Stripe publishable key the client was registered with
+    /// (`pk_live_…` or `pk_test_…`).
+    pub publishable_key: String,
+    /// The registered redirect URI: the page of the owner's application that
+    /// hands the returned state and code to this VTA with
+    /// `payments/instruments/authorize`. HTTPS.
+    pub redirect_uri: String,
+    /// The ISO 4217 currencies to pay in. Default `["USD"]`.
+    #[serde(default = "default_stripe_currencies")]
+    pub currencies: Vec<String>,
+    /// The countries (ISO 3166-1 alpha-2) an owner's Link account may be in.
+    /// Required, with no default: Link serves agent payments to customers in
+    /// `US` and `CA`, and a country not listed is refused at enrolment.
+    pub owner_countries: Vec<String>,
+    /// Ask Link for test spend requests: no money moves. Default false.
+    #[serde(default)]
+    pub test_mode: bool,
 }
 
 /// The Stripe rail (`[payments.stripe]`): Shared Payment Tokens from cards
@@ -139,6 +181,7 @@ impl PaymentsConfig {
             simulated: true,
             allow_unverified_sellers: false,
             stripe: None,
+            link: None,
         }
     }
 }

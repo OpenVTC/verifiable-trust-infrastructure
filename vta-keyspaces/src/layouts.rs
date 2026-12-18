@@ -2091,6 +2091,33 @@ pub const PAYMENTS_INSTRUMENTS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     ],
 };
 
+/// [`PAYMENTS_LINK_GRANTS`]. Visible: the literal heads. A state is
+/// base64url and an enrolment an instrument id: neither holds NUL.
+pub const PAYMENTS_LINK_GRANTS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
+    keyspace: PAYMENTS_LINK_GRANTS,
+    families: &[
+        // `state:<state>`: an authorization waiting for its code. Point reads.
+        Family {
+            name: "state",
+            head: b"state:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `enrol:<enrolment>`: the state an enrolment's authorization waits
+        // under. Point reads.
+        Family {
+            name: "enrol",
+            head: b"enrol:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `grant:<enrolment>`: a finished link. Point reads.
+        Family {
+            name: "grant",
+            head: b"grant:",
+            segments: &[Segment::hidden_rest()],
+        },
+    ],
+};
+
 /// [`PAYMENTS_LEDGER`]. Visible: the literal heads.
 pub const PAYMENTS_LEDGER_LAYOUT: KeyspaceLayout = KeyspaceLayout {
     keyspace: PAYMENTS_LEDGER,
@@ -2169,6 +2196,7 @@ pub static LAYOUTS: &[KeyspaceLayout] = &[
     HCP_SETTINGS_LAYOUT,
     PAYMENTS_INSTRUMENTS_LAYOUT,
     PAYMENTS_LEDGER_LAYOUT,
+    PAYMENTS_LINK_GRANTS_LAYOUT,
 ];
 
 #[cfg(test)]

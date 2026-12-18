@@ -1533,6 +1533,12 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
         RetrySafe,
     ),
     (trust_tasks::TASK_PAYMENTS_INSTRUMENTS_RESUME_0_1, RetrySafe),
+    // Converges: a repeat after success finds the state used and the
+    // account linked, and answers the instrument as it stands.
+    (
+        trust_tasks::TASK_PAYMENTS_INSTRUMENTS_AUTHORIZE_0_1,
+        RetrySafe,
+    ),
     (trust_tasks::TASK_PAYMENTS_INSTRUMENTS_DELETE_0_1, RetrySafe),
     // The limits given replace the limits held.
     (trust_tasks::TASK_PAYMENTS_POLICY_SET_0_1, RetrySafe),

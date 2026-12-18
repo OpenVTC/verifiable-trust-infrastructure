@@ -5,9 +5,11 @@
 //! profile, and chooses its rails from `[payments]`.
 //!
 //! The Stripe rail runs when `[payments.stripe]` names the external account
-//! holding its restricted key ([`StripeAccountRail`]). The key is read from
-//! that account each time the rail is used and never kept in config. With no
-//! rail configured the tasks are served and nothing can be enrolled.
+//! holding its restricted key ([`StripeAccountRail`]), and the Link rail when
+//! `[payments.link]` names the one holding its OAuth client secret
+//! ([`LinkAccountRail`]). Each secret is read from its account each time the
+//! rail is used and never kept in config. With no rail configured the tasks
+//! are served and nothing can be enrolled.
 //!
 //! A seller named by its DID is paid over the `payments/seller/*` Trust Tasks
 //! ([`vta_payments::trust_task_checkout`]); this module carries them
@@ -20,12 +22,13 @@ use async_trait::async_trait;
 use vta_payments::checkout::CheckoutProtocol;
 use vta_payments::engine::EngineConfig;
 use vta_payments::http::{HttpError, HttpFetch, HttpRequest, HttpResponse};
+use vta_payments::link::{GrantRecord, LinkConfig, LinkGrants, LinkRail, PendingGrant};
 use vta_payments::model::{DeploymentMode, PaymentReference};
 use vta_payments::money::Currency;
 use vta_payments::mpp_checkout::MppCheckout;
 use vta_payments::rail::{
-    CredentialRef, Cursor, EnrolOutcome, EnrolRequest, EventPage, MintOutcome, MintRequest,
-    ProviderRecord, Rail, RailDescriptor, RailError, RevokeOutcome,
+    CredentialRef, Cursor, EnrolOutcome, EnrolRequest, EnrolReturn, EventPage, MintOutcome,
+    MintRequest, ProviderRecord, Rail, RailDescriptor, RailError, RevokeOutcome,
 };
 use vta_payments::service::Payments;
 use vta_payments::simulated::SimulatedRail;
@@ -120,6 +123,9 @@ impl PaymentsState {
             contexts: open(crate::keyspaces::CONTEXTS)?,
             acl: open(crate::keyspaces::ACL)?,
         });
+        // Opened even with no Link rail, so the keyspace exists for the
+        // backup census and a restore.
+        let link_grants = open(crate::keyspaces::PAYMENTS_LINK_GRANTS)?;
         let stores = PaymentStores::open_with(open)
             .map_err(|e| AppError::Internal(format!("payments keyspaces: {e}")))?;
         let mut simulated_seller = None;
@@ -146,18 +152,30 @@ impl PaymentsState {
         } else {
             let mut rails: Vec<Arc<dyn Rail>> = Vec::new();
             if let Some(stripe) = &config.stripe {
-                rails.push(Arc::new(StripeAccountRail::new(stripe, keys)?));
+                rails.push(Arc::new(StripeAccountRail::new(stripe, keys.clone())?));
             }
-            // Plain MPP over HTTPS, in the mode the Stripe rail runs in: a
-            // seller's challenge for the other mode is refused. Live unless
-            // `[payments.stripe] test_mode` says otherwise.
-            let test_mode = config
+            if let Some(link) = &config.link {
+                let grants = KeyspaceLinkGrants { ks: link_grants };
+                rails.push(Arc::new(LinkAccountRail::new(link, keys, grants)?));
+            }
+            // Plain MPP over HTTPS, in the mode the rails run in: a seller's
+            // challenge for the other mode is refused. Live unless the rails'
+            // `test_mode` says otherwise, and every rail must say the same.
+            let modes: Vec<bool> = config
                 .stripe
-                .as_ref()
-                .is_some_and(|stripe| stripe.test_mode);
+                .iter()
+                .map(|stripe| stripe.test_mode)
+                .chain(config.link.iter().map(|link| link.test_mode))
+                .collect();
+            if modes.windows(2).any(|pair| pair[0] != pair[1]) {
+                return Err(AppError::Config(
+                    "[payments.stripe] test_mode and [payments.link] test_mode must agree".into(),
+                ));
+            }
+            let test_mode = modes.first().copied().unwrap_or(false);
             if test_mode {
                 tracing::warn!(
-                    "[payments.stripe] test_mode = true: only a Stripe test key and \
+                    "[payments] test_mode = true: only provider test modes and \
                      sellers in test mode are used. No money moves."
                 );
             }
@@ -401,6 +419,416 @@ impl Rail for StripeAccountRail {
 
     async fn enrol(&self, request: EnrolRequest) -> Result<EnrolOutcome, RailError> {
         self.rail().await?.enrol(request).await
+    }
+
+    async fn mint(&self, request: MintRequest) -> Result<MintOutcome, RailError> {
+        self.rail().await?.mint(request).await
+    }
+
+    async fn revoke(&self, credential: &CredentialRef) -> Result<RevokeOutcome, RailError> {
+        self.rail().await?.revoke(credential).await
+    }
+
+    async fn lookup(&self, key: &PaymentReference) -> Result<Option<ProviderRecord>, RailError> {
+        self.rail().await?.lookup(key).await
+    }
+
+    async fn lookup_request(
+        &self,
+        request: &MintRequest,
+    ) -> Result<Option<ProviderRecord>, RailError> {
+        self.rail().await?.lookup_request(request).await
+    }
+
+    async fn events(&self, since: Cursor) -> Result<EventPage, RailError> {
+        self.rail().await?.events(since).await
+    }
+}
+
+/// How long an owner has to finish a Link authorization. Link wants the code
+/// exchanged within ten minutes of its issue; the owner also needs time to
+/// sign in.
+const LINK_AUTHORIZATION_TTL: chrono::Duration = chrono::Duration::minutes(30);
+
+/// An authorization started and not yet finished (`state:<state>`). Its
+/// PKCE verifier is a secret, so the row derives nothing: it is written and
+/// read by hand ([`LinkStateRow::to_bytes`]), in wiped buffers.
+struct LinkStateRow {
+    enrolment: String,
+    owner: String,
+    verifier: zeroize::Zeroizing<String>,
+    started_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// A finished link (`grant:<enrolment>`). Its refresh token is a secret, so
+/// the row derives nothing, as [`LinkStateRow`].
+struct LinkGrantRow {
+    owner: String,
+    refresh_token: zeroize::Zeroizing<String>,
+}
+
+/// The string member `name` of a stored row.
+fn member(row: &serde_json::Value, name: &str) -> Result<String, RailError> {
+    row.get(name)
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| unavailable(format!("a Link grants row has no `{name}`")))
+}
+
+fn to_bytes(row: serde_json::Value) -> Result<zeroize::Zeroizing<Vec<u8>>, RailError> {
+    serde_json::to_vec(&row)
+        .map(zeroize::Zeroizing::new)
+        .map_err(unavailable)
+}
+
+impl LinkStateRow {
+    fn to_bytes(&self) -> Result<zeroize::Zeroizing<Vec<u8>>, RailError> {
+        to_bytes(serde_json::json!({
+            "enrolment": self.enrolment,
+            "owner": self.owner,
+            "verifier": self.verifier.as_str(),
+            "startedAt": self.started_at,
+        }))
+    }
+
+    fn from_bytes(raw: &[u8]) -> Result<Self, RailError> {
+        let row: serde_json::Value = serde_json::from_slice(raw).map_err(unavailable)?;
+        Ok(Self {
+            enrolment: member(&row, "enrolment")?,
+            owner: member(&row, "owner")?,
+            verifier: zeroize::Zeroizing::new(member(&row, "verifier")?),
+            started_at: member(&row, "startedAt")?.parse().map_err(unavailable)?,
+        })
+    }
+
+    fn into_pending(self) -> PendingGrant {
+        PendingGrant {
+            enrolment: self.enrolment,
+            owner: self.owner,
+            verifier: self.verifier,
+        }
+    }
+}
+
+impl LinkGrantRow {
+    fn to_bytes(&self) -> Result<zeroize::Zeroizing<Vec<u8>>, RailError> {
+        to_bytes(serde_json::json!({
+            "owner": self.owner,
+            "refreshToken": self.refresh_token.as_str(),
+        }))
+    }
+
+    fn from_bytes(raw: &[u8]) -> Result<Self, RailError> {
+        let row: serde_json::Value = serde_json::from_slice(raw).map_err(unavailable)?;
+        Ok(Self {
+            owner: member(&row, "owner")?,
+            refresh_token: zeroize::Zeroizing::new(member(&row, "refreshToken")?),
+        })
+    }
+}
+
+/// Owners' Link authorizations, in `payments_link_grants` (sealed, never
+/// backed up). No row's `Debug` is printed: two hold secrets.
+#[derive(Clone)]
+struct KeyspaceLinkGrants {
+    ks: KeyspaceHandle,
+}
+
+fn unavailable<E: std::fmt::Display>(error: E) -> RailError {
+    tracing::warn!(%error, "the Link grants could not be read or written");
+    RailError::Unavailable
+}
+
+impl KeyspaceLinkGrants {
+    async fn state(&self, state: &str) -> Result<Option<LinkStateRow>, RailError> {
+        let raw = self
+            .ks
+            .get_raw(format!("state:{state}"))
+            .await
+            .map_err(unavailable)?
+            .map(zeroize::Zeroizing::new);
+        let row = raw.map(|raw| LinkStateRow::from_bytes(&raw)).transpose()?;
+        // A lapsed authorization is no authorization.
+        Ok(row.filter(|row| chrono::Utc::now() - row.started_at < LINK_AUTHORIZATION_TTL))
+    }
+}
+
+#[async_trait]
+impl LinkGrants for KeyspaceLinkGrants {
+    async fn begin(&self, state: &str, pending: PendingGrant) -> Result<(), RailError> {
+        // A new authorization replaces the enrolment's earlier one.
+        let earlier: Option<String> = self
+            .ks
+            .get(format!("enrol:{}", pending.enrolment))
+            .await
+            .map_err(unavailable)?;
+        if let Some(earlier) = earlier {
+            self.ks
+                .remove(format!("state:{earlier}"))
+                .await
+                .map_err(unavailable)?;
+        }
+        let row = LinkStateRow {
+            enrolment: pending.enrolment.clone(),
+            owner: pending.owner,
+            verifier: pending.verifier,
+            started_at: chrono::Utc::now(),
+        };
+        self.ks
+            .insert_raw(
+                format!("state:{state}"),
+                std::mem::take(&mut *row.to_bytes()?),
+            )
+            .await
+            .map_err(unavailable)?;
+        self.ks
+            .insert(format!("enrol:{}", pending.enrolment), &state.to_owned())
+            .await
+            .map_err(unavailable)
+    }
+
+    async fn pending_for(
+        &self,
+        enrolment: &str,
+    ) -> Result<Option<(String, PendingGrant)>, RailError> {
+        let state: Option<String> = self
+            .ks
+            .get(format!("enrol:{enrolment}"))
+            .await
+            .map_err(unavailable)?;
+        let Some(state) = state else {
+            return Ok(None);
+        };
+        Ok(self
+            .state(&state)
+            .await?
+            .filter(|row| row.enrolment == enrolment)
+            .map(|row| (state, row.into_pending())))
+    }
+
+    async fn take_pending(&self, state: &str) -> Result<Option<PendingGrant>, RailError> {
+        // Taken in one step, so two hand-ins of one state exchange once.
+        let raw = self
+            .ks
+            .take_raw(format!("state:{state}"))
+            .await
+            .map_err(unavailable)?;
+        let Some(raw) = raw.map(zeroize::Zeroizing::new) else {
+            return Ok(None);
+        };
+        let row = LinkStateRow::from_bytes(&raw)?;
+        self.ks
+            .remove(format!("enrol:{}", row.enrolment))
+            .await
+            .map_err(unavailable)?;
+        if chrono::Utc::now() - row.started_at >= LINK_AUTHORIZATION_TTL {
+            return Ok(None);
+        }
+        Ok(Some(row.into_pending()))
+    }
+
+    async fn grant(&self, grant: &str) -> Result<Option<GrantRecord>, RailError> {
+        let raw = self
+            .ks
+            .get_raw(format!("grant:{grant}"))
+            .await
+            .map_err(unavailable)?
+            .map(zeroize::Zeroizing::new);
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let row = LinkGrantRow::from_bytes(&raw)?;
+        Ok(Some(GrantRecord {
+            owner: row.owner,
+            refresh_token: row.refresh_token,
+        }))
+    }
+
+    async fn put_grant(&self, grant: &str, record: GrantRecord) -> Result<(), RailError> {
+        let row = LinkGrantRow {
+            owner: record.owner,
+            refresh_token: record.refresh_token,
+        };
+        self.ks
+            .insert_raw(
+                format!("grant:{grant}"),
+                std::mem::take(&mut *row.to_bytes()?),
+            )
+            .await
+            .map_err(unavailable)
+    }
+
+    async fn forget(&self, grant: &str) -> Result<(), RailError> {
+        self.ks
+            .remove(format!("grant:{grant}"))
+            .await
+            .map_err(unavailable)
+    }
+}
+
+/// The Link rail, with the OAuth client secret held as an external
+/// account's secret, read the way [`StripeAccountRail`] reads its key.
+pub struct LinkAccountRail {
+    source: StripeKeySource,
+    grants: KeyspaceLinkGrants,
+    context: String,
+    account: String,
+    client_id: String,
+    publishable_key: String,
+    redirect_uri: String,
+    currencies: Vec<Currency>,
+    owner_countries: Vec<String>,
+    test_mode: bool,
+    built: tokio::sync::Mutex<Option<(String, Arc<LinkRail<ForeignFetch, KeyspaceLinkGrants>>)>>,
+}
+
+impl LinkAccountRail {
+    fn new(
+        config: &crate::config::LinkPaymentsConfig,
+        source: StripeKeySource,
+        grants: KeyspaceLinkGrants,
+    ) -> Result<Self, AppError> {
+        let invalid = |what: &str| AppError::Config(format!("[payments.link] {what}"));
+        if !config.redirect_uri.starts_with("https://") {
+            return Err(invalid("redirect_uri must be an https URL"));
+        }
+        if config.client_id.is_empty() {
+            return Err(invalid("client_id must be set"));
+        }
+        if !(config.publishable_key.starts_with("pk_live_")
+            || config.publishable_key.starts_with("pk_test_"))
+        {
+            return Err(invalid("publishable_key must be a Stripe publishable key"));
+        }
+        let currencies = config
+            .currencies
+            .iter()
+            .map(|code| Currency::new(code))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| invalid("currencies must be ISO 4217 codes"))?;
+        if currencies.is_empty() {
+            return Err(invalid("currencies must name at least one"));
+        }
+        let countries_ok = !config.owner_countries.is_empty()
+            && config
+                .owner_countries
+                .iter()
+                .all(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_uppercase()));
+        if !countries_ok {
+            return Err(invalid(
+                "owner_countries must name at least one ISO 3166-1 alpha-2 code, in capitals",
+            ));
+        }
+        Ok(Self {
+            source,
+            grants,
+            context: config.context.clone(),
+            account: config.account.clone(),
+            client_id: config.client_id.clone(),
+            publishable_key: config.publishable_key.clone(),
+            redirect_uri: config.redirect_uri.clone(),
+            currencies,
+            owner_countries: config.owner_countries.clone(),
+            test_mode: config.test_mode,
+            built: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    async fn rail(&self) -> Result<Arc<LinkRail<ForeignFetch, KeyspaceLinkGrants>>, RailError> {
+        self.rail_or_why().await.map_err(|why| {
+            tracing::warn!(
+                context = %self.context, account = %self.account, why,
+                "the Link rail is unavailable"
+            );
+            RailError::Unavailable
+        })
+    }
+
+    /// The rail under the client secret the account holds now, or why there
+    /// is none. The reason never names the secret or the account.
+    async fn rail_or_why(
+        &self,
+    ) -> Result<Arc<LinkRail<ForeignFetch, KeyspaceLinkGrants>>, &'static str> {
+        use vta_external::model::AccountState;
+        use vta_external::static_secret::{LINK_DRIVER, driver_of};
+
+        let record = vta_external::store::get(&self.source.accounts, &self.context, &self.account)
+            .await
+            .map_err(|_| "the external account could not be read")?
+            .ok_or("no such external account")?;
+        if record.state != AccountState::Active {
+            return Err("the external account is not active");
+        }
+        if record.model() != "static-secret" || driver_of(&record.settings) != LINK_DRIVER {
+            return Err("the external account is not a Link OAuth client account");
+        }
+        let info = record
+            .secret
+            .as_ref()
+            .ok_or("the external account's secret has not been set")?;
+        // Held across the unwrap so two first uses build one rail.
+        let mut built = self.built.lock().await;
+        if let Some((fingerprint, rail)) = built.as_ref()
+            && *fingerprint == info.fingerprint
+        {
+            return Ok(rail.clone());
+        }
+        let secret = vta_external::store::load_secret(
+            &self.source.secrets,
+            &self.source.keys,
+            &self.source.engine,
+            &record.context,
+            &record.id,
+            info.seed_id,
+        )
+        .await
+        .map_err(|_| "the secret could not be unwrapped")?
+        .ok_or("the external account's secret has not been set")?;
+        let rail = LinkRail::new(
+            ForeignFetch,
+            self.grants.clone(),
+            LinkConfig {
+                client_id: self.client_id.clone(),
+                client_secret: secret,
+                publishable_key: self.publishable_key.clone(),
+                redirect_uri: self.redirect_uri.clone(),
+                currencies: self.currencies.clone(),
+                owner_countries: self.owner_countries.clone(),
+                test_mode: self.test_mode,
+            },
+        )
+        .map_err(|_| "the client secret is empty")?;
+        let rail = Arc::new(rail);
+        *built = Some((info.fingerprint.clone(), rail.clone()));
+        Ok(rail)
+    }
+}
+
+#[async_trait]
+impl Rail for LinkAccountRail {
+    fn describe(&self) -> RailDescriptor {
+        vta_payments::link::descriptor(&self.currencies)
+    }
+
+    async fn status(&self) -> vta_payments::rail::RailStatus {
+        let why = self.rail_or_why().await.err();
+        vta_payments::rail::RailStatus {
+            ready: why.is_none(),
+            detail: why,
+            test_mode: Some(self.test_mode),
+        }
+    }
+
+    async fn enrol(&self, request: EnrolRequest) -> Result<EnrolOutcome, RailError> {
+        self.rail().await?.enrol(request).await
+    }
+
+    async fn finish_enrolment(&self, enrolment: EnrolReturn) -> Result<(), RailError> {
+        self.rail().await?.finish_enrolment(enrolment).await
+    }
+
+    async fn forget_enrolment(&self, idempotency_key: &str) -> Result<(), RailError> {
+        self.rail().await?.forget_enrolment(idempotency_key).await
     }
 
     async fn mint(&self, request: MintRequest) -> Result<MintOutcome, RailError> {
@@ -804,6 +1232,185 @@ mod tests {
         vta_external::store::put(&state.external_accounts_ks, &record)
             .await
             .unwrap();
+    }
+
+    fn link_grants(state: &crate::server::AppState) -> KeyspaceLinkGrants {
+        KeyspaceLinkGrants {
+            ks: state
+                .store
+                .keyspace(crate::keyspaces::PAYMENTS_LINK_GRANTS)
+                .unwrap(),
+        }
+    }
+
+    fn pending(enrolment: &str, owner: &str) -> PendingGrant {
+        PendingGrant {
+            enrolment: enrolment.to_owned(),
+            owner: owner.to_owned(),
+            verifier: zeroize::Zeroizing::new("v".repeat(43)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_authorization_is_taken_once_and_a_new_one_replaces_the_old() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        let grants = link_grants(&state);
+        grants
+            .begin("s1", pending("i1", "did:key:o"))
+            .await
+            .unwrap();
+        let (state_of_i1, found) = grants.pending_for("i1").await.unwrap().unwrap();
+        assert_eq!(
+            (state_of_i1.as_str(), found.owner.as_str()),
+            ("s1", "did:key:o")
+        );
+
+        // Starting again for the enrolment leaves only the new state usable.
+        grants
+            .begin("s2", pending("i1", "did:key:o"))
+            .await
+            .unwrap();
+        assert!(grants.take_pending("s1").await.unwrap().is_none());
+        assert_eq!(grants.pending_for("i1").await.unwrap().unwrap().0, "s2");
+
+        // Taken once: the second hand-in finds nothing, and the enrolment
+        // waits for nothing.
+        assert!(grants.take_pending("s2").await.unwrap().is_some());
+        assert!(grants.take_pending("s2").await.unwrap().is_none());
+        assert!(grants.pending_for("i1").await.unwrap().is_none());
+
+        // A lapsed authorization is absent, and cannot be taken.
+        let lapsed = LinkStateRow {
+            enrolment: "i2".into(),
+            owner: "did:key:o".into(),
+            verifier: zeroize::Zeroizing::new("v".repeat(43)),
+            started_at: chrono::Utc::now() - LINK_AUTHORIZATION_TTL,
+        };
+        grants
+            .ks
+            .insert_raw("state:s3", std::mem::take(&mut *lapsed.to_bytes().unwrap()))
+            .await
+            .unwrap();
+        grants
+            .ks
+            .insert("enrol:i2", &"s3".to_owned())
+            .await
+            .unwrap();
+        assert!(grants.pending_for("i2").await.unwrap().is_none());
+        assert!(grants.take_pending("s3").await.unwrap().is_none());
+
+        // A grant is kept, read back and forgotten.
+        let record = GrantRecord {
+            owner: "did:key:o".into(),
+            refresh_token: zeroize::Zeroizing::new("r1".into()),
+        };
+        grants.put_grant("i1", record).await.unwrap();
+        let kept = grants.grant("i1").await.unwrap().unwrap();
+        assert_eq!(kept.refresh_token.as_str(), "r1");
+        grants.forget("i1").await.unwrap();
+        assert!(grants.grant("i1").await.unwrap().is_none());
+    }
+
+    fn link_config(test_mode: bool) -> crate::config::LinkPaymentsConfig {
+        serde_json::from_value(json!({
+            "context": "home", "account": "link",
+            "client_id": "client_1", "publishable_key": "pk_test_abc",
+            "redirect_uri": "https://wallet.example/linked",
+            "owner_countries": ["US", "CA"], "test_mode": test_mode,
+        }))
+        .unwrap()
+    }
+
+    fn key_source(state: &crate::server::AppState) -> StripeKeySource {
+        StripeKeySource {
+            accounts: state.external_accounts_ks.clone(),
+            secrets: state.external_secrets_ks.clone(),
+            keys: state.keys_ks.clone(),
+            engine: state.key_engine.clone(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_link_rail_is_unavailable_until_a_link_client_account_holds_its_secret() {
+        use vta_external::static_secret::{LINK_BASE_URL, LINK_DRIVER};
+        let (state, _dir) = build_signing_test_app_state().await;
+        let rail =
+            LinkAccountRail::new(&link_config(true), key_source(&state), link_grants(&state))
+                .unwrap();
+        assert_eq!(
+            rail.describe().id.as_str(),
+            vta_payments::link::LINK_RAIL_ID
+        );
+        assert_eq!(rail.status().await.detail, Some("no such external account"));
+
+        let store = |driver: &'static str, base: &'static str, secret: Option<&'static str>| {
+            let state = &state;
+            async move {
+                let mut record: AccountRecord = serde_json::from_value(json!({
+                    "id": "link", "label": "Link", "context": "home",
+                    "settings": {"model": "static-secret", "driver": driver, "baseUrl": base},
+                    "state": "active", "providerSetupRequired": false,
+                    "createdAt": "2026-12-18T00:00:00Z", "updatedAt": "2026-12-18T00:00:00Z",
+                }))
+                .unwrap();
+                if let Some(secret) = secret {
+                    let seed_id = vta_external::store::store_secret(
+                        &state.external_secrets_ks,
+                        &state.keys_ks,
+                        &state.key_engine,
+                        "home",
+                        "link",
+                        secret.as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                    record.secret = Some(SecretInfo {
+                        fingerprint: format!("test:{}", secret.len()),
+                        set_at: chrono::Utc::now(),
+                        seed_id,
+                    });
+                }
+                vta_external::store::put(&state.external_accounts_ks, &record)
+                    .await
+                    .unwrap();
+            }
+        };
+        // A Stripe key's account is not a Link client's.
+        store(STRIPE_DRIVER, STRIPE_BASE_URL, Some("rk_test_abc")).await;
+        assert_eq!(
+            rail.status().await.detail,
+            Some("the external account is not a Link OAuth client account")
+        );
+        store(LINK_DRIVER, LINK_BASE_URL, None).await;
+        assert!(matches!(rail.rail().await, Err(RailError::Unavailable)));
+        store(LINK_DRIVER, LINK_BASE_URL, Some("client-secret")).await;
+        let first = rail.rail().await.expect("a client secret builds the rail");
+        assert!(Arc::ptr_eq(&first, &rail.rail().await.unwrap()));
+        assert!(rail.status().await.ready);
+    }
+
+    #[tokio::test]
+    async fn a_link_section_without_countries_or_with_a_plain_redirect_is_refused() {
+        let (state, _dir) = build_signing_test_app_state().await;
+        for (key, value) in [
+            ("owner_countries", json!([])),
+            ("owner_countries", json!(["us"])),
+            ("redirect_uri", json!("http://wallet.example/linked")),
+            ("publishable_key", json!("sk_test_abc")),
+            ("currencies", json!([])),
+        ] {
+            let mut config = serde_json::to_value(link_config(true)).unwrap();
+            config[key] = value;
+            let config: crate::config::LinkPaymentsConfig = serde_json::from_value(config).unwrap();
+            assert!(
+                LinkAccountRail::new(&config, key_source(&state), link_grants(&state)).is_err(),
+                "{key}"
+            );
+        }
+        // Countries are required: no default lets everyone in.
+        let mut config = serde_json::to_value(link_config(true)).unwrap();
+        config.as_object_mut().unwrap().remove("owner_countries");
+        assert!(serde_json::from_value::<crate::config::LinkPaymentsConfig>(config).is_err());
     }
 
     #[tokio::test]

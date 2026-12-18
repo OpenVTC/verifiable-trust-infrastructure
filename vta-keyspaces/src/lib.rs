@@ -606,8 +606,19 @@ pub const PAYMENTS_INSTRUMENTS: &str = "payments_instruments";
 /// reconciles each instrument against its rails' events before it pays.
 pub const PAYMENTS_LEDGER: &str = "payments_ledger";
 
+/// Owners' account links at a payment provider (the Link rail,
+/// `vta_payments::link::LinkGrants`, kept by `vta-service`): an authorization
+/// started and not yet finished (`state:<state>`, with its PKCE verifier, and
+/// `enrol:<enrolment>` naming its state), and a finished one's rotating
+/// refresh token (`grant:<enrolment>`). The enrolment is the instrument's id.
+///
+/// In [`EXCLUDED_FROM_BACKUP`]: a refresh token is a provider secret, and the
+/// provider replaces it at every refresh, so a restored one is already
+/// spent. A restored instrument's link is made again by its owner.
+pub const PAYMENTS_LINK_GRANTS: &str = "payments_link_grants";
+
 /// Every payments keyspace.
-pub const PAYMENTS: &[&str] = &[PAYMENTS_INSTRUMENTS, PAYMENTS_LEDGER];
+pub const PAYMENTS: &[&str] = &[PAYMENTS_INSTRUMENTS, PAYMENTS_LEDGER, PAYMENTS_LINK_GRANTS];
 
 /// The crate that owns each keyspace: the one implementing its record families
 /// (post-quantum-vta design note, §5.8.3). `vta-service` owns what no
@@ -645,6 +656,7 @@ pub const OWNERS: &[(&str, &str)] = &[
     (HCP_SETTINGS, "vta-hcp"),
     (PAYMENTS_INSTRUMENTS, "vta-payments"),
     (PAYMENTS_LEDGER, "vta-payments"),
+    (PAYMENTS_LINK_GRANTS, "vta-service"),
     (SESSIONS, "vta-service"),
     (ACL, "vta-service"),
     (DID_TEMPLATES, "vta-service"),
@@ -748,6 +760,7 @@ pub const ALL: &[&str] = &[
     HCP_SETTINGS,
     PAYMENTS_INSTRUMENTS,
     PAYMENTS_LEDGER,
+    PAYMENTS_LINK_GRANTS,
 ];
 
 /// Keyspaces a backup carries, **every row of each**, as a raw dump.
@@ -916,6 +929,10 @@ pub const EXCLUDED_FROM_BACKUP: &[&str] = &[
     // Chunked HCP transfers: a staged export is the person's whole context,
     // never kept in a backup (`hcp/export/initiate`, *Life and cleanup*).
     HCP_TRANSFERS,
+    // Owners' account links at a payment provider: each refresh token is a
+    // provider secret the provider replaces at every refresh, so a restored
+    // one is spent; the owner links the account again.
+    PAYMENTS_LINK_GRANTS,
 ];
 
 /// Rows inside a [`BACKED_UP`] keyspace that belong to the **deployment**, not
@@ -1260,6 +1277,10 @@ pub const fn did_delete_effect(keyspace: &str) -> Option<DidDeleteEffect> {
         // mandates; nothing does either yet. A payment names the agent that
         // asked and is history either way.
         b"payments_instruments" | b"payments_ledger" => Orphaned,
+        // An account link names its owner's DID. It should end (at the
+        // provider too) with the owner's DID; deleting the instrument ends
+        // it today, a DID deletion does not.
+        b"payments_link_grants" => Orphaned,
 
         _ => return None,
     })
@@ -1410,6 +1431,8 @@ pub const fn context_delete_effect(keyspace: &str) -> Option<ContextDeleteEffect
         // context recreated at the same path: the payments handlers must
         // withdraw that scope when the context goes (payments-tasks.md W7).
         b"payments_instruments" | b"payments_ledger" => Retained,
+        // Keyed by instrument, never by context: it goes with its instrument.
+        b"payments_link_grants" => Unrelated,
 
         // ---- Expire on their own ----------------------------------------
         // Live sessions keep the context in their access token's `contexts`

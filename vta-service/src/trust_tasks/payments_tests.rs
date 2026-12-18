@@ -235,6 +235,10 @@ fn each_declared_code_is_sent_only_where_its_task_declares_it() {
     assert_declared(uris::INSTRUMENTS_ENROL, "payments:cardDataRefused");
     assert_declared(uris::MANDATES_CREATE, "payments:notApprovable");
     assert_declared(uris::PAY, "payments:busy");
+    // Driven into by a wrong state in vta-payments' service tests
+    // (`an_account_link_is_handed_back_by_its_owner_and_activates_the_instrument`).
+    assert_declared(uris::INSTRUMENTS_AUTHORIZE, "payments:authorizationRefused");
+    assert_declared(uris::INSTRUMENTS_AUTHORIZE, "payments:railUnavailable");
 
     // A code the task does not declare is this VTA's defect, never invented
     // on the wire.

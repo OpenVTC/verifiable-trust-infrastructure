@@ -502,6 +502,8 @@ const SLUG_OVERRIDES: &[(&str, Risk)] = &[
     ("payments/instruments/enrol", Risk::Mutating),
     ("payments/instruments/suspend", Risk::Mutating),
     ("payments/instruments/resume", Risk::Mutating),
+    // Links the owner's account at a provider; carries a single-use code.
+    ("payments/instruments/authorize", Risk::Mutating),
     ("payments/policy/set", Risk::Mutating),
     ("payments/mandates/create", Risk::Mutating),
     // Spends, within what the owner's limits and mandate allow: the VTA holds
@@ -1717,6 +1719,7 @@ mod tests {
             "instruments/get",
             "instruments/suspend",
             "instruments/resume",
+            "instruments/authorize",
             "instruments/delete",
             "policy/set",
             "mandates/create",

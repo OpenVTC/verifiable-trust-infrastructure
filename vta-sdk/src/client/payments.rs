@@ -90,6 +90,21 @@ impl VtaClient {
         .await
     }
 
+    /// `payments/instruments/authorize/0.1`: hands the VTA what a provider
+    /// returned to the owner's device after an account link. The code is
+    /// single use; send it at once and keep no copy.
+    pub async fn payments_instruments_authorize(
+        &self,
+        req: &pay::instruments::authorize::v0_1::Payload,
+    ) -> Result<pay::instruments::authorize::v0_1::Response, VtaError> {
+        self.payments_call(
+            trust_tasks::TASK_PAYMENTS_INSTRUMENTS_AUTHORIZE_0_1,
+            req,
+            PAYMENTS_TT_TIMEOUT,
+        )
+        .await
+    }
+
     /// `payments/instruments/resume/0.1`.
     pub async fn payments_instruments_resume(
         &self,

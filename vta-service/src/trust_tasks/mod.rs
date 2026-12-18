@@ -433,6 +433,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_PAYMENTS_INSTRUMENTS_GET_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_INSTRUMENTS_SUSPEND_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_INSTRUMENTS_RESUME_0_1,
+    vta_sdk::trust_tasks::TASK_PAYMENTS_INSTRUMENTS_AUTHORIZE_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_INSTRUMENTS_DELETE_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_POLICY_SET_0_1,
     vta_sdk::trust_tasks::TASK_PAYMENTS_MANDATES_CREATE_0_1,
@@ -1041,9 +1042,15 @@ fn completion_on_replay(
     }
 }
 
-/// Whether a request or response of `type_uri` carries an HCP access token, so
-/// its payload is never quoted in a log ([`hcp::carries_token`]).
+/// Whether a request or response of `type_uri` carries a bearer artefact, so
+/// its payload is never quoted in a log: an HCP access token
+/// ([`hcp::carries_token`]), or a provider's authorization code
+/// (`payments/instruments/authorize`).
 fn carries_token(type_uri: &str) -> bool {
+    #[cfg(feature = "payments")]
+    if type_uri.split('#').next() == Some(payments::uris::INSTRUMENTS_AUTHORIZE) {
+        return true;
+    }
     #[cfg(feature = "hcp")]
     {
         hcp::carries_token(type_uri)
@@ -4777,6 +4784,9 @@ dispatch_table! {
         [ Mutating Metadata false ],
     #[cfg(feature = "payments")]
     payments::uris::INSTRUMENTS_RESUME => payments::handle_instruments_resume
+        [ Mutating Metadata false ],
+    #[cfg(feature = "payments")]
+    payments::uris::INSTRUMENTS_AUTHORIZE => payments::handle_instruments_authorize
         [ Mutating Metadata false ],
     #[cfg(feature = "payments")]
     payments::uris::INSTRUMENTS_DELETE => payments::handle_instruments_delete

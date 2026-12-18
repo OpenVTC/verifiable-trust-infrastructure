@@ -1,7 +1,8 @@
 # The Stripe Link rail: research (M4)
 
 **Status:** research, 2026-12-18. The decisions in §4 were made the same day,
-and the adapter is built (§5); its host side in `vta-service` is not.
+and the adapter and its host side in `vta-service` are built (§5, §6). Not
+yet run against Link.
 **Companion to:** [payments.md](payments.md) (§3 rails, §10 deployment modes)
 and [payments-plan.md](payments-plan.md) (§4 provider checks: "Third-party
 access to Stripe Link wallets", previously *not run*).
@@ -103,8 +104,8 @@ against Link. What it does, and what it read to do it:
   refresh runs at a time, because Link rotates it.
 - **Grants** live in the host, behind `LinkGrants`: the pending
   authorization (state, owner, PKCE verifier; the state is single use) and the
-  refresh token. The host's redirect callback calls
-  `LinkRail::finish_authorization(state, code)`.
+  refresh token. The owner's application hands back what Link returned
+  (§6), and the rail exchanges it through `Rail::finish_enrolment`.
 - **Country** is read from `/userinfo` at enrolment and checked against
   `LinkConfig::owner_countries`. An account elsewhere, or with no country, is
   unlinked (revoked at Link and forgotten).
@@ -119,10 +120,41 @@ against Link. What it does, and what it read to do it:
 Marked `UNVERIFIED` in the code: the `spt_` prefix on a Link-issued token,
 whether the list carries `metadata`, which statuses can still be charged,
 and brand and last four digits, which the payment-details list does not
-declare (none is shown). Still to build: the host side in `vta-service` (a
-`[payments.link]` configuration whose client secret is in the secret store,
-the grants keyspace, and the redirect callback, a declared REST exception
-for an OAuth ceremony).
+declare (none is shown).
+
+## 6. The host side (built 2026-12-18)
+
+- **Configuration**: `[payments.link]` (`vta_config::LinkPaymentsConfig`):
+  the external account holding the client secret (`context`, `account`),
+  `client_id`, `publishable_key`, `redirect_uri` (HTTPS), `currencies`
+  (default `USD`), `owner_countries` (required, no default) and `test_mode`.
+  `test_mode` must agree with `[payments.stripe]`'s when both are set, since
+  plain MPP runs in one mode.
+- **The client secret** is the secret of an external account of model
+  `static-secret`, driver `stripe-link-oauth-client` (`baseUrl`
+  `https://login.link.com`; egress `login.link.com`, `api.link.com`), set
+  with `external/accounts/secret/set`. `operations::payments::LinkAccountRail`
+  reads it at each use, like `StripeAccountRail`, and answers "unavailable"
+  until it is set.
+- **Grants** are kept in `payments_link_grants` (owner `vta-service`,
+  excluded from backup: a refresh token is a provider secret that Link
+  replaces at every refresh, so a restored one is spent and the owner links
+  again). `state:<state>` holds a waiting authorization for 30 minutes,
+  `enrol:<instrument>` names it, `grant:<instrument>` holds the refresh
+  token. A state is taken in one step, so two hand-ins exchange once.
+- **The return from Link is a Trust Task, not a REST route.** As with the
+  calendar connectors, the VTA never receives a redirect: the redirect URI
+  is a page of the owner's application, which hands `state` and `code` to
+  the VTA with `payments/instruments/authorize/0.1` (the owner's own task,
+  `Change::Widens`, audit first, the code never kept, logged or audited).
+  The state answers only for the instrument and owner it was issued to; a
+  repeat after success converges. So no `REST_EXCEPTIONS` row is needed.
+- **Deleting an instrument** ends its link: `delete` calls
+  `Rail::forget_enrolment` after the record is gone, which revokes the
+  refresh token at Link and forgets it (best effort, logged).
+
+Not done: deleting the owner's DID does not end the link (the keyspace is
+declared `Orphaned` for it); the instrument's deletion does.
 
 ## Sources
 

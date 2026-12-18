@@ -128,6 +128,31 @@ pub struct EnrolRequest {
     pub idempotency_key: String,
 }
 
+/// What a provider returned to the owner's device after they linked an
+/// account there ([`EnrolmentKind::AccountLink`]), handed to the Wallet by
+/// the owner (`payments/instruments/authorize`).
+pub struct EnrolReturn {
+    /// The owner's DID.
+    pub owner: String,
+    /// The enrolment's key: the same as its [`EnrolRequest`]'s.
+    pub idempotency_key: String,
+    /// The `state` the provider returned.
+    pub state: String,
+    /// The authorization code the provider returned. Single use; never
+    /// stored, logged or sent anywhere but the provider.
+    pub code: Zeroizing<String>,
+}
+
+impl fmt::Debug for EnrolReturn {
+    /// Withholds the code.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrolReturn")
+            .field("owner", &self.owner)
+            .field("idempotency_key", &self.idempotency_key)
+            .finish_non_exhaustive()
+    }
+}
+
 /// What enrolling came to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -361,6 +386,25 @@ pub trait Rail: Send + Sync {
     /// Starts enrolling a payment method. The card goes from the owner's
     /// device to the provider; this call never carries one.
     async fn enrol(&self, request: EnrolRequest) -> Result<EnrolOutcome, RailError>;
+
+    /// Takes what the provider returned to the owner's device for an
+    /// enrolment started with [`enrol`](Self::enrol): the state and the
+    /// code of an account link. `Ok` means the link is in place (a repeat
+    /// after success is `Ok` too); [`enrol`](Self::enrol), called again,
+    /// then settles it. [`RailError::Rejected`] means nothing was linked. A
+    /// rail that links no account answers [`RailError::Unsupported`].
+    async fn finish_enrolment(&self, enrolment: EnrolReturn) -> Result<(), RailError> {
+        let _ = enrolment;
+        Err(RailError::Unsupported)
+    }
+
+    /// Ends what an enrolment left at the provider, when its instrument is
+    /// deleted: an account link is revoked there. A rail that keeps nothing
+    /// per enrolment does nothing.
+    async fn forget_enrolment(&self, idempotency_key: &str) -> Result<(), RailError> {
+        let _ = idempotency_key;
+        Ok(())
+    }
 
     /// Mints one credential. A repeat of the same request under the same key
     /// returns the same credential and mints nothing new.

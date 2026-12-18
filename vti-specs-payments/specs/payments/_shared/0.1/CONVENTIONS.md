@@ -39,6 +39,7 @@ official Trust Tasks registry, while the family is specific to agent payments.
 | `payments:railUnknown` | The Wallet runs no rail with this identifier. | no |
 | `payments:railUnavailable` | The rail's provider could not be reached. Nothing was changed. | yes |
 | `payments:cardDataRefused` | A member carried what reads as a card number. The Wallet stores and forwards none, and the request was not acted on. | no |
+| `payments:authorizationRefused` | No authorization the Wallet started for this instrument is waiting under this `state`, or the provider refused the code. Nothing was linked (`payments/instruments/authorize`). | no |
 | `payments:notApprovable` | The payment is not waiting for approval, or the terms do not match what it is waiting for. | no |
 | `payments:busy` | Another request changed the instrument's ledger at the same moment. Nothing was changed; the same request may be sent again. | yes |
 | `payments:groupNotFound` | No group of the Community has this identifier (community tasks). | no |

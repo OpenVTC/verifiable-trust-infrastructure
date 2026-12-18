@@ -9424,6 +9424,18 @@ fn payments_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            p::INSTRUMENTS_AUTHORIZE,
+            (
+                json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "state": "kT9xQ2mV7pL4sR8wZ1nB5cD3fH6jK0aYeU2iO4", "code": "c_8Hq2Lm5Wv"}),
+                parses::<w::instruments::authorize::v0_1::Payload>,
+                validates::<w::instruments::authorize::v0_1::Payload>,
+            ),
+            (
+                json!({"instrument": {"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710", "kind": "ownerCard", "label": "Link wallet", "owner": "did:key:z6MkPaymentsOwnerExample", "rails": ["com.stripe.link.shared-payment-token"], "scope": {"kind": "vta"}, "status": "active"}}),
+                parses::<w::instruments::authorize::v0_1::Response>,
+            ),
+        ),
+        (
             p::INSTRUMENTS_DELETE,
             (
                 json!({"instrumentId": "b54ac5f7aab74a1cac124ee084bc1710"}),

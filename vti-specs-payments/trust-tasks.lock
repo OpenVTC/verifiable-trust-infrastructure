@@ -168,6 +168,13 @@ digest = "sha256:f09dbaa6c28f3b9210c7492e13be77d124126d850a4a5f20e884cca9bc5f4d2
 
 [[task]]
 source = "affinidi"
+slug = "payments/instruments/authorize"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/authorize/0.1"
+digest = "sha256:d6c15ae29a147016f8619eb395607975ce933910286a0379647d0dd6e2110721"
+
+[[task]]
+source = "affinidi"
 slug = "payments/instruments/delete"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/instruments/delete/0.1"

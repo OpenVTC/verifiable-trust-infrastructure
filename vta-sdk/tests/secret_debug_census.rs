@@ -214,10 +214,18 @@ const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
         "WebAuthn's `residentKey` requirement sent to browsers — the word `\"discouraged\"`, \
          not key material",
     ),
+    (
+        "vta-config/src/lib.rs",
+        "LinkPaymentsConfig",
+        "publishable_key",
+        "a Stripe publishable key (`pk_…`), public by design: Stripe gives it to browsers, and \
+         Link's OAuth endpoints take it as a client identifier; the client secret is an \
+         external account's secret, never in config",
+    ),
 ];
 
 /// The size of [`NOT_SECRET`], asserted so the list cannot grow quietly.
-const NOT_SECRET_COUNT: usize = 27;
+const NOT_SECRET_COUNT: usize = 28;
 
 /// Field names that are exactly one of these are record or index keys, not
 /// key material.

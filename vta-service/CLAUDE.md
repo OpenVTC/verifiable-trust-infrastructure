@@ -1984,7 +1984,7 @@ When adding a flow, add it here and a line to the root index.
   never holds a credential. The subsystem is `vta-payments`
   (`AppState.payments`, configured by `[payments]`); `trust_tasks/payments.rs`
   is the spine's half: it authenticates and describes the caller, the
-  subsystem decides. Twenty-eight draft tasks (and one notice the VTA sends,
+  subsystem decides. Twenty-nine draft tasks (and one notice the VTA sends,
   `instruments/frozen`), pinned in `vti-specs-payments`
   under a provisional authority (`trust-tasks.affinidi.com`), are served
   behind the feature.
@@ -2008,6 +2008,13 @@ When adding a flow, add it here and a line to the root index.
   `[payments.stripe] test_mode` (default off) and the key's mode must agree,
   and the seller's challenge is read in that mode: never let a test key run
   a VTA set for live mode, or the reverse.
+  The Link rail (`[payments.link]`, `operations::payments::LinkAccountRail`)
+  reads its OAuth client secret the same way (driver
+  `stripe-link-oauth-client`) and keeps each owner's grant in
+  `payments_link_grants` (never backed up). Link's answer to the owner comes
+  back as the owner's `payments/instruments/authorize`, never a REST route:
+  never keep, log or audit the code, and never let a state answer for
+  another instrument or owner.
   A payment left waiting is put to the instrument's owner alone
   (`trust_tasks/payments/approval.rs`): one bound `task-consent/request`
   with the `payment.authorize` effect, built from what the VTA fetched from

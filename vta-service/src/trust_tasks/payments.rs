@@ -28,6 +28,7 @@ pub(super) mod uris {
     pub(crate) const INSTRUMENTS_GET: &str = t::TASK_PAYMENTS_INSTRUMENTS_GET_0_1;
     pub(crate) const INSTRUMENTS_SUSPEND: &str = t::TASK_PAYMENTS_INSTRUMENTS_SUSPEND_0_1;
     pub(crate) const INSTRUMENTS_RESUME: &str = t::TASK_PAYMENTS_INSTRUMENTS_RESUME_0_1;
+    pub(crate) const INSTRUMENTS_AUTHORIZE: &str = t::TASK_PAYMENTS_INSTRUMENTS_AUTHORIZE_0_1;
     pub(crate) const INSTRUMENTS_DELETE: &str = t::TASK_PAYMENTS_INSTRUMENTS_DELETE_0_1;
     pub(crate) const POLICY_SET: &str = t::TASK_PAYMENTS_POLICY_SET_0_1;
     pub(crate) const MANDATES_CREATE: &str = t::TASK_PAYMENTS_MANDATES_CREATE_0_1;
@@ -207,6 +208,11 @@ handler!(handle_instruments_list, instruments::list, list_instruments);
 handler!(handle_instruments_get, instruments::get, get_instrument);
 handler!(handle_instruments_suspend, instruments::suspend, suspend);
 handler!(handle_instruments_resume, instruments::resume, resume);
+handler!(
+    handle_instruments_authorize,
+    instruments::authorize,
+    authorize
+);
 handler!(handle_instruments_delete, instruments::delete, delete);
 handler!(handle_policy_set, policy::set, set_policy);
 handler!(

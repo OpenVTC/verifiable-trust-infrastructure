@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/instruments/authorize/0.1",
+  "title": "Payments — Authorize Instrument — payload",
+  "description": "The request payload of payments/instruments/authorize. The outer document members (id, type, issuer, recipient, issuedAt, expiresAt, proof) are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "instrumentId",
+    "state",
+    "code"
+  ],
+  "properties": {
+    "instrumentId": {
+      "$ref": "../../../_shared/0.1/common.schema.json#/$defs/InstrumentId",
+      "description": "The pending instrument the authorization is for."
+    },
+    "state": {
+      "type": "string",
+      "minLength": 16,
+      "maxLength": 256,
+      "pattern": "^[A-Za-z0-9._~-]+$",
+      "description": "The `state` the provider returned to the owner's device, exactly as received. It names one authorization the Wallet started for this instrument."
+    },
+    "code": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "pattern": "^[\\x21-\\x7E]+$",
+      "description": "The authorization code the provider returned to the owner's device, exactly as received. Single use, and of no use without the Wallet's own client secret and code verifier."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Authorize Instrument — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "instrument"
+      ],
+      "properties": {
+        "instrument": {
+          "$ref": "../../../_shared/0.1/common.schema.json#/$defs/Instrument",
+          "description": "The instrument as the Wallet holds it after the authorization: `active` once the provider confirmed a payment method, still `pending` otherwise."
+        },
+        "ownerActionUrl": {
+          "type": "string",
+          "minLength": 9,
+          "maxLength": 2048,
+          "pattern": "^https://",
+          "description": "Where the owner's device goes next, at the rail's provider, when the instrument is still `pending` and the provider needs the owner."
+        }
+      }
+    }
+  }
+}

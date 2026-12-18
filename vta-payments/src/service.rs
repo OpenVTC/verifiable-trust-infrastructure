@@ -43,7 +43,7 @@ use crate::model::{
     RailBinding, RailId, Scope,
 };
 use crate::money::Currency;
-use crate::rail::{EnrolOutcome, EnrolRequest, Rail, RailError};
+use crate::rail::{EnrolOutcome, EnrolRequest, EnrolReturn, Rail, RailError};
 use crate::store::{
     FreezeMark, Governance, InstrumentRecord, OwnerMark, PaymentStores, Retention, StoreError,
 };
@@ -286,6 +286,9 @@ pub mod codes {
     pub const BUSY: &str = "payments:busy";
     /// The payment has not reached the point where a credential may exist.
     pub const NO_CREDENTIAL: &str = "payments:noCredential";
+    /// No authorization of this instrument waits under that state, or the
+    /// provider refused the code.
+    pub const AUTHORIZATION_REFUSED: &str = "payments:authorizationRefused";
 }
 
 /// The `payments.*` audit actions. No other module names one.
@@ -298,6 +301,9 @@ pub mod actions {
     pub const INSTRUMENT_SUSPEND: &str = "payments.instrument.suspend";
     /// An instrument was resumed.
     pub const INSTRUMENT_RESUME: &str = "payments.instrument.resume";
+    /// The owner handed in a provider's account-link authorization for a
+    /// pending instrument. The row never carries the code.
+    pub const INSTRUMENT_AUTHORIZE: &str = "payments.instrument.authorize";
     /// An instrument was deleted.
     pub const INSTRUMENT_DELETE: &str = "payments.instrument.delete";
     /// An instrument's limits were replaced.
@@ -350,6 +356,7 @@ pub mod actions {
         INSTRUMENT_ACTIVATE,
         INSTRUMENT_SUSPEND,
         INSTRUMENT_RESUME,
+        INSTRUMENT_AUTHORIZE,
         INSTRUMENT_DELETE,
         POLICY_SET,
         MANDATE_CREATE,
@@ -1327,6 +1334,66 @@ impl Payments {
         }))
     }
 
+    /// `payments/instruments/authorize`. The owner hands in what the rail's
+    /// provider returned after they linked an account there; the rail
+    /// exchanges it, and the enrolment is settled as `get` settles it.
+    pub async fn authorize(
+        &self,
+        caller: &Caller<'_>,
+        payload: &wire::instruments::authorize::v0_1::Payload,
+    ) -> Result<wire::instruments::authorize::v0_1::Response, ServiceError> {
+        let payload = from_wire(payload)?;
+        let id = text(&payload, "instrumentId")?;
+        let action = actions::INSTRUMENT_AUTHORIZE;
+        // Linking an account is what lets the instrument start paying.
+        let mut record = self
+            .owned(
+                caller,
+                id,
+                caller.capabilities.instrument_manage,
+                action,
+                Change::Widens,
+            )
+            .await?;
+        if guard::check_json(&payload).is_err() {
+            return Err(ServiceError::Declared(codes::CARD_DATA_REFUSED));
+        }
+        let rail = match (record.instrument.status, record.pending_rail.clone()) {
+            (InstrumentStatus::Pending, Some(rail_id)) => self
+                .rail(&rail_id)
+                .cloned()
+                .ok_or(ServiceError::Declared(codes::RAIL_UNAVAILABLE))?,
+            // Not waiting for a link: answered as it stands.
+            _ => {
+                return to_wire(json!({ "instrument": self.shown(&record, caller.did).await }));
+            }
+        };
+        // The code is not in the row: it is a credential while it lives.
+        self.audit(caller, action, id, "success", json!({})).await?;
+        let returned = EnrolReturn {
+            owner: record.instrument.owner.clone(),
+            idempotency_key: record.instrument.id.clone(),
+            state: text(&payload, "state")?.to_owned(),
+            code: zeroize::Zeroizing::new(text(&payload, "code")?.to_owned()),
+        };
+        match rail.finish_enrolment(returned).await {
+            Ok(()) => {}
+            Err(RailError::Unavailable) => {
+                return Err(ServiceError::Declared(codes::RAIL_UNAVAILABLE));
+            }
+            Err(error) => {
+                tracing::info!(%error, instrument = id, "an account link was refused");
+                return Err(ServiceError::Declared(codes::AUTHORIZATION_REFUSED));
+            }
+        }
+        let owner_action = self.settle_enrolment(caller, &mut record).await?;
+        let mut response = json!({ "instrument": self.shown(&record, caller.did).await });
+        if let Some(url) = owner_action {
+            response["ownerActionUrl"] = json!(url);
+        }
+        to_wire(response)
+    }
+
     async fn set_status(
         &self,
         caller: &Caller<'_>,
@@ -1561,12 +1628,33 @@ impl Payments {
                 return Err(ServiceError::Declared(codes::PAYMENTS_OUTSTANDING));
             }
             self.audit(caller, action, id, "success", json!({})).await?;
+            // The rails that may hold something for this enrolment.
+            let mut rails: Vec<RailId> = record
+                .instrument
+                .rails
+                .iter()
+                .map(|binding| binding.rail.clone())
+                .chain(record.pending_rail.clone())
+                .collect();
+            rails.dedup();
             // Stopped first, so nothing is authorised while its mandates go.
             record.instrument.status = InstrumentStatus::Deleted;
             record.pending_rail = None;
             self.stores.put_instrument(&record).await?;
             for mandate in self.stores.mandates(id).await? {
                 self.stores.remove_mandate(id, &mandate.id).await?;
+            }
+            // Ends an account link at the provider. Best effort: the
+            // instrument is deleted whatever the provider says.
+            for rail_id in rails {
+                if let Some(rail) = self.rail(&rail_id)
+                    && let Err(error) = rail.forget_enrolment(id).await
+                {
+                    tracing::warn!(
+                        %error, instrument = id, rail = rail_id.as_str(),
+                        "the provider kept what the deleted instrument's enrolment left there"
+                    );
+                }
             }
         }
         to_wire(json!({}))

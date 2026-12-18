@@ -1894,3 +1894,177 @@ async fn a_seller_asking_more_than_max_amount_is_denied_before_anything_is_held(
         "{changed:?}"
     );
 }
+
+/// A rail that enrols by an account link: pending until the owner hands
+/// back the state it gave out, then enrolled.
+#[derive(Default)]
+struct LinkingRail {
+    linked: std::sync::Mutex<Vec<String>>,
+    forgotten: std::sync::Mutex<Vec<String>>,
+}
+
+const LINKING_STATE: &str = "state-0123456789abcdef";
+
+#[async_trait::async_trait]
+impl Rail for LinkingRail {
+    fn describe(&self) -> crate::rail::RailDescriptor {
+        crate::rail::RailDescriptor {
+            id: crate::model::RailId::new("org.example.linking").unwrap(),
+            api_version: "1".to_owned(),
+            enrolment: crate::rail::EnrolmentKind::AccountLink,
+            credential_kinds: vec![crate::rail::CredentialKind::SharedPaymentToken],
+            enforces: crate::rail::ProviderEnforcement::default(),
+            prompts_owner_each_payment: true,
+            reporting: crate::rail::Reporting::Polling,
+            currencies: vec![Currency::new("USD").unwrap()],
+            modes: vec![DeploymentMode::Personal],
+            hosts: Vec::new(),
+        }
+    }
+    async fn enrol(
+        &self,
+        request: crate::rail::EnrolRequest,
+    ) -> Result<crate::rail::EnrolOutcome, crate::rail::RailError> {
+        if self
+            .linked
+            .lock()
+            .unwrap()
+            .contains(&request.idempotency_key)
+        {
+            Ok(crate::rail::EnrolOutcome::Enrolled {
+                provider_reference: format!("{}/pm_1", request.idempotency_key),
+                brand: None,
+                last_four: None,
+            })
+        } else {
+            Ok(crate::rail::EnrolOutcome::Continue {
+                url: format!("https://provider.example/auth?state={LINKING_STATE}"),
+            })
+        }
+    }
+    async fn finish_enrolment(
+        &self,
+        enrolment: crate::rail::EnrolReturn,
+    ) -> Result<(), crate::rail::RailError> {
+        if enrolment.state != LINKING_STATE || enrolment.owner != OWNER {
+            return Err(crate::rail::RailError::Rejected("not waiting".into()));
+        }
+        self.linked.lock().unwrap().push(enrolment.idempotency_key);
+        Ok(())
+    }
+    async fn forget_enrolment(&self, key: &str) -> Result<(), crate::rail::RailError> {
+        self.forgotten.lock().unwrap().push(key.to_owned());
+        Ok(())
+    }
+    async fn mint(
+        &self,
+        _: crate::rail::MintRequest,
+    ) -> Result<crate::rail::MintOutcome, crate::rail::RailError> {
+        Err(crate::rail::RailError::Unavailable)
+    }
+    async fn revoke(
+        &self,
+        _: &crate::rail::CredentialRef,
+    ) -> Result<crate::rail::RevokeOutcome, crate::rail::RailError> {
+        Err(crate::rail::RailError::Unavailable)
+    }
+    async fn lookup(
+        &self,
+        _: &crate::model::PaymentReference,
+    ) -> Result<Option<crate::rail::ProviderRecord>, crate::rail::RailError> {
+        Err(crate::rail::RailError::Unavailable)
+    }
+    async fn events(
+        &self,
+        since: crate::rail::Cursor,
+    ) -> Result<crate::rail::EventPage, crate::rail::RailError> {
+        Ok(crate::rail::EventPage {
+            events: Vec::new(),
+            next: since,
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_account_link_is_handed_back_by_its_owner_and_activates_the_instrument() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut names = vta_keyspaces::PAYMENTS.to_vec();
+    names.extend([vta_keyspaces::AUDIT, vta_keyspaces::AUDIT_KEY]);
+    let store = vti_common::store::test_fixture::open_with_keyspaces(dir.path(), &names)
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
+    let audit = store.keyspace(vta_keyspaces::AUDIT).unwrap();
+    let sink = vta_audit::shared_chained_sink(
+        audit.clone(),
+        store.keyspace(vta_keyspaces::AUDIT_KEY).unwrap(),
+    );
+    let rail = Arc::new(LinkingRail::default());
+    let seller = Arc::new(SimulatedSeller::new(Arc::new(SimulatedRail::new()), now()));
+    let directory = Arc::new(TestDirectory::default());
+    *directory.home.lock().unwrap() = Some(now() - chrono::Duration::days(1));
+    let payments = Payments::new(
+        PaymentStores::open(&store).unwrap(),
+        vec![rail.clone() as Arc<dyn Rail>],
+        seller,
+        sink,
+        Arc::new(|| "ins_link".to_owned()),
+        DeploymentMode::Personal,
+        EngineConfig::default(),
+        directory,
+    );
+    let enrolled = payments
+        .enrol(
+            &owner(),
+            &wire(json!({
+                "label": "Link wallet", "railId": "org.example.linking",
+                "scope": {"kind": "vta"}, "policy": limits(5_000, 10_000),
+            })),
+            now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json_of(&enrolled)["instrument"]["status"], "pending");
+    let authorize = |caller: Caller<'static>, state: &'static str| {
+        let payments = payments.clone();
+        async move {
+            payments
+                .authorize(
+                    &caller,
+                    &wire(json!({"instrumentId": "ins_link", "state": state, "code": "c_1"})),
+                )
+                .await
+        }
+    };
+
+    // Only the owner hands one in: another party does not see the instrument.
+    let mut stranger = owner();
+    stranger.did = "did:example:stranger";
+    assert!(authorize(stranger, LINKING_STATE).await.is_err());
+    // A state the rail did not give out links nothing.
+    assert!(matches!(
+        authorize(owner(), "state-not-the-one-given").await,
+        Err(ServiceError::Declared(codes::AUTHORIZATION_REFUSED))
+    ));
+    let linked = json_of(&authorize(owner(), LINKING_STATE).await.unwrap());
+    assert_eq!(linked["instrument"]["status"], "active");
+    // A repeat is answered as it stands, and the rail is not asked again.
+    let again = json_of(&authorize(owner(), LINKING_STATE).await.unwrap());
+    assert_eq!(again["instrument"]["status"], "active");
+    assert_eq!(rail.linked.lock().unwrap().len(), 1);
+
+    // The code is never in the audit record.
+    let rows = audit.prefix_iter_raw(Vec::<u8>::new()).await.unwrap();
+    let all: String = rows
+        .iter()
+        .map(|(_, value)| String::from_utf8_lossy(value).into_owned())
+        .collect();
+    assert!(all.contains(actions::INSTRUMENT_AUTHORIZE));
+    assert!(!all.contains("c_1"), "the code is not audited");
+
+    // Deleting the instrument ends the link at the provider.
+    payments
+        .delete(&owner(), &wire(json!({"instrumentId": "ins_link"})))
+        .await
+        .unwrap();
+    assert_eq!(*rail.forgotten.lock().unwrap(), vec!["ins_link".to_owned()]);
+}
