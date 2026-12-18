@@ -31,16 +31,18 @@
 //! 1-per-5-s refill would fail them.
 //!
 //! A `200` or `304` carries a strong `ETag` over the credential's bytes and
-//! `Cache-Control: public, no-cache`: a cache may keep the list but must
-//! revalidate it before every use, since flips land in real time and a stale
-//! copy would mask a revocation; the revalidation costs a `304`. Errors carry
-//! neither.
+//! `Cache-Control: public, no-cache, must-revalidate`: a cache may keep the
+//! list but must revalidate it before every use, and may never use a stale copy
+//! it could not revalidate (RFC 9111 §5.2.2.2), since flips land in real time
+//! and a stale copy would mask a revocation; the revalidation costs a `304`.
+//! Errors carry no `ETag` and `Cache-Control: no-store`, so no cache keeps one
+//! or answers the last `200` in place of a `503` (L2).
 
 use affinidi_status_list::StatusPurpose;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use vti_common::error::AppError;
 
 use crate::server::AppState;
@@ -74,8 +76,32 @@ pub async fn show(
     State(state): State<AppState>,
     Path(purpose_str): Path<String>,
     headers: HeaderMap,
+) -> Response {
+    match show_list(&state, &purpose_str, &headers).await {
+        Ok(response) => response,
+        Err(e) => uncacheable(e),
+    }
+}
+
+/// An error answer no cache may keep (L2): `Cache-Control: no-store`. Above
+/// all the `503` for a list unpublished past its bound — without it a cache set
+/// to serve stale content on an origin error could go on answering the last
+/// `200`, the very copy the `503` exists to withhold.
+fn uncacheable(e: AppError) -> Response {
+    let mut response = e.into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+async fn show_list(
+    state: &AppState,
+    purpose_str: &str,
+    headers: &HeaderMap,
 ) -> Result<Response, AppError> {
-    let purpose = parse_purpose(&purpose_str).ok_or_else(|| {
+    let purpose = parse_purpose(purpose_str).ok_or_else(|| {
         AppError::NotFound(format!(
             "unknown status-list purpose '{purpose_str}' \
              (expected 'revocation' or 'suspension')"
@@ -104,13 +130,13 @@ pub async fn show(
     // or a wait per request — the publisher signs a list when it changes. While
     // signing fails the last signed copy is served and the failure alerted, up
     // to a bound (`status_list::publish`).
-    let served = status_list::publish::serve_copy(&state, purpose.clone())
+    let served = status_list::publish::serve_copy(state, purpose.clone())
         .await?
         .ok_or_else(|| AppError::ServiceError {
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: format!("the status list for {purpose} has not been signed yet"),
         })?;
-    Ok(status_list_response(&headers, served))
+    Ok(status_list_response(headers, served))
 }
 
 /// `Cache-Control` of a served list: any cache may keep it, but must ask again
@@ -119,7 +145,12 @@ pub async fn show(
 /// where a cached copy only lacks the newest entries) no copy may be used
 /// unrevalidated: a stale one would read a revoked credential as valid. The
 /// `ETag` makes the revalidation a `304` with no body (L-C).
-const STATUS_LIST_CACHE_CONTROL: &str = "public, no-cache";
+///
+/// `must-revalidate` (RFC 9111 §5.2.2.2) forbids a cache from using a stale copy
+/// it could not revalidate — it must answer `504` instead — so a cache set to
+/// serve stale content on an origin error cannot go on answering the last `200`
+/// once the origin answers `503` (L2).
+const STATUS_LIST_CACHE_CONTROL: &str = "public, no-cache, must-revalidate";
 
 /// A `200` with the list, or a `304` when `If-None-Match` names its `ETag`.
 /// Built as the VTA's `did_log_response` is: the caching headers on both, the
@@ -186,7 +217,10 @@ mod tests {
         let ok = status_list_response(&HeaderMap::new(), served());
         assert_eq!(ok.status(), StatusCode::OK);
         assert_eq!(ok.headers()[header::ETAG], "\"sha256-abc\"");
-        assert_eq!(ok.headers()[header::CACHE_CONTROL], "public, no-cache");
+        assert_eq!(
+            ok.headers()[header::CACHE_CONTROL],
+            "public, no-cache, must-revalidate"
+        );
         assert_eq!(ok.headers()[header::CONTENT_TYPE], "application/json");
 
         for inm in [
@@ -204,5 +238,52 @@ mod tests {
         }
         let stale = status_list_response(&with_inm("\"sha256-old\""), served());
         assert_eq!(stale.status(), StatusCode::OK);
+    }
+
+    /// **No cache keeps an error** (L2): the `503` a list unpublished past its
+    /// bound answers, and every other refusal, carry `Cache-Control: no-store`
+    /// and no `ETag`, so a cache serving stale content on origin errors has no
+    /// stored error to replay and, by the `200`'s `must-revalidate`, may not
+    /// fall back to the last `200` either.
+    #[tokio::test]
+    async fn an_error_is_never_cached() {
+        let withheld = uncacheable(AppError::ServiceError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: "the status list has changed and has not been signed".into(),
+        });
+        assert_eq!(withheld.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(withheld.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(withheld.headers().get(header::ETAG).is_none());
+
+        // Through the handler: a provisioned list never signed answers 503.
+        let tv = crate::test_support::TestVtc::builder()
+            .with_signers(true)
+            .build()
+            .await;
+        status_list::ensure_initial(
+            &tv.state.status_lists_ks,
+            StatusPurpose::Revocation,
+            "https://vtc.example/v1/status-lists/revocation".into(),
+        )
+        .await
+        .unwrap();
+        let res = show(
+            State(tv.state.clone()),
+            Path("revocation".into()),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+        assert!(res.headers().get(header::ETAG).is_none());
+
+        let unknown = show(
+            State(tv.state.clone()),
+            Path("other".into()),
+            HeaderMap::new(),
+        )
+        .await;
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        assert_eq!(unknown.headers()[header::CACHE_CONTROL], "no-store");
     }
 }

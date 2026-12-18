@@ -1027,15 +1027,30 @@ async fn an_ambiguous_attest_failure_keeps_the_status_list_slot() {
         )
         .await
     };
+    // (bits set, slots kept): a kept slot is revoked and counted (L1).
+    let kept = || async {
+        let row = get_state(&ks, StatusPurpose::Revocation)
+            .await
+            .unwrap()
+            .unwrap();
+        (row.count_set(), row.kept_slots)
+    };
     let before = assigned().await;
+    let (set_before, _) = kept().await;
 
     let err = admit().await.expect_err("refused");
     assert!(err.to_string().contains("refused"), "{err}");
     assert_eq!(assigned().await, before, "a refusal releases the slot");
+    assert_eq!(kept().await, (set_before, 0), "and revokes nothing");
 
     vta.set(Answer::Down);
     admit().await.expect_err("unreachable");
     assert_eq!(assigned().await, before + 1, "a timeout keeps the slot");
+    assert_eq!(
+        kept().await,
+        (set_before + 1, 1),
+        "a kept slot has its bit set and is counted"
+    );
 
     vta.set(Answer::WrongKey);
     admit().await.expect_err("does not verify");
@@ -1044,6 +1059,7 @@ async fn an_ambiguous_attest_failure_keeps_the_status_list_slot() {
         before + 2,
         "an answer that does not verify keeps the slot"
     );
+    assert_eq!(kept().await, (set_before + 2, 2));
 }
 
 // ---------------------------------------------------------------------------

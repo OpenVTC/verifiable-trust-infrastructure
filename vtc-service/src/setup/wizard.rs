@@ -2400,10 +2400,7 @@ async fn at_rest_store(
     did: &str,
     bundle_bytes: &[u8],
 ) -> Result<crate::store::at_rest::AtRestStore, AppError> {
-    let own =
-        crate::setup::bundle::own_key_material(did, bundle_bytes).map_err(AppError::Config)?;
-    let key = crate::server::derive_storage_key(&*own.derivation_root)
-        .ok_or_else(|| AppError::Internal("storage-key derivation failed".into()))?;
+    let key = crate::server::storage_key_for_bundle(did, bundle_bytes)?;
     let store = Store::open(&StoreConfig {
         data_dir: config.store.data_dir.clone(),
     })?;

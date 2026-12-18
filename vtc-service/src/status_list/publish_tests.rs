@@ -451,3 +451,50 @@ async fn nothing_signed_yet_serves_nothing() {
     );
     assert!(!tv.state.status_list_publication.is_current());
 }
+
+/// **A reader without the lock records the unpublished time only if the list
+/// is still behind, and never moves it later** (L3). A `GET` (or the
+/// publisher's first look) that saw the list behind, but finds under the lock
+/// a copy of the list as it stands, writes nothing: the race where a copy
+/// landed, and its time was removed, between the reader's look and its write.
+/// A time already recorded is answered as is, never replaced by a later one.
+#[tokio::test]
+async fn a_look_records_the_unpublished_time_only_while_behind() {
+    let tv = TestVtc::builder().with_signers(true).build().await;
+    let state = &tv.state;
+    provision(state).await;
+    assert_eq!(publish(state).await, Outcome::Signed);
+    let ks = &state.status_lists_ks;
+    let purpose = StatusPurpose::Revocation;
+
+    // The copy describes the list: a stale "behind" records nothing.
+    assert_eq!(note_behind_checked(ks, &purpose).await.unwrap(), None);
+    assert_eq!(unpublished_since(ks, &purpose).await.unwrap(), None);
+
+    // Behind, with a time recorded: that time stands, never a later one.
+    flip(state, 17).await;
+    let whole_secs = (SystemTime::now() - Duration::from_secs(60))
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let earlier = SystemTime::UNIX_EPOCH + Duration::from_secs(whole_secs);
+    backdate_unpublished(ks, &purpose, earlier).await;
+    assert_eq!(
+        note_behind_checked(ks, &purpose).await.unwrap(),
+        Some(earlier)
+    );
+    assert_eq!(note_behind(ks, &purpose).await.unwrap(), earlier);
+    assert_eq!(
+        unpublished_since(ks, &purpose).await.unwrap(),
+        Some(earlier)
+    );
+
+    // Behind, with none recorded (a restore): the look records one.
+    ks.remove(unpublished_key(&purpose)).await.unwrap();
+    let noted = note_behind_checked(ks, &purpose)
+        .await
+        .unwrap()
+        .expect("still behind");
+    assert!(unpublished_since(ks, &purpose).await.unwrap().is_some());
+    assert!(noted > earlier);
+}

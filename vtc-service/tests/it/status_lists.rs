@@ -91,7 +91,7 @@ async fn show_returns_signed_vc_without_trust_task_header() {
     let headers = resp.headers().clone();
     assert_eq!(
         headers.get("cache-control").map(|v| v.to_str().unwrap()),
-        Some("public, no-cache"),
+        Some("public, no-cache, must-revalidate"),
     );
     let etag = headers
         .get("etag")

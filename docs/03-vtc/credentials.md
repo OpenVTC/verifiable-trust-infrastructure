@@ -203,7 +203,11 @@ one is neither recorded nor honoured. `vtc setup` seeds the community's floor
 from the level the provisioned bundle and its `did.jsonl` declare, so a
 level-2 community is never read as level 1 by its first boot. A backup
 restore keeps, for each DID, the higher of the restored floor and the one
-already recorded: restoring an older backup never lowers it.
+already recorded: restoring an older backup never lowers it. An existing floor
+row that cannot be read is kept through a restore and fails closed: every read
+of that DID's level is refused, so nothing is issued as or verified against
+it. There is no repair path yet (no task, offline command or restore replaces
+the row), so report one if the log names it.
 
 One exception keeps a level-1 community issuing while its document cannot
 be read at all (no local log, the resolver down): if its key bundle has no
@@ -230,9 +234,15 @@ list's lock go before the credentials are signed, so a revocation never
 waits on the VTA. A slot whose credentials fail definitively (the VTA
 refused, or nothing was sent) is released. A slot whose failure is ambiguous
 — a timeout, or a transport lost after the VTA may have signed — is kept
-assigned and logged as `status_list_slot_kept`, never reused: a credential
-the VTA signed but the community never saw must not share an index with a
-later member's.
+assigned, never reused, and has its bit set: a credential the VTA signed but
+the community never saw must not share an index with a later member's, and
+it belongs to nobody admitted, so it reads as revoked. The bit and a count of
+kept slots (`keptSlots` on the list's row) are written under the list's lock
+before anything else happens, the publisher re-signs the list, and the keep
+is logged as a `security_alert` with the event `status_list_slot_kept` and
+the running count. Each kept slot costs one slot of capacity, so a count that
+keeps rising means the VTA link is failing: fix it. The occupancy warning
+(`status_list_occupancy_warning`) reports `members` and `kept_slots` apart.
 
 When signing fails — at level 2, the community's VTA unreachable or refusing
 — the last signed copy keeps being served, the failure is logged as a
@@ -248,10 +258,13 @@ again, and it would fetch the same stale copy. The time a list fell behind is
 stored beside it (`status_list_unpublished:<purpose>`), so a restart does not
 restart the 15 minutes.
 
-The route answers `Cache-Control: public, no-cache` with a strong `ETag`
-(`"sha256-<hex>"` of the served credential), and `If-None-Match` gets a `304`.
-A cache must revalidate every time, since a revocation takes effect at once
-(§6.2), but an unchanged list costs no body. The check of the stored copy
+The route answers `Cache-Control: public, no-cache, must-revalidate` with a
+strong `ETag` (`"sha256-<hex>"` of the served credential), and `If-None-Match`
+gets a `304`. A cache must revalidate every time, since a revocation takes
+effect at once (§6.2), but an unchanged list costs no body. `must-revalidate`
+(RFC 9111 §5.2.2.2) also stops a cache configured to serve stale content on
+origin errors from answering the last `200` once the list is withheld; every
+error, the `503` included, carries `Cache-Control: no-store`. The check of the stored copy
 against its list is made once per stored copy, not on every fetch.
 
 **Reserved-index discipline** (VTC spec §6.2): slots 0-3 are

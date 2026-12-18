@@ -158,16 +158,51 @@ async fn unpublished_since(
 }
 
 /// When `purpose`'s list first fell behind its copy: the stored time, or now,
-/// stored, when none is (the first look after a restore, or a change whose
-/// write of it was lost).
+/// stored, when none is. Inserted only if absent, so a time already recorded is
+/// never moved later (which would stretch the bound). The caller has seen the
+/// list behind its copy under the status-list lock: [`note_written`], from
+/// [`super::store_state`], or [`note_behind_checked`].
 async fn note_behind(ks: &KeyspaceHandle, purpose: &StatusPurpose) -> Result<SystemTime, AppError> {
     if let Some(since) = unpublished_since(ks, purpose).await? {
         return Ok(since);
     }
     let since = SystemTime::now();
-    ks.insert(unpublished_key(purpose), &Unpublished { since })
-        .await?;
-    Ok(since)
+    if ks
+        .insert_if_absent(unpublished_key(purpose), &Unpublished { since })
+        .await?
+    {
+        return Ok(since);
+    }
+    // Recorded meanwhile: that time stands.
+    Ok(unpublished_since(ks, purpose).await?.unwrap_or(since))
+}
+
+/// When `purpose`'s list first fell behind its copy, for a reader that saw it
+/// behind without the status-list lock: an anonymous `GET` ([`serve_copy`]) or
+/// the publisher's first look ([`publish_if_stale`]) (L3). A stored time is
+/// answered at once. With none stored, the list and its copy are read again
+/// under the lock (local reads and one write, never held across a remote call,
+/// S3) and the time is recorded only if the list is still behind: a copy
+/// stored, and its time removed, after the reader's first look must not leave a
+/// spurious time behind. `None` when the list is no longer behind.
+async fn note_behind_checked(
+    ks: &KeyspaceHandle,
+    purpose: &StatusPurpose,
+) -> Result<Option<SystemTime>, AppError> {
+    if let Some(since) = unpublished_since(ks, purpose).await? {
+        return Ok(Some(since));
+    }
+    let _guard = super::storage::lock().await;
+    let Some(row) = get_state(ks, purpose.clone()).await? else {
+        return Ok(None);
+    };
+    let behind = stored_copy(ks, purpose)
+        .await?
+        .is_none_or(|c| c.list_digest != list_digest(&row));
+    if !behind {
+        return Ok(None);
+    }
+    Ok(Some(note_behind(ks, purpose).await?))
 }
 
 /// Record, for a list row just written, that its bits are ahead of the signed
@@ -535,7 +570,7 @@ pub async fn publish_if_stale(
     let list = list_digest(&row);
     let copy = stored_copy(&state.status_lists_ks, &purpose).await?;
     if copy.as_ref().is_none_or(|c| c.list_digest != list) {
-        note_behind(&state.status_lists_ks, &purpose).await?;
+        note_behind_checked(&state.status_lists_ks, &purpose).await?;
     } else {
         clear_if_published(&state.status_lists_ks, &purpose).await?;
     }
@@ -700,8 +735,8 @@ pub async fn serve_copy(
     }
     if copy.list_digest != list_digest(&row) {
         changed();
-        let since = note_behind(ks, &purpose).await?;
-        if since.elapsed().unwrap_or_default() > UNPUBLISHED_BOUND {
+        let since = note_behind_checked(ks, &purpose).await?;
+        if since.is_some_and(|t| t.elapsed().unwrap_or_default() > UNPUBLISHED_BOUND) {
             tracing::warn!(
                 security_alert = true,
                 event = "status_list_withheld",
