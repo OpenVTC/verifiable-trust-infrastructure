@@ -89,6 +89,12 @@ pub struct Retirement {
     pub(crate) key_context: Option<String>,
     /// The owner persona whose `admin` grant the deliveries present.
     pub(crate) persona: String,
+    /// The verification method the final list's proof names: the one the room's own document
+    /// lists the signing key under (`assertionMethod`), matched by key material when the
+    /// retirement began. Absent in a record kept before it was recorded, and re-derived by
+    /// [`resume`] while the key exists.
+    #[serde(default)]
+    pub(crate) verification_method: Option<String>,
     /// The final list, exactly as signed.
     #[serde(default)]
     pub(crate) list: Option<Value>,
@@ -226,6 +232,9 @@ async fn refusal_of(keys_ks: &KeyspaceHandle, mark_key: String, what: &str) -> O
 /// record's own `owner_handle`, so a record stored under a bare id before owner namespaces
 /// is refused as [`room_key_records`] destroys it. A record that does not read refuses.
 pub(crate) async fn key_refusal(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<String> {
+    if !any_mark(keys_ks).await {
+        return None;
+    }
     let what = format!("key `{key_id}`");
     if let Some(r) = refusal_of(keys_ks, key_mark(key_id), &what).await {
         return Some(r);
@@ -254,12 +263,26 @@ pub(crate) async fn key_refusal(keys_ks: &KeyspaceHandle, key_id: &str) -> Optio
     refusal_of(keys_ks, ns_mark(&handle), &what).await
 }
 
+/// Whether any retiring mark is held at all: one bounded read (at most one row under
+/// [`MARK_PREFIX`]), so the doors that load a key — every key load passes [`key_refusal`] —
+/// pay the per-key mark reads only while some room is being retired or retired here. A scan
+/// that fails answers yes, and the per-key reads decide, failing closed as they do.
+async fn any_mark(keys_ks: &KeyspaceHandle) -> bool {
+    keys_ks
+        .scan_raw(vti_common::store::ScanOpts::new(MARK_PREFIX, 1))
+        .await
+        .map_or(true, |rows| !rows.is_empty())
+}
+
 /// Why a key of the `did:webvh` log with `scid` is refused, if the identifier is a room being
 /// retired: only the retirement's own deactivation, under its pass, signs that log again.
 // Read by `did_webvh::update::keys`, which a build without `webvh` compiles but never
 // reaches: it holds no log, so no SCID is marked there.
 #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 pub(crate) async fn log_key_refusal(keys_ks: &KeyspaceHandle, scid: &str) -> Option<String> {
+    if !any_mark(keys_ks).await {
+        return None;
+    }
     refusal_of(
         keys_ks,
         scid_mark(scid),
@@ -316,40 +339,101 @@ async fn mark_retiring(
     keys_ks.persist().await
 }
 
-/// Whether `key` — a record this VTA holds — is one of the room's own signing keys: its
-/// public key is that of a verification method under the room's DID that the room's own
-/// document lists under `assertionMethod`, compared by key material, never by id or name.
-/// The document is the one this VTA holds without the network (a `did:webvh` from the log
-/// it keeps, a `did:key` from the identifier); a room whose document it does not hold has
-/// no key here. `rooms/owner/retire` item 2 refuses any other key `noSigningKey`, and
-/// [`begin`] checks it again before the first write.
+/// The verification method under which `key` — a record this VTA holds — is one of the
+/// room's own signing keys, if it is one: a method under the room's DID that the room's own
+/// document lists under `assertionMethod` whose public key is `key`'s, compared by key
+/// material, never by id or name. The first such method in the document's order. The
+/// document is the one this VTA holds without the network (a `did:webvh` from the log it
+/// keeps, a `did:key` from the identifier); a room whose document it does not hold has no key
+/// here. `rooms/owner/retire` item 2 refuses any other key `noSigningKey`, and [`begin`]
+/// checks it again before the first write and keeps the method in the record: the final
+/// list's proof names exactly it, so a host verifying the list against the room's document
+/// finds the key there (a room's method need not be the template's `#key-1`).
 pub(crate) async fn key_belongs_to_room(
     stores: PersonaStores<'_>,
     room_id: &str,
     key: &crate::keys::KeyRecord,
-) -> Result<bool, AppError> {
+) -> Result<Option<String>, AppError> {
     use vta_signing::did_methods::{did_key_methods, signer_methods};
     let Ok(public_key) = vta_signing::PublicKey::from_did_key(&key.public_key) else {
-        return Ok(false);
+        return Ok(None);
     };
     let methods = if room_id.starts_with("did:key:") {
         did_key_methods(room_id).unwrap_or_default()
     } else {
         match crate::operations::persona::own_document(stores, room_id).await? {
             Some(document) => signer_methods(room_id, &document),
-            None => return Ok(false),
+            None => return Ok(None),
         }
     };
     let under_room = format!("{room_id}#");
-    Ok(methods.iter().any(|m| {
-        m.id.starts_with(&under_room)
-            && m.purposes.contains(&"assertionMethod")
-            && m.key == public_key
-    }))
+    Ok(methods
+        .into_iter()
+        .find(|m| {
+            m.id.starts_with(&under_room)
+                && m.purposes.contains(&"assertionMethod")
+                && m.key == public_key
+        })
+        .map(|m| m.id))
+}
+
+/// The method the key record `signing_key_record` is one of `room_id`'s signing keys under
+/// ([`key_belongs_to_room`]), read again from the record and the room's held document: `None`
+/// when the record is gone or no longer matches.
+async fn method_of_record(
+    stores: PersonaStores<'_>,
+    room_id: &str,
+    signing_key_record: &str,
+) -> Result<Option<String>, AppError> {
+    let key: Option<crate::keys::KeyRecord> = stores
+        .keys_ks
+        .get(crate::keys::store_key(signing_key_record))
+        .await?;
+    match key {
+        Some(k) => key_belongs_to_room(stores, room_id, &k).await,
+        None => Ok(None),
+    }
+}
+
+/// Close the collection session this VTA holds for `room_id`, if any, under the identifier's
+/// lock, and wake the collector, which opens none for a room whose keys are marked retiring
+/// (`collector::may_open`). Called by [`begin`] and [`resume`] the moment the marks are
+/// written, before anything else can fail, so no held session outlives them. Idempotent.
+pub(crate) async fn stop_collection(
+    collection: &crate::operations::collection::CollectionControl,
+    room_id: &str,
+) {
+    {
+        let _guard = collection.lock_identifier(room_id).await;
+        collection.stop(room_id).await;
+    }
+    collection.kick();
+}
+
+/// Write the room's marks ([`mark_retiring`]) and stop collection for the room as soon as
+/// they may be written — on success, and on a failure after which a mark of the room is (or
+/// cannot be read not to be) held: a batch applied whose persist failed still refuses.
+async fn mark_and_stop(
+    stores: &PersonaStores<'_>,
+    collection: &crate::operations::collection::CollectionControl,
+    room_id: &str,
+    signing_key_record: &str,
+) -> Result<(), AppError> {
+    let marked = mark_retiring(stores, room_id, signing_key_record).await;
+    if marked.is_ok()
+        || did_marked_retiring(stores.keys_ks, room_id)
+            .await
+            .unwrap_or(true)
+    {
+        stop_collection(collection, room_id).await;
+    }
+    marked
 }
 
 /// Begin `record`'s retirement (item 3): the room's keys marked retiring — the first write —
-/// then the record kept. Returns the pass the retirement's own signatures run under.
+/// collection for the room stopped at once, then the record kept, naming the verification
+/// method the final list is signed under (`record.verification_method`, set here from
+/// [`key_belongs_to_room`]). Returns the pass the retirement's own signatures run under.
 ///
 /// Refused, with nothing written, when a retirement of the room is already recorded (that one
 /// is [`resume`]d, never begun again), when the signing key's record is not one of the room's
@@ -358,7 +442,8 @@ pub(crate) async fn key_belongs_to_room(
 pub(crate) async fn begin(
     groups: &KeyspaceHandle,
     stores: PersonaStores<'_>,
-    record: &Retirement,
+    collection: &crate::operations::collection::CollectionControl,
+    record: &mut Retirement,
 ) -> Result<RetirementPass, AppError> {
     if groups.get_raw(key(&record.room_id)).await?.is_some() {
         return Err(AppError::Conflict(format!(
@@ -366,21 +451,22 @@ pub(crate) async fn begin(
             record.room_id
         )));
     }
-    let signing_key: Option<crate::keys::KeyRecord> = stores
-        .keys_ks
-        .get(crate::keys::store_key(&record.signing_key_record))
-        .await?;
-    let belongs = match &signing_key {
-        Some(k) => key_belongs_to_room(stores, &record.room_id, k).await?,
-        None => false,
-    };
-    if !belongs {
+    let Some(method) =
+        method_of_record(stores, &record.room_id, &record.signing_key_record).await?
+    else {
         return Err(AppError::Forbidden(format!(
             "key `{}` is not a signing key of room `{}`'s own document",
             record.signing_key_record, record.room_id
         )));
-    }
-    mark_retiring(&stores, &record.room_id, &record.signing_key_record).await?;
+    };
+    record.verification_method = Some(method);
+    mark_and_stop(
+        &stores,
+        collection,
+        &record.room_id,
+        &record.signing_key_record,
+    )
+    .await?;
     keep(groups, record).await?;
     Ok(RetirementPass {
         room_id: record.room_id.clone(),
@@ -388,17 +474,37 @@ pub(crate) async fn begin(
 }
 
 /// Resume the retirement of `room_id` this VTA has recorded: the record read from the store —
-/// never one a caller built — its marks written again (idempotent), and its pass. `None`
-/// when no retirement of the room is recorded.
+/// never one a caller built — its marks written again (idempotent), collection for the room
+/// stopped again, and its pass. `None` when no retirement of the room is recorded.
+///
+/// A record kept before the record named its verification method, whose final list is not
+/// yet signed, has the method re-derived from the signing key's record and the room's held
+/// document while the key is still there ([`key_belongs_to_room`]) and kept, so this and every
+/// later resume sign under the same one. One whose key no longer matches is left without
+/// it: the final list is then refused, never signed under a method the room does not list.
 pub(crate) async fn resume(
     groups: &KeyspaceHandle,
     stores: PersonaStores<'_>,
+    collection: &crate::operations::collection::CollectionControl,
     room_id: &str,
 ) -> Result<Option<(Retirement, RetirementPass)>, AppError> {
-    let Some(record) = get(groups, room_id).await? else {
+    let Some(mut record) = get(groups, room_id).await? else {
         return Ok(None);
     };
-    mark_retiring(&stores, &record.room_id, &record.signing_key_record).await?;
+    mark_and_stop(
+        &stores,
+        collection,
+        &record.room_id,
+        &record.signing_key_record,
+    )
+    .await?;
+    if record.list.is_none() && record.verification_method.is_none() {
+        record.verification_method =
+            method_of_record(stores, &record.room_id, &record.signing_key_record).await?;
+        if record.verification_method.is_some() {
+            keep(groups, &record).await?;
+        }
+    }
     let pass = RetirementPass {
         room_id: record.room_id.clone(),
     };

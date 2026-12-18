@@ -1164,7 +1164,14 @@ When adding a flow, add it here and a line to the root index.
   VTA keeps, a `did:key` from the identifier — lists under `assertionMethod`, compared by
   key material, never id or name), else `noSigningKey`, checked again in `begin` before
   the first write — never mark, sign with or destroy a key on "the caller may name it"
-  alone. The
+  alone. `key_belongs_to_room` returns the matched method id; `begin` keeps it in the
+  record (`verification_method`) and the final list's proof names exactly it
+  (`revocation::sign_next` takes the method; `RoomKeySigner::with_method`) — never the
+  template's `#key-1` by assumption, or every host refuses the list while the room is
+  deactivated and its keys destroyed. A record without it (kept before) is re-derived by
+  `resume` while the key exists and kept; failing that the final list is refused, never
+  signed under another method. `revoke` and `group/remove` name the matched method too
+  (`revocation::list_method`), `#key-1` only for a room whose document is not held. The
   room's keys marked **retiring** as the first write (`room_retirement::begin`: one
   `keys` batch of `room_retiring:{did,key,ns,scid}:` marks — the room DID, so every
   `<room DID>#…` record whatever its name, the signing record, the DID's owner
@@ -1176,10 +1183,19 @@ When adding a flow, add it here and a line to the root index.
   (signing of every kind, export, key agreement, derivation; `sign_payload_bytes`
   reads it again after the signature is made and drops one a mark overtook) and
   `did_webvh::update::keys::derive_secret_for_handle` for the log (`key_refusal` reads
-  the owner namespace from the storage id and from the record's `owner_handle`). Right
-  after the marks, collection for the room DID stops (identifier lock, `stop`, `kick`),
-  before anything is signed; the collector's `may_open` and `candidates` skip a DID
-  marked retiring (`did_marked_retiring`, `keys` alone). Only a `RetirementPass` — private field, made only by the crate-private
+  the owner namespace from the storage id and from the record's `owner_handle`; it and
+  `log_key_refusal` first ask `any_mark`, one bounded `scan_raw` of `room_retiring:`, so a
+  key load pays the per-key mark reads only while some mark exists — a failed scan reads
+  as yes). Inside
+  `begin` and `resume`, the moment the marks are written (`mark_and_stop`, also after a
+  failed batch whose room mark reads as held), collection for the room DID stops
+  (`room_retirement::stop_collection`: identifier lock, `stop`, `kick`), before the record
+  is kept or anything signed; the collector's `may_open` and `candidates` skip a DID
+  marked retiring (`did_marked_retiring`, `keys` alone; in `candidates` an unreadable mark
+  skips that DID with a `security_alert`, never failing the pass). A session already open
+  holds the room's secrets in its own TDK resolver, which the marks do not gate; its
+  `watch_key_force` sees them through `key_out_of_force` in the session fingerprint and
+  cancels it within `KEY_FORCE_POLL` (1 s) even without the stop. Only a `RetirementPass` — private field, made only by the crate-private
   `room_retirement::{begin,resume}` (`begin` refuses an existing record; `resume` reads
   the kept record itself, never a caller-built one; the module is `pub(crate)`) —
   admits the room's keys, only for the future its `run` scopes (a task-local, never a

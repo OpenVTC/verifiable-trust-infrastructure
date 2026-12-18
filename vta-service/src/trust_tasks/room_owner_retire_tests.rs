@@ -404,6 +404,9 @@ async fn rooms_owner_retire_0_1_a_recorded_retirement_refuses_and_resumes() {
     )
     .await
     .unwrap();
+    let document = held_document(&r).await;
+    // A record as kept before the record named its verification method: resuming it
+    // re-derives the method from the key and the held document while the key exists.
     room_retirement::keep(
         &r.state.room_groups_ks,
         &room_retirement::Retirement {
@@ -413,6 +416,7 @@ async fn rooms_owner_retire_0_1_a_recorded_retirement_refuses_and_resumes() {
             signing_key_record: key.key_id.clone(),
             key_context: key.context_id.clone(),
             persona: r.member.clone(),
+            verification_method: None,
             list: None,
             deactivation: None,
             keys_retired: false,
@@ -437,8 +441,98 @@ async fn rooms_owner_retire_0_1_a_recorded_retirement_refuses_and_resumes() {
 
     let out = retire(&r).await;
     assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
-    assert!(record(&r).await.unwrap().complete());
+    let rec = record(&r).await.unwrap();
+    assert!(rec.complete());
+    assert_eq!(
+        rec.verification_method.as_deref(),
+        Some(assertion_method_of(&r, &document).as_str())
+    );
     assert_eq!(log_head(&r).await["parameters"]["deactivated"], true);
+    assert_list_verifies(&r, &document, &out["payload"]["list"]).await;
+}
+
+/// The room's document as this VTA holds it, before anything is retired.
+async fn held_document(r: &Retiring) -> Value {
+    crate::operations::persona::own_document(
+        crate::operations::persona::PersonaStores::from_state(&r.state),
+        &r.room,
+    )
+    .await
+    .unwrap()
+    .expect("the room's document is held")
+}
+
+/// The id of the method `document` lists the room's signing key under `assertionMethod`.
+fn assertion_method_of(r: &Retiring, document: &Value) -> String {
+    let methods = vta_signing::did_methods::signer_methods(&r.room, document);
+    methods
+        .iter()
+        .find(|m| m.purposes.contains(&"assertionMethod"))
+        .map(|m| m.id.clone())
+        .expect("the room's document lists an assertionMethod key")
+}
+
+/// The keys of the room's document as held before the retirement — what a host resolves the
+/// room's DID to when it verifies a list.
+struct HeldDocumentKeys(String, Value);
+
+#[async_trait::async_trait]
+impl vti_rooms_dtg::VerificationKeys for HeldDocumentKeys {
+    async fn public_key(
+        &self,
+        vm: &str,
+        purpose: vti_common::auth::ProofPurpose,
+    ) -> Result<Vec<u8>, vti_common::error::AppError> {
+        let methods = vta_signing::did_methods::signer_methods(&self.0, &self.1);
+        match methods
+            .into_iter()
+            .find(|m| m.id == vm && m.purposes.contains(&purpose.as_str()))
+            .map(|m| m.key)
+        {
+            Some(vta_signing::PublicKey::Ed25519(k)) => Ok(k.to_vec()),
+            _ => Err(vti_common::error::AppError::NotFound(format!(
+                "`{vm}` is not listed for {}",
+                purpose.as_str()
+            ))),
+        }
+    }
+}
+
+/// `list` verifies as the room's — the host's own check (`verify_room_signed`) against the
+/// room's document.
+async fn assert_list_verifies(r: &Retiring, document: &Value, list: &Value) {
+    vti_rooms_dtg::verify_room_signed(
+        list,
+        &r.room,
+        &HeldDocumentKeys(r.room.clone(), document.clone()),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the final list does not verify against the room's document: {e}: {list}"));
+}
+
+/// #3406 third review, S1: the final list's proof names the method the room's own document
+/// lists the signing key under — here `#key-0`, not the `room` template's `#key-1` — so a host
+/// verifying it against that document accepts it, and the record keeps that method.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_the_final_list_names_the_rooms_own_method() {
+    let r = retiring(0, true).await;
+    let document = held_document(&r).await;
+    let method = assertion_method_of(&r, &document);
+    assert!(
+        !method.ends_with("#key-1"),
+        "the fixture must name its assertionMethod key other than #key-1: {method}"
+    );
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    let list = &out["payload"]["list"];
+    assert_eq!(list["proof"]["verificationMethod"], method, "{list}");
+    assert_list_verifies(&r, &document, list).await;
+    let at_host = r.host.state.lock().unwrap().lists.last().cloned().unwrap();
+    assert_list_verifies(&r, &document, &at_host).await;
+    assert_eq!(
+        record(&r).await.unwrap().verification_method.as_deref(),
+        Some(method.as_str())
+    );
 }
 
 /// Item 2, VTI-KEY-064: a room whose identifier this VTA cannot deactivate — here a `did:key`
@@ -732,13 +826,15 @@ async fn begin_retirement(r: &Retiring) -> room_retirement::RetirementPass {
     room_retirement::begin(
         &r.state.room_groups_ks,
         crate::operations::persona::PersonaStores::from_state(&r.state),
-        &room_retirement::Retirement {
+        &r.state.collection,
+        &mut room_retirement::Retirement {
             room_id: r.room.clone(),
             retired_at: vta_sdk::tt_time::now_rfc3339_secs(),
             signing_key_id: r.room_key.clone(),
             signing_key_record: key.key_id.clone(),
             key_context: key.context_id.clone(),
             persona: r.member.clone(),
+            verification_method: None,
             list: None,
             deactivation: None,
             keys_retired: false,

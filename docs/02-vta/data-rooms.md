@@ -2652,12 +2652,19 @@ It asks first; without a terminal it refuses unless `--yes` is given. In order:
    where it declares none) — no credential can postdate the final list. A mark is
    never moved from one room to another: if any of them is already held for another
    room's retirement, nothing is written and the answer is `noSigningKey`. Collection
-   for the room's identifier stops at once, before anything is signed, so a
-   retirement that fails part way leaves no session open for it, and the collector
-   opens none for a room being retired.
+   for the room's identifier stops the moment the marks are written, before the
+   retirement is recorded or anything signed, so a retirement that fails part way
+   leaves no session open for it, and the collector opens none for a room being
+   retired (an identifier whose mark cannot be read is skipped, never collected for).
+   A session already open stops answering within a second of the marks in any case:
+   its keys read as out of force from them.
 3. **The final list**: everything live on the room's list plus one `room`
    withdrawal, stamped when it is signed, kept before it goes anywhere, and
-   delivered to every host you name. A host that does not answer gets it again
+   delivered to every host you name. Its proof names the verification method the
+   room's own document lists the signing key under (`#key-0`, say — whatever it is
+   called), found when the retirement began and kept with it, so a host verifying the
+   list against the room's document accepts it. `rooms/owner/revoke` and
+   `group/remove` name the same method where your VTA holds the room's document. A host that does not answer gets it again
    from your VTA's redelivery sweep, as any list does (§6).
 4. **The deactivation** (VTI-KEY-064): a last log entry with `deactivated: true`,
    pre-rotation ended first where a hosted log uses it. A room published by a hosting

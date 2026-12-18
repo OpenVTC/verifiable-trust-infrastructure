@@ -166,8 +166,8 @@ pub(super) async fn handle_retire(
     // (a persona's key, another room's) is never marked, signed with or destroyed here.
     if let Some(k) = &key {
         match retirement::key_belongs_to_room(PersonaStores::from_state(state), &room_id, k).await {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(Some(_)) => {}
+            Ok(None) => {
                 return no_signing_key(
                     "it is not a key the room's own document lists under assertionMethod".into(),
                 );
@@ -226,6 +226,7 @@ pub(super) async fn handle_retire(
         Some(_) => match retirement::resume(
             &state.room_groups_ks,
             PersonaStores::from_state(state),
+            &state.collection,
             &room_id,
         )
         .await
@@ -251,13 +252,14 @@ pub(super) async fn handle_retire(
                 Ok(t) => t,
                 Err(e) => return app_error_to_reject(&doc, AppError::Internal(e.to_string())),
             };
-            let r = Retirement {
+            let mut r = Retirement {
                 room_id: room_id.clone(),
                 retired_at,
                 signing_key_id: signing_key_id.clone(),
                 signing_key_record: k.key_id.clone(),
                 key_context: k.context_id.clone(),
                 persona: host_call.persona().to_string(),
+                verification_method: None,
                 list: None,
                 deactivation: None,
                 keys_retired: false,
@@ -265,7 +267,8 @@ pub(super) async fn handle_retire(
             let pass = match retirement::begin(
                 &state.room_groups_ks,
                 PersonaStores::from_state(state),
-                &r,
+                &state.collection,
+                &mut r,
             )
             .await
             {
@@ -279,9 +282,9 @@ pub(super) async fn handle_retire(
         }
     };
     // From the marks on, no session this agent holds for the room's identifier goes on
-    // decrypting or signing for it: collection stops now, before anything is signed, so a
-    // retirement that fails part way leaves none open (item 7 does it again, idempotently).
-    stop_collection(state, &room_id).await;
+    // decrypting or signing for it: `begin` and `resume` stop collection the moment the marks
+    // are written, before the record is kept or anything signed, so a retirement that fails
+    // part way leaves none open (item 7 does it again, idempotently).
 
     // Item 4: the final list, signed once and kept with the record before it goes anywhere.
     if rec.list.is_none() {
@@ -372,7 +375,7 @@ pub(super) async fn handle_retire(
 
     // Item 7: stop acting for the room. A deactivated identifier is an answer, not a
     // delivery failure: the collector excludes it from here on.
-    stop_collection(state, &room_id).await;
+    retirement::stop_collection(&state.collection, &room_id).await;
     if let Err(e) =
         retirement::stop_acting(&state.room_groups_ks, &state.room_key_watches, &room_id).await
     {
@@ -399,17 +402,6 @@ pub(super) async fn handle_retire(
     // Item 9.
     record(state, "rooms.owner.retire", auth, &room_id).await;
     answer(&doc, &rec, &list, deliveries)
-}
-
-/// Close the collection session this agent holds for `room_id`, if any, under the
-/// identifier's lock, and wake the collector, which opens none for a room being retired
-/// (`collector::may_open`). Idempotent.
-async fn stop_collection(state: &AppState, room_id: &str) {
-    {
-        let _guard = state.collection.lock_identifier(room_id).await;
-        state.collection.stop(room_id).await;
-    }
-    state.collection.kick();
 }
 
 /// The kept final list, read back.
@@ -454,10 +446,21 @@ async fn final_list(
     {
         return Ok(h.clone());
     }
+    // The method the room's own document lists the key under, kept with the record when the
+    // retirement began: a host verifies the list against that document, so a proof naming
+    // any other method is a list every host refuses — and the room is then deactivated and
+    // its keys destroyed with nothing withdrawn.
+    let Some(method) = rec.verification_method.as_deref() else {
+        return Err(AppError::Internal(format!(
+            "the retirement of room `{room_id}` names no verification method of the room's own \
+             document for its signing key; its final list is not signed"
+        )));
+    };
     let signed_at = crate::clock::now();
     let list = revocation::sign_next(
         signing_context(state, auth),
         &rec.signing_key_id,
+        method,
         room_id,
         held.as_ref(),
         &[Entry::Room {

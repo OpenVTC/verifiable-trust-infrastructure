@@ -347,17 +347,28 @@ fn signed_by_room(document: &Value, room_id: &str, public_key: &[u8]) -> bool {
 
 /// Build and sign the room's next list (`rooms/owner/revoke` item 3): every entry of `held`
 /// except those lapsed more than a day ago, then `added`, at the next sequence — signed as
-/// `room_id` with `signing_key_id`, and **not yet kept**. Called under [`signing_lock`].
+/// `room_id` with `signing_key_id`, its proof naming `verification_method`, and **not yet
+/// kept**. Called under [`signing_lock`].
+///
+/// `verification_method` is the method the room's document lists the key under
+/// (`room_retirement::room_signing_method`): a host verifies the list against that document,
+/// so a proof naming any other method is a list every host refuses.
 pub async fn sign_next(
     ctx: SigningContext<'_>,
     signing_key_id: &str,
+    verification_method: &str,
     room_id: &str,
     held: Option<&RevocationList>,
     added: &[Entry],
     now: SystemTime,
 ) -> Result<RevocationList, AppError> {
+    if vti_common::auth::check_issuer_binding(verification_method, room_id).is_err() {
+        return Err(AppError::Internal(format!(
+            "`{verification_method}` is not a method of room `{room_id}`; its list is not signed"
+        )));
+    }
     let mut document = next_unsigned(room_id, held, added, now);
-    let signer = RoomKeySigner::new(ctx, signing_key_id, room_id);
+    let signer = RoomKeySigner::with_method(ctx, signing_key_id, verification_method);
     let proof = DataIntegrityProof::sign(
         &document,
         &signer,
@@ -379,6 +390,24 @@ pub async fn sign_next(
         .map_err(|e| AppError::Internal(format!("serialise the list's proof: {e}")))?;
     RevocationList::parse(&document, room_id)
         .map_err(|e| AppError::Internal(format!("this agent built a list it cannot read: {e}")))
+}
+
+/// The verification method a list of `room_id` signed with `key` names
+/// (`rooms/owner/revoke`, `rooms/owner/group/remove`): the method the room's own document, as
+/// this agent holds it, lists the key under `assertionMethod`, matched by key material
+/// ([`room_retirement::key_belongs_to_room`](crate::operations::room_retirement::key_belongs_to_room)),
+/// else the `room` template's `#key-1` — for a room whose document this agent does not hold
+/// (resolving it here would make signing depend on the network), as before.
+pub(crate) async fn list_method(
+    stores: crate::operations::persona::PersonaStores<'_>,
+    room_id: &str,
+    key: &crate::keys::KeyRecord,
+) -> Result<String, AppError> {
+    Ok(
+        crate::operations::room_retirement::key_belongs_to_room(stores, room_id, key)
+            .await?
+            .unwrap_or_else(|| format!("{room_id}#key-1")),
+    )
 }
 
 /// Record the tier a room was registered at.
