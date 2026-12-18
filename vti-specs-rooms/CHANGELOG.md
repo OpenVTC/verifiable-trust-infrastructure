@@ -2,6 +2,40 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.17.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.17.0...vti-specs-rooms-v0.17.1) — 2026-12-18
+
+
+### Added
+
+- **vta-service**: Retire a data room through its owner (rooms/owner/retire/0.1, VTI-VTA-021) ([#3406](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3406))
+
+The room's owner ends a data room for good through the VTA holding its keys
+  (rooms/owner/retire/0.1, trust-tasks-tf #1638; VTI-VTA-021, VTI-KEY-064):
+  the final revocation list (every live entry plus one room withdrawal)
+  delivered to every host named, the room's did:webvh deactivated, collection,
+  watches and group state ended, and every room key destroyed. Authority is the
+  room's own chain, exactly as rooms/owner/revoke — never delete-identifier or
+  context-admin authority over the room's DID.
+
+  The named key must be the room's own (matched by key material against an
+  assertionMethod method the room's held document lists), else noSigningKey.
+  The room's keys are marked retiring as the first write and refused at every
+  door from then on (signing of every kind, export, key agreement, derivation,
+  the log's update keys; re-checked after signing); collection for the room DID
+  stops the moment the marks are written. Only a crate-private RetirementPass
+  admits the room's keys, for the final list and the deactivation alone. The
+  retirement record makes every other rooms/owner/* act refuse; a repeat answers
+  from the record, and a part-finished retirement resumes without signing a
+  second list or entry. room_list_delivery is the one retry owner for the
+  list's deliveries and a hosted deactivation's publish.
+
+  The final list, rooms/owner/revoke and group/remove name the verification
+  method the room's held document lists the key under (revocation::list_method,
+  sign_next_as), no longer #key-1 by assumption; the released sign_next keeps
+  its signature.
+
+
+
 ## [0.17.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-rooms-v0.16.0...vti-specs-rooms-v0.17.0) — 2026-12-18
 
 
