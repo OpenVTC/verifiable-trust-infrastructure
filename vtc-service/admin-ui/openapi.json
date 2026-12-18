@@ -4053,7 +4053,8 @@
         "required": [
           "transportFindings",
           "failedJobs",
-          "backingOff"
+          "backingOff",
+          "statusLists"
         ],
         "properties": {
           "backingOff": {
@@ -4077,6 +4078,13 @@
                 "type": "null"
               }
             ]
+          },
+          "statusLists": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublicationStatus"
+            },
+            "description": "Publication of the signed status lists (decision D7): each list is\nsigned when it changes and served as stored. `current: false` means the\nlist changed, signing it failed (at key assurance level 2, the\ncommunity's VTA did not answer or refused), and verifiers are being\nserved the last signed copy — a revocation or suspension since then is\nnot yet published. Driven by each attempt, so it goes `true` again once\na signature lands (R6.2)."
           },
           "transportFindings": {
             "type": "array",
@@ -4975,6 +4983,54 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          }
+        }
+      },
+      "PublicationStatus": {
+        "type": "object",
+        "description": "One list's publication, as diagnostics report it.",
+        "required": [
+          "purpose",
+          "current",
+          "consecutiveFailures"
+        ],
+        "properties": {
+          "consecutiveFailures": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Attempts failed in a row.",
+            "minimum": 0
+          },
+          "current": {
+            "type": "boolean",
+            "description": "`false` while the served copy is older than the list and the last\nattempt to sign it failed. Goes `true` again once a signature lands."
+          },
+          "failingSince": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Since when signing has been failing."
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last failure, as logged."
+          },
+          "lastSignedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When this process last stored a signed copy."
+          },
+          "purpose": {
+            "type": "string",
+            "description": "`revocation` or `suspension`."
           }
         }
       },

@@ -20,7 +20,7 @@ Rust workspace for **Verifiable Trust Communities (VTC)**. A VTC manages a commu
 
 ## Key Differences from VTA
 
-- **VTC isn't the key authority.** The VTA mints the integration DID + signing keys; the VTC stores the bundle in `secrets` and signs locally for VMC / VAC / status-list issuance (cached-locally pattern). No BIP-32 here.
+- **VTC isn't the key authority.** The VTA mints the integration DID + signing keys; the VTC stores the bundle in `secrets`. Every credential it issues goes through `credentials::Issuer` (`sign_held` for an identity the VTA holds), chosen by the DID's own declared key assurance level: level 1 signs locally (cached-locally pattern, bytes unchanged); level 2 or 3 asks the VTA through `vta/dids/attest` (VTI-KEY-080, 110, 111) and never falls back to the local operational key. `tests/it/issuer_census.rs` fails on a site that bypasses it. Status lists are signed on change and served as stored (`status_list::publish`). No BIP-32 here.
 - **Audience-isolated JWTs.** `aud = "VTC"`; cross-audience tokens are rejected.
 - **Default port** 8200 (VTA uses 8100).
 - **Twenty-odd keyspaces**, not the original two: `acl`, `sessions`, `members`, `community`, `policies`, `active_policies`, `audit`, `audit_key`, `install`, `passkey`, `status_lists`, `relationships`, `relationships_by_did`, `endorsement_types`, `endorsements`, `join_requests`, `sync_queue`, `sync_cursor`, `registry_records`, `config`, plus the website filesystem. The full live list is the keyspace fields on `AppState` in `src/server.rs`.
@@ -471,7 +471,8 @@ When adding a flow, add it here and a line to the root index.
 - **What**: The community's groups, each with its own `did:webvh` that the
   community's VTA mints from the `vtc-group` template and holds, and a community →
   group DTG `AuthorityCredential` (`issue-membership`) the VTA signs **as the
-  community** through `keys/sign-document`, with a slot in the community's
+  community** through `keys/sign-document` (`vta/dids/attest` at level 2,
+  `credentials::issuer::sign_held`), with a slot in the community's
   revocation list and an expiry. Served: `create`, `update`, `delete`, `list`,
   `show`, `members/{add,remove,list}`, `join`, `leave`, `requests/{list,decide}`
   `managers/{add,remove}` for **static** and **dynamic** groups, and
@@ -542,7 +543,8 @@ When adding a flow, add it here and a line to the root index.
   date), never a `member`-sourced field. The group's DID document carries no name
   or description. The `groups` policy only refuses. Audit by reference. A
   member's group credential is a DTG `MembershipCredential` the VTA signs **as
-  the group** (`keys/sign-document`, the group's own key), issued and offered
+  the group** (`keys/sign-document`, the group's own key; `vta/dids/attest` at
+  level 2, via `credentials::issuer::sign_held`), issued and offered
   **before** the membership is recorded, with no status list (expiry is the
   revocation). The directory's `groups` audience counts only groups both belong
   to whose member list the viewer may see (`groups::audience_groups`). Departure
@@ -1134,7 +1136,8 @@ When adding a flow, add it here and a line to the root index.
   issue and show nothing; `mine/accept` issues the badge credential **as the community**
   (`badges::credential`, an Open Badges 3.0 `OpenBadgeCredential`, VTI-BDG-060: `issuer` and
   the Achievement's `creator` the community's named `Profile`, `credentialSchema` the OB3
-  schema, one `evidence` per award) through `keys/sign-document` **before** recording the
+  schema, one `evidence` per award) through `credentials::issuer::sign_held`
+  (`keys/sign-document` at level 1, `vta/dids/attest` at level 2) **before** recording the
   membership; `groups::credential::issue` branches to it for any group with `badge_id`, so
   admission by request, rule and renewal issue the same profile. Never sign it as the badge
   group: an outside verifier knows the community, not a group's DID (VTI-BDG-064); the group
@@ -1307,8 +1310,8 @@ When adding a flow, add it here and a line to the root index.
   `check_in_counts` (never a guest's or partner's); `groups::dynamic::Counts::attendance` feeds
   `eventsAttended` (badge rules only; `calendarId`/`withinDays` qualify it alone); the
   attendance badge is offered as an award, never issued. **Tickets**
-  (`community_events::tickets`): signed via `keys/sign-document` by the event's identity or the
-  community, slot in the community's revocation list; the sweeper is the one issuer and
+  (`community_events::tickets`): signed via `credentials::issuer::sign_held` (`keys/sign-document`
+  at level 1, `vta/dids/attest` at level 2) by the event's identity or the community, slot in the community's revocation list; the sweeper is the one issuer and
   revoker (and re-issues to a registrant going again); `tickets/show` may issue an owed one at
   once and revokes its spare if it lost a race. **The ticket door**
   (`community_events::ticket_door`, VTI-EVT-173, `checkin/ticket-session/{start,status}/0.1`):

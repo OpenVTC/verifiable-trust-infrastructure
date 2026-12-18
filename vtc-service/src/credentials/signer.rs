@@ -387,6 +387,29 @@ impl LocalSigner {
             .map(|b| ed25519_dalek::SigningKey::from_bytes(&b))
     }
 
+    /// A level-1 [`super::Issuer`] over a copy of this signer, for tests.
+    #[cfg(test)]
+    pub(crate) fn issuer(&self) -> super::Issuer {
+        super::Issuer::local(std::sync::Arc::new(self.clone()))
+    }
+
+    /// The raw Ed25519 key this VTC authenticates with: the `operational` key
+    /// of a key-role identity, the primary otherwise. For audit checkpoints at
+    /// key assurance level 2 or 3, which VTI-KEY-081 puts on the operational
+    /// key. `None` if it is not a 32-byte Ed25519 key.
+    pub fn authentication_ed25519_key(&self) -> Option<ed25519_dalek::SigningKey> {
+        let bytes = self.authentication_key().get_private_bytes();
+        <[u8; 32]>::try_from(bytes)
+            .ok()
+            .map(|b| ed25519_dalek::SigningKey::from_bytes(&b))
+    }
+
+    /// The public key this VTC authenticates with (see
+    /// [`Self::authentication_ed25519_key`]).
+    pub fn authentication_public_bytes(&self) -> &[u8] {
+        self.authentication_key().get_public_bytes()
+    }
+
     /// Sign the supplied VC in place. Appends the
     /// `DataIntegrityProof` to `vc.proof`. Returns
     /// [`AppError::Internal`] on signing failure — every error

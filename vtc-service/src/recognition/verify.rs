@@ -1134,14 +1134,16 @@ mod tests {
         let vac_params = RoleVacParams::new(subject_did, role)
             .with_validity(std::time::Duration::from_secs(validity_secs.unsigned_abs()))
             .with_id("urn:vac:test");
-        let vac_vc = build_role_vac(&signer, vac_params)
+        let vac_vc = build_role_vac(&signer.issuer(), vac_params)
             .await
             .expect("build vac");
 
         let vmc_params = VmcParams::new(subject_did)
             .with_validity(std::time::Duration::from_secs(validity_secs.unsigned_abs()))
             .with_id("urn:vmc:test");
-        let vmc_vc = build_vmc(&signer, vmc_params).await.expect("build vmc");
+        let vmc_vc = build_vmc(&signer.issuer(), vmc_params)
+            .await
+            .expect("build vmc");
 
         (vac_vc, vmc_vc, pubkey)
     }
@@ -1178,7 +1180,7 @@ mod tests {
         let pubkey = signer.public_bytes().to_vec();
 
         let vac_vc = build_role_vac(
-            &signer,
+            &signer.issuer(),
             RoleVacParams::new("did:key:zAlice", VtcRole::Moderator)
                 .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vac:test"),
@@ -1186,7 +1188,7 @@ mod tests {
         .await
         .expect("build vac");
         let vmc_vc = build_vmc(
-            &signer,
+            &signer.issuer(),
             VmcParams::new("did:key:zBob") // different subject than the VAC
                 .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vmc:test"),
@@ -1275,7 +1277,7 @@ mod tests {
         let pubkey = signer.public_bytes().to_vec();
 
         let vac_vc = build_role_vac(
-            &signer,
+            &signer.issuer(),
             RoleVacParams::new(subject, VtcRole::Member)
                 .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vac:fresh"),
@@ -1286,7 +1288,7 @@ mod tests {
         let status_url = "https://peer.example/status-lists/revocation";
         let status_ref = CredentialStatusRef::revocation(status_url, 42);
         let vmc_vc = build_vmc(
-            &signer,
+            &signer.issuer(),
             VmcParams::new(subject)
                 .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vmc:revoked")
@@ -1390,7 +1392,7 @@ mod tests {
         // VAC valid 1h, VMC valid 30min — expected earliest =
         // VMC's window.
         let vac_vc = build_role_vac(
-            &signer,
+            &signer.issuer(),
             RoleVacParams::new(subject, VtcRole::Member)
                 .with_validity(std::time::Duration::from_secs(3600))
                 .with_id("urn:vac:long"),
@@ -1398,7 +1400,7 @@ mod tests {
         .await
         .unwrap();
         let vmc_vc = build_vmc(
-            &signer,
+            &signer.issuer(),
             VmcParams::new(subject)
                 .with_validity(std::time::Duration::from_secs(30 * 60))
                 .with_id("urn:vmc:short"),

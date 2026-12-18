@@ -1698,7 +1698,7 @@ allow if {
             "payload": {}
         });
         let vsc = issue_vetted_statement(
-            &signer,
+            &signer.issuer(),
             APPLICANT,
             json!({
                 "community": COMMUNITY_DID,

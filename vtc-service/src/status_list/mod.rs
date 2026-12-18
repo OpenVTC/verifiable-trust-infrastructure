@@ -43,6 +43,7 @@
 
 pub mod allocator;
 pub mod credential;
+pub mod publish;
 pub mod storage;
 
 pub use allocator::{add_initial_decoys, allocate, flip, occupancy};

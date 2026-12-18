@@ -21,7 +21,6 @@ use vti_common::error::AppError;
 use super::{EventRecord, Lifecycle, RegStatus, Registration, Ticket};
 use crate::credentials::vmc::CredentialStatusRef;
 use crate::groups::identity;
-use crate::rooms::community::SIGN_TIMEOUT;
 use crate::server::AppState;
 use crate::status_list;
 
@@ -115,19 +114,13 @@ pub async fn issue(
         end,
         &status,
     );
-    let answer = setup
-        .holder
-        .ask(
-            vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1,
-            json!({ "keyId": key_id, "document": doc }),
-            SIGN_TIMEOUT,
-        )
-        .await
-        .map_err(|e| super::identity::holder_message(&e))?;
-    let signed: vta_sdk::protocols::key_management::sign_document::SignDocumentResponse =
-        serde_json::from_value(answer).map_err(|e| format!("keys/sign-document: {e}"))?;
+    // As its issuer, by that identity's level (VTI-KEY-080, VTI-KEY-110).
+    let credential =
+        crate::credentials::issuer::sign_held(state, &setup.holder, &issuer, &key_id, doc)
+            .await
+            .map_err(|e| super::identity::holder_message(&e))?;
     Ok(Ticket {
-        credential: Value::Object(signed.document),
+        credential,
         valid_until: end,
         status_list_index: slot.0,
         revoked: false,

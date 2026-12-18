@@ -17,8 +17,8 @@ use vti_common::store::KeyspaceHandle;
 
 use crate::status_list;
 
+use super::Issuer;
 use super::dtg;
-use super::signer::LocalSigner;
 use super::vmc::CredentialStatusRef;
 
 /// Default validity for an invitation — short-lived, since an invite is a
@@ -34,7 +34,7 @@ pub const DEFAULT_INVITATION_VALIDITY: Duration = Duration::from_secs(604800);
 /// Errors: [`AppError::Internal`] if the revocation list is not provisioned or
 /// is exhausted.
 pub async fn issue_invitation(
-    signer: &LocalSigner,
+    issuer: &Issuer,
     status_lists_ks: &KeyspaceHandle,
     schemas_ks: &KeyspaceHandle,
     subject_did: &str,
@@ -72,7 +72,7 @@ pub async fn issue_invitation(
 
     // Build first; persist the burned slot only on success.
     let vic = dtg::issue_invitation(
-        signer,
+        issuer,
         subject_did,
         Some(&id),
         Some(&status_ref),
@@ -94,6 +94,7 @@ pub async fn issue_invitation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::LocalSigner;
     use crate::status_list::{StatusListState, get_state};
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
@@ -137,7 +138,7 @@ mod tests {
             .count_assigned();
 
         let vic = issue_invitation(
-            &s,
+            &s.issuer(),
             &ks,
             &schemas_ks,
             "did:key:zInvitee",
@@ -185,7 +186,7 @@ mod tests {
         let schemas_ks = store.keyspace("schemas").unwrap();
         let s = signer();
         let err = issue_invitation(
-            &s,
+            &s.issuer(),
             &ks,
             &schemas_ks,
             "did:key:zInvitee",
@@ -232,7 +233,7 @@ mod tests {
             .count_assigned();
 
         let err = issue_invitation(
-            &s,
+            &s.issuer(),
             &ks,
             &schemas_ks,
             "did:key:zInvitee",

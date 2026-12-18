@@ -402,11 +402,12 @@ async fn issue_member_credentials(
     subject_did: &str,
     role: VtcRole,
 ) -> Result<(VerifiableCredential, VerifiableCredential, u32), AppError> {
-    let signer = state.credential_signer.as_ref().ok_or_else(|| {
+    state.credential_signer.as_ref().ok_or_else(|| {
         AppError::Internal(
             "credential signer not initialised — cannot mint VMC (run setup first)".into(),
         )
     })?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
 
     // Hold the status-list write lock across the whole allocate → build →
     // store sequence (P0.1). The raw guard (not `with_locked`) is needed
@@ -434,7 +435,7 @@ async fn issue_member_credentials(
 
     let vmc_id = format!("urn:uuid:{}", Uuid::new_v4());
     let vmc = build_vmc(
-        signer,
+        &issuer,
         VmcParams::new(subject_did)
             .with_id(vmc_id)
             .with_status_ref(status_ref)
@@ -444,7 +445,7 @@ async fn issue_member_credentials(
 
     let vac_id = format!("urn:uuid:{}", Uuid::new_v4());
     let role_vac = build_role_vac(
-        signer,
+        &issuer,
         RoleVacParams::new(subject_did, role).with_id(vac_id),
     )
     .await?;
@@ -608,14 +609,15 @@ async fn issue_role_vec(
     subject_did: &str,
     role: VtcRole,
 ) -> Result<VerifiableCredential, AppError> {
-    let signer = state.credential_signer.as_ref().ok_or_else(|| {
+    state.credential_signer.as_ref().ok_or_else(|| {
         AppError::Internal(
             "credential signer not initialised — cannot re-mint role VAC (run setup first)".into(),
         )
     })?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
     let vac_id = format!("urn:uuid:{}", Uuid::new_v4());
     build_role_vac(
-        signer,
+        &issuer,
         RoleVacParams::new(subject_did, role).with_id(vac_id),
     )
     .await

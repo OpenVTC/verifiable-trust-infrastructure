@@ -448,7 +448,7 @@ pub(crate) async fn issue_inner(
         }
         None => false,
     };
-    let minted = mint_and_record(state, actor_did, body, request, signer, audit_writer, id).await;
+    let minted = mint_and_record(state, actor_did, body, request, audit_writer, id).await;
     if minted.is_err()
         && bound_here
         && let Err(e) =
@@ -472,10 +472,12 @@ async fn mint_and_record(
     actor_did: &str,
     body: &end_issue::Payload,
     request: &JsonValue,
-    signer: &crate::credentials::LocalSigner,
     audit_writer: &vtc_audit::AuditWriter,
     id: Uuid,
 ) -> Result<IssueResponse, TaskError> {
+    // Before the slot is allocated: an issuer that cannot be had (a level-2
+    // community whose VTA link is down) burns nothing.
+    let issuer = &crate::credentials::Issuer::of(state).await?;
     let endorsement_type = body.type_uri.as_str();
     let subject_did = body.subject_did.as_str();
     let claim = JsonValue::Object(body.claim.clone());
@@ -510,7 +512,7 @@ async fn mint_and_record(
         .unwrap_or_else(|| DEFAULT_STATEMENT_VALIDITY);
     let credential_value = if community_check {
         crate::credentials::dtg::issue_vetted_statement(
-            signer,
+            issuer,
             subject_did,
             claim.clone(),
             request,
@@ -523,7 +525,7 @@ async fn mint_and_record(
         let params = StatementParams::new(subject_did, endorsement_type, claim.clone(), status_ref)
             .with_id(&credential_id)
             .with_validity(validity);
-        let vsc = build_statement(signer, params).await?;
+        let vsc = build_statement(issuer, params).await?;
         serde_json::to_value(&vsc)
             .map_err(|e| AppError::Internal(format!("serialise statement: {e}")))?
     };
@@ -539,7 +541,7 @@ async fn mint_and_record(
     let end = Endorsement {
         id,
         endorsement_type: endorsement_type.to_string(),
-        issuer_did: signer.issuer_did().to_string(),
+        issuer_did: issuer.issuer_did().to_string(),
         subject_did: subject_did.to_string(),
         claim: claim.clone(),
         status_list_index: slot,

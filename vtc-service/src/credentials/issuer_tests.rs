@@ -1,0 +1,652 @@
+//! `Issuer`: level 1 signs exactly as before; level 2 signs every attestation
+//! artefact through `vta/dids/attest` and nothing locally, invitations and
+//! checkpoints with the operational key (VTI-KEY-080, VTI-KEY-081,
+//! VTI-KEY-087, VTI-KEY-110, VTI-KEY-111).
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use affinidi_data_integrity::{DataIntegrityError, DataIntegrityProof, ResolvedKey, SignOptions};
+use affinidi_secrets_resolver::secrets::{KeyType, Secret};
+use affinidi_tdk::did_common::Document;
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use trust_tasks_rs::TrustTask;
+use vta_sdk::key_assurance::KeyAssuranceLevel;
+use vta_sdk::trust_task_proof::{ProofPurpose, PurposeVmResolver};
+
+use super::*;
+use crate::outbound::PeerError;
+use crate::rooms::vta_storage::VtaChannel;
+
+pub(crate) const L2_DID: &str = "did:webvh:QmIssuerScid:vtc.example";
+
+/// A level-2 community: its VTA holds the `attestation` key; the service
+/// holds only the `operational` key (the bundle a level-2 provisioning
+/// delivers, slice 2).
+pub(crate) struct Level2 {
+    pub attestation: Secret,
+    pub operational_seed: [u8; 32],
+    pub operational: Secret,
+}
+
+impl Level2 {
+    pub(crate) fn new() -> Self {
+        let operational_seed = [0x62; 32];
+        Self {
+            attestation: Secret::generate_ed25519(
+                Some(&format!("{L2_DID}#attestation-0")),
+                Some(&[0x61; 32]),
+            ),
+            operational_seed,
+            operational: Secret::generate_ed25519(
+                Some(&format!("{L2_DID}#operational-0")),
+                Some(&operational_seed),
+            ),
+        }
+    }
+
+    /// The service's local signer: the operational key is all it holds.
+    pub(crate) fn signer(&self) -> Arc<LocalSigner> {
+        Arc::new(LocalSigner::from_ed25519_seed_as(
+            L2_DID.into(),
+            &self.operational.id,
+            &self.operational_seed,
+        ))
+    }
+
+    fn document(&self) -> Document {
+        let method = |s: &Secret| {
+            json!({
+                "id": s.id,
+                "type": "Multikey",
+                "controller": L2_DID,
+                "publicKeyMultibase": s.get_public_keymultibase().unwrap(),
+            })
+        };
+        serde_json::from_value(json!({
+            "@context": ["https://www.w3.org/ns/did/v1", "https://w3id.org/security/multikey/v1"],
+            "id": L2_DID,
+            "verificationMethod": [method(&self.attestation), method(&self.operational)],
+            "assertionMethod": [self.attestation.id],
+            "authentication": [self.operational.id],
+            "keyAssurance": { "level": 2 },
+        }))
+        .unwrap()
+    }
+
+    pub(crate) fn resolver(&self) -> Arc<dyn PurposeVmResolver> {
+        Arc::new(Published {
+            doc: self.document(),
+            keys: [&self.attestation, &self.operational]
+                .iter()
+                .map(|s| {
+                    (
+                        s.id.clone(),
+                        ResolvedKey::new(s.get_key_type(), s.get_public_bytes().to_vec()),
+                    )
+                })
+                .collect(),
+        })
+    }
+}
+
+/// The level-2 identity's published document; holds one fixed copy, so it is
+/// current by construction.
+struct Published {
+    doc: Document,
+    keys: Vec<(String, ResolvedKey)>,
+}
+
+#[async_trait]
+impl PurposeVmResolver for Published {
+    async fn resolve_vm_for_purpose(
+        &self,
+        vm: &str,
+        purpose: ProofPurpose,
+    ) -> Result<ResolvedKey, DataIntegrityError> {
+        vta_sdk::trust_task_proof::purpose::authorised_method(&self.doc, L2_DID, vm, purpose)?;
+        self.keys
+            .iter()
+            .find(|(id, _)| id == vm)
+            .map(|(_, k)| k.clone())
+            .ok_or_else(|| DataIntegrityError::Resolver("unknown method".into()))
+    }
+
+    async fn published_key_types(
+        &self,
+        did: &str,
+        purpose: ProofPurpose,
+    ) -> Result<Vec<KeyType>, DataIntegrityError> {
+        Ok(vta_sdk::trust_task_proof::purpose::published_key_types(
+            &self.doc, did, purpose,
+        ))
+    }
+
+    fn can_refresh(&self) -> bool {
+        true
+    }
+}
+
+/// How the stand-in VTA answers `vta/dids/attest`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answer {
+    /// With the attestation key, as a VTA does.
+    Attest,
+    /// Unreachable.
+    Down,
+    /// With a key the identity does not list for `assertionMethod`.
+    WrongKey,
+}
+
+/// The community's VTA, scripted.
+pub(crate) struct FakeVta {
+    pub calls: Mutex<Vec<(String, Value)>>,
+    pub answer: Mutex<Answer>,
+    attestation: Secret,
+    wrong: Secret,
+}
+
+impl FakeVta {
+    pub(crate) fn new(l2: &Level2, answer: Answer) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::new(Vec::new()),
+            answer: Mutex::new(answer),
+            attestation: l2.attestation.clone(),
+            wrong: l2.operational.clone(),
+        })
+    }
+
+    pub(crate) fn calls_to(&self, slug: &str) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _)| t.contains(slug))
+            .count()
+    }
+
+    pub(crate) fn set(&self, answer: Answer) {
+        *self.answer.lock().unwrap() = answer;
+    }
+}
+
+fn reply(type_uri: &str, payload: Value) -> TrustTask<Value> {
+    serde_json::from_value(json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": type_uri,
+        "threadId": "urn:uuid:00000000-0000-4000-8000-000000000001",
+        "issuer": "did:example:community-vta",
+        "recipient": L2_DID,
+        "issuedAt": "2026-12-17T00:00:00Z",
+        "payload": payload,
+    }))
+    .unwrap()
+}
+
+#[async_trait]
+impl VtaChannel for FakeVta {
+    async fn exchange(
+        &self,
+        type_uri: &str,
+        payload: &Value,
+        _timeout: Duration,
+    ) -> Result<TrustTask<Value>, PeerError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((type_uri.to_string(), payload.clone()));
+        let answer = *self.answer.lock().unwrap();
+        if answer == Answer::Down {
+            return Err(PeerError::Transient("no answer within the timeout".into()));
+        }
+        if type_uri.contains("keys/sign-document") {
+            // A level-1 VTA signing with the identity's one key.
+            let mut doc = payload["document"].clone();
+            let proof = DataIntegrityProof::sign(&doc, &self.attestation, SignOptions::new())
+                .await
+                .unwrap();
+            doc["proof"] = serde_json::to_value(proof).unwrap();
+            return Ok(reply(
+                &format!("{type_uri}#response"),
+                json!({ "proof": doc["proof"].clone(), "document": doc, "keyId": payload["keyId"], "signerDid": payload["document"]["issuer"] }),
+            ));
+        }
+        assert!(
+            type_uri.contains("vta/dids/attest"),
+            "unexpected {type_uri}"
+        );
+        let key = if answer == Answer::WrongKey {
+            &self.wrong
+        } else {
+            &self.attestation
+        };
+        let mut doc = payload["document"].clone();
+        let proof = DataIntegrityProof::sign(
+            &doc,
+            key,
+            SignOptions::new().with_proof_purpose("assertionMethod"),
+        )
+        .await
+        .unwrap();
+        let proof = serde_json::to_value(proof).unwrap();
+        doc["proof"] = proof.clone();
+        Ok(reply(
+            &format!("{type_uri}#response"),
+            json!({
+                "did": payload["did"],
+                "kind": payload["kind"],
+                "document": doc,
+                "proofs": [{
+                    "verificationMethod": proof["verificationMethod"],
+                    "cryptosuite": proof["cryptosuite"],
+                }],
+                "created": "2026-12-17T00:00:01Z",
+            }),
+        ))
+    }
+}
+
+pub(crate) fn holder(vta: Arc<FakeVta>) -> KeyHolder {
+    let ks_dir = tempfile::tempdir().unwrap();
+    let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+        data_dir: ks_dir.path().to_path_buf(),
+    })
+    .unwrap();
+    let rooms = crate::rooms::community::CommunityRooms::new(
+        store.keyspace("community_rooms").unwrap(),
+        Some(vta as Arc<dyn VtaChannel>),
+    );
+    // The tempdir may go: the holder never touches the keyspace.
+    std::mem::forget(ks_dir);
+    rooms.key_holder().unwrap()
+}
+
+fn credential(issuer: &str) -> Value {
+    json!({
+        "@context": ["https://www.w3.org/ns/credentials/v2"],
+        "id": "urn:uuid:issuer-probe",
+        "type": ["VerifiableCredential", "VerifiableMembershipCredential"],
+        "issuer": issuer,
+        "validFrom": "2026-12-17T00:00:00Z",
+        "credentialSubject": { "id": "did:key:z6MkMember" },
+    })
+}
+
+const L1_DID: &str = "did:webvh:QmLevelOne:vtc.example";
+
+/// Sign twice and keep the pair only when both proofs carry the same
+/// `created` (whole seconds): Ed25519 is deterministic, so the bytes then
+/// differ only if the signing did.
+async fn same_second<F, Fut>(mut f: F) -> (Value, Value)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = (Value, Value)>,
+{
+    for _ in 0..5 {
+        let (a, b) = f().await;
+        if a["proof"]["created"] == b["proof"]["created"] {
+            return (a, b);
+        }
+    }
+    panic!("could not sign twice within one second");
+}
+
+/// **Level 1 is byte-identical.** The issuer's credential is exactly what
+/// `LocalSigner::sign_doc` has always produced.
+#[tokio::test]
+async fn level_1_credentials_are_byte_identical_to_the_local_signer() {
+    let signer = Arc::new(LocalSigner::from_ed25519_seed(L1_DID.into(), &[0x11; 32]));
+    let issuer = Issuer::local(signer.clone());
+    let (via_issuer, direct) = same_second(|| {
+        let (issuer, signer) = (issuer.clone(), signer.clone());
+        async move {
+            let mut a = credential(L1_DID);
+            issuer
+                .attest(ArtefactKind::Credential, &mut a)
+                .await
+                .unwrap();
+            let mut b = credential(L1_DID);
+            signer.sign_doc(&mut b).await.unwrap();
+            (a, b)
+        }
+    })
+    .await;
+    assert_eq!(
+        serde_json::to_vec(&via_issuer).unwrap(),
+        serde_json::to_vec(&direct).unwrap()
+    );
+
+    let (inv_issuer, inv_direct) = same_second(|| {
+        let (issuer, signer) = (issuer.clone(), signer.clone());
+        async move {
+            let mut a = credential(L1_DID);
+            issuer.sign_invitation(&mut a).await.unwrap();
+            let mut b = credential(L1_DID);
+            signer.sign_doc(&mut b).await.unwrap();
+            (a, b)
+        }
+    })
+    .await;
+    assert_eq!(
+        serde_json::to_vec(&inv_issuer).unwrap(),
+        serde_json::to_vec(&inv_direct).unwrap()
+    );
+}
+
+/// The status list's level-1 bytes: `attest_typed` is the typed sign and
+/// serialise the route always did.
+#[tokio::test]
+async fn level_1_typed_credentials_are_byte_identical() {
+    let signer = Arc::new(LocalSigner::from_ed25519_seed(L1_DID.into(), &[0x11; 32]));
+    let issuer = Issuer::local(signer.clone());
+    let (a, b) = same_second(|| {
+        let (issuer, signer) = (issuer.clone(), signer.clone());
+        async move {
+            let vc: VerifiableCredential = serde_json::from_value(credential(L1_DID)).unwrap();
+            let a = issuer
+                .attest_typed(ArtefactKind::StatusList, vc.clone())
+                .await
+                .unwrap();
+            let mut vc = vc;
+            signer.sign(&mut vc).await.unwrap();
+            (a, serde_json::to_value(&vc).unwrap())
+        }
+    })
+    .await;
+    assert_eq!(
+        serde_json::to_vec(&a).unwrap(),
+        serde_json::to_vec(&b).unwrap()
+    );
+}
+
+/// Level 1's checkpoint key is the one key, under its `#key-0` method, as
+/// the emitter always used.
+#[test]
+fn level_1_checkpoints_keep_the_one_key() {
+    let signer = Arc::new(LocalSigner::from_ed25519_seed(L1_DID.into(), &[0x11; 32]));
+    let (key, vm) = Issuer::local(signer.clone()).checkpoint_key().unwrap();
+    assert_eq!(
+        key.to_bytes(),
+        signer.ed25519_signing_key().unwrap().to_bytes()
+    );
+    assert_eq!(vm, signer.assertion_method_id());
+}
+
+/// **Level 2: every credential through `vta/dids/attest`** (VTI-KEY-080,
+/// VTI-KEY-111), signed by the attestation key, with the VTA's document
+/// published as returned and the local (operational) key never used.
+#[tokio::test]
+async fn level_2_attests_through_the_vta_with_the_attestation_key() {
+    let l2 = Level2::new();
+    let vta = FakeVta::new(&l2, Answer::Attest);
+    let issuer = Issuer::through_vta(
+        l2.signer(),
+        KeyAssuranceLevel::RoleSeparated,
+        holder(vta.clone()),
+        l2.resolver(),
+    );
+    let mut doc = credential(L2_DID);
+    doc["proof"] = json!({ "stale": true });
+    issuer
+        .attest(ArtefactKind::Credential, &mut doc)
+        .await
+        .unwrap();
+
+    assert_eq!(vta.calls_to("vta/dids/attest"), 1);
+    assert_eq!(vta.calls_to("keys/sign-document"), 0);
+    let sent = &vta.calls.lock().unwrap()[0].1;
+    assert_eq!(sent["did"], L2_DID);
+    assert_eq!(sent["kind"], "credential");
+    assert!(
+        sent["document"].get("proof").is_none(),
+        "the VTA attests an unsigned artefact"
+    );
+    assert_eq!(doc["proof"]["verificationMethod"], l2.attestation.id);
+    assert_eq!(doc["proof"]["proofPurpose"], "assertionMethod");
+    assert_ne!(doc["proof"]["verificationMethod"], l2.operational.id);
+}
+
+/// A status list is attested as `statusList` (VTI-KEY-080 item 4).
+#[tokio::test]
+async fn level_2_status_lists_are_attested_as_status_lists() {
+    let l2 = Level2::new();
+    let vta = FakeVta::new(&l2, Answer::Attest);
+    let issuer = Issuer::through_vta(
+        l2.signer(),
+        KeyAssuranceLevel::RoleSeparated,
+        holder(vta.clone()),
+        l2.resolver(),
+    );
+    let vc: VerifiableCredential = serde_json::from_value(credential(L2_DID)).unwrap();
+    let out = issuer
+        .attest_typed(ArtefactKind::StatusList, vc)
+        .await
+        .unwrap();
+    assert_eq!(vta.calls.lock().unwrap()[0].1["kind"], "statusList");
+    assert_eq!(out["proof"]["verificationMethod"], l2.attestation.id);
+}
+
+/// **No fallback** (decision D2): a VTA that does not answer gets the
+/// caller an error, and the document no proof — never a local signature.
+#[tokio::test]
+async fn level_2_fails_closed_when_the_vta_is_down() {
+    let l2 = Level2::new();
+    let vta = FakeVta::new(&l2, Answer::Down);
+    let issuer = Issuer::through_vta(
+        l2.signer(),
+        KeyAssuranceLevel::RoleSeparated,
+        holder(vta.clone()),
+        l2.resolver(),
+    );
+    let mut doc = credential(L2_DID);
+    let before = doc.clone();
+    let err = issuer
+        .attest(ArtefactKind::Credential, &mut doc)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("could not be reached"), "{err}");
+    assert_eq!(doc, before, "nothing signed it");
+    assert_eq!(vta.calls_to("keys/sign-document"), 0);
+}
+
+/// An answer signed by a key the identity does not list for `assertionMethod`
+/// — its operational key — is refused, never published (VTI-KEY-083).
+#[tokio::test]
+async fn level_2_refuses_an_attestation_by_the_wrong_role() {
+    let l2 = Level2::new();
+    let vta = FakeVta::new(&l2, Answer::WrongKey);
+    let issuer = Issuer::through_vta(
+        l2.signer(),
+        KeyAssuranceLevel::RoleSeparated,
+        holder(vta),
+        l2.resolver(),
+    );
+    let mut doc = credential(L2_DID);
+    let err = issuer
+        .attest(ArtefactKind::Credential, &mut doc)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("does not verify"), "{err}");
+    assert!(doc.get("proof").is_none());
+}
+
+/// **An invitation is operational** (VTI-KEY-080 item 5, VTI-KEY-081,
+/// VTI-KEY-106): the operational key, for `authentication`, and no VTA call.
+#[tokio::test]
+async fn level_2_invitations_use_the_operational_key() {
+    let l2 = Level2::new();
+    let vta = FakeVta::new(&l2, Answer::Attest);
+    let issuer = Issuer::through_vta(
+        l2.signer(),
+        KeyAssuranceLevel::RoleSeparated,
+        holder(vta.clone()),
+        l2.resolver(),
+    );
+    let mut doc = credential(L2_DID);
+    issuer.sign_invitation(&mut doc).await.unwrap();
+    assert!(vta.calls.lock().unwrap().is_empty());
+    assert_eq!(doc["proof"]["verificationMethod"], l2.operational.id);
+    assert_eq!(doc["proof"]["proofPurpose"], "authentication");
+}
+
+/// VTI-KEY-087: no `assertionMethod` sign-in response at level 2.
+#[tokio::test]
+async fn level_2_refuses_an_assertion_method_sign_in_response() {
+    let l2 = Level2::new();
+    let vta = FakeVta::new(&l2, Answer::Attest);
+    let issuer = Issuer::through_vta(
+        l2.signer(),
+        KeyAssuranceLevel::RoleSeparated,
+        holder(vta.clone()),
+        l2.resolver(),
+    );
+    let mut doc = json!({ "id": "urn:uuid:x", "type": "https://trusttasks.org/spec/auth/oob/claim/0.3#response", "payload": {} });
+    let err = issuer.sign_attested_response(&mut doc).await.unwrap_err();
+    assert!(err.to_string().contains("VTI-KEY-087"), "{err}");
+    assert!(doc.get("proof").is_none());
+    assert!(vta.calls.lock().unwrap().is_empty());
+}
+
+/// **Checkpoints use the operational key at level 2** (VTI-KEY-081).
+#[test]
+fn level_2_checkpoints_use_the_operational_key() {
+    let l2 = Level2::new();
+    let signer = l2.signer();
+    let (key, vm) = checkpoint_key_at(&signer, KeyAssuranceLevel::RoleSeparated).unwrap();
+    assert_eq!(vm, l2.operational.id);
+    assert_eq!(
+        key.verifying_key().to_bytes().as_slice(),
+        l2.operational.get_public_bytes()
+    );
+}
+
+/// A pushed document re-signed at level 2 is operational (VTI-KEY-081).
+#[tokio::test]
+async fn level_2_resigns_a_pushed_document_with_the_operational_key() {
+    let l2 = Level2::new();
+    let vta = FakeVta::new(&l2, Answer::Attest);
+    let issuer = Issuer::through_vta(
+        l2.signer(),
+        KeyAssuranceLevel::RoleSeparated,
+        holder(vta.clone()),
+        l2.resolver(),
+    );
+    let mut doc = json!({
+        "id": "urn:uuid:00000000-0000-4000-8000-00000000000a",
+        "type": "https://example.org/test/pushed/0.1",
+        "issuer": L2_DID,
+        "recipient": "did:key:z6MkMember",
+        "issuedAt": "2026-12-17T00:00:00Z",
+        "payload": {},
+    });
+    issuer.resign_pushed(&mut doc).await.unwrap();
+    assert_eq!(doc["proof"]["proofPurpose"], "authentication");
+    assert_eq!(doc["proof"]["verificationMethod"], l2.operational.id);
+    assert!(vta.calls.lock().unwrap().is_empty());
+}
+
+/// [`sign_held`] by the signing identity's level: `keys/sign-document` at
+/// level 1, as before; `vta/dids/attest` at level 2, where the VTA's
+/// GeneralSigning gate refuses `keys/sign-document` (VTI-KEY-110).
+#[tokio::test]
+async fn held_identities_sign_by_their_level() {
+    let l2 = Level2::new();
+
+    let vta = FakeVta::new(&l2, Answer::Attest);
+    let tv = crate::test_support::TestVtc::builder()
+        .vtc_did(L2_DID)
+        .with_issuance(IssuanceContext::fixed(KeyAssuranceLevel::SingleKey))
+        .build()
+        .await;
+    let signed = sign_held(
+        &tv.state,
+        &holder(vta.clone()),
+        L2_DID,
+        "key-1",
+        credential(L2_DID),
+    )
+    .await
+    .unwrap();
+    assert!(signed.get("proof").is_some());
+    assert_eq!(vta.calls_to("keys/sign-document"), 1);
+    assert_eq!(vta.calls_to("vta/dids/attest"), 0);
+
+    let vta = FakeVta::new(&l2, Answer::Attest);
+    let tv = crate::test_support::TestVtc::builder()
+        .vtc_did(L2_DID)
+        .with_issuance(IssuanceContext::fixed_with_resolver(
+            KeyAssuranceLevel::RoleSeparated,
+            l2.resolver(),
+        ))
+        .build()
+        .await;
+    let signed = sign_held(
+        &tv.state,
+        &holder(vta.clone()),
+        L2_DID,
+        "key-1",
+        credential(L2_DID),
+    )
+    .await
+    .unwrap();
+    assert_eq!(signed["proof"]["verificationMethod"], l2.attestation.id);
+    assert_eq!(vta.calls_to("keys/sign-document"), 0);
+    assert_eq!(vta.calls_to("vta/dids/attest"), 1);
+
+    // And at level 2 a VTA that is down is a failure, never a fallback to
+    // `keys/sign-document`.
+    vta.set(Answer::Down);
+    let err = sign_held(
+        &tv.state,
+        &holder(vta.clone()),
+        L2_DID,
+        "key-1",
+        credential(L2_DID),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, HolderError::Unavailable(_)), "{err:?}");
+    assert_eq!(vta.calls_to("keys/sign-document"), 0);
+}
+
+/// The level is read from the identity's own DID document: a `did:webvh`
+/// log's last entry declaring `keyAssurance.level` 2.
+#[test]
+fn the_level_comes_from_the_documents_declaration() {
+    let log = format!(
+        "{}\n{}\n",
+        json!({ "versionId": "1-x", "state": { "id": L2_DID } }),
+        json!({ "versionId": "2-y", "state": { "id": L2_DID, "keyAssurance": { "level": 2 } } }),
+    );
+    let doc = last_log_state(&log).unwrap();
+    assert_eq!(
+        read_declaration(&doc).unwrap().level,
+        KeyAssuranceLevel::RoleSeparated
+    );
+}
+
+/// `Issuer::of` reads the level, and a level-2 community without a VTA link
+/// gets no issuer at all — not a local one.
+#[tokio::test]
+async fn a_level_2_community_without_a_vta_link_gets_no_issuer() {
+    let l2 = Level2::new();
+    let tv = crate::test_support::TestVtc::builder()
+        .vtc_did(L2_DID)
+        .with_credential_signer(l2.signer())
+        .with_issuance(IssuanceContext::fixed_with_resolver(
+            KeyAssuranceLevel::RoleSeparated,
+            l2.resolver(),
+        ))
+        .build()
+        .await;
+    let err = Issuer::of(&tv.state).await.unwrap_err();
+    assert!(err.to_string().contains("no link"), "{err}");
+
+    let vta = FakeVta::new(&l2, Answer::Attest);
+    tv.state
+        .community_rooms
+        .set_key_holder(vta.clone() as Arc<dyn VtaChannel>);
+    let issuer = Issuer::of(&tv.state).await.unwrap();
+    assert_eq!(issuer.level(), KeyAssuranceLevel::RoleSeparated);
+}

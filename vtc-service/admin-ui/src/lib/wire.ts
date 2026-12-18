@@ -2258,6 +2258,16 @@ export interface components {
             failedJobs: components["schemas"]["FailedSyncJob"][];
             registryDrift?: components["schemas"]["DriftSnapshot"] | null;
             /**
+             * @description Publication of the signed status lists (decision D7): each list is
+             *     signed when it changes and served as stored. `current: false` means the
+             *     list changed, signing it failed (at key assurance level 2, the
+             *     community's VTA did not answer or refused), and verifiers are being
+             *     served the last signed copy — a revocation or suspension since then is
+             *     not yet published. Driven by each attempt, so it goes `true` again once
+             *     a signature lands (R6.2).
+             */
+            statusLists: components["schemas"]["PublicationStatus"][];
+            /**
              * @description What the document-versus-binary comparison actually *means*, from
              *     [`transport_capability::findings_for_build`](crate::transport_capability::findings_for_build)
              *     — the same list `vtc status` prints and the daemon logs at messaging
@@ -2869,6 +2879,33 @@ export interface components {
             url: string;
             /** Format: int32 */
             width: number;
+        };
+        /** @description One list's publication, as diagnostics report it. */
+        PublicationStatus: {
+            /**
+             * Format: int32
+             * @description Attempts failed in a row.
+             */
+            consecutiveFailures: number;
+            /**
+             * @description `false` while the served copy is older than the list and the last
+             *     attempt to sign it failed. Goes `true` again once a signature lands.
+             */
+            current: boolean;
+            /**
+             * Format: date-time
+             * @description Since when signing has been failing.
+             */
+            failingSince?: string | null;
+            /** @description The last failure, as logged. */
+            lastError?: string | null;
+            /**
+             * Format: date-time
+             * @description When this process last stored a signed copy.
+             */
+            lastSignedAt?: string | null;
+            /** @description `revocation` or `suspension`. */
+            purpose: string;
         };
         /**
          * @description The messaging SDK's [`ReceiveHealth`], as a health endpoint reports it.

@@ -72,7 +72,7 @@ async fn vtc_with_signer(signer: &LocalSigner) -> TestVtc {
 async fn issue_vic_vp(signer: &LocalSigner, subject: &str) -> (serde_json::Value, String) {
     let id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     let vic = dtg::issue_invitation(
-        signer,
+        &signer.issuer(),
         subject,
         Some(&id),
         None,

@@ -337,6 +337,7 @@ pub(crate) async fn grant_locked(
         .credential_signer
         .as_ref()
         .ok_or_else(|| AppError::Internal("credential signer not configured".into()))?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
 
     let Some(member) = get_member(&state.members_ks, member_did)
         .await?
@@ -396,7 +397,7 @@ pub(crate) async fn grant_locked(
     // `role:vetter` at the community, `maxAttenuation` 0: who may vet is the
     // community's to decide personally (vtc/vetting/vetters/grant/0.1 step 4).
     let credential = issue_role_action(
-        signer,
+        &issuer,
         member_did,
         VETTER_ROLE,
         Some(&credential_id),
@@ -618,16 +619,17 @@ async fn reissue_if_stale(
     if current != *row {
         return Ok(Reissue::Raced);
     }
-    let signer = state
+    state
         .credential_signer
         .as_ref()
         .ok_or_else(|| AppError::Internal("credential signer not configured".into()))?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
     let valid_until = row
         .valid_until
         .ok_or_else(|| AppError::Internal("vetter grant row has no validUntil".into()))?;
     let status_ref = CredentialStatusRef::revocation(served.clone(), row.status_list_index);
     let reissued = issue_role_action_in(
-        signer,
+        &issuer,
         &row.subject_did,
         VETTER_ROLE,
         Some(&row.credential_id),

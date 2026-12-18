@@ -46,7 +46,7 @@ specifications name.
 graph TB
     issue[Issue credential]
     slot[Allocate status-list slot<br/>via slot allocator]
-    sign["Sign with LocalSigner<br/>(cached VTA key)"]
+    sign["Sign through the Issuer<br/>(level 1: cached key; level 2: VTA attest)"]
     persist[Persist credential row]
     audit_i[Audit: VmcIssued / VecIssued / ...]
     return[Return signed VC<br/>+ status-list reference]
@@ -166,6 +166,45 @@ Two status lists exist by default:
 Both lists are minted at first boot once `public_url` is configured;
 the list URLs are baked into each credential's `credentialStatus`
 field so verifiers can locate them.
+
+### Who signs, by key assurance level
+
+Every credential the community issues goes through one issuer
+(`credentials::Issuer`), which reads the community's key assurance level
+from its own DID document (`keyAssurance`, VTI-KEY-197):
+
+- **Level 1** — the community's one key, held in its key bundle, signs as it
+  always has; the bytes are unchanged.
+- **Level 2 or 3** — every credential is an attestation artefact
+  (VTI-KEY-080): the community's VTA signs it with an `attestation` key
+  through `vta/dids/attest`, and the community checks the reply against its
+  own published document before using it. The service holds only its
+  operational key and never signs a credential with it, nor falls back to it
+  when the VTA does not answer: an interactive request then fails, and is
+  retried by whoever asked. Invitations (VICs) are operational (VTI-KEY-081)
+  and signed with the operational key for `authentication`. Group, badge and
+  ticket credentials, which the VTA signs as the group, the event or the
+  community, use `vta/dids/attest` instead of `keys/sign-document` when the
+  signing identity's own document declares level 2. Audit checkpoints are
+  signed with the operational key.
+
+### Signed when it changes, served as stored
+
+A status list is signed when it changes, not when it is fetched. Every
+change to a list wakes a publisher that signs the list as it then stands and
+stores the signed copy beside the list, with a digest of the list it signed;
+`GET /v1/status-lists/{purpose}` serves that stored copy, byte for byte. A
+copy older than the list (after a failed signature, a crash or a restore) is
+recognised by its digest and signed again; an unchanged list is never
+re-signed, at any level.
+
+When signing fails — at level 2, the community's VTA unreachable or refusing
+— the last signed copy keeps being served, the failure is logged as a
+`security_alert` (a revocation since then is not yet published), the
+diagnostics' `ext.org.openvtc.statusLists` reports the list as not
+`current` until a signature lands, and the publisher retries with backoff
+from 5 seconds up to 5 minutes. A list that has never been signed answers
+`503`.
 
 **Reserved-index discipline** (VTC spec §6.2): slots 0-3 are
 reserved as decoys (always flipped to 1 at initial mint) so a

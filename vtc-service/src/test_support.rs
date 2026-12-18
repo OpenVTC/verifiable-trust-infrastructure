@@ -139,6 +139,8 @@ pub struct TestVtcBuilder {
     with_did_resolver: bool,
     storage_auth: crate::config::StorageAuthHostConfig,
     credential_signer: Option<Arc<LocalSigner>>,
+    /// Key assurance levels: level 1 for every identity unless a test sets one.
+    issuance: crate::credentials::IssuanceContext,
     install_signer: Option<Arc<InstallTokenSigner>>,
     public_url: Option<String>,
     /// The attestation trust store the relying party verifies against.
@@ -200,6 +202,9 @@ impl Default for TestVtcBuilder {
             with_did_resolver: false,
             storage_auth: Default::default(),
             credential_signer: None,
+            issuance: crate::credentials::IssuanceContext::fixed(
+                vta_sdk::key_assurance::KeyAssuranceLevel::SingleKey,
+            ),
             install_signer: None,
             public_url: None,
             attestation_trust: None,
@@ -351,6 +356,13 @@ impl TestVtcBuilder {
     /// credentials against it. Does not affect the install signer.
     pub fn with_credential_signer(mut self, signer: Arc<LocalSigner>) -> Self {
         self.credential_signer = Some(signer);
+        self
+    }
+
+    /// How each identity's key assurance level is read, and how the VTA's
+    /// attestations are verified — level 1 everywhere unless set.
+    pub fn with_issuance(mut self, issuance: crate::credentials::IssuanceContext) -> Self {
+        self.issuance = issuance;
         self
     }
 
@@ -953,6 +965,8 @@ impl TestVtcBuilder {
             public_url: self.public_url,
             install_signer,
             credential_signer,
+            issuance: self.issuance.clone(),
+            status_list_publication: Default::default(),
             install_store,
             audit_writer,
             shutdown_tx: watch::channel(false).0,

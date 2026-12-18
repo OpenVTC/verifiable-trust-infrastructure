@@ -113,12 +113,18 @@ pub async fn get_state(
 }
 
 /// Persist a state row (create or overwrite).
+///
+/// Every write of a list goes through here, and wakes the publisher
+/// ([`super::publish::changed`]): the list is re-signed because it changed,
+/// never because someone fetched it.
 pub async fn store_state(ks: &KeyspaceHandle, state: &StatusListState) -> Result<(), AppError> {
     ks.insert(
         String::from_utf8(purpose_key(state.purpose.clone())).expect("status-list key is ASCII"),
         state,
     )
-    .await
+    .await?;
+    super::publish::changed();
+    Ok(())
 }
 
 /// List every persisted state row. Used at boot to materialise
