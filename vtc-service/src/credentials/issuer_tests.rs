@@ -1,6 +1,6 @@
 //! `Issuer`: level 1 signs exactly as before; level 2 signs every attestation
-//! artefact through `vta/dids/attest` and nothing locally, invitations and
-//! checkpoints with the operational key (VTI-KEY-080, VTI-KEY-081,
+//! artefact through `vta/dids/attest` (invitation credentials included) and
+//! nothing locally, checkpoints with the operational key (VTI-KEY-080, VTI-KEY-081,
 //! VTI-KEY-087, VTI-KEY-110, VTI-KEY-111).
 
 use std::sync::{Arc, Mutex};
@@ -337,22 +337,6 @@ async fn level_1_credentials_are_byte_identical_to_the_local_signer() {
         serde_json::to_vec(&via_issuer).unwrap(),
         serde_json::to_vec(&direct).unwrap()
     );
-
-    let (inv_issuer, inv_direct) = same_second(|| {
-        let (issuer, signer) = (issuer.clone(), signer.clone());
-        async move {
-            let mut a = credential(L1_DID);
-            issuer.sign_invitation(&mut a).await.unwrap();
-            let mut b = credential(L1_DID);
-            signer.sign_doc(&mut b).await.unwrap();
-            (a, b)
-        }
-    })
-    .await;
-    assert_eq!(
-        serde_json::to_vec(&inv_issuer).unwrap(),
-        serde_json::to_vec(&inv_direct).unwrap()
-    );
 }
 
 /// The status list's level-1 bytes: `attest_typed` is the typed sign and
@@ -492,10 +476,12 @@ async fn level_2_refuses_an_attestation_by_the_wrong_role() {
     assert!(doc.get("proof").is_none());
 }
 
-/// **An invitation is operational** (VTI-KEY-080 item 5, VTI-KEY-081,
-/// VTI-KEY-106): the operational key, for `authentication`, and no VTA call.
+/// **An invitation credential is attested** (VTI-KEY-080 item 5, as vti-spec
+/// #195 amended it): at level 2 it goes to the VTA as a `credential` and comes
+/// back signed by the attestation key for `assertionMethod`, never by the
+/// operational key.
 #[tokio::test]
-async fn level_2_invitations_use_the_operational_key() {
+async fn level_2_invitations_are_attested_through_the_vta() {
     let l2 = Level2::new();
     let vta = FakeVta::new(&l2, Answer::Attest);
     let issuer = Issuer::through_vta(
@@ -504,11 +490,73 @@ async fn level_2_invitations_use_the_operational_key() {
         holder(vta.clone()),
         l2.resolver(),
     );
-    let mut doc = credential(L2_DID);
-    issuer.sign_invitation(&mut doc).await.unwrap();
-    assert!(vta.calls.lock().unwrap().is_empty());
-    assert_eq!(doc["proof"]["verificationMethod"], l2.operational.id);
-    assert_eq!(doc["proof"]["proofPurpose"], "authentication");
+    let vic = crate::credentials::dtg::issue_invitation(
+        &issuer,
+        "did:key:z6MkInvitee",
+        Some("urn:uuid:vic"),
+        None,
+        std::time::Duration::from_secs(3600),
+        &[],
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(vta.calls_to("vta/dids/attest"), 1);
+    let sent = &vta.calls.lock().unwrap()[0].1;
+    assert_eq!(sent["kind"], "credential");
+    assert!(
+        sent["document"]["type"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t.as_str().is_some_and(|t| t.contains("Invitation"))),
+        "the VTA was asked to attest the invitation: {sent}"
+    );
+    assert_eq!(vic["proof"]["verificationMethod"], l2.attestation.id);
+    assert_eq!(vic["proof"]["proofPurpose"], "assertionMethod");
+}
+
+/// The divergence the change closes (Appendix F, VTI-KEY-080): the community's
+/// own invitation check — `proof_set::verify_issued`, under `assertionMethod` —
+/// accepts a level-2 invitation now that it is attested, and still refuses one
+/// signed with the operational key, as every invitation used to be.
+#[tokio::test]
+async fn a_level_2_invitation_passes_the_communitys_own_invitation_check() {
+    let l2 = Level2::new();
+    let vta = FakeVta::new(&l2, Answer::Attest);
+    let issuer = Issuer::through_vta(
+        l2.signer(),
+        KeyAssuranceLevel::RoleSeparated,
+        holder(vta.clone()),
+        l2.resolver(),
+    );
+    let resolver = l2.resolver();
+    let vic = crate::credentials::dtg::issue_invitation(
+        &issuer,
+        "did:key:z6MkInvitee",
+        Some("urn:uuid:vic"),
+        None,
+        std::time::Duration::from_secs(3600),
+        &[],
+    )
+    .await
+    .unwrap();
+    crate::credentials::proof_set::verify_issued(&vic, L2_DID, resolver.as_ref())
+        .await
+        .expect("an attested invitation verifies under assertionMethod");
+
+    let mut operational = vic.clone();
+    operational.as_object_mut().unwrap().remove("proof");
+    l2.signer()
+        .sign_authentication_doc(&mut operational)
+        .await
+        .unwrap();
+    assert!(
+        crate::credentials::proof_set::verify_issued(&operational, L2_DID, resolver.as_ref())
+            .await
+            .is_err(),
+        "an invitation on the operational key is refused"
+    );
 }
 
 /// VTI-KEY-087: no `assertionMethod` sign-in response at level 2.

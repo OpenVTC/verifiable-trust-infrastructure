@@ -4,11 +4,12 @@
 //! their key and delivered out-of-band (the relayer≠holder / air-gap pattern;
 //! the transport itself is Phase 3). This module is the **issuance op**: it
 //! allocates a revocation-list slot (so the invite is revocable), issues the
-//! VIC through the DTG catalog ([`super::dtg::issue_invitation`]) through the
-//! community's issuer ([`super::Issuer::sign_invitation`]). The slot is
-//! reserved under the status-list lock and the VIC signed outside it
-//! ([`crate::status_list::reserve`], S3); a build failure releases the slot, so
-//! it is never permanently burned.
+//! VIC through the DTG catalog ([`super::dtg::issue_invitation`]), attested by
+//! the community's issuer like every credential it issues (VTI-KEY-080 item 5):
+//! at level 2 or 3 the VTA signs it. The slot is reserved under the status-list
+//! lock and the VIC signed outside it ([`crate::status_list::reserve`], S3); a
+//! definitive failure releases the slot, and one where the VTA may have signed
+//! keeps it (L-A).
 
 use affinidi_status_list::StatusPurpose;
 use serde_json::Value;
@@ -89,9 +90,8 @@ pub async fn issue_invitation(
     }
     .await;
     if issued.is_err() {
-        // An invitation is signed by the service's own key at every level
-        // (VTI-KEY-081), so nothing naming the slot ever leaves the process on a
-        // failure; the issuer's count says so, and the slot is released (L-A).
+        // Released only if the VTA cannot have signed anything naming the
+        // slot (L-A); kept, never reused, otherwise.
         reservation
             .settle(issuer.vta_signatures() > signed_before)
             .await;

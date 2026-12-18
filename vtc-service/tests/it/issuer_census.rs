@@ -394,7 +394,7 @@ fn no_credential_signing_site_bypasses_the_issuer() {
          assurance level 2 a credential must be attested by the VTA (VTI-KEY-080, \
          VTI-KEY-111) and anything else is operational (VTI-KEY-081):\n  {}\n\nRoute a \
          credential through `Issuer::attest` / `attest_typed` (or `sign_held` for an \
-         identity the VTA holds); an invitation through `Issuer::sign_invitation`; an \
+         identity the VTA holds), invitation credentials included; an \
          operational document through `LocalSigner::sign_operational_doc` / \
          `sign_authentication_doc`. Only a site that signs no credential belongs in \
          `NOT_CREDENTIALS`, with its reason.",

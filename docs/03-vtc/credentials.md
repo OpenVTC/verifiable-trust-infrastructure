@@ -181,8 +181,8 @@ from its own DID document (`keyAssurance`, VTI-KEY-197):
   own published document before using it. The service holds only its
   operational key and never signs a credential with it, nor falls back to it
   when the VTA does not answer: an interactive request then fails, and is
-  retried by whoever asked. Invitations (VICs) are operational (VTI-KEY-081)
-  and signed with the operational key for `authentication`. Group, badge and
+  retried by whoever asked. Invitations (VICs) are credentials like the rest
+  (VTI-KEY-080 item 5) and are attested through the VTA too. Group, badge and
   ticket credentials, which the VTA signs as the group, the event or the
   community, use `vta/dids/attest` instead of `keys/sign-document` when the
   signing identity's own document declares level 2. Audit checkpoints are

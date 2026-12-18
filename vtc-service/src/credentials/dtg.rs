@@ -81,7 +81,6 @@ async fn finalize(
     id: Option<&str>,
     status_ref: Option<&CredentialStatusRef>,
     subject_scopes: &[String],
-    invitation: bool,
 ) -> Result<Value, AppError> {
     // Hold the model to the catalog's own rules — context, type, issuerScope,
     // a statement's predicate profile — before anything is signed. Signing
@@ -119,14 +118,10 @@ async fn finalize(
         );
     }
 
-    // Sign the full document (covers id + credentialStatus + subject scopes):
-    // an invitation on the operational key (VTI-KEY-081), every other
-    // credential as an attestation artefact (VTI-KEY-080).
-    if invitation {
-        issuer.sign_invitation(&mut doc).await?;
-    } else {
-        issuer.attest(ArtefactKind::Credential, &mut doc).await?;
-    }
+    // Sign the full document (covers id + credentialStatus + subject scopes)
+    // as an attestation artefact (VTI-KEY-080), an invitation included (item
+    // 5): at level 2 or 3 through the VTA.
+    issuer.attest(ArtefactKind::Credential, &mut doc).await?;
     Ok(doc)
 }
 
@@ -151,7 +146,7 @@ pub async fn issue_membership(
         Some(valid_until),
         personhood,
     );
-    finalize(issuer, dtg, id, status_ref, &[], false).await
+    finalize(issuer, dtg, id, status_ref, &[]).await
 }
 
 /// Issue a signed community **role** credential as JSON: a VAC conferring
@@ -223,7 +218,7 @@ pub async fn issue_role_action_in(
     )
     .and_then(|vac| vac.with_max_attenuation(ROLE_VAC_MAX_ATTENUATION))
     .map_err(|e| AppError::Validation(format!("role credential: {e}")))?;
-    finalize(issuer, dtg, id, status_ref, &[], false).await
+    finalize(issuer, dtg, id, status_ref, &[]).await
 }
 
 /// The VAC action a community role credential carries for `role`.
@@ -259,7 +254,7 @@ pub async fn issue_statement(
         Some(valid_until),
     )
     .map_err(|e| AppError::Validation(format!("statement credential: {e}")))?;
-    finalize(issuer, dtg, id, status_ref, &[], false).await
+    finalize(issuer, dtg, id, status_ref, &[]).await
 }
 
 /// Issue the community's own **identity check** as a signed `vetted/1`
@@ -295,7 +290,7 @@ pub async fn issue_vetted_statement(
         Some(valid_until),
     )
     .map_err(|e| AppError::Validation(format!("vetted/1 statement: {e}")))?;
-    finalize(issuer, dtg, Some(id), Some(status_ref), &[], false).await
+    finalize(issuer, dtg, Some(id), Some(status_ref), &[]).await
 }
 
 /// Issue a signed **Invitation** credential (VIC) as JSON to a `subject_did`
@@ -319,7 +314,7 @@ pub async fn issue_invitation(
         valid_from,
         Some(valid_until),
     );
-    finalize(issuer, dtg, id, status_ref, subject_scopes, true).await
+    finalize(issuer, dtg, id, status_ref, subject_scopes).await
 }
 
 #[cfg(test)]
