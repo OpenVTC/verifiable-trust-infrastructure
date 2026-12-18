@@ -14,10 +14,12 @@
 //!   `vta/dids/attest/0.1` request over the community's link to its VTA, with
 //!   the community's DID-qualified `sign-attestation@<did>` grant (Appendix
 //!   C.2), and the answer is checked ([`verify_attest_reply`]) before anything
-//!   is published. An invitation is the one credential VTI-KEY-080 item 5
-//!   excepts: VTI-KEY-081 puts it on the `operational` key, which the service
-//!   process holds (VTI-KEY-114), with proof purpose `authentication`
-//!   (VTI-KEY-106). Audit checkpoints are operational too (VTI-KEY-081).
+//!   is published. An invitation credential is one of them (VTI-KEY-080
+//!   item 5, as vti-spec #195 amended it): it is relied on after delivery, so
+//!   it is attested like every other credential. Operational material — Trust
+//!   Task documents, DIDComm, audit checkpoints (VTI-KEY-081) — is signed with
+//!   the `operational` key the service process holds (VTI-KEY-114), with proof
+//!   purpose `authentication` (VTI-KEY-106).
 //!
 //! **There is no fallback.** A level-2 identity whose VTA does not answer, or
 //! answers with something that does not verify, gets no credential: the
@@ -29,7 +31,7 @@
 //! Two shapes of issuance come through here:
 //!
 //! - [`Issuer`]: credentials issued **as this community**, signed at level 1
-//!   by its local key ([`Issuer::attest`], [`Issuer::sign_invitation`]).
+//!   by its local key ([`Issuer::attest`]).
 //! - [`sign_held`]: credentials issued as an identity **whose key the VTA
 //!   holds** at every level — the community's own key as the VTA holds it
 //!   (a group's authority, a badge), a group's, an event's — signed at level 1
@@ -987,21 +989,6 @@ impl Issuer {
                 self.attest(kind, &mut doc).await?;
                 Ok(doc)
             }
-        }
-    }
-
-    /// Sign `doc`, an invitation credential, in place. VTI-KEY-080 item 5
-    /// excepts invitations and VTI-KEY-081 puts them on the `operational`
-    /// key "whatever its form".
-    ///
-    /// Level 1: the one key, as before. Level 2 or 3: the `operational` key,
-    /// with proof purpose `authentication` (VTI-KEY-106) — the only
-    /// relationship that key is listed in. Never the VTA, which attests only
-    /// what VTI-KEY-080 names.
-    pub async fn sign_invitation(&self, doc: &mut Value) -> Result<(), AppError> {
-        match self.route {
-            Route::Local => self.signer.sign_doc(doc).await,
-            Route::Vta { .. } => self.signer.sign_authentication_doc(doc).await,
         }
     }
 
