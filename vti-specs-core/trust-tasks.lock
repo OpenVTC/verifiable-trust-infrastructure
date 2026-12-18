@@ -129,6 +129,12 @@ type_uri = "https://trusttasks.org/spec/auth/oob/claim/0.3"
 digest = "sha256:9a413738e01f1868e5ed34526c157a284ce7aa8ff88847c145b00cbff0b92036"
 
 [[task]]
+slug = "auth/oob/claim"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/auth/oob/claim/0.4"
+digest = "sha256:f0d6375bff90a183851bc7b702f2f4112487ce8beb695b6be53c7e2722cd6230"
+
+[[task]]
 slug = "auth/oob/grant"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/oob/grant/0.3"
@@ -169,6 +175,12 @@ slug = "auth/oob/prove"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/auth/oob/prove/0.5"
 digest = "sha256:2319d38ddaa0d2a176997132c794f4317a4b73d3f9aa89305fc182b23caa20ca"
+
+[[task]]
+slug = "auth/oob/prove"
+version = "0.6"
+type_uri = "https://trusttasks.org/spec/auth/oob/prove/0.6"
+digest = "sha256:633dae63f1d599dfb0efdf82f525a68f9398eb01903a2a3ae8c4f1562ddf288c"
 
 [[task]]
 slug = "auth/oob/redeem"
