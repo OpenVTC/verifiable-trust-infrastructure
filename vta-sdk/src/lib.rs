@@ -170,6 +170,7 @@ pub mod node_keys;
 pub mod notifications;
 /// Which identifier methods a party resolves (VTI-KEY-003, VTI-KEY-009).
 pub mod resolved_methods;
+pub mod secret_string;
 /// Reading an IETF Token Status List for a credential, signed by its issuer.
 #[cfg(feature = "proof-verify")]
 pub mod token_status_list;

@@ -973,6 +973,7 @@ impl TestAppContext {
                 private_key_multibase,
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             },
             token,
         )

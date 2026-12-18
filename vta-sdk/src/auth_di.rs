@@ -153,14 +153,26 @@ pub async fn sign_authenticate_doc_v0_3(
     .await
 }
 
-async fn sign_authenticate_doc_as(
+/// [`sign_authenticate_doc`] for a holder of any DID method: the proof is
+/// made with `key` — a proof set when it holds an ML-DSA-65 key
+/// ([`trust_task_sign::HolderKey::with_ml_dsa_65`]) — and `issuer` is its DID.
+/// `type_uri` is [`TASK_AUTH_AUTHENTICATE_0_4`] or
+/// [`TASK_AUTH_AUTHENTICATE_0_3`].
+pub async fn sign_authenticate_doc_with(
     type_uri: &str,
-    client_did: &str,
-    private_key_multibase: &str,
+    key: &trust_task_sign::HolderKey,
     vta_did: &str,
     challenge: &str,
     session_id: &str,
 ) -> Result<String, AuthDiError> {
+    let payload = authenticate_payload(challenge, session_id)?;
+    Ok(trust_task_sign::build_signed_with(type_uri, payload, key, vta_did).await?)
+}
+
+fn authenticate_payload(
+    challenge: &str,
+    session_id: &str,
+) -> Result<serde_json::Value, AuthDiError> {
     let payload: authenticate::Payload = authenticate::Payload::builder()
         .challenge(
             authenticate::PayloadChallenge::try_from(challenge.to_string())
@@ -172,9 +184,21 @@ async fn sign_authenticate_doc_as(
         )
         .try_into()
         .map_err(|e| AuthDiError::Payload(format!("authenticate payload: {e}")))?;
+    serde_json::to_value(&payload).map_err(|e| AuthDiError::Payload(e.to_string()))
+}
+
+async fn sign_authenticate_doc_as(
+    type_uri: &str,
+    client_did: &str,
+    private_key_multibase: &str,
+    vta_did: &str,
+    challenge: &str,
+    session_id: &str,
+) -> Result<String, AuthDiError> {
+    let payload = authenticate_payload(challenge, session_id)?;
     Ok(trust_task_sign::build_signed(
         type_uri,
-        serde_json::to_value(&payload).map_err(|e| AuthDiError::Payload(e.to_string()))?,
+        payload,
         client_did,
         private_key_multibase,
         vta_did,
