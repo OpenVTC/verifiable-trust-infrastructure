@@ -111,16 +111,25 @@ pub fn logo_url(public_url: Option<&str>) -> Option<String> {
 macro_rules! logo_ref {
     ($ty:ty, $meta:expr, $url:expr) => {{
         let meta: &$crate::community::logo::LogoMeta = $meta;
+        let internal = |e: &dyn ::std::fmt::Display| {
+            ::vti_common::error::AppError::Internal(format!("community logo reference: {e}"))
+        };
         let built: Result<$ty, _> = <$ty>::builder()
             .sha256(meta.sha256.as_str())
             .media_type(meta.media_type.as_str())
             .size(u64::from(meta.size))
             .width(u64::from(meta.width))
             .height(u64::from(meta.height))
-            .url($url)
             .try_into();
-        built.map_err(|e| {
-            ::vti_common::error::AppError::Internal(format!("community logo reference: {e}"))
+        // `url` is a generated newtype (trust-tasks-build 0.5): assigned after
+        // the build, so the field's type names what the string parses into.
+        let url: Option<String> = $url;
+        built.map_err(|e| internal(&e)).and_then(|mut built: $ty| {
+            built.url = match url {
+                Some(u) => Some(u.parse().map_err(|e| internal(&e))?),
+                None => None,
+            };
+            Ok(built)
         })
     }};
 }

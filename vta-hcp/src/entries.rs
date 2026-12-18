@@ -602,7 +602,7 @@ pub async fn create_0_2(
     author: EntryAuthor,
     payload: entries_create_0_2::Payload,
 ) -> Result<entries_create_0_2::Response, HcpError> {
-    let purpose = payload.purpose.0.clone();
+    let purpose = payload.purpose.to_string();
     let earlier: entries_create::Payload = without_purpose(&payload)?;
     let created = create_at(ctx, author, earlier, Some(purpose)).await?;
     if let Some(g) = &created.grant {

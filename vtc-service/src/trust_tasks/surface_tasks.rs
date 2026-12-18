@@ -994,7 +994,7 @@ async fn handle_accepts_register(
                     format!(
                         "vetting.statementType `{}` is not a registered endorsement type — \
                          register it with vtc/endorsement-types/register first",
-                        vetting.statement_type
+                        vetting.statement_type.as_str()
                     ),
                 );
             }

@@ -258,7 +258,7 @@ impl HcpProvider for StubHcp {
             &HcpEvent::new(HcpEventKind::ContextRead, EventOutcome::Success)
                 .with_grant(&grant.grant_id())
                 .with_client(grant.client())
-                .with_purpose(payload.purpose.0.clone())
+                .with_purpose(payload.purpose.to_string())
                 .with_categories(grant.categories().to_vec())
                 .with_refs(vec![r#ref.clone()])
                 .with_use_until(use_until),

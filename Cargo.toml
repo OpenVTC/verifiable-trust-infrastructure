@@ -200,7 +200,7 @@ uniffi = "0.33"
 # 0.55 is the chrono-free trust-tasks generation (trust-tasks-rs 0.46), with
 # `affinidi-messaging-sdk` 0.55, tdk-common 0.10, data-integrity 0.11,
 # did-resolver-cache-sdk 0.11 and affinidi-tsp 0.7.
-affinidi-tdk = "0.59"
+affinidi-tdk = "0.60"
 # Raw crypto primitives (ed25519↔x25519 conversion, did:key helpers). Pulled
 # directly so sealed-transfer can use `affinidi_crypto::did_key::*` without
 # going through the higher-level Secret wrapper in secrets-resolver.
@@ -386,7 +386,9 @@ affinidi-messaging-core = "0.1.12"
 # 0.55.2: ML-KEM-1024 key agreement in the hybrid DIDComm envelope.
 # 0.55.3: the monitor/event 0.4 decoder `affinidi-messaging-mediator-admin`
 # 0.65 (pnm's console) calls; its own manifest still asks for 0.55.2.
-affinidi-messaging-sdk = { version = "0.57", default-features = false }
+# 0.58: the trust-tasks-rs 0.48 generation (chrono-free through serde_with's
+# removal), with `account_update_v0_3` the mediator console saves through.
+affinidi-messaging-sdk = { version = "0.58", default-features = false }
 # Async `Stream` combinators (`StreamExt`, `BoxStream`) for draining the
 # delivery layer's `subscribe()` inbound. Matches the `= "0.3"` pin the
 # services already use directly.
@@ -875,10 +877,10 @@ aws-smithy-types = ">=1.6.1, <1.10"
 # <0.46: also accepts 0.45, so a consumer that has moved to it (the mediator)
 # resolves one copy. This workspace stays on 0.44 until its own mediator-admin
 # dependency moves; trust-tasks-tsp's range below is the matching pair.
-trust-tasks-rs = { version = "0.47", default-features = false, features = [
+trust-tasks-rs = { version = "0.48", default-features = false, features = [
   "validate",
 ] }
-trust-tasks-capability-client = "0.47"
+trust-tasks-capability-client = "0.48"
 # The build-time generator behind the `vti-specs-*` crates: each one's build.rs
 # turns the versions its `trust-tasks.lock` pins into Rust types and a Type URI
 # index (`.index(true)`). 0.1.3 is the floor: the first with the index.
@@ -893,8 +895,11 @@ trust-tasks-capability-client = "0.47"
 # 0.4.1: a `not` naming two or more members ("not all at once") no longer drops
 # them (trust-tasks-tf #1572) — provision/integration 0.4/0.5's kemKey and
 # mlKem1024Key.
-trust-tasks-build = "0.4.2"
-trust-tasks-https = { version = "0.48", default-features = false, features = ["server", "client", "jwt"] }
+# 0.5: generated payloads refuse an omitted required member whose schema
+# admits null, and a string newtype's field is private (read it through
+# `Deref` / `as_str()`).
+trust-tasks-build = "0.5"
+trust-tasks-https = { version = "0.49", default-features = false, features = ["server", "client", "jwt"] }
 # The DIDComm binding. Carries `ENVELOPE_TYPE` — the one `type` every
 # Trust-Task DIDComm message must use, with the `TrustTask<P>` as its body —
 # and the `pack_trust_task`/`unpack_trust_task` pair that enforce it.
@@ -905,7 +910,7 @@ trust-tasks-https = { version = "0.48", default-features = false, features = ["s
 # A conformant peer rejects that, silently, because "not an envelope" is
 # indistinguishable from "not addressed to me". One constant, from the crate
 # that defines it.
-trust-tasks-didcomm = { version = "0.49", default-features = false }
+trust-tasks-didcomm = { version = "0.50", default-features = false }
 # The TSP binding. Carries `ENVELOPE_TYPE` — the payload wrapper every
 # Trust-Task TSP frame must use: `{"type": …, "document": …}`.
 #
@@ -924,7 +929,7 @@ trust-tasks-didcomm = { version = "0.49", default-features = false }
 # keys in that shape; it signs through `operations::keys::sign_payload`, where
 # the context gates live. Using the crate's sealing API needs a signer seam
 # upstream, of the shape `affinidi_data_integrity::Signer` already provides.
-trust-tasks-tsp = { version = "0.49", default-features = false }
+trust-tasks-tsp = { version = "0.50", default-features = false }
 
 # Axum extras (typed headers for Bearer auth)
 axum-extra = { version = "0.12", features = ["typed-header"] }

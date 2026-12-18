@@ -324,7 +324,7 @@ pub(crate) async fn delete_inner(
         .filter(|c| {
             c.vetting
                 .as_ref()
-                .is_some_and(|v| v.statement_type == type_uri)
+                .is_some_and(|v| *v.statement_type == type_uri)
         })
         .map(|c| c.id)
         .collect();
