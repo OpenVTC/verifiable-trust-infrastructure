@@ -2,7 +2,7 @@
 name = "vta-sweepers"
 description = "Background TTL sweepers for the VTA's core keyspaces — ACL grant expiry, pending-consent expiry, and soft-deleted-vault purge"
 readme = "README.md"
-version = "0.63.1"
+version = "0.64.0"
 edition.workspace = true
 # Published, because `vta-service` is — and a crate cannot go to crates.io
 # without its whole dependency closure there too. Not published for its own
@@ -20,9 +20,9 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-vti-common = { path = "../vti-common", version = "0.90" }
-vta-audit = { path = "../vta-audit", version = "0.62" }
-vta-vault = { path = "../vta-vault", version = "0.66" }
+vti-common = { path = "../vti-common", version = "0.91" }
+vta-audit = { path = "../vta-audit", version = "0.63" }
+vta-vault = { path = "../vta-vault", version = "0.67" }
 tracing = { workspace = true }
 # `tt_time`: the clock in the form the vault layer's grace stamps were written
 # in (chrono's `to_rfc3339()`), which the sweep compares against lexically.

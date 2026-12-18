@@ -21,16 +21,16 @@ repository.workspace = true
 [dependencies]
 # The generated `hcp/*` wire types and their declared error codes (task A1).
 # Directly, not through the `vti-specs` facade: this crate reads only `hcp/*`.
-vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.7" }
+vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.8" }
 # The framework's code types (`StandardCode`, `DeclaredErrorCode`) a refusal
 # maps onto; the spine sends them.
 trust-tasks-rs = { workspace = true }
 # `KeyspaceHandle`, `Store` and `AppError`.
-vti-common = { path = "../vti-common", version = "0.90" }
+vti-common = { path = "../vti-common", version = "0.91" }
 # The keyspace names (`HCP_*`), so no keyspace is named by a literal here.
-vta-keyspaces = { path = "../vta-keyspaces", version = "0.64" }
+vta-keyspaces = { path = "../vta-keyspaces", version = "0.65" }
 # The chained audit sink the `hcp.*` events are written to (hcp.md §7).
-vta-audit = { path = "../vta-audit", version = "0.62" }
+vta-audit = { path = "../vta-audit", version = "0.63" }
 # `AuditLogEntry`, the flat audit row `events::rebuild_index` also reads.
 # `proof-verify`: `trust_task_proof::PurposeVmResolver`, the DID resolution a
 # VC Evidence credential's verification method goes through (HCP 14.6).
@@ -66,7 +66,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 # `store::test_fixture`, which opens a test store from a template.
-vti-common = { path = "../vti-common", version = "0.90", features = ["test-support"] }
+vti-common = { path = "../vti-common", version = "0.91", features = ["test-support"] }
 tempfile = { workspace = true }
 # Captures the abandonment counter in-process for the notice tests; matches the
 # `metrics 0.24` the crate records through.
