@@ -1182,6 +1182,12 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // a re-delivery and could simply run again; the key costs nothing there.
     (trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_1, Keyed),
     (trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2, Keyed),
+    // `RetrySafe`: `rooms/owner/retire/0.1` defines its own repeat (*Repeats*, item 1). The
+    // VTA records the retirement before signing anything and answers a repeat from that
+    // record — the same `retiredAt`, list, head and deactivation, nothing signed again — so
+    // a second execution after a lost reply converges on the first, and a retirement cut off
+    // part way resumes from its record (VTI-VTA-021).
+    (trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1, RetrySafe),
     // `Keyed`, like add and remove. A second execution after a lost reply is not
     // refused — it renews again, advancing the room a second epoch the caller
     // asked for once, and every member's key holder then has two commits to

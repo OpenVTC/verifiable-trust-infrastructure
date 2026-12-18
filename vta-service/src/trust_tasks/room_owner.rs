@@ -70,7 +70,44 @@ pub(super) async fn require_owner_room_scope(
 ) -> Result<(), TrustTaskOutcome> {
     room_member::require_room_in_scope(state, auth, room_id)
         .await
-        .map_err(|e| app_error_to_reject(doc, e))
+        .map_err(|e| app_error_to_reject(doc, e))?;
+    refuse_retired_room(state, doc, room_id).await
+}
+
+/// Refuse every `rooms/owner/*` act for a room this agent is retiring or has retired
+/// (`rooms/owner/retire/0.1` item 3, VTI-VTA-021): from the moment the retirement is recorded
+/// the room issues, revokes, registers, advances and signs nothing more — a credential signed
+/// after the final list would be honoured by a host holding it. Refused as a request naming a
+/// key this agent does not hold is: the task's own `noSigningKey` where it declares one,
+/// `permissionDenied` otherwise — the same answer as for any other key it will not name. A
+/// store error refuses too. `rooms/owner/retire` itself takes the room scope alone and reads
+/// the record to answer a repeat.
+pub(super) async fn refuse_retired_room(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    room_id: &str,
+) -> Result<(), TrustTaskOutcome> {
+    let retiring =
+        crate::operations::room_retirement::is_retiring(&state.room_groups_ks, room_id).await;
+    if matches!(retiring, Ok(false)) {
+        return Ok(());
+    }
+    if let Err(e) = retiring {
+        return Err(app_error_to_reject(doc, e));
+    }
+    let uri = doc.type_uri.to_string();
+    let message = format!("this agent will not act for room `{room_id}`: it holds no key for it");
+    let declared = vti_specs::schema_index::error_codes_for(&uri)
+        .into_iter()
+        .flatten()
+        .find(|c| c.local() == "noSigningKey")
+        .copied();
+    Err(match declared {
+        Some(code) => {
+            super::helpers::reject_with_code(doc, super::room_group::declared(code), message, None)
+        }
+        None => app_error_to_reject(doc, vti_common::error::AppError::Forbidden(message)),
+    })
 }
 
 /// Give the credential an `id` before signing.

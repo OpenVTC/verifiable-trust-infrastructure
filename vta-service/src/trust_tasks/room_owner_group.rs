@@ -6304,4 +6304,10 @@ mod tests {
             }
         }
     }
+
+    /// `rooms/owner/retire/0.1`, on this module's owner fixtures and stub host.
+    #[cfg(feature = "webvh")]
+    mod retire_tests {
+        include!("room_owner_retire_tests.rs");
+    }
 }

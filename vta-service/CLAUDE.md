@@ -1146,6 +1146,45 @@ When adding a flow, add it here and a line to the root index.
   `vtc-service/src/rooms/departures.rs` (`remove_member`).
 - **Docs**: `docs/02-vta/data-rooms.md` (§6), `docs/03-vtc/community-rooms.md`.
 
+### Room retirement (`rooms/owner/retire/0.1`, VTI-VTA-021, VTI-KEY-064)
+- **What**: the room's owner ends the room for good through the VTA holding its keys:
+  the final revocation list (every live entry plus one `room` withdrawal) delivered to
+  every host named, the room's `did:webvh` deactivated, collection / watches / group
+  state ended, every room key destroyed. `pnm rooms retire <room> [--yes]`.
+- **Invariants to preserve**: authority is the room's own chain — `credentialWrite`, the
+  room scope, a key the caller may name and the owner persona's `admin` grant
+  (`HostCall::as_owner`), exactly as `revoke` — **never** delete-identifier or
+  context-admin authority over the room's DID (VTI-VTA-021), and nothing in
+  `did_webvh::deactivation` checks who asks, so no other caller may reach it without
+  deciding that itself. Order is the spec's: `noSigningKey`, `noAuthority`,
+  `notDeactivatable` before anything is signed; the retirement record
+  (`operations::room_retirement`, `room_groups` ▸ `room-retired/<roomId>`, backed up,
+  never removed) written **before** signing; then the final list signed under
+  `room_revocation::signing_lock` and kept in the record before delivery; each delivery
+  retained before it is attempted; the deactivating entry signed and kept before it is
+  published; keys retired last. From the record's existence every other `rooms/owner/*`
+  act is refused in `room_owner::require_owner_room_scope` (`refuse_retired_room`: the
+  task's declared `noSigningKey`, else `permissionDenied`; a store error refuses) —
+  never let a new owner task skip that gate. A repeat answers from the record (same
+  `retiredAt`, list, head, deactivation; nothing signed) after re-checking the caller
+  against the record's key name and trust context, and redelivers the kept list; a
+  part-finished retirement resumes from the record and never signs a second final list
+  or entry (`RetrySafe`). `room_list_delivery` is the one retry owner for both the
+  list's deliveries and a hosted deactivation's publish (`republish_due`). Keys: the
+  signing key's record and the DID's `#key-N` / `#pre-rotation-N` / `#mlkem1024-N`
+  records through `key_custody::delete_key_record`, every log handle's derivation path
+  tombstoned (`key_custody::retire_derivation_path`) and superseded — the webvh record
+  and log are kept (withdrawing them is an administrator's act). `reason` is never
+  stored, logged or audited. Not gated: a generic `keys/sign` naming the room key in the
+  window between the record and the key's destruction.
+- **Code**: `vta-service/src/trust_tasks/room_owner_retire.rs` (+ `room_owner_retire_tests.rs`),
+  `vta-service/src/operations/room_retirement.rs`,
+  `vta-service/src/operations/did_webvh/update/deactivate.rs`,
+  `vta-service/src/trust_tasks/{room_owner,room_list_delivery}.rs`,
+  `vta_sdk::client::VtaClient::room_owner_retire`,
+  `vta-cli-common/src/commands/rooms/owner.rs` (`cmd_rooms_owner_retire`).
+- **Docs**: `docs/02-vta/data-rooms.md` (§10.7).
+
 ### Hidden-vetting PCS engine (`vta/pcs/*`)
 - **What**: The VTA holds its principal's PCS keys and runs every member-side
   hidden-vetting operation — an applicant's application, attestation receipt

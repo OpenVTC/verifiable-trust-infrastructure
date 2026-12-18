@@ -1700,6 +1700,37 @@ pub async fn delete_key_record(keys_ks: &KeyspaceHandle, key_id: &str) -> Result
     )))
 }
 
+/// Refuse `path` for good without a key record to delete: the tombstone
+/// [`delete_key_record`] leaves, written for a derived key that only an index
+/// names — a `did:webvh` log's update and pre-rotation keys, held as handles
+/// rather than records. Written when the identifier is retired
+/// (`rooms/owner/retire/0.1` item 8, VTI-VTA-021: a key a seed derives is
+/// destroyed by refusing ever to derive it again, VTI-KEY-125). An existing
+/// tombstone is kept: the first names the key actually retired there.
+pub async fn retire_derivation_path(
+    keys_ks: &KeyspaceHandle,
+    path: &str,
+    key_id: &str,
+    public_key: &str,
+) -> Result<(), AppError> {
+    custody::parse_path(path)
+        .map_err(|e| AppError::Internal(format!("retire derivation path `{path}`: {e}")))?;
+    let key = retired_path_key(path);
+    if keys_ks.get_raw(key.clone()).await?.is_some() {
+        return Ok(());
+    }
+    keys_ks
+        .insert(
+            key,
+            &serde_json::json!({
+                "keyId": key_id,
+                "publicKey": public_key,
+                "keyType": vta_sdk::keys::KeyType::Ed25519,
+            }),
+        )
+        .await
+}
+
 /// The key material a public key names (multicodec bytes), and, for an
 /// Ed25519 key, the X25519 key converted from it: a secret imported as either
 /// is the same secret.

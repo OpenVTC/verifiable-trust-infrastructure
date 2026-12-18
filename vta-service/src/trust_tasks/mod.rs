@@ -180,6 +180,7 @@ mod room_label;
 pub(crate) mod room_list_delivery;
 mod room_owner;
 mod room_owner_group;
+mod room_owner_retire;
 mod room_owner_revoke;
 mod room_profile;
 mod room_read;
@@ -4115,6 +4116,10 @@ dispatch_table! {
     // trust-tasks-tf #1552: its DID members admit 4,096 characters (an ML-DSA-65 or -87 did:key).
     vta_sdk::trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2 => room_owner_revoke::handle_revoke
         [ Mutating Metadata true ],
+    // Destructive (VTI-VTA-021, VTI-KEY-064): ends the room for good — its final list, its
+    // identifier deactivated, its keys destroyed. Acts as the room's owner, like revoke.
+    vta_sdk::trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1 => room_owner_retire::handle_retire
+        [ Destructive Metadata true ],
     // And renewal: same host, same authority, no membership change.
     // 0.2: settles an earlier removal as add 0.3 does (trust-tasks-tf #824).
     vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_RENEW_0_2 => room_owner_group::handle_renew_v0_2

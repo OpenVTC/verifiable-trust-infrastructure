@@ -6815,6 +6815,30 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_OWNER_RETIRE_0_1,
+            checked!(
+                specs::rooms::owner::retire::v0_1::Payload,
+                specs::rooms::owner::retire::v0_1::Response,
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "signingKeyId": "room-northwind-signing",
+                    "hosts": ["did:webvh:example.com:northwind-community"],
+                    "reason": "The deal closed" }),
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "retiredAt": "2026-10-16T09:29:58Z",
+                    "list": { "roomId": "did:webvh:example.com:rooms:northwind",
+                        "sequence": 2, "issuedAt": "2026-10-16T09:29:58Z",
+                        "entries": [{ "kind": "room", "revokedAt": "2026-10-16T09:29:58Z" }],
+                        "proof": { "type": "DataIntegrityProof" } },
+                    "head": { "sequence": 2,
+                        "digest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR" },
+                    "deliveries": [{ "host": "did:webvh:example.com:northwind-community",
+                        "outcome": "unreachable" }],
+                    "deactivation": { "method": "webvh",
+                        "logEntry": "{\"versionId\":\"3-Qm\"}",
+                        "serverless": true, "published": false } })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_OWNER_GROUP_RENEW_0_2,
             checked!(
                 specs::rooms::owner::group::renew::v0_2::Payload,

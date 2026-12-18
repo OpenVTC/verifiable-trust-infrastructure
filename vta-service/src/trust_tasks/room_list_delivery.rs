@@ -163,6 +163,7 @@ fn jittered(ceiling: Duration) -> Duration {
 /// until the task is dropped.
 pub(crate) async fn redelivery_loop(state: AppState) {
     let mut schedule = Schedule::default();
+    let mut deactivations = DeactivationSchedule::default();
     let mut tick = tokio::time::interval(SWEEP_INTERVAL);
     loop {
         tick.tick().await;
@@ -170,7 +171,67 @@ pub(crate) async fn redelivery_loop(state: AppState) {
             tracing::warn!(error = %e,
                 "could not read the outstanding revocation-list deliveries; retrying next sweep");
         }
+        if let Err(e) = republish_due(&state, &mut deactivations, Instant::now()).await {
+            tracing::warn!(error = %e,
+                "could not read the retired rooms' unpublished deactivations; retrying next sweep");
+        }
     }
+}
+
+/// When each retired room's unpublished deactivation is next due, and how many attempts it
+/// has failed: the same capped, jittered backoff as a list's delivery.
+#[derive(Default)]
+pub(crate) struct DeactivationSchedule {
+    due: HashMap<String, (u32, Instant)>,
+}
+
+/// `rooms/owner/retire/0.1` item 6: publish each retired room's deactivating entry to the
+/// hosting service until it is accepted. This sweeper is the one retry owner for it as for
+/// the final list's deliveries; the retire task makes one attempt and leaves the rest here.
+/// Returns the rooms whose deactivation was accepted on this pass.
+pub(crate) async fn republish_due(
+    state: &AppState,
+    schedule: &mut DeactivationSchedule,
+    now: Instant,
+) -> Result<Vec<String>, vti_common::error::AppError> {
+    let unpublished =
+        crate::operations::room_retirement::unpublished(&state.room_groups_ks).await?;
+    let live: HashSet<&str> = unpublished.iter().map(|r| r.room_id.as_str()).collect();
+    schedule.due.retain(|k, _| live.contains(k.as_str()));
+    let Some(resolver) = state.did_resolver.clone() else {
+        return Ok(Vec::new());
+    };
+    let mut accepted = Vec::new();
+    for r in &unpublished {
+        if schedule
+            .due
+            .get(&r.room_id)
+            .is_some_and(|(_, at)| *at > now)
+        {
+            continue;
+        }
+        match super::room_owner_retire::publish(state, &resolver, &r.room_id).await {
+            Ok(()) => {
+                crate::operations::room_retirement::mark_published(
+                    &state.room_groups_ks,
+                    &r.room_id,
+                )
+                .await?;
+                schedule.due.remove(&r.room_id);
+                tracing::info!(room = %r.room_id,
+                    "a retired room's deactivation was accepted by its hosting service");
+                accepted.push(r.room_id.clone());
+            }
+            Err(e) => {
+                let entry = schedule.due.entry(r.room_id.clone()).or_insert((0, now));
+                entry.0 = entry.0.saturating_add(1);
+                entry.1 = now + jittered(ceiling(entry.0));
+                tracing::warn!(room = %r.room_id, error = %e,
+                    "a retired room's deactivation is not yet published; retrying later");
+            }
+        }
+    }
+    Ok(accepted)
 }
 
 /// One sweep: attempt each outstanding delivery that is due, and schedule the ones still

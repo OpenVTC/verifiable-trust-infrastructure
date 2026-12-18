@@ -1010,6 +1010,12 @@ pub const ROOM_GROUPS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"room-tier/",
             segments: &[Segment::hidden_rest()],
         },
+        // `room-retired/<room id>`: a room's retirement record (`rooms/owner/retire/0.1`).
+        Family {
+            name: "retired",
+            head: b"room-retired/",
+            segments: &[Segment::hidden_rest()],
+        },
         // `room-revocation-delivery/<room id>|<host>`.
         Family {
             name: "revoc_dlv",

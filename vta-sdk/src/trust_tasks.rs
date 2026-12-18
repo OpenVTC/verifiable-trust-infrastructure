@@ -2432,6 +2432,15 @@ pub const TASK_ROOMS_OWNER_REVOKE_0_2: &str = spec_uri!(
     "https://trusttasks.org/spec/rooms/owner/revoke/0.2"
 );
 
+/// `spec/rooms/owner/retire/0.1` — retire a data room through its owner (VTI-VTA-021,
+/// VTI-KEY-064): the key holder withdraws everything the room issued at every host,
+/// deactivates the room's identifier, stops acting for it and destroys its keys.
+pub const TASK_ROOMS_OWNER_RETIRE_0_1: &str = spec_uri!(
+    rooms,
+    vti_specs::rooms::owner::retire::v0_1::Payload,
+    "https://trusttasks.org/spec/rooms/owner/retire/0.1"
+);
+
 /// `spec/rooms/owner/group/renew/0.2` — renew a sealed room: advance its group with a
 /// commit that adds and removes nobody, and the room's epoch at its host with that commit
 /// (host first, then this agent's group). The only correct renewal of an `attributed` or
@@ -5896,6 +5905,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_ROOMS_OWNER_GROUP_REMOVE_0_5,
     TASK_ROOMS_OWNER_REVOKE_0_1,
     TASK_ROOMS_OWNER_REVOKE_0_2,
+    TASK_ROOMS_OWNER_RETIRE_0_1,
     TASK_ROOMS_OWNER_GROUP_RENEW_0_2,
     TASK_ROOMS_OWNER_GROUP_RENEW_0_3,
     TASK_VTA_MEMORY_DELETE_0_1,

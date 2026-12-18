@@ -73,6 +73,24 @@ pub(crate) async fn run(
         RoomCommands::File {
             command: RoomFileCommands::Open { dir, room_id, out },
         } => return rooms::cmd_rooms_file_open(client, &room_id, &dir, &out).await,
+        // Retiring is a call to this VTA alone, like the owner's group verbs.
+        RoomCommands::Retire {
+            room_id,
+            signing_key_id,
+            hosts,
+            reason,
+            yes,
+        } => {
+            return rooms::cmd_rooms_owner_retire(
+                client,
+                &room_id,
+                &signing_key_id,
+                &hosts,
+                reason.as_deref(),
+                yes,
+            )
+            .await;
+        }
         // The owner's group verbs are calls to this VTA alone: it reaches the host
         // itself, as its principal, so they need no session key of their own.
         RoomCommands::Owner { command } => {
@@ -1021,6 +1039,9 @@ pub(crate) async fn run(
             }
             _ => unreachable!("the key holder's local verbs are answered above"),
         },
+        RoomCommands::Retire { .. } => {
+            unreachable!("retiring a room is answered above, before the session is read")
+        }
         RoomCommands::Owner { .. } => {
             unreachable!("the owner's group verbs are answered above, before the session is read")
         }

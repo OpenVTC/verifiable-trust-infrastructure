@@ -553,6 +553,48 @@ impl VtaClient {
         })
     }
 
+    /// `rooms/owner/retire/0.1` — retire a room for good (VTI-VTA-021, VTI-KEY-064). The VTA,
+    /// which holds the room's keys, records the retirement, signs the room's final revocation
+    /// list (every live entry plus one `room` withdrawal) as the room with `signing_key_id`,
+    /// delivers it to each of `hosts`, deactivates the room's identifier, stops acting for
+    /// the room and destroys its keys. Irreversible.
+    ///
+    /// A repeat answers from the VTA's record — the same `retiredAt`, list, head and
+    /// deactivation, nothing signed again — and delivers the kept list to `hosts` once more,
+    /// so the task is `RetrySafe` and needs no [`VtaClient::idempotent`] wrapper. A serverless
+    /// room's `deactivation.logEntry` is the line its publisher must append; a hosted one's
+    /// `published: false` means the VTA is still publishing it. `reason` stays with the VTA's
+    /// caller: it is never kept, signed or published.
+    pub async fn room_owner_retire(
+        &self,
+        room_id: &str,
+        signing_key_id: &str,
+        hosts: &[String],
+        reason: Option<&str>,
+    ) -> Result<vti_specs::rooms::owner::retire::v0_1::Response, VtaError> {
+        let mut payload = json!({
+            "roomId": room_id,
+            "signingKeyId": signing_key_id,
+            "hosts": hosts,
+        });
+        if let Some(r) = reason {
+            payload["reason"] = json!(r);
+        }
+        let value = self
+            .dispatch_trust_task(
+                trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1,
+                payload,
+                // A delivery per host (at most eight), a signed entry and a publish.
+                ROOM_TT_TIMEOUT * 10,
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|e| {
+            VtaError::Protocol(format!(
+                "rooms/owner/retire response does not match its schema: {e}"
+            ))
+        })
+    }
+
     /// `rooms/owner/group/renew/0.3` (0.2 at a VTA without it) — renew a sealed room: advance its group with a
     /// commit that adds and removes nobody, and the room's epoch at `host_did` with it.
     ///
