@@ -2,6 +2,177 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.54.0...vtc-service-v0.55.0) — 2026-12-18
+
+
+### Added
+
+- **vta-sdk**: Post-quantum client did:peer, hybrid holder proofs and pq sessions ([#3399](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3399))
+
+* feat(vta-sdk): post-quantum client did:peer and hybrid holder proofs
+
+  A pq VTA requires a request that changes a posture or creates an
+  identity to carry a verifying ML-DSA proof from the issuer's own DID
+  (vta/dids/_shared/0.5 §21.5, pqRequired). A did:key holds one key, so a
+  client on one cannot sign that request.
+
+  - HolderKey::with_ml_dsa_65: the holder also signs with an ML-DSA-65
+    key of the same DID (VTI-KEY-103), and every proof it makes becomes a
+    proof set of its classical proof and an mldsa65-jcs-2024 one
+    (framework SPEC §4.7.4). signs_post_quantum says which.
+  - did_peer::mint_pq_client_peer: a did:peer:2 with an Ed25519
+    verification key (#key-1), an X25519 key-agreement key (#key-2) and an
+    ML-DSA-65 verification key (#key-3), no service; about 2,700
+    characters, inside auth/authenticate/0.4's 4,096.
+    pq_client_holder_key builds its hybrid holder key.
+
+  The set verifies all or nothing through the resolver that resolves
+  did:peer with no I/O. Sessions and pnm move onto it in follow-ups.
+
+- **vtc-service**: Sign credentials through an issuer chosen by key assurance level ([#3396](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3396))
+
+Services level-2 slice 3: every credential the community signs goes
+  through one Issuer, chosen by the signing identity's key assurance level.
+
+  - Level 1 signs locally, byte-identical to before. Level 2/3 signs
+    through vta/dids/attest over the VTA link; the reply is verified into
+    VerifiedAttestation against the refreshed document, with no retry and
+    no local fallback. Invitations at level 2 use the operational key
+    under authentication (VTI-KEY-081/106); auth/oob responses are refused
+    at level 2 (VTI-KEY-087). Group authorities, group credentials, badges
+    and tickets go through sign_held (keys/sign-document at level 1,
+    attest at level 2). Audit checkpoints use the operational key at
+    level 2.
+  - The highest level ever read for a DID is kept as a floor
+    (key_assurance_floor:<did>); a lower read is ignored with a
+    security_alert, so a DID once seen at level 2 never signs locally. The
+    community's own DID takes the higher of its local did.jsonl and the
+    resolver. Level cache TTL 300 s. A role-less community bundle whose
+    document cannot be read, with a floor below 2, is treated as level 1.
+  - Status lists are signed on change, not per GET. The stored copy's
+    digest binds the list, issuer, level and signing keys; GET serves the
+    stored copy immediately after checking it against its digest. On
+    signing failure the last copy is served with an alert and a
+    diagnostics flag that goes false; an unsigned change older than 15
+    minutes answers 503 (Bitstring Status List v1.0 §3.2).
+  - Admission and invitation reserve a status-list slot under the lock,
+    sign outside it and release the slot on failure, so revocations never
+    queue behind a VTA call.
+  - issuer_census fails on any production signing call outside the issuer.
+
+
+
+### Build & CI
+
+- **deps**: Trust-tasks-rs 0.48, trust-tasks-build 0.5, messaging-sdk 0.58 and tdk 0.60 ([#3403](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3403))
+
+* build(deps)!: trust-tasks-rs 0.48, trust-tasks-build 0.5, messaging-sdk 0.58 and tdk 0.60
+
+  Move the workspace to the trust-tasks-rs 0.48 generation:
+
+  - affinidi-tdk 0.60 and affinidi-messaging-sdk 0.58
+  - trust-tasks-rs 0.48, with its siblings on the same generation:
+    trust-tasks-capability-client 0.48, trust-tasks-https 0.49,
+    trust-tasks-didcomm 0.50, trust-tasks-tsp 0.50 (trust-tasks-proof 0.50
+    follows through them)
+  - trust-tasks-build 0.5
+
+
+
+### Fixed
+
+- Park unresolvable room DIDs at the VTA, retry and surface their retirement at the VTC ([#3179](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3179)) ([#3405](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3405))
+
+A community room's DID stayed at the community's VTA after a purge: the VTA deletes a DID only for an administrator of its context, and the community's entry there is not one. With the served log gone, the VTA's collector retried a DID that 404s without limit, loading its keys and writing audit rows each attempt. On one staging stack that filled the volume and poisoned the store ([#3179](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3179)).
+
+  VTA collector (vta-service/src/messaging/collector.rs):
+  - an identifier is resolved before its keys are loaded, so one that does not resolve loads nothing;
+  - after 6 failures to resolve in a row it is parked: tried every 6 hours, with one warning naming the delete command;
+  - a pass where nothing resolves (two or more tried) counts as an outage, which counts only towards parking after 36 such passes;
+  - a held session closes after 3 failed resolutions (or 36 outage passes), counted at most once per retry interval;
+  - nothing deletes an identifier for not resolving.
+
+  VTA delete: vta/webvh/dids/delete now answers its declared notFound code for a DID it does not hold. It keeps details.reason not_found.
+
+  VTC room purge (vtc-service/src/rooms/community_lifecycle.rs):
+  - the retirement of the room's DID is asked before the served log goes, and the outcome is recorded first; it never holds the purge;
+  - notFound, in either the declared or the older form, counts as retired;
+  - a pending retirement is retried by the lifecycle worker (5 minutes doubling to a day; daily after a refusal);
+  - rooms removed earlier are picked up;
+  - a new action-list item, rooms.didRetirement.review (vtc.rooms.manage), is raised on a refusal or a day without an answer. It carries the fix command; approve retries, decline dismisses, and it closes by itself on success.
+
+  How a room's owner retires its identity in the end (rooms/owner/retire/0.1, VTI-KEY-064, VTI-VTA-021) follows separately.
+
+- **vtc-service**: Attest invitation credentials through the VTA at level 2 (VTI-KEY-080) ([#3401](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3401))
+
+## Why
+
+  trustoverip/dtgwg-vti-spec#195 (merged) made an invitation issued as a verifiable credential an **attestation artefact** (VTI-KEY-080 item 5). Before it, VTI-KEY-081 put invitations on the operational key, and VTI-KEY-107's request checks for an `authentication` proof are ones an invitation can never meet.
+
+  The community signed level-2 invitations with its operational key but checked presented invitations under `assertionMethod`, so it refused every invitation it issued at level 2. This was the open Appendix F row, and the last blocker before VTC setup can default to level 2.
+
+  ## Change
+
+  - **Signing:** `credentials::dtg::finalize` attests every credential through `Issuer::attest`, invitations included.
+    - **Level 1:** unchanged (the one key, same bytes).
+    - **Level 2 or 3:** the VTA signs the invitation with the attestation key through `vta/dids/attest`, as it signs membership credentials.
+  - **The verifier is unchanged.**
+  - **Slot handling:** the ambiguous-failure handling from #3397/#3398 now applies to invitations. A VTA failure that may have signed keeps the status-list slot.
+  - **Docs:** `docs/03-vtc/credentials.md`, the key-roles design note and the issuer census message are updated.
+
+- **vtc-service**: Settle at boot the status-list reservations a stopped process left ([#3398](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3398))
+
+The crash-window follow-up recorded in the review of #3397 (rev3397 L-B).
+
+  ## Problem
+  `status_list::reserve` marks a slot assigned, and the credential naming it is signed afterwards, outside the lock. If the process stopped in between, the slot stayed assigned with its bit clear. At level 2 the VTA may already have signed a VMC naming it. Such a credential would read valid and could never be revoked, because no record named its slot.
+
+  ## Changes
+  - **Pending set on the list row:** `StatusListState` gains a crate-private `pending: Vec<u32>` (`#[serde(default, skip_serializing_if = "Vec::is_empty")]`; not published, since the list digest reads only the bits).
+    - `reserve` adds the slot in the same row write that marks it assigned.
+    - `release`, `settle_unissued`'s keep, and the new `status_list::confirm_issued` remove it in the same row write as their own change, under the list's lock.
+    - So the record never outlives its slot: a slot freed and later taken by a direct allocator is never mistaken for an abandoned reservation. And an assigned slot is never missing its record.
+  - **Callers settle every reservation:**
+    - Admission calls `confirm_issued` only after `edit_member` stores `status_list_index`. If the member record cannot take the signed credentials (the member left meanwhile), the slot is kept (`settle_unissued(.., true)`).
+    - Invitations call `confirm_issued` after `store_invitation`. If the record cannot be stored, the slot is released at once, because the VIC is signed by the service's own key and reached nobody.
+  - **Boot sweep:** `status_list::pending::sweep` runs in `server.rs` on every stored list, whether or not `public_url` is set, before anything is served.
+    - A pending slot that a member's `status_list_index` or an invitation's `slot` names is left alone.
+    - Any other slot that is still assigned with its bit clear is kept, as an ambiguous failure is: bit set, counted in `keptSlots`, `security_alert` `status_list_slot_kept`.
+    - If the sweep cannot run, the service refuses to start.
+    - A `public_url` change re-points the same row, so its pending slots are still kept (the bit is the same bit).
+  - **Backup import:** the import runs the same sweep on the restored list, against the restored members and invitations.
+  - **Docs:** `docs/03-vtc/credentials.md` and the `vtc-service/CLAUDE.md` issuer line. `reserve`'s doc now states that the caller must settle every reservation.
+
+  **Not covered (follow-up):** badges, event tickets, endorsements, group authority and vetter grants still `allocate` directly and sign before recording, so the same crash window remains for them. The gap is recorded in `docs/03-vtc/credentials.md`.
+
+  `pending` is crate-private on a `#[non_exhaustive]` type, and `confirm_issued` and `SweepOutcome` (`#[non_exhaustive]`) are new. `release`, `settle_unissued` and `reserve` keep their signatures. Nothing here is breaking.
+
+  ## Review rounds
+  - 160605b14: the first version kept a separate `status_list_pending:` row. The review found it could outlive its reservation (a failed `store_state` after the record was written, or a release racing or failing the record's removal), so a direct allocator's slot could later be revoked. bcffc33af moves the set onto the row and also addresses the rest of that review: the sweep runs regardless of `public_url`, boot refuses on a sweep error, a failed invitation record is settled at once, the sweep runs after an import, and `reserve` is documented.
+
+  ## Tests (`status_list::pending::tests`)
+  - `a_reservation_a_stopped_process_left_is_kept_at_boot`:
+    - Three reservations are made. A member records one slot and an invitation another.
+    - The sweep keeps the third (bit set, assigned, `keptSlots == 1`) and leaves the issued slots untouched.
+    - Nothing stays pending, and a second sweep does nothing.
+  - `a_settled_reservation_leaves_nothing_pending`: a release, a keep and a confirm each leave nothing pending, and the sweep then does nothing.
+  - `a_released_slot_taken_by_another_allocator_is_not_kept`: the case from the first review.
+  - `a_reservation_from_before_a_url_change_is_still_kept`
+
+  ## Gates (at bcffc33af)
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo clippy -p vtc-service --all-targets -- -D warnings`: passed.
+  - `VTC_SKIP_ADMIN_UI_BUILD=1 cargo nextest run -p vtc-service -p vtc-client`: 4214 passed and 12 failed. The 12 are the known failures that need the admin-UI and portal bundles: seven in `admin_ui::tests`, `member_portal::members_path_serves_the_portal_…`, `member_portal_oob::sign_in_config_names_the_link_host_…`, and three in `routing_modes::…`.
+  - `python3 scripts/check-docs.py`: passed.
+
+- **vtc-service**: Keep slots on ambiguous attests, persist the unpublished bound, cache status-list GETs, tighten floors ([#3397](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3397))
+
+The low-priority follow-ups from the review of #3396 (services slice 3: the VTC `Issuer`).
+
+  ## Changes
+
+
+
 ## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.53.0...vtc-service-v0.54.0) — 2026-12-17
 
 
