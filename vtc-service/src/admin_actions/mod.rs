@@ -4362,6 +4362,12 @@ pub(crate) async fn sign_requests(
             json!({ "eventId": rec.subject }),
             "Approving upholds the report and cancels the event; declining dismisses it.",
         ),
+        Act::RoomDidRetirementReview => (
+            "roomDidRetirementReview",
+            json!({ "roomId": rec.subject }),
+            "Approving asks the community's VTA again to delete the removed room's DID and keys; \
+             declining dismisses this item and the community keeps asking by itself.",
+        ),
         Act::DirectAdmission => (
             "memberAdmission",
             json!({ "subject": rec.subject }),

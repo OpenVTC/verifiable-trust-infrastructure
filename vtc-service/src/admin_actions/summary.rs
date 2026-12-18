@@ -96,6 +96,8 @@ pub const KIND_JOIN_REVIEW: &str = "member.join.review";
 pub const KIND_VETTING_REVIEW: &str = "vetting.withdrawal.review";
 /// A member's report of a community event (VTI-EVT-081).
 pub const KIND_EVENT_REPORT_REVIEW: &str = "events.report.review";
+/// A removed community room whose DID the community's VTA has not deleted (#3179).
+pub const KIND_ROOM_DID_RETIREMENT_REVIEW: &str = "rooms.didRetirement.review";
 
 /// A direct admission the `admission` policy referred for approval: adding a
 /// member without a join request (`vtc/members/admit/0.1`).
@@ -127,6 +129,8 @@ pub const JOIN_REVIEW_URI: &str = "urn:openvtc:vtc:join:review";
 pub const VETTING_REVIEW_URI: &str = "urn:openvtc:vtc:vetting:withdrawal-review";
 /// The record type an event report review is raised under.
 pub const EVENT_REPORT_REVIEW_URI: &str = "urn:openvtc:vtc:events:report-review";
+/// The record type a removed room's DID retirement review is raised under.
+pub const ROOM_DID_RETIREMENT_REVIEW_URI: &str = "urn:openvtc:vtc:rooms:did-retirement-review";
 
 /// `acl/change-role/0.1`, no longer served: the community role moves with
 /// `vtc/members/role/set/0.1` ([`MEMBERS_ROLE_SET`]). Its templates stay so a move
@@ -402,6 +406,11 @@ const EVENT_REPORT_REVIEW_EFFECT: &str = "A member reported the event {title} ({
                                          as its hosts would, and its registrants see it \
                                          cancelled; dismissing it leaves the event as it is. \
                                          Who reported it is not shown here.";
+
+const ROOM_DID_RETIREMENT_REVIEW_EFFECT: &str = "The community room {label} was removed and its content purged, but its DID {roomId} and \
+     its keys are still held by the community's VTA, which keeps collecting messages for it. \
+     The VTA answered: {outcome}. {instructions} Approving asks the VTA again now; declining \
+     dismisses this item, and the community keeps asking by itself every day.";
 
 /// Every template this build renders.
 pub const TEMPLATES: &[Template] = &[
@@ -1089,6 +1098,22 @@ pub const TEMPLATES: &[Template] = &[
         ],
     },
     Template {
+        kind: KIND_ROOM_DID_RETIREMENT_REVIEW,
+        type_uri: ROOM_DID_RETIREMENT_REVIEW_URI,
+        title: "Retire the DID of the removed room {label}",
+        effect: ROOM_DID_RETIREMENT_REVIEW_EFFECT,
+        fields: &[
+            f("roomId", "/roomId", "did"),
+            f("label", "/label", "text"),
+            f("outcome", "/outcome", "text"),
+            f("code", "/code", "text"),
+            f("message", "/message", "text"),
+            f("since", "/since", "datetime"),
+            f("command", "/command", "text"),
+            f("instructions", "/instructions", "text"),
+        ],
+    },
+    Template {
         kind: KIND_MEMBER_ADMIT,
         type_uri: MEMBERS_ADMIT,
         title: "Add {subject} as a member, holding {role}",
@@ -1342,6 +1367,11 @@ pub const PINNED: &[(&str, &str, &str)] = &[
         KIND_EVENT_REPORT_REVIEW,
         EVENT_REPORT_REVIEW_URI,
         "zQmVyH2yStmxBktDuF8xcNy6hLhZXBuHAYF39fivkCqryRh",
+    ),
+    (
+        KIND_ROOM_DID_RETIREMENT_REVIEW,
+        ROOM_DID_RETIREMENT_REVIEW_URI,
+        "zQmdDJ4isetqF8rEw9mFbvQyZooprv4pZEWoPhmqj92y3Tk",
     ),
     (
         KIND_MEMBER_ADMIT,

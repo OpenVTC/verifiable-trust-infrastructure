@@ -70,6 +70,11 @@ export const VETTING_REVIEW_URI = "urn:openvtc:vtc:vetting:withdrawal-review";
  *  event, decline dismisses the report. */
 export const KIND_EVENT_REPORT_REVIEW = "events.report.review";
 export const EVENT_REPORT_REVIEW_URI = "urn:openvtc:vtc:events:report-review";
+/** A removed community room whose DID the community's VTA has not deleted
+ *  (#3179): approve asks the VTA again, decline dismisses the item. */
+export const KIND_ROOM_DID_RETIREMENT_REVIEW = "rooms.didRetirement.review";
+export const ROOM_DID_RETIREMENT_REVIEW_URI =
+  "urn:openvtc:vtc:rooms:did-retirement-review";
 
 /** A direct admission the community's `admission` policy referred for
  *  approval: adding a member without a join request. */
@@ -195,6 +200,9 @@ export const PINNED_TEMPLATE_DIGESTS: Readonly<Record<string, string>> = Object.
   // A member's report of a community event (VTI-EVT-081).
   [pinKey(KIND_EVENT_REPORT_REVIEW, EVENT_REPORT_REVIEW_URI)]:
     "zQmVyH2yStmxBktDuF8xcNy6hLhZXBuHAYF39fivkCqryRh",
+  // A removed community room's DID the VTA has not deleted (#3179).
+  [pinKey(KIND_ROOM_DID_RETIREMENT_REVIEW, ROOM_DID_RETIREMENT_REVIEW_URI)]:
+    "zQmdDJ4isetqF8rEw9mFbvQyZooprv4pZEWoPhmqj92y3Tk",
   // Direct admission, when the `admission` policy refers it for approval.
   [pinKey(KIND_MEMBER_ADMIT, MEMBERS_ADMIT_URI)]:
     "zQmbYVQV8iyGc9pCgXB3mD1s7dYXRYEBmHNyHcQnEkeaH6C",

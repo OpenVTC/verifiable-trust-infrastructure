@@ -351,9 +351,18 @@ When adding a flow, add it here and a line to the root index.
   `Pending` change **before** it is asked for and finished by the lifecycle worker (the
   one retry owner, also for purges and for restoring suspended members by renewal);
   never reset twice once the host accepted one. Removal only from archived; the purge
-  deletes host rows, every blob (incl. moved copies), assignment, bindings, the served DID
-  log, then asks the VTA to delete the DID (a SHOULD: reported, never holding the purge),
-  and keeps a tombstone (`hosted_snapshot`, members' records without credentials). The
+  first asks the VTA to delete the room's DID — **before** the served DID log goes, so the
+  VTA can still resolve it (#3179) — then deletes host rows, every blob (incl. moved
+  copies), assignment, bindings and the served log, and keeps a tombstone
+  (`hosted_snapshot`, members' records without credentials). The DID never holds the purge:
+  a refusal or no answer is `OwnerStatus::did_retirement_pending`, retried by the lifecycle
+  worker (its one retry owner: 5 min doubling with jitter to 24 h, 24 h after a refusal);
+  `vta/webvh/dids/delete:notFound` is success. A refusal, or a day unanswered, raises one
+  `rooms.didRetirement.review` queue item per DID (`Act::RoomDidRetirementReview`,
+  `vtc.rooms.manage`) with the `pnm did-mgmt dids delete` fix; approve retries now, decline
+  writes the done marker (never re-raised), a background success closes it (`didRetired`),
+  and `queues::reconcile` raises a missing one. Rooms removed earlier with a `not retired`
+  note are backfilled by the worker. The
   0.3 / 0.1 reads stay served: purged rooms hidden, `suspended` read as `admitted`.
 - **Code**: `vtc-service/src/rooms/{community,community_profile,community_lifecycle}.rs`,
   `vtc-service/src/trust_tasks/community_room_tasks.rs`,
