@@ -143,7 +143,7 @@ pub struct HolderKey {
 #[derive(Clone, PartialEq, Eq)]
 struct PqKey {
     verification_method: String,
-    seed_multibase: String,
+    seed_multibase: crate::secret_string::SecretString,
 }
 
 /// Written by hand so the private key never reaches a log: a derived `Debug` would print it.
@@ -218,7 +218,7 @@ impl HolderKey {
         }
         self.ml_dsa_65 = Some(PqKey {
             verification_method,
-            seed_multibase: seed_multibase.into(),
+            seed_multibase: crate::secret_string::SecretString::new(seed_multibase),
         });
         Ok(self)
     }
@@ -370,7 +370,7 @@ async fn proof_over(
         obj.remove("proof");
     }
     if let Some(pq) = &key.ml_dsa_65 {
-        let pq_seed = decode_private_key_multibase(&pq.seed_multibase)
+        let pq_seed = decode_private_key_multibase(pq.seed_multibase.expose())
             .map_err(|e| TrustTaskSignError::BadPrivateKey(e.to_string()))?;
         let pq_signer = Secret::generate_ml_dsa_65(Some(&pq.verification_method), Some(&pq_seed));
         let signers: [&dyn affinidi_data_integrity::signer::Signer; 2] = [&signer, &pq_signer];

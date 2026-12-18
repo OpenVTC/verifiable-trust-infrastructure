@@ -86,6 +86,7 @@ fn test_identity() -> vta_sdk::client::ClientIdentity {
         ),
         vta_did: test_vta_key().0,
         verification_method: None,
+        ml_dsa_65: None,
     }
 }
 

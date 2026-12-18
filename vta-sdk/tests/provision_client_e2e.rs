@@ -645,6 +645,7 @@ async fn admin_rotated_via_rest_round_trip() {
             private_key_multibase: key.private_key_multibase().to_string(),
             vta_did: test_vta_did_key(),
             verification_method: None,
+            ml_dsa_65: None,
         },
         token.access_token,
     )

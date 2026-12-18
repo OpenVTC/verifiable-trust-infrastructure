@@ -1121,6 +1121,7 @@ pub async fn take_up_context_admin_grant(
                 private_key_multibase: request.private_key_multibase.clone(),
                 vta_did: grant.vta_did.clone(),
                 verification_method: None,
+                ml_dsa_65: None,
             },
             token.access_token,
         )
@@ -1207,6 +1208,7 @@ async fn confirm_take_up(
             private_key_multibase: successor.private_key_multibase.clone(),
             vta_did: grant.vta_did.clone(),
             verification_method: None,
+            ml_dsa_65: None,
         },
         token.access_token,
     )

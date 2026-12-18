@@ -1252,6 +1252,7 @@ async fn hand_over_claim(
                 private_key_multibase: claim.private_key_multibase.to_string(),
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             },
             token.access_token,
         )
