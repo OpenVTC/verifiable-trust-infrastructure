@@ -116,13 +116,16 @@ pub async fn get_state(
 ///
 /// Every write of a list goes through here, and wakes the publisher
 /// ([`super::publish::changed`]): the list is re-signed because it changed,
-/// never because someone fetched it.
+/// never because someone fetched it. A write that leaves the bits ahead of the
+/// signed copy also records when, if nothing does yet, so the unpublished bound
+/// starts at the change and survives a restart (L-B).
 pub async fn store_state(ks: &KeyspaceHandle, state: &StatusListState) -> Result<(), AppError> {
     ks.insert(
         String::from_utf8(purpose_key(state.purpose.clone())).expect("status-list key is ASCII"),
         state,
     )
     .await?;
+    super::publish::note_written(ks, state).await?;
     super::publish::changed();
     Ok(())
 }
@@ -305,6 +308,34 @@ pub async fn release(ks: &KeyspaceHandle, purpose: StatusPurpose, slot: u32) {
             "a reserved status-list slot whose credential was never issued could not be \
              released; it stays reserved and unused"
         );
+    }
+}
+
+/// What becomes of a slot [`reserve`] handed out once its credential's
+/// issuance failed (L-A): [`release`]d when nothing naming it can have been
+/// signed — a refusal, a local build or schema failure, a request never sent —
+/// and kept otherwise. A VTA that timed out, dropped the link after the request
+/// left, or answered with something that did not verify may still have signed a
+/// credential naming the slot; were the slot handed to another holder, revoking
+/// that holder would revoke the lost credential too, and the lost one could
+/// never be revoked alone. A kept slot stays assigned with its bit clear — the
+/// `assigned` mask is the record that it is never reused — and is logged.
+pub async fn settle_unissued(
+    ks: &KeyspaceHandle,
+    purpose: StatusPurpose,
+    slot: u32,
+    may_have_been_signed: bool,
+) {
+    if may_have_been_signed {
+        tracing::warn!(
+            event = "status_list_slot_kept",
+            purpose = %purpose,
+            slot,
+            "issuance failed after the VTA may have signed a credential naming this \
+             status-list slot: the slot stays reserved and is never handed out again"
+        );
+    } else {
+        release(ks, purpose, slot).await;
     }
 }
 

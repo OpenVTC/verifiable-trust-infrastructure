@@ -27148,6 +27148,13 @@ export interface operations {
                     "application/json": unknown;
                 };
             };
+            /** @description Not modified: If-None-Match names the current ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Unknown or unprovisioned purpose */
             404: {
                 headers: {

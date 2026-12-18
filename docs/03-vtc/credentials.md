@@ -196,6 +196,15 @@ locally again. For its own DID the community reads both its local log and
 the resolved document and takes the higher level. A read is used for at most
 five minutes; a raise re-reads at once.
 
+A floor is recorded only where the identifier's history can be checked: the
+community's own DID, and `did:webvh`, `did:webs` and `did:scid` identifiers.
+A `did:web` document is whatever its host serves today, so a level read from
+one is neither recorded nor honoured. `vtc setup` seeds the community's floor
+from the level the provisioned bundle and its `did.jsonl` declare, so a
+level-2 community is never read as level 1 by its first boot. A backup
+restore keeps, for each DID, the higher of the restored floor and the one
+already recorded: restoring an older backup never lowers it.
+
 One exception keeps a level-1 community issuing while its document cannot
 be read at all (no local log, the resolver down): if its key bundle has no
 key roles and no level of 2 or more was ever recorded for it, it signs with
@@ -218,7 +227,12 @@ level.
 
 Admitting a member reserves a slot in the revocation list and lets the
 list's lock go before the credentials are signed, so a revocation never
-waits on the VTA; a slot whose credentials fail is released.
+waits on the VTA. A slot whose credentials fail definitively (the VTA
+refused, or nothing was sent) is released. A slot whose failure is ambiguous
+— a timeout, or a transport lost after the VTA may have signed — is kept
+assigned and logged as `status_list_slot_kept`, never reused: a credential
+the VTA signed but the community never saw must not share an index with a
+later member's.
 
 When signing fails — at level 2, the community's VTA unreachable or refusing
 — the last signed copy keeps being served, the failure is logged as a
@@ -230,7 +244,15 @@ from 5 seconds up to 5 minutes. A list that has never been signed answers
 more than 15 minutes: a verifier then reports `STATUS_RETRIEVAL_ERROR`
 (Bitstring Status List v1.0 §3.2), never a revoked credential as valid. The
 list's `ttl` would not help here: it only says when a verifier should fetch
-again, and it would fetch the same stale copy.
+again, and it would fetch the same stale copy. The time a list fell behind is
+stored beside it (`status_list_unpublished:<purpose>`), so a restart does not
+restart the 15 minutes.
+
+The route answers `Cache-Control: public, no-cache` with a strong `ETag`
+(`"sha256-<hex>"` of the served credential), and `If-None-Match` gets a `304`.
+A cache must revalidate every time, since a revocation takes effect at once
+(§6.2), but an unchanged list costs no body. The check of the stored copy
+against its list is made once per stored copy, not on every fetch.
 
 **Reserved-index discipline** (VTC spec §6.2): slots 0-3 are
 reserved as decoys (always flipped to 1 at initial mint) so a

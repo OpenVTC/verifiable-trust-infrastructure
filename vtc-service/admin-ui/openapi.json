@@ -392,6 +392,9 @@
               "application/json": {}
             }
           },
+          "304": {
+            "description": "Not modified: If-None-Match names the current ETag"
+          },
           "404": {
             "description": "Unknown or unprovisioned purpose"
           },

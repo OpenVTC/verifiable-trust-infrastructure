@@ -39,6 +39,7 @@
 //! bypasses both.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -48,6 +49,7 @@ use vta_sdk::dids_attest::{AttestError, VerifiedAttestation, attest_payload, ver
 use vta_sdk::key_assurance::{KeyAssuranceLevel, read_declaration};
 use vta_sdk::trust_task_proof::PurposeVmResolver;
 use vti_common::error::AppError;
+use vti_common::store::KeyspaceHandle;
 
 pub use vti_specs::vta::dids::attest::v0_1::ArtefactKind;
 
@@ -70,8 +72,11 @@ pub const LEVEL_CACHE_TTL: Duration = Duration::from_secs(300);
 
 /// Where the highest level ever read for a DID is kept, in the `community`
 /// keyspace (backed up with it): `key_assurance_floor:<did>` → the level's
-/// number.
-const FLOOR_PREFIX: &str = "key_assurance_floor:";
+/// number. Written when a document is read ([`raise_floor`]), by setup from the
+/// level its provisioning bundle declares ([`seed_floor`]), and by a backup
+/// restore, which keeps the higher of the restored and the existing row
+/// ([`merge_restored_floor`]): never lowered by any of them.
+pub(crate) const FLOOR_PREFIX: &str = "key_assurance_floor:";
 
 /// Serialises each floor's read-raise-write, so two concurrent reads can never
 /// write a lower floor over a higher one. Held only across local store calls.
@@ -264,9 +269,18 @@ impl IssuanceContext {
             return Ok(cached);
         }
         let read = self.read(state, did).await?;
-        let observation = raise_floor(state, did, read)
-            .await
-            .map_err(LevelError::Other)?;
+        // A floor is recorded, and honoured, only where the document that
+        // raises it is authenticated (L-F): the community's own DID, or a
+        // method whose resolution verifies the identity's history. A did:web
+        // host could otherwise declare level 2 once and pin the identity there
+        // for good, refusing every later signature with no way back.
+        let observation = if floor_recordable(state, did).await {
+            raise_floor(&state.community_ks, did, read)
+                .await
+                .map_err(LevelError::Other)?
+        } else {
+            read
+        };
         self.inner
             .levels
             .lock()
@@ -415,31 +429,145 @@ pub async fn recorded_floor(
     state: &AppState,
     did: &str,
 ) -> Result<Option<KeyAssuranceLevel>, String> {
-    let raw = state
-        .community_ks
+    floor_in(&state.community_ks, did).await
+}
+
+/// The floor recorded for `did` in `ks` (the `community` keyspace).
+async fn floor_in(ks: &KeyspaceHandle, did: &str) -> Result<Option<KeyAssuranceLevel>, String> {
+    let raw = ks
         .get_raw(format!("{FLOOR_PREFIX}{did}"))
         .await
         .map_err(|e| format!("the recorded key assurance level of {did} cannot be read: {e}"))?;
     let Some(raw) = raw else {
         return Ok(None);
     };
-    let number: u64 = serde_json::from_slice(&raw)
-        .map_err(|e| format!("the recorded key assurance level of {did} is unreadable: {e}"))?;
-    KeyAssuranceLevel::from_number(number)
+    parse_floor(&raw)
         .map(Some)
-        .ok_or_else(|| format!("the recorded key assurance level of {did} is {number}"))
+        .map_err(|why| format!("the recorded key assurance level of {did} {why}"))
+}
+
+/// A floor row's value: the level's number.
+fn parse_floor(raw: &[u8]) -> Result<KeyAssuranceLevel, String> {
+    let number: u64 = serde_json::from_slice(raw).map_err(|e| format!("is unreadable: {e}"))?;
+    KeyAssuranceLevel::from_number(number).ok_or_else(|| format!("is {number}"))
+}
+
+/// Whether a floor may be recorded for `did`, and a recorded one honoured
+/// (L-F): the community's own DID, or a DID whose method verifies its
+/// document's history on resolution — `did:webvh` and `did:scid` (a signed,
+/// hash-chained log) and `did:webs` (a KERI key event log). Never `did:web`,
+/// or any method whose document is whatever its host serves: the level is the
+/// document's own declaration (VTI-KEY-197), and only an authenticated
+/// document makes it the identity's. A floor read from an unauthenticated one
+/// would let its host pin the identity at a level it then cannot sign at.
+pub(crate) async fn floor_recordable(state: &AppState, did: &str) -> bool {
+    history_verified(did) || state.config.read().await.vtc_did.as_deref() == Some(did)
+}
+
+/// `did`'s method verifies its document's history on resolution.
+pub(crate) fn history_verified(did: &str) -> bool {
+    ["did:webvh:", "did:webs:", "did:scid:"]
+        .iter()
+        .any(|method| did.starts_with(method))
+}
+
+/// Record `level` for `did` in `ks` if it is above the recorded floor; never
+/// lowers it. Setup calls it with the level its provisioning bundle declares
+/// (L-D), so a community provisioned at level 2 whose document nothing can
+/// read later is never assumed to be at level 1. Answers the floor as it now
+/// stands.
+pub(crate) async fn seed_floor(
+    ks: &KeyspaceHandle,
+    did: &str,
+    level: KeyAssuranceLevel,
+) -> Result<KeyAssuranceLevel, String> {
+    let read = Observation {
+        level,
+        attestation_keys: Vec::new(),
+    };
+    Ok(raise_floor(ks, did, read).await?.level)
+}
+
+/// The highest key assurance level a provisioning bundle positively declares
+/// for the community (L-D): the role keys' `assurance_level`, the declaration
+/// of the DID document it carries, and that of the last entry of the
+/// `did.jsonl` it carries. `None` when none declares one that reads. Setup
+/// seeds the floor with it ([`seed_floor`]), so the level-1 assumption for an
+/// unreadable document ([`community_observation`]) never covers a community
+/// provisioned at level 2.
+pub(crate) fn provisioned_level(
+    role_keys_level: Option<u8>,
+    document: &Value,
+    did_log: Option<&str>,
+) -> Option<KeyAssuranceLevel> {
+    let declared = |doc: &Value| read_declaration(doc).ok().map(|d| d.level);
+    [
+        role_keys_level.and_then(|n| KeyAssuranceLevel::from_number(u64::from(n))),
+        declared(document),
+        did_log.and_then(last_log_state).as_ref().and_then(declared),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+}
+
+/// Apply a floor row a backup restore carries (L-E): the higher of the restored
+/// and the existing level is kept, since a floor only goes up and a backup taken
+/// before a raise would otherwise bring the old level back. A restored row that
+/// does not read is skipped, keeping what is there; an existing row that does
+/// not read is kept as it is, so issuance as that DID still fails closed rather
+/// than taking the restored level on trust.
+pub(crate) async fn merge_restored_floor(
+    ks: &KeyspaceHandle,
+    key: &[u8],
+    restored: &[u8],
+) -> Result<(), AppError> {
+    let Some(did) = key
+        .strip_prefix(FLOOR_PREFIX.as_bytes())
+        .and_then(|d| std::str::from_utf8(d).ok())
+    else {
+        return Err(AppError::Validation(
+            "backup: a key assurance floor row whose key is not a DID".into(),
+        ));
+    };
+    let Ok(level) = parse_floor(restored) else {
+        tracing::warn!(
+            did,
+            "backup import: the restored key assurance floor does not read; keeping the \
+             existing one"
+        );
+        return Ok(());
+    };
+    match seed_floor(ks, did, level).await {
+        Ok(kept) if kept > level => tracing::warn!(
+            did,
+            restored = level.number(),
+            kept = kept.number(),
+            "backup import: the restored key assurance floor is below the recorded one; \
+             keeping the recorded level"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(
+            security_alert = true,
+            did,
+            error = %e,
+            "backup import: the existing key assurance floor does not read; it is kept, and \
+             issuance as this DID fails closed until it is repaired"
+        ),
+    }
+    Ok(())
 }
 
 /// Record `read`'s level for `did` if it is above the recorded floor, and
 /// answer at least the floor: the level never goes down (S1). An unreadable
 /// floor is an error, never "no floor".
 async fn raise_floor(
-    state: &AppState,
+    ks: &KeyspaceHandle,
     did: &str,
     mut read: Observation,
 ) -> Result<Observation, String> {
     let _floor = FLOOR_LOCK.lock().await;
-    let floor = recorded_floor(state, did).await?;
+    let floor = floor_in(ks, did).await?;
     match floor {
         Some(floor) if floor >= read.level => {
             if floor > read.level {
@@ -457,9 +585,7 @@ async fn raise_floor(
             read.level = floor;
         }
         _ => {
-            state
-                .community_ks
-                .insert(format!("{FLOOR_PREFIX}{did}"), &read.level.number())
+            ks.insert(format!("{FLOOR_PREFIX}{did}"), &read.level.number())
                 .await
                 .map_err(|e| format!("recording the key assurance level of {did}: {e}"))?;
         }
@@ -574,12 +700,29 @@ pub enum AttestFailure {
     /// The VTA answered, and the answer is not the artefact asked for
     /// (`verify_attest_reply`). Never published.
     NotVerified(AttestError),
+    /// The request could not be built, so nothing was sent to the VTA.
+    NotAsked(String),
+}
+
+impl AttestFailure {
+    /// Whether the VTA may have signed the artefact anyway (L-A): it was not
+    /// reached for certain — a timeout or a transport lost after the request
+    /// left may follow a signature — or it answered with something that is not
+    /// the artefact asked for. Only a refusal, or a request never sent, is
+    /// definitive.
+    pub fn may_have_signed(&self) -> bool {
+        match self {
+            Self::Unavailable(_) | Self::NotVerified(_) => true,
+            Self::Refused { .. } | Self::NotAsked(_) => false,
+        }
+    }
 }
 
 impl std::fmt::Display for AttestFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unavailable(m) => f.write_str(m),
+            Self::NotAsked(m) => write!(f, "the attestation request could not be built: {m}"),
             Self::Refused { code, message } => {
                 write!(f, "the community's VTA refused to attest: {code} {message}")
             }
@@ -622,9 +765,10 @@ pub async fn attest_via(
     kind: ArtefactKind,
     document: Map<String, Value>,
 ) -> Result<VerifiedAttestation, AttestFailure> {
-    let payload = attest_payload(did, kind, document).map_err(AttestFailure::NotVerified)?;
+    let payload =
+        attest_payload(did, kind, document).map_err(|e| AttestFailure::NotAsked(e.to_string()))?;
     let request = serde_json::to_value(&payload)
-        .map_err(|e| AttestFailure::Unavailable(format!("attest request: {e}")))?;
+        .map_err(|e| AttestFailure::NotAsked(format!("attest request: {e}")))?;
     let reply = holder
         .ask(vta_sdk::dids_attest::TYPE_URI, request, SIGN_TIMEOUT)
         .await
@@ -664,6 +808,12 @@ pub struct Issuer {
     /// `assertionMethod` when its level was read ([`Observation`]); empty at
     /// level 1, where the local keys are the attestation keys.
     attestation_keys: Vec<String>,
+    /// How many artefacts this issuer (and its clones) asked the VTA to attest
+    /// whose signature may exist: every attestation that verified, and every
+    /// failure after which the VTA may have signed anyway
+    /// ([`AttestFailure::may_have_signed`]). A caller that reserved a
+    /// status-list slot for the artefact keeps the slot when this moved (L-A).
+    vta_signed: Arc<AtomicU64>,
 }
 
 impl std::fmt::Debug for Issuer {
@@ -714,6 +864,7 @@ impl Issuer {
             level: KeyAssuranceLevel::SingleKey,
             route: Route::Local,
             attestation_keys: Vec::new(),
+            vta_signed: Arc::default(),
         }
     }
 
@@ -730,6 +881,7 @@ impl Issuer {
             level,
             route: Route::Vta { holder, resolver },
             attestation_keys: Vec::new(),
+            vta_signed: Arc::default(),
         }
     }
 
@@ -790,13 +942,28 @@ impl Issuer {
                     AppError::Internal("credential document is not a JSON object".into())
                 })?;
                 document.remove("proof");
-                let verified =
-                    attest_via(holder, resolver.as_ref(), self.issuer_did(), kind, document)
-                        .await?;
-                *doc = Value::Object(verified.into_document());
+                let attested =
+                    attest_via(holder, resolver.as_ref(), self.issuer_did(), kind, document).await;
+                if attested
+                    .as_ref()
+                    .map_or_else(|f| f.may_have_signed(), |_| true)
+                {
+                    self.vta_signed.fetch_add(1, Ordering::SeqCst);
+                }
+                *doc = Value::Object(attested?.into_document());
                 Ok(())
             }
         }
+    }
+
+    /// How many artefacts this issuer has had the VTA attest whose signature
+    /// may exist — attested, or failed after the VTA may have signed (L-A).
+    /// Always `0` at level 1, where nothing signed leaves the process. A caller
+    /// that reserved a status-list slot reads it before and after signing: if
+    /// it moved, a credential naming the slot may exist at the VTA, and the
+    /// slot is kept rather than handed to another holder.
+    pub fn vta_signatures(&self) -> u64 {
+        self.vta_signed.load(Ordering::SeqCst)
     }
 
     /// [`Self::attest`] for a typed credential, returned as the JSON to

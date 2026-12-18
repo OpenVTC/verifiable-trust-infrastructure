@@ -50,7 +50,7 @@ pub use allocator::{add_initial_decoys, allocate, flip, occupancy};
 pub use credential::{BITSTRING_STATUS_LIST_VC_TYPE, build_status_list_credential};
 pub use storage::{
     STATUS_LIST_PREFIX, StatusListState, ensure_initial, get_state, list_states, lock, release,
-    reserve, store_state, with_locked,
+    reserve, settle_unissued, store_state, with_locked,
 };
 
 pub use affinidi_status_list::{

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use affinidi_status_list::StatusPurpose;
+use affinidi_status_list::{DEFAULT_BITSTRING_SIZE, StatusPurpose};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 
 use super::*;
@@ -269,10 +269,12 @@ async fn an_unpublished_change_past_the_bound_is_withheld() {
     assert_eq!(publish(state).await, Outcome::Failed);
     served(state).await;
 
-    state.status_list_publication.unpublished_since(
-        "revocation",
+    backdate_unpublished(
+        &state.status_lists_ks,
+        &StatusPurpose::Revocation,
         SystemTime::now() - UNPUBLISHED_BOUND - Duration::from_secs(1),
-    );
+    )
+    .await;
     let err = serve(state, StatusPurpose::Revocation)
         .await
         .expect_err("withheld past the bound");
@@ -287,6 +289,124 @@ async fn an_unpublished_change_past_the_bound_is_withheld() {
         .record_success("revocation", false);
     assert_eq!(publish(state).await, Outcome::Signed);
     served(state).await;
+    assert_eq!(
+        unpublished_since(&state.status_lists_ks, &StatusPurpose::Revocation)
+            .await
+            .unwrap(),
+        None,
+        "a signature ends the unpublished time"
+    );
+}
+
+/// **The bound survives a restart** (L-B): the change itself records when the
+/// list fell behind, before any look, and a new process over the same store
+/// (a fresh `Publication`) counts from that time, not from its own start. An
+/// allocation alone records nothing.
+#[tokio::test]
+async fn the_unpublished_bound_survives_a_restart() {
+    let l2 = Level2::new();
+    let vta = FakeVta::new(&l2, Answer::Attest);
+    let tv = level_2(&vta, &l2).await;
+    let state = &tv.state;
+    provision(state).await;
+    assert_eq!(publish(state).await, Outcome::Signed);
+    let ks = &state.status_lists_ks;
+    let purpose = StatusPurpose::Revocation;
+    assert_eq!(unpublished_since(ks, &purpose).await.unwrap(), None);
+
+    // A reservation changes nothing published.
+    crate::status_list::reserve(ks, purpose.clone())
+        .await
+        .unwrap();
+    assert_eq!(unpublished_since(ks, &purpose).await.unwrap(), None);
+
+    // A revocation with the VTA down: recorded by the write, no look needed.
+    vta.set(Answer::Down);
+    flip(state, 13).await;
+    let since = unpublished_since(ks, &purpose)
+        .await
+        .unwrap()
+        .expect("the change records when the list fell behind");
+    assert_eq!(publish(state).await, Outcome::Failed);
+    assert_eq!(
+        unpublished_since(ks, &purpose).await.unwrap(),
+        Some(since),
+        "a later look keeps the first time"
+    );
+
+    // Past the bound, then a restart: a fresh publication over the same store.
+    backdate_unpublished(
+        ks,
+        &purpose,
+        SystemTime::now() - UNPUBLISHED_BOUND - Duration::from_secs(1),
+    )
+    .await;
+    let mut restarted = state.clone();
+    restarted.status_list_publication = Publication::default();
+    assert_eq!(publish(&restarted).await, Outcome::Failed);
+    let err = serve(&restarted, purpose.clone())
+        .await
+        .expect_err("still withheld after the restart");
+    assert!(matches!(
+        err,
+        AppError::ServiceError { status, .. } if status == axum::http::StatusCode::SERVICE_UNAVAILABLE
+    ));
+
+    // Once signed, the list is served again and the time is gone.
+    vta.set(Answer::Attest);
+    restarted
+        .status_list_publication
+        .record_success("revocation", false);
+    assert_eq!(publish(&restarted).await, Outcome::Signed);
+    served(&restarted).await;
+    assert_eq!(unpublished_since(ks, &purpose).await.unwrap(), None);
+}
+
+/// **A `GET` checks a stored copy once** (L-C): the verdict is kept for that
+/// copy, and any rewrite of it — here only its credential — is checked again.
+#[tokio::test]
+async fn the_copy_check_is_kept_per_stored_copy() {
+    let tv = TestVtc::builder().with_signers(true).build().await;
+    let state = &tv.state;
+    provision(state).await;
+    assert_eq!(publish(state).await, Outcome::Signed);
+    let first = serve_copy(state, StatusPurpose::Revocation)
+        .await
+        .unwrap()
+        .unwrap();
+    let key = copy_key(&StatusPurpose::Revocation);
+    let checked = |raw: Vec<u8>, copy: &SignedCopy| CheckedCopy {
+        digest: copy.digest.clone(),
+        stored: Sha256::digest(&raw).into(),
+        capacity: DEFAULT_BITSTRING_SIZE,
+    };
+    let raw = state
+        .status_lists_ks
+        .get_raw(key.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let copy: SignedCopy = serde_json::from_slice(&raw).unwrap();
+    assert!(
+        state
+            .status_list_publication
+            .already_checked("revocation", &checked(raw, &copy)),
+        "the verdict is kept"
+    );
+    assert_eq!(
+        serve_copy(state, StatusPurpose::Revocation)
+            .await
+            .unwrap()
+            .unwrap(),
+        first,
+        "the same bytes and tag"
+    );
+
+    // The same digest beside another credential: checked again, refused.
+    let mut forged = copy.clone();
+    forged.credential = forged.credential.replace("revocation", "suspension");
+    state.status_lists_ks.insert(key, &forged).await.unwrap();
+    assert!(serve(state, StatusPurpose::Revocation).await.is_err());
 }
 
 /// **The served copy is checked against its digest** (L5): an older

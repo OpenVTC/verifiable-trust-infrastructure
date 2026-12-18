@@ -86,12 +86,29 @@ async fn show_returns_signed_vc_without_trust_task_header() {
     let resp = fix.router.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Cache-Control: no-store header set per spec §6.2.
+    // Cacheable but revalidated before every use (spec §6.2: a flip is
+    // immediate), with a strong ETag whose revalidation answers 304 (L-C).
     let headers = resp.headers().clone();
     assert_eq!(
         headers.get("cache-control").map(|v| v.to_str().unwrap()),
-        Some("no-store"),
+        Some("public, no-cache"),
     );
+    let etag = headers
+        .get("etag")
+        .expect("a 200 carries an ETag")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(etag.starts_with("\"sha256-"), "{etag}");
+    let revalidate = Request::builder()
+        .method("GET")
+        .uri("/v1/status-lists/revocation")
+        .header("if-none-match", &etag)
+        .body(Body::empty())
+        .unwrap();
+    let not_modified = fix.router.clone().oneshot(revalidate).await.unwrap();
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(not_modified.headers()["etag"], etag.as_str());
 
     let body = body_json(resp.into_body()).await;
 

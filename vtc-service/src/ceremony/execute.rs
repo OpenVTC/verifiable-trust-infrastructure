@@ -396,8 +396,9 @@ async fn create_membership(
 /// allocated index.
 ///
 /// The slot is reserved before the VCs are signed and released if either
-/// fails to build, so a build failure doesn't permanently burn a slot; the
-/// status-list lock is never held while they are signed (S3).
+/// fails to build and nothing naming it can have been signed, so a build
+/// failure doesn't permanently burn a slot; one the VTA may have signed for is
+/// kept (L-A). The status-list lock is never held while they are signed (S3).
 pub(crate) async fn issue_member_credentials(
     state: &AppState,
     subject_did: &str,
@@ -414,9 +415,10 @@ pub(crate) async fn issue_member_credentials(
     // signing (S3): at key assurance level 2 the VMC and role VAC are each a
     // VTA round trip, and a revocation or suspension must never queue behind
     // them. The slot is persisted as assigned (which publishes nothing), so no
-    // concurrent writer hands it out; a failed build or schema check releases
-    // it. If the process dies between the two, the slot stays reserved and
-    // unused (R2.1): wasted, never shared.
+    // concurrent writer hands it out; a failure releases it unless the VTA may
+    // have signed a credential naming it (L-A). If the process dies between
+    // the two, the slot stays reserved and unused (R2.1): wasted, never shared.
+    let signed_before = issuer.vta_signatures();
     let (slot, list_id) =
         status_list::reserve(&state.status_lists_ks, StatusPurpose::Revocation).await?;
     let issued = async {
@@ -456,7 +458,15 @@ pub(crate) async fn issue_member_credentials(
     match issued {
         Ok((vmc, role_vac)) => Ok((vmc, role_vac, slot)),
         Err(e) => {
-            status_list::release(&state.status_lists_ks, StatusPurpose::Revocation, slot).await;
+            // Released only if the VTA cannot have signed anything naming the
+            // slot (L-A); kept, never reused, otherwise.
+            status_list::settle_unissued(
+                &state.status_lists_ks,
+                StatusPurpose::Revocation,
+                slot,
+                issuer.vta_signatures() > signed_before,
+            )
+            .await;
             Err(e)
         }
     }
