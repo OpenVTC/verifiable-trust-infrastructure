@@ -89,9 +89,9 @@ pub async fn status_inner(
 /// carries `request_id`, so one id-less poll also repairs the applicant's record
 /// for every poll after it.
 ///
-/// `NotFound` when nothing is open: either the applicant never reached us — in
-/// which case re-submitting is the move, not polling — or the request already
-/// settled and was retained past its window.
+/// `NotFound` when nothing is open, approved or rejected: either the applicant
+/// never reached us — in which case re-submitting is the move, not polling —
+/// or the request settled and its retention window has passed.
 pub async fn status_by_applicant(
     state: &AppState,
     applicant_did: String,
@@ -119,12 +119,13 @@ pub async fn status_by_applicant(
 }
 
 /// The request an id-less poll answers about: the applicant's open request,
-/// or failing that their most recent **approved** one.
+/// or failing that their most recent **approved** or **rejected** one.
 ///
-/// The approved case is the applicant whose every reply was lost — the one who
-/// most needs the id-less form. Their request settled, so it is no longer
-/// "open", and answering `notFound` would leave them no way to learn they were
-/// admitted or to ask for the credentials that never came.
+/// A settled request is no longer "open", and answering `notFound` for it
+/// tells the applicant their request was lost and may be sent again: an
+/// approved applicant whose every reply was lost could never learn they were
+/// admitted, and a rejected one would never learn the decision. A rejected row
+/// is answered until the retention sweeper purges it.
 async fn find_pollable_request(
     state: &AppState,
     applicant_did: &str,
@@ -134,12 +135,15 @@ async fn find_pollable_request(
     {
         return Ok(Some(id));
     }
-    let approved = crate::join::list_join_requests(&state.join_requests_ks)
+    let settled = crate::join::list_join_requests(&state.join_requests_ks)
         .await?
         .into_iter()
-        .filter(|r| r.applicant_did == applicant_did && r.status == JoinStatus::Approved)
+        .filter(|r| {
+            r.applicant_did == applicant_did
+                && matches!(r.status, JoinStatus::Approved | JoinStatus::Rejected)
+        })
         .max_by_key(|r| r.submitted_at);
-    Ok(approved.map(|r| r.id))
+    Ok(settled.map(|r| r.id))
 }
 
 /// [`answer_inner`], logged.
@@ -549,5 +553,46 @@ mod tests {
         assert_eq!(resp.status, "pending");
         assert_eq!(resp.credentials_delivered, None);
         assert_eq!(resp.credential_resend, None);
+    }
+
+    /// An administrator's rejection reaches the applicant through the id-less
+    /// poll, the form a client without the request id sends; an applicant
+    /// with no request still gets `notFound`.
+    #[tokio::test]
+    async fn the_id_less_poll_answers_a_rejected_request() {
+        use crate::join::ops::decide::{DecideBody, Decision, decide_inner};
+
+        let tv = crate::test_support::TestVtc::builder()
+            .with_audit(true)
+            .build()
+            .await;
+        let req = JoinRequest::new(APPLICANT, serde_json::json!({"vp": "placeholder"}));
+        store_join_request(&tv.state.join_requests_ks, &req)
+            .await
+            .unwrap();
+        let body = DecideBody {
+            decision: Decision::Rejected,
+            reason: Some("incomplete".into()),
+        };
+        decide_inner(&tv.state, "did:key:zAdmin", "rest", req.id, body)
+            .await
+            .unwrap();
+
+        let resp = status_by_applicant(&tv.state, APPLICANT.into(), false)
+            .await
+            .expect("the id-less poll finds the rejected request");
+        assert_eq!(resp.request_id, req.id);
+        assert_eq!(resp.status, "rejected");
+        assert_eq!(
+            resp.code.as_deref(),
+            Some(vta_sdk::protocols::join_requests::ADMIN_REJECT_CODE)
+        );
+        assert_eq!(resp.reason.as_deref(), Some("incomplete"));
+        assert!(resp.decided_at.is_some());
+
+        let err = status_by_applicant(&tv.state, "did:key:zNobody".into(), false)
+            .await
+            .expect_err("an applicant with no request is not found");
+        assert_eq!(err.code(), Some(STATUS_ERR_NOT_FOUND));
     }
 }
