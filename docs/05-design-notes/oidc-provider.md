@@ -4,7 +4,7 @@ Status: **proposal for review, not a plan.** Nothing is built. The maintainers h
 design; their decisions are recorded in §5. It asks for no change to the VTA. It asks for two small, additive changes to
 shared crates, each its own prerequisite PR: inbound cookies on `vti-oob-server`'s `HttpContext` (§3.2 rule 3) and the
 `Ed25519` JOSE algorithm name in `vta-signing` (§3.8). Building it follows the native client libraries of the
-developer-kit proposal (PR #3390): the Rust client gaps, then the native TypeScript library.
+developer-kit proposal (PR #3390), where the TypeScript library may come before the Rust client gaps.
 Companion to: [`oidc-provider-plan.md`](oidc-provider-plan.md) (the steps, and the dependency rule with the pattern each part follows).
 Owner: Brendan A. Miller (proposer).
 Last updated: 2026-12-17.
@@ -501,7 +501,8 @@ domain is refused (VTI-LNK-060, VTI-LNK-084), as the VTC's `sign_in_link_host` i
 | Threat | Mitigation |
 |---|---|
 | Provider host compromised | Cannot be prevented: it can mint tokens while it holds the keys. Dedicated host, small surface, short tokens; after recovery, rotate the DID in the VTA and drop the old public keys (§3.8) |
-| Person approves a code shown by an attacker's page | number match and the portal origin in the wallet (VTI-LNK-104, -105); the authorization cookie binds the code to the browser that started it; `state`, PKCE |
+| A sign-in code is relayed to an attacker's page | the wallet shows the portal's host before approval (VTI-LNK-104); a reader on the same device as the page refuses a wrong origin (VTI-LNK-105). **A stated risk for a camera scan**, as for any `auth/oob` sign-in; codes are short-lived and single use |
+| Someone's code or authorization is injected into another browser | the authorization cookie binds the request to the browser that started it; `state`, PKCE |
 | Code interception, open redirect | exact redirect URIs; one-use 60 s codes; client authentication; `iss` in the response |
 | Email-based account takeover in the app | no `email_verified`; synthetic address only on request; linking by `sub` only |
 | A DID removed from the allow list keeps access | `decide` at every step (§3.7); short app sessions; from plan step 5, a logout token to apps that accept one |

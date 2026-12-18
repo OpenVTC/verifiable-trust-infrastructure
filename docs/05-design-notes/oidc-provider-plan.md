@@ -1,9 +1,9 @@
 # Plan: the optional OIDC provider
 
 Status: **proposal for review, not a plan.** The maintainers have agreed [`oidc-provider.md`](oidc-provider.md) as a
-design; no step is done. Building starts after the native client libraries of the developer-kit proposal (PR #3390): the
-Rust client gaps, then the native TypeScript library. Step 0a is the exception: the developer kit's Rust sign-in needs
-it too, so it lands when that work does.
+design; no step is done. Building starts after the native client libraries of the developer-kit proposal (PR #3390),
+where the TypeScript library may come before the Rust client gaps. Step 0a is the exception: the developer kit's Rust
+sign-in needs it too, so it lands when that work does.
 Companion to: [`oidc-provider.md`](oidc-provider.md) (design and decisions).
 Owner: Brendan A. Miller (proposer); implementer named when accepted.
 Last updated: 2026-12-17.
@@ -692,7 +692,7 @@ Every PR of this plan opens with the same short motivation, then its own content
 
 | Item | On whom | Blocks | Meanwhile |
 |---|---|---|---|
-| The developer kit's native libraries (Rust client gaps, then TypeScript) | that proposal (PR #3390) | the start of building | design is agreed |
+| The developer kit's native libraries (TypeScript may come before the Rust client gaps) | that proposal (PR #3390) | the start of building | design is agreed |
 | Step 0a and 0b review | VTI maintainers | tasks 1b and 1c (`Ed25519`) | 1a; `EdDSA` only |
 | Step K, wallet adds a new service on consent (VTI-LNK-101) | Keyring | use beyond the lab without a manual add | vault entry by hand (1e step 2) |
 | Step 6a design review | VTI maintainers | step 6b, community use | allow list kept by hand |
