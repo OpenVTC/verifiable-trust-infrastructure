@@ -714,10 +714,11 @@ async fn reissue_credentials(
     new_did: &str,
     acl: &crate::acl::VtcAclEntry,
 ) -> Result<(JsonValue, JsonValue, Option<String>, Option<String>), AppError> {
-    let signer = state
+    state
         .credential_signer
         .as_ref()
         .ok_or_else(|| AppError::Internal("credential signer not initialised".into()))?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
 
     let member = get_member(&state.members_ks, new_did)
         .await?
@@ -740,7 +741,7 @@ async fn reissue_credentials(
 
     let vmc_id = format!("urn:uuid:{}", Uuid::new_v4());
     let vmc = build_vmc(
-        signer,
+        &issuer,
         VmcParams::new(new_did)
             .with_id(vmc_id.clone())
             .with_status_ref(status_ref)
@@ -750,7 +751,7 @@ async fn reissue_credentials(
 
     let vac_id = format!("urn:uuid:{}", Uuid::new_v4());
     let role_vac = build_role_vac(
-        signer,
+        &issuer,
         RoleVacParams::new(new_did, acl.role.clone()).with_id(vac_id.clone()),
     )
     .await?;

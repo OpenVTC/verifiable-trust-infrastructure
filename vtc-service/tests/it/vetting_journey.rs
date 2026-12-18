@@ -942,6 +942,16 @@ impl Community {
         // Applicant: and it has not been revoked. The client owns the fetch;
         // here it is the community's router.
         let router = self.router.clone();
+        // The community's publisher signs each list when it changes (decision
+        // D7); this test runs none, so publish what changed before the fetch.
+        for purpose in [
+            affinidi_status_list::StatusPurpose::Revocation,
+            affinidi_status_list::StatusPurpose::Suspension,
+        ] {
+            vtc_service::status_list::publish::publish_if_stale(&self.state, purpose)
+                .await
+                .expect("publish the status list");
+        }
         let fetch = async |url: &str| -> Result<Value, String> {
             let path = url
                 .strip_prefix(RP_ORIGIN)

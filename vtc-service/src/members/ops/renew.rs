@@ -114,11 +114,12 @@ pub(crate) async fn renew_inner(
             )
         })?;
 
-    let signer = state.credential_signer.as_ref().ok_or_else(|| {
+    state.credential_signer.as_ref().ok_or_else(|| {
         AppError::Internal(
             "credential signer not initialised — cannot renew (run setup first)".into(),
         )
     })?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
 
     let status_list_state =
         status_list::get_state(&state.status_lists_ks, StatusPurpose::Revocation)
@@ -189,7 +190,7 @@ pub(crate) async fn renew_inner(
     // 4. Build VMC + role VAC.
     let vmc_id = format!("urn:uuid:{}", Uuid::new_v4());
     let vmc = build_vmc(
-        signer,
+        &issuer,
         VmcParams::new(&caller_did)
             .with_id(vmc_id.clone())
             .with_status_ref(status_ref)
@@ -202,7 +203,7 @@ pub(crate) async fn renew_inner(
         .await?
         .ok_or_else(|| AppError::Internal("ACL row disappeared mid-renewal".into()))?;
     let role_vac = build_role_vac(
-        signer,
+        &issuer,
         RoleVacParams::new(&caller_did, role_vac_acl.role.clone()).with_id(vac_id.clone()),
     )
     .await?;

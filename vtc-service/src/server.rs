@@ -306,6 +306,11 @@ pub struct AppState {
     /// `secrets_resolver` holds. `None` until the secret store
     /// yields key material — credential routes 503 in that case.
     pub credential_signer: Option<Arc<crate::credentials::LocalSigner>>,
+    /// Each issuing identity's key assurance level, read from its DID document,
+    /// and how the VTA's attestations are verified ([`crate::credentials::Issuer`]).
+    pub issuance: crate::credentials::IssuanceContext,
+    /// Where publication of the signed status lists stands (decision D7).
+    pub status_list_publication: crate::status_list::publish::Publication,
     /// Wraps `install_ks` with the claim-window state machine. Cheap
     /// to clone; always present once `install_ks` is open.
     pub install_store: InstallTokenStore,
@@ -1190,6 +1195,8 @@ pub async fn run(
         public_url,
         install_signer,
         credential_signer: credential_signer.clone(),
+        issuance: crate::credentials::IssuanceContext::detect(),
+        status_list_publication: Default::default(),
         install_store,
         audit_writer,
         shutdown_tx: shutdown_tx.clone(),
@@ -1936,28 +1943,69 @@ pub async fn run(
     // *community* Ed25519 key, deliberately not the audit HMAC key (which
     // lives in the same store the adversary is assumed to have reached, and
     // whose symmetric verification would make every verifier a forger).
-    match state.credential_signer.as_ref().and_then(|s| {
-        s.ed25519_signing_key()
-            .map(|k| (k, s.assertion_method_id().to_string()))
-    }) {
-        Some((signing_key, verification_method)) => {
-            crate::audit_checkpoint::CheckpointEmitter::spawn(
-                state.audit_ks.clone(),
-                state.audit_checkpoint_ks.clone(),
-                signing_key,
-                verification_method,
-                boot_cfg.audit_checkpoints.clone(),
-                shutdown_rx.clone(),
-            );
-        }
-        None => {
-            // Not fatal — a VTC with no key material yet still runs — but it
-            // must not look like checkpointing is on when it isn't.
-            tracing::warn!(
-                "no community signing key available; audit checkpoints will NOT be \
-                 emitted and the audit log has only unkeyed-chain tamper-evidence"
-            );
-        }
+    //
+    // Which key: checkpoints are operational material (VTI-KEY-081) — the one
+    // key at key assurance level 1, as before, and the `operational` key at
+    // level 2 or 3 — so the level is read from the community's DID document
+    // first. A serverless VTC answers its own resolution only once it listens,
+    // and its local log is read meanwhile; if neither answers yet the emitter
+    // starts as soon as one does, rather than signing with a guessed key.
+    if state.credential_signer.is_some() {
+        let state = state.clone();
+        let config = boot_cfg.audit_checkpoints.clone();
+        let shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut delay = std::time::Duration::from_secs(5);
+            loop {
+                match crate::credentials::issuer::community_checkpoint_key(&state).await {
+                    Ok(Some((signing_key, verification_method))) => {
+                        crate::audit_checkpoint::CheckpointEmitter::spawn(
+                            state.audit_ks.clone(),
+                            state.audit_checkpoint_ks.clone(),
+                            signing_key,
+                            verification_method,
+                            config,
+                            shutdown_rx,
+                        );
+                        return;
+                    }
+                    Ok(None) => {
+                        tracing::warn!(
+                            "the community's checkpoint key is not Ed25519; audit checkpoints \
+                             will NOT be emitted and the audit log has only unkeyed-chain \
+                             tamper-evidence"
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            retry_in_secs = delay.as_secs(),
+                            "audit checkpoints wait for the community's key assurance level"
+                        );
+                        if *shutdown_rx.borrow() {
+                            return;
+                        }
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(std::time::Duration::from_secs(300));
+                    }
+                }
+            }
+        });
+    } else {
+        // Not fatal — a VTC with no key material yet still runs — but it
+        // must not look like checkpointing is on when it isn't.
+        tracing::warn!(
+            "no community signing key available; audit checkpoints will NOT be \
+             emitted and the audit log has only unkeyed-chain tamper-evidence"
+        );
+    }
+
+    // Decision D7: the status lists are signed when they change and served as
+    // stored; the publisher signs a stale one and retries a failed signature
+    // with capped backoff, alerting while the last copy is served.
+    if state.credential_signer.is_some() {
+        crate::status_list::publish::spawn_publisher(state.clone(), shutdown_rx.clone());
     }
 
     // M0.10, VTI-APV-014 / VTI-APV-016 / VTI-VTC-023: audit every write an

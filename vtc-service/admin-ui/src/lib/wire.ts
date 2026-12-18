@@ -2258,6 +2258,18 @@ export interface components {
             failedJobs: components["schemas"]["FailedSyncJob"][];
             registryDrift?: components["schemas"]["DriftSnapshot"] | null;
             /**
+             * @description Publication of the signed status lists (decision D7): each list is
+             *     signed when it changes and served as stored. `current` is `true` only
+             *     when the publisher's last look found the stored copy's digest equal to
+             *     the digest of the list and of the issuer now signing it; `false` before
+             *     the first look, while a change is unsigned (at key assurance level 2,
+             *     the community's VTA did not answer or refused — verifiers get the last
+             *     signed copy, so a revocation since then is not yet published), and
+             *     after a key rotation or raise until the list is signed again. Derived
+             *     at each look, so it goes `true` again once a signature lands (R6.2).
+             */
+            statusLists: components["schemas"]["PublicationStatus"][];
+            /**
              * @description What the document-versus-binary comparison actually *means*, from
              *     [`transport_capability::findings_for_build`](crate::transport_capability::findings_for_build)
              *     — the same list `vtc status` prints and the daemon logs at messaging
@@ -2869,6 +2881,36 @@ export interface components {
             url: string;
             /** Format: int32 */
             width: number;
+        };
+        /** @description One list's publication, as diagnostics report it. */
+        PublicationStatus: {
+            /**
+             * Format: int32
+             * @description Attempts failed in a row.
+             */
+            consecutiveFailures: number;
+            /**
+             * @description `true` only when the publisher's last look found the stored copy's
+             *     digest equal to the digest of the list as it stands and the issuer
+             *     that now signs it; `false` before any look, while the list is unsigned,
+             *     and after a rotation or raise until it is signed again. Goes `true`
+             *     again once a signature lands (R6.2).
+             */
+            current: boolean;
+            /**
+             * Format: date-time
+             * @description Since when signing has been failing.
+             */
+            failingSince?: string | null;
+            /** @description The last failure, as logged. */
+            lastError?: string | null;
+            /**
+             * Format: date-time
+             * @description When this process last stored a signed copy.
+             */
+            lastSignedAt?: string | null;
+            /** @description `revocation` or `suspension`. */
+            purpose: string;
         };
         /**
          * @description The messaging SDK's [`ReceiveHealth`], as a health endpoint reports it.

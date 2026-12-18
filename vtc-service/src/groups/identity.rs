@@ -343,24 +343,23 @@ pub async fn issue_authority_as(
         serde_json::to_value(CredentialStatusRef::revocation(list_credential_id, slot))
             .map_err(|e| Failure::Local(AppError::Internal(format!("credentialStatus: {e}"))))?;
 
-    let answer = setup
-        .holder
-        .ask(
-            vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1,
-            json!({ "keyId": setup.community_key_id, "document": document }),
-            SIGN_TIMEOUT,
-        )
-        .await
-        .map_err(|e| Failure::Holder(e, None))?;
-    let signed: vta_sdk::protocols::key_management::sign_document::SignDocumentResponse =
-        read("keys/sign-document", answer).map_err(|e| Failure::Holder(e, None))?;
+    // As the community, by its level (VTI-KEY-080, VTI-KEY-110).
+    let signed = crate::credentials::issuer::sign_held(
+        state,
+        &setup.holder,
+        &setup.community_did,
+        &setup.community_key_id,
+        document,
+    )
+    .await
+    .map_err(|e| Failure::Holder(e, None))?;
     Ok((
         Authority {
             credential_id,
             valid_until,
             status_list_index: slot,
         },
-        Value::Object(signed.document),
+        signed,
     ))
 }
 

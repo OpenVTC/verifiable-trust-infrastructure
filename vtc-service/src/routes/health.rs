@@ -266,6 +266,16 @@ pub struct OpenVtcDiagnostics {
     /// answer to an operator asking when the queue will move. Jobs parked
     /// for the RTBF window are excluded; they have their own count.
     pub backing_off: BackingOff,
+    /// Publication of the signed status lists (decision D7): each list is
+    /// signed when it changes and served as stored. `current` is `true` only
+    /// when the publisher's last look found the stored copy's digest equal to
+    /// the digest of the list and of the issuer now signing it; `false` before
+    /// the first look, while a change is unsigned (at key assurance level 2,
+    /// the community's VTA did not answer or refused — verifiers get the last
+    /// signed copy, so a revocation since then is not yet published), and
+    /// after a key rotation or raise until the list is signed again. Derived
+    /// at each look, so it goes `true` again once a signature lands (R6.2).
+    pub status_lists: Vec<crate::status_list::publish::PublicationStatus>,
 }
 
 /// Pending jobs scheduled for a later attempt after a failure.
@@ -505,6 +515,7 @@ pub(crate) async fn diagnostics(state: &AppState) -> Result<DiagnosticsResponse,
                 failed_jobs,
                 registry_drift,
                 backing_off,
+                status_lists: state.status_list_publication.report(),
             },
         },
     })

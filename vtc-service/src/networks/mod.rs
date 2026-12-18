@@ -52,7 +52,7 @@ use vti_vtn::verify::verify_signed_by;
 use vti_vtn::vocab::{GROUP_REGISTERED_V1, LISTS_V1};
 use vti_vtn::{ClientError, VtnClient, VtnError};
 
-use crate::credentials::LocalSigner;
+use crate::credentials::Issuer;
 use crate::credentials::delivery::{Thread, push_document};
 use crate::server::AppState;
 
@@ -193,10 +193,11 @@ fn signing_time() -> SystemTime {
 
 // ------------------------------------------------------------- the community
 
-/// The community, signing as its DID through [`LocalSigner`].
+/// The community, signing as its DID: credentials through its [`Issuer`]
+/// (VTI-KEY-080), requests with its operational key (VTI-KEY-081).
 pub(crate) struct Community {
     did: String,
-    signer: Arc<LocalSigner>,
+    issuer: Issuer,
 }
 
 impl Party for Community {
@@ -207,15 +208,25 @@ impl Party for Community {
     /// The scope the community declares for itself everywhere: `[credentials]
     /// issuer_scope`.
     fn issuer_scope(&self) -> dtg_credentials::IssuerScope {
-        self.signer.issuer_scope()
+        self.issuer.issuer_scope()
     }
 
     fn sign_for<'a>(&'a self, mut document: Value, purpose: &'a str) -> SignFuture<'a> {
         Box::pin(async move {
+            // `vti_vtn` signs for `assertionMethod` only a DTG credential
+            // (`sign_credential_as`), an attestation artefact.
             let signed = if purpose == "authentication" {
-                self.signer.sign_authentication_doc(&mut document).await
+                self.issuer
+                    .signer()
+                    .sign_authentication_doc(&mut document)
+                    .await
             } else {
-                self.signer.sign_doc(&mut document).await
+                self.issuer
+                    .attest(
+                        crate::credentials::issuer::ArtefactKind::Credential,
+                        &mut document,
+                    )
+                    .await
             };
             signed.map_err(|e| VtnError::Internal(format!("sign as the community: {e}")))?;
             Ok(document)
@@ -232,11 +243,15 @@ async fn community(state: &AppState) -> Result<Community, NetError> {
         .clone()
         .filter(|d| !d.is_empty())
         .ok_or_else(|| NetError::Unavailable("this community has no DID yet".into()))?;
-    let signer = state
-        .credential_signer
-        .clone()
-        .ok_or_else(|| NetError::Unavailable("this community has no signing key".into()))?;
-    Ok(Community { did, signer })
+    if state.credential_signer.is_none() {
+        return Err(NetError::Unavailable(
+            "this community has no signing key".into(),
+        ));
+    }
+    let issuer = crate::credentials::Issuer::of(state)
+        .await
+        .map_err(|e| NetError::Unavailable(e.to_string()))?;
+    Ok(Community { did, issuer })
 }
 
 /// Parties' keys, through the community's DID resolver, checked for the proof's purpose.

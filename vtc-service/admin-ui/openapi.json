@@ -4053,7 +4053,8 @@
         "required": [
           "transportFindings",
           "failedJobs",
-          "backingOff"
+          "backingOff",
+          "statusLists"
         ],
         "properties": {
           "backingOff": {
@@ -4077,6 +4078,13 @@
                 "type": "null"
               }
             ]
+          },
+          "statusLists": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublicationStatus"
+            },
+            "description": "Publication of the signed status lists (decision D7): each list is\nsigned when it changes and served as stored. `current` is `true` only\nwhen the publisher's last look found the stored copy's digest equal to\nthe digest of the list and of the issuer now signing it; `false` before\nthe first look, while a change is unsigned (at key assurance level 2,\nthe community's VTA did not answer or refused — verifiers get the last\nsigned copy, so a revocation since then is not yet published), and\nafter a key rotation or raise until the list is signed again. Derived\nat each look, so it goes `true` again once a signature lands (R6.2)."
           },
           "transportFindings": {
             "type": "array",
@@ -4975,6 +4983,54 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          }
+        }
+      },
+      "PublicationStatus": {
+        "type": "object",
+        "description": "One list's publication, as diagnostics report it.",
+        "required": [
+          "purpose",
+          "current",
+          "consecutiveFailures"
+        ],
+        "properties": {
+          "consecutiveFailures": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Attempts failed in a row.",
+            "minimum": 0
+          },
+          "current": {
+            "type": "boolean",
+            "description": "`true` only when the publisher's last look found the stored copy's\ndigest equal to the digest of the list as it stands and the issuer\nthat now signs it; `false` before any look, while the list is unsigned,\nand after a rotation or raise until it is signed again. Goes `true`\nagain once a signature lands (R6.2)."
+          },
+          "failingSince": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Since when signing has been failing."
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last failure, as logged."
+          },
+          "lastSignedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When this process last stored a signed copy."
+          },
+          "purpose": {
+            "type": "string",
+            "description": "`revocation` or `suspension`."
           }
         }
       },

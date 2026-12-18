@@ -592,7 +592,7 @@ mod tests {
         validity: Duration,
     ) -> JsonValue {
         dtg::issue_invitation(
-            signer,
+            &signer.issuer(),
             subject,
             Some(&format!("urn:uuid:{}", uuid::Uuid::new_v4())),
             status,

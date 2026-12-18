@@ -388,6 +388,7 @@ pub(crate) async fn assert_inner(
         .credential_signer
         .as_ref()
         .ok_or_else(|| AppError::Internal("credential signer not configured".into()))?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
     let resolver = state.did_resolver.as_ref().cloned().ok_or_else(|| {
         AppError::Internal("DID resolver not configured — personhood assert requires it".into())
     })?;
@@ -469,7 +470,7 @@ pub(crate) async fn assert_inner(
     let now = SystemTime::now();
     let vmc_id = format!("urn:uuid:{}", Uuid::new_v4());
     let vmc = build_vmc(
-        signer,
+        &issuer,
         VmcParams::new(member_did)
             .with_id(vmc_id.clone())
             .with_status_ref(status_ref)
@@ -481,7 +482,7 @@ pub(crate) async fn assert_inner(
         .await?
         .ok_or_else(|| AppError::Internal("ACL row disappeared mid-assert".into()))?;
     let role_vac = build_role_vac(
-        signer,
+        &issuer,
         RoleVacParams::new(member_did, acl_row.role.clone()).with_id(vac_id.clone()),
     )
     .await?;
@@ -579,10 +580,11 @@ pub(crate) async fn revoke_inner(
         .audit_writer
         .as_ref()
         .ok_or_else(|| AppError::Internal("audit_writer not initialised".into()))?;
-    let signer = state
+    state
         .credential_signer
         .as_ref()
         .ok_or_else(|| AppError::Internal("credential signer not configured".into()))?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
 
     let member = get_member(&state.members_ks, &member_did)
         .await?
@@ -617,7 +619,7 @@ pub(crate) async fn revoke_inner(
 
     let vmc_id = format!("urn:uuid:{}", Uuid::new_v4());
     let vmc = build_vmc(
-        signer,
+        &issuer,
         VmcParams::new(&member_did)
             .with_id(vmc_id.clone())
             .with_status_ref(status_ref)
@@ -629,7 +631,7 @@ pub(crate) async fn revoke_inner(
         .await?
         .ok_or_else(|| AppError::Internal("ACL row disappeared mid-revoke".into()))?;
     let role_vac = build_role_vac(
-        signer,
+        &issuer,
         RoleVacParams::new(&member_did, acl_row.role.clone()).with_id(vac_id.clone()),
     )
     .await?;

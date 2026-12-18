@@ -36,7 +36,7 @@ use vti_common::error::AppError;
 
 use crate::acl::VtcRole;
 
-use super::LocalSigner;
+use super::Issuer;
 
 /// The DTG catalog type a role credential carries in `type` (alongside
 /// `VerifiableCredential` and `DTGCredential`).
@@ -85,16 +85,16 @@ impl RoleVacParams {
     }
 }
 
-/// Build + sign a role VAC. `issuer = signer.issuer_did()`.
+/// Build + sign a role VAC. `issuer = issuer.issuer_did()`.
 pub async fn build_role_vac(
-    signer: &LocalSigner,
+    issuer: &Issuer,
     params: RoleVacParams,
 ) -> Result<VerifiableCredential, AppError> {
     // Role VACs carry no credentialStatus today (`status_ref = None`): a role
     // is withdrawn by re-issuing on role change, and the ACL row is what
     // authorises locally.
     let doc = super::dtg::issue_role(
-        signer,
+        issuer,
         &params.member_did,
         &params.role,
         params.id.as_deref(),
@@ -108,6 +108,7 @@ pub async fn build_role_vac(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::LocalSigner;
     use affinidi_vc::SubjectValue;
     use serde_json::{Map, Value as JsonValue};
 
@@ -139,9 +140,12 @@ mod tests {
             (VtcRole::Custom("editor".into()), "role:custom:editor"),
         ];
         for (role, expected_action) in cases {
-            let vc = build_role_vac(&signer, RoleVacParams::new(MEMBER_DID, role.clone()))
-                .await
-                .unwrap_or_else(|e| panic!("build VAC for {role:?}: {e:?}"));
+            let vc = build_role_vac(
+                &signer.issuer(),
+                RoleVacParams::new(MEMBER_DID, role.clone()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("build VAC for {role:?}: {e:?}"));
 
             assert!(vc.types.iter().any(|t| t == VAC_TYPE));
 
@@ -162,9 +166,12 @@ mod tests {
     #[tokio::test]
     async fn role_vac_tampered_action_invalidates_proof() {
         let signer = signer();
-        let mut vc = build_role_vac(&signer, RoleVacParams::new(MEMBER_DID, VtcRole::Member))
-            .await
-            .unwrap();
+        let mut vc = build_role_vac(
+            &signer.issuer(),
+            RoleVacParams::new(MEMBER_DID, VtcRole::Member),
+        )
+        .await
+        .unwrap();
         let mut as_value = serde_json::to_value(&vc).unwrap();
         // Promote member to admin without re-signing.
         as_value["credentialSubject"]["authority"]["actions"] = serde_json::json!(["role:admin"]);

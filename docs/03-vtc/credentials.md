@@ -46,7 +46,7 @@ specifications name.
 graph TB
     issue[Issue credential]
     slot[Allocate status-list slot<br/>via slot allocator]
-    sign["Sign with LocalSigner<br/>(cached VTA key)"]
+    sign["Sign through the Issuer<br/>(level 1: cached key; level 2: VTA attest)"]
     persist[Persist credential row]
     audit_i[Audit: VmcIssued / VecIssued / ...]
     return[Return signed VC<br/>+ status-list reference]
@@ -166,6 +166,71 @@ Two status lists exist by default:
 Both lists are minted at first boot once `public_url` is configured;
 the list URLs are baked into each credential's `credentialStatus`
 field so verifiers can locate them.
+
+### Who signs, by key assurance level
+
+Every credential the community issues goes through one issuer
+(`credentials::Issuer`), which reads the community's key assurance level
+from its own DID document (`keyAssurance`, VTI-KEY-197):
+
+- **Level 1** — the community's one key, held in its key bundle, signs as it
+  always has; the bytes are unchanged.
+- **Level 2 or 3** — every credential is an attestation artefact
+  (VTI-KEY-080): the community's VTA signs it with an `attestation` key
+  through `vta/dids/attest`, and the community checks the reply against its
+  own published document before using it. The service holds only its
+  operational key and never signs a credential with it, nor falls back to it
+  when the VTA does not answer: an interactive request then fails, and is
+  retried by whoever asked. Invitations (VICs) are operational (VTI-KEY-081)
+  and signed with the operational key for `authentication`. Group, badge and
+  ticket credentials, which the VTA signs as the group, the event or the
+  community, use `vta/dids/attest` instead of `keys/sign-document` when the
+  signing identity's own document declares level 2. Audit checkpoints are
+  signed with the operational key.
+
+The level only goes up. The highest level ever read for a DID is recorded in
+the `community` keyspace, and a document that later declares less — a
+truncated log from the host, a stale local `did.jsonl`, a rollback — is
+logged as a `security_alert` and ignored: a level-2 community never signs
+locally again. For its own DID the community reads both its local log and
+the resolved document and takes the higher level. A read is used for at most
+five minutes; a raise re-reads at once.
+
+One exception keeps a level-1 community issuing while its document cannot
+be read at all (no local log, the resolver down): if its key bundle has no
+key roles and no level of 2 or more was ever recorded for it, it signs with
+its one key, and logs `key_assurance_assumed_level_1`. A key-role bundle, a
+recorded level of 2 or more, and every identity the VTA holds (groups,
+events, badges) still fail closed.
+
+### Signed when it changes, served as stored
+
+A status list is signed when it changes, not when it is fetched. Every
+change to a list wakes a publisher that signs the list as it then stands and
+stores the signed copy beside the list, with a digest of the list it signed
+and of who signed it (the community's DID, its level and its attestation
+keys); `GET /v1/status-lists/{purpose}` serves that stored copy, byte for
+byte, once its encoded list is checked against the digest, and never signs or
+waits itself. A copy older than the list (after a failed signature, a crash
+or a restore), or signed before a key rotation or a raise, is recognised by
+its digest and signed again; an unchanged list is never re-signed, at any
+level.
+
+Admitting a member reserves a slot in the revocation list and lets the
+list's lock go before the credentials are signed, so a revocation never
+waits on the VTA; a slot whose credentials fail is released.
+
+When signing fails — at level 2, the community's VTA unreachable or refusing
+— the last signed copy keeps being served, the failure is logged as a
+`security_alert` (a revocation since then is not yet published), the
+diagnostics' `ext.org.openvtc.statusLists` reports the list as not
+`current` until a signature lands, and the publisher retries with backoff
+from 5 seconds up to 5 minutes. A list that has never been signed answers
+`503`, and so does a list whose bits changed and have stayed unsigned for
+more than 15 minutes: a verifier then reports `STATUS_RETRIEVAL_ERROR`
+(Bitstring Status List v1.0 §3.2), never a revoked credential as valid. The
+list's `ttl` would not help here: it only says when a verifier should fetch
+again, and it would fetch the same stale copy.
 
 **Reserved-index discipline** (VTC spec §6.2): slots 0-3 are
 reserved as decoys (always flipped to 1 at initial mint) so a

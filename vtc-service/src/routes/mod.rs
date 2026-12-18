@@ -1960,7 +1960,10 @@ mod openapi_tests {
         ("GET", "/v1/community/logo"),
         // (The join manifest is now the `join-requests/manifest/1.0` Trust
         // Task verb on `POST /v1/trust-tasks`, not a bespoke public GET.)
-        // Verifier-facing status list — public by the W3C BitstringStatusList model.
+        // Verifier-facing status list — public by the W3C BitstringStatusList
+        // model. Served from the stored signed copy: a request never signs and
+        // never waits for a signature (`status_list::publish::serve`), so it
+        // costs a keyspace read; verifiers poll it, often from one address.
         ("GET", "/v1/status-lists/{purpose}"),
     ];
 

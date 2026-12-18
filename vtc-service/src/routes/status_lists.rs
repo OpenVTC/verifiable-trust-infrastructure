@@ -8,13 +8,23 @@
 //!
 //! Responses:
 //!
-//! - `200` with the freshly-signed `BitstringStatusListCredential`
-//!   VC as JSON.
+//! - `200` with the signed `BitstringStatusListCredential` VC as JSON:
+//!   the copy signed when the list last changed (`status_list::publish`),
+//!   byte for byte.
 //! - `404` for `purpose` values other than `revocation` /
 //!   `suspension`, or when the daemon has not provisioned that
 //!   purpose yet (pre-`public_url` deployment).
-//! - `503` when the credential signer or state row aren't ready
-//!   (the daemon booted without a `VtcKeyBundle`).
+//! - `503` when the list has never been signed (at key assurance level 2,
+//!   the community's VTA has not answered since the list was created), when
+//!   the stored copy does not match the digest stored with it, or when the
+//!   list changed and has stayed unsigned longer than
+//!   `status_list::publish::UNPUBLISHED_BOUND` (a verifier then reports
+//!   `STATUS_RETRIEVAL_ERROR`, never a revoked credential as valid).
+//!
+//! A request never signs and never waits for a signature: it reads the stored
+//! copy and checks it (one keyspace read and a decode), which is why the route
+//! stays off the unauthenticated governor, like the logo — verifiers poll it,
+//! often many from one address, and a 1-per-5-s refill would fail them.
 //!
 //! `Cache-Control: no-store` is set on every response — flips
 //! land in real time and a stale cached copy would mask a
@@ -24,7 +34,6 @@ use affinidi_status_list::StatusPurpose;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use serde_json::Value as JsonValue;
 use vti_common::error::AppError;
 
 use crate::server::AppState;
@@ -63,26 +72,34 @@ pub async fn show(
         ))
     })?;
 
-    let signer = state.credential_signer.as_ref().ok_or_else(|| {
-        // Same shape `install::ops` returns when the secret
-        // store is unset — operators get a clear "run setup first"
-        // signal rather than an opaque 500.
-        AppError::Internal(format!(
+    // Same shape `install::ops` returns when the secret store is unset —
+    // operators get a clear "run setup first" signal rather than an opaque 500.
+    if state.credential_signer.is_none() {
+        return Err(AppError::Internal(format!(
             "credential signer not initialised — status list for {purpose} unavailable"
-        ))
-    })?;
+        )));
+    }
 
-    let row = status_list::get_state(&state.status_lists_ks, purpose.clone()).await?;
-    let row = row.ok_or_else(|| {
-        AppError::NotFound(format!(
+    if status_list::get_state(&state.status_lists_ks, purpose.clone())
+        .await?
+        .is_none()
+    {
+        return Err(AppError::NotFound(format!(
             "status list for {purpose} not provisioned — \
              set `public_url` and restart the daemon to initialise"
-        ))
-    })?;
+        )));
+    }
 
-    let vc = status_list::build_status_list_credential(signer, &row).await?;
-    let body = serde_json::to_value(&vc)
-        .map_err(|e| AppError::Internal(format!("status-list VC serialize: {e}")))?;
+    // The stored signed copy, served at once (decision D7): never a signature
+    // or a wait per request — the publisher signs a list when it changes. While
+    // signing fails the last signed copy is served and the failure alerted, up
+    // to a bound (`status_list::publish`).
+    let body = status_list::publish::serve(&state, purpose.clone())
+        .await?
+        .ok_or_else(|| AppError::ServiceError {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: format!("the status list for {purpose} has not been signed yet"),
+        })?;
 
     // `Cache-Control: no-store` — spec §6.2 calls flips
     // "immediate locally". A CDN cache between us and a verifier
@@ -96,7 +113,7 @@ pub async fn show(
                 HeaderValue::from_static("application/json"),
             ),
         ],
-        axum::Json::<JsonValue>(body),
+        body,
     )
         .into_response())
 }

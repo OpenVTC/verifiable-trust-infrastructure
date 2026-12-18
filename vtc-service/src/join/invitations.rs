@@ -57,10 +57,11 @@ pub(crate) async fn issue(
         .validity_days
         .map(|d| u32::try_from(d.get()).unwrap_or(u32::MAX));
     let role = body.role.map(String::from);
-    let signer = state
+    state
         .credential_signer
         .as_ref()
         .ok_or_else(|| AppError::Internal("credential signer not configured".into()))?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
 
     // Auth: `vtc.invitations.manage`, read from the inviter's live entry
     // (vtc-admin-roles.md §4).
@@ -163,7 +164,7 @@ pub(crate) async fn issue(
     }
 
     let vic = issue_invitation(
-        signer,
+        &issuer,
         &state.status_lists_ks,
         &state.schemas_ks,
         &subject_did,
