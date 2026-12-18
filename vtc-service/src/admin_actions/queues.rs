@@ -8,7 +8,7 @@
 //! | `member.join.review` | a join request is referred for review (`admission: review`) | `vtc/join-requests/decide` `approved` | `… rejected` |
 //! | `vetting.withdrawal.review` | a withdrawn vetting statement leaves a current membership resting on it (`needsReview`) | keep the member | `vtc/members/admin-remove` |
 //! | `events.report.review` | a member reports a community event (`vtc/events/report`, VTI-EVT-081), one item per event while open | cancel the event | dismiss the reports |
-//! | `rooms.didRetirement.review` | a removed community room's DID is still held by the community's VTA, which refused to delete it or could not be asked for more than a day (#3179), one item per room DID | ask the VTA again (`vta/webvh/dids/delete/1.0`); stays open on a refusal | dismiss (never raised again for that DID) |
+//! | `rooms.didRetirement.review` | a removed community room is not yet retired by the community's VTA, which refused `rooms/owner/retire/0.1` or could not be asked for more than a day (#3179), one item per room DID | ask the VTA again (`rooms/owner/retire/0.1`); stays open on a refusal | dismiss (never raised again for that DID) |
 //!
 //! No wire task changes. Each item's `typeUri` names a **record type** — never
 //! sent, never dispatched, like a grants review's — and its payload is that
@@ -642,12 +642,15 @@ async fn execute(
                 }
                 // Nothing pending: retired already.
                 Ok(None) => Ok(json!({ "roomId": id, "retired": true })),
-                Ok(Some(Retirement::Refused { code, message })) => Err(format!(
-                    "the community's VTA still refuses to delete {id}: {code} {message}. {}",
-                    lifecycle::retirement_fix(&id)
-                )),
+                Ok(Some(Retirement::Refused { code, message })) => {
+                    let command = lifecycle::retirement_command_for(state, &id).await;
+                    Err(format!(
+                        "the community's VTA still refuses to retire {id}: {code} {message}. {}",
+                        lifecycle::retirement_fix(Some(&code), &command)
+                    ))
+                }
                 Ok(Some(Retirement::Unavailable(m))) => Err(format!(
-                    "the community's VTA could not be asked to delete {id}: {m}. Try again once \
+                    "the community's VTA could not be asked to retire {id}: {m}. Try again once \
                      it is reachable; the community also keeps asking by itself"
                 )),
                 Err(e) => Err(e.to_string()),
@@ -696,15 +699,18 @@ pub(crate) async fn raise_event_report(
 fn room_did_spec(
     room: &crate::rooms::community::OwnedRoom,
     pending: &crate::rooms::community_lifecycle::PendingRetirement,
+    host: &str,
 ) -> QueueSpec {
     use crate::rooms::community_lifecycle as lifecycle;
     let act = Act::RoomDidRetirementReview;
+    let command = lifecycle::retirement_command(&pending.did, &room.signing_key_id, host);
+    let code = pending.refusal.as_ref().map(|r| r.code.as_str());
     let mut payload = json!({
         "roomId": pending.did,
         "label": room.label,
         "since": pending.since,
-        "command": lifecycle::retirement_command(&pending.did),
-        "instructions": lifecycle::retirement_fix(&pending.did),
+        "instructions": lifecycle::retirement_fix(code, &command),
+        "command": command,
     });
     match &pending.refusal {
         Some(r) => {
@@ -730,23 +736,25 @@ fn room_did_spec(
         subject: pending.did.clone(),
         stake: act.default_stake(),
         payload,
-        summary: format!("Retire the DID of the removed room {}", room.label),
+        summary: format!("Retire the removed room {}", room.label),
     }
 }
 
-/// Raise the review of a removed room's DID the community's VTA has not deleted, unless one
-/// is open for it already or one was dismissed: one item per room DID (#3179).
+/// Raise the review of a removed room the community's VTA has not retired
+/// (`rooms/owner/retire/0.1`), unless one is open for it already or one was dismissed: one
+/// item per room DID (#3179).
 pub(crate) async fn raise_room_did_retirement(
     state: &AppState,
     room: &crate::rooms::community::OwnedRoom,
     pending: &crate::rooms::community_lifecycle::PendingRetirement,
 ) -> Result<Option<String>, AppError> {
-    let mut spec = room_did_spec(room, pending);
-    spec.requester = community_did(state).await;
+    let community = community_did(state).await;
+    let mut spec = room_did_spec(room, pending, &community);
+    spec.requester = community;
     raise(state, spec).await
 }
 
-/// The community's own retry deleted the room's DID: close its review, if one is open.
+/// The community's own retry retired the room: close its review, if one is open.
 pub(crate) async fn room_did_retired(state: &AppState, did: &str) {
     settle_key(state, &room_did_key(did)).await;
 }

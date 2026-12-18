@@ -926,9 +926,42 @@ impl CommunityRooms {
         self.ks.remove(did_log_key(id)).await
     }
 
+    /// Append `entry` — one `did.jsonl` line whose `versionId` is `version_id` — to the log
+    /// served under `id`, unless it is already the log's last line: a repeat of
+    /// `rooms/owner/retire` after a lost answer carries the same entry, which is appended
+    /// once. `Ok(false)` when no log is kept under `id` (nothing to append to).
+    pub async fn append_did_log(
+        &self,
+        id: &str,
+        entry: &str,
+        version_id: &str,
+    ) -> Result<bool, AppError> {
+        let Some(mut stored) = self.ks.get::<DidLog>(did_log_key(id)).await? else {
+            return Ok(false);
+        };
+        if last_version_id(&stored.log).as_deref() == Some(version_id) {
+            return Ok(true);
+        }
+        if !stored.log.is_empty() && !stored.log.ends_with('\n') {
+            stored.log.push('\n');
+        }
+        stored.log.push_str(entry);
+        stored.log.push('\n');
+        self.ks.insert(did_log_key(id), &stored).await?;
+        Ok(true)
+    }
+
     async fn did_log(&self, id: &str) -> Result<Option<String>, AppError> {
         Ok(self.ks.get::<DidLog>(did_log_key(id)).await?.map(|l| l.log))
     }
+}
+
+/// The `versionId` of a `did.jsonl` log's last entry, if it has one.
+fn last_version_id(log: &str) -> Option<String> {
+    let line = log.lines().rev().find(|l| !l.trim().is_empty())?;
+    serde_json::from_str::<Value>(line).ok()?["versionId"]
+        .as_str()
+        .map(str::to_string)
 }
 
 /// Whether `id` is a path segment this service could have issued: lower-case hex.
@@ -983,6 +1016,18 @@ mod tests {
         assert!(!is_room_did_log_path("/room-dids/x/y/did.jsonl"));
         assert!(!is_room_did_log_path("/room-dids//did.jsonl"));
         assert!(!is_room_did_log_path("/room-dids/0a1b/other"));
+    }
+
+    #[test]
+    fn the_last_entry_of_a_log_names_its_version() {
+        let log = "{\"versionId\":\"1-Qa\"}\n{\"versionId\":\"2-Qb\"}\n\n";
+        assert_eq!(last_version_id(log).as_deref(), Some("2-Qb"));
+        assert_eq!(
+            last_version_id("{\"versionId\":\"1-Qa\"}").as_deref(),
+            Some("1-Qa")
+        );
+        assert_eq!(last_version_id(""), None);
+        assert_eq!(last_version_id("not json"), None);
     }
 
     #[test]

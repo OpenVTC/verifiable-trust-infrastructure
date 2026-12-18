@@ -41,18 +41,26 @@
 //! [`spawn`] is the one retry owner for what these transitions leave to do in the
 //! background: finishing a pending change, starting a purge whose grace period ended,
 //! purging, restoring suspended members once a room leaves `noAccess`, and retiring a
-//! removed room's DID at the VTA.
+//! removed room at the VTA.
 //!
-//! # The room's DID (#3179)
+//! # The room's retirement (#3179)
 //!
-//! A purge asks the community's VTA to delete the room's DID (`vta/webvh/dids/delete/1.0`)
-//! **before** it stops serving the DID's log, so the VTA can still resolve what it is asked
-//! to delete. It never holds the purge: a refusal (definitive — the VTA deletes only for an
-//! administrator of the room's context today) or no answer is recorded on the room as a
+//! Ending a room is a room operation. A purge first has the community's VTA retire the room
+//! as its owner (`rooms/owner/retire/0.1`, VTI-VTA-021) — the final revocation list
+//! delivered to this community as the room's host, the room's DID deactivated, its keys
+//! destroyed — **while** this community still serves the DID's log and holds the room's
+//! host rows. The log is never deleted: a serverless identity's deactivating entry is
+//! appended to it, and it goes on being served as the room's tombstone (VTI-KEY-064: a DID
+//! is retired by deactivating it, never by ceasing to publish it). A hosted identity's
+//! deactivation the VTA publishes, retrying by itself.
+//!
+//! The retirement never holds the purge: a refusal or no answer is recorded on the room as a
 //! [`PendingRetirement`], and this worker asks again — capped backoff with jitter from five
-//! minutes to a day while the VTA cannot be reached, once a day after a refusal. The VTA's
-//! `notFound` is success: there is nothing left to delete. A refusal, or a day without an
-//! answer, raises one action-list item per room DID (`rooms.didRetirement.review`,
+//! minutes to a day while the VTA cannot be reached, once a day after a refusal. A repeat
+//! after a lost answer is answered from the VTA's record, and the same entry is appended
+//! once. A VTA that does not serve `rooms/owner/retire` is a refusal like any other: there
+//! is no fallback to deleting the DID. A refusal, or a day without an answer, raises one
+//! action-list item per room (`rooms.didRetirement.review`,
 //! [`crate::admin_actions::queues`]) telling a holder of `vtc.rooms.manage` what to have
 //! done; it closes itself when a retry succeeds.
 
@@ -66,6 +74,7 @@ use vti_common::error::AppError;
 
 use super::community::{CommunityRooms, HolderError, MemberRecord, OwnedRoom};
 use crate::server::AppState;
+use vti_specs::rooms::owner::retire::v0_1 as owner_retire;
 
 /// The audit actor of a step the community takes by itself: a purge whose grace period
 /// ended, a pending change finished, a member restored.
@@ -247,14 +256,51 @@ pub struct OwnerStatus {
     /// Failures restoring suspended members, while they fail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<Progress>,
-    /// What became of the room's DID at the VTA, as last asked: a step that does not hold
-    /// the purge (`remove/0.1`). `retired: …` once done, `not retired: …` while
+    /// What became of the room at the VTA (`rooms/owner/retire/0.1`), as last asked: a step
+    /// that does not hold the purge. `retired: …` once done, `not retired: …` while
     /// [`Self::did_retirement_pending`] retries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub did_retirement: Option<String>,
-    /// The room's DID while the VTA has not deleted it (#3179): retried by the worker.
+    /// The room while the VTA has not retired it (#3179): retried by the worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub did_retirement_pending: Option<PendingRetirement>,
+    /// The room's retirement as the VTA answered `rooms/owner/retire/0.1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_retired: Option<RoomRetired>,
+}
+
+/// What the community's VTA answered when it retired the room (`rooms/owner/retire/0.1`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RoomRetired {
+    /// The VTA's `retiredAt`.
+    pub retired_at: String,
+    /// The head of the room's final revocation list.
+    pub head: Value,
+    /// The `versionId` of the entry deactivating a serverless identity, which this community
+    /// appended to the log it serves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deactivation_version_id: Option<String>,
+    pub serverless: bool,
+    /// For a hosted identity: whether its hosting service had accepted the deactivation when
+    /// the VTA answered (it keeps publishing by itself until it does).
+    pub published: bool,
+}
+
+impl RoomRetired {
+    /// As the console is shown it, under `ext["org.openvtc"].lifecycle.roomRetired`.
+    pub fn wire(&self) -> Value {
+        let mut v = json!({
+            "retiredAt": self.retired_at,
+            "head": self.head,
+            "serverless": self.serverless,
+            "published": self.published,
+        });
+        if let Some(id) = &self.deactivation_version_id {
+            v["deactivationVersionId"] = json!(id);
+        }
+        v
+    }
 }
 
 impl OwnerStatus {
@@ -333,6 +379,9 @@ impl OwnerStatus {
         }
         if let Some(p) = &self.did_retirement_pending {
             v.insert("didRetirementPending".into(), p.wire());
+        }
+        if let Some(r) = &self.room_retired {
+            v.insert("roomRetired".into(), r.wire());
         }
         (!v.is_empty()).then_some(Value::Object(v))
     }
@@ -841,7 +890,7 @@ pub async fn run_once(state: &AppState, now: SystemTime) -> Result<Report, AppEr
     let cr = &*state.community_rooms;
     for room in cr.rooms().await? {
         let id = room.room_id.clone();
-        // The room's DID at the VTA (#3179), whatever else the room is doing.
+        // The room's retirement at the VTA (#3179), whatever else the room is doing.
         let backfill = needs_backfill(&room);
         if backfill
             || room
@@ -851,10 +900,10 @@ pub async fn run_once(state: &AppState, now: SystemTime) -> Result<Report, AppEr
                 .is_some_and(|p| p.progress.due(now))
         {
             if backfill && let Err(e) = backfill_retirement(state, &id, now).await {
-                tracing::warn!(room = %id, error = %e, "could not record a removed room's DID for retirement");
+                tracing::warn!(room = %id, error = %e, "could not record a removed room for retirement");
             }
             if let Err(e) = retry_retirement(state, &id, now).await {
-                tracing::warn!(room = %id, error = %e, "could not retry a removed room's DID retirement");
+                tracing::warn!(room = %id, error = %e, "could not retry a removed room's retirement");
             }
         }
         // A change begun and not finished.
@@ -945,19 +994,31 @@ pub async fn purge_pass(
         return Ok(room.status.state == RoomState::Removed);
     }
 
-    // The room's identity, first, while its log is still served here (#3179). Asked once
-    // per purge; not a step that holds the purge (`remove/0.1`): the VTA may refuse a context
-    // it does not let this community administer, and a DID left at the VTA admits nobody to
-    // a room that no longer exists anywhere. What did not succeed, the worker asks again.
+    // The room's retirement, first (`rooms/owner/retire/0.1`, VTI-VTA-021): while its log
+    // is still served here and its host rows are still held, so the VTA resolves the room's
+    // DID and this community accepts the final list as its host (#3179). Asked once per
+    // purge; not a step that holds the purge: a room left unretired admits nobody to a room
+    // that no longer exists anywhere, and the worker asks again.
+    //
+    // `vtc/rooms/community/remove/0.1` items 7 and 8 still say to stop serving the log and
+    // to delete the DID; VTI-KEY-064 (deactivate, never retire by ceasing to publish) and
+    // trust-tasks-tf #1639 (`remove/0.2`) supersede them: the log is kept and served,
+    // deactivated, and the DID is never deleted.
     if room.status.did_retirement.is_none() {
-        let outcome = retire_did(state, &room.room_id).await;
-        let _guard = cr.lock().await;
-        let Some(mut current) = cr.room(room_id).await? else {
-            return Ok(false);
+        let (outcome, retired) = retire_room(state, &room).await;
+        let current = {
+            let _guard = cr.lock().await;
+            let Some(mut current) = cr.room(room_id).await? else {
+                return Ok(false);
+            };
+            record_retirement(&mut current, &outcome, retired.as_ref(), now);
+            put_room(state, &current).await?;
+            current
         };
-        record_retirement(&mut current, &outcome, now);
-        put_room(state, &current).await?;
-        log_retirement(&current, &outcome);
+        log_retirement(&current, &outcome, &host(state).await);
+        if matches!(outcome, Retirement::Retired(_)) {
+            audit_retired(state, &current).await;
+        }
     }
 
     match purge_content(state, &room).await {
@@ -1015,8 +1076,9 @@ pub async fn purge_pass(
 }
 
 /// Delete everything the room's host holds for it: its files in every storage config, its
-/// records, epochs, commits and revocation list, its storage assignment, the group room
-/// bindings naming it, the log of a serverless identity — and last the host record.
+/// records, epochs, commits and revocation list, its storage assignment and the group room
+/// bindings naming it — and last the host record. Never the log of a serverless identity,
+/// which goes on being served (VTI-KEY-064).
 async fn purge_content(state: &AppState, room: &OwnedRoom) -> Result<(), String> {
     let id = room.room_id.as_str();
     let files = state
@@ -1048,13 +1110,8 @@ async fn purge_content(state: &AppState, room: &OwnedRoom) -> Result<(), String>
         .drop_assignment(id)
         .await
         .map_err(|e| format!("the room's storage assignment: {e}"))?;
-    if let Some(path) = &room.did_path {
-        state
-            .community_rooms
-            .remove_did_log(path)
-            .await
-            .map_err(|e| format!("the room's served DID log: {e}"))?;
-    }
+    // The served DID log of a serverless identity stays: it is the room's tombstone, served
+    // deactivated once the VTA retires the room, and live until then (VTI-KEY-064).
     vti_rooms::storage::purge_room_rows(
         &state.rooms_ks,
         &state.room_records_ks,
@@ -1068,66 +1125,178 @@ async fn purge_content(state: &AppState, room: &OwnedRoom) -> Result<(), String>
     Ok(())
 }
 
-/// Have the VTA delete the room's DID (`webvh/dids/delete/1.0`), and say how it went.
-async fn retire_did(state: &AppState, did: &str) -> Retirement {
-    use vti_specs::vta::webvh::dids::delete::v1_0 as did_delete;
+/// Why the community retires a removed room, for the VTA's own record of it. Never put into
+/// the list or the log (the specification's `reason`), and never audited here.
+const RETIRE_REASON: &str = "the community removed the room";
+
+/// How long the VTA may take to retire a room: the final list delivered to this community as
+/// the room's host, a signed entry and, for a hosted identity, a publish.
+const RETIRE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Have the community's VTA retire the room (`rooms/owner/retire/0.1`, VTI-VTA-021): its
+/// final revocation list delivered to this community as its host, its `did:webvh`
+/// deactivated, its keys destroyed. The community asks as the room's owner, through the
+/// authority its own chain gives it — never as an administrator of the DID's context.
+///
+/// A serverless identity's deactivating entry is appended to the log this community serves,
+/// which it goes on serving (VTI-KEY-064: a party that served the document goes on serving
+/// the deactivated one); a hosted one's the VTA publishes, retrying by itself. A repeat after
+/// a lost answer is answered from the VTA's record with the same entry, appended once.
+///
+/// There is no fallback to deleting the DID (`vta/webvh/dids/delete`): a VTA that does not
+/// serve `rooms/owner/retire` is a refusal the administrator is told to fix by upgrading it.
+async fn retire_room(state: &AppState, room: &OwnedRoom) -> (Retirement, Option<RoomRetired>) {
+    let unavailable = |m: String| (Retirement::Unavailable(m), None);
     let Some(holder) = state.community_rooms.key_holder() else {
-        return Retirement::Unavailable("this community has no link to its VTA".into());
+        return unavailable("this community has no link to its VTA".into());
     };
-    let payload = json!({ "did": did });
-    let payload = match serde_json::from_value::<did_delete::Payload>(payload)
+    let host = host(state).await;
+    if host.is_empty() {
+        return unavailable("this community has no DID to name as the room's host".into());
+    }
+    let payload = json!({
+        "roomId": room.room_id,
+        "signingKeyId": room.signing_key_id,
+        "hosts": [host],
+        "reason": RETIRE_REASON,
+    });
+    let payload = match serde_json::from_value::<owner_retire::Payload>(payload)
         .and_then(serde_json::to_value)
     {
         Ok(p) => p,
-        Err(e) => return Retirement::Unavailable(format!("the request could not be formed: {e}")),
+        Err(e) => return unavailable(format!("the request could not be formed: {e}")),
     };
-    match holder
+    let answer = match holder
         .ask_answered(
-            <did_delete::Payload as Payload>::TYPE_URI,
+            <owner_retire::Payload as Payload>::TYPE_URI,
             payload,
-            super::community::SIGN_TIMEOUT,
+            RETIRE_TIMEOUT,
         )
         .await
     {
-        Ok(Ok(_)) => {
-            Retirement::Retired("retired: the VTA deleted the room's DID and its keys".into())
+        Ok(Ok(answer)) => answer,
+        Ok(Err(error)) => {
+            return (
+                Retirement::Refused {
+                    code: error["code"].as_str().unwrap_or("unknown").to_string(),
+                    message: error["message"].as_str().unwrap_or("").to_string(),
+                },
+                None,
+            );
         }
-        // Nothing left to delete: someone deleted it already (`pnm did-mgmt dids delete`).
-        Ok(Err(error)) if is_did_not_held(&error) => {
-            Retirement::Retired("retired: the VTA no longer holds the room's DID".into())
+        Err(HolderError::Unavailable(m)) => return unavailable(m),
+        Err(HolderError::Refused { code, message }) => {
+            return (Retirement::Refused { code, message }, None);
         }
-        Ok(Err(error)) => Retirement::Refused {
-            code: error["code"].as_str().unwrap_or("unknown").to_string(),
-            message: error["message"].as_str().unwrap_or("").to_string(),
-        },
-        Err(HolderError::Unavailable(m)) => Retirement::Unavailable(m),
-        Err(HolderError::Refused { code, message }) => Retirement::Refused { code, message },
+    };
+    let response: owner_retire::Response = match serde_json::from_value(answer) {
+        Ok(r) => r,
+        Err(e) => {
+            return unavailable(format!(
+                "the community's VTA answered rooms/owner/retire in a shape its specification \
+                 does not define: {e}"
+            ));
+        }
+    };
+    if *response.room_id != room.room_id {
+        return unavailable(format!(
+            "the community's VTA answered rooms/owner/retire for {}, not this room",
+            *response.room_id
+        ));
     }
+    let retired_at = serde_json::to_value(&response.retired_at)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let head = serde_json::to_value(&response.head).unwrap_or(Value::Null);
+    let d = &response.deactivation;
+    let mut retired = RoomRetired {
+        retired_at,
+        head,
+        deactivation_version_id: None,
+        serverless: d.serverless,
+        published: d.published,
+    };
+    let note = if d.serverless {
+        let Some(entry) = d.log_entry.as_deref() else {
+            return unavailable(
+                "the community's VTA deactivated the room's serverless DID but answered no \
+                 entry for its log"
+                    .into(),
+            );
+        };
+        let Some(version) = deactivating_version(entry) else {
+            return unavailable(
+                "the community's VTA answered a deactivating entry that is not one did.jsonl \
+                 line deactivating the DID with a versionId"
+                    .into(),
+            );
+        };
+        retired.deactivation_version_id = Some(version.clone());
+        let kept = match &room.did_path {
+            Some(path) => {
+                let cr = &*state.community_rooms;
+                let _guard = cr.lock().await;
+                match cr.append_did_log(path, entry, &version).await {
+                    Ok(kept) => kept,
+                    // Asked again: the VTA answers the same entry from its record.
+                    Err(e) => {
+                        return unavailable(format!(
+                            "the room was retired, but its deactivated log could not be kept \
+                             here yet: {e}"
+                        ));
+                    }
+                }
+            }
+            None => false,
+        };
+        if kept {
+            format!(
+                "retired: the VTA deactivated the room's DID ({version}) and destroyed its keys; \
+                 this community serves its deactivated log"
+            )
+        } else {
+            tracing::warn!(room = %room.room_id, %version,
+                "a removed community room was retired, but this community no longer keeps its \
+                 log, so its deactivated log is not served");
+            format!(
+                "retired: the VTA deactivated the room's DID ({version}) and destroyed its keys; \
+                 this community no longer kept the room's log, so the deactivated log is not \
+                 served here"
+            )
+        }
+    } else if d.published {
+        "retired: the VTA deactivated the room's DID at its hosting service and destroyed its \
+         keys"
+            .to_string()
+    } else {
+        "retired: the VTA deactivated the room's DID and destroyed its keys; it keeps \
+         publishing the deactivation to the DID's hosting service by itself"
+            .to_string()
+    };
+    (Retirement::Retired(note), Some(retired))
 }
 
-/// Whether a VTA's refusal of `webvh/dids/delete/1.0` says it holds no such DID: the
-/// declared `notFound`, or — from a VTA before it answered that — `taskFailed` with
-/// `details.reason` `not_found` (`trust_task_reject_reasons::NOT_FOUND`). Either is "nothing left to delete".
-///
-/// The specification's `notFound` also covers a DID held in a context the caller cannot
-/// reach. The community's entry reaches the room's context — it minted the DID there — so
-/// for it the answer means the DID is gone; an entry moved out of that context would read it
-/// as retired while the VTA still holds the DID, which the VTA's own collection then bounds.
-pub fn is_did_not_held(error: &serde_json::Value) -> bool {
-    match error["code"].as_str() {
-        Some(DID_DELETE_NOT_FOUND) => true,
-        Some("taskFailed") => {
-            error["details"]["reason"].as_str()
-                == Some(vta_sdk::protocols::trust_task_reject_reasons::NOT_FOUND)
-        }
-        _ => false,
+/// The `versionId` of `entry`, if it is one `did.jsonl` line that deactivates the DID: the
+/// only thing this community appends to a log it serves.
+fn deactivating_version(entry: &str) -> Option<String> {
+    if entry.contains('\n') || entry.contains('\r') {
+        return None;
     }
+    let v: Value = serde_json::from_str(entry).ok()?;
+    if v["parameters"]["deactivated"] != Value::Bool(true) {
+        return None;
+    }
+    v["versionId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
-// ─── the room's DID at the VTA (#3179) ───────────────────────────────────
+// ─── the room's retirement at the VTA (#3179) ───────────────────────────
 
-/// The VTA's answer that it holds no such DID: nothing left to retire.
-pub const DID_DELETE_NOT_FOUND: &str = "vta/webvh/dids/delete:notFound";
+/// Codes the community's VTA answers when it does not serve `rooms/owner/retire/0.1`.
+const UNSUPPORTED: [&str; 2] = ["unsupportedType", "unsupportedVersion"];
 /// The first retry after the VTA could not be asked; doubling from here.
 const RETIRE_BASE_SECS: u64 = 5 * 60;
 /// The longest wait between retries — and the wait after a refusal.
@@ -1135,10 +1304,11 @@ const RETIRE_CAP_SECS: u64 = 24 * 60 * 60;
 /// How long the VTA may stay unreachable before an administrator is asked.
 pub const RETIRE_ESCALATE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// How asking the VTA to delete a room's DID went.
+/// How asking the VTA to retire a room (`rooms/owner/retire/0.1`) went.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Retirement {
-    /// Deleted, or already gone (`notFound`): the note recorded on the room.
+    /// Retired — at the first asking, or answered from the VTA's record: the note recorded
+    /// on the room.
     Retired(String),
     /// The VTA answered no: definitive until something changes at the VTA.
     Refused { code: String, message: String },
@@ -1168,7 +1338,7 @@ pub struct RetirementRefusal {
     pub message: String,
 }
 
-/// A removed room's DID the VTA has not deleted yet, and when to ask again.
+/// A removed room the VTA has not retired yet, and when to ask again.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingRetirement {
@@ -1204,19 +1374,58 @@ impl PendingRetirement {
     }
 }
 
-/// The command a VTA administrator runs to delete `did` by hand.
-pub fn retirement_command(did: &str) -> String {
-    format!("pnm did-mgmt dids delete {did} --yes")
+/// The command that retires the room by hand at the community's VTA, run by a holder of
+/// the community's persona there (`host`, this community's DID, which owns the room).
+pub fn retirement_command(room_id: &str, signing_key_id: &str, host: &str) -> String {
+    format!("pnm rooms retire {room_id} --signing-key {signing_key_id} --host {host} --yes")
 }
 
-/// What to do about a room DID the VTA will not delete for this community.
-pub fn retirement_fix(did: &str) -> String {
+/// [`retirement_command`] for the room stored as `room_id`.
+pub async fn retirement_command_for(state: &AppState, room_id: &str) -> String {
+    let key = match state.community_rooms.room(room_id).await {
+        Ok(Some(room)) => room.signing_key_id,
+        _ => "<the room's signing key>".into(),
+    };
+    let host = host(state).await;
+    let host = if host.is_empty() {
+        "<this community's DID>".to_string()
+    } else {
+        host
+    };
+    retirement_command(room_id, &key, &host)
+}
+
+/// What to do about a room the community's VTA has not retired, by the VTA's refusal `code`
+/// (`None`: no answer). Never a DID delete: the room is retired, not deleted (VTI-VTA-021,
+/// VTI-KEY-064).
+pub fn retirement_fix(code: Option<&str>, command: &str) -> String {
+    let why = match code {
+        Some(c) if c == owner_retire::error_codes::NO_AUTHORITY.code => {
+            "The community's VTA holds no `admin` authority over the room for this community: \
+             the community's own authority credential for the room has lapsed. It is renewed \
+             only while the room is live, so it must be renewed — at the VTA, before it lapses \
+             — for the community to retire the room itself."
+        }
+        Some(c) if c == owner_retire::error_codes::NO_SIGNING_KEY.code => {
+            "The community's VTA holds no key by the room's signing-key name that this \
+             community may name, or the key is not one of the room's own signing keys."
+        }
+        Some(c) if c == owner_retire::error_codes::NOT_DEACTIVATABLE.code => {
+            "The community's VTA cannot deactivate the room's DID: it does not hold a key that \
+             may update it, its method defines no deactivation, or its log uses pre-rotation, \
+             whose deactivation takes two entries."
+        }
+        Some(c) if UNSUPPORTED.contains(&c) => {
+            "The community's VTA does not serve `rooms/owner/retire/0.1`: upgrade it. The \
+             community does not fall back to deleting the room's DID; the room's log stays \
+             served until the room is retired."
+        }
+        Some(_) => "The community's VTA refused to retire the room.",
+        None => "The community's VTA could not be asked to retire the room.",
+    };
     format!(
-        "To finish, a VTA administrator of the context holding the room's DID runs `{}` at \
-         the community's VTA, or gives this community's entry there what deleting it needs \
-         (today the VTA deletes a DID only for an administrator of its context); then approve \
-         this item to have the community ask again.",
-        retirement_command(did)
+        "{why} To finish by hand, a holder of this community's persona at its VTA runs \
+         `{command}`; then approve this item to have the community ask again."
     )
 }
 
@@ -1230,9 +1439,18 @@ fn retirement_delay(attempts: u32) -> Duration {
     Duration::from_secs(half + rand::rng().random_range(0..=ceiling - half))
 }
 
-/// Record `outcome` on `room`: the note, and the pending retirement and its next attempt.
-fn record_retirement(room: &mut OwnedRoom, outcome: &Retirement, now: SystemTime) {
+/// Record `outcome` on `room`: the note, the retirement the VTA answered, and the pending
+/// retirement and its next attempt.
+fn record_retirement(
+    room: &mut OwnedRoom,
+    outcome: &Retirement,
+    retired: Option<&RoomRetired>,
+    now: SystemTime,
+) {
     room.status.did_retirement = Some(outcome.note());
+    if let Some(r) = retired {
+        room.status.room_retired = Some(r.clone());
+    }
     let did = room.room_id.clone();
     match outcome {
         Retirement::Retired(_) => room.status.did_retirement_pending = None,
@@ -1260,27 +1478,29 @@ fn record_retirement(room: &mut OwnedRoom, outcome: &Retirement, now: SystemTime
     }
 }
 
-fn log_retirement(room: &OwnedRoom, outcome: &Retirement) {
-    let did = room
-        .status
-        .did_retirement_pending
-        .as_ref()
-        .map_or(room.room_id.as_str(), |p| p.did.as_str());
+fn log_retirement(room: &OwnedRoom, outcome: &Retirement, host: &str) {
+    let did = room.room_id.as_str();
+    let fix = retirement_command(did, &room.signing_key_id, host);
     match outcome {
         Retirement::Retired(note) => {
-            tracing::info!(room = %room.room_id, %did, %note, "a removed community room's DID was retired at the VTA");
+            tracing::info!(room = %room.room_id, %note, "a removed community room was retired at the VTA");
+        }
+        Retirement::Refused { code, message } if UNSUPPORTED.contains(&code.as_str()) => {
+            tracing::warn!(
+                room = %room.room_id, %code, %message,
+                "the community's VTA does not serve rooms/owner/retire/0.1, so it cannot retire \
+                 a removed room; upgrade the VTA. The community does not delete the DID instead, \
+                 keeps serving the room's log and asks again daily"
+            )
         }
         Retirement::Refused { code, message } => tracing::warn!(
-            room = %room.room_id, %did, %code, %message,
-            fix = %retirement_command(did),
-            "the community's VTA refused to delete a removed room's DID; it keeps the DID and \
-             its keys and keeps collecting for it. A VTA administrator of its context can run \
-             the fix; the community asks again daily"
+            room = %room.room_id, %code, %message, %fix,
+            "the community's VTA refused to retire a removed room; it keeps the room's DID live \
+             and its keys, and keeps collecting for it. The community asks again daily"
         ),
         Retirement::Unavailable(m) => tracing::warn!(
-            room = %room.room_id, %did, error = %m,
-            fix = %retirement_command(did),
-            "the community's VTA could not be asked to delete a removed room's DID; retrying"
+            room = %room.room_id, error = %m, %fix,
+            "the community's VTA could not be asked to retire a removed room; retrying"
         ),
     }
 }
@@ -1310,7 +1530,7 @@ async fn escalate_retirement(state: &AppState, room: &OwnedRoom, now: SystemTime
     }
 }
 
-/// Ask the VTA again to delete a removed room's DID, if one is pending: the worker when it is
+/// Ask the VTA again to retire a removed room, if a retirement is pending: the worker when it is
 /// due, an administrator approving the action-list item at once. `None` when nothing was
 /// pending.
 pub async fn retry_retirement(
@@ -1325,7 +1545,7 @@ pub async fn retry_retirement(
     let Some(pending) = room.status.did_retirement_pending.clone() else {
         return Ok(None);
     };
-    let outcome = retire_did(state, &pending.did).await;
+    let (outcome, retired) = retire_room(state, &room).await;
     let room = {
         let _guard = cr.lock().await;
         let Some(mut room) = cr.room(room_id).await? else {
@@ -1335,15 +1555,13 @@ pub async fn retry_retirement(
             // Finished by another attempt meanwhile.
             return Ok(Some(outcome));
         }
-        record_retirement(&mut room, &outcome, now);
+        record_retirement(&mut room, &outcome, retired.as_ref(), now);
         put_room(state, &room).await?;
         room
     };
-    log_retirement(&room, &outcome);
+    log_retirement(&room, &outcome, &host(state).await);
     if matches!(outcome, Retirement::Retired(_)) {
-        let mut row = crate::trust_tasks::community_room_tasks::change("didRetired", &room);
-        row.note = room.status.did_retirement.clone();
-        audit(state, ACTOR, row).await;
+        audit_retired(state, &room).await;
         crate::admin_actions::queues::room_did_retired(state, &pending.did).await;
     } else {
         escalate_retirement(state, &room, now).await;
@@ -1351,8 +1569,8 @@ pub async fn retry_retirement(
     Ok(Some(outcome))
 }
 
-/// A room removed before retirements were retried, whose DID the VTA did not delete: give it
-/// a pending retirement, due now. Idempotent — a room with one, or retired, is left alone.
+/// A room removed before retirements were retried, which the VTA did not retire (or, before
+/// `rooms/owner/retire`, whose DID it did not delete): give it a pending retirement, due now. Idempotent — a room with one, or retired, is left alone.
 async fn backfill_retirement(
     state: &AppState,
     room_id: &str,
@@ -1395,6 +1613,23 @@ fn needs_backfill(room: &OwnedRoom) -> bool {
             .did_retirement
             .as_deref()
             .is_some_and(|n| n.starts_with("not retired"))
+}
+
+/// Audit a room the community's VTA retired (`roomRetired`; rooms retired before
+/// `rooms/owner/retire` were audited `didRetired`, which stays readable): the deactivating
+/// entry's `versionId` where there is one. The `reason` is never audited.
+async fn audit_retired(state: &AppState, room: &OwnedRoom) {
+    let mut row = crate::trust_tasks::community_room_tasks::change("roomRetired", room);
+    let version = room
+        .status
+        .room_retired
+        .as_ref()
+        .and_then(|r| r.deactivation_version_id.clone());
+    row.note = Some(match version {
+        Some(v) => format!("deactivated at {v}"),
+        None => room.status.did_retirement.clone().unwrap_or_default(),
+    });
+    audit(state, ACTOR, row).await;
 }
 
 /// Restore every suspended member of a room that no longer withholds them: fresh membership
@@ -1670,7 +1905,12 @@ mod tests {
         .unwrap();
         room.status.state = RoomState::Removed;
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-        record_retirement(&mut room, &Retirement::Unavailable("no answer".into()), now);
+        record_retirement(
+            &mut room,
+            &Retirement::Unavailable("no answer".into()),
+            None,
+            now,
+        );
         assert!(needs_review(&room, now).is_none(), "not yet a day");
         assert!(needs_review(&room, now + RETIRE_ESCALATE_AFTER * 2).is_some());
         record_retirement(
@@ -1679,6 +1919,7 @@ mod tests {
                 code: "permissionDenied".into(),
                 message: "no".into(),
             },
+            None,
             now,
         );
         let p = room.status.did_retirement_pending.clone().unwrap();
@@ -1688,7 +1929,12 @@ mod tests {
             Some(rfc3339(now + Duration::from_secs(86_400)))
         );
         assert!(needs_review(&room, now).is_some());
-        record_retirement(&mut room, &Retirement::Retired("retired: gone".into()), now);
+        record_retirement(
+            &mut room,
+            &Retirement::Retired("retired: gone".into()),
+            None,
+            now,
+        );
         assert!(room.status.did_retirement_pending.is_none());
         assert!(needs_review(&room, now).is_none());
     }
@@ -1700,24 +1946,47 @@ mod tests {
         assert_eq!(backoff(40), Duration::from_secs(3600));
     }
 
-    /// Both shapes of "the VTA holds no such DID" count as retired: the declared code, and
-    /// an older VTA's `taskFailed` with `details.reason: not_found` (#3179). Any other
-    /// refusal does not.
+    /// Only one `did.jsonl` line that deactivates the DID is appended to a served log.
     #[test]
-    fn a_did_not_held_is_recognised_in_both_shapes() {
-        use serde_json::json;
-        assert!(is_did_not_held(&json!({ "code": DID_DELETE_NOT_FOUND })));
-        assert!(is_did_not_held(
-            &json!({ "code": "taskFailed", "details": { "reason": "not_found" } })
-        ));
-        assert!(!is_did_not_held(
-            &json!({ "code": "taskFailed", "details": { "reason": "conflict" } })
-        ));
-        // The camel-cased spelling is not what any VTA sends.
-        assert!(!is_did_not_held(
-            &json!({ "code": "taskFailed", "details": { "reason": "notFound" } })
-        ));
-        assert!(!is_did_not_held(&json!({ "code": "taskFailed" })));
-        assert!(!is_did_not_held(&json!({ "code": "permissionDenied" })));
+    fn only_a_single_deactivating_line_is_appended() {
+        let entry = r#"{"versionId":"2-Qm","parameters":{"deactivated":true,"updateKeys":[]}}"#;
+        assert_eq!(deactivating_version(entry).as_deref(), Some("2-Qm"));
+        assert!(deactivating_version(r#"{"versionId":"2-Qm","parameters":{}}"#).is_none());
+        assert!(
+            deactivating_version(
+                "{\"versionId\":\"2-Qm\",\"parameters\":{\"deactivated\":true}}\n{}"
+            )
+            .is_none()
+        );
+        assert!(deactivating_version(r#"{"parameters":{"deactivated":true}}"#).is_none());
+        assert!(deactivating_version("not json").is_none());
+    }
+
+    /// Each refusal of `rooms/owner/retire` is explained by what it means, and none sends an
+    /// administrator to delete the DID.
+    #[test]
+    fn each_retire_refusal_says_what_to_do() {
+        let cmd = retirement_command("did:webvh:Qm:x:room", "k1", "did:webvh:Qc:x");
+        assert_eq!(
+            cmd,
+            "pnm rooms retire did:webvh:Qm:x:room --signing-key k1 --host did:webvh:Qc:x --yes"
+        );
+        let lapsed = retirement_fix(Some("rooms/owner/retire:noAuthority"), &cmd);
+        assert!(
+            lapsed.contains("lapsed") && lapsed.contains("renewed"),
+            "{lapsed}"
+        );
+        let upgrade = retirement_fix(Some("unsupportedType"), &cmd);
+        assert!(upgrade.contains("upgrade"), "{upgrade}");
+        assert_eq!(upgrade, retirement_fix(Some("unsupportedVersion"), &cmd));
+        for code in [
+            Some("rooms/owner/retire:noSigningKey"),
+            Some("rooms/owner/retire:notDeactivatable"),
+            Some("permissionDenied"),
+            None,
+        ] {
+            let fix = retirement_fix(code, &cmd);
+            assert!(fix.contains(&cmd) && !fix.contains("dids delete"), "{fix}");
+        }
     }
 }

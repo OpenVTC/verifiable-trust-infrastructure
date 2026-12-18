@@ -202,7 +202,7 @@ export const PINNED_TEMPLATE_DIGESTS: Readonly<Record<string, string>> = Object.
     "zQmVyH2yStmxBktDuF8xcNy6hLhZXBuHAYF39fivkCqryRh",
   // A removed community room's DID the VTA has not deleted (#3179).
   [pinKey(KIND_ROOM_DID_RETIREMENT_REVIEW, ROOM_DID_RETIREMENT_REVIEW_URI)]:
-    "zQmdDJ4isetqF8rEw9mFbvQyZooprv4pZEWoPhmqj92y3Tk",
+    "zQmaKFiQhCTp8yvGqWQgkMSL22LsA28Ra1mXWA5Z1x6xSvH",
   // Direct admission, when the `admission` policy refers it for approval.
   [pinKey(KIND_MEMBER_ADMIT, MEMBERS_ADMIT_URI)]:
     "zQmbYVQV8iyGc9pCgXB3mD1s7dYXRYEBmHNyHcQnEkeaH6C",

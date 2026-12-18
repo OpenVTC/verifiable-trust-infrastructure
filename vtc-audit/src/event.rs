@@ -1074,8 +1074,10 @@ pub struct CommunityRoomChangedData {
     /// `memberRemoved`, `offerWithdrawn`, `authorityRenewed`,
     /// `authorityRenewalFailed`, or — a room's owner lifecycle — `archived`,
     /// `unarchived`, `removalScheduled`, `removedNow`, `removalCancelled`,
-    /// `purgeStarted`, `removed`, `memberRestored` or `didRetired` (the room's DID
-    /// deleted at the VTA by a retry after the purge).
+    /// `purgeStarted`, `removed`, `memberRestored`, `roomRetired` (the room retired
+    /// at the VTA through `rooms/owner/retire`, its note naming the deactivating
+    /// entry's `versionId`) or — written before room retirement, still read —
+    /// `didRetired` (the room's DID deleted at the VTA by a retry after the purge).
     pub event: String,
     /// The room: its DID.
     pub room_id: String,

@@ -4365,8 +4365,9 @@ pub(crate) async fn sign_requests(
         Act::RoomDidRetirementReview => (
             "roomDidRetirementReview",
             json!({ "roomId": rec.subject }),
-            "Approving asks the community's VTA again to delete the removed room's DID and keys; \
-             declining dismisses this item and the community keeps asking by itself.",
+            "Approving asks the community's VTA again to retire the removed room \
+             (`rooms/owner/retire`): deactivate its DID and destroy its keys; declining dismisses \
+             this item and the community keeps asking by itself.",
         ),
         Act::DirectAdmission => (
             "memberAdmission",

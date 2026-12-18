@@ -58,7 +58,7 @@ const ISSUE_AUTHORITY: &str = "https://trusttasks.org/spec/rooms/owner/issue-aut
 const RECEIVE: &str = "https://trusttasks.org/spec/vault/credentials/receive/0.1";
 const PROFILE_READ: &str = "https://trusttasks.org/spec/rooms/keys/profile/read/0.1";
 const PROFILE_WRITE: &str = "https://trusttasks.org/spec/rooms/keys/profile/write/0.1";
-const DID_DELETE: &str = "https://trusttasks.org/spec/vta/webvh/dids/delete/1.0";
+const OWNER_RETIRE: &str = "https://trusttasks.org/spec/rooms/owner/retire/0.1";
 const GET_V4: &str = "https://trusttasks.org/spec/vtc/rooms/community/get/0.4";
 const LIST_V4: &str = "https://trusttasks.org/spec/vtc/rooms/community/list/0.4";
 const MEMBERS_V2: &str = "https://trusttasks.org/spec/vtc/rooms/community/members/list/0.2";
@@ -117,9 +117,20 @@ struct VtaState {
     /// test can tell what was issued after a withdrawal from what was issued before it.
     issue_from_now: bool,
     /// The community's router and a room identity's log path, read at each
-    /// `webvh/dids/delete` — whether the log was still served when the VTA was asked (#3179).
+    /// `rooms/owner/retire` — whether the log was still served when the VTA was asked (#3179).
     log_probe: Option<(axum::Router, String)>,
-    log_served_at_delete: Vec<bool>,
+    log_served_at_retire: Vec<bool>,
+    /// The community's host records, read at each `rooms/owner/retire`.
+    host_rooms: Option<vti_common::store::KeyspaceHandle>,
+    /// Whether the room's host record was still held at each `rooms/owner/retire`.
+    host_held_at_retire: Vec<bool>,
+    /// The rooms minted serverless.
+    serverless_rooms: std::collections::HashSet<String>,
+    /// Each retired room's answer, as the VTA's record keeps it: a repeat answers it again
+    /// (`rooms/owner/retire/0.1`'s Repeats rule).
+    retired: HashMap<String, Value>,
+    /// A hosted room's deactivation not yet accepted by its hosting service.
+    retire_unpublished: bool,
 }
 
 #[derive(Clone, Default)]
@@ -367,10 +378,11 @@ impl FakeVta {
                     "preRotationKeyCount": 0,
                     "createdAt": vtc_service::clock::rfc3339_offset(SystemTime::now()),
                 });
-                match &st.serverless_log {
+                match st.serverless_log.clone() {
                     Some(log) if p.get("url").is_some() => {
                         answer["serverless"] = json!(true);
                         answer["logEntry"] = json!(log);
+                        st.serverless_rooms.insert(did.clone());
                     }
                     _ => answer["serverId"] = p["serverId"].clone(),
                 }
@@ -466,7 +478,8 @@ impl FakeVta {
                     "roomId": room, "member": member, "withdrawn": false, "epoch": group.1,
                 }))
             }
-            DID_DELETE => {
+            OWNER_RETIRE => {
+                let room = p["roomId"].as_str().unwrap().to_string();
                 let probe = self.0.lock().unwrap().log_probe.clone();
                 if let Some((router, path)) = probe {
                     let res = router
@@ -476,12 +489,52 @@ impl FakeVta {
                     self.0
                         .lock()
                         .unwrap()
-                        .log_served_at_delete
+                        .log_served_at_retire
                         .push(res.status() == StatusCode::OK);
                 }
-                let did = p["did"].as_str().unwrap_or_default().to_string();
-                self.0.lock().unwrap().rooms.remove(&did);
-                Ok(json!({ "did": did, "deleted": true }))
+                let host_rooms = self.0.lock().unwrap().host_rooms.clone();
+                if let Some(host) = &host_rooms {
+                    let held = vti_rooms::storage::get_room(host, &room).await.is_ok();
+                    self.0.lock().unwrap().host_held_at_retire.push(held);
+                }
+                if let Some(kept) = self.0.lock().unwrap().retired.get(&room).cloned() {
+                    return Ok(kept);
+                }
+                let now = vti_rooms::clock::now();
+                let (list, head, _) = self
+                    .withdraw_entries(
+                        &room,
+                        vec![vti_rooms::revocation::Entry::Room {
+                            revoked_at: now,
+                            until: None,
+                        }],
+                        now,
+                    )
+                    .await;
+                let mut st = self.0.lock().unwrap();
+                let serverless = st.serverless_rooms.contains(&room);
+                let mut deactivation = json!({
+                    "method": "webvh",
+                    "serverless": serverless,
+                    "published": !serverless && !st.retire_unpublished,
+                });
+                if serverless {
+                    deactivation["logEntry"] = json!(DEACTIVATING_ENTRY);
+                }
+                let answer = json!({
+                    "roomId": room,
+                    "retiredAt": vtc_service::clock::secs(SystemTime::now()),
+                    "list": list,
+                    "head": head,
+                    "deliveries": [{
+                        "host": p["hosts"][0], "outcome": "accepted", "head": head,
+                        "inForceAt": vtc_service::clock::secs(SystemTime::now()),
+                    }],
+                    "deactivation": deactivation,
+                });
+                st.retired.insert(room.clone(), answer.clone());
+                st.rooms.remove(&room);
+                Ok(answer)
             }
             other => Err(("unsupportedType", format!("{other} is not served here"))),
         }
@@ -580,6 +633,7 @@ async fn fixture_with(
     }
     let vtc = builder.build().await;
     vta.0.lock().unwrap().host = Some(vtc.state.room_revocations_ks.clone());
+    vta.0.lock().unwrap().host_rooms = Some(vtc.state.rooms_ks.clone());
     vtc_service::policy::default::install_defaults(
         &vtc.state.policies_ks,
         &vtc.state.active_policies_ks,
@@ -4443,7 +4497,7 @@ async fn an_instant_removal_purges_the_room_and_keeps_a_tombstone() {
 
     fix.vta.clear_calls();
     worker(&fix, Duration::ZERO).await;
-    assert!(fix.vta.types_called().contains(&DID_DELETE.to_string()));
+    assert!(fix.vta.types_called().contains(&OWNER_RETIRE.to_string()));
     let got = call_as(&fix, &fix.admin, GET_V4, json!({ "roomId": room })).await;
     let r = &got["payload"]["room"];
     assert_eq!(r["status"]["state"], "removed", "{got}");
@@ -4515,11 +4569,15 @@ async fn an_instant_removal_purges_the_room_and_keeps_a_tombstone() {
     }
 }
 
-// ─── a removed room's DID at the VTA (#3179) ────────────────────────────
+// ─── a removed room's retirement at the VTA (#3179) ─────────────────────
 
 const ACTIONS_LIST: &str = "https://trusttasks.org/spec/vtc/admin/actions/list/0.3";
 const KIND_DID_RETIREMENT: &str = "rooms.didRetirement.review";
-const DID_DELETE_NOT_FOUND: &str = "vta/webvh/dids/delete:notFound";
+const RETIRE_NO_AUTHORITY: &str = "rooms/owner/retire:noAuthority";
+const RETIRE_NOT_DEACTIVATABLE: &str = "rooms/owner/retire:notDeactivatable";
+/// The entry the stand-in answers as a serverless room's deactivation.
+const DEACTIVATING_ENTRY: &str =
+    r#"{"versionId":"2-QmDeact","parameters":{"deactivated":true,"updateKeys":[]}}"#;
 const A_DAY_AND_MORE: Duration = Duration::from_secs(25 * 3600);
 
 /// Archive `room` with no access and remove it now: `purging`, for the worker.
@@ -4560,6 +4618,24 @@ async fn lifecycle_of(fix: &Fixture, room: &str) -> Value {
     got["payload"]["ext"]["org.openvtc"]["lifecycle"].clone()
 }
 
+/// The log served at `path`, if one is.
+async fn served_log(fix: &Fixture, path: &str) -> Option<String> {
+    let res = fix
+        .vtc
+        .router
+        .clone()
+        .oneshot(Request::get(path).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    if res.status() != StatusCode::OK {
+        return None;
+    }
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    Some(String::from_utf8(body.to_vec()).unwrap())
+}
+
 fn retired(lifecycle: &Value) -> bool {
     lifecycle["didRetirement"]
         .as_str()
@@ -4567,10 +4643,11 @@ fn retired(lifecycle: &Value) -> bool {
         && lifecycle.get("didRetirementPending").is_none()
 }
 
-/// The VTA is asked to delete a serverless room's DID while this community still serves its
-/// log, and the log goes after.
+/// A serverless room is retired through `rooms/owner/retire` while its log is still served
+/// and its host record still held — before the content goes — and its log goes on being
+/// served afterwards, with the deactivating entry appended (VTI-KEY-064, VTI-VTA-021).
 #[tokio::test]
-async fn a_room_did_is_retired_while_its_log_is_still_served() {
+async fn a_room_is_retired_while_its_log_is_still_served_and_the_log_stays() {
     let mut c = config();
     c.webvh_server = None;
     let mut fix = fixture_with(Some(c), true, Some("{\"versionId\":\"1-Qm\"}")).await;
@@ -4579,47 +4656,143 @@ async fn a_room_did_is_retired_while_its_log_is_still_served() {
     let path = url.strip_prefix(RP_ORIGIN).unwrap().to_string();
     fix.vta.0.lock().unwrap().log_probe = Some((fix.vtc.router.clone(), path.clone()));
     remove_now(&mut fix, &room).await;
+    fix.vta.clear_calls();
     worker(&fix, Duration::ZERO).await;
 
-    assert_eq!(
-        fix.vta.0.lock().unwrap().log_served_at_delete,
-        vec![true],
-        "asked once, with the log still served"
+    {
+        let st = fix.vta.0.lock().unwrap();
+        assert_eq!(
+            st.log_served_at_retire,
+            vec![true],
+            "asked once, with the log still served"
+        );
+        assert_eq!(
+            st.host_held_at_retire,
+            vec![true],
+            "asked before the content goes"
+        );
+    }
+    let asked = fix
+        .vta
+        .calls()
+        .into_iter()
+        .find(|(t, _)| t == OWNER_RETIRE)
+        .expect("rooms/owner/retire asked")
+        .1;
+    assert_eq!(asked["roomId"], room);
+    assert_eq!(asked["hosts"], json!([TEST_VTC_DID]));
+    assert_eq!(asked["signingKeyId"], format!("{room}#key-1"));
+    assert!(
+        !fix.vta
+            .types_called()
+            .iter()
+            .any(|t| t.contains("dids/delete")),
+        "the DID is never deleted"
     );
     assert_eq!(status_of(&fix, &room).await["state"], "removed");
-    assert!(retired(&lifecycle_of(&fix, &room).await));
-    let res = fix
-        .vtc
-        .router
-        .clone()
-        .oneshot(Request::get(&path).body(Body::empty()).unwrap())
-        .await
-        .unwrap();
+    let lc = lifecycle_of(&fix, &room).await;
+    assert!(retired(&lc), "{lc}");
     assert_eq!(
-        res.status(),
-        StatusCode::NOT_FOUND,
-        "the log went with the purge"
+        lc["roomRetired"]["deactivationVersionId"], "2-QmDeact",
+        "{lc}"
+    );
+    assert_eq!(lc["roomRetired"]["serverless"], true);
+    assert!(lc["roomRetired"]["head"]["sequence"].is_u64(), "{lc}");
+    assert_eq!(
+        served_log(&fix, &path).await,
+        Some(format!(
+            "{{\"versionId\":\"1-Qm\"}}\n{DEACTIVATING_ENTRY}\n"
+        )),
+        "the deactivated log goes on being served"
     );
     assert!(retirement_items(&fix, "waitingForMe").await.is_empty());
+    let audit = audit_rows(&fix).await;
+    assert!(audit.contains("roomRetired") && audit.contains("2-QmDeact"));
+    assert!(
+        !audit.contains("the community removed the room"),
+        "the reason is never audited"
+    );
+}
+
+/// A repeat after a lost answer is answered from the VTA's record with the same entry,
+/// which is appended once.
+#[tokio::test]
+async fn a_repeat_after_a_lost_answer_appends_the_entry_once() {
+    let mut c = config();
+    c.webvh_server = None;
+    let mut fix = fixture_with(Some(c), true, Some("{\"versionId\":\"1-Qm\"}")).await;
+    let room = create_room(&mut fix, "open").await;
+    let url = fix.vta.calls()[0].1["url"].as_str().unwrap().to_string();
+    let path = url.strip_prefix(RP_ORIGIN).unwrap().to_string();
+    remove_now(&mut fix, &room).await;
+    fix.vta.script(OWNER_RETIRE, Script::ServeThenSilent);
+    worker(&fix, Duration::ZERO).await;
+    assert_eq!(status_of(&fix, &room).await["state"], "removed");
+    let lc = lifecycle_of(&fix, &room).await;
+    assert!(lc["didRetirementPending"].is_object(), "{lc}");
+    assert_eq!(
+        served_log(&fix, &path).await.as_deref(),
+        Some("{\"versionId\":\"1-Qm\"}"),
+        "the live log stays served while the outcome is unknown"
+    );
+
+    // Asked again: answered from the VTA's record, appended once.
+    worker(&fix, A_DAY_AND_MORE).await;
+    assert!(retired(&lifecycle_of(&fix, &room).await));
+    let log = served_log(&fix, &path).await.unwrap();
+    assert_eq!(log.matches("2-QmDeact").count(), 1, "{log}");
+    // And once more, as a repeat whose answer was lost after the append.
+    let cr = &fix.vtc.state.community_rooms;
+    let mut stored = cr.room(&room).await.unwrap().unwrap();
+    stored.status.did_retirement = Some("not retired: no answer".into());
+    stored.status.did_retirement_pending = None;
+    cr.put_room(&stored).await.unwrap();
+    worker(&fix, Duration::ZERO).await;
+    assert!(retired(&lifecycle_of(&fix, &room).await));
+    let log = served_log(&fix, &path).await.unwrap();
+    assert_eq!(log.matches("2-QmDeact").count(), 1, "{log}");
+}
+
+/// A hosted room's deactivation is the VTA's to publish: the community records whether it
+/// was, and appends nothing.
+#[tokio::test]
+async fn a_hosted_room_records_whether_its_deactivation_was_published() {
+    let mut fix = fixture().await;
+    let room = create_room(&mut fix, "open").await;
+    remove_now(&mut fix, &room).await;
+    fix.vta.0.lock().unwrap().retire_unpublished = true;
+    worker(&fix, Duration::ZERO).await;
+    let lc = lifecycle_of(&fix, &room).await;
+    assert!(retired(&lc), "{lc}");
+    assert_eq!(lc["roomRetired"]["serverless"], false, "{lc}");
+    assert_eq!(lc["roomRetired"]["published"], false, "{lc}");
+    assert!(lc["roomRetired"].get("deactivationVersionId").is_none());
+    assert!(
+        lc["didRetirement"]
+            .as_str()
+            .unwrap()
+            .contains("keeps publishing"),
+        "{lc}"
+    );
 }
 
 /// A refusal never holds the purge: the room is removed, the retirement recorded pending, and
 /// one item raised for the room managers telling them what to have done. Approving asks again
-/// — open still on a second refusal, closed once the VTA deletes it.
+/// — open still on a second refusal, closed once the VTA retires it.
 #[tokio::test]
 async fn a_refused_retirement_raises_an_item_with_instructions_and_approving_retries() {
     let mut fix = fixture().await;
     let room = create_room(&mut fix, "open").await;
     remove_now(&mut fix, &room).await;
     fix.vta
-        .script(DID_DELETE, Script::Refuse("permissionDenied"));
+        .script(OWNER_RETIRE, Script::Refuse(RETIRE_NO_AUTHORITY));
     worker(&fix, Duration::ZERO).await;
 
     assert_eq!(status_of(&fix, &room).await["state"], "removed");
     let lc = lifecycle_of(&fix, &room).await;
     let pending = &lc["didRetirementPending"];
     assert_eq!(pending["did"], room, "{lc}");
-    assert_eq!(pending["refusal"]["code"], "permissionDenied");
+    assert_eq!(pending["refusal"]["code"], RETIRE_NO_AUTHORITY);
     assert_eq!(pending["attempts"], 1);
     assert!(
         lc["didRetirement"]
@@ -4629,30 +4802,31 @@ async fn a_refused_retirement_raises_an_item_with_instructions_and_approving_ret
     );
 
     let items = retirement_items(&fix, "waitingForMe").await;
-    assert_eq!(items.len(), 1, "one item per room DID: {items:?}");
+    assert_eq!(items.len(), 1, "one item per room: {items:?}");
     let item = &items[0];
     assert_eq!(item["category"], "queue");
     let p = &item["payload"];
     assert_eq!(p["roomId"], room);
     assert_eq!(p["label"], "Board pack");
-    assert_eq!(p["code"], "permissionDenied");
+    assert_eq!(p["code"], RETIRE_NO_AUTHORITY);
     assert_eq!(p["message"], "refused by the stand-in");
     assert_eq!(
         p["command"],
-        format!("pnm did-mgmt dids delete {room} --yes"),
+        format!("pnm rooms retire {room} --signing-key {room}#key-1 --host {TEST_VTC_DID} --yes"),
         "{p}"
     );
     let how = p["instructions"].as_str().unwrap();
     assert!(
-        how.contains("VTA administrator") && how.contains("approve this item"),
+        how.contains("lapsed") && how.contains("renewed") && how.contains("approve this item"),
         "{how}"
     );
+    assert!(!how.contains("dids delete"), "{how}");
     let id = item["actionId"].as_str().unwrap().to_string();
 
     // A second pass before the day is up asks nothing and raises nothing more.
     fix.vta.clear_calls();
     worker(&fix, Duration::from_secs(3600)).await;
-    assert!(!fix.vta.types_called().contains(&DID_DELETE.to_string()));
+    assert!(!fix.vta.types_called().contains(&OWNER_RETIRE.to_string()));
     vtc_service::admin_actions::sweep_once(&fix.vtc.state)
         .await
         .unwrap();
@@ -4660,14 +4834,14 @@ async fn a_refused_retirement_raises_an_item_with_instructions_and_approving_ret
 
     // Approving asks again; refused again, the item stays open.
     fix.vta
-        .script(DID_DELETE, Script::Refuse("permissionDenied"));
+        .script(OWNER_RETIRE, Script::Refuse(RETIRE_NO_AUTHORITY));
     let (_, ack) = crate::common::second_party::decide(&fix.vtc, &fix.admin, &id, "approve").await;
     assert_ne!(ack["payload"]["status"], "granted", "{ack}");
     let open = retirement_items(&fix, "waitingForMe").await;
     assert_eq!(open.len(), 1, "{ack}");
     assert_eq!(open[0]["actionId"], id);
 
-    // The VTA now deletes it: approving closes the item and clears the pending retirement.
+    // The VTA now retires it: approving closes the item and clears the pending retirement.
     let (status, ack) =
         crate::common::second_party::decide(&fix.vtc, &fix.admin, &id, "approve").await;
     assert_eq!(status, StatusCode::OK, "{ack}");
@@ -4676,32 +4850,111 @@ async fn a_refused_retirement_raises_an_item_with_instructions_and_approving_ret
     assert!(retired(&lifecycle_of(&fix, &room).await));
 }
 
-/// The worker's own retry closes the item when the VTA finally deletes the DID, and audits it.
+/// A VTA that does not serve `rooms/owner/retire` is not worked around by deleting the DID:
+/// the retirement stays pending, retried daily, and the item says to upgrade the VTA. The
+/// content is still purged and the live log stays served.
+#[tokio::test]
+async fn a_vta_without_room_retirement_keeps_the_retirement_pending_and_says_to_upgrade() {
+    for code in ["unsupportedType", "unsupportedVersion"] {
+        let mut c = config();
+        c.webvh_server = None;
+        let mut fix = fixture_with(Some(c), true, Some("{\"versionId\":\"1-Qm\"}")).await;
+        let room = create_room(&mut fix, "open").await;
+        let url = fix.vta.calls()[0].1["url"].as_str().unwrap().to_string();
+        let path = url.strip_prefix(RP_ORIGIN).unwrap().to_string();
+        remove_now(&mut fix, &room).await;
+        fix.vta.clear_calls();
+        fix.vta.script(OWNER_RETIRE, Script::Refuse(code));
+        worker(&fix, Duration::ZERO).await;
+
+        assert_eq!(status_of(&fix, &room).await["state"], "removed");
+        assert!(
+            vti_rooms::storage::get_room(&fix.vtc.state.rooms_ks, &room)
+                .await
+                .is_err(),
+            "the content is purged"
+        );
+        assert!(
+            !fix.vta
+                .types_called()
+                .iter()
+                .any(|t| t.contains("dids/delete")),
+            "no fallback to deleting the DID"
+        );
+        let lc = lifecycle_of(&fix, &room).await;
+        assert_eq!(lc["didRetirementPending"]["refusal"]["code"], code, "{lc}");
+        let at = |k: &str| {
+            affinidi_time::parse_rfc3339(lc["didRetirementPending"][k].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(
+            at("nextAttemptAt")
+                .duration_since(at("lastAttemptAt"))
+                .unwrap(),
+            Duration::from_secs(86_400),
+            "retried daily: {lc}"
+        );
+        assert_eq!(
+            served_log(&fix, &path).await.as_deref(),
+            Some("{\"versionId\":\"1-Qm\"}"),
+            "the live log stays served"
+        );
+        let items = retirement_items(&fix, "waitingForMe").await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        let how = items[0]["payload"]["instructions"].as_str().unwrap();
+        assert!(how.contains("upgrade"), "{how}");
+    }
+}
+
+/// `notDeactivatable` (a room removed before retirement existed may be one) keeps the
+/// retirement pending and explains the owner's manual path.
+#[tokio::test]
+async fn a_room_the_vta_cannot_deactivate_stays_pending_with_the_manual_path() {
+    let mut fix = fixture().await;
+    let room = create_room(&mut fix, "open").await;
+    remove_now(&mut fix, &room).await;
+    fix.vta
+        .script(OWNER_RETIRE, Script::Refuse(RETIRE_NOT_DEACTIVATABLE));
+    worker(&fix, Duration::ZERO).await;
+    let lc = lifecycle_of(&fix, &room).await;
+    assert_eq!(
+        lc["didRetirementPending"]["refusal"]["code"], RETIRE_NOT_DEACTIVATABLE,
+        "{lc}"
+    );
+    let items = retirement_items(&fix, "waitingForMe").await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    let how = items[0]["payload"]["instructions"].as_str().unwrap();
+    assert!(
+        how.contains("cannot deactivate") && how.contains("pnm rooms retire"),
+        "{how}"
+    );
+}
+
+/// The worker's own retry closes the item when the VTA finally retires the room, and audits it.
 #[tokio::test]
 async fn a_background_retirement_closes_the_item_and_clears_the_pending_record() {
     let mut fix = fixture().await;
     let room = create_room(&mut fix, "open").await;
     remove_now(&mut fix, &room).await;
     fix.vta
-        .script(DID_DELETE, Script::Refuse("permissionDenied"));
+        .script(OWNER_RETIRE, Script::Refuse(RETIRE_NO_AUTHORITY));
     worker(&fix, Duration::ZERO).await;
     assert_eq!(retirement_items(&fix, "waitingForMe").await.len(), 1);
 
     // A day on, the refusal is retried and the VTA deletes it.
     fix.vta.clear_calls();
     worker(&fix, A_DAY_AND_MORE).await;
-    assert!(fix.vta.types_called().contains(&DID_DELETE.to_string()));
+    assert!(fix.vta.types_called().contains(&OWNER_RETIRE.to_string()));
     assert!(retired(&lifecycle_of(&fix, &room).await));
     assert!(retirement_items(&fix, "waitingForMe").await.is_empty());
     let history = retirement_items(&fix, "history").await;
     assert_eq!(history.len(), 1, "{history:?}");
     assert_eq!(history[0]["status"], "completed");
-    assert!(audit_rows(&fix).await.contains("didRetired"));
+    assert!(audit_rows(&fix).await.contains("roomRetired"));
 
     // Nothing further is asked.
     fix.vta.clear_calls();
     worker(&fix, A_DAY_AND_MORE * 2).await;
-    assert!(!fix.vta.types_called().contains(&DID_DELETE.to_string()));
+    assert!(!fix.vta.types_called().contains(&OWNER_RETIRE.to_string()));
 }
 
 /// Declining dismisses the item for good: the community keeps asking by itself, and never
@@ -4712,7 +4965,7 @@ async fn declining_dismisses_the_item_and_it_is_not_raised_again() {
     let room = create_room(&mut fix, "open").await;
     remove_now(&mut fix, &room).await;
     fix.vta
-        .script(DID_DELETE, Script::Refuse("permissionDenied"));
+        .script(OWNER_RETIRE, Script::Refuse(RETIRE_NO_AUTHORITY));
     worker(&fix, Duration::ZERO).await;
     let id = retirement_items(&fix, "waitingForMe").await[0]["actionId"]
         .as_str()
@@ -4725,10 +4978,10 @@ async fn declining_dismisses_the_item_and_it_is_not_raised_again() {
 
     fix.vta.clear_calls();
     fix.vta
-        .script(DID_DELETE, Script::Refuse("permissionDenied"));
+        .script(OWNER_RETIRE, Script::Refuse(RETIRE_NO_AUTHORITY));
     worker(&fix, A_DAY_AND_MORE).await;
     assert!(
-        fix.vta.types_called().contains(&DID_DELETE.to_string()),
+        fix.vta.types_called().contains(&OWNER_RETIRE.to_string()),
         "still retried in the background"
     );
     vtc_service::admin_actions::sweep_once(&fix.vtc.state)
@@ -4737,22 +4990,8 @@ async fn declining_dismisses_the_item_and_it_is_not_raised_again() {
     assert!(retirement_items(&fix, "waitingForMe").await.is_empty());
     assert!(
         lifecycle_of(&fix, &room).await["didRetirementPending"]["refusal"]["code"]
-            == "permissionDenied"
+            == RETIRE_NO_AUTHORITY
     );
-}
-
-/// The VTA's `notFound` is success: nothing is left to delete.
-#[tokio::test]
-async fn a_did_the_vta_no_longer_holds_counts_as_retired() {
-    let mut fix = fixture().await;
-    let room = create_room(&mut fix, "open").await;
-    remove_now(&mut fix, &room).await;
-    fix.vta
-        .script(DID_DELETE, Script::Refuse(DID_DELETE_NOT_FOUND));
-    worker(&fix, Duration::ZERO).await;
-    let lc = lifecycle_of(&fix, &room).await;
-    assert!(retired(&lc), "{lc}");
-    assert!(retirement_items(&fix, "waitingForMe").await.is_empty());
 }
 
 /// A VTA that cannot be asked is retried quietly; after a day without an answer, the room
@@ -4762,14 +5001,14 @@ async fn an_unreachable_vta_for_a_day_raises_the_item() {
     let mut fix = fixture().await;
     let room = create_room(&mut fix, "open").await;
     remove_now(&mut fix, &room).await;
-    fix.vta.script(DID_DELETE, Script::Silent);
+    fix.vta.script(OWNER_RETIRE, Script::Silent);
     worker(&fix, Duration::ZERO).await;
     assert_eq!(status_of(&fix, &room).await["state"], "removed");
     let lc = lifecycle_of(&fix, &room).await;
     assert!(lc["didRetirementPending"].get("refusal").is_none(), "{lc}");
     assert!(retirement_items(&fix, "waitingForMe").await.is_empty());
 
-    fix.vta.script(DID_DELETE, Script::Silent);
+    fix.vta.script(OWNER_RETIRE, Script::Silent);
     worker(&fix, A_DAY_AND_MORE).await;
     let items = retirement_items(&fix, "waitingForMe").await;
     assert_eq!(items.len(), 1, "{items:?}");
@@ -4801,9 +5040,9 @@ async fn rooms_removed_earlier_with_their_did_left_are_backfilled() {
 
     fix.vta.clear_calls();
     fix.vta
-        .script(DID_DELETE, Script::Refuse("permissionDenied"));
+        .script(OWNER_RETIRE, Script::Refuse(RETIRE_NO_AUTHORITY));
     worker(&fix, Duration::ZERO).await;
-    assert!(fix.vta.types_called().contains(&DID_DELETE.to_string()));
+    assert!(fix.vta.types_called().contains(&OWNER_RETIRE.to_string()));
     assert_eq!(retirement_items(&fix, "waitingForMe").await.len(), 1);
     let pending = &lifecycle_of(&fix, &room).await["didRetirementPending"];
     assert_eq!(pending["attempts"], 1, "backfilled once: {pending}");

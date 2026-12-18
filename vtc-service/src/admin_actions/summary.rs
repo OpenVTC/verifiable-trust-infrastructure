@@ -407,10 +407,11 @@ const EVENT_REPORT_REVIEW_EFFECT: &str = "A member reported the event {title} ({
                                          cancelled; dismissing it leaves the event as it is. \
                                          Who reported it is not shown here.";
 
-const ROOM_DID_RETIREMENT_REVIEW_EFFECT: &str = "The community room {label} was removed and its content purged, but its DID {roomId} and \
-     its keys are still held by the community's VTA, which keeps collecting messages for it. \
-     The VTA answered: {outcome}. {instructions} Approving asks the VTA again now; declining \
-     dismisses this item, and the community keeps asking by itself every day.";
+const ROOM_DID_RETIREMENT_REVIEW_EFFECT: &str = "The community room {label} was removed and its content purged, but the community's VTA \
+     has not retired it (`rooms/owner/retire`): its DID {roomId} is not deactivated, and the \
+     VTA still holds its keys and keeps collecting messages for it. The VTA answered: \
+     {outcome}. {instructions} Approving asks the VTA again now; declining dismisses this \
+     item, and the community keeps asking by itself every day.";
 
 /// Every template this build renders.
 pub const TEMPLATES: &[Template] = &[
@@ -1100,7 +1101,7 @@ pub const TEMPLATES: &[Template] = &[
     Template {
         kind: KIND_ROOM_DID_RETIREMENT_REVIEW,
         type_uri: ROOM_DID_RETIREMENT_REVIEW_URI,
-        title: "Retire the DID of the removed room {label}",
+        title: "Retire the removed room {label}",
         effect: ROOM_DID_RETIREMENT_REVIEW_EFFECT,
         fields: &[
             f("roomId", "/roomId", "did"),
@@ -1371,7 +1372,7 @@ pub const PINNED: &[(&str, &str, &str)] = &[
     (
         KIND_ROOM_DID_RETIREMENT_REVIEW,
         ROOM_DID_RETIREMENT_REVIEW_URI,
-        "zQmdDJ4isetqF8rEw9mFbvQyZooprv4pZEWoPhmqj92y3Tk",
+        "zQmaKFiQhCTp8yvGqWQgkMSL22LsA28Ra1mXWA5Z1x6xSvH",
     ),
     (
         KIND_MEMBER_ADMIT,

@@ -351,17 +351,32 @@ When adding a flow, add it here and a line to the root index.
   `Pending` change **before** it is asked for and finished by the lifecycle worker (the
   one retry owner, also for purges and for restoring suspended members by renewal);
   never reset twice once the host accepted one. Removal only from archived; the purge
-  first asks the VTA to delete the room's DID — **before** the served DID log goes, so the
-  VTA can still resolve it (#3179) — then deletes host rows, every blob (incl. moved
-  copies), assignment, bindings and the served log, and keeps a tombstone
-  (`hosted_snapshot`, members' records without credentials). The DID never holds the purge:
-  a refusal or no answer is `OwnerStatus::did_retirement_pending`, retried by the lifecycle
-  worker (its one retry owner: 5 min doubling with jitter to 24 h, 24 h after a refusal);
-  `vta/webvh/dids/delete:notFound` is success. A refusal, or a day unanswered, raises one
-  `rooms.didRetirement.review` queue item per DID (`Act::RoomDidRetirementReview`,
-  `vtc.rooms.manage`) with the `pnm did-mgmt dids delete` fix; approve retries now, decline
-  writes the done marker (never re-raised), a background success closes it (`didRetired`),
-  and `queues::reconcile` raises a missing one. Rooms removed earlier with a `not retired`
+  first has the VTA **retire** the room as its owner (`rooms/owner/retire/0.1`,
+  VTI-VTA-021, through `vta_link` like `revoke_at_host` — never `vta/webvh/dids/delete`,
+  never `VtaClient`) — **before** host rows go and while the served DID log is still
+  served, so the VTA resolves the room and this community takes the final list as its
+  host (#3179) — then deletes host rows, every blob (incl. moved copies), assignment and
+  bindings, and keeps a tombstone (`hosted_snapshot`, members' records without
+  credentials). **The served log is never deleted** (VTI-KEY-064): a serverless answer's
+  `deactivation.logEntry` is appended to it (`CommunityRooms::append_did_log`, skipped when
+  its `versionId` is already the last line — a repeat after a lost answer is answered from
+  the VTA's record with the same entry), and it stays served deactivated; a hosted one
+  records `published` only (the VTA republishes by itself). `retiredAt`, the final head
+  and the versionId go on `OwnerStatus::room_retired`. `remove/0.1` items 7–8 (stop
+  serving, delete the DID) are superseded by VTI-KEY-064 and trust-tasks-tf #1639. The
+  retirement never holds the purge: a refusal or no answer is
+  `OwnerStatus::did_retirement_pending`, retried by the lifecycle worker (its one retry
+  owner: 5 min doubling with jitter to 24 h, 24 h after a refusal). **No fallback**: a VTA
+  answering `unsupportedType` / `unsupportedVersion` is a refusal like any other (the item
+  says to upgrade the VTA) — never delete the DID instead. A refusal, or a day unanswered,
+  raises one `rooms.didRetirement.review` queue item per room (`Act::RoomDidRetirementReview`,
+  serde name stored — never rename; `vtc.rooms.manage`) whose fix is chosen by the code
+  (`retirement_fix`: `noAuthority` = the community's authority over the room lapsed,
+  renewal must be live; `noSigningKey`; `notDeactivatable`; unsupported) plus the owner's
+  manual `pnm rooms retire` (`retirement_command`); approve retries now, decline writes the
+  done marker (never re-raised), a background success closes it (audited `roomRetired`,
+  the note naming the versionId, never the `reason`; older chains carry `didRetired`), and
+  `queues::reconcile` raises a missing one. Rooms removed earlier with a `not retired`
   note are backfilled by the worker. The
   0.3 / 0.1 reads stay served: purged rooms hidden, `suspended` read as `admitted`.
 - **Code**: `vtc-service/src/rooms/{community,community_profile,community_lifecycle}.rs`,

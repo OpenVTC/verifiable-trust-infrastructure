@@ -228,10 +228,11 @@ pub enum Act {
     /// VTI-EVT-081), for a holder of `vtc.events.manage` (unqualified) to uphold — which
     /// cancels the event as `vtc/events/cancel` would — or dismiss. The subject is the event.
     EventReportReview,
-    /// A **queue** item: a community room was removed and its DID is still held by the
-    /// community's VTA, which refused to delete it or could not be asked for a day (#3179).
-    /// Decided by a holder of `vtc.rooms.manage`: approving asks the VTA again
-    /// (`vta/webvh/dids/delete/1.0`), declining dismisses it. The subject is the room's DID.
+    /// A **queue** item: a community room was removed and the community's VTA has not
+    /// retired it — it refused `rooms/owner/retire/0.1` or could not be asked for a day
+    /// (#3179). Decided by a holder of `vtc.rooms.manage`: approving asks the VTA again,
+    /// declining dismisses it. The subject is the room's DID. (The serde name is stored:
+    /// never rename the variant.)
     RoomDidRetirementReview,
     /// A **direct admission** the community's `admission` policy referred for
     /// approval: adding a member without a join request
@@ -328,7 +329,7 @@ impl Act {
             Self::JoinReview => "vtc/join-requests/decide",
             Self::VettingReview => "vtc/vetting/revocations",
             Self::EventReportReview => "VTI-EVT-081",
-            Self::RoomDidRetirementReview => "vta/webvh/dids/delete",
+            Self::RoomDidRetirementReview => "rooms/owner/retire",
             // The community's own rule, not a fixed requirement: the
             // `admission` policy referred it.
             Self::DirectAdmission => "the admission policy",

@@ -445,35 +445,62 @@ is refused only the ciphertext.
   grace period is `--grace-days` (0–365), else `[rooms.community] removal_grace_days`
   (default 30). `--now` is a grace period of zero: the purge begins at once and cannot be
   undone; the CLI and console both make you type the room's label to confirm it.
-- **The purge** first asks the community's VTA to delete the room's DID and its keys
-  (`vta/webvh/dids/delete/1.0`), while this community still serves the DID's log, then
-  deletes the room's records, epoch links, commits and revocation list, every file in every
-  storage config (and old copies a migration left), its usage and limits, its storage
-  assignment, the group room bindings naming it and, for a serverless identity, the DID log
-  this community served. Every one of those steps is retried until it succeeds, and the
-  room is `removed` only then. The owner's record — label, description, tags, who created
-  it, the host record as it last stood — and the members' records (states and dates, no
-  credentials) stay as the room's history; `rooms list --state removed` shows them.
-- **The room's DID never holds the purge.** Today the VTA deletes a DID only for an
-  administrator of its context, and the community's entry there is `initiator` (above), so
-  expect a refusal until the specification gives the room's owner a way to retire the room's
-  identity (under discussion; it would deactivate the DID rather than delete it). A VTA that
-  answers `notFound` (or, before it declared that code, `taskFailed` with `details.reason` `not_found`) holds nothing left to delete, which counts as done. The specification's `notFound` also covers a DID in a context the asker cannot reach; the community's entry minted the DID in that context, so for it the answer means the DID is gone. Otherwise the
-  outcome is recorded under `ext["org.openvtc"].lifecycle` (`didRetirement`, and
-  `didRetirementPending` with the attempts, the next attempt and the VTA's refusal) and the
-  lifecycle worker asks again by itself: from five minutes, doubling with jitter to a day,
-  while the VTA cannot be reached; once a day after a refusal. Until then the VTA still holds
-  the DID and its keys and keeps collecting messages for it.
+- **The purge** first has the community's VTA **retire** the room
+  (`rooms/owner/retire/0.1`): the VTA, acting for the community as the room's owner,
+  delivers the room's final revocation list to this community as its host, deactivates the
+  room's DID and destroys the room's keys. It asks while this community still serves the
+  DID's log and still holds the room, so the VTA can resolve it and the final list lands.
+  Then the purge deletes the room's records, epoch links, commits and revocation list, every
+  file in every storage config (and old copies a migration left), its usage and limits, its
+  storage assignment and the group room bindings naming it. Every one of those steps is
+  retried until it succeeds, and the room is `removed` only then. The owner's record —
+  label, description, tags, who created it, the host record as it last stood — and the
+  members' records (states and dates, no credentials) stay as the room's history;
+  `rooms list --state removed` shows them.
+- **The room's DID is deactivated, never deleted, and its log stays served.** A DID is
+  retired by deactivating it, never by ceasing to publish it (VTI-KEY-064). For a serverless
+  identity the VTA answers the entry that deactivates it, and this community appends it to
+  the log at `/room-dids/<id>/did.jsonl` — once, even when the VTA is asked again after a
+  lost answer, which it answers from its own record with the same entry — and goes on
+  serving that log, so a resolver sees the DID deactivated rather than missing. For a
+  hosted identity the VTA publishes the deactivation to the DID's hosting service itself,
+  and keeps trying until it is accepted. The outcome is under `ext["org.openvtc"].lifecycle`:
+  `didRetirement` (a note) and `roomRetired` (`retiredAt`, the final list's `head`, whether
+  it was `serverless` and `published`, and the deactivating entry's
+  `deactivationVersionId`). `vtc/rooms/community/remove/0.1` items 7 and 8 still say to
+  stop serving the log and to delete the DID; VTI-KEY-064 and `remove/0.2`
+  (trust-tasks-tf #1639) supersede them.
+- **The retirement never holds the purge.** A refusal or no answer is recorded under
+  `ext["org.openvtc"].lifecycle` (`didRetirement`, and `didRetirementPending` with the
+  attempts, the next attempt and the VTA's refusal) and the lifecycle worker asks again by
+  itself: from five minutes, doubling with jitter to a day, while the VTA cannot be reached;
+  once a day after a refusal. Until then the room's DID stays live — its log served as it
+  was — and the VTA still holds its keys and keeps collecting messages for it. A VTA that
+  does not serve `rooms/owner/retire` (it answers `unsupportedType` or
+  `unsupportedVersion`) is a refusal like any other: **the community never deletes the DID
+  instead**. Upgrade the VTA; the next attempt retires the room.
 - **The administrator's item.** A refusal, or a day without an answer, raises one
-  action-list item per room DID (kind `rooms.didRetirement.review`) for holders of
-  `vtc.rooms.manage`. It names the room, its DID, the VTA's code and message, and the fix: a
-  VTA administrator of `[rooms.community] context` runs
-  `pnm did-mgmt dids delete <room DID> --yes`, or gives the community's entry what the delete
-  needs. **Approve** asks the VTA again at once (the item stays open if it refuses again);
+  action-list item per room (kind `rooms.didRetirement.review`) for holders of
+  `vtc.rooms.manage`. It names the room, its DID, the VTA's code and message, and what to do
+  about it:
+
+  | VTA's answer | What it means |
+  |---|---|
+  | `rooms/owner/retire:noAuthority` | the community's own `admin` authority credential for the room has lapsed — it is renewed only while the room is live, so renewal must be live for the community to retire the room itself |
+  | `rooms/owner/retire:noSigningKey` | the VTA holds no key by the room's signing-key name the community may name, or it is not the room's own |
+  | `rooms/owner/retire:notDeactivatable` | the VTA cannot deactivate the DID (no update key held, no deactivation in its method, or a serverless log under pre-rotation) |
+  | `unsupportedType`, `unsupportedVersion` | the community's VTA is too old to retire rooms: upgrade it |
+
+  The manual path, for a room the community cannot retire itself (one removed before
+  rooms were retired, whose log is no longer served, may answer `notDeactivatable` or
+  `noAuthority`): a holder of the community's persona at its VTA runs
+  `pnm rooms retire <room DID> --signing-key <room's key> --host <community DID> --yes`.
+  **Approve** asks the VTA again at once (the item stays open if it refuses again);
   **decline** dismisses the item for good — the community keeps retrying in the background
-  but never raises it for that DID again. The item closes itself when a retry succeeds
-  (audited `didRetired`). The worker warns on every refused or failed attempt, naming the
-  room, the DID and the command.
+  but never raises it for that room again. The item closes itself when a retry succeeds
+  (audited `roomRetired`, with the deactivating entry's version; rooms retired by an earlier
+  release were audited `didRetired`). The worker warns on every refused or failed attempt,
+  naming the room and the command.
 
 ```bash
 cnm rooms archive <room DID> --access read-only --reason "the 2026 cycle closed"
@@ -486,7 +513,7 @@ cnm rooms list --state archived --state removal-scheduled
 
 Each takes a passkey gesture bound to the one request and is audited
 (`CommunityRoomChanged`: `archived`, `unarchived`, `removalScheduled`, `removedNow`,
-`removalCancelled`, `purgeStarted`, `removed`, `memberRestored`, `didRetired`). Tasks:
+`removalCancelled`, `purgeStarted`, `removed`, `memberRestored`, `roomRetired`). Tasks:
 `vtc/rooms/community/{archive,unarchive,remove}/0.1`,
 `vtc/rooms/community/removal/cancel/0.1`; the state is read with
 `vtc/rooms/community/{get,list}/0.4` (`status`), and a member sees it in
