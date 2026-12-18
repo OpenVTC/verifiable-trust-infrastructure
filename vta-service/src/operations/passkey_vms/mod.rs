@@ -43,7 +43,6 @@
 //! gate.
 
 use base64::Engine;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -157,7 +156,7 @@ async fn take_ceremony(
 }
 
 fn now_seconds() -> u64 {
-    Utc::now().timestamp() as u64
+    crate::clock::now_secs() as u64
 }
 
 fn require_public_url(config: &crate::config::AppConfig) -> Result<&str, PasskeyVmError> {
@@ -366,6 +365,7 @@ pub async fn finish_enrollment(
         ml_kem_1024_key_agreement: None,
         pq_hybrid_didcomm: None,
         own_pq_hybrid: None,
+        refuse_unasked_xwing: false,
     };
     let result = update_did_webvh(deps, auth, &record.scid, opts, vta_did, channel).await?;
 
@@ -724,6 +724,7 @@ pub async fn revoke_passkey(
         ml_kem_1024_key_agreement: None,
         pq_hybrid_didcomm: None,
         own_pq_hybrid: None,
+        refuse_unasked_xwing: false,
     };
     update_did_webvh(deps, auth, &record.scid, opts, vta_did, channel).await?;
     if let Err(e) = passkey_vms_ks.remove(attestation_key(&vm_id)).await {

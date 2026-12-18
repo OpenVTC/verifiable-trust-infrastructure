@@ -269,7 +269,7 @@ pub async fn switch_to_own_document(
     // Only the authentication and key-agreement ids are compared. ML-KEM-1024
     // ids are left out on purpose: no signer, session or sender id is named
     // by them, and a change to them alone — a key `keys/add` or
-    // `vta/webvh/dids/update/1.3` added, or one rotated in place — is
+    // `vta/webvh/dids/update/1.4` added, or one rotated in place — is
     // installed where it happens (`rotate::install_own_ml_kem`, the own
     // completion's promotion), through the one loader
     // (`server::load_own_ml_kem_secrets`). A switch, when one runs, loads
@@ -585,7 +585,7 @@ mod tests {
             "type": "https://example.org/t/0.1#request",
             "issuer": did,
             "recipient": "did:example:peer",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         })
     }

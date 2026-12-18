@@ -31,7 +31,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Days, NaiveDate};
+use crate::clock::Day;
 
 use super::*;
 
@@ -46,18 +46,14 @@ const META_FIRST_DAY: &str = "meta:first-day";
 fn day_prefix(room_id: &str) -> String {
     format!("daily:{}:", room_hash(room_id))
 }
-fn day_key(room_id: &str, date: NaiveDate) -> String {
-    format!("{}{}", day_prefix(room_id), date.format("%Y-%m-%d"))
+fn day_key(room_id: &str, date: Day) -> String {
+    format!("{}{}", day_prefix(room_id), date)
 }
 fn member_day_prefix(room_id: &str, member: &str) -> String {
     format!("mdaily:{}:{}:", room_hash(room_id), short_hash(&[member]))
 }
-fn member_day_key(room_id: &str, member: &str, date: NaiveDate) -> String {
-    format!(
-        "{}{}",
-        member_day_prefix(room_id, member),
-        date.format("%Y-%m-%d")
-    )
+fn member_day_key(room_id: &str, member: &str, date: Day) -> String {
+    format!("{}{}", member_day_prefix(room_id, member), date)
 }
 fn room_index_key(room_id: &str) -> String {
     format!("room:{}", room_hash(room_id))
@@ -82,15 +78,15 @@ fn member_override_key(room_id: &str, member: &str) -> String {
     )
 }
 
-fn today() -> NaiveDate {
-    Utc::now().date_naive()
+fn today() -> Day {
+    Day::today()
 }
 
 /// The date at the end of a day key, which every `daily:` / `mdaily:` key has.
-fn date_of_key(key: &[u8]) -> Option<NaiveDate> {
+fn date_of_key(key: &[u8]) -> Option<Day> {
     let key = std::str::from_utf8(key).ok()?;
     let date = key.rsplit(':').next()?;
-    NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()
+    date.parse().ok()
 }
 
 // ─── stored rows ─────────────────────────────────────────────────────────
@@ -203,7 +199,7 @@ impl Activity {
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct DailyUsage {
-    pub date: NaiveDate,
+    pub date: Day,
     pub files: u64,
     pub bytes: u64,
     pub uploads: u64,
@@ -584,7 +580,7 @@ impl BlobHost {
                 // The earliest day any row is for, which bounds what a report
                 // may ask for (`vtc/rooms/usage` item 2).
                 let date = date_of_key(key.as_bytes()).unwrap_or_else(today);
-                let first = self.blobs.get::<NaiveDate>(META_FIRST_DAY).await?;
+                let first = self.blobs.get::<Day>(META_FIRST_DAY).await?;
                 if first.is_none_or(|f| date < f) {
                     self.blobs.insert(META_FIRST_DAY, &date).await?;
                 }
@@ -625,8 +621,8 @@ impl BlobHost {
             }
         }
         let day = today();
-        if self.blobs.get::<NaiveDate>(META_PRUNED).await? != Some(day) {
-            let cutoff = day - Days::new(RETENTION_DAYS);
+        if self.blobs.get::<Day>(META_PRUNED).await? != Some(day) {
+            let cutoff = day.saturating_sub_days(RETENTION_DAYS);
             for prefix in [&b"daily:"[..], &b"mdaily:"[..]] {
                 for (key, _) in self.blobs.prefix_iter_raw(prefix.to_vec()).await? {
                     if date_of_key(&key).is_some_and(|d| d < cutoff) {
@@ -719,11 +715,11 @@ impl BlobHost {
 
     /// The oldest day the history can answer for: its first row, or the
     /// retention cutoff once that has passed it. `None` before any activity.
-    pub async fn oldest_retained_day(&self) -> Result<Option<NaiveDate>, AppError> {
-        let cutoff = today() - Days::new(RETENTION_DAYS - 1);
+    pub async fn oldest_retained_day(&self) -> Result<Option<Day>, AppError> {
+        let cutoff = today().saturating_sub_days(RETENTION_DAYS - 1);
         Ok(self
             .blobs
-            .get::<NaiveDate>(META_FIRST_DAY)
+            .get::<Day>(META_FIRST_DAY)
             .await?
             .map(|first| first.max(cutoff)))
     }
@@ -747,8 +743,8 @@ impl BlobHost {
     pub async fn room_days(
         &self,
         room_id: &str,
-        from: NaiveDate,
-        to: NaiveDate,
+        from: Day,
+        to: Day,
     ) -> Result<Vec<DailyUsage>, AppError> {
         self.days(day_prefix(room_id), from, to).await
     }
@@ -758,19 +754,14 @@ impl BlobHost {
         &self,
         room_id: &str,
         member: &str,
-        from: NaiveDate,
-        to: NaiveDate,
+        from: Day,
+        to: Day,
     ) -> Result<Vec<DailyUsage>, AppError> {
         self.days(member_day_prefix(room_id, member), from, to)
             .await
     }
 
-    async fn days(
-        &self,
-        prefix: String,
-        from: NaiveDate,
-        to: NaiveDate,
-    ) -> Result<Vec<DailyUsage>, AppError> {
+    async fn days(&self, prefix: String, from: Day, to: Day) -> Result<Vec<DailyUsage>, AppError> {
         let mut rows = BTreeMap::new();
         for (key, raw) in self.blobs.prefix_iter_raw(prefix.into_bytes()).await? {
             if let (Some(date), Ok(row)) =
@@ -812,7 +803,7 @@ impl BlobHost {
                     }
                 }
             }
-            day = match day.succ_opt() {
+            day = match day.succ() {
                 Some(d) => d,
                 None => break,
             };
@@ -824,8 +815,8 @@ impl BlobHost {
     pub async fn room_activity(
         &self,
         room_id: &str,
-        from: NaiveDate,
-        to: NaiveDate,
+        from: Day,
+        to: Day,
     ) -> Result<Activity, AppError> {
         let mut a = Activity::default();
         for d in self.room_days(room_id, from, to).await? {
@@ -839,8 +830,8 @@ impl BlobHost {
         &self,
         room_id: &str,
         member: &str,
-        from: NaiveDate,
-        to: NaiveDate,
+        from: Day,
+        to: Day,
     ) -> Result<Activity, AppError> {
         let mut a = Activity::default();
         for d in self.member_days(room_id, member, from, to).await? {
@@ -936,6 +927,22 @@ impl BlobHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The usage history's stored days — a `DailyUsage` row and the `meta:first-day` /
+    /// `meta:days-pruned` markers — as the chrono-era host wrote them (`YYYY-MM-DD`), read
+    /// back and written again byte for byte; and the day in a `daily:` key is unchanged.
+    #[test]
+    fn stored_days_written_by_chrono_round_trip_byte_for_byte() {
+        let row = r#"{"date":"2026-01-05","files":2,"bytes":20,"uploads":1,"downloads":0,"egressBytes":0}"#;
+        let d: DailyUsage = serde_json::from_str(row).unwrap();
+        assert_eq!(d.date.ymd(), (2026, 1, 5));
+        assert_eq!(serde_json::to_string(&d).unwrap(), row);
+        let marker: Day = serde_json::from_str("\"2026-12-16\"").unwrap();
+        assert_eq!(serde_json::to_string(&marker).unwrap(), "\"2026-12-16\"");
+        let key = day_key("did:key:zRoom", d.date);
+        assert!(key.ends_with(":2026-01-05"), "{key}");
+        assert_eq!(date_of_key(key.as_bytes()), Some(d.date));
+    }
     use vti_common::blob_store::{local::LocalDirStore, sha256_digest_multibase};
 
     const CHUNK: usize = 16_384;
@@ -1242,7 +1249,7 @@ mod tests {
         let f = fixture(HostLimits::default());
         let r = room(Visibility::Attributed);
         let day = today();
-        let at = |n: u64| day - Days::new(n);
+        let at = |n: u64| day.saturating_sub_days(n);
         let level = Usage {
             files: 2,
             bytes: 20,
@@ -1284,7 +1291,11 @@ mod tests {
         // Nothing is reported for days still to come.
         assert!(
             f.host
-                .room_days(&r.room_id, day + Days::new(1), day + Days::new(3))
+                .room_days(
+                    &r.room_id,
+                    day.saturating_add_days(1),
+                    day.saturating_add_days(3)
+                )
                 .await
                 .unwrap()
                 .is_empty()
@@ -1296,8 +1307,8 @@ mod tests {
         let f = fixture(HostLimits::default());
         let r = room(Visibility::Attributed);
         let day = today();
-        let old = day - Days::new(RETENTION_DAYS + 1);
-        let kept = day - Days::new(RETENTION_DAYS - 1);
+        let old = day.saturating_sub_days(RETENTION_DAYS + 1);
+        let kept = day.saturating_sub_days(RETENTION_DAYS - 1);
         for d in [old, kept] {
             f.host
                 .touch_day(day_key(&r.room_id, d), Usage::default(), Activity::upload())

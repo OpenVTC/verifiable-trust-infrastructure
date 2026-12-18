@@ -9,9 +9,10 @@
 //!
 //! Only public parameters are read back: the verifier here never sees the community's keys.
 
-use chrono::{DateTime, NaiveDate, TimeZone, Utc};
+use affinidi_time::Rfc3339Date;
 use rand::{SeedableRng, rngs::StdRng};
 use serde_json::json;
+use std::time::SystemTime;
 use vta_sdk::protocols::vetting::{
     VETTED_PREDICATE, VettingMethod, VettingRelationship, VettingRequirements,
 };
@@ -32,7 +33,7 @@ const COMMUNITY: &str = "did:webvh:QmVtcScid:kernel-vtc.example";
 struct Fixture {
     verifier: Verifier,
     submission: vti_vetting_pcs::verifier::Submission,
-    now: DateTime<Utc>,
+    now: SystemTime,
     satisfied: bool,
     distinct: usize,
 }
@@ -71,9 +72,7 @@ fn load() -> Fixture {
     Fixture {
         verifier,
         submission: wire.to_submission().expect("submission decodes"),
-        now: DateTime::parse_from_rfc3339(f["now"].as_str().unwrap())
-            .unwrap()
-            .with_timezone(&Utc),
+        now: affinidi_time::parse_rfc3339(f["now"].as_str().unwrap()).unwrap(),
         satisfied: f["expect"]["satisfied"].as_bool().unwrap(),
         distinct: f["expect"]["distinctVetters"].as_u64().unwrap() as usize,
     }
@@ -181,8 +180,8 @@ fn regenerate_fixture() {
                 declared_relationship: VettingRelationship::None,
                 identity_commitment: "zCommitmentOfThisApplication".into(),
                 card_digest_multibase: "zCardDigest".into(),
-                valid_from: NaiveDate::from_ymd_opt(2026, 9, 20).unwrap(),
-                valid_until: NaiveDate::from_ymd_opt(2027, 1, 18).unwrap(),
+                valid_from: Rfc3339Date::parse("2026-09-20").unwrap(),
+                valid_until: Rfc3339Date::parse("2027-01-18").unwrap(),
                 token_label: String::new(),
                 token_serial: String::new(),
             },
@@ -215,7 +214,8 @@ fn regenerate_fixture() {
         "tokenKey": keys_text(&tvks).unwrap(),
         "vetterLabels": vetter_labels,
         "tokenLabels": token_labels,
-        "now": Utc.with_ymd_and_hms(2026, 9, 22, 12, 0, 0).unwrap().to_rfc3339(),
+        // The form chrono's `to_rfc3339()` wrote when the fixture was frozen.
+        "now": "2026-09-22T12:00:00+00:00",
         "extensions": wire.to_extensions().unwrap(),
         "expect": { "satisfied": true, "distinctVetters": 2 },
     });

@@ -6,8 +6,8 @@
 use affinidi_data_integrity::signer::Signer;
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_secrets_resolver::secrets::{KeyType, Secret};
-use chrono::{Duration, Utc};
 use dtg_credentials::DTGCredential;
+use std::time::{Duration, SystemTime};
 use vti_vtn::VtnError;
 use vti_vtn::verify::{KeyFuture, KeyResolver, PublishedKeysFuture, verify_signed_by};
 
@@ -44,7 +44,7 @@ async fn grant(secrets: &[&Secret]) -> serde_json::Value {
         DID.into(),
         dtg_credentials::IssuerScope::Public,
         "did:example:community".into(),
-        Utc::now() - Duration::seconds(5),
+        SystemTime::now() - Duration::from_secs(5),
         None,
         false,
     )
@@ -87,11 +87,11 @@ async fn vti_key_013_a_retired_suite_is_refused_on_the_network_path() {
     ed_only["proof"] = both["proof"][0].clone();
 
     // Before retirement: the full set verifies, and either proof alone is a stripped set.
-    verify_signed_by(&both, DID, &network, Utc::now())
+    verify_signed_by(&both, DID, &network, SystemTime::now())
         .await
         .unwrap();
     for stripped in [&pq_only, &ed_only] {
-        let err = verify_signed_by(stripped, DID, &network, Utc::now())
+        let err = verify_signed_by(stripped, DID, &network, SystemTime::now())
             .await
             .unwrap_err();
         assert!(err.to_string().contains("VTI-KEY-222"), "{err}");
@@ -100,14 +100,14 @@ async fn vti_key_013_a_retired_suite_is_refused_on_the_network_path() {
     vta_sdk::data_integrity_suites::retire(&["mldsa44-jcs-2024".into()]).expect("retire");
     let _unretire = Unretire;
 
-    let err = verify_signed_by(&pq_only, DID, &network, Utc::now())
+    let err = verify_signed_by(&pq_only, DID, &network, SystemTime::now())
         .await
         .unwrap_err();
     assert!(err.to_string().contains("accepts"), "{err}");
-    verify_signed_by(&ed_only, DID, &network, Utc::now())
+    verify_signed_by(&ed_only, DID, &network, SystemTime::now())
         .await
         .unwrap();
-    verify_signed_by(&both, DID, &network, Utc::now())
+    verify_signed_by(&both, DID, &network, SystemTime::now())
         .await
         .unwrap();
 }

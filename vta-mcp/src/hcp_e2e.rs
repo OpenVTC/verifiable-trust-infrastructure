@@ -129,7 +129,7 @@ async fn keyring_task(
         "type": type_uri,
         "issuer": keyring,
         "recipient": vta_did,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     }))
     .unwrap();
@@ -182,7 +182,7 @@ async fn run(over_tsp: bool) {
                 default_category: "general_preferences".into(),
             }],
             set_by: keyring.clone(),
-            set_at: chrono::Utc::now(),
+            set_at: affinidi_time::now(),
             request: None,
         })
         .await

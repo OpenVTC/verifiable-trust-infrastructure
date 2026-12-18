@@ -35,7 +35,7 @@ use serde_json::Value;
 use tracing::{error, info};
 use vta_key_roles::role_keys::{ExportPolicy, KeySlot, RoleBinding};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -161,7 +161,7 @@ impl Derived {
             assurance_level: self.level.number(),
             export: ExportPolicy::of(role, self.level),
             preview_id: preview_id(&self.did),
-            bound_at: chrono::Utc::now().timestamp(),
+            bound_at: crate::clock::now_secs(),
         }
     }
 }
@@ -180,7 +180,7 @@ fn refusing(did: &str, key_id: &str) -> RoleBinding {
             in_backups: false,
         },
         preview_id: refusing_preview_id(did),
-        bound_at: chrono::Utc::now().timestamp(),
+        bound_at: crate::clock::now_secs(),
     }
 }
 

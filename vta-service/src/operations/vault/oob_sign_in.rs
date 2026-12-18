@@ -105,6 +105,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use trust_tasks_rs::TypeUri;
 use vta_sdk::protocols::backup_management::chunked::{
     sha256_digest_multibase, sha256_from_digest_multibase,
@@ -212,10 +213,8 @@ impl GrantFields {
             approver_key: p.approver_key.to_string(),
             origin: p.origin.to_string(),
             context_digest: p.context_digest.to_string(),
-            not_after: u64::try_from(
-                chrono::DateTime::<chrono::Utc>::from(p.session_ends_at.system_time()).timestamp(),
-            )
-            .unwrap_or(0),
+            not_after: u64::try_from(crate::clock::unix_secs(p.session_ends_at.system_time()))
+                .unwrap_or(0),
             signing_scope: p
                 .signing_scope
                 .map(|s| s.iter().map(|f| f.to_string()).collect())
@@ -225,10 +224,10 @@ impl GrantFields {
 }
 
 /// `sessionEndsAt` (as epoch seconds) as an instant.
-fn not_after_instant(not_after: u64) -> Option<chrono::DateTime<chrono::Utc>> {
+fn not_after_instant(not_after: u64) -> Option<SystemTime> {
     i64::try_from(not_after)
         .ok()
-        .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .and_then(crate::clock::from_unix_secs)
 }
 
 // ─── Outcome types ──────────────────────────────────────────────────────────
@@ -610,7 +609,7 @@ pub async fn authorize(
     secret: &VaultSecret,
     envelope: &Value,
     payload_ext: Option<&Value>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: SystemTime,
 ) -> Result<Option<OobAuthorization>, OobError> {
     let Some(document) = classify(envelope)? else {
         return Ok(None);
@@ -654,13 +653,9 @@ pub async fn authorize(
     }
 
     let issued_at = str_member("issuedAt")
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .and_then(crate::clock::parse)
         .ok_or(OobError::Stale)?;
-    if (now - issued_at.with_timezone(&chrono::Utc))
-        .num_seconds()
-        .abs()
-        > MAX_SKEW_SECS
-    {
+    if crate::clock::secs_between(now, issued_at).abs() > MAX_SKEW_SECS {
         return Err(OobError::Stale);
     }
 
@@ -708,7 +703,7 @@ pub async fn authorize(
                 "requestId": p.request_id,
                 "digest": uv.digest,
                 "device": device_did,
-                "signedAt": now.to_rfc3339(),
+                "signedAt": crate::clock::rfc3339_offset(now),
                 "notAfter": p.not_after,
             });
             let key = grant_replay_key(&envelope_id);
@@ -737,7 +732,7 @@ pub async fn authorize(
                 "signingKeyDid": terms.signing_key_did,
                 "digest": uv.digest,
                 "device": device_did,
-                "signedAt": now.to_rfc3339(),
+                "signedAt": crate::clock::rfc3339_offset(now),
             });
             if !deps
                 .task_consent_ks
@@ -776,10 +771,10 @@ async fn spend_remote_approval(
     deps: &OobDeps<'_>,
     device_did: &str,
     uv: &UvApproval,
-    now: chrono::DateTime<chrono::Utc>,
+    now: SystemTime,
 ) -> Result<(), OobError> {
     if let Some((type_uri, digest)) = &uv.remote_grant {
-        let now_s = u64::try_from(now.timestamp()).unwrap_or(0);
+        let now_s = u64::try_from(crate::clock::unix_secs(now)).unwrap_or(0);
         if consent::consume_grant(deps.task_consent_ks, device_did, type_uri, digest, now_s)
             .await?
             .is_none()
@@ -825,19 +820,15 @@ struct KeyAuthorizationTerms {
 impl KeyAuthorizationTerms {
     /// What a phone is shown as the end: the enrolment's requested end, else
     /// the document's own `expiresAt`, else the remote approval window.
-    fn not_after(
-        &self,
-        envelope: &serde_json::Map<String, Value>,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> u64 {
-        let now_s = u64::try_from(now.timestamp()).unwrap_or(0);
+    fn not_after(&self, envelope: &serde_json::Map<String, Value>, now: SystemTime) -> u64 {
+        let now_s = u64::try_from(crate::clock::unix_secs(now)).unwrap_or(0);
         self.key_expires_at
             .or_else(|| {
                 envelope
                     .get("expiresAt")
                     .and_then(Value::as_str)
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .and_then(|t| u64::try_from(t.timestamp()).ok())
+                    .and_then(crate::clock::parse)
+                    .and_then(|t| u64::try_from(crate::clock::unix_secs(t)).ok())
             })
             .unwrap_or(now_s + REMOTE_WINDOW_SECS)
     }
@@ -850,7 +841,7 @@ impl KeyAuthorizationTerms {
 fn check_key_authorization(
     payload: &Value,
     principal: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: SystemTime,
 ) -> Result<KeyAuthorizationTerms, OobError> {
     let invalid = |why: &str| OobError::DocumentInvalid(why.to_string());
     let obj = payload
@@ -892,12 +883,12 @@ fn check_key_authorization(
         Some(v) => {
             let t = v
                 .as_str()
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .and_then(crate::clock::parse)
                 .ok_or_else(|| invalid("expiresAt must be an RFC 3339 timestamp"))?;
-            if t.with_timezone(&chrono::Utc) <= now {
+            if t <= now {
                 return Err(invalid("expiresAt is in the past"));
             }
-            u64::try_from(t.timestamp()).ok()
+            u64::try_from(crate::clock::unix_secs(t)).ok()
         }
     };
     Ok(KeyAuthorizationTerms {
@@ -958,7 +949,7 @@ fn check_identify(p: &IdentifyPayload) -> Result<(), OobError> {
     Ok(())
 }
 
-fn check_grant(p: &GrantFields, now: chrono::DateTime<chrono::Utc>) -> Result<(), OobError> {
+fn check_grant(p: &GrantFields, now: SystemTime) -> Result<(), OobError> {
     let invalid = |why: &str| Err(OobError::DocumentInvalid(why.to_string()));
     if !is_request_id(&p.request_id) {
         return invalid("requestId must be 16-128 base64url characters");
@@ -1004,7 +995,7 @@ async fn verify_uv_decision(
     unsigned_grant: &Value,
     payload_ext: Option<&Value>,
     grant: &GrantContext<'_>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: SystemTime,
 ) -> Result<UvApproval, OobError> {
     let uv_key: &UvKey = binding.uv_key.as_ref().ok_or(OobError::NoUvKey)?;
     let consent_ext = payload_ext.and_then(|e| e.get(EXT_UV_CONSENT));
@@ -1055,19 +1046,15 @@ async fn verify_uv_decision(
     let issued_at = obj
         .get("issuedAt")
         .and_then(Value::as_str)
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .and_then(crate::clock::parse)
         .ok_or_else(|| bad("the UV decision needs an RFC 3339 issuedAt"))?;
-    if (now - issued_at.with_timezone(&chrono::Utc))
-        .num_seconds()
-        .abs()
-        > MAX_SKEW_SECS
-    {
+    if crate::clock::secs_between(now, issued_at).abs() > MAX_SKEW_SECS {
         return Err(bad("the UV decision is stale"));
     }
     if let Some(exp) = obj.get("expiresAt") {
         let ok = exp
             .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(crate::clock::parse)
             .is_some_and(|t| t > now);
         if !ok {
             return Err(bad("the UV decision has expired"));
@@ -1231,7 +1218,7 @@ pub(crate) async fn verify_uv_key_change_decision(
     decision: &Value,
     expected: &[u8; 32],
     vta_did: Option<&str>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: SystemTime,
 ) -> Result<&'static str, String> {
     let obj = decision
         .as_object()
@@ -1261,19 +1248,15 @@ pub(crate) async fn verify_uv_key_change_decision(
     let issued_at = obj
         .get("issuedAt")
         .and_then(Value::as_str)
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .and_then(crate::clock::parse)
         .ok_or("the change decision needs an RFC 3339 issuedAt")?;
-    if (now - issued_at.with_timezone(&chrono::Utc))
-        .num_seconds()
-        .abs()
-        > MAX_SKEW_SECS
-    {
+    if crate::clock::secs_between(now, issued_at).abs() > MAX_SKEW_SECS {
         return Err("the change decision is stale".into());
     }
     if let Some(exp) = obj.get("expiresAt") {
         let ok = exp
             .as_str()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(crate::clock::parse)
             .is_some_and(|t| t > now);
         if !ok {
             return Err("the change decision has expired".into());
@@ -1366,7 +1349,7 @@ async fn check_pin(
     uv_key: &UvKey,
     message: &str,
     proof: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: SystemTime,
 ) -> Result<(), OobError> {
     use crate::operations::uv_pin::{self, PinRefusal};
     match uv_pin::check(
@@ -1375,7 +1358,7 @@ async fn check_pin(
         uv_key,
         message,
         proof,
-        now.timestamp(),
+        crate::clock::unix_secs(now),
     )
     .await
     {
@@ -1432,7 +1415,7 @@ async fn remote_approval(
     unsigned_grant: &Value,
     consent_ext: Option<&Value>,
     grant: &GrantContext<'_>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: SystemTime,
 ) -> Result<UvApproval, OobError> {
     if consent_ext
         .and_then(|c| c.get("remote"))
@@ -1463,7 +1446,7 @@ async fn remote_approval(
     }
 
     let ks = deps.task_consent_ks;
-    let now_s = u64::try_from(now.timestamp()).unwrap_or(0);
+    let now_s = u64::try_from(crate::clock::unix_secs(now)).unwrap_or(0);
     let digest = grant_digest(unsigned_grant)?;
     let type_uri = unsigned_grant
         .get("type")
@@ -1916,14 +1899,14 @@ mod tests {
     /// access control or consent, whatever the service offered.
     #[test]
     fn a_grant_never_delegates_sign_in_access_control_or_consent() {
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         let grant = |scope: &[&str]| GrantFields {
             request_id: "AAAAAAAAAAAAAAAA".into(),
             session_key: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into(),
             approver_key: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into(),
             origin: "https://vtc.example.com".into(),
             context_digest: sha256_digest_multibase(&[0u8; 32]),
-            not_after: (now.timestamp() + 600) as u64,
+            not_after: (crate::clock::unix_secs(now) + 600) as u64,
             signing_scope: scope.iter().map(|s| s.to_string()).collect(),
         };
         assert!(check_grant(&grant(&["vtc/directory"]), now).is_ok());

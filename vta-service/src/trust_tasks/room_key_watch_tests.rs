@@ -35,7 +35,7 @@ impl vti_rooms::watch::Signals for ToVta {
             "type": vti_rooms::watch::CHANGED_TYPE,
             "issuer": self.host_did,
             "recipient": address,
-            "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         });
         receive_signal(
@@ -349,7 +349,7 @@ async fn past_the_vtas_own_bound_a_room_is_limit_reached() {
                 &format!("did:example:room-{i}"),
                 &host.did,
                 MEDIATOR,
-                Utc::now().timestamp() + 3600,
+                affinidi_time::unix_seconds(crate::clock::now()) + 3600,
             )
             .unwrap();
             member.state.room_key_watches.put(&r).await.unwrap();
@@ -463,7 +463,7 @@ async fn the_sweep_forgets_lapsed_watches_and_those_whose_caller_lost_standing()
     assert_eq!(held(&member).await.len(), 1);
 
     let mut lapsed = held(&member).await.remove(0);
-    lapsed.expires_at = Utc::now().timestamp() - 1;
+    lapsed.expires_at = affinidi_time::unix_seconds(crate::clock::now()) - 1;
     {
         let _g = member.state.room_key_watches.lock().await;
         member.state.room_key_watches.put(&lapsed).await.unwrap();
@@ -499,7 +499,7 @@ async fn act_0_12_completes_a_watch_passing_its_address_through_unaltered() {
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": vti_rooms::watch::WATCH_TYPE,
             "recipient": host.did,
-            "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {
                 "roomId": room.did, "address": address,
                 "sinceVersion": 7, "leaseSeconds": 3600,
@@ -602,9 +602,10 @@ async fn vti_keys_watch_v2_a_live_watch_passes_every_signal_on() {
     let outcome = &answer["payload"]["watches"][0];
     assert_eq!(outcome["armed"], true, "{answer}");
     assert_eq!(outcome["live"], true, "{answer}");
-    let until: chrono::DateTime<Utc> = outcome["expiresAt"].as_str().unwrap().parse().unwrap();
+    let until: std::time::SystemTime =
+        crate::clock::parse(outcome["expiresAt"].as_str().unwrap()).unwrap();
     assert!(
-        until <= Utc::now() + chrono::Duration::seconds(121),
+        until <= crate::clock::now() + std::time::Duration::from_secs(121),
         "the host's 120 s lease"
     );
     assert_eq!(host.received(vti_rooms::watch::WATCH_V2_TYPE), 1);

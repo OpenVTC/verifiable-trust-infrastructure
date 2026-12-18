@@ -6,6 +6,7 @@
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_rooms_dtg::test_support::Party;
 
 use vtc_service::acl::{AdminAuthority, AdminRole, VtcAclEntry, VtcRole, store_acl_entry};
@@ -125,7 +126,7 @@ async fn stored(fix: &Fixture, id: &str, state: &str) {
         "settings": local(&r),
         "state": state,
         "createdBy": "did:key:zAdmin",
-        "createdAt": chrono::Utc::now().to_rfc3339(),
+        "createdAt": vtc_service::clock::rfc3339_offset(SystemTime::now()),
     });
     let _guard = fix.vtc.state.room_storage.lock().await;
     fix.vtc.state.room_storage.put_config(record).await.unwrap();
@@ -915,7 +916,7 @@ async fn vtc_rooms_storage_migrate_refuses_with_its_declared_codes() {
                 "state": "active",
                 "capacityBytes": 1_000,
                 "createdBy": "did:key:zAdmin",
-                "createdAt": chrono::Utc::now().to_rfc3339(),
+                "createdAt": vtc_service::clock::rfc3339_offset(SystemTime::now()),
             }))
             .await
             .unwrap();
@@ -1174,21 +1175,20 @@ mod vta_account {
     use trust_tasks_rs::TrustTask;
     use vta_sdk::sealed_transfer::{
         AssertionProof, ExternalCredentialPayload, InMemoryNonceStore, PresignedEntry,
-        ProducerAssertion, SealedPayloadV1, armor, seal_payload,
+        ProducerAssertion, SealedPayloadV1, armor,
     };
     use vtc_service::rooms::vta_storage::{PeerError, VtaChannel, VtaStorage};
     use vti_common::blob_store::StorageOp;
 
-    const ISSUE: &str = "https://trusttasks.org/spec/external/credentials/issue/0.4";
+    const ISSUE: &str = "https://trusttasks.org/spec/external/credentials/issue/0.5";
     const BUCKET_URL: &str = "https://rooms.invalid/";
 
     /// A VTA holding one account, `known`, this community is bound to: it presigns
-    /// against `rooms.invalid` (which resolves nowhere), sealed to the community's
-    /// key-agreement key. Any other account is `external:notFound`, as the VTA
+    /// against `rooms.invalid` (which resolves nowhere), sealed v3 to the key the
+    /// request carries. Any other account is `external:notFound`, as the VTA
     /// answers an unbound caller.
     struct FakeVta {
         known: &'static str,
-        community_x25519: [u8; 32],
     }
 
     #[async_trait::async_trait]
@@ -1215,7 +1215,9 @@ mod vta_account {
                 presign["prefix"].as_str().unwrap(),
                 presign["objectKey"].as_str().unwrap()
             );
-            let expires_at = (chrono::Utc::now() + chrono::Duration::minutes(5)).to_rfc3339();
+            let expires_at = vtc_service::clock::rfc3339_offset(
+                SystemTime::now() + vtc_service::clock::minutes(5),
+            );
             let requests = presign["requests"]
                 .as_array()
                 .unwrap()
@@ -1245,8 +1247,15 @@ mod vta_account {
                     expires_at,
                 },
             ));
-            let bundle = seal_payload(
-                &self.community_x25519,
+            // `issue/0.5` Conformance item 13: v3 to the request's `sealingKey`.
+            let key = vta_sdk::sealed_transfer::MlKem1024PublicKey::from_multibase(
+                payload["sealingKey"]
+                    .as_str()
+                    .expect("0.5 carries sealingKey"),
+            )
+            .expect("a valid ML-KEM-1024 key");
+            let bundle = vta_sdk::sealed_transfer::seal_payload_to(
+                &vta_sdk::sealed_transfer::Recipient::MlKem1024(key),
                 [7u8; 16],
                 ProducerAssertion {
                     producer_did: "did:key:zVta".into(),
@@ -1276,14 +1285,10 @@ mod vta_account {
         rand::fill(&mut bytes);
         let mut secret = Secret::generate_x25519(None, Some(&bytes)).unwrap();
         secret.id = format!("{TEST_VTC_DID}#key-1");
-        let public: [u8; 32] = secret.get_public_bytes().try_into().unwrap();
         let (resolver, _h) = ThreadedSecretsResolver::new(None).await;
         resolver.insert(secret).await;
         let link = Arc::new(VtaStorage::new(
-            Arc::new(FakeVta {
-                known: "eu-r2",
-                community_x25519: public,
-            }),
+            Arc::new(FakeVta { known: "eu-r2" }),
             TEST_VTC_DID.into(),
             Arc::new(resolver),
         ));
@@ -1313,7 +1318,7 @@ mod vta_account {
             "auth": through_vta("eu-r2"),
             "state": "active",
             "createdBy": "did:key:zAdmin",
-            "createdAt": chrono::Utc::now().to_rfc3339(),
+            "createdAt": vtc_service::clock::rfc3339_offset(SystemTime::now()),
         });
         let _guard = fix.vtc.state.room_storage.lock().await;
         fix.vtc.state.room_storage.put_config(record).await.unwrap();

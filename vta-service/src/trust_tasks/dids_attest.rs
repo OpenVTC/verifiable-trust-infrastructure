@@ -55,7 +55,7 @@ pub(super) async fn handle_attest(
                 "kind": payload.kind,
                 "document": attested.document,
                 "proofs": attested.proofs,
-                "created": attested.created.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "created": crate::clock::rfc3339_secs(attested.created),
             });
             // Through the generated response type, which checks it against
             // the schema on the way out; the document itself is answered as

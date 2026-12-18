@@ -21,6 +21,7 @@ mod cli;
 mod commands;
 mod config;
 mod exit;
+mod picker;
 mod rooms_profile;
 mod setup;
 

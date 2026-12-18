@@ -21,11 +21,12 @@
 //! enumerate them, and corrects either side. A badge change [`kick`]s it; otherwise it runs
 //! on its tick.
 
+use crate::clock;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
@@ -249,7 +250,7 @@ pub struct Projector {
     state: AppState,
     client: Arc<dyn TrustRegistryClient>,
     authority: String,
-    last_verify: Option<DateTime<Utc>>,
+    last_verify: Option<SystemTime>,
 }
 
 impl Projector {
@@ -264,10 +265,10 @@ impl Projector {
 
     /// One pass: a verify when one is due, then a reconcile. Errors are logged.
     pub async fn run_once(&mut self) {
-        let now = Utc::now();
+        let now = SystemTime::now();
         if self
             .last_verify
-            .is_none_or(|l| l + chrono::Duration::seconds(VERIFY_SECONDS) <= now)
+            .is_none_or(|l| l + clock::seconds(VERIFY_SECONDS) <= now)
         {
             self.last_verify = Some(now);
             if let Err(e) = verify(&self.state, self.client.as_ref()).await {

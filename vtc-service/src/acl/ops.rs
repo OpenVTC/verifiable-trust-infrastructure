@@ -31,10 +31,11 @@
 // versions it speaks until it moves for another reason.
 #![allow(deprecated)]
 
+use crate::clock;
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use tracing::info;
 
@@ -418,7 +419,7 @@ pub(crate) async fn list_entries(
             // Resource grants (phase C3) answer for the capability they hold
             // in full; a maintainer's or creator's grade is not the capability
             // (`crate::acl::resource_grant`).
-            let now = chrono::Utc::now();
+            let now = SystemTime::now();
             held.extend(
                 e.resource_grants
                     .iter()
@@ -1272,8 +1273,8 @@ pub(crate) fn entry_from_v0_2(e: &Value) -> Result<VtcAclEntry, EntryParseError>
         .get("expiresAt")
         .and_then(Value::as_str)
         .map(|s| {
-            DateTime::parse_from_rfc3339(s)
-                .map(|t| t.timestamp() as u64)
+            affinidi_time::parse_rfc3339(s)
+                .map(|t| clock::unix_secs(t) as u64)
                 .map_err(|e| EntryParseError::Malformed(format!("expiresAt: {e}")))
         })
         .transpose()?;
@@ -1388,8 +1389,8 @@ pub(crate) async fn plan_update_v0_2(
         Some(v) => {
             next.expires_at = Some(
                 v.as_str()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|t| t.timestamp() as u64)
+                    .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
+                    .map(|t| clock::unix_secs(t) as u64)
                     .ok_or_else(|| {
                         UpdateV03Error::Parse(EntryParseError::Malformed(
                             "expiresAt is an RFC 3339 date-time".into(),
@@ -1581,7 +1582,7 @@ pub(crate) async fn ensure_admin_sister_record(
                 did: did.to_string(),
                 passkeys: Vec::new(),
                 extensions: Value::Null,
-                created_at: Utc::now(),
+                created_at: SystemTime::now(),
             },
         )
         .await?;
@@ -2264,7 +2265,7 @@ mod tests {
                 resource: "git-repo:github.com/acme/repo_1".parse().unwrap(),
                 grade: Some(crate::acl::resource_grant::RepoGrade::Own),
                 delegated_by: "did:key:zGranter".into(),
-                granted_at: "2026-10-01T00:00:00Z".parse().unwrap(),
+                granted_at: affinidi_time::parse_rfc3339("2026-10-01T00:00:00Z").unwrap(),
                 expires_at: None,
                 reason: Some("private reason".into()),
                 subject_was_member: true,

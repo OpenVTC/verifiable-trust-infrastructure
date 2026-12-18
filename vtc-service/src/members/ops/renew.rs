@@ -27,9 +27,11 @@
 //! 5. Update the Member row with the new VMC + VAC ids.
 //! 6. Emit `MembershipRenewed` audit.
 
+use crate::clock;
 use affinidi_status_list::StatusPurpose;
 use serde::Serialize;
 use serde_json::{Value as JsonValue, json};
+use std::time::SystemTime;
 use tracing::info;
 use uuid::Uuid;
 
@@ -112,11 +114,12 @@ pub(crate) async fn renew_inner(
             )
         })?;
 
-    let signer = state.credential_signer.as_ref().ok_or_else(|| {
+    state.credential_signer.as_ref().ok_or_else(|| {
         AppError::Internal(
             "credential signer not initialised — cannot renew (run setup first)".into(),
         )
     })?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
 
     let status_list_state =
         status_list::get_state(&state.status_lists_ks, StatusPurpose::Revocation)
@@ -187,7 +190,7 @@ pub(crate) async fn renew_inner(
     // 4. Build VMC + role VAC.
     let vmc_id = format!("urn:uuid:{}", Uuid::new_v4());
     let vmc = build_vmc(
-        signer,
+        &issuer,
         VmcParams::new(&caller_did)
             .with_id(vmc_id.clone())
             .with_status_ref(status_ref)
@@ -200,7 +203,7 @@ pub(crate) async fn renew_inner(
         .await?
         .ok_or_else(|| AppError::Internal("ACL row disappeared mid-renewal".into()))?;
     let role_vac = build_role_vac(
-        signer,
+        &issuer,
         RoleVacParams::new(&caller_did, role_vac_acl.role.clone()).with_id(vac_id.clone()),
     )
     .await?;
@@ -317,7 +320,7 @@ async fn evaluate_personhood(
         .ok_or_else(|| AppError::Internal(format!("active personhood policy {id} not found")))?;
     let compiled = compile_policy(&policy.rego_source, policy.id)?;
     let asserted_at_seconds_ago: JsonValue = match member.personhood_asserted_at {
-        Some(t) => json!((chrono::Utc::now() - t).num_seconds().max(0)),
+        Some(t) => json!(clock::secs_between(SystemTime::now(), t).max(0)),
         None => JsonValue::Null,
     };
     // `community_did` is carried here too, even though renewal presents

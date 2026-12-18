@@ -37,6 +37,7 @@ fn is_1_3(doc: &TrustTask<Value>) -> bool {
 }
 
 /// Read `doc`'s payload against its version's generated type.
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
     if is_1_3(doc) {
         super::helpers::parse_payload::<vti_specs::vta::dids::keys::revoke::v1_3::Payload>(doc)
@@ -54,6 +55,7 @@ fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
 
 /// `response` through `doc`'s version's generated response type, which checks
 /// it against the schema on the way out.
+#[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOutcome> {
     let checked = if is_1_3(doc) {
         serde_json::from_value::<vti_specs::vta::dids::keys::revoke::v1_3::Response>(response)
@@ -115,11 +117,8 @@ pub(crate) fn step_up_reason(
     let since = published
         .or_else(|| {
             requested_since
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                .map(|t| {
-                    t.with_timezone(&chrono::Utc)
-                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                })
+                .and_then(crate::clock::parse)
+                .map(crate::clock::rfc3339_secs)
         })
         .unwrap_or_else(|| "the stated time".to_string());
     let base = plan.base_version_id.as_deref().unwrap_or("?");
@@ -185,9 +184,7 @@ pub(super) async fn handle_keys_revoke(
         DidStores::from_state(state),
         auth,
         &type_uri,
-        doc.issued_at
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
+        doc.issued_at.as_ref().map(|t| t.system_time()),
         &doc.payload,
     )
     .await;

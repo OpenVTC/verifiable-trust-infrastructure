@@ -11,7 +11,6 @@ pub mod seeds;
 pub mod wrapping;
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
-use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use multibase::Base;
 use vti_common::slip10::{DerivationPath, ExtendedSigningKey};
@@ -28,7 +27,11 @@ pub fn encode_private_multibase(key_type: &KeyType, raw_bytes: &[u8]) -> String 
     let mut buf = Vec::with_capacity(codec.len() + raw_bytes.len());
     buf.extend_from_slice(codec);
     buf.extend_from_slice(raw_bytes);
-    multibase::encode(Base::Base58Btc, &buf)
+    // Base58BTC over the prefixed bytes, except for a key type with no private
+    // multicodec (`mlkem768x25519`, keys/_shared/0.5 §10.4): its unprefixed
+    // seed goes under base64url, so no prefix-sniffing reader can take it for
+    // another algorithm's key.
+    multibase::encode(key_type.private_multibase_base(), &buf)
 }
 
 /// Encode raw public key bytes as multibase (Base58BTC) with multicodec prefix.
@@ -62,7 +65,7 @@ pub async fn save_key_record(
     seed_id: Option<u32>,
     purpose: KeyPurpose,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let record = KeyRecord {
         owner: None,
         owner_handle: None,
@@ -80,8 +83,8 @@ pub async fn save_key_record(
         exportable: None,
         origin: KeyOrigin::Derived,
         purpose: Some(purpose),
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     keys_ks.insert(store_key(key_id), &record).await?;
     Ok(())

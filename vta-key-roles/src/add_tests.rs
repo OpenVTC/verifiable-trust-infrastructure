@@ -1,9 +1,8 @@
 //! What `vta/dids/keys/add` writes into a document (`vta/dids/keys/add/1.2`
 //! items 1 – 3; CONVENTIONS §2.1, §2.2, §14; VTI-KEY-071, VTI-KEY-150).
 
-use chrono::{TimeZone, Utc};
 use serde_json::{Value, json};
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use super::*;
 use crate::{RevokedKey, RoleKey, check_key_role_identity, fragment_for, render};
@@ -200,7 +199,7 @@ fn a_revoked_key_stays_revoked_and_last() {
     let revoked = RevokedKey {
         key_type: KeyType::Ed25519,
         public_key: vec![8; 32],
-        compromised_since: Utc.with_ymd_and_hms(2026, 11, 1, 0, 0, 0).unwrap(),
+        compromised_since: affinidi_time::parse_rfc3339("2026-11-01T00:00:00Z").unwrap(),
     };
     let doc = rendered_with(&layout(), std::slice::from_ref(&revoked));
     let added = add_key(

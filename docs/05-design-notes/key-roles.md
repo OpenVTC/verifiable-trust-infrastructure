@@ -59,7 +59,7 @@ A VTA, a VTC or a VTN signs two very different kinds of thing with one DID.
 | Kind | Examples | Who relies on it, and for how long |
 |---|---|---|
 | **Decisions** | membership credentials, role credentials, endorsements, **status lists** | Third parties, for months or years, usually without ever contacting the node |
-| **Traffic** | Trust Task responses, DIDComm/TSP messages, invitations, audit checkpoints | The immediate recipient, once |
+| **Traffic** | Trust Task responses, DIDComm/TSP messages, invitation links, audit checkpoints | The immediate recipient, once |
 
 Today one Ed25519 key signs both. `create_did_webvh` mints one key into `authentication` and `assertionMethod`, and that same key is the did:webvh log's `updateKeys`. So:
 
@@ -184,7 +184,7 @@ One key has exactly one role (VTI-KEY-071), and key material is never reused acr
 | Role | Kind | Signs / used for | Relationship | Custody | Origin |
 |---|---|---|---|---|---|
 | `attestation` | signing | Decisions: every credential the node issues, status lists, endorsements (VTI-KEY-080) | `assertionMethod` only | **VTA only**. At level 3, never exportable and never in a backup | level 3: generated. Level 2: derived or generated |
-| `operational` | signing | Traffic: Trust Task request/response, DIDComm/TSP signatures, invitations, audit checkpoints (VTI-KEY-081) | `authentication` only | may be held by the node's service process (VTI-KEY-114) | derived |
+| `operational` | signing | Traffic: Trust Task request/response, DIDComm/TSP signatures, invitation links (an invitation credential is an attestation artefact), audit checkpoints (VTI-KEY-081) | `authentication` only | may be held by the node's service process (VTI-KEY-114) | derived |
 | `messaging` | **encryption** | Key agreement for TSP and DIDComm; signs nothing | `keyAgreement` only | may be held by the service process | derived, as native X25519 |
 | `update` | signing | Entries in the DID's own history | **none** (VTI-KEY-093) | routine key: VTA only. Recovery key (level 3): **outside the VTA** | as `attestation` |
 | `authenticator` | signing, held by a person | A person's WebAuthn assertions; never a Data Integrity proof | `authentication` only | the person's authenticator, on a persona DID (VTI-KEY-154/155) | the passkey |
@@ -198,7 +198,7 @@ The roles are not a taxonomy for its own sake. Each one exists because a stolen 
 | Role | A stolen copy lets an attacker | The damage lasts | It is undone by | So the key is |
 |---|---|---|---|---|
 | `attestation` | Issue membership and role credentials, forge endorsements, **rewrite the status list** and re-admit everyone removed | Months to years: the credentials sit in holders' wallets and verifiers' caches, and most verifiers never contact the issuer | Revocation with a stated compromise time, re-signing every status list, re-issuing every credential in force, and every verifier re-resolving (VTI-KEY-126, 134, 149) | Held only by the VTA, signed through an oracle that constrains what it signs (VTI-VTA-004 to 007), changed only with preview-bound step-up and two approvers. At level 3, generated and in no backup |
-| `operational` | Forge one Trust Task reply, invitation or audit checkpoint, as the node | Until the recipient's next check, which is immediate: traffic is verified live, by the party it was sent to, once | Rotation. No credential is affected, nothing is re-issued | Allowed in the service process, which needs it a thousand times a day. Rotated routinely with overlap |
+| `operational` | Forge one Trust Task reply, invitation link or audit checkpoint, as the node | Until the recipient's next check, which is immediate: traffic is verified live, by the party it was sent to, once | Rotation. No credential is affected, nothing is re-issued | Allowed in the service process, which needs it a thousand times a day. Rotated routinely with overlap |
 | `messaging` | **Read** everything encrypted to the node, including traffic recorded before the theft. Forge nothing | Backwards without limit, forwards until rotation | Rotation, for the future only | Held where decryption happens, which is the service process. Rotated on a schedule. Never computed from a signing key, so a leaked signing key does not read traffic and a leaked encryption key does not forge |
 | `update` | **Rewrite the identity**: publish new keys and new services, and lock the operator out. Everything above follows | Permanent, unless a key the attacker never reached can take the DID back | The pre-committed successor (routine), or the recovery key (level 3) | Routine key in the VTA only, with its successor committed in the log. Recovery key outside the VTA, with a witness that refuses any entry dropping it |
 | `authenticator` | Pass as the person being present: step up, approve, sign in | Until the passkey is removed | Removing the passkey from the persona | Held only by the person's authenticator. Never by a VTA, and never on a service DID, so no VTA-held key can ever pass for the person |

@@ -17,10 +17,11 @@
 //! Closes the Phase-0 behavioural gate (Checkpoint E in the plan).
 
 use std::sync::Arc;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::{Duration as ChronoDuration, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -118,7 +119,7 @@ async fn post_document(fix: &Fixture, type_uri: &str, payload: Value) -> (Status
     let doc = json!({
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": clock::secs(SystemTime::now()),
         "recipient": fix.recipient,
         "issuer": "did:key:z6MkAnonymousInstallCaller",
         "payload": payload,
@@ -152,7 +153,7 @@ async fn mint_install(fix: &Fixture) -> String {
     let minted =
         mint_passkey_install_token(&fix.install_signer, "did:webvh:vtc.example.com:abc", 600)
             .expect("mint install token");
-    let exp = Utc::now() + ChronoDuration::seconds(600);
+    let exp = SystemTime::now() + clock::seconds(600);
     fix.install_store
         .record_issued_passkey(
             &minted.jti,

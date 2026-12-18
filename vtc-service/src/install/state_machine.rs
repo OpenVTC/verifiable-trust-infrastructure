@@ -26,8 +26,9 @@
 //! Axum tasks so two `start_claim` calls on the same JTI cannot
 //! both pass the "claimed_at not set within the window" check.
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -85,7 +86,8 @@ pub enum InstallTokenState {
     Issued {
         /// Wall-clock expiry; once exceeded, the token cannot
         /// progress to `Consumed`.
-        exp: DateTime<Utc>,
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        exp: SystemTime,
         /// Raw 32 cnonce bytes; the WebAuthn ceremony's
         /// `clientDataJSON.challenge` is validated against this.
         #[serde(with = "raw_bytes_b64")]
@@ -97,7 +99,8 @@ pub enum InstallTokenState {
         /// Wall-clock when an in-flight `start_claim` set the
         /// ceremony lock. `None` means no ceremony has been
         /// initiated since issuance.
-        claimed_at: Option<DateTime<Utc>>,
+        #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+        claimed_at: Option<SystemTime>,
         /// Argon2id PHC hash of the out-of-band claim code the
         /// invitee must supply at claim-start. `None` for
         /// pre-claim-secret rows (legacy data and first-admin
@@ -129,7 +132,8 @@ pub enum InstallTokenState {
     /// idempotency / audit; a later `start_claim` for the same JTI
     /// returns [`AppError::Unauthorized`].
     Consumed {
-        at: DateTime<Utc>,
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        at: SystemTime,
         /// Target admin DID the invite was minted for, copied
         /// forward from the `Issued` state on transition so the
         /// invites-list UI can render the consumer alongside the
@@ -332,7 +336,7 @@ impl InstallTokenStore {
         jti: &Uuid,
         cnonce: [u8; 32],
         ephemeral_signing_key: [u8; 32],
-        exp: DateTime<Utc>,
+        exp: SystemTime,
         claim_secret_hash: Option<String>,
         admin_did: Option<String>,
     ) -> Result<(), AppError> {
@@ -357,7 +361,7 @@ impl InstallTokenStore {
         jti: &Uuid,
         cnonce: [u8; 32],
         ephemeral_signing_key: [u8; 32],
-        exp: DateTime<Utc>,
+        exp: SystemTime,
         claim_secret_hash: Option<String>,
         authority: InvitedAuthority,
     ) -> Result<(), AppError> {
@@ -440,13 +444,13 @@ impl InstallTokenStore {
                 admin_did,
                 authority,
             } => {
-                let now = Utc::now();
+                let now = SystemTime::now();
                 if now >= exp {
                     return Err(AppError::Unauthorized("install token expired".into()));
                 }
                 if let Some(prev) = claimed_at {
-                    let elapsed = now - prev;
-                    if elapsed < Duration::seconds(ENROLLMENT_CLAIM_WINDOW_SECS as i64) {
+                    let elapsed = clock::since(now, prev);
+                    if elapsed < clock::seconds(ENROLLMENT_CLAIM_WINDOW_SECS as i64) {
                         return Err(AppError::Conflict(
                             "install ceremony already in progress".into(),
                         ));
@@ -505,7 +509,7 @@ impl InstallTokenStore {
                 authority,
                 ..
             } => {
-                let now = Utc::now();
+                let now = SystemTime::now();
                 if now >= exp {
                     return Err(AppError::Unauthorized("install token expired".into()));
                 }
@@ -768,7 +772,8 @@ impl InstallTokenStore {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PendingEmergencyBootstrap {
     pub operator_hostname: String,
-    pub invoked_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub invoked_at: SystemTime,
     /// The DIDs whose access it changed: the recovery DID it installs as the
     /// new administrator, then every administrator it wiped — what the
     /// acknowledge item's `vtc/operator/offline-write/0.2` record names.
@@ -795,7 +800,8 @@ pub struct PendingBreakGlassAcl {
     #[serde(default)]
     pub contexts: Vec<String>,
     pub operator_hostname: String,
-    pub invoked_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub invoked_at: SystemTime,
     /// The administrators holding a role when the write was made — who must
     /// acknowledge it (VTI-VTC-023). Empty in a marker written before this
     /// was recorded; the daemon then asks every administrator.
@@ -833,7 +839,7 @@ mod tests {
         claim_secret_hash: Option<String>,
     ) -> Uuid {
         let jti = Uuid::new_v4();
-        let exp = Utc::now() + Duration::seconds(ttl);
+        let exp = SystemTime::now() + clock::seconds(ttl);
         store
             .record_issued(
                 &jti,
@@ -910,8 +916,9 @@ mod tests {
             ref mut claimed_at, ..
         } = state
         {
-            *claimed_at =
-                Some(Utc::now() - Duration::seconds((ENROLLMENT_CLAIM_WINDOW_SECS as i64) + 10));
+            *claimed_at = Some(
+                SystemTime::now() - clock::seconds((ENROLLMENT_CLAIM_WINDOW_SECS as i64) + 10),
+            );
         }
         store.ks.insert(key, &state).await.unwrap();
 
@@ -936,7 +943,7 @@ mod tests {
         let key = token_key(&jti);
         let mut state: InstallTokenState = store.ks.get(key.clone()).await.unwrap().unwrap();
         if let InstallTokenState::Issued { ref mut exp, .. } = state {
-            *exp = Utc::now() - Duration::seconds(1);
+            *exp = SystemTime::now() - clock::seconds(1);
         }
         store.ks.insert(key, &state).await.unwrap();
 
@@ -1029,10 +1036,10 @@ mod tests {
     #[tokio::test]
     async fn state_machine_serde_round_trip() {
         let state = InstallTokenState::Issued {
-            exp: Utc::now() + Duration::seconds(60),
+            exp: SystemTime::now() + clock::seconds(60),
             cnonce: [0xAB; 32],
             ephemeral_signing_key: [0xCD; 32],
-            claimed_at: Some(Utc::now()),
+            claimed_at: Some(SystemTime::now()),
             claim_secret_hash: Some("$argon2id$stub".into()),
             admin_did: Some("did:key:zSerdeRoundTrip".into()),
             authority: Some(Box::new(InvitedAuthority::community_admin(
@@ -1084,7 +1091,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
         };
         let store = Store::open(&cfg).unwrap();
-        let exp = Utc::now() + Duration::seconds(600);
+        let exp = SystemTime::now() + clock::seconds(600);
         let admin = "did:key:zTestAdmin".to_string();
 
         // Bare write — confirms the secret is plaintext-visible without
@@ -1160,7 +1167,7 @@ mod tests {
             data_dir: dir.path().to_path_buf(),
         };
         let store = Store::open(&cfg).unwrap();
-        let exp = Utc::now() + Duration::seconds(600);
+        let exp = SystemTime::now() + clock::seconds(600);
 
         // Legacy plaintext write.
         let jti = Uuid::new_v4();

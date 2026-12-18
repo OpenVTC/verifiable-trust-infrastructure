@@ -722,6 +722,7 @@ async fn update_acl_via_didcomm_carries_every_member() {
         allowed_keys: Some(Some(vec!["tenant-key-a".into()])),
         capabilities: None,
         purposes: None,
+        attestation_grants: None,
     };
     client.update_acl("did:key:zAdmin", req).await.unwrap();
 

@@ -46,7 +46,10 @@ pub use vta_backup::{backup_bundle_store, backup_bundle_sweeper};
 /// feature gates the same `TeeConfig` / `TeeMode` items, wired to
 /// `vta-config/tee` in `Cargo.toml`.
 pub use vta_config as config;
+#[cfg(test)]
+mod chrono_forms_tests;
 pub mod cli_store;
+pub(crate) mod clock;
 /// Retired `config.toml` settings: commented out at boot and by `vta config migrate`.
 pub mod config_migrate;
 /// Shared mid-layer services (trust-context store, sealed-transfer seal
@@ -94,6 +97,10 @@ pub mod scid_floors;
 pub mod seed_move;
 pub use vta_support::seal;
 pub use vta_support::sealed_nonce_store;
+/// The first-boot authority the VTA's own level-2 identity is minted on
+/// (VTI-VTA-008): setup's, or a TEE first boot's.
+#[cfg(any(feature = "setup", all(feature = "tee", feature = "webvh")))]
+pub mod first_boot;
 pub mod server;
 /// The setup engine `vta setup` runs, usable by an application that runs a
 /// VTA in its own process (see [`server::run_with`]).

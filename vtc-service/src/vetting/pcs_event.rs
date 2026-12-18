@@ -24,9 +24,11 @@
 //! the criterion that publishes the event — deliberately not a Trust Task, because a task the
 //! vetter could send is a task a vetter could be made to send.
 
-use chrono::{DateTime, NaiveDate, Utc};
+use std::time::SystemTime;
+
 use serde::{Deserialize, Serialize};
 use vti_common::error::AppError;
+use vti_rooms::clock::Day;
 
 use super::pcs::{HiddenVettingConfig, HiddenVettingEvent};
 use crate::server::AppState;
@@ -39,9 +41,10 @@ pub struct EventRequestRecord {
     /// The tier the vetter picked from the published menu.
     pub tier: String,
     /// The days they expect to be vetting, inside the event's own.
-    pub start_date: NaiveDate,
-    pub end_date: NaiveDate,
-    pub requested_at: DateTime<Utc>,
+    pub start_date: Day,
+    pub end_date: Day,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub requested_at: SystemTime,
 }
 
 /// Where a vetter's request stands, as the task reports it.
@@ -93,8 +96,8 @@ pub async fn request(
     member_did: &str,
     event_id: &str,
     tier: &str,
-    window: (NaiveDate, NaiveDate),
-    now: DateTime<Utc>,
+    window: (Day, Day),
+    now: SystemTime,
 ) -> Result<(EventState, usize, HiddenVettingEvent), AppError> {
     if !super::vetter_eligible(state, member_did, "vetter", now).await? {
         return Err(AppError::Forbidden(format!(
@@ -115,7 +118,7 @@ pub async fn request(
             "`{tier}` is not a tier `{event_id}` publishes"
         )));
     }
-    if now.date_naive() > event.closes_after() {
+    if Day::of(now) > event.closes_after() {
         return Err(AppError::Conflict(format!(
             "event `{event_id}` closed after {}",
             event.closes_after()
@@ -216,12 +219,12 @@ pub async fn gate(
     config: &HiddenVettingConfig,
     member_did: &str,
     label: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     let Some(event) = event_of(config, label) else {
         return Ok(());
     };
-    let today = now.date_naive();
+    let today = Day::of(now);
     if today > event.closes_after() {
         return Err(AppError::Forbidden(format!(
             "event `{}` closed after {}",
@@ -298,4 +301,22 @@ pub async fn quota(
     Ok(event
         .tier(&row.tier)
         .map_or(config.drip_per_tick, |t| t.drip_per_tick))
+}
+
+#[cfg(test)]
+mod chrono_fixtures {
+    use super::*;
+
+    /// Reads `json` as chrono wrote it and writes it back: it must come out unchanged.
+    fn round_trips<T: serde::Serialize + serde::de::DeserializeOwned>(json: &str) {
+        let parsed: T = serde_json::from_str(json).expect(json);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn a_stored_event_request_written_by_chrono_round_trips() {
+        round_trips::<EventRequestRecord>(
+            r#"{"tier":"in-person","startDate":"2026-10-12","endDate":"2026-10-14","requestedAt":"2026-09-01T08:00:00.500Z"}"#,
+        );
+    }
 }

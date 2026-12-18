@@ -96,6 +96,7 @@ mod install_claim;
 mod install_claim_v0_3;
 mod install_flow;
 mod invitations;
+mod issuer_census;
 mod join_didcomm;
 mod join_requests;
 mod join_tsp;

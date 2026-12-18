@@ -392,6 +392,9 @@
               "application/json": {}
             }
           },
+          "304": {
+            "description": "Not modified: If-None-Match names the current ETag"
+          },
           "404": {
             "description": "Unknown or unprovisioned purpose"
           },
@@ -4053,7 +4056,8 @@
         "required": [
           "transportFindings",
           "failedJobs",
-          "backingOff"
+          "backingOff",
+          "statusLists"
         ],
         "properties": {
           "backingOff": {
@@ -4077,6 +4081,13 @@
                 "type": "null"
               }
             ]
+          },
+          "statusLists": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PublicationStatus"
+            },
+            "description": "Publication of the signed status lists (decision D7): each list is\nsigned when it changes and served as stored. `current` is `true` only\nwhen the publisher's last look found the stored copy's digest equal to\nthe digest of the list and of the issuer now signing it; `false` before\nthe first look, while a change is unsigned (at key assurance level 2,\nthe community's VTA did not answer or refused — verifiers get the last\nsigned copy, so a revocation since then is not yet published), and\nafter a key rotation or raise until the list is signed again. Derived\nat each look, so it goes `true` again once a signature lands (R6.2)."
           },
           "transportFindings": {
             "type": "array",
@@ -4975,6 +4986,54 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          }
+        }
+      },
+      "PublicationStatus": {
+        "type": "object",
+        "description": "One list's publication, as diagnostics report it.",
+        "required": [
+          "purpose",
+          "current",
+          "consecutiveFailures"
+        ],
+        "properties": {
+          "consecutiveFailures": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Attempts failed in a row.",
+            "minimum": 0
+          },
+          "current": {
+            "type": "boolean",
+            "description": "`true` only when the publisher's last look found the stored copy's\ndigest equal to the digest of the list as it stands and the issuer\nthat now signs it; `false` before any look, while the list is unsigned,\nand after a rotation or raise until it is signed again. Goes `true`\nagain once a signature lands (R6.2)."
+          },
+          "failingSince": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Since when signing has been failing."
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last failure, as logged."
+          },
+          "lastSignedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When this process last stored a signed copy."
+          },
+          "purpose": {
+            "type": "string",
+            "description": "`revocation` or `suspension`."
           }
         }
       },
@@ -70177,6 +70236,56 @@
             "type": "string",
             "description": "The absolute DID URL of the verification method in the community's DID document that publishes `recipientKey`: its signing key, by role.",
             "maxLength": 1200,
+            "minLength": 6,
+            "pattern": "^did:[a-z0-9]+:[^#?/\\s]+#[^\\s]+$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcStorageCredentialsRecipientV0_4Ext": {
+        "type": "object",
+        "description": "Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework.",
+        "additionalProperties": true,
+        "minProperties": 1
+      },
+      "VtcStorageCredentialsRecipientV0_4Response": {
+        "type": "object",
+        "description": "The Ed25519 key the community opens a sealed block with, and where its DID document publishes it.",
+        "required": [
+          "communityDid",
+          "verificationMethod",
+          "recipientKey"
+        ],
+        "properties": {
+          "communityDid": {
+            "type": "string",
+            "description": "The community's DID: the document's `issuer`, stated in the payload so the answer still names it once separated from its envelope.",
+            "maxLength": 1000,
+            "minLength": 5,
+            "pattern": "^did:[a-z0-9]+:[^#?/\\s]+$"
+          },
+          "ext": {
+            "$ref": "#/components/schemas/VtcStorageCredentialsRecipientV0_4Ext"
+          },
+          "kemKey": {
+            "type": "string",
+            "description": "The community's X-Wing (ML-KEM-768 + X25519) encapsulation key, 1216 bytes base64url without padding, for the post-quantum sealed transfer v2 (`vta-sealed-transfer/v2`). A producer that implements v2 SHOULD seal a credential to it rather than to `recipientKey`: a storage credential is long-lived, which is the case harvest-now-decrypt-later is about. It is authenticated exactly as `recipientKey` is, by the response's proof or an authenticated transport, and a producer MUST NOT accept one it could not accept `recipientKey` from. Absent from a community that opens v1 only.",
+            "pattern": "^[A-Za-z0-9_-]{1622}$"
+          },
+          "mlKem1024Key": {
+            "type": "string",
+            "description": "The community's ML-KEM-1024 encapsulation key (US NIST FIPS 203), 1568 bytes base64url without padding, for the post-quantum sealed transfer v3 (`vta-sealed-transfer/v3`). A producer that implements v3 SHOULD seal a credential to it rather than to `kemKey` or `recipientKey`. It is authenticated exactly as `recipientKey` is, and a producer MUST NOT accept one it could not accept `recipientKey` from. A producer MUST NOT seal with another suite because this value fails to decode to an ML-KEM-1024 encapsulation key FIPS 203 §7.2 accepts: it refuses the response. Absent from a community that does not open v3.",
+            "pattern": "^[A-Za-z0-9_-]{2091}$"
+          },
+          "recipientKey": {
+            "type": "string",
+            "description": "That Ed25519 public key, as its `did:key`. A sealed block's recipient is this key's X25519 derivation, for a v1 seal.",
+            "pattern": "^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]+$"
+          },
+          "verificationMethod": {
+            "type": "string",
+            "description": "The absolute DID URL of the verification method in the community's DID document that publishes `recipientKey`: its signing key, by role. Up to 8,192 characters, the bound the registry sets for a DID URL member.",
+            "maxLength": 8192,
             "minLength": 6,
             "pattern": "^did:[a-z0-9]+:[^#?/\\s]+#[^\\s]+$"
           }

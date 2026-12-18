@@ -160,7 +160,7 @@ impl ResolveRateLimiter {
 #[cfg_attr(not(feature = "webvh"), allow(dead_code))]
 enum Selector {
     Current,
-    Time(chrono::DateTime<chrono::Utc>),
+    Time(std::time::SystemTime),
     Id(String),
 }
 
@@ -257,9 +257,7 @@ fn selector_of(payload: &t::Payload) -> Result<Selector, Failure> {
     match (&payload.version_time, &payload.version_id) {
         // Rule 4: the schema cannot say "at most one".
         (Some(_), Some(_)) => Err(Failure::InvalidDid),
-        (Some(at), None) => Ok(Selector::Time(chrono::DateTime::<chrono::Utc>::from(
-            at.system_time(),
-        ))),
+        (Some(at), None) => Ok(Selector::Time(at.system_time())),
         (None, Some(id)) => Ok(Selector::Id(id.as_str().to_string())),
         (None, None) => Ok(Selector::Current),
     }
@@ -373,10 +371,7 @@ async fn resolve_webvh(
     }
     let target = match selector {
         Selector::Current => did.to_string(),
-        Selector::Time(at) => format!(
-            "{did}?versionTime={}",
-            at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
-        ),
+        Selector::Time(at) => format!("{did}?versionTime={}", crate::clock::rfc3339(*at)),
         Selector::Id(id) => {
             // A did:webvh versionId is `<number>-<entry hash>`. Anything else
             // names no entry of any valid log, and would otherwise be spliced
@@ -554,7 +549,7 @@ fn reject_rate_limited(doc: &TrustTask<Value>, wait: Duration) -> TrustTaskOutco
     // Whole seconds, rounded up, never zero: a retry at `retryAfter` lands in
     // the next window.
     let secs = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
-    let when = chrono::Utc::now() + chrono::Duration::seconds(secs.max(1) as i64);
+    let when = crate::clock::add(crate::clock::now(), Duration::from_secs(secs.max(1)));
     let payload = error_payload(
         t::error_codes::RATE_LIMITED,
         "Too many resolution requests; try again after retryAfter.",

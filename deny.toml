@@ -99,11 +99,12 @@ ignore = [
 
   { id = "RUSTSEC-2026-0543", reason = """
   chrono is unmaintained (chronotope/chrono#1768); all versions, no fix, and
-  no vulnerability is reported, only the status. It is pervasive: the
-  workspace's own crates use it directly, and it arrives again through
-  affinidi-tdk, affinidi-data-integrity, the mediator and regorus, so it
-  cannot leave the graph until those move too. Drop when the workspace and
-  the affinidi-tdk-rs stack have migrated to `jiff` or `time`.
+  no vulnerability is reported, only the status. No workspace crate depends
+  on it (they keep time in std types, with affinidi-time and jiff); it is
+  reached only through third-party crates: regorus (Rego's time builtins,
+  kept by decision, since operators upload Rego that may use `time.*`),
+  object_store, and rmcp / schemars in the MCP bridges. Drop when those
+  leave chrono.
   """ },
 
   { id = "RUSTSEC-2026-0555", reason = """
@@ -165,13 +166,12 @@ ignore = [
 
   { id = "RUSTSEC-2026-0543", reason = """
   chrono is unmaintained (informational; no vulnerability, no patched
-  release). It is not removable here alone: 36 workspace crates use it
-  directly, and the Affinidi TDK, messaging SDK, mediator, data-integrity
-  and didwebvh-rs crates all expose it in their APIs, so every one of them
-  must move first. "Unmaintained" is the only flagged risk.
+  release). No workspace crate depends on it any more; it is reached only
+  through regorus (Rego's time builtins, kept by decision), object_store,
+  and rmcp / schemars in the MCP bridges. "Unmaintained" is the only
+  flagged risk.
 
-  Drop when the workspace and those dependencies have migrated to jiff or
-  time (the advisory's recommended alternatives).
+  Drop when those dependencies leave chrono.
   """ },
 
   { id = "RUSTSEC-2026-0555", reason = """
@@ -324,6 +324,12 @@ deny = [
 # enclave proxy's scan reads this file too and reports most entries that way,
 # since its graph is far smaller; only the root scan's report is the signal.)
 skip = [
+  # Mediator / trust-tasks 0.48 transition (temporary).
+  { crate = "affinidi-messaging-sdk:<0.58", reason = "via the mediator crates (affinidi-messaging-mediator/-admin/-tui, test-mediator) still on trust-tasks-rs 0.47 / affinidi-messaging-sdk 0.57; drops with the mediator release on vta-sdk 0.115" },
+  { crate = "affinidi-tdk:<0.60", reason = "via the mediator crates (affinidi-messaging-mediator/-admin/-tui, test-mediator) still on trust-tasks-rs 0.47 / affinidi-messaging-sdk 0.57; drops with the mediator release on vta-sdk 0.115" },
+  { crate = "trust-tasks-build:<0.5", reason = "via the mediator crates (affinidi-messaging-mediator/-admin/-tui, test-mediator) still on trust-tasks-rs 0.47 / affinidi-messaging-sdk 0.57; drops with the mediator release on vta-sdk 0.115" },
+  { crate = "trust-tasks-proof:<0.50", reason = "via the mediator crates (affinidi-messaging-mediator/-admin/-tui, test-mediator) still on trust-tasks-rs 0.47 / affinidi-messaging-sdk 0.57; drops with the mediator release on vta-sdk 0.115" },
+  { crate = "trust-tasks-rs:<0.48", reason = "via the mediator crates (affinidi-messaging-mediator/-admin/-tui, test-mediator) still on trust-tasks-rs 0.47 / affinidi-messaging-sdk 0.57; drops with the mediator release on vta-sdk 0.115" },
   # The previous RustCrypto generation (digest 0.10, cipher 0.4, aead 0.5,
   # elliptic-curve 0.13, signature 2, rand_core 0.6) beside the workspace's own
   # (digest 0.11, elliptic-curve 0.14, ed25519-dalek 3). Pulled by crates that
@@ -403,15 +409,15 @@ skip = [
   { crate = "r-efi:<6", reason = "via getrandom" },
   { crate = "wit-bindgen:<0.57", reason = "via wasip3 (getrandom 0.4), in deploy/nitro/enclave-proxy only; the workspace lockfile is on 0.57" },
 
-  # rmcp 3.12 is on jiff 1.x; the mediator config (test harness only) is
-  # still on jiff 0.2. Drops when the mediator moves to jiff 1.
-  { crate = "jiff:<1", reason = "via affinidi-messaging-mediator-config" },
+  # rmcp 3.12 is on jiff 1.x; google-cloud-auth (vtc-service) is still on
+  # jiff 0.2. Drops when it moves to jiff 1.
+  { crate = "jiff:<1", reason = "via google-cloud-auth" },
   { crate = "jiff-core:<1", reason = "via jiff 0.2" },
+  # vta-cli-common's local-time display turns on jiff 1's tzdb-bundle-platform
+  # (a bundled zone database on Windows only); jiff 0.2 brings the 0.1 lines.
+  { crate = "jiff-tzdb:<1", reason = "via jiff 0.2" },
+  { crate = "jiff-tzdb-platform:<1", reason = "via jiff 0.2" },
 
-  # The workspace is on didwebvh-rs 0.11; the published mediator the test
-  # harness embeds (affinidi-messaging-test-mediator 0.62) is still on 0.10.
-  # Drops when the test harness moves to a mediator on didwebvh-rs 0.11.
-  { crate = "didwebvh-rs:<0.11", reason = "via affinidi-messaging-mediator (test harness only)" },
 
   # uniffi 0.33 (vta-mobile-core bindings) builds with target-lexicon 0.13;
   # tss-esapi-sys (TPM, build only) is still on 0.12.

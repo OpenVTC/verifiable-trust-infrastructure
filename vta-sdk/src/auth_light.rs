@@ -83,6 +83,31 @@ pub async fn challenge_response_light(
     private_key_multibase: &str,
     vta_did: &str,
 ) -> Result<AuthResult, crate::error::VtaError> {
+    let key = did_key_holder(client_did, private_key_multibase)?;
+    challenge_response_light_with(http, base_url, &key, vta_did).await
+}
+
+/// The holder key of a `did:key` login, with the error a signing failure
+/// reported before the key was built up front.
+fn did_key_holder(
+    client_did: &str,
+    private_key_multibase: &str,
+) -> Result<crate::trust_task_sign::HolderKey, VtaError> {
+    crate::trust_task_sign::HolderKey::from_did_key(client_did, private_key_multibase)
+        .map_err(|e| VtaError::Validation(auth_di::AuthDiError::from(e).to_string()))
+}
+
+/// [`challenge_response_light`] for a holder of any DID method: the
+/// authenticate document is signed with `key` — a proof set when it holds an
+/// ML-DSA-65 key — and the subject is its DID. The VTA resolves the proof's
+/// methods itself (a `did:peer` with no I/O).
+pub async fn challenge_response_light_with(
+    http: &Client,
+    base_url: &str,
+    key: &crate::trust_task_sign::HolderKey,
+    vta_did: &str,
+) -> Result<AuthResult, crate::error::VtaError> {
+    let client_did = key.holder_did();
     // Step 1: Request challenge — a Trust-Task document, not the flat
     // `{ did }` shape the retired `/auth/challenge` route once accepted: the
     // pre-session family-owned dispatch on `/trust-tasks` only recognizes a
@@ -116,16 +141,8 @@ pub async fn challenge_response_light(
         server_date.as_deref(),
         affinidi_time::now(),
     );
-    let auth_text = redeem_challenge(
-        http,
-        &trust_tasks_url,
-        client_did,
-        private_key_multibase,
-        vta_did,
-        &challenge,
-        deadline,
-    )
-    .await?;
+    let auth_text =
+        redeem_challenge_with(http, &trust_tasks_url, key, vta_did, &challenge, deadline).await?;
 
     let auth_data = auth_di::parse_auth_response(&auth_text)
         .map_err(|e| VtaError::Validation(e.to_string()))?;
@@ -163,11 +180,25 @@ pub async fn challenge_response_light(
 /// a server that kept refusing cannot hold the caller indefinitely. Shared by
 /// every REST login in the SDK ([`challenge_response_light`] and
 /// [`crate::provision_client::challenge_response_di`]).
+#[cfg(feature = "provision-client")]
 pub(crate) async fn redeem_challenge(
     http: &Client,
     trust_tasks_url: &str,
     client_did: &str,
     private_key_multibase: &str,
+    vta_did: &str,
+    challenge: &crate::protocols::auth::ChallengeResponse,
+    deadline: Option<std::time::SystemTime>,
+) -> Result<String, VtaError> {
+    let key = did_key_holder(client_did, private_key_multibase)?;
+    redeem_challenge_with(http, trust_tasks_url, &key, vta_did, challenge, deadline).await
+}
+
+/// [`redeem_challenge`], signing with `key`.
+pub(crate) async fn redeem_challenge_with(
+    http: &Client,
+    trust_tasks_url: &str,
+    key: &crate::trust_task_sign::HolderKey,
     vta_did: &str,
     challenge: &crate::protocols::auth::ChallengeResponse,
     deadline: Option<std::time::SystemTime>,
@@ -179,25 +210,14 @@ pub(crate) async fn redeem_challenge(
         // is local (no DID resolution, no I/O): the holder's key is right
         // here, and the VTA resolves the proof's `did:key` verification
         // method itself.
-        let signed = if type_uri == crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4 {
-            auth_di::sign_authenticate_doc(
-                client_did,
-                private_key_multibase,
-                vta_did,
-                &challenge.challenge,
-                &challenge.session_id,
-            )
-            .await
-        } else {
-            auth_di::sign_authenticate_doc_v0_3(
-                client_did,
-                private_key_multibase,
-                vta_did,
-                &challenge.challenge,
-                &challenge.session_id,
-            )
-            .await
-        };
+        let signed = auth_di::sign_authenticate_doc_with(
+            type_uri,
+            key,
+            vta_did,
+            &challenge.challenge,
+            &challenge.session_id,
+        )
+        .await;
         let body = signed.map_err(|e| VtaError::Validation(e.to_string()))?;
 
         let resp = http

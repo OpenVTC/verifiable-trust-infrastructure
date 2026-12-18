@@ -352,13 +352,13 @@ pub fn check_manifest_serving(
 /// parse, or one whose voting has already closed.
 pub fn check_new_manifest(
     manifest: &serde_json::Value,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Manifest, RuleError> {
     require_current_manifest(manifest)?;
     let m: Manifest =
         serde_json::from_value(manifest.clone()).map_err(|e| bad_manifest(e.to_string()))?;
     check_manifest(&m, None)?;
-    if m.voting_closes_at.system_time() <= std::time::SystemTime::from(now) {
+    if m.voting_closes_at.system_time() <= now {
         return Err(bad_manifest("votingClosesAt is already past"));
     }
     Ok(m)

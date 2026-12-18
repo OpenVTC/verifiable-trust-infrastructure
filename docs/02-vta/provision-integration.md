@@ -910,6 +910,67 @@ pub struct VtaTrustBundle {
 }
 ```
 
+### Payload: `SealedPayloadV1::TemplateBootstrapKeyRoles` (level 2)
+
+A key-role template (`schemaVersion` 3, e.g. `vtc-key-roles`) provisions a
+level-2 `did:webvh`, created exactly as `vta/dids/create` creates one: its
+keys by role, its first log entry signed by its own `update` key. The bundle
+carries the integration's keys by role:
+
+```rust
+pub struct TemplateBootstrapKeyRolesPayload {
+    pub authorization: serde_json::Value,
+    /// The integration DID's `operational` and `messaging` keys.
+    pub integration: RoleKeyMaterial,
+    /// A rolled-over admin DID's pair, when one was minted.
+    pub secrets: BTreeMap<String, DidKeyMaterialV2>,
+    pub config: TemplateBootstrapConfig, // document + did.jsonl
+}
+
+pub struct RoleKeyMaterial {
+    pub did: String,
+    pub assurance_level: u8,
+    pub keys: Vec<RoleKeyPair>, // role, keyType, key_id, public, private
+}
+```
+
+It never carries the integration's `attestation` keys, its `update` key or
+the committed successor (VTI-VTA-033): those stay in the VTA, never
+exportable. The holder refuses a bundle carrying any of them
+(`RoleKeyMaterial::check_deliverable`). The operator's out-of-band grant of
+the context to the holder counts as the step-up a level-2 creation otherwise
+asks for (VTI-KEY-180) **only when the holder sends its own request**: the
+caller must be the holder the signed request names, and an admin of the
+target context. A relayer that is not the holder is refused before anything
+is minted; grant the holder the context (`pnm acl create --did <holder>
+--role admin --contexts <context> --expires 1h`) and let it send the request,
+or create the identity with `vta/dids/create`, which holds for the step-up.
+A resubmission of the same signed request resumes a creation an earlier
+submission left unfinished rather than minting a second DID. Once a bundle is
+sealed it is kept for an hour, and the same request sent again in that time
+(a response lost on the way back) gets that same bundle, never one sealed
+again; after the hour the request is refused and the holder signs a new one.
+A request reusing an earlier one's nonce for another context, template,
+variables or recipient key is refused `vta/dids:previewStale`, never answered
+with the earlier identity. With an admin rollover the holder's hand-off to
+the long-term admin (an `--expires --handoff` grant), or its retirement,
+happens only once the answer is recorded: the hand-off is checked before the
+bundle is sealed and written after, so a holder whose response was lost still
+authenticates, sends the request again, gets the same bundle, and the
+hand-off completes then, once. A response lost after the hand-off cannot be
+fetched again: the hand-off consumes the holder's entry. A rollover that fails
+is retried by the reconciler from its record; one nobody attempted is
+performed after five minutes. An expired answer's nonce is spent before the
+answer is dropped. A request that is never sent again leaves its creation to
+the reconciler: once its claim is `APPLY_LEASE_SECS` + 600 seconds old, a
+self-published creation is set aside and its keys destroyed; a hosted one only
+when its hosting service names no head and serves no log, on two reads at
+least 600 seconds apart. One its hosting service serves is kept and alerted
+for an operator, never dropped, and so is a creation whose publish failed on
+this side while the host may have stored it. `DID_METHOD=webs`,
+`DID_METHOD=scid` and `SCID_ALSO_KNOWN_AS=true` are refused for a key-role
+template. A level-1 template is provisioned exactly as before.
+
 ### VC: `VtaAuthorizationCredential`
 
 ```json

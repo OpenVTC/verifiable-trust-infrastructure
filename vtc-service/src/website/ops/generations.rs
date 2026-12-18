@@ -6,8 +6,9 @@
 //! `notManaged` (encoded as [`AppError::Validation`] for MVP — see the
 //! module-level history).
 
-use chrono::{DateTime, Utc};
+use crate::clock;
 use serde::Serialize;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use vtc_audit::{AuditEvent, WebsiteGenerationRolledBackData};
 
@@ -80,7 +81,9 @@ pub struct GenerationRow {
     /// Both went upstream in trustoverip/dtgwg-trust-tasks-tf#262 — a
     /// rollback target is not much use without knowing when it was deployed
     /// or how big it is.
-    pub deployed_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub deployed_at: SystemTime,
     pub size_bytes: u64,
 }
 
@@ -91,8 +94,7 @@ impl From<GenerationEntry> for GenerationRow {
             current: e.is_current,
             // RFC 3339, as the item schema types it — the stored row keeps
             // unix seconds. `website/files/list` drew the same line in #1095.
-            deployed_at: DateTime::from_timestamp(e.deployed_at as i64, 0)
-                .unwrap_or(DateTime::UNIX_EPOCH),
+            deployed_at: clock::from_unix_secs(e.deployed_at as i64).unwrap_or(UNIX_EPOCH),
             size_bytes: e.size_bytes,
         }
     }

@@ -24,7 +24,7 @@
 //!   renewal is kept beside the grant (`HcpStores::record_renewal`) and backed
 //!   up with it, so a restore does not lapse a grant in use.
 
-use chrono::{DateTime, Duration, Utc};
+use std::time::SystemTime;
 
 use crate::ctx::HcpCtx;
 use crate::error::{HcpError, NotPermittedCause};
@@ -32,17 +32,13 @@ use crate::events::{self, HcpEvent, HcpEventKind};
 use crate::model::{GrantId, GrantRecord};
 use crate::wire::{grants_renew, grants_request};
 
-fn chrono_of(d: std::time::Duration) -> Duration {
-    Duration::from_std(d).unwrap_or(Duration::MAX)
-}
-
-fn at(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn at(t: SystemTime) -> String {
+    crate::clock::secs(t)
 }
 
 /// When the last token under `record` was issued: its latest renewal, else
 /// the grant's first response.
-async fn last_issued(ctx: &HcpCtx<'_>, record: &GrantRecord) -> Result<DateTime<Utc>, HcpError> {
+async fn last_issued(ctx: &HcpCtx<'_>, record: &GrantRecord) -> Result<SystemTime, HcpError> {
     let renewed = ctx.stores().last_renewed(&record.grant_id()).await?;
     Ok(renewed.map_or(record.first_response_at, |r| {
         r.max(record.first_response_at)
@@ -90,11 +86,11 @@ pub async fn renew(
         Some(expires) => expires,
         // 3. The renewal horizon has not passed (HCP 13.4).
         None => {
-            let horizon = chrono_of(ctx.policy().renewal_horizon());
-            if now >= last_issued(ctx, &record).await? + horizon {
+            let horizon = ctx.policy().renewal_horizon();
+            if now >= crate::clock::add(last_issued(ctx, &record).await?, horizon) {
                 return Err(HcpError::RenewalLapsed);
             }
-            crate::request::whole_seconds(now) + horizon
+            crate::clock::add(crate::request::whole_seconds(now), horizon)
         }
     };
 

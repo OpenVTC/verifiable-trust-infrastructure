@@ -28,6 +28,7 @@
 //!   a reason saying so.
 //! - **A count went down:** lower the entry so it cannot silently grow back.
 
+use super::source_scan::production_part;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -235,7 +236,7 @@ fn the_store_loaders_refuse_the_material_refused() {
 /// The VTA's own ML-KEM-1024 secrets load from one place
 /// (`server::load_own_ml_kem_secrets`, through key custody's record door):
 /// at boot, when a `keys/add` applies, and when the own-DID completion
-/// promotes a key — the one `vta/webvh/dids/update/1.3` minted, or a
+/// promotes a key — the one `vta/webvh/dids/update/1.4` minted, or a
 /// rotation's successor. Nothing else derives one, and the update path never
 /// puts one into a resolver itself.
 #[test]
@@ -314,41 +315,6 @@ fn function_body<'a>(text: &'a str, name: &str) -> Option<&'a str> {
         }
     }
     None
-}
-
-/// Source with `#[cfg(test)]` modules removed.
-fn production_part(text: &str) -> String {
-    let mut out = String::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.trim() == "#[cfg(test)]"
-            && lines
-                .peek()
-                .is_some_and(|next| next.trim_start().starts_with("mod "))
-        {
-            let mut depth = 0i32;
-            let mut opened = false;
-            for inner in lines.by_ref() {
-                for c in inner.chars() {
-                    match c {
-                        '{' => {
-                            depth += 1;
-                            opened = true;
-                        }
-                        '}' => depth -= 1,
-                        _ => {}
-                    }
-                }
-                if opened && depth <= 0 {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
-    }
-    out
 }
 
 /// Occurrences of `pattern` outside comments, whatever the whitespace

@@ -7,12 +7,13 @@ use crate::error::AppError;
 use fjall::{KeyspaceCreateOptions, PersistMode, Readable};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use tracing::info;
+use tracing::{info, warn};
 
 pub mod counter;
 pub mod expiry_index;
 pub mod flusher;
 pub mod key_layout;
+pub mod open_files;
 
 #[cfg(feature = "encryption")]
 pub(crate) mod encryption;
@@ -1421,7 +1422,31 @@ impl LocalStore {
 
         std::fs::create_dir_all(&config.data_dir).map_err(AppError::Io)?;
 
+        // Every cached table holds an open file; a shell's default limit
+        // leaves too little room (see [`open_files`]).
+        let soft_limit = match open_files::raise_soft_limit() {
+            Some(limit) => {
+                if limit.now < 4096 {
+                    warn!(
+                        soft = limit.now,
+                        hard = limit.hard,
+                        "open-file limit is low for the store; raise the hard limit (ulimit -Hn, LimitNOFILE=)"
+                    );
+                } else if limit.now > limit.before {
+                    info!(
+                        from = limit.before,
+                        to = limit.now,
+                        "raised the open-file limit"
+                    );
+                }
+                Some(limit.now)
+            }
+            None => None,
+        };
         let mut builder = fjall::Database::builder(&config.data_dir);
+        if let Some(soft) = soft_limit {
+            builder = builder.max_cached_files(Some(open_files::descriptor_cache_for(soft)));
+        }
         if let Some(bytes) = tuning.block_cache {
             builder = builder.cache_size(bytes);
         }

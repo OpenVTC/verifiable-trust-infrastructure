@@ -1562,6 +1562,31 @@ pub const DIDS_PLANS_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"raised:",
             segments: &[Segment::hidden_rest()],
         },
+        // `provision:<holder>\0<request id>`: the creation a key-role
+        // provisioning started (its plan's `previewId` and the identity), so
+        // a resubmission of the same request resumes it
+        // (`did_webvh::key_roles::create_provisioned_identity`).
+        Family {
+            name: "provision",
+            head: b"provision:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `absent:<previewId>`: a creation's host read serving nothing at its
+        // slot, and whether a second read the grace later confirmed it
+        // (`dids::plans::PlanStore::record_absent`).
+        Family {
+            name: "absent",
+            head: b"absent:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `rollover:<holder>\0<request id>`: a key-role provisioning's admin
+        // rollover owed once its answer is recorded
+        // (`provision_integration::rollover`).
+        Family {
+            name: "rollover",
+            head: b"rollover:",
+            segments: &[Segment::hidden_rest()],
+        },
     ],
 };
 

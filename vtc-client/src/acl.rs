@@ -34,7 +34,8 @@
 // versions it speaks until it moves for another reason.
 #![allow(deprecated)]
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -116,7 +117,7 @@ pub struct AclGrant {
     /// from the one the administrative role implies.
     pub community_role: Option<String>,
     pub label: Option<String>,
-    pub expires_at: Option<DateTime<Utc>>,
+    pub expires_at: Option<SystemTime>,
     pub reason: Option<String>,
 }
 
@@ -129,7 +130,7 @@ pub struct AclUpdate {
     pub capabilities: Option<Option<Vec<String>>>,
     pub approve: Option<bool>,
     pub label: Option<Option<String>>,
-    pub expires_at: Option<Option<DateTime<Utc>>>,
+    pub expires_at: Option<Option<SystemTime>>,
     pub reason: Option<String>,
 }
 
@@ -297,7 +298,7 @@ impl VtcClient {
             entry["label"] = serde_json::json!(label);
         }
         if let Some(at) = grant.expires_at {
-            entry["expiresAt"] = serde_json::json!(at.to_rfc3339());
+            entry["expiresAt"] = serde_json::json!(expiry_text(at)?);
         }
         if let Some(role) = &grant.community_role {
             entry["ext"] = serde_json::json!({ "org.openvtc": { "communityRole": role } });
@@ -334,7 +335,7 @@ impl VtcClient {
             body["label"] = serde_json::json!(label);
         }
         if let Some(at) = &update.expires_at {
-            body["expiresAt"] = serde_json::json!(at.map(|t| t.to_rfc3339()));
+            body["expiresAt"] = serde_json::json!(at.map(expiry_text).transpose()?);
         }
         if let Some(reason) = &update.reason {
             body["reason"] = serde_json::json!(reason);
@@ -491,6 +492,13 @@ fn checked<P: ValidatedPayload>(payload: serde_json::Value) -> Result<serde_json
     Ok(payload)
 }
 
+/// An entry's `expiresAt` as chrono's `to_rfc3339()` wrote it (`+00:00`, as
+/// many fractional digits as needed), so the signed payload is unchanged.
+fn expiry_text(at: SystemTime) -> Result<String, VtcError> {
+    vta_sdk::tt_time::rfc3339_offset(at)
+        .map_err(|e| VtcError::InvalidPayload(format!("expiresAt: {e}")))
+}
+
 fn bad(e: serde_json::Error) -> VtcError {
     VtcError::InvalidPayload(e.to_string())
 }
@@ -498,6 +506,14 @@ fn bad(e: serde_json::Error) -> VtcError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_expiry_is_written_as_chrono_wrote_it() {
+        let at = affinidi_time::parse_rfc3339("2026-11-07T00:00:00Z").unwrap();
+        assert_eq!(expiry_text(at).unwrap(), "2026-11-07T00:00:00+00:00");
+        let frac = affinidi_time::parse_rfc3339("2026-11-07T00:00:00.5Z").unwrap();
+        assert_eq!(expiry_text(frac).unwrap(), "2026-11-07T00:00:00.500+00:00");
+    }
 
     #[test]
     fn a_list_filter_is_the_canonical_payload() {

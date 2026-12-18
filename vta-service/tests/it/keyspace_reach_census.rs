@@ -24,6 +24,7 @@
 //! - **GONE:** a file no longer reaches a keyspace. Thank you: remove it from
 //!   the list so the reach cannot silently grow back.
 
+use super::source_scan::production_part;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -45,10 +46,12 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/did_webs/mod.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/notifications.rs",
             "vta-service/src/operations/passkey_requirement.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/preconditions.rs",
+            "vta-service/src/operations/provision_integration/rollover.rs",
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_issuance.rs",
@@ -69,7 +72,6 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/trust_tasks/helpers.rs",
             "vta-service/src/trust_tasks/keys.rs",
             "vta-service/src/trust_tasks/memory.rs",
-            "vta-service/src/trust_tasks/mod.rs",
             "vta-service/src/trust_tasks/persona.rs",
             "vta-service/src/trust_tasks/policy_gate.rs",
             "vta-service/src/trust_tasks/room_act.rs",
@@ -84,7 +86,10 @@ const REACH: &[(&str, &[&str])] = &[
     ),
     (
         "app_state_ks",
-        &["vta-service/src/trust_tasks/app_state.rs"],
+        &[
+            "vta-service/src/operations/mod.rs",
+            "vta-service/src/trust_tasks/app_state.rs",
+        ],
     ),
     (
         "audit_checkpoint_ks",
@@ -96,6 +101,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/audit_checkpoint.rs",
             "vta-service/src/operations/collection.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/trust_tasks/audit.rs",
         ],
     ),
@@ -116,6 +122,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/findtime.rs",
             "vta-service/src/operations/hosted_invitations.rs",
             "vta-service/src/operations/invited_events.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/poll_answering.rs",
             "vta-service/src/trust_tasks/calendar.rs",
             "vta-service/src/trust_tasks/calendar_agenda.rs",
@@ -131,15 +138,25 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/bootstrap_cli.rs",
             "vta-service/src/messaging/collector.rs",
             "vta-service/src/operations/collection.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/trust_tasks/acl.rs",
             "vta-service/src/trust_tasks/provision_integration.rs",
         ],
     ),
     (
         "consent_approvers_ks",
-        &["vta-service/src/trust_tasks/consent.rs"],
+        &[
+            "vta-service/src/operations/mod.rs",
+            "vta-service/src/trust_tasks/consent.rs",
+        ],
     ),
-    ("consent_ks", &["vta-service/src/trust_tasks/consent.rs"]),
+    (
+        "consent_ks",
+        &[
+            "vta-service/src/operations/mod.rs",
+            "vta-service/src/trust_tasks/consent.rs",
+        ],
+    ),
     (
         "contexts_ks",
         &[
@@ -157,19 +174,18 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/dids/mod.rs",
             "vta-service/src/operations/findtime.rs",
             "vta-service/src/operations/hosted_invitations.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/pcs.rs",
             "vta-service/src/operations/pcs_member.rs",
             "vta-service/src/operations/protocol/mod.rs",
             "vta-service/src/operations/provision_integration/mint.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/preconditions.rs",
+            "vta-service/src/operations/provision_integration/rollover.rs",
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_issuance.rs",
             "vta-service/src/operations/witness.rs",
-            "vta-service/src/routes/bootstrap.rs",
-            // The owed own-key switch's retry loads the VTA's own keys as
-            // boot does (`own_key_stores`, #3340 review, L1).
             "vta-service/src/server.rs",
             "vta-service/src/trust_tasks/acl.rs",
             "vta-service/src/trust_tasks/calendar.rs",
@@ -191,6 +207,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/did_webs/mod.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/preconditions.rs",
             "vta-service/src/operations/provision_integration/templates.rs",
@@ -209,6 +226,11 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
             "vta-service/src/operations/protocol/mod.rs",
+            // `ProvisionIntegrationDeps`: a key-role template's integration is
+            // created through the `vta/dids/create` plan (services at level 2,
+            // slice 2).
+            "vta-service/src/operations/provision_integration/mod.rs",
+            "vta-service/src/operations/provision_integration/rollover.rs",
             "vta-service/src/trust_tasks/dids_create.rs",
             // `vta/dids/keys/list`: a plan's pending keys and change records.
             "vta-service/src/trust_tasks/dids_keys.rs",
@@ -224,12 +246,16 @@ const REACH: &[(&str, &[&str])] = &[
     ),
     (
         "external_accounts_ks",
-        &["vta-service/src/trust_tasks/external.rs"],
+        &[
+            "vta-service/src/operations/mod.rs",
+            "vta-service/src/trust_tasks/external.rs",
+        ],
     ),
     (
         "external_secrets_ks",
         &[
             "vta-service/src/operations/calendar_connectors/mod.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/trust_tasks/external.rs",
         ],
     ),
@@ -244,6 +270,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/protocol/mod.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/vta_keys.rs",
@@ -261,6 +288,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/messaging/router.rs",
             "vta-service/src/operations/did_attest.rs",
             "vta-service/src/operations/did_webvh/key_role_append.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/room_issuance.rs",
@@ -294,6 +322,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/did_webvh/key_role_append.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
             "vta-service/src/operations/dids/mod.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/notifications.rs",
             "vta-service/src/operations/pcs.rs",
             "vta-service/src/operations/pcs_member.rs",
@@ -301,14 +330,13 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/protocol/mod.rs",
             "vta-service/src/operations/provision_integration/mint.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
+            "vta-service/src/operations/provision_integration/rollover.rs",
             "vta-service/src/operations/provision_integration/vta_keys.rs",
             "vta-service/src/operations/provision_integration/webs.rs",
             "vta-service/src/operations/room_issuance.rs",
             "vta-service/src/operations/witness.rs",
             "vta-service/src/routes/attestation.rs",
             "vta-service/src/routes/bootstrap.rs",
-            // The owed own-key switch's retry loads the VTA's own keys as
-            // boot does (`own_key_stores`, #3340 review, L1).
             "vta-service/src/server.rs",
             "vta-service/src/trust_tasks/acl.rs",
             "vta-service/src/trust_tasks/contexts.rs",
@@ -331,6 +359,7 @@ const REACH: &[(&str, &[&str])] = &[
         "memory_ks",
         &[
             "vta-service/src/operations/hcp.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/trust_tasks/memory.rs",
         ],
     ),
@@ -340,6 +369,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/calendar.rs",
             "vta-service/src/operations/findtime.rs",
             "vta-service/src/operations/invited_events.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/notifications.rs",
             "vta-service/src/operations/poll_answering.rs",
         ],
@@ -362,6 +392,7 @@ const REACH: &[(&str, &[&str])] = &[
     (
         "pcs_engine_ks",
         &[
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/pcs.rs",
             "vta-service/src/operations/pcs_member.rs",
             "vta-service/src/operations/pcs_voter.rs",
@@ -371,6 +402,7 @@ const REACH: &[(&str, &[&str])] = &[
         "persona_ks",
         &[
             "vta-service/src/operations/hosted_invitations.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/trust_tasks/persona.rs",
         ],
     ),
@@ -434,7 +466,6 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/trust_tasks/auth.rs",
             "vta-service/src/trust_tasks/dids_step_up.rs",
             "vta-service/src/trust_tasks/keys.rs",
-            "vta-service/src/trust_tasks/mod.rs",
             "vta-service/src/trust_tasks/passkey_vms.rs",
             "vta-service/src/trust_tasks/step_up.rs",
         ],
@@ -475,6 +506,7 @@ const REACH: &[(&str, &[&str])] = &[
         &[
             "vta-service/src/operations/calendar.rs",
             "vta-service/src/operations/credential_exchange.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/notifications.rs",
             "vta-service/src/operations/room_oracle.rs",
             "vta-service/src/operations/witness.rs",
@@ -493,6 +525,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/did_webs/mod.rs",
             "vta-service/src/operations/did_webvh/mod.rs",
             "vta-service/src/operations/dids/mod.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/persona.rs",
             "vta-service/src/operations/protocol/mod.rs",
             "vta-service/src/operations/provision_integration/mod.rs",
@@ -518,6 +551,7 @@ const REACH: &[(&str, &[&str])] = &[
             "vta-service/src/operations/did_webvh/mod.rs",
             "vta-service/src/operations/did_webvh/own_raise.rs",
             "vta-service/src/operations/dids/mod.rs",
+            "vta-service/src/operations/mod.rs",
             "vta-service/src/operations/notifications.rs",
             "vta-service/src/operations/passkey_requirement.rs",
             "vta-service/src/operations/persona.rs",
@@ -694,41 +728,6 @@ fn rust_files(dir: &Path) -> Vec<PathBuf> {
                 out.push(p);
             }
         }
-    }
-    out
-}
-
-/// Source with `#[cfg(test)] mod` blocks removed.
-fn production_part(text: &str) -> String {
-    let mut out = String::new();
-    let mut lines = text.lines().peekable();
-    while let Some(line) = lines.next() {
-        if line.trim() == "#[cfg(test)]"
-            && lines
-                .peek()
-                .is_some_and(|next| next.trim_start().starts_with("mod "))
-        {
-            let mut depth = 0i32;
-            let mut opened = false;
-            for inner in lines.by_ref() {
-                for c in inner.chars() {
-                    match c {
-                        '{' => {
-                            depth += 1;
-                            opened = true;
-                        }
-                        '}' => depth -= 1,
-                        _ => {}
-                    }
-                }
-                if opened && depth <= 0 {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push_str(line);
-        out.push('\n');
     }
     out
 }

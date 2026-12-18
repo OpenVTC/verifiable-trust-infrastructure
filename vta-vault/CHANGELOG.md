@@ -2,7 +2,13 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
-## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.63.0...vta-vault-v0.64.0) — 2026-12-16
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.66.0...vta-vault-v0.67.0) — 2026-12-18
+
+
+## [0.66.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.65.0...vta-vault-v0.66.0) — 2026-12-17
+
+
+## [0.65.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.63.0...vta-vault-v0.65.0) — 2026-12-16
 
 
 ## [0.63.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-vault-v0.62.0...vta-vault-v0.63.0) — 2026-12-15

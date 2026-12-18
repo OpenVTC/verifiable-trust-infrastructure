@@ -34,9 +34,9 @@
 //! pass the >1 check and both remove a passkey.
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
+use std::time::SystemTime;
 use tokio::sync::Mutex;
 use tracing::info;
 use uuid::Uuid;
@@ -121,9 +121,13 @@ pub struct RegisteredCredential {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_label: Option<String>,
     pub transports: Vec<String>,
-    pub registered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub registered_at: SystemTime,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_used_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_used_at: Option<SystemTime>,
 }
 
 impl From<&RegisteredPasskey> for RegisteredCredential {
@@ -181,7 +185,9 @@ pub struct RegisterFinishResponse {
     /// When the credential was registered. Required by the task, and the same
     /// instant recorded on the stored `RegisteredPasskey`, so a client need
     /// not re-list to learn it.
-    pub registered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub registered_at: SystemTime,
 }
 
 #[derive(Debug, Serialize)]
@@ -207,7 +213,9 @@ pub struct RevokeFinishResponse {
     /// Step-up credentials are [`crate::step_up_passkey`]'s.
     pub purpose: &'static str,
     /// When the credential was revoked.
-    pub revoked_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub revoked_at: SystemTime,
     /// How many **session** passkeys the subject has left
     /// (`auth/passkey/revoke/finish/0.2` counts per purpose).
     ///
@@ -465,7 +473,7 @@ pub(crate) async fn register_finish(
     let mut admin_entry = get_admin_entry(&state.passkey_ks, did)
         .await?
         .unwrap_or_else(|| AdminEntry::new(did.to_string()));
-    let registered_at = Utc::now();
+    let registered_at = SystemTime::now();
     admin_entry.passkeys.push(RegisteredPasskey {
         credential_id: new_cred_id_hex.clone(),
         label: label.clone(),
@@ -714,7 +722,7 @@ pub(crate) async fn revoke_finish(
         credential_id: target_cred_id,
         subject: did.to_string(),
         purpose: "session",
-        revoked_at: Utc::now(),
+        revoked_at: SystemTime::now(),
         remaining: admin_entry.passkeys.len(),
     })
 }

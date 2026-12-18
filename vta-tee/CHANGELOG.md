@@ -2,7 +2,71 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
-## [0.65.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.64.0...vta-tee-v0.65.0) — 2026-12-16
+## [0.68.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.67.0...vta-tee-v0.68.0) — 2026-12-18
+
+
+### Fixed
+
+- **vta-service**: Provisioning and TEE first-boot review follow-ups ([#3393](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3393))
+
+Review follow-ups to #3388 and #3385.
+
+  - The key-role creation lock is keyed by holder and context (the scope a
+    creation plan supersedes within), not process-wide, so a slow hosting
+    service stalls only that holder's provisionings into that context.
+  - A hosted slot reads as absent only when did/info names no head and both
+    the host's log URL and the DID's own resolution URL (didwebvh-rs's
+    derivation, webvh_host::did_log_url) answer 404.
+  - A hand-off rollover whose marker or granter bound has expired is
+    terminal: one security_alert naming the fix, one acl.handoff failure
+    audit row, row dropped. The rollover: row is bound to the marker it was
+    checked against, so it never exercises a later re-grant of the same
+    holder DID.
+  - SlotEvidence, CreationVerdict, SlotReading and ServedLog are
+    #[non_exhaustive] (none released yet).
+  - vta_tee::did_autogen maps the context DID through log_did_for before
+    reading the own-raise marker, so an interrupted level-2 first boot
+    presented as did:scid is not re-minted at level 1; an unmapped did:scid
+    is refused. A level-1 re-mint revokes the interrupted attempt's key
+    records once the new identity is recorded.
+
+
+
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.66.0...vta-tee-v0.67.0) — 2026-12-17
+
+
+### Fixed
+
+- **vta-tee**: Refuse a level-1 mint over an interrupted level-2 first boot; state the level-2 grant's risk ([#3385](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3385))
+
+Follow-up to #3382's review.
+
+  - vta_tee::did_autogen's level-1 path refuses (security_alert) only when
+    the vta context's DID carries the own-raise marker, read through
+    vta_webvh::webvh_store::own_raised: an interrupted level-2 first boot
+    is never re-minted at level 1, and is adopted at level 2. An interrupted
+    level-1 first boot (no marker) mints again with a plain warning; nothing
+    is published before tee:vta_did commits. tee:vta_did and the KEYS copy
+    of tee:did_log are written in one batch (the context lives in another
+    keyspace, so it is written first, as commented). vta-tee now depends on
+    vta-webvh (layer 4); the crate map and the keyspace owner census are
+    updated.
+  - The printed level-2 provisioning grant stays a full super-admin
+    (`pnm acl create --did <did> --role admin --expires 1h --handoff`):
+    the hand-off successor is capped at the setup key's capabilities
+    (VTI-ACL-055), so narrowing it would starve the integration's long-term
+    admin, and super-admin authority is role plus scope, not capabilities.
+    Every place that prints it now adds a one-line risk note
+    (vta_sdk::provision_client::grant::SUPER_ADMIN_GRANT_RISK).
+  - A vta-service test pins provisioning_refusal's text to the SDK's
+    is_attestation_refusal recogniser.
+  - The SDK's delete-then-create fix names its scope ("for a setup DID
+    scoped to one context"), and vtc setup says first, at level 2, that the
+    VTC does not support a level-2 VTA yet and recommends a level-1 VTA.
+
+
+
+## [0.66.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.64.0...vta-tee-v0.66.0) — 2026-12-16
 
 
 ## [0.64.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.63.0...vta-tee-v0.64.0) — 2026-12-15

@@ -605,6 +605,13 @@ pub fn extract_admin_credential(
             bin = crate::render::bin_name()
         )
         .into()),
+        SealedPayloadV1::TemplateBootstrapKeyRoles(_) => Err(format!(
+            "TemplateBootstrapKeyRoles payloads carry a VC-issued admin authorization, not a \
+             CredentialBundle — open via `{bin} bootstrap open` and use the provision-integration \
+             flow to install",
+            bin = crate::render::bin_name()
+        )
+        .into()),
         SealedPayloadV1::AdminRotation(_) => Err(format!(
             "AdminRotation payloads carry a VC-issued admin authorization, not a \
              CredentialBundle — open via `{bin} bootstrap open` and use the provision-integration \
@@ -1114,6 +1121,7 @@ pub async fn take_up_context_admin_grant(
                 private_key_multibase: request.private_key_multibase.clone(),
                 vta_did: grant.vta_did.clone(),
                 verification_method: None,
+                ml_dsa_65: None,
             },
             token.access_token,
         )
@@ -1200,6 +1208,7 @@ async fn confirm_take_up(
             private_key_multibase: successor.private_key_multibase.clone(),
             vta_did: grant.vta_did.clone(),
             verification_method: None,
+            ml_dsa_65: None,
         },
         token.access_token,
     )

@@ -52,7 +52,7 @@ async fn public_egress() -> Egress {
 }
 
 fn ts(s: &str) -> std::time::SystemTime {
-    chrono::DateTime::parse_from_rfc3339(s).unwrap().into()
+    affinidi_time::parse_rfc3339(s).unwrap()
 }
 
 /// A signed two-entry `did:webvh` log for `localhost:{port}`: version 1 made
@@ -188,7 +188,7 @@ async fn a_method_not_served_or_a_version_of_a_method_without_versions_is_unsupp
             "{did}"
         );
     }
-    let at = Selector::Time(chrono::Utc::now());
+    let at = Selector::Time(crate::clock::now());
     assert_eq!(
         resolve(&eg, DID_KEY, &at).await.unwrap_err(),
         Failure::UnsupportedMethod
@@ -239,7 +239,7 @@ async fn a_did_webvh_resolves_with_its_metadata() {
 async fn version_time_selects_the_version_in_force_at_that_instant() {
     let (_server, did, v1) = serve().await;
     let eg = dev_egress().await;
-    let at = |s: &str| Selector::Time(s.parse().unwrap());
+    let at = |s: &str| Selector::Time(crate::clock::parse(s).unwrap());
 
     let r = resolve(&eg, &did, &at("2026-03-01T00:00:00Z"))
         .await
@@ -494,12 +494,9 @@ async fn a_caller_over_its_rate_is_refused_with_retry_after() {
     let b = body(&out);
     assert_eq!(b["code"], "vta/dids/resolve:rateLimited", "{b}");
     assert_eq!(b["retryable"], true);
-    let after: chrono::DateTime<chrono::Utc> = b["retryAfter"]
-        .as_str()
-        .expect("retryAfter")
-        .parse()
-        .unwrap();
-    assert!(after > chrono::Utc::now());
+    let after: std::time::SystemTime =
+        crate::clock::parse(b["retryAfter"].as_str().expect("retryAfter")).unwrap();
+    assert!(after > crate::clock::now());
 
     // Another caller has its own window.
     let mut other = caller.clone();

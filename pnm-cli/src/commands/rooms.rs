@@ -520,6 +520,18 @@ pub(crate) async fn run(
     };
 
     let session = signer(keyring_key)?;
+    // Room hosts are addressed through `vtc-client`, which signs as a did:key
+    // alone; a post-quantum session's did:peer would sign there with its
+    // Ed25519 key under a did:key that is not its DID. Refuse, rather than
+    // send what the host refuses.
+    if crate::auth::store().is_post_quantum(keyring_key) {
+        return Err(format!(
+            "`pnm rooms` cannot yet sign as a post-quantum session ({}): room hosts are \
+             reached through a did:key signer. Use a did:key session for rooms for now.",
+            session.client_did
+        )
+        .into());
+    }
     let signer = RoomSigner {
         did: &session.client_did,
         key_multibase: &session.private_key_multibase,

@@ -43,7 +43,7 @@ vi.mock("@/lib/sealed-transfer", async (original) => {
       if (sealingKey.fail) {
         throw new real.SealingUnavailableError("this community's key is not the one its DID document publishes yet");
       }
-      return new Uint8Array(32).fill(9);
+      return { version: 1, x25519: new Uint8Array(32).fill(9) };
     },
   };
 });

@@ -26,8 +26,8 @@
 //! exist yet.
 
 use std::sync::LazyLock;
+use std::time::SystemTime;
 
-use chrono::Utc;
 use serde::Serialize;
 use serde_json::Value as JsonValue;
 use tokio::sync::Mutex;
@@ -418,7 +418,7 @@ pub(crate) async fn activate_inner(
         )));
     }
 
-    let now = Utc::now();
+    let now = SystemTime::now();
     policy.activated_at = Some(now);
     store_policy(&state.policies_ks, &policy).await?;
 

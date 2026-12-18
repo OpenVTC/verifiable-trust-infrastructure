@@ -78,10 +78,11 @@
 //! verification methods — the workspace's webvh templates pin
 //! `#key-0` as the assertion-method canonical id (spec §10.5).
 
+use crate::clock;
 use affinidi_status_list::StatusPurpose;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use std::time::SystemTime;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -134,7 +135,8 @@ const ROTATION_PREFIX: &[u8] = b"rotation_chal:";
 struct RotationChallenge {
     id: Uuid,
     did: String,
-    expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    expires_at: SystemTime,
     /// Reason declared when the challenge was requested. Held on the
     /// server-side row rather than read from the finish body: the
     /// rotation signatures cover only `{rotationId, oldDid, newDid,
@@ -178,7 +180,9 @@ async fn take_challenge(state: &AppState, id: Uuid) -> Result<Option<RotationCha
 #[schema(as = RotationChallengeResponse)]
 pub struct ChallengeResponse {
     pub rotation_id: Uuid,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub expires_at: SystemTime,
     /// Canonical payload bytes the signers must hash over,
     /// hex-encoded. Server-supplied so the caller can't omit
     /// the domain tag or get the canonical JSON encoding
@@ -214,8 +218,8 @@ pub(crate) async fn challenge_inner(
         })?;
 
     let id = Uuid::new_v4();
-    let now = Utc::now();
-    let expires_at = now + chrono::Duration::seconds(CHALLENGE_TTL_SECS);
+    let now = SystemTime::now();
+    let expires_at = now + clock::seconds(CHALLENGE_TTL_SECS);
     let challenge = RotationChallenge {
         id,
         did: caller_did.to_string(),
@@ -229,7 +233,7 @@ pub(crate) async fn challenge_inner(
         "rotationId": id.to_string(),
         "oldDid": caller_did,
         "newDid": "<fill in>",
-        "expiresAt": expires_at.timestamp(),
+        "expiresAt": clock::unix_secs(expires_at),
     });
 
     info!(
@@ -317,12 +321,13 @@ pub(crate) async fn rotate_inner(
         ))
         .into());
     }
-    if Utc::now() > challenge.expires_at {
+    if SystemTime::now() > challenge.expires_at {
         return Err(TaskError::declared(
             ROTATE_ERR_ROTATION_EXPIRED,
             AppError::Validation(format!(
                 "rotation challenge {} expired at {}",
-                rotation_id, challenge.expires_at
+                rotation_id,
+                clock::display(challenge.expires_at)
             )),
         ));
     }
@@ -340,7 +345,7 @@ pub(crate) async fn rotate_inner(
         rotation_id,
         &old_did,
         &new_did,
-        challenge.expires_at.timestamp(),
+        clock::unix_secs(challenge.expires_at),
     )?;
     // Both DIDs are verified by the rules of their own method: the old DID is
     // the member's current identity, which an earlier rotation may have moved
@@ -709,10 +714,11 @@ async fn reissue_credentials(
     new_did: &str,
     acl: &crate::acl::VtcAclEntry,
 ) -> Result<(JsonValue, JsonValue, Option<String>, Option<String>), AppError> {
-    let signer = state
+    state
         .credential_signer
         .as_ref()
         .ok_or_else(|| AppError::Internal("credential signer not initialised".into()))?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
 
     let member = get_member(&state.members_ks, new_did)
         .await?
@@ -735,7 +741,7 @@ async fn reissue_credentials(
 
     let vmc_id = format!("urn:uuid:{}", Uuid::new_v4());
     let vmc = build_vmc(
-        signer,
+        &issuer,
         VmcParams::new(new_did)
             .with_id(vmc_id.clone())
             .with_status_ref(status_ref)
@@ -745,7 +751,7 @@ async fn reissue_credentials(
 
     let vac_id = format!("urn:uuid:{}", Uuid::new_v4());
     let role_vac = build_role_vac(
-        signer,
+        &issuer,
         RoleVacParams::new(new_did, acl.role.clone()).with_id(vac_id.clone()),
     )
     .await?;

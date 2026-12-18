@@ -17,9 +17,9 @@
 //!
 //! Rows in the `directory` keyspace: `published:<entryId>` ([`Published`]).
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::time::SystemTime;
 use tracing::warn;
 use vtc_audit::{AuditEvent, DirectoryCardPublicationData};
 use vti_common::error::AppError;
@@ -47,7 +47,8 @@ pub const CRYPTOSUITES: [&str; 2] = ["eddsa-jcs-2022", "ecdsa-jcs-2019"];
 pub struct Published {
     pub card: Value,
     pub card_digest: String,
-    pub published_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub published_at: SystemTime,
     /// The JSContact members the card was checked against when published:
     /// what the member's public values mapped to then. The card is current
     /// exactly while their public values still map to this.
@@ -283,7 +284,7 @@ pub async fn current_expected(
         // A card whose member record is gone shows the public nothing.
         None => return Ok(Map::new()),
     };
-    expected_for(&ctx.projection_at(Utc::now()), &subject)
+    expected_for(&ctx.projection_at(SystemTime::now()), &subject)
 }
 
 /// [`current_expected`] for a subject already read.

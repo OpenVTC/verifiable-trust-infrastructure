@@ -25,6 +25,7 @@ pub const STATUS_LIST_PREFIX: &[u8] = b"status_lists:";
 /// every allocate / flip.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct StatusListState {
     /// Purpose this list serves (`revocation` / `suspension`).
     pub purpose: StatusPurpose,
@@ -49,6 +50,22 @@ pub struct StatusListState {
     /// `credentialStatus.statusListCredential` field also
     /// references this URL.
     pub list_credential_id: String,
+    /// How many slots were kept after an issuance that failed once the VTA
+    /// may already have signed a credential naming them ([`settle_unissued`],
+    /// L1). Each is assigned and has its bit set, so it is counted in
+    /// `assigned` but is no member: the occupancy warning reports the two
+    /// apart. Only ever goes up. Absent (zero) in a row written before it.
+    #[serde(default)]
+    pub kept_slots: usize,
+    /// Slots [`reserve`] handed out whose issuance is not settled yet
+    /// (rev3397 L-B), in the same row as `assigned` so a reservation, its
+    /// release, its keep and its confirmation ([`super::confirm_issued`]) each
+    /// change both in one write: no record outlives its slot, and none is
+    /// missing for an assigned one. What a stopped process left here is settled
+    /// at boot by [`super::pending::sweep`]. Not published
+    /// ([`super::publish::list_digest`] reads only the bits).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pending: Vec<u32>,
 }
 
 impl StatusListState {
@@ -63,6 +80,8 @@ impl StatusListState {
             bits: vec![0u8; capacity.div_ceil(8)],
             assigned: vec![false; capacity],
             list_credential_id,
+            kept_slots: 0,
+            pending: Vec::new(),
         }
     }
 
@@ -113,12 +132,21 @@ pub async fn get_state(
 }
 
 /// Persist a state row (create or overwrite).
+///
+/// Every write of a list goes through here, and wakes the publisher
+/// ([`super::publish::changed`]): the list is re-signed because it changed,
+/// never because someone fetched it. A write that leaves the bits ahead of the
+/// signed copy also records when, if nothing does yet, so the unpublished bound
+/// starts at the change and survives a restart (L-B).
 pub async fn store_state(ks: &KeyspaceHandle, state: &StatusListState) -> Result<(), AppError> {
     ks.insert(
         String::from_utf8(purpose_key(state.purpose.clone())).expect("status-list key is ASCII"),
         state,
     )
-    .await
+    .await?;
+    super::publish::note_written(ks, state).await?;
+    super::publish::changed();
+    Ok(())
 }
 
 /// List every persisted state row. Used at boot to materialise
@@ -202,11 +230,13 @@ static STATUS_LIST_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 /// Acquire the status-list write lock. Hold the returned guard across the
 /// entire `get_state` → mutate → `store_state` sequence.
 ///
-/// Most callers want [`with_locked`]. Reach for the raw guard only when
-/// async work must sit between the allocate and the store while still
-/// excluding other writers — e.g. the admit path builds the VMC/VAC
-/// between allocating a slot and persisting it, so a build failure
-/// doesn't burn the slot.
+/// Most callers want [`with_locked`]. Reach for the raw guard only for
+/// local reads and writes that must not interleave with another writer.
+/// **Never hold it across a remote call** (S3): at key assurance level 2
+/// a credential's signature is a VTA round trip, and every other writer —
+/// revocations and suspensions included — would queue behind it. A slot a
+/// credential needs is [`reserve`]d, the credential signed outside the
+/// lock, and the slot [`release`]d if signing fails.
 ///
 /// Not re-entrant: never call [`with_locked`] (or `lock` again) while
 /// already holding the guard — it would deadlock.
@@ -239,6 +269,183 @@ where
     store_state(ks, &state).await?;
     super::maybe_emit_occupancy_warning(&state);
     Ok(out)
+}
+
+/// Allocate a slot in `purpose`'s list and persist the allocation, under the
+/// lock, then let it go: the credential naming the slot is signed afterwards,
+/// outside the lock, so a VTA round trip never holds up a revocation (S3).
+/// Returns the slot and the list's credential URL.
+///
+/// The `assigned` mask is not published ([`super::publish::list_digest`]), so
+/// a reservation signs nothing. **Remote first (R2.1):** the reservation is
+/// recorded on the row ([`StatusListState::pending`]) and **the caller must
+/// settle it**: [`super::confirm_issued`] once the credential's owner is
+/// stored (a member's `status_list_index`, an invitation's `slot`), or
+/// [`settle_unissued`] on a failure. A reservation left unsettled — the process
+/// died, or a caller forgot — is kept by the boot sweep
+/// ([`super::pending::sweep`]) unless a member or invitation names the slot:
+/// bit set, never handed out again. Never a slot two holders share, and never
+/// one a lost credential reads valid on (L-B).
+pub async fn reserve(
+    ks: &KeyspaceHandle,
+    purpose: StatusPurpose,
+) -> Result<(u32, String), AppError> {
+    let _guard = lock().await;
+    let mut row = get_state(ks, purpose.clone()).await?.ok_or_else(|| {
+        AppError::Internal(format!(
+            "{purpose} status list not provisioned — set `public_url` + restart"
+        ))
+    })?;
+    let slot = super::allocate(&mut row).ok_or_else(|| {
+        AppError::Internal(format!(
+            "{purpose} status list exhausted (capacity = {})",
+            row.capacity
+        ))
+    })?;
+    // Recorded in the same row write that stores the slot as assigned, so no
+    // slot is assigned by a reservation the boot sweep cannot see (L-B).
+    row.pending.push(slot);
+    store_state(ks, &row).await?;
+    super::maybe_emit_occupancy_warning(&row);
+    Ok((slot, row.list_credential_id))
+}
+
+/// Give back a slot [`reserve`] handed out whose credential was never issued
+/// — signing failed, or the credential did not validate — so it can be
+/// allocated again. Under the lock, and only while the slot's bit is clear:
+/// a slot whose bit is set is never reused.
+///
+/// A failure to release leaves the slot reserved (wasted, never shared), and is
+/// logged rather than returned: the caller is already returning the error that
+/// made it release.
+pub async fn release(ks: &KeyspaceHandle, purpose: StatusPurpose, slot: u32) {
+    let released = with_locked(ks, purpose.clone(), |row| {
+        let i = slot as usize;
+        if i < row.capacity && row.assigned[i] && !row.is_set(i) {
+            row.assigned[i] = false;
+        }
+        row.pending.retain(|p| *p != slot);
+        Ok(())
+    })
+    .await;
+    if let Err(e) = released {
+        tracing::warn!(
+            purpose = %purpose,
+            slot,
+            error = %e,
+            "a reserved status-list slot whose credential was never issued could not be \
+             released; it stays reserved and unused, and the boot sweep keeps it"
+        );
+    }
+}
+
+/// What becomes of a slot [`reserve`] handed out once its credential's
+/// issuance failed (L-A): [`release`]d when nothing naming it can have been
+/// signed — a refusal, a local build or schema failure, a request never sent —
+/// and kept otherwise. A VTA that timed out, dropped the link after the request
+/// left, or answered with something that did not verify may still have signed a
+/// credential naming the slot; were the slot handed to another holder, revoking
+/// that holder would revoke the lost credential too, and the lost one could
+/// never be revoked alone.
+///
+/// A kept slot stays assigned (the `assigned` mask is the record that it is
+/// never reused) **and has its bit set** (L1): a credential the VTA may have
+/// signed naming it, or a VMC that verified before a later step of the
+/// admission failed, belongs to someone who was never admitted, so it must read
+/// revoked (or suspended, on the suspension list), never valid. The slot is
+/// burnt either way. The count of kept slots
+/// ([`StatusListState::kept_slots`]) goes up in the same row write, and the
+/// keep is logged as a `security_alert`: slots kept again and again drain the
+/// list one attempt at a time, and say something is wrong with the VTA link.
+///
+/// **Remote first (R2.1):** the bit and the count are committed under the
+/// list's lock in one row write before anything is reported; the write wakes
+/// the publisher, which signs the list with the bit set. A process that dies
+/// between the reservation and this call leaves the slot assigned with its bit
+/// clear ([`reserve`]); a failure of this write is logged as an alert too.
+///
+/// `list_credential_id` is the list [`reserve`] handed the slot out of. The
+/// slot is settled only on that list: were the purpose's list re-provisioned
+/// in between (a `public_url` change), the slot names a list no longer stored,
+/// so nothing here is touched and the mismatch is alerted (rev3397b L-A).
+pub async fn settle_unissued(
+    ks: &KeyspaceHandle,
+    purpose: StatusPurpose,
+    slot: u32,
+    list_credential_id: &str,
+    may_have_been_signed: bool,
+) {
+    match get_state(ks, purpose.clone()).await {
+        Ok(Some(row)) if row.list_credential_id != list_credential_id => {
+            // Left pending on purpose, even when nothing was signed: the boot
+            // sweep keeps the slot. One slot spent, rather than settling a
+            // reservation against a list whose URL changed under it.
+            tracing::warn!(
+                security_alert = true,
+                event = "status_list_slot_list_changed",
+                purpose = %purpose,
+                slot,
+                reserved_from = list_credential_id,
+                stored = %row.list_credential_id,
+                "a status-list slot whose issuance failed was reserved from a list that is no \
+                 longer the stored one; it is left as it is"
+            );
+            return;
+        }
+        _ => {}
+    }
+    if !may_have_been_signed {
+        release(ks, purpose, slot).await;
+        return;
+    }
+    let kept = with_locked(ks, purpose.clone(), |row| {
+        if row.list_credential_id != list_credential_id {
+            return Ok(None);
+        }
+        super::flip(row, slot, true).map_err(|e| AppError::Internal(e.into()))?;
+        row.assigned[slot as usize] = true;
+        row.kept_slots += 1;
+        row.pending.retain(|p| *p != slot);
+        Ok(Some(row.kept_slots))
+    })
+    .await;
+    match kept {
+        Ok(None) => {
+            tracing::warn!(
+                security_alert = true,
+                event = "status_list_slot_list_changed",
+                purpose = %purpose,
+                slot,
+                reserved_from = list_credential_id,
+                "a status-list slot whose issuance failed was reserved from a list that is no \
+                 longer the stored one; it is left as it is"
+            );
+        }
+        Ok(Some(kept_slots)) => {
+            tracing::warn!(
+                security_alert = true,
+                event = "status_list_slot_kept",
+                purpose = %purpose,
+                slot,
+                kept_slots,
+                "issuance failed after the VTA may have signed a credential naming this \
+                 status-list slot: its bit is set, so any such credential reads as revoked, \
+                 and the slot is never handed out again"
+            );
+        }
+        Err(e) => {
+            tracing::error!(
+                security_alert = true,
+                event = "status_list_slot_kept",
+                purpose = %purpose,
+                slot,
+                error = %e,
+                "issuance failed after the VTA may have signed a credential naming this \
+                 status-list slot, and its bit could not be set: the slot stays reserved and \
+                 unused, and the boot sweep keeps it"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -545,6 +752,115 @@ mod tests {
         state.assigned = vec![false; capacity];
         store_state(ks, &state).await.unwrap();
         state
+    }
+
+    /// A writer capturing WARN and above, for the tests that check an alert.
+    #[derive(Clone, Default)]
+    struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Captured {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    /// A slot settled against a list that is no longer the stored one is left
+    /// untouched: neither kept nor released on the list that replaced it
+    /// (rev3397b L-A).
+    #[tokio::test]
+    async fn a_slot_from_a_replaced_list_is_left_alone() {
+        let (ks, _dir) = temp_ks().await;
+        seed_small_list(&ks, 64).await;
+        let (slot, _) = reserve(&ks, StatusPurpose::Revocation).await.unwrap();
+        settle_unissued(
+            &ks,
+            StatusPurpose::Revocation,
+            slot,
+            "https://example.invalid/old-list",
+            true,
+        )
+        .await;
+        let row = get_state(&ks, StatusPurpose::Revocation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!row.is_set(slot as usize), "no bit set on the stored list");
+        assert!(row.assigned[slot as usize], "nor the slot given back");
+        assert_eq!(row.kept_slots, 0);
+    }
+
+    /// **A kept slot is revoked, counted and alerted** (L1): after an ambiguous
+    /// failure the slot stays assigned and its bit is set, so a credential the
+    /// VTA may have signed naming it reads revoked; the count goes up with each
+    /// slot kept, and each keep is a `security_alert`. A definitive failure
+    /// releases the slot and counts nothing.
+    #[tokio::test]
+    async fn a_kept_slot_has_its_bit_set_is_counted_and_alerts() {
+        let (ks, _dir) = temp_ks().await;
+        seed_small_list(&ks, 64).await;
+        let captured = Captured::default();
+        let writer = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _default = tracing::subscriber::set_default(subscriber);
+        let row = || async {
+            get_state(&ks, StatusPurpose::Revocation)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+
+        let (first, first_list) = reserve(&ks, StatusPurpose::Revocation).await.unwrap();
+        assert!(!row().await.is_set(first as usize), "reserved clear");
+        settle_unissued(&ks, StatusPurpose::Revocation, first, &first_list, true).await;
+        let after = row().await;
+        assert!(after.is_set(first as usize), "a kept slot reads revoked");
+        assert!(after.assigned[first as usize], "and is never reused");
+        assert_eq!(after.kept_slots, 1);
+        let logs = captured.text();
+        assert!(logs.contains("status_list_slot_kept"), "{logs}");
+        assert!(logs.contains("security_alert=true"), "{logs}");
+        assert!(logs.contains(&format!("slot={first}")), "{logs}");
+        assert!(logs.contains("kept_slots=1"), "{logs}");
+
+        let (second, second_list) = reserve(&ks, StatusPurpose::Revocation).await.unwrap();
+        settle_unissued(&ks, StatusPurpose::Revocation, second, &second_list, true).await;
+        let after = row().await;
+        assert!(after.is_set(second as usize));
+        assert_eq!(after.kept_slots, 2, "the count goes up per slot kept");
+
+        // A definitive failure gives the slot back and counts nothing.
+        let (third, third_list) = reserve(&ks, StatusPurpose::Revocation).await.unwrap();
+        settle_unissued(&ks, StatusPurpose::Revocation, third, &third_list, false).await;
+        let after = row().await;
+        assert!(!after.assigned[third as usize] && !after.is_set(third as usize));
+        assert_eq!(after.kept_slots, 2);
+    }
+
+    /// A row written before `keptSlots` existed reads as none kept.
+    #[test]
+    fn a_row_without_kept_slots_reads_as_zero() {
+        let mut v = serde_json::to_value(StatusListState::new(
+            StatusPurpose::Revocation,
+            "https://vtc.example.com/v1/status-lists/revocation".into(),
+        ))
+        .unwrap();
+        assert!(v.as_object_mut().unwrap().remove("keptSlots").is_some());
+        let back: StatusListState = serde_json::from_value(v).unwrap();
+        assert_eq!(back.kept_slots, 0);
     }
 
     /// Regression for the P0.1 status-list race: N concurrent `allocate`

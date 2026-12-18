@@ -198,7 +198,7 @@ pub fn mint_sd_jwt_vc(req: &MintRequest<'_>, signer: &dyn JwtSigner) -> Result<S
 /// indexed identically to a received one. Returns the stored envelope.
 ///
 /// `now_unix` is the current time in Unix seconds (the receive temporal check
-/// uses it); production callers pass `chrono::Utc::now().timestamp() as u64`.
+/// uses it); production callers pass the current Unix seconds.
 pub async fn mint_and_store_sd_jwt_vc(
     vault: &KeyspaceHandle,
     id: &str,

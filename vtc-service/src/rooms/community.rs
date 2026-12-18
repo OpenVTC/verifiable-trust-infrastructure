@@ -31,7 +31,7 @@
 //! for the caller to serve (`webvh/dids/create/1.1`).
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -152,7 +152,7 @@ pub const ADVANCE_TIMEOUT: Duration = Duration::from_secs(60);
 /// the same KeyPackage (`vtc/rooms/offers/accept` *Repeating an accept*). It matches the
 /// life of the KeyPackage it is sealed to: a member's VTA discards an unused one after
 /// seven days, so a Welcome kept longer could open nothing.
-pub const WELCOME_KEPT: chrono::Duration = chrono::Duration::days(7);
+pub const WELCOME_KEPT: Duration = Duration::from_secs(604800);
 
 /// The path a serverless room identity's log is served under: `/room-dids/<id>/did.jsonl`.
 pub const ROOM_DID_PATH: &str = "room-dids";
@@ -346,13 +346,13 @@ impl MemberRecord {
     }
 
     /// Whether a repeated accept can still be answered from what is kept, at `now`.
-    pub fn welcome_kept(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+    pub fn welcome_kept(&self, now: SystemTime) -> bool {
         self.state == Self::ADMITTED
             && self
                 .admitted_at
                 .as_deref()
-                .and_then(|a| chrono::DateTime::parse_from_rfc3339(a).ok())
-                .is_some_and(|a| now < a.with_timezone(&chrono::Utc) + WELCOME_KEPT)
+                .and_then(vti_rooms::clock::parse_rfc3339)
+                .is_some_and(|a| now < vti_rooms::clock::add(a, WELCOME_KEPT))
     }
 }
 
@@ -495,6 +495,23 @@ impl KeyHolder {
         payload: Value,
         timeout: Duration,
     ) -> Result<Value, HolderError> {
+        match self.ask_answered(type_uri, payload, timeout).await? {
+            Ok(response) => Ok(response),
+            Err(error) => Err(HolderError::Refused {
+                code: error["code"].as_str().unwrap_or("unknown").to_string(),
+                message: error["message"].as_str().unwrap_or("").to_string(),
+            }),
+        }
+    }
+
+    /// [`Self::ask`], with a refusal's whole `trust-task-error` payload — `details`
+    /// included — for a caller that must read more than its code.
+    pub async fn ask_answered(
+        &self,
+        type_uri: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Result<Value, Value>, HolderError> {
         let reply = self
             .0
             .exchange(type_uri, &payload, timeout)
@@ -508,13 +525,7 @@ impl KeyHolder {
                 )),
             })?;
         if reply.type_uri.slug() == "trust-task-error" {
-            return Err(HolderError::Refused {
-                code: reply.payload["code"]
-                    .as_str()
-                    .unwrap_or("unknown")
-                    .to_string(),
-                message: reply.payload["message"].as_str().unwrap_or("").to_string(),
-            });
+            return Ok(Err(reply.payload));
         }
         if reply.type_uri.to_string() != format!("{type_uri}#response") {
             return Err(HolderError::Unavailable(format!(
@@ -522,7 +533,7 @@ impl KeyHolder {
                 reply.type_uri
             )));
         }
-        Ok(reply.payload)
+        Ok(Ok(reply.payload))
     }
 }
 
@@ -538,8 +549,7 @@ pub struct CommunityRooms {
     /// departure reconciler. In memory only: it guards against reading a write in flight
     /// (a key rotation moves the entry, then the member row) as a departure, and a restart
     /// only delays a removal by one grace period.
-    pub(crate) seen_inactive:
-        std::sync::Mutex<std::collections::HashMap<String, chrono::DateTime<chrono::Utc>>>,
+    pub(crate) seen_inactive: std::sync::Mutex<std::collections::HashMap<String, SystemTime>>,
     /// Held across every read-modify-write of a room's record ([`Self::record_lock`]): a
     /// renewal moving the authority's expiry and an administrator changing the details
     /// never write back each other's stale copy. Never held across a call to the VTA.
@@ -765,9 +775,9 @@ impl CommunityRooms {
         &self,
         member: &str,
         cause: DepartureCause,
-        now: chrono::DateTime<chrono::Utc>,
+        now: SystemTime,
     ) -> Result<usize, AppError> {
-        let at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let at = vti_rooms::clock::rfc3339_secs(now);
         let mut recorded = 0;
         for r in self.records_of(member).await? {
             if r.state == MemberRecord::REMOVED
@@ -812,12 +822,12 @@ impl CommunityRooms {
         room_id: &str,
         member: &str,
         cause: DepartureCause,
-        now: chrono::DateTime<chrono::Utc>,
+        now: SystemTime,
     ) -> Result<bool, AppError> {
         if self.pending_removal(room_id, member).await?.is_some() {
             return Ok(false);
         }
-        let at = now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let at = vti_rooms::clock::rfc3339_secs(now);
         let pending = PendingRemoval {
             room_id: room_id.to_string(),
             member: member.to_string(),
@@ -977,15 +987,18 @@ mod tests {
 
     #[test]
     fn a_welcome_is_kept_for_a_week_after_admission() {
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
         let mut r = MemberRecord {
             room_id: "did:example:room".into(),
             member: "did:example:m".into(),
             actions: vec!["read".into()],
-            valid_until: now.to_rfc3339(),
+            valid_until: vta_sdk::tt_time::stamp_offset(now),
             state: MemberRecord::ADMITTED.into(),
-            offered_at: now.to_rfc3339(),
-            admitted_at: Some((now - chrono::Duration::days(6)).to_rfc3339()),
+            offered_at: vta_sdk::tt_time::stamp_offset(now),
+            admitted_at: Some(vta_sdk::tt_time::stamp_offset(vti_rooms::clock::sub(
+                now,
+                std::time::Duration::from_secs(6 * 86_400),
+            ))),
             removed_at: None,
             suspended_at: None,
             credentials: None,
@@ -995,7 +1008,10 @@ mod tests {
             sources: Vec::new(),
         };
         assert!(r.welcome_kept(now));
-        r.admitted_at = Some((now - chrono::Duration::days(8)).to_rfc3339());
+        r.admitted_at = Some(vta_sdk::tt_time::stamp_offset(vti_rooms::clock::sub(
+            now,
+            std::time::Duration::from_secs(8 * 86_400),
+        )));
         assert!(!r.welcome_kept(now));
         r.state = MemberRecord::OFFERED.into();
         assert!(!r.welcome_kept(now));

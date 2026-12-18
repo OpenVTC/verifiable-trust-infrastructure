@@ -111,7 +111,8 @@ group key.
 Where the group issues credentials (the default), the community then issues it an
 **authority credential** — a DTG `AuthorityCredential` from the community to the group's
 DID granting `issue-membership` within the community — signed by its VTA **as the
-community** through `keys/sign-document`. It carries a slot in the community's
+community** through `keys/sign-document` (`vta/dids/attest` when the community's DID
+declares key assurance level 2, VTI-KEY-080). It carries a slot in the community's
 revocation list and an expiry. A verifier chains a member's group credential to it, and
 it to the community.
 

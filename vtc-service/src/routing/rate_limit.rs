@@ -160,6 +160,7 @@ impl IntoResponse for RateLimited {
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+    use std::time::SystemTime;
 
     async fn json(res: Response) -> serde_json::Value {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
@@ -204,7 +205,7 @@ mod tests {
         let headers = res.headers().clone();
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         let body = String::from_utf8(bytes.to_vec()).unwrap();
-        let before = chrono::Utc::now();
+        let before = SystemTime::now();
 
         let err = VtaError::rate_limited_from_http(
             status,
@@ -222,10 +223,9 @@ mod tests {
             } => {
                 assert_eq!(limited_by, RateLimitSource::Vtc);
                 assert_eq!(limiter.as_deref(), Some("relationships"));
-                let wait = chrono::DateTime::<chrono::Utc>::from(
-                    retry_after.expect("Retry-After is read"),
-                ) - before;
-                assert!((29..=31).contains(&wait.num_seconds()), "wait {wait}");
+                let wait =
+                    crate::clock::secs_between(retry_after.expect("Retry-After is read"), before);
+                assert!((29..=31).contains(&wait), "wait {wait}");
                 assert_eq!(
                     url.as_deref(),
                     Some("https://vtc.example.com/v1/relationships")

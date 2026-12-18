@@ -225,7 +225,7 @@ pub async fn begin_v2(
                 "uploadId": b.upload_id.to_string(),
                 "mode": b.mode.as_str(),
                 "missing": b.missing,
-                "expiresAt": b.expires_at,
+                "expiresAt": crate::clock::rfc3339(b.expires_at),
             });
             if b.already_committed {
                 body["alreadyCommitted"] = json!(true);
@@ -310,7 +310,7 @@ pub async fn upload_chunk_v2(files: &BlobHost, signer: &str, payload: &Value) ->
             "index": index,
             "stored": o.stored,
             "remainingCount": o.remaining_count,
-            "expiresAt": o.expires_at,
+            "expiresAt": crate::clock::rfc3339(o.expires_at),
         })),
         Err(BlobError::NotFound) => Err(declared(
             codes::NOT_FOUND,
@@ -391,7 +391,7 @@ pub async fn get_v2(
             "mode": TransferMode::Proxied.as_str(),
             "manifest": d.manifest,
             "downloadId": d.download_id.to_string(),
-            "expiresAt": d.expires_at,
+            "expiresAt": crate::clock::rfc3339(d.expires_at),
         })),
         Ok(DownloadV2::Direct { manifest, target }) => {
             let mut t = json!({
@@ -522,11 +522,8 @@ pub async fn usage(
         if m.overridden {
             entry["overridden"] = json!(true);
         }
-        if let Some(at) = m
-            .last_upload_at
-            .and_then(|s| chrono::DateTime::from_timestamp(s as i64, 0))
-        {
-            entry["lastUploadAt"] = json!(at);
+        if let Some(at) = m.last_upload_at {
+            entry["lastUploadAt"] = json!(crate::clock::rfc3339(crate::clock::from_unix_secs(at)));
         }
         members.push(entry);
     }

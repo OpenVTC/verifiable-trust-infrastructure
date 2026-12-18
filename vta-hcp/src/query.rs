@@ -119,7 +119,7 @@ fn candidate(
     entry: &EntryRecord,
     searched: &[String],
     purpose: &str,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Option<Vec<String>> {
     let within: Vec<String> = entry
         .write
@@ -150,7 +150,7 @@ pub async fn query(
     payload: &entries_query::Payload,
 ) -> Result<entries_query::Response, HcpError> {
     let now = ctx.now();
-    let purpose = payload.purpose.0.clone();
+    let purpose = payload.purpose.to_string();
     let searched: Vec<String> = grant.categories().to_vec();
     let asked = payload
         .max_entries
@@ -191,7 +191,7 @@ pub async fn query(
     let mut entries = Vec::with_capacity(ranked.len());
     let mut refs = Vec::with_capacity(ranked.len());
     let mut disclosed = Vec::with_capacity(ranked.len());
-    let mut latest_use: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut latest_use: Option<std::time::SystemTime> = None;
     for (_, entry, within) in &ranked {
         // Each entry's own `useUntil`: its `validUntil` applies first
         // (HCP 7.6 item 1).

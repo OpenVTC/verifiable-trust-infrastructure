@@ -142,13 +142,32 @@ pub fn build_swap_presentation(
     ttl_secs: u64,
     nonce: Option<&str>,
 ) -> String {
+    let mb = holder_did.strip_prefix("did:key:").unwrap_or(holder_did);
+    let kid = format!("{holder_did}#{mb}");
+    build_swap_presentation_as(signing_key, &kid, holder_did, aud, now, ttl_secs, nonce)
+}
+
+/// [`build_swap_presentation`] for a holder of any DID method: `kid` names
+/// the verification method of `holder_did` that `signing_key` is — for the
+/// Ed25519 `#key-1` of a post-quantum client `did:peer:2`,
+/// `<did>#key-1`. The VTA resolves `holder_did` and checks the signature
+/// against that method, so a `did:key` caller gets the same presentation
+/// from either function.
+#[cfg(feature = "client")]
+pub fn build_swap_presentation_as(
+    signing_key: &ed25519_dalek::SigningKey,
+    kid: &str,
+    holder_did: &str,
+    aud: &str,
+    now: u64,
+    ttl_secs: u64,
+    nonce: Option<&str>,
+) -> String {
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
     use ed25519_dalek::Signer;
     use serde_json::json;
 
-    let mb = holder_did.strip_prefix("did:key:").unwrap_or(holder_did);
-    let kid = format!("{holder_did}#{mb}");
     let header = json!({ "alg": "EdDSA", "typ": "JWT", "kid": kid });
     let mut payload = json!({
         "iss": holder_did,

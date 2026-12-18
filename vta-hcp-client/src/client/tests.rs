@@ -1466,7 +1466,7 @@ fn site(vta: &Arc<FakeVta>) -> (Arc<HcpClient>, Arc<Recorder>) {
 }
 
 fn now_text() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    affinidi_time::format_rfc3339_secs(affinidi_time::now()).unwrap()
 }
 
 async fn signed(doc: Value, by: &(String, String)) -> Value {
@@ -1837,7 +1837,7 @@ async fn a_fetch_for_another_request_is_refused_and_silence_expires_the_code() {
         .await
         .unwrap();
     let late = fetch(&vta, &site, &offer.code.request_id).await;
-    site.handle_inbound_as_of(late, chrono::Utc::now() + chrono::TimeDelta::seconds(2))
+    site.handle_inbound_as_of(late, affinidi_time::now() + Duration::from_secs(2))
         .await;
     assert_eq!(acks(&vta)[0]["payload"]["code"], "permissionDenied");
     assert_eq!(acks(&vta).len(), 1, "nothing handed over");
@@ -1926,8 +1926,8 @@ async fn a_failed_acknowledgement_keeps_the_grant_and_a_repush_is_acknowledged()
 async fn a_stale_or_wrong_issuer_response_on_a_handed_over_thread_is_refused() {
     let (vta, site, _, handle, thread) = handed_over().await;
     let base = acks(&vta).len();
-    let an_hour_ago = (chrono::Utc::now() - chrono::TimeDelta::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let an_hour_ago =
+        affinidi_time::format_rfc3339_secs(affinidi_time::now() - Duration::from_hours(1)).unwrap();
     let old = grant_response(&site, &thread, &vta.did, &vta.key, &an_hour_ago).await;
     site.handle_inbound(push(&site, &vta.did, &vta.key, json!({ "response": old })).await)
         .await;
@@ -1967,7 +1967,7 @@ async fn a_fetch_after_the_code_expired_is_not_answered_once_handed_over() {
         }
     };
     let late = fetch(&vta, &site, &code).await;
-    site.handle_inbound_as_of(late, chrono::Utc::now() + chrono::TimeDelta::seconds(601))
+    site.handle_inbound_as_of(late, affinidi_time::now() + Duration::from_secs(601))
         .await;
     assert_eq!(acks(&vta).len(), base, "not answered");
     assert!(matches!(
@@ -2028,9 +2028,8 @@ async fn a_failed_hand_over_stays_handed_over_and_a_refetch_answers_again() {
 #[tokio::test]
 async fn a_handed_over_offer_ends_when_no_push_comes_in_time() {
     let (vta, site, events, handle, thread) = handed_over().await;
-    let later = chrono::Utc::now()
-        + chrono::TimeDelta::from_std(crate::one_scan::HANDED_OVER_LIFETIME).unwrap()
-        + chrono::TimeDelta::seconds(1);
+    let later =
+        affinidi_time::now() + crate::one_scan::HANDED_OVER_LIFETIME + Duration::from_secs(1);
     // Any inbound document, read at that time, sweeps the offers.
     site.handle_inbound_as_of(json!({ "type": "urn:example:nothing" }), later)
         .await;
@@ -2080,7 +2079,7 @@ async fn a_handed_over_offer_ends_when_no_push_comes_in_time() {
     };
     site.handle_inbound_as_of(
         json!({ "type": "urn:example:nothing" }),
-        chrono::Utc::now() + chrono::TimeDelta::seconds(2),
+        affinidi_time::now() + Duration::from_secs(2),
     )
     .await;
     assert_eq!(

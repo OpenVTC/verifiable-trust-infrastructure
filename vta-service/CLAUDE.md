@@ -113,6 +113,68 @@ When adding a flow, add it here and a line to the root index.
 - **Seed**: 24-word BIP-39 mnemonic, stored via `affinidi-secrets-resolver`
   backend (OS keyring by default; AWS/GCP/Azure via feature flags).
 - **Docs**: `docs/02-vta/cold-start.md`, `docs/02-vta/non-interactive-setup.md`.
+- **A level-2 did:webvh VTA** (`create_webvh` with `key_assurance_level = 2`
+  or the wizard's Level 2: an explicit choice. Level 1 is the default for a
+  new VTA again since 2026-12-17, by the user's decision reversing the
+  level-2 default of 2026-12-16, until peers ship vta-sdk 0.112.0 or later
+  and the VTC runs against a level-2 VTA (services slices 3–4) — so an unset
+  level is 1 and takes `portable`, `pre_rotation_count` and the advanced
+  modes. An explicit 2 beside an advanced mode, `portable = true` or
+  `pre_rotation_count != 1` is refused naming both fixes, never a fallback,
+  in `parse_setup_inputs` and in `validate_inputs` for code-built inputs.
+  Setup warns, never refuses, that peers and the mediator need vta-sdk
+  0.112.0 (#3328) for the proof sets, that provisioning needs a super-admin
+  and that the VTC does not support a level-2 VTA yet; existing level-2 VTAs
+  and their raise marker are untouched by the default): setup mints the own identity through the key-role creation
+  path (`did_webvh::key_roles::create_own_identity`, the `vta-key-roles`
+  layout, ML-KEM-1024 in `messaging` when DIDComm is on, pre-rotation on),
+  marks it raised before the commit, and skips the network path's step-up on
+  a `first_boot::FirstBootAuthority` — its fields private to `first_boot`,
+  each constructor with one caller: `setup()` in `setup::from_toml`,
+  `tee_first_boot()` in `tee_webvh`; `tests/it/first_boot_minter_census.rs`
+  fails on any other reach, and on a call of the TEE mint from anywhere but
+  `vta-enclave`'s `main` (VTI-VTA-008). Never let a route, Trust Task or
+  messaging handler reach the minter, never add a constructor, and never make
+  one public. Boot loads it by role like a raised VTA (and refuses an
+  unreadable document).
+- **A level-2 TEE VTA** (`[tee.kms] vta_did_template` with
+  `key_assurance_level = 2`, opt-in; 1 is the default again since
+  2026-12-17, anything else refuses the boot; baked only, never in the fleet
+  tenant overlay — a parent must not change it):
+  `vta_tee::did_autogen` keeps the store-wins, baked-DID and both-configured
+  checks and mints level 1 only, refusing (`Config`, `security_alert`) when
+  the `vta` context already names a DID the store does not record **and**
+  that DID carries the raise marker — an interrupted level-2 first boot,
+  never minted over (#3382 review, L1). The marker is read on the log DID: a
+  `did:scid` context DID is mapped with `webvh_store::log_did_for` first, as
+  `adopt` does, and one that maps to nothing is refused too (#3385 review,
+  L1). Without the marker it is its own
+  interrupted level-1 mint (the context DID is written before `tee:vta_did`,
+  in another keyspace, and nothing is published before `tee:vta_did` and the
+  KEYS log copy, one batch): it mints again, no alert (#3385 review, S1), and
+  retires the first attempt's key records once the new identity is recorded
+  (`retire_interrupted_keys`; a retired key is never usable). At
+  level 2 it returns and
+  `tee_webvh::maybe_generate_key_role_vta_did` (after `tee_webs`) mints
+  through the same `create_own_identity` setup calls, its
+  `CreateDidWebvhDeps` built by hand before `AppState` exists, with setup's
+  services (`key_roles::own_level2_services`, shared) and the raise marker. It
+  writes `tee:vta_did` and `tee:did_log` (KEYS and BOOTSTRAP) as level 1 does,
+  logs the vta-sdk 0.112.0 peer warning, and adopts an identity an interrupted
+  first boot committed (only one carrying the marker). The webvh backfill
+  leaves a raised identity alone — copying `tee:did_log` (the first entry)
+  over a lost log would hand boot a document whose keys may be retired; the
+  strict boot read refuses instead. A backup restore carries the marker as an
+  ordinary `webvh` row beside the two TEE rows (`vta-backup` enclave test).
+  The marker is not in the anti-rollback manifest, so a missing marker is
+  never "level 1" beside a key-role document (#3364 review, S1): the backfill
+  refuses a key-role (or unreadable) `tee:did_log` with `Forbidden`, which
+  `vta-enclave` stops the boot on whatever the platform; and a key-role own
+  did:webvh document without the marker refuses the boot
+  (`refuse_boot_if_unreadable`), the strict read and `self_keys`
+  (`self_keys::unmarked_key_role_document`). Never weaken either into a
+  fallback. An adopted identity whose host the current template no longer
+  names is kept and logged (store wins, as `did_autogen`).
 - **A did:webs VTA** (`vta_did` kind `create_webs`, alpha): setup mints a
   key-role identity (`CreateDidWebsParams { key_roles, defer_publish }`) and
   records it unpublished — setup is offline and the VTA has no standing at the
@@ -575,8 +637,58 @@ When adding a flow, add it here and a line to the root index.
   an `attestation` role, the `VtaAuthorizationCredential` is signed through
   `vta/dids/attest` as the caller, who must hold `sign-attestation` for the
   VTA's own identity (a super-admin, in practice); refused before minting,
-  with `pnm acl update <did> --capabilities-all` in the error. Level 1 is
-  unchanged.
+  with the super-admin grant for a setup DID (`pnm acl delete <did>` then
+  `pnm acl create --did <did> --role admin --expires 1h --handoff`, no
+  `--contexts`) and `pnm acl update <did> --capabilities-all` in the error.
+  The SDK's provision runners recognise that refusal and print the same fix
+  (`vta_sdk::provision_client::grant`), and `vtc setup` reads the VTA's
+  document first and prints the super-admin grant for a key-role VTA. Level 1
+  is unchanged.
+- **Key-role templates mint a level-2 integration** (services at level 2,
+  slice 2): a `schemaVersion` 3 template goes through
+  `did_webvh::key_roles::create_provisioned_identity` — the creation's own
+  checks, preview, publish and commit — and seals
+  `SealedPayloadV1::TemplateBootstrapKeyRoles` with the integration's
+  `operational` and `messaging` keys only (VTI-VTA-033); its `attestation` and
+  `update` keys are never read, let alone sealed. The plan is claimed without a
+  step-up because the operator's out-of-band context grant counts as one
+  (decision D5, VTI-KEY-180 SHOULD) — **only when the caller is the holder the
+  signed request names**; a relayer is refused before the mint. That path is
+  reachable only with a `ProvisioningGrant` from `ProvisioningGrant::for_holder`,
+  whose field is private to `provision_integration` — never add a constructor
+  elsewhere, and never widen it to a relayer. Authority stays a context admin.
+  The creation is recorded (`dids_plans` ▸ `provision:<holder>\0<nonce>`)
+  before its claim, so the same request resumes it and never mints twice
+  (R2.1). The record holds the request's digest — a different request under
+  the same id is `previewStale` on every branch, never handed the committed
+  identity — and then the sealed answer for an hour, written by
+  compare-and-set before the nonce is spent, so a lost response or a racing
+  copy gets that same bundle; never re-seal a recorded answer, and never spend
+  the nonce before the record. A spent nonce with no answer kept is refused
+  before the mint; the sweep spends an expired answer's nonce before dropping
+  it. An admin rollover (the hand-off, or the holder's retirement) happens
+  only after the answer is recorded: checked before the seal
+  (`acl::check_handoff`), written from the `rollover:` row recorded with the
+  answer (`provision_integration::rollover`), settled by the resubmission or
+  retried by the reconciler — never exercise a key-role hand-off before the
+  record. The row names the marker it was checked against
+  (`rollover::HandOffBinding`) and exercises only that one; an entry carrying
+  another marker, or a marked entry or granter bound that has expired, is
+  terminal — alerted and audited once, the row dropped, never retried (#3388
+  review, L2, L3). The creation's preview, record and claim run under a lock
+  keyed per holder and context (`provision_lock_key`, the scope a creation
+  plan supersedes within), never a process-wide one: the preview may wait on
+  a hosting service (#3388 review, S1). A creation never resubmitted is settled by the reconciler past the
+  lease and `CREATION_GRACE_SECS`: finished when committed here, kept and
+  alerted when its host serves it, set aside only when self-published or on
+  positive evidence of absence (no head **and** a 404 at both the host
+  record's URL and the DID's own resolution URL, `webvh_host::did_log_url`
+  (#3388 review, L1), two reads the
+  grace apart, `judge_creation`) — never on an absent field, an error or a
+  lapse alone; a creation whose publish was attempted is kept by the plan
+  sweep until that evidence.
+  `DID_METHOD=webs|scid` and `SCID_ALSO_KNOWN_AS=true` are refused before the
+  mint. Level-1 templates take their old paths unchanged.
 - **Agents sign nothing as the person**: a template of kind `ai-agent` (`ai-agent`,
   `ai-agent-peer`) gets its administrator entry written with the admin role less
   every `PERSONA_SIGNING_CAPABILITIES` member (`AdminGrant::WithoutPersonaSigning`,
@@ -782,20 +894,31 @@ When adding a flow, add it here and a line to the root index.
   envelope to a local recipient),
   the document lists an ML-KEM-1024 key-agreement key and the VTA holds every
   such key (loaded at boot, `server::load_own_ml_kem_secrets`; installed when
-  a `keys/add` applies; on a `vta/webvh/dids/update/1.3` entry or a rotation,
+  a `keys/add` applies; on a `vta/webvh/dids/update/1.4` entry or a rotation,
   when the own completion promotes the key — the same loader, never a second
   one, never a direct TDK insert). Never add it of the VTA's own accord to a
   DID whose DIDComm someone else receives, and never republish to add it
   (post-quantum design note §9.1.1). **The one exception**:
-  `vta/webvh/dids/update/1.3` with an explicit `pqHybridDidcomm: true` on a
+  `vta/webvh/dids/update/1.4` with an explicit `pqHybridDidcomm: true` on a
   DID that is not the VTA's own — a VTA-managed mediator, which receives with
   the ML-KEM-1024 key it fetches from the VTA (`vta/contexts/secrets`). Only
   the explicit flag, only with a held ML-KEM key and a `DIDCommMessaging` service,
   and audited as the caller vouching for the receivers
   (`did.webvh.pq_hybrid_vouched`); a mediator before 0.64 refuses
-  `ECDH-1PU+MLKEM1024` forwards. On the own DID 1.3 does not override the
-  rule: `true` while the setting is off is refused naming it. A key 1.3 mints
+  `ECDH-1PU+MLKEM1024` forwards. On the own DID 1.4 does not override the
+  rule: `true` while the setting is off is refused naming it. A key 1.4 mints
   is staged inert and promoted only once its entry is published.
+- **No published sealing key**: no DID this VTA manages publishes a key that
+  sealed transfers are made to. `external/credentials/issue/0.5` seals v3 to a
+  fresh ML-KEM-1024 key its request names (`sealingKey`), checked first
+  (length and the FIPS 203 modulus check, `sealingKeyInvalid`) — never add a
+  DID method, template slot or `update/1.4` member for one. **VTI publishes
+  no X-Wing key**: one derived from the X25519 key-agreement secret gave no
+  post-quantum protection, so update/1.2 and 1.3 are no longer served (their
+  URIs are kept only in `policy_gate` so stored approval rules still gate
+  1.4), 1.4 refuses `xwingKeyAgreement: true` (`xwingKeyNotOffered`), `false`
+  and every rotation remove X-Wing methods, and a listed one is
+  `derivedXWingKey` or `sealingKeyNotHeld`.
   A retirement or revocation that removes its last ML-KEM key drops that
   `accept` entry in the same entry (`vta_key_roles::render::drop_pq_hybrid_accept`,
   CONVENTIONS 0.4 §14 item 8).
@@ -836,6 +959,55 @@ When adding a flow, add it here and a line to the root index.
   either best effort again. Rows recording a refusal, and rows after a
   committed change (a revocation), stay best effort: failing those protects
   nobody.
+
+### Cryptographic posture (`vta/dids/posture/set/1.0`, `create/1.5`)
+- **What**: a key-role identity's posture — `classical`, `hybrid` or `pq`
+  (`vta/dids/_shared/0.5` CONVENTIONS §21) — set as one log entry: the suite's
+  keys minted, retired keys retired for good, the DIDComm `accept` lists
+  rendered, pre-rotation on, and `cryptoPosture` declared **only** when the
+  whole suite is published. `create/1.5`'s `posture` (absent: `[crypto]
+  posture`, else classical) starts an identity in one. `pnm did-mgmt dids
+  posture --did <did> classical|hybrid|pq` previews, then applies the
+  previewed plan by its `previewId`.
+- **Invariants to preserve**: the plan is `vta_key_roles::posture::plan`, pure;
+  the service never trusts a serialised `RoleKeyChange` (the own identity's
+  apply recomputes it). The VTA's own DID is refused
+  (`vta/dids:ownIdentityPostureUnsupported`, naming
+  `own_raise::apply_own_role_change`); did:webs, level 3 and a level-1
+  raise are `postureUnsupported`. A TSP service under hybrid/pq gets one
+  `mlkem768x25519` `messaging` key (keys/_shared/0.5 §10), derived on its own
+  path under its own label and never from the X25519 secret (§10.4), named in
+  every TSP service's `encryptionKey`; going classical retires it and drops a
+  member naming it. `vta/contexts/secrets` releases its 32-byte seed as
+  `u`+base64url with `keyType: mlkem768x25519` (no private multicodec exists:
+  never invent one), and leaves out a key-role identity's never-exportable
+  `attestation`/`update` keys rather than failing the bundle; `pq` while the own identity does not reach the hybrid
+  envelope is `ownIdentityClassical`. `[crypto] posture = "pq"` is available
+  (`vti_common::config::PQ_POSTURE_AVAILABLE`, on since Trust Task proof sets
+  landed): under it `posture/set` and `create/1.5` require the request to carry
+  a proof set with an ML-DSA member that verifies, all or nothing
+  (`trust_tasks::received::pq_protected`), else `pqRequired`. Every other task
+  is unchanged, so a classical operator is never locked out: `pnm auth
+  upgrade-pq` moves its session onto a post-quantum did:peer whose requests
+  carry that proof set. Never require the ML-DSA proof on a task that would
+  leave an operator no way back. The
+  operational ML-DSA-65 key (`PLAN_OPERATIONAL_ML_DSA`, on) is minted under
+  `authentication` for **TSP signing only** (VTI-KEY-223), so `hybrid`
+  publishes the whole suite and declares `cryptoPosture`. VTA replies stay a
+  single Ed25519 proof; a request's ML-DSA proof is required only as above
+  (`pq`), never elsewhere, and the published-algorithm rule (VTI-KEY-222,
+  attestation only) is never applied to authentication proofs
+  (`dids_posture_tests` holds this). Never change an existing attestation key's
+  algorithm; a new one is mldsa44 unless `attestationKeyType` names a draft.
+  `[crypto] posture` absent keeps today's behaviour (`pq_hybrid_didcomm`);
+  `pq`, once available, derives `min_sealed_transfer_version = 3`, which an
+  explicit value may only raise.
+- **Code**: `vta-key-roles/src/posture.rs`,
+  `vta-service/src/operations/did_webvh/key_roles_posture.rs`,
+  `vta-service/src/trust_tasks/dids_posture.rs`,
+  `vti-common/src/config.rs` (`CryptoPolicyConfig`),
+  `vta_sdk::client::VtaClient::set_did_posture`,
+  `vta-cli-common/src/commands/webvh.rs` (`cmd_did_posture`).
 
 ### Approvals + task consent (DTTE)
 - **What**: The single answer to "does this operation need an additional
@@ -909,11 +1081,15 @@ When adding a flow, add it here and a line to the root index.
   the `stripe-shared-payment-token` driver (a Stripe restricted key the
   payments subsystem uses itself; never brokered, nothing is issued).
 - **Invariants to preserve**: management needs `external-accounts-manage` in the
-  account's context (act scope); issuance checks, in the spec's order, the
-  binding first (the authenticated caller, never a payload DID — an unbound
+  account's context (act scope); issuance checks, in the spec's order, at
+  0.5 the request's `sealingKey` first (item 0, `sealingKeyInvalid`, before
+  the binding) and an ML-DSA signer where the caller's document lists one under
+  `authentication` (`permissionDenied`; resolution failure refuses), then the
+  binding (the authenticated caller, never a payload DID — an unbound
   caller and an unknown account get the same `notFound`) → `external-auth-use`
-  → account state → scope ⊆ ceiling → TTL → rate → a key-agreement key to seal
-  to, before the provider is contacted.
+  → account state → scope ⊆ ceiling → TTL → rate → (0.3 / 0.4) a key-agreement
+  key to seal to, before the provider is contacted. 0.5 seals v3 to
+  `sealingKey` alone.
   Scope values are validated identifiers, never interpolated caller strings.
   A credential leaves only inside `SealedPayloadV1::ExternalCredential`, and is
   never logged or audited. Secrets live wrapped in `external_secrets`
@@ -1502,6 +1678,12 @@ When adding a flow, add it here and a line to the root index.
   stop, `conflict:` record, `collection.conflict` audit, cleared by a claim. Rollover / swap-key
   carry claims (`carry_claims`); context deletion purges them and the context's setting; sweeps
   drop claims on DIDs no longer collectable. Keyspace `collection` is backed up (settings included).
+  An identifier is resolved before its keys are loaded (each load is a `key.internal_use` row); one
+  that does not resolve loads nothing, and after `UNRESOLVED_PARK_AFTER` failures in a row is
+  parked (`PARKED_RETRY_DELAY`, one warning with the delete command); a held session is closed
+  after `HELD_CLOSE_AFTER` failures in a row (#3179). A pass where nothing resolved is
+  `Failure::Outage`: backed off, counted apart towards `OUTAGE_PARK_AFTER`, never resetting the plain count. Never delete an identifier for not
+  resolving.
 - **Code**: `vta-service/src/operations/collection.rs` (+ `_tests.rs`),
   `vta-service/src/messaging/collector.rs`, `vta-service/src/trust_tasks/collection.rs`
   (+ `_tests.rs`), `vta_sdk::client` (`collection_*`), `vta-cli-common/src/commands/collection.rs`.

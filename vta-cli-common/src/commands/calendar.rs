@@ -96,18 +96,29 @@ async fn call(
     )
 }
 
-/// A duration such as `90d`, `12h` or `30m`.
-fn parse_span(s: &str) -> Result<chrono::Duration, String> {
+/// A duration such as `90d`, `12h` or `30m`, in seconds. Signed, as it always
+/// was: a negative span is sent (an expiry already past) for the VTA to refuse.
+fn parse_span(s: &str) -> Result<i64, String> {
     let (n, unit) = s.split_at(s.len().saturating_sub(1));
     let n: i64 = n
         .parse()
         .map_err(|_| format!("`{s}` is not a duration like 90d, 12h or 30m"))?;
-    match unit {
-        "d" => Ok(chrono::Duration::days(n)),
-        "h" => Ok(chrono::Duration::hours(n)),
-        "m" => Ok(chrono::Duration::minutes(n)),
-        _ => Err(format!("`{s}` is not a duration like 90d, 12h or 30m")),
-    }
+    let unit = match unit {
+        "d" => 86_400,
+        "h" => 3_600,
+        "m" => 60,
+        _ => return Err(format!("`{s}` is not a duration like 90d, 12h or 30m")),
+    };
+    n.checked_mul(unit)
+        .ok_or_else(|| format!("`{s}` is too long"))
+}
+
+/// `expiresAt` for a span from `now`, as chrono's
+/// `to_rfc3339_opts(SecondsFormat::Secs, true)` wrote it.
+fn expires_at(now: std::time::SystemTime, span: &str) -> Result<String, String> {
+    crate::time_fmt::shift(now, parse_span(span)?)
+        .and_then(|at| vta_sdk::tt_time::rfc3339_secs(at).ok())
+        .ok_or_else(|| format!("`{span}` is too long"))
 }
 
 /// Options for `calendar list`.
@@ -495,8 +506,7 @@ pub struct FeedCreate {
 
 /// `feeds create` → `vta/calendar/feeds/create/0.1`. The URL is printed once.
 pub async fn cmd_calendar_feeds_create(client: &VtaClient, opts: &FeedCreate) -> CmdResult {
-    let span = parse_span(&opts.expires)?;
-    let expires = (chrono::Utc::now() + span).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let expires = expires_at(affinidi_time::now(), &opts.expires)?;
     let mut req = json!({ "contextIds": opts.contexts, "expiresAt": expires });
     if let Some(l) = &opts.label {
         req["label"] = json!(l);
@@ -780,4 +790,30 @@ pub async fn cmd_calendar_invited_respond(client: &VtaClient, o: &RespondOptions
         resp["registration"]["status"].as_str().unwrap_or_default()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    /// `feeds create --expires` writes `expiresAt` as chrono's
+    /// `to_rfc3339_opts(Secs, true)` did: whole seconds, `Z`.
+    #[test]
+    fn expires_at_writes_chronos_form() {
+        // 2026-12-13T05:00:00.750Z
+        let now = UNIX_EPOCH + Duration::new(1_797_138_000, 750_000_000);
+        assert_eq!(expires_at(now, "90d").unwrap(), "2027-03-13T05:00:00Z");
+        assert_eq!(expires_at(now, "12h").unwrap(), "2026-12-13T17:00:00Z");
+        assert_eq!(expires_at(now, "30m").unwrap(), "2026-12-13T05:30:00Z");
+        // Signed, as chrono's spans were: sent, and the VTA refuses it.
+        assert_eq!(expires_at(now, "-1h").unwrap(), "2026-12-13T04:00:00Z");
+        assert_eq!(expires_at(now, "+1h").unwrap(), "2026-12-13T06:00:00Z");
+        for bad in ["", "d", "90", "90w", "1.5h", "x1d"] {
+            assert!(expires_at(now, bad).is_err(), "{bad:?}");
+        }
+        // chrono panicked here; now it is refused.
+        assert!(expires_at(now, &format!("{}d", i64::MAX)).is_err());
+        assert!(expires_at(now, "99999999d").is_err());
+    }
 }

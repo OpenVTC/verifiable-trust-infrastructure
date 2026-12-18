@@ -7,9 +7,10 @@
 //! success path.
 
 use axum::http::StatusCode;
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_service::acl::VtcRole;
+use vtc_service::clock;
 use vtc_service::community_events as ce;
 use vtc_service::test_support::TestVtc;
 use vti_rooms_dtg::test_support::Party;
@@ -103,7 +104,7 @@ fn assert_not_found(doc: &Value) {
 }
 
 fn when_in(days: i64) -> Value {
-    let start = (Utc::now() + Duration::days(days)).format("%Y-%m-%dT%H:%M:%S");
+    let start = clock::local_secs(clock::shift_days(SystemTime::now(), days));
     json!({ "start": start.to_string(), "timeZone": "Etc/UTC", "duration": "PT1H" })
 }
 
@@ -216,7 +217,7 @@ pub(crate) async fn check_in(tv: &TestVtc, host: &Party, id: &str, registration:
 pub(crate) async fn start_ago(tv: &TestVtc, id: &str, minutes_ago: i64) {
     let ks = &tv.state.events_ks;
     let mut ev = ce::get_event(ks, id).await.unwrap().unwrap();
-    let start = (Utc::now() - Duration::minutes(minutes_ago)).format("%Y-%m-%dT%H:%M:%S");
+    let start = clock::local_secs(SystemTime::now() - clock::minutes(minutes_ago));
     ev.when = serde_json::from_value(
         json!({ "start": start.to_string(), "timeZone": "Etc/UTC", "duration": "PT2H" }),
     )

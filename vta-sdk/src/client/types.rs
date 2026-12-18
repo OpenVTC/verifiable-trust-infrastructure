@@ -493,6 +493,17 @@ pub struct AclEntryResponse {
     /// member (`acl/swap-key/0.1`'s), which states nothing about them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     purposes: Option<crate::acl::PurposeScope>,
+    /// The DIDs the entry's `sign-attestation` grants are qualified by
+    /// (Appendix C.2, VTI-ACL-035), read by
+    /// [`AclEntryResponse::attestation_grants`]. Never part of
+    /// [`capabilities`](AclEntryResponse::capabilities): a qualified grant
+    /// covers its one identity and narrows nothing.
+    #[serde(
+        rename = "attestationGrants",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    attestation_grants: Vec<String>,
 }
 
 /// An AclEntry as a VTA answers it: 0.3 is 0.2's members plus `purposes`
@@ -564,6 +575,7 @@ impl TryFrom<WireAclEntry> for AclEntryResponse {
                     ext: e.ext,
                     act,
                     purposes: None,
+                    attestation_grants: Vec::new(),
                 })
             }
         }
@@ -590,11 +602,24 @@ impl TryFrom<crate::protocols::acl_management::v0_2::AclEntry> for AclEntryRespo
                 ));
             }
         };
+        // A grant qualified by a resource is a `sign-attestation` grant for
+        // one identity (Appendix C.2): it is read as such, never as a name in
+        // the narrowing, where it would read as the unqualified capability.
+        let attestation_grants: Vec<String> = match &e.capabilities {
+            CapabilityScope::Listed { grants } => grants
+                .iter()
+                .filter(|g| g.capability == SIGN_ATTESTATION)
+                .filter_map(|g| g.resource.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
         let capabilities: Vec<String> = match &e.capabilities {
             CapabilityScope::Ceiling => Vec::new(),
-            CapabilityScope::Listed { grants } => {
-                grants.iter().map(|g| g.capability.clone()).collect()
-            }
+            CapabilityScope::Listed { grants } => grants
+                .iter()
+                .filter(|g| g.resource.is_none())
+                .map(|g| g.capability.clone())
+                .collect(),
             CapabilityScope::None => {
                 return Err(format!(
                     "{}: `capabilities: none` has no form in a VTA's ACL model",
@@ -636,6 +661,7 @@ impl TryFrom<crate::protocols::acl_management::v0_2::AclEntry> for AclEntryRespo
             ext: capabilities_into_ext(e.ext, &capabilities),
             act: e.act.to_act_scope(),
             purposes: None,
+            attestation_grants,
         })
     }
 }
@@ -664,6 +690,15 @@ impl AclEntryResponse {
             .flatten()
             .unwrap_or_default()
     }
+    /// The DIDs of the identities this entry may sign attestation artefacts as
+    /// by an explicit `sign-attestation` grant (Appendix C.2, VTI-ACL-035),
+    /// each through `vta/dids/attest` only. Empty for every entry but an
+    /// `application` one granted it; an administrator holds the capability
+    /// by its role within its act scope, which this does not list.
+    pub fn attestation_grants(&self) -> &[String] {
+        &self.attestation_grants
+    }
+
     /// Whether the entry carries an unexercised one-time hand-off marker
     /// (VTI-ACL-054).
     pub fn handoff(&self) -> bool {
@@ -831,6 +866,12 @@ pub struct CreateAclRequest {
     /// `any` by default. A grant to a software agent should list what its task
     /// needs instead (VTI-VTA-044); `any` never grants `modelTraining`.
     pub purposes: crate::acl::PurposeScope,
+    /// The identities (DIDs) the entry may sign attestation artefacts as,
+    /// through `vta/dids/attest` (Appendix C.2): each a `sign-attestation`
+    /// grant qualified by that DID (VTI-ACL-035). Only an `application` entry
+    /// holds them; a grant for the VTA's own DID is written only by a
+    /// super-admin. Empty: none.
+    pub attestation_grants: Vec<String>,
 }
 
 impl CreateAclRequest {
@@ -850,7 +891,7 @@ impl CreateAclRequest {
             self.role.clone(),
             act,
             KeyScope::from_allowed_keys(self.allowed_keys.as_deref()),
-            capability_scope_for(&self.role, &self.capabilities),
+            capability_scope_with_grants(&self.role, &self.capabilities, &self.attestation_grants),
         );
         entry.label = self.label.clone();
         entry.expires_at = self.expires_at.and_then(|e| {
@@ -897,6 +938,22 @@ pub(crate) fn act_for(
     } else {
         AuthorityScope::None
     }
+}
+
+/// The capability name a DID-qualified attestation grant is made under.
+pub(crate) const SIGN_ATTESTATION: &str = "sign-attestation";
+
+/// [`capability_scope_for`] with a `sign-attestation` grant qualified by each
+/// of `grants` (Appendix C.2, VTI-ACL-035). A qualified grant narrows nothing,
+/// so `names` empty keeps the whole role beside them.
+pub(crate) fn capability_scope_with_grants(
+    role: &str,
+    names: &[String],
+    grants: &[String],
+) -> crate::protocols::acl_management::v0_2::CapabilityScope {
+    let mut all: Vec<String> = names.to_vec();
+    all.extend(grants.iter().map(|did| format!("{SIGN_ATTESTATION}@{did}")));
+    capability_scope_for(role, &all)
 }
 
 /// The explicit capability scope of a VTA narrowing (kebab-case names; empty
@@ -978,7 +1035,16 @@ impl CreateAclRequest {
             capabilities: Vec::new(),
             handoff: false,
             purposes: crate::acl::PurposeScope::Any,
+            attestation_grants: Vec::new(),
         }
+    }
+
+    /// Grant the entry `sign-attestation` for each of these identities (DIDs),
+    /// through `vta/dids/attest` only. See
+    /// [`CreateAclRequest::attestation_grants`].
+    pub fn attestation_grants(mut self, dids: Vec<String>) -> Self {
+        self.attestation_grants = dids;
+        self
     }
     /// What the subject may use what it reads for (the `purposes` field).
     pub fn purposes(mut self, purposes: crate::acl::PurposeScope) -> Self {
@@ -1059,7 +1125,7 @@ impl SwapAclRequest {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct UpdateAclRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
@@ -1099,6 +1165,13 @@ pub struct UpdateAclRequest {
     /// leaves them unchanged. Narrowing them is a privilege reduction.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purposes: Option<crate::acl::PurposeScope>,
+    /// Replace the entry's DID-qualified `sign-attestation` grants (Appendix
+    /// C.2): `None` leaves them as stored — also when `capabilities` changes,
+    /// which travels in the same member — `Some(vec![])` removes every one, and
+    /// `Some(dids)` makes them exactly these. A grant already held for a DID is
+    /// kept with its original writer.
+    #[serde(rename = "attestationGrants", skip_serializing_if = "Option::is_none")]
+    pub attestation_grants: Option<Vec<String>>,
 }
 
 // ── WebVH server types ──────────────────────────────────────────────

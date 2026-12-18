@@ -24,15 +24,16 @@
 //!   slot per badge and holder, reused by every re-issue and renewal, flipped when the badge
 //!   is taken back, retired or the holder departs (VTI-BDG-063).
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use super::{Award, Badge};
 use crate::credentials::vmc::CredentialStatusRef;
 use crate::groups::Group;
 use crate::groups::identity::{self, Failure};
-use crate::rooms::community::{HolderError, SIGN_TIMEOUT};
+use crate::rooms::community::HolderError;
 use crate::server::AppState;
 use crate::status_list;
 
@@ -53,7 +54,7 @@ pub const OUTSIDE_DEFAULT_DAYS: u32 = 730;
 #[derive(Debug, Clone)]
 pub struct Issued {
     pub credential_id: String,
-    pub valid_until: DateTime<Utc>,
+    pub valid_until: SystemTime,
     pub credential: Value,
 }
 
@@ -158,8 +159,8 @@ pub fn document(
     badge: &Badge,
     member_did: &str,
     awards: &[Award],
-    valid_from: DateTime<Utc>,
-    valid_until: DateTime<Utc>,
+    valid_from: SystemTime,
+    valid_until: SystemTime,
     status: Option<Value>,
 ) -> Value {
     let evidence: Vec<Value> = awards
@@ -170,10 +171,7 @@ pub fn document(
                 e["narrative"] = json!(n);
             }
             if let Some(at) = a.decided_at {
-                e["description"] = json!(format!(
-                    "Accepted {}",
-                    at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-                ));
+                e["description"] = json!(format!("Accepted {}", clock::secs(at)));
             }
             e
         })
@@ -183,8 +181,8 @@ pub fn document(
         "type": ["VerifiableCredential", "OpenBadgeCredential"],
         "name": badge.name,
         "issuer": issuer,
-        "validFrom": valid_from.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "validUntil": valid_until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "validFrom": clock::secs(valid_from),
+        "validUntil": clock::secs(valid_until),
         "credentialSchema": [{ "id": OB_SCHEMA, "type": OB_SCHEMA_TYPE }],
         "credentialSubject": {
             "type": ["AchievementSubject"],
@@ -340,8 +338,8 @@ pub async fn issue(
     } else {
         (group_days, None, None)
     };
-    let valid_from = Utc::now();
-    let valid_until = valid_from + Duration::days(i64::from(days));
+    let valid_from = SystemTime::now();
+    let valid_until = valid_from + clock::days(i64::from(days));
     let mut document = document(
         &issuer,
         public_url.as_deref(),
@@ -354,25 +352,16 @@ pub async fn issue(
     );
     let credential_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     document["id"] = json!(credential_id);
-    let answer = setup
-        .holder
-        .ask(
-            vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1,
-            json!({ "keyId": setup.community_key_id, "document": document }),
-            SIGN_TIMEOUT,
-        )
-        .await
-        .map_err(|e| Failure::Holder(e, None))?;
-    let signed: vta_sdk::protocols::key_management::sign_document::SignDocumentResponse =
-        serde_json::from_value(answer).map_err(|e| {
-            Failure::Holder(
-                HolderError::Unavailable(format!(
-                    "keys/sign-document answered a shape not its own: {e}"
-                )),
-                None,
-            )
-        })?;
-    let credential = Value::Object(signed.document);
+    // As the community, by its level (VTI-KEY-080, VTI-KEY-110).
+    let credential = crate::credentials::issuer::sign_held(
+        state,
+        &setup.holder,
+        &setup.community_did,
+        &setup.community_key_id,
+        document,
+    )
+    .await
+    .map_err(|e| Failure::Holder(e, None))?;
     // The one its holder's shares serve from now on, at the same locations
     // (`vtc/badges/awards/share` item 10).
     if let Some(entry) = &outside_entry {
@@ -466,7 +455,7 @@ pub async fn issue_with_new_award(
     let mut evidence = super::accepted_of(&state.badges_ks, &badge.badge_id, entry_id)
         .await
         .map_err(Failure::Local)?;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut award = Award {
         award_id: super::new_award_id(),
         badge_id: badge.badge_id.clone(),
@@ -568,16 +557,16 @@ mod tests {
             shareable_outside: false,
             group_id: Some("grp_x".into()),
             state: BadgeState::Active,
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
             created_by: None,
-            updated_at: Utc::now(),
+            updated_at: SystemTime::now(),
             retired_at: None,
         }
     }
 
     #[test]
     fn the_document_is_an_open_badge_issued_and_created_by_the_named_community() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let award = Award {
             award_id: "awd_1".into(),
             badge_id: "bdg_W5k2N8xRb3Qz7TpLAAAAAA".into(),
@@ -604,7 +593,7 @@ mod tests {
             "did:example:member",
             std::slice::from_ref(&award),
             now,
-            now + Duration::days(30),
+            now + clock::days(30),
             None,
         );
         assert_eq!(
@@ -663,7 +652,7 @@ mod tests {
             "did:example:member",
             &[award],
             now,
-            now + Duration::days(730),
+            now + clock::days(730),
             Some(status.clone()),
         );
         assert_eq!(outside["credentialStatus"], status);

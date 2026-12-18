@@ -11,10 +11,9 @@
 //! an addition, because the approver would be shown a document that changes more
 //! than the key they were asked about (VTI-KEY-180).
 
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use crate::identity::{NotKeyRoleIdentity, check_key_role_identity};
 use crate::registry::{ROLES, registration};
@@ -105,14 +104,14 @@ pub fn held_keys(document: &Value) -> Result<(Vec<RoleKey>, Vec<RevokedKey>), Ad
         if let Some(at) = vm.get("revoked") {
             let at = at
                 .as_str()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
                 .ok_or_else(|| {
                     AddKeyError::NotRenderedHere(format!("{id}'s `revoked` is not a date-time"))
                 })?;
             revoked.push(RevokedKey {
                 key_type,
                 public_key,
-                compromised_since: at.with_timezone(&Utc),
+                compromised_since: at,
             });
             continue;
         }

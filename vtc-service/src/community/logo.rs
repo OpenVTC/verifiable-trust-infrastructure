@@ -33,10 +33,10 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vti_common::error::AppError;
@@ -111,16 +111,25 @@ pub fn logo_url(public_url: Option<&str>) -> Option<String> {
 macro_rules! logo_ref {
     ($ty:ty, $meta:expr, $url:expr) => {{
         let meta: &$crate::community::logo::LogoMeta = $meta;
+        let internal = |e: &dyn ::std::fmt::Display| {
+            ::vti_common::error::AppError::Internal(format!("community logo reference: {e}"))
+        };
         let built: Result<$ty, _> = <$ty>::builder()
             .sha256(meta.sha256.as_str())
             .media_type(meta.media_type.as_str())
             .size(u64::from(meta.size))
             .width(u64::from(meta.width))
             .height(u64::from(meta.height))
-            .url($url)
             .try_into();
-        built.map_err(|e| {
-            ::vti_common::error::AppError::Internal(format!("community logo reference: {e}"))
+        // `url` is a generated newtype (trust-tasks-build 0.5): assigned after
+        // the build, so the field's type names what the string parses into.
+        let url: Option<String> = $url;
+        built.map_err(|e| internal(&e)).and_then(|mut built: $ty| {
+            built.url = match url {
+                Some(u) => Some(u.parse().map_err(|e| internal(&e))?),
+                None => None,
+            };
+            Ok(built)
         })
     }};
 }
@@ -163,7 +172,8 @@ impl From<&LogoMeta> for PublicLogo {
 pub struct LogoRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub logo: Option<LogoMeta>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 /// The record, if the community has ever held a logo.
@@ -181,7 +191,7 @@ pub async fn load_record(ks: &KeyspaceHandle) -> Result<Option<LogoRecord>, AppE
 pub async fn store_logo(
     ks: &KeyspaceHandle,
     logo: Option<(LogoMeta, Vec<u8>)>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<LogoRecord, AppError> {
     let mut batch = Batch::new();
     let record = match logo {
@@ -226,7 +236,7 @@ pub struct LogoSnapshot {
     pub held: Option<HeldLogo>,
     /// When the stored logo was last replaced or removed; `None` when the
     /// community has never held one.
-    pub updated_at: Option<DateTime<Utc>>,
+    pub updated_at: Option<SystemTime>,
 }
 
 /// The cached snapshot, and the generation an invalidation bumps so a load
@@ -419,7 +429,7 @@ mod tests {
         assert!(state.served(&ks).await.is_none());
 
         let bytes = b"\x89PNG-fixture".to_vec();
-        let at = Utc::now();
+        let at = SystemTime::now();
         store_logo(&ks, Some((meta_for(&bytes), bytes.clone())), at)
             .await
             .unwrap();
@@ -451,15 +461,23 @@ mod tests {
         let ks = scratch().await;
         let state = LogoState::default();
         let first = b"\x89PNG-first".to_vec();
-        store_logo(&ks, Some((meta_for(&first), first.clone())), Utc::now())
-            .await
-            .unwrap();
+        store_logo(
+            &ks,
+            Some((meta_for(&first), first.clone())),
+            SystemTime::now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(&*state.served(&ks).await.unwrap().bytes, first.as_slice());
 
         let second = b"\x89PNG-second".to_vec();
-        store_logo(&ks, Some((meta_for(&second), second.clone())), Utc::now())
-            .await
-            .unwrap();
+        store_logo(
+            &ks,
+            Some((meta_for(&second), second.clone())),
+            SystemTime::now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(
             &*state.served(&ks).await.unwrap().bytes,
             first.as_slice(),
@@ -474,7 +492,7 @@ mod tests {
         let ks = scratch().await;
         let state = LogoState::default();
         let bytes = b"\x89PNG-fixture".to_vec();
-        store_logo(&ks, Some((meta_for(&bytes), bytes)), Utc::now())
+        store_logo(&ks, Some((meta_for(&bytes), bytes)), SystemTime::now())
             .await
             .unwrap();
         ks.insert_raw(LOGO_BYTES_KEY.to_vec(), b"<script>".to_vec())
@@ -494,7 +512,7 @@ mod tests {
         let bytes = b"<svg/>".to_vec();
         let mut meta = meta_for(&bytes);
         meta.media_type = "image/svg+xml".into();
-        store_logo(&ks, Some((meta, bytes)), Utc::now())
+        store_logo(&ks, Some((meta, bytes)), SystemTime::now())
             .await
             .unwrap();
         assert!(state.served(&ks).await.is_none());

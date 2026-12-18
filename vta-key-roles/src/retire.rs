@@ -24,7 +24,7 @@
 
 use serde_json::Value;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use crate::add::{AddKeyError, held_keys};
 use crate::identity::check_key_role_identity;
@@ -300,9 +300,7 @@ pub fn retire_key(document: &Value, vm: &str) -> Result<Value, RetireError> {
 }
 
 fn rfc3339(secs: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    crate::time_fmt::unix_rfc3339_secs(secs).unwrap_or_else(|| "1970-01-01T00:00:00Z".into())
 }
 
 #[cfg(test)]

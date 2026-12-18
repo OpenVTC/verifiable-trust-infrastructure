@@ -272,6 +272,123 @@ new update key is constrained to the committed `nextKeyHashes`), and the use
 gates on bound keys above, built separately; this step must not merge before
 them. (The raise was built in step 8c-iii, below.)
 
+**Services at level 2, slice 2, as built (provision-integration mints
+key-role templates).** `provision/integration` accepts a `schemaVersion` 3
+template and creates a level-2 `did:webvh` integration through the creation
+above — `did_webvh::key_roles::create_provisioned_identity`: the same checks
+`create_key_role_identity` makes (context access, `KeyMint`, eligibility,
+`methodParameters`, the level floor and the layout), the same `preview` (keys
+minted pending, the first entry signed by the new `update` key, its successor
+committed), then claim, publish (hosting service, else serverless at `URL`)
+and commit. No wire member changes; `DID_METHOD=webs`, `DID_METHOD=scid` and
+`SCID_ALSO_KNOWN_AS=true` are refused before anything is minted.
+
+- **The step-up (decision D5).** VTI-KEY-180 says a step-up SHOULD precede a
+  level-2 creation. A provisioning already rests on the operator's
+  out-of-band context grant to the holder, and that grant counts as the
+  step-up **when the holder presents it itself**: the caller is the holder
+  the signed request names (`auth.did == request.holder()`), and the plan is
+  claimed without a step-up. A standing context admin (or super-admin)
+  relaying a request another key signed holds a grant of its own, not the one
+  made for this provisioning: it is refused (`Forbidden`) before anything is
+  minted, naming the two ways forward — grant the holder the context and let
+  it send its own request, or create the identity with `vta/dids/create`,
+  which holds for the step-up. (The provisioning wire has no step-up hold, so
+  a relayed request cannot take one; the offline `vta bootstrap
+  provision-integration`, which relays as the local CLI principal, is refused
+  the same way.) Only provision-integration can claim this way —
+  `create_provisioned_identity` takes a
+  `provision_integration::ProvisioningGrant`, made only by
+  `ProvisioningGrant::for_holder`, whose field is private to that module.
+- **Resumable (R2.1).** After the preview and before the claim, the creation
+  is recorded in `dids_plans` as `provision:<holder>\0<request id>` (the
+  request's signed nonce): the plan's `previewId` and the identity it
+  creates. A resubmission of the same signed request reads it and never mints
+  a second identity: a plan never claimed (or handed back after a failed
+  publish) is claimed; a claimed one is refused while its lease
+  (`APPLY_LEASE_SECS`) may still be live, then resumed, publishing the same
+  entry again and committing; a committed identity (plan spent, DID record
+  present) is returned as created and sealed; only a plan that lapsed or was
+  set aside unpublished is minted afresh. The record carries the request's
+  digest, and a request whose id was first used for a different request is
+  refused `previewStale` on every branch, a committed identity's included
+  (#3378 re-review, L-C). Once the bundle is sealed the record keeps it
+  (`sealed`, an hour) and the same request gets that bundle again, never one
+  sealed again (L-A); the record is written by compare-and-set before the
+  nonce is spent (the seal itself only checks the nonce is unspent), so a
+  racing copy finds the first answer and returns it (L-B), and a process that
+  dies between the seal and the record leaves the request answerable. The
+  storage sweeper drops expired answers (`sweep_sealed_provisions`), spending
+  the request's nonce first (#3387 review, L3), so an answer whose response
+  and nonce spend were both lost is never followed by a second mint; a request
+  whose nonce is spent and whose answer is gone is refused before anything is
+  minted. Copies of one request racing are serialised from reading the record
+  to the claim, so the second resumes the first's plan rather than
+  superseding it. An admin rollover — the holder's hand-off to its successor
+  (VTI-ACL-054), or its retirement — happens only once the answer is
+  recorded (#3387 review, S1; L-D): the hand-off is checked in full before the
+  seal (`acl::check_handoff`) and written after the record
+  (`provision_integration::rollover`), from a `rollover:<holder>\0<request
+  id>` row written in the same batch as the answer. So a lost response is
+  fetched again by the holder, which still authenticates, and the
+  resubmission performs the owed rollover once. The limit: a response lost
+  *after* the hand-off cannot be fetched again, since the holder's entry is
+  consumed in one atomic step (VTI-ACL-056). A rollover that fails is alerted,
+  audited and recorded (`attemptedAt`), and the reconciler retries it each
+  pass (`rollover::settle_pending`); one never attempted (the process died) is
+  performed after `ROLLOVER_GRACE_SECS`, leaving the holder that long to fetch
+  its answer (L1). A failure between the commit and the seal is audited
+  (`provision.integration` failure) and logged naming the live DID.
+- **Abandoned creations** (#3378 review, S2). `PlanStore::stalled` returns
+  creation plans too. The reconciler (`reconcile_creation`) leaves one until
+  its claim is `APPLY_LEASE_SECS + CREATION_GRACE_SECS` old, then: a DID
+  record here means the commit stopped after its publish, so it finishes the
+  commit; a self-published creation (whose entry leaves the VTA only in the
+  answer) is set aside, and the plan sweep destroys its pending keys. A hosted
+  one is set aside only on positive evidence of absence (#3387 review, M1):
+  `did/info` names no head **and** the public log URL answers not-found, on
+  two reads at least `CREATION_GRACE_SECS` apart with nothing else read
+  between (`judge_creation`, the `absent:<previewId>` row). Any other reading
+  — a head, any served log content, an error, a missing URL — is Waiting or
+  Published, and resets the wait. One whose host serves its entry is kept,
+  claimed, and alerted (`Reconciled::Published`), never dropped — the same
+  request commits it. A creation (here or through `vta/dids/create`) whose
+  publish was attempted and then handed back or lapsed is never reaped on the
+  lapse alone (#3387 review, L2): the attempt is counted before the publish
+  (`publish_counted`), the plan sweep keeps such a plan, and the reconciler
+  reads its host (`reconcile_released_creation`) — held again as a stalled
+  claim when the host serves it, reaped only once its absence is confirmed. `vta key-roles plans discard` takes
+  a stalled creation only when nothing can have published it (self-published,
+  not committed); a hosted one is left to the running reconciler, which reads
+  the host.
+- **Authority.** Otherwise unchanged: an admin of the target context (a
+  super-admin included), who is also the holder. The specification makes no level-2 creation super-admin only;
+  the separate rule that a VTA whose own identity is at level 2 signs the
+  authorization credential through `vta/dids/attest` (`sign-attestation`)
+  still applies, and is about the VTA's level, not the integration's.
+- **The bundle.** `SealedPayloadV1::TemplateBootstrapKeyRoles`, additive: the
+  integration's keys by role (`RoleKeyMaterial`) — the `operational` and
+  `messaging` keys only, ML-KEM-1024 included when the template has it, each
+  read back through `get_key_secret` on the sealed channel — plus the
+  document (`keyRoles`, `keyAssurance`) and the `did.jsonl`. Never the
+  `attestation` or `update` key or the committed successor (VTI-VTA-033,
+  VTI-KEY-110, VTI-KEY-111, VTI-KEY-113, VTI-KEY-115): those are
+  never-exportable and stay in the VTA, which keeps the DID's history.
+  Producer, opener and both `bootstrap open` printers run
+  `RoleKeyMaterial::check_deliverable`; the producer also checks each key's
+  `publicKeyMultibase` against the method the document publishes under its
+  id. The private keys travel as `SealedPrivateKey`, and the pair-shaped
+  copies a consumer that predates key roles reads (`SlotKeyPair`,
+  `SecretEntry`) are zeroized on drop. The bundle seals at the version the
+  request names (v1, v2 or v3).
+- **Consumers.** `vta_sdk::provision_client::response_to_result_v2` accepts
+  the variant: `ProvisionResultV2::role_keys` carries the full set, and the
+  pair an older consumer reads is lifted from it (operational as the signing
+  key, X25519 messaging as the key-agreement key). The VTC's setup consumes
+  such a bundle, but its default template is unchanged: a level-2 VTC has no
+  attestation key to sign credentials with until slice 3, and its local
+  derivation root would be its operational key (VTI-KEY-114).
+
 **Step 8, split.** Its tasks are not one change. `keys/list` reads; `update`,
 `keys/add` and `upgrade` each append a key-role log entry — under did:webvh
 every entry reveals the committed update key, signs with it (through

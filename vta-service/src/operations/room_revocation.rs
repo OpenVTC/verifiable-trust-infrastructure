@@ -20,9 +20,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use affinidi_data_integrity::DataIntegrityProof;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -354,7 +354,7 @@ pub async fn sign_next(
     room_id: &str,
     held: Option<&RevocationList>,
     added: &[Entry],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<RevocationList, AppError> {
     let mut document = next_unsigned(room_id, held, added, now);
     let signer = RoomKeySigner::new(ctx, signing_key_id, room_id);

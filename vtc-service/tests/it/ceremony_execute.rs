@@ -15,6 +15,7 @@
 //! over HTTP — the executor is below the route layer.
 
 use affinidi_status_list::StatusPurpose;
+use std::time::SystemTime;
 
 use vtc_service::acl::{VtcAclEntry, VtcRole, get_acl_entry, store_acl_entry};
 use vtc_service::ceremony::EffectPlan;
@@ -240,7 +241,7 @@ async fn depart_revokes_the_members_role_grants() {
     .await
     .unwrap();
     let id = uuid::Uuid::new_v4();
-    let now = chrono::Utc::now();
+    let now = SystemTime::now();
     store_endorsement(
         &state.endorsements_ks,
         &Endorsement {
@@ -253,7 +254,7 @@ async fn depart_revokes_the_members_role_grants() {
             credential_id: format!("urn:uuid:{id}"),
             created_at: now,
             revoked_at: None,
-            valid_until: Some(now + chrono::Duration::days(365)),
+            valid_until: Some(now + vtc_service::clock::days(365)),
             auto_granted: false,
             credential: None,
         },

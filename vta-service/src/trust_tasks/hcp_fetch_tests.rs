@@ -171,7 +171,7 @@ async fn hcp_question_77_78_a_fetched_request_is_held_approved_and_pushed() {
     // it again on the same thread, with a fresh token for the same grant.
     fetch::deliver_due(&vta.state).await;
     assert!(pushed_grants(&vta).is_empty(), "not doubled while queueing");
-    first_push_ago(&vta, chrono::Duration::minutes(5)).await;
+    first_push_ago(&vta, std::time::Duration::from_mins(5)).await;
     fetch::deliver_due(&vta.state).await;
     let again = pushed_grants(&vta);
     assert_eq!(again.len(), 1, "pushed again");
@@ -424,7 +424,7 @@ async fn hcp_question_77_a_fetched_document_the_provider_cannot_hold_is_invalid(
     const SITE: u8 = 0xD8;
     let vta = vta().await;
     let thread = "urn:uuid:thread-fetch-invalid";
-    let stale = chrono::Utc::now() - chrono::Duration::days(1);
+    let stale = crate::clock::now() - crate::clock::days(1);
     let cases: Vec<(&str, Value)> = vec![
         (
             "signed by another DID",
@@ -451,9 +451,9 @@ async fn hcp_question_77_a_fetched_document_the_provider_cannot_hold_is_invalid(
         (
             "outside the acceptance window",
             site_request(&vta, SITE, SITE, thread, |d| {
-                d.issued_at = Some(vta_sdk::tt_time::stamp(chrono::SubsecRound::trunc_subsecs(
-                    stale, 0,
-                )))
+                d.issued_at = Some(vta_sdk::tt_time::stamp(
+                    vta_sdk::tt_time::truncate_to_seconds(stale),
+                ))
             }),
         ),
         (
@@ -541,7 +541,7 @@ async fn hcp_question_77_a_fetched_request_on_a_held_thread_is_invalid() {
 }
 
 /// Move the one fetched request's first push `by` into the past.
-async fn first_push_ago(vta: &Vta, by: chrono::Duration) {
+async fn first_push_ago(vta: &Vta, by: std::time::Duration) {
     let stores = &vta.state.hcp.stores;
     let row = stores.fetched_requests().await.unwrap().remove(0);
     let read = stores.fetched_for_update(&row.key).await.unwrap().unwrap();

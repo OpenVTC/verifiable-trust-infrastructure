@@ -14,6 +14,20 @@
 //! - `quarantine:<previewId>` — a stalled plan an operator discarded, kept
 //!   with its entry and keys until its identity has provably moved on
 //!   ([`PlanStore::quarantine`]).
+//! - `absent:<previewId>` — when a creation's host was first read serving
+//!   nothing at its slot, and whether a second read at least the grace later
+//!   confirmed it ([`PlanStore::record_absent`]): the only evidence on which a
+//!   creation that may have been published loses its keys (#3387 review, M1,
+//!   L2).
+//! - `provision:<holder>\0<request id>` — the creation a key-role
+//!   provisioning started, for a resubmission of the request to resume, and
+//!   then its sealed answer until it expires
+//!   (`did_webvh::key_roles::create_provisioned_identity`, which reads and
+//!   writes it, and `sweep_sealed_provisions`; nothing here iterates it).
+//! - `rollover:<holder>\0<request id>` — a key-role provisioning's admin
+//!   rollover still owed once its answer is recorded: the hand-off or the
+//!   holder's retirement (`operations::provision_integration::rollover`, which
+//!   reads and writes it; nothing here iterates it).
 //!
 //! Every change is one [`Batch`] whose preconditions are the rows as they were
 //! read, so two requests racing on one plan cannot both win: one batch is
@@ -56,6 +70,27 @@ const QUARANTINE_PREFIX: &str = "quarantine:";
 /// an undo: its keys are never destroyed, and the reconciler puts it back
 /// (#3242 re-review).
 const ASIDE_PREFIX: &str = "aside:";
+
+/// `absent:<previewId>` → [`Absence`].
+const ABSENT_PREFIX: &str = "absent:";
+
+fn absent_key(preview_id: &str) -> String {
+    format!("{ABSENT_PREFIX}{preview_id}")
+}
+
+/// What was read of a creation's host serving nothing at its slot
+/// ([`PlanStore::record_absent`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Absence {
+    /// Unix seconds of the first read finding nothing, since the last read
+    /// that found anything else.
+    first_at: i64,
+    /// Unix seconds of a later read, at least the grace after `first_at`,
+    /// finding nothing too: the creation is unpublished, and its keys may go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed_at: Option<i64>,
+}
 
 fn quarantine_key(preview_id: &str) -> String {
     format!("{QUARANTINE_PREFIX}{preview_id}")
@@ -592,14 +627,17 @@ impl<'a> PlanStore<'a> {
         Ok(out)
     }
 
-    /// Every identity plan claimed at least `lease_secs` before `now` — whose
-    /// applying request has stopped, or should have (the reconciler,
-    /// `operations::did_webvh::key_role_reconcile`).
+    /// Every plan claimed at least `lease_secs` before `now` — whose applying
+    /// request has stopped, or should have (the reconciler,
+    /// `operations::did_webvh::key_role_reconcile`): changes to an identity
+    /// and, since the #3378 review (S2), creations, which a request that is
+    /// never sent again would otherwise leave claimed for good with their
+    /// pending keys held. Callers tell the two apart by
+    /// [`Plan::subject`].
     pub async fn stalled(&self, now: i64, lease_secs: i64) -> Result<Vec<Plan>, AppError> {
         let mut out = Vec::new();
         for (_, raw) in self.ks.prefix_iter_raw(PLAN_PREFIX).await? {
             if let Ok(plan) = serde_json::from_slice::<Plan>(&raw)
-                && matches!(plan.subject, PlanSubject::Identity { .. })
                 && matches!(plan.state, PlanState::Applying { since }
                     if now.saturating_sub(since) >= lease_secs)
             {
@@ -847,9 +885,118 @@ impl<'a> PlanStore<'a> {
         Ok(obs)
     }
 
-    /// Forget what was recorded of `preview_id`'s publication.
+    /// Forget what was recorded of `preview_id`'s publication, its reads of
+    /// an empty slot included.
     pub async fn forget_observation(&self, preview_id: &str) -> Result<(), AppError> {
+        self.ks.remove(absent_key(preview_id)).await?;
         self.ks.remove(obs_key(preview_id)).await
+    }
+
+    /// Record that the creation `preview_id`'s host was read, at `now`,
+    /// serving nothing at its slot — no head named, and its public log URL
+    /// answering not-found — and say whether that is now **confirmed**: an
+    /// earlier such read at least `grace_secs` before, with nothing else read
+    /// in between ([`Self::forget_absence`]). One read is never enough: a
+    /// host, or a cache in front of it, may answer not-found for a while for
+    /// an entry it holds (#3387 review, M1). Once confirmed it stays so.
+    pub async fn record_absent(
+        &self,
+        preview_id: &str,
+        now: i64,
+        grace_secs: i64,
+    ) -> Result<bool, AppError> {
+        let key = absent_key(preview_id);
+        let held: Option<Absence> = self.ks.get(key.clone()).await?;
+        let next = match held {
+            Some(a) if a.confirmed_at.is_some() => return Ok(true),
+            Some(a) if now.saturating_sub(a.first_at) >= grace_secs => Absence {
+                confirmed_at: Some(now),
+                ..a
+            },
+            Some(_) => return Ok(false),
+            None => Absence {
+                first_at: now,
+                confirmed_at: None,
+            },
+        };
+        self.ks.insert(key, &next).await?;
+        Ok(next.confirmed_at.is_some())
+    }
+
+    /// Forget any read of `preview_id`'s slot as empty: a read found
+    /// something else, or nothing could be read, so the next empty read
+    /// starts the wait again.
+    pub async fn forget_absence(&self, preview_id: &str) -> Result<(), AppError> {
+        self.ks.remove(absent_key(preview_id)).await
+    }
+
+    /// Whether the creation `preview_id` was confirmed unpublished
+    /// ([`Self::record_absent`]).
+    pub async fn absence_confirmed(&self, preview_id: &str) -> Result<bool, AppError> {
+        Ok(self
+            .ks
+            .get::<Absence>(absent_key(preview_id))
+            .await?
+            .is_some_and(|a| a.confirmed_at.is_some()))
+    }
+
+    /// Whether `plan` is a creation that may have been published — a publish
+    /// of its entry to a hosting service was attempted (counted before it
+    /// was sent, [`Self::record_publish_attempt`]) — and whose host has not
+    /// been confirmed serving nothing at its slot ([`Self::record_absent`]).
+    /// A failed send is no proof the entry was dropped (R1.1), so such a
+    /// plan's keys, the `update` key its entry was signed with among them,
+    /// are never destroyed on its lapse alone: the reconciler reads its host
+    /// first (#3387 review, L2).
+    pub async fn needs_host_evidence(&self, plan: &Plan) -> Result<bool, AppError> {
+        if !matches!(plan.subject, PlanSubject::Creation { .. }) {
+            return Ok(false);
+        }
+        if self.observation(&plan.preview_id).await?.publish_attempts == 0 {
+            return Ok(false);
+        }
+        Ok(!self.absence_confirmed(&plan.preview_id).await?)
+    }
+
+    /// Every creation plan the sweep would reap at `now` but for
+    /// [`Self::needs_host_evidence`]: lapsed, declined or set aside after a
+    /// publish was attempted. The reconciler reads each one's host.
+    pub async fn awaiting_host_evidence(&self, now: i64) -> Result<Vec<Plan>, AppError> {
+        let mut out = Vec::new();
+        for (_, raw) in self.ks.prefix_iter_raw(PLAN_PREFIX).await? {
+            if let Ok(plan) = serde_json::from_slice::<Plan>(&raw)
+                && plan.is_reapable(now)
+                && self.needs_host_evidence(&plan).await?
+            {
+                out.push(plan);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Hold again a creation that was handed back or set aside after a
+    /// publish was attempted, and whose host was then read serving its entry
+    /// (#3387 review, L2): claimed as of `now`, as an apply that stopped
+    /// would have left it, so its keys are kept, the same request sent again
+    /// resumes and commits it once the apply lease has passed
+    /// ([`Self::resume`]), and the reconciler judges it as any stalled
+    /// creation. Compare-and-set on `plan` as read; `false` when it changed.
+    pub async fn hold_published_creation(&self, plan: &Plan, now: i64) -> Result<bool, AppError> {
+        if !matches!(plan.subject, PlanSubject::Creation { .. }) {
+            return Ok(false);
+        }
+        let Some((current, raw)) = self.get_raw(&plan.preview_id).await? else {
+            return Ok(false);
+        };
+        if &current != plan || matches!(current.state, PlanState::Applying { .. }) {
+            return Ok(false);
+        }
+        let mut held = current;
+        held.state = PlanState::Applying { since: now };
+        let mut batch = Batch::new();
+        batch.require_unchanged(plan_key(&plan.preview_id), raw);
+        batch.insert(plan_key(&plan.preview_id), &held)?;
+        Ok(self.ks.apply_batch(batch).await?.is_applied())
     }
 
     /// Drop every observation whose plan is gone: neither in `plan:` nor
@@ -859,14 +1006,16 @@ impl<'a> PlanStore<'a> {
     /// (#3242 re-review).
     pub(crate) async fn drop_orphaned_observations(&self) -> Result<usize, AppError> {
         let mut dropped = 0;
-        for key in self.ks.prefix_keys(OBS_PREFIX.as_bytes().to_vec()).await? {
-            let id = String::from_utf8_lossy(&key[OBS_PREFIX.len()..]).into_owned();
-            let mut batch = Batch::new();
-            batch.require_absent(plan_key(&id));
-            batch.require_absent(quarantine_key(&id));
-            batch.remove(key);
-            if self.ks.apply_batch(batch).await?.is_applied() {
-                dropped += 1;
+        for prefix in [OBS_PREFIX, ABSENT_PREFIX] {
+            for key in self.ks.prefix_keys(prefix.as_bytes().to_vec()).await? {
+                let id = String::from_utf8_lossy(&key[prefix.len()..]).into_owned();
+                let mut batch = Batch::new();
+                batch.require_absent(plan_key(&id));
+                batch.require_absent(quarantine_key(&id));
+                batch.remove(key);
+                if self.ks.apply_batch(batch).await?.is_applied() {
+                    dropped += 1;
+                }
             }
         }
         Ok(dropped)
@@ -958,7 +1107,9 @@ pub struct Due {
 pub struct SweepReport {
     /// Plans reaped, with whether each had lapsed (`true`) or was set aside.
     pub reaped: Vec<(String, bool)>,
-    /// Plans left because their pending keys could not be destroyed.
+    /// Plans left because their pending keys could not be destroyed, or
+    /// because they are creations whose host must be read first
+    /// ([`PlanStore::needs_host_evidence`]).
     pub kept: Vec<String>,
     /// Plans still claimed by an apply past their lapse.
     pub stuck_applying: Vec<String>,
@@ -990,6 +1141,18 @@ pub async fn sweep(
     store.drop_orphaned_observations().await?;
     for reapable in due.reapable {
         let id = reapable.plan.preview_id.clone();
+        // A creation whose publish was attempted may be published whatever
+        // the attempt answered (R1.1): its lapse is not evidence, and its keys
+        // wait for the reconciler to read its host (#3387 review, L2).
+        if store.needs_host_evidence(&reapable.plan).await? {
+            tracing::warn!(
+                preview_id = %id,
+                "a lapsed creation whose publish was attempted is kept with its keys until its \
+                 host is read serving nothing at its slot"
+            );
+            report.kept.push(id);
+            continue;
+        }
         if let Err(e) = crate::operations::key_custody::destroy_pending_role_keys(
             keys_ks,
             audit_sink,

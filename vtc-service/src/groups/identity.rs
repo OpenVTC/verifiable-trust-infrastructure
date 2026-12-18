@@ -11,12 +11,13 @@
 //! list, flipped when the group is deleted (`vtc/groups/delete` item 3), and an
 //! expiry, renewed well before it lapses (create item 5).
 
+use crate::clock;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::IntoResponse;
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use super::{Authority, GROUP_DID_PATH, did_log_key};
@@ -239,7 +240,7 @@ pub async fn mint_as(
     }
 
     let authority = if let Some(action) = authority_action {
-        match issue_authority_as(state, setup, &group_did, action, Utc::now(), None).await {
+        match issue_authority_as(state, setup, &group_did, action, SystemTime::now(), None).await {
             Ok(a) => Some(a),
             Err(e) => {
                 if let Some(path) = &did_path {
@@ -275,7 +276,7 @@ pub async fn issue_authority(
     state: &AppState,
     setup: &Setup,
     group_did: &str,
-    valid_from: DateTime<Utc>,
+    valid_from: SystemTime,
     slot: Option<u32>,
 ) -> Result<(Authority, Value), Failure> {
     issue_authority_as(
@@ -296,10 +297,10 @@ pub async fn issue_authority_as(
     setup: &Setup,
     group_did: &str,
     action: &str,
-    valid_from: DateTime<Utc>,
+    valid_from: SystemTime,
     slot: Option<u32>,
 ) -> Result<(Authority, Value), Failure> {
-    let valid_until = valid_from + Duration::days(i64::from(setup.authority_days));
+    let valid_until = valid_from + clock::days(i64::from(setup.authority_days));
     let slot = status_list::with_locked(
         &state.status_lists_ks,
         affinidi_status_list::StatusPurpose::Revocation,
@@ -342,24 +343,23 @@ pub async fn issue_authority_as(
         serde_json::to_value(CredentialStatusRef::revocation(list_credential_id, slot))
             .map_err(|e| Failure::Local(AppError::Internal(format!("credentialStatus: {e}"))))?;
 
-    let answer = setup
-        .holder
-        .ask(
-            vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1,
-            json!({ "keyId": setup.community_key_id, "document": document }),
-            SIGN_TIMEOUT,
-        )
-        .await
-        .map_err(|e| Failure::Holder(e, None))?;
-    let signed: vta_sdk::protocols::key_management::sign_document::SignDocumentResponse =
-        read("keys/sign-document", answer).map_err(|e| Failure::Holder(e, None))?;
+    // As the community, by its level (VTI-KEY-080, VTI-KEY-110).
+    let signed = crate::credentials::issuer::sign_held(
+        state,
+        &setup.holder,
+        &setup.community_did,
+        &setup.community_key_id,
+        document,
+    )
+    .await
+    .map_err(|e| Failure::Holder(e, None))?;
     Ok((
         Authority {
             credential_id,
             valid_until,
             status_list_index: slot,
         },
-        Value::Object(signed.document),
+        signed,
     ))
 }
 

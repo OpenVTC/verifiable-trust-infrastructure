@@ -13,14 +13,14 @@
 //! `going` or whose event was cancelled (VTI-EVT-172). A registration may land before its
 //! ticket; it never waits on the community's VTA.
 
-use chrono::{DateTime, Utc};
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 use super::{EventRecord, Lifecycle, RegStatus, Registration, Ticket};
 use crate::credentials::vmc::CredentialStatusRef;
 use crate::groups::identity;
-use crate::rooms::community::SIGN_TIMEOUT;
 use crate::server::AppState;
 use crate::status_list;
 
@@ -48,11 +48,11 @@ pub fn document(
     community: &str,
     subject: &str,
     credential_id: &str,
-    valid_from: DateTime<Utc>,
-    valid_until: DateTime<Utc>,
+    valid_from: SystemTime,
+    valid_until: SystemTime,
     status: &CredentialStatusRef,
 ) -> Value {
-    let stamp = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let stamp = |t: SystemTime| clock::secs(t);
     json!({
         "@context": ["https://www.w3.org/ns/credentials/v2"],
         "id": credential_id,
@@ -79,7 +79,7 @@ pub async fn issue(
     state: &AppState,
     ev: &EventRecord,
     reg: &Registration,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Ticket, String> {
     let setup = identity::setup(state).await?;
     let subject = subject_did(state, reg)
@@ -114,19 +114,13 @@ pub async fn issue(
         end,
         &status,
     );
-    let answer = setup
-        .holder
-        .ask(
-            vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1,
-            json!({ "keyId": key_id, "document": doc }),
-            SIGN_TIMEOUT,
-        )
-        .await
-        .map_err(|e| super::identity::holder_message(&e))?;
-    let signed: vta_sdk::protocols::key_management::sign_document::SignDocumentResponse =
-        serde_json::from_value(answer).map_err(|e| format!("keys/sign-document: {e}"))?;
+    // As its issuer, by that identity's level (VTI-KEY-080, VTI-KEY-110).
+    let credential =
+        crate::credentials::issuer::sign_held(state, &setup.holder, &issuer, &key_id, doc)
+            .await
+            .map_err(|e| super::identity::holder_message(&e))?;
     Ok(Ticket {
-        credential: Value::Object(signed.document),
+        credential,
         valid_until: end,
         status_list_index: slot.0,
         revoked: false,
@@ -160,7 +154,7 @@ pub async fn revoke(state: &AppState, ticket: &mut Ticket) -> Result<bool, AppEr
 ///
 /// # Errors
 /// A store failure; a failure to issue one ticket is logged and retried next pass.
-pub async fn sweep(state: &AppState, now: DateTime<Utc>) -> Result<(usize, usize), AppError> {
+pub async fn sweep(state: &AppState, now: SystemTime) -> Result<(usize, usize), AppError> {
     let ks = &state.events_ks;
     let (mut issued, mut revoked) = (0, 0);
     for ev in super::events(ks).await? {

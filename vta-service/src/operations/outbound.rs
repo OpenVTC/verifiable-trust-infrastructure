@@ -1764,7 +1764,11 @@ mod tests {
         // Corrupt the signature — a one-character flip keeps the multibase
         // string decodable, so this exercises "does not verify" rather than
         // "malformed proof".
-        let proof = doc.proof.as_mut().expect("document is signed");
+        let proof = doc
+            .proof
+            .as_mut()
+            .and_then(|p| p.iter_mut().next())
+            .expect("document is signed");
         let last = proof.proof_value.pop().expect("non-empty proofValue");
         proof.proof_value.push(if last == '1' { '2' } else { '1' });
 

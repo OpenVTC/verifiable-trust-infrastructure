@@ -85,7 +85,6 @@ fn published(vtc: &Vtc) -> Value {
 }
 
 fn meta(vtc: &Vtc, card: &str) -> Value {
-    let today = chrono::Utc::now().date_naive();
     json!({
         "community": COMMUNITY,
         "requirementsDigest": vtc.requirements_digest(),
@@ -95,8 +94,8 @@ fn meta(vtc: &Vtc, card: &str) -> Value {
         "declaredRelationship": "none",
         "identityCommitment": "zCommitment",
         "cardDigestMultibase": card,
-        "validFrom": today.to_string(),
-        "validUntil": (today + chrono::Duration::days(90)).to_string(),
+        "validFrom": crate::clock::utc_layout(crate::clock::now(), "%Y-%m-%d"),
+        "validUntil": crate::clock::utc_layout(crate::clock::in_days(90), "%Y-%m-%d"),
     })
 }
 
@@ -250,7 +249,7 @@ async fn two_hidden_vetters_and_an_applicant_get_admitted_with_every_key_in_the_
     let proof = ok(&out)["hiddenVetting"].clone();
     let wire: SubmissionWire = serde_json::from_value(proof).unwrap();
     let decision = vtc
-        .submit(&wire.to_submission().unwrap(), chrono::Utc::now())
+        .submit(&wire.to_submission().unwrap(), affinidi_time::now())
         .expect("the community verifies the proof");
     assert!(
         decision.evaluation.satisfied(),

@@ -54,7 +54,7 @@ fn doc_with(caller: &str, type_uri: &str, payload: Value) -> TrustTask<Value> {
     serde_json::from_value(json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": type_uri,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "issuer": caller,
         "recipient": "did:web:vta.example",
         "payload": payload,
@@ -89,7 +89,11 @@ fn answer_doc(sk: &SigningKey, payload: Value) -> TrustTask<Value> {
         Base::Base58Btc,
         sk.sign(&input).to_bytes(),
     ));
-    doc.proof = Some(serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap()).unwrap());
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(serde_json::to_value(&di).unwrap())
+            .unwrap()
+            .into(),
+    );
     doc
 }
 
@@ -425,9 +429,7 @@ fn role_ids(doc: &Value, role: &str) -> Vec<String> {
 }
 
 fn rfc3339_secs(v: &Value) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(v.as_str().unwrap())
-        .unwrap()
-        .timestamp()
+    affinidi_time::unix_seconds(affinidi_time::parse_rfc3339(v.as_str().unwrap()).unwrap())
 }
 
 /// VTI-KEY-124, CONVENTIONS §10.3: rotating `update` at level 2 moves the
@@ -496,7 +498,7 @@ async fn vti_key_122_an_operational_key_is_staged_then_switched_at_level_2() {
     let before = h.head(&did).await;
     let old = role_ids(&before.document, "operational");
     assert_eq!(old.len(), 1);
-    let started = chrono::Utc::now().timestamp();
+    let started = affinidi_time::unix_seconds(crate::clock::now());
     let (preview, applied) = h
         .rotate(
             &sa,
@@ -781,10 +783,8 @@ async fn schedules_and_members_out_of_place_are_refused() {
     let h = H::new().await;
     let sa = Caller::super_admin();
     let (did, _) = h.create(&sa).await;
-    let soon = (chrono::Utc::now() + chrono::Duration::hours(1))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let later = (chrono::Utc::now() + chrono::Duration::days(3))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let soon = crate::clock::rfc3339_secs(crate::clock::now() + std::time::Duration::from_hours(1));
+    let later = crate::clock::rfc3339_secs(crate::clock::now() + crate::clock::days(3));
     for payload in [
         json!({ "did": did, "role": "operational", "activatesAt": soon, "dryRun": true }),
         json!({
@@ -927,7 +927,7 @@ async fn declare_level_3(h: &H, sa: &Caller, did: &str) {
                 request_digest: &plan.request_digest,
                 current_version_id: plan.base_version_id.as_deref(),
             },
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
         )
         .await
         .unwrap();
@@ -989,7 +989,7 @@ async fn level_3_rotations_and_the_recovery_and_quorum_paths_are_refused() {
 async fn compromise_change(h: &H, did: &str) -> append::Appended {
     use vta_key_roles::plan::{PlanDraft, PlanSubject, new_preview_id};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
-    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
     let sa = Caller::other_super_admin();
     let config = h.state.config.read().await.clone();
     let deps = append::AppendDeps::from_app_state(
@@ -1028,7 +1028,7 @@ async fn compromise_change(h: &H, did: &str) -> append::Appended {
             },
             new_preview_id(),
             None,
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
             600,
             true,
         )
@@ -1106,7 +1106,7 @@ async fn vti_key_182_a_pending_rotation_never_blocks_a_compromise_revocation() {
                 request_digest: &digest,
                 current_version_id: Some(&base),
             },
-            chrono::Utc::now().timestamp(),
+            affinidi_time::unix_seconds(crate::clock::now()),
         )
         .await
         .unwrap();
@@ -1163,7 +1163,7 @@ async fn no_key_material_in_responses_plans_schedules_or_audit() {
     let switch = rfc3339_secs(&applied["rotation"]["activatesAt"]);
     h.advance(
         applied["rotation"]["rotationId"].as_str().unwrap(),
-        switch - chrono::Utc::now().timestamp() + 1,
+        switch - affinidi_time::unix_seconds(crate::clock::now()) + 1,
     )
     .await;
 
@@ -1350,8 +1350,11 @@ async fn vti_key_122_keys_list_history_states_a_planned_rotation_in_custody_only
 
     // From the switch the rotation is overlapping.
     let switch = rfc3339_secs(&rotation["activatesAt"]);
-    h.advance(&rotation_id, switch - chrono::Utc::now().timestamp() + 1)
-        .await;
+    h.advance(
+        &rotation_id,
+        switch - affinidi_time::unix_seconds(crate::clock::now()) + 1,
+    )
+    .await;
     let custody = list(&sa).await;
     assert_eq!(find(&custody).unwrap()["state"], "overlapping");
 
@@ -1466,7 +1469,7 @@ async fn vti_key_122_a_collection_session_is_rebuilt_at_the_switch() {
         mediator_did: "did:web:mediator.example".into(),
         document: head.document.clone(),
     };
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
     let before = cand.session_fingerprint(&h.state.keys_ks, now).await;
     let (secrets, signing) = collection_secrets(&h.state, &cand).await.unwrap();
     assert_eq!(
@@ -1695,7 +1698,7 @@ async fn vti_key_125_past_overlap_until_a_key_is_used_for_nothing() {
             .await;
         let rotation = &applied["rotation"];
         let overlap_until = rfc3339_secs(&rotation["overlapUntil"]);
-        let now = chrono::Utc::now().timestamp();
+        let now = affinidi_time::unix_seconds(crate::clock::now());
         h.advance(
             rotation["rotationId"].as_str().unwrap(),
             overlap_until - now + 1,
@@ -1703,7 +1706,8 @@ async fn vti_key_125_past_overlap_until_a_key_is_used_for_nothing() {
         .await;
         let s = schedule(&h.state.keys_ks, &old[0]).await.unwrap().unwrap();
         assert_eq!(
-            s.state_at(chrono::Utc::now().timestamp()).as_str(),
+            s.state_at(affinidi_time::unix_seconds(crate::clock::now()))
+                .as_str(),
             "retired",
             "{role}"
         );
@@ -1817,7 +1821,7 @@ async fn claimed_removal_as(
 ) -> crate::operations::dids::plans::ClaimedPlan {
     use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject, new_preview_id};
     use vta_sdk::key_assurance::KeyAssuranceLevel;
-    use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+    use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
     let sa = Caller::other_super_admin();
     let config = h.state.config.read().await.clone();
     let deps = append::AppendDeps::from_app_state(
@@ -1834,7 +1838,7 @@ async fn claimed_removal_as(
         .iter()
         .map(|(vm, pk)| json!({ "op": op, "verificationMethod": vm, "publicKeyMultibase": pk }))
         .collect();
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
     let plan = h
         .plans()
         .preview_with_id_for(
@@ -2080,7 +2084,7 @@ async fn vti_key_122_a_session_stops_signing_with_the_predecessor_at_the_switch(
         mediator_did: "did:web:mediator.example".into(),
         document: head.document.clone(),
     };
-    let now = chrono::Utc::now().timestamp();
+    let now = affinidi_time::unix_seconds(crate::clock::now());
     assert_eq!(
         cand.next_key_boundary(&h.state.keys_ks, now).await,
         Some(switch),
@@ -2483,7 +2487,7 @@ async fn a_released_or_reaped_plan_lifts_its_pending_retirements() {
         &config,
         h.state.did_resolver.as_ref().unwrap(),
     );
-    let later = || chrono::Utc::now().timestamp() + 86_400;
+    let later = || affinidi_time::unix_seconds(crate::clock::now()) + 86_400;
     crate::operations::did_webvh::key_role_reconcile::reconcile_one(&deps, &preview_id, &later)
         .await
         .unwrap();
@@ -2514,7 +2518,7 @@ async fn a_released_or_reaped_plan_lifts_its_pending_retirements() {
         &h.state.dids_plans_ks,
         &h.state.keys_ks,
         &h.state.audit_sink,
-        chrono::Utc::now().timestamp() + 86_400,
+        affinidi_time::unix_seconds(crate::clock::now()) + 86_400,
     )
     .await
     .unwrap();

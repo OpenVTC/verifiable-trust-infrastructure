@@ -69,10 +69,10 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use affinidi_data_integrity::{DataIntegrityError, ResolvedKey};
-use chrono::{DateTime, TimeDelta, Utc};
 use dtg_credentials::{DTGCredential, IssuerScope};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::time::{Duration, SystemTime};
 use trust_tasks_rs::validate::ValidatedPayload;
 use trust_tasks_rs::{ErrorPayload, RejectReason, StandardCode, TrustTask};
 use vta_sdk::trust_task_proof::{
@@ -261,7 +261,7 @@ pub(crate) async fn open_session(
     doc: &TrustTask<Value>,
     received: &[u8],
     sender: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, Refusal> {
     if let Err(e) = session::v0_2::Payload::validate_value(&doc.payload) {
         return Err(malformed(format!("payload: {e}")));
@@ -311,7 +311,11 @@ pub(crate) async fn open_session(
         domain: witness.did.to_string(),
         document,
         opened_at: now,
-        expires_at: now + TimeDelta::seconds(limits.ttl_secs as i64),
+        // The TTL is bounded by configuration; were the sum unrepresentable the
+        // session would open already expired, never panic.
+        expires_at: now
+            .checked_add(Duration::from_secs(limits.ttl_secs))
+            .unwrap_or(now),
         failed_submits: 0,
         inconclusive_submits: 0,
     };
@@ -388,7 +392,7 @@ pub const EVICTION_MIN_AGE_SECS: i64 = 60;
 /// session goes only when nothing older can. Fewer than `needed` means the
 /// identity is full of recent sessions each its opener's newest, and the
 /// caller refuses.
-fn evictable(open: &[SessionRecord], needed: usize, now: DateTime<Utc>) -> Vec<String> {
+fn evictable(open: &[SessionRecord], needed: usize, now: SystemTime) -> Vec<String> {
     use std::collections::{BTreeMap, HashSet};
     let mut by_opener: BTreeMap<&str, Vec<&SessionRecord>> = BTreeMap::new();
     for s in open {
@@ -401,7 +405,9 @@ fn evictable(open: &[SessionRecord], needed: usize, now: DateTime<Utc>) -> Vec<S
         let keep = sessions.len().saturating_sub(1);
         surplus.extend(sessions.iter().take(keep).map(|s| s.session_id.as_str()));
     }
-    let cutoff = now - TimeDelta::seconds(EVICTION_MIN_AGE_SECS);
+    let cutoff = now
+        .checked_sub(Duration::from_secs(EVICTION_MIN_AGE_SECS.unsigned_abs()))
+        .unwrap_or(SystemTime::UNIX_EPOCH);
     let aged = |s: &SessionRecord| s.opened_at <= cutoff;
     let is_surplus = |s: &SessionRecord| surplus.contains(s.session_id.as_str());
 
@@ -492,6 +498,14 @@ impl PurposeVmResolver for ObservedResolver<'_> {
         }
         r
     }
+
+    async fn refresh_document(&self, did: &str) -> bool {
+        self.inner.refresh_document(did).await
+    }
+
+    fn can_refresh(&self) -> bool {
+        self.inner.can_refresh()
+    }
 }
 
 /// Count a failed submission against the session on `thread` with `challenge`
@@ -547,7 +561,7 @@ pub(crate) async fn submit(
     doc: &TrustTask<Value>,
     sender: &str,
     resolver: &TrustTaskVmResolver,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, Refusal> {
     if let Err(e) = session::submit::v0_2::Payload::validate_value(&doc.payload) {
         return Err(malformed(format!("payload: {e}")));
@@ -630,7 +644,7 @@ pub(crate) async fn submit(
     let Some(taken) = taken.filter(|t| t.challenge == session.challenge) else {
         return Err(challenge_mismatch("the session has already been used"));
     };
-    if taken.is_expired_at(Utc::now()) {
+    if taken.is_expired_at(SystemTime::now()) {
         return Err(challenge_mismatch("the session expired"));
     }
 
@@ -687,7 +701,7 @@ async fn mint(
     witness: &Witness<'_>,
     session: &SessionRecord,
     relationship_credential: &Value,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, Refusal> {
     let session_document: Value = serde_json::from_str(&session.document)
         .map_err(|e| internal("the stored session document does not parse", e))?;
@@ -851,7 +865,7 @@ mediator_did = "did:webvh:QmM:m.example"
         assert_ne!(a, b);
     }
 
-    fn session(id: &str, opener: &str, opened_at: DateTime<Utc>) -> SessionRecord {
+    fn session(id: &str, opener: &str, opened_at: SystemTime) -> SessionRecord {
         SessionRecord {
             identity_did: "did:example:w".into(),
             session_id: id.into(),
@@ -861,7 +875,7 @@ mediator_did = "did:webvh:QmM:m.example"
             domain: String::new(),
             document: String::new(),
             opened_at,
-            expires_at: opened_at + TimeDelta::seconds(600),
+            expires_at: opened_at + Duration::from_secs(600),
             failed_submits: 0,
             inconclusive_submits: 0,
         }
@@ -869,8 +883,8 @@ mediator_did = "did:webvh:QmM:m.example"
 
     #[test]
     fn room_is_made_from_aged_sessions_before_recent_surplus_never_a_recent_newest() {
-        let now = Utc::now();
-        let ago = |s: i64| now - TimeDelta::seconds(s);
+        let now = SystemTime::now();
+        let ago = |s: i64| now - Duration::from_secs(s as u64);
         let old = EVICTION_MIN_AGE_SECS + 10;
         let open = vec![
             session("only-recent", "did:example:a", ago(5)),
@@ -910,14 +924,14 @@ mediator_did = "did:webvh:QmM:m.example"
     /// session of anyone else.
     #[test]
     fn a_recent_surplus_session_outlasts_an_aged_one() {
-        let now = Utc::now();
+        let now = SystemTime::now();
         let open = vec![
-            session("p-1", "did:example:p", now - TimeDelta::seconds(5)),
-            session("p-2", "did:example:p", now - TimeDelta::seconds(4)),
+            session("p-1", "did:example:p", now - Duration::from_secs(5)),
+            session("p-2", "did:example:p", now - Duration::from_secs(4)),
             session(
                 "aged",
                 "did:example:b",
-                now - TimeDelta::seconds(EVICTION_MIN_AGE_SECS + 1),
+                now - Duration::from_secs(EVICTION_MIN_AGE_SECS as u64 + 1),
             ),
         ];
         assert_eq!(evictable(&open, 1, now), vec!["aged".to_string()]);

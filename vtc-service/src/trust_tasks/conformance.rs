@@ -118,7 +118,6 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use chrono::DateTime;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -378,9 +377,7 @@ fn base_disclosure() -> Value {
 /// with one relay decision.
 fn sample_received_notification() -> serde_json::Value {
     use crate::notifications::inbox::{ReceivedNotification, RelayDecision, Selection};
-    let at = DateTime::parse_from_rfc3339("2027-03-01T09:00:02Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let at = vti_rooms::clock::parse_rfc3339("2027-03-01T09:00:02Z").unwrap();
     let rec = ReceivedNotification {
         record_id: "rn-4Tq8Zr2Lw9Ks6Pm1".into(),
         originator: "did:web:community.example".into(),
@@ -425,9 +422,7 @@ fn sample_received_notification() -> serde_json::Value {
 /// `vtc/_shared/0.7` `NetworkMembership` — with its admins group registered.
 fn sample_network_membership() -> serde_json::Value {
     use crate::networks::{Membership, RegisteredGroup, State};
-    let at = DateTime::parse_from_rfc3339("2026-11-03T10:00:00Z")
-        .unwrap()
-        .with_timezone(&chrono::Utc);
+    let at = vti_rooms::clock::parse_rfc3339("2026-11-03T10:00:00Z").unwrap();
     let cred = |issuer: &str, subject: &str| {
         json!({
             "type": ["VerifiableCredential", "DTGCredential", "StatementCredential"],
@@ -468,9 +463,7 @@ fn sample_binding() -> crate::groups::bindings::Binding {
         group_id: "grp_W5k2N8xRb3Qz7TpLAAAAAA".into(),
         binding: json!({ "kind": "room", "roomId": "did:key:z6MkRoom", "actions": ["read"], "validFor": "P30D" }),
         state: "active".into(),
-        created_at: chrono::DateTime::parse_from_rfc3339("2026-10-20T09:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc),
+        created_at: vti_rooms::clock::parse_rfc3339("2026-10-20T09:00:00Z").unwrap(),
         created_by: "did:example:administrator".into(),
         reason: "The working group's room.".into(),
         delegated_by: None,
@@ -483,9 +476,9 @@ fn admin_note() -> crate::directory::notes::Note {
         note_id: "note_Q2xhcmFRMmxoY21GUk1t".into(),
         entry_id: DIRECTORY_ENTRY.into(),
         author: "did:example:administrator".into(),
-        created_at: "2026-10-19T09:00:00Z".parse().unwrap(),
+        created_at: affinidi_time::parse_rfc3339("2026-10-19T09:00:00Z").unwrap(),
         text: Some("Spoke at the June meetup.".into()),
-        follow_up: Some(chrono::NaiveDate::from_ymd_opt(2026, 11, 1).unwrap()),
+        follow_up: Some(jiff::civil::date(2026, 11, 1)),
         redacts: None,
         redacted_by: None,
     }
@@ -567,7 +560,7 @@ fn directory_card() -> Value {
         DID,
         &crate::directory::model::Settings::default(),
         Some("Carol"),
-        chrono::Utc::now(),
+        std::time::SystemTime::now(),
     );
     c.entry_id = DIRECTORY_ENTRY.into();
     c.visibility.insert(
@@ -912,7 +905,7 @@ fn community_profile() -> Value {
     p.contact_email = Some("ops@community.example".into());
     p.language = "en".into();
     p.relationship_identifier_default = "pairwise".into();
-    p.created_at = TS.parse().expect("fixture timestamp");
+    p.created_at = affinidi_time::parse_rfc3339(TS).expect("fixture timestamp");
     p.extensions = json!({ "tier": "gold" });
     serde_json::to_value(p).expect("CommunityProfile serialises")
 }
@@ -1005,7 +998,7 @@ fn endorsement() -> Value {
     serde_json::to_value(endorsement_row(
         crate::endorsements::ops::CredentialReference {
             credential_id: VEC_ID.into(),
-            issued_at: Some(TS.parse().expect("fixture timestamp")),
+            issued_at: Some(affinidi_time::parse_rfc3339(TS).expect("fixture timestamp")),
             expires_at: None,
         },
     ))
@@ -1065,7 +1058,7 @@ fn schema_entry() -> Value {
         credential_schema: Some(json!({ "type": "object" })),
         kind: crate::schemas::SchemaKind::Accepts,
         description: Some("Membership evidence".into()),
-        created_at: TS.parse().expect("fixture timestamp"),
+        created_at: affinidi_time::parse_rfc3339(TS).expect("fixture timestamp"),
         created_by_did: OTHER_DID.into(),
     })
 }
@@ -1091,7 +1084,7 @@ fn accepts_criterion() -> Value {
     c.query = Some(dcql_query());
     c.credential_issuers = Some(crate::schemas::accepts::CredentialIssuers::Recognised);
     c.description = Some("A membership credential".into());
-    c.created_at = TS.parse().expect("fixture timestamp");
+    c.created_at = affinidi_time::parse_rfc3339(TS).expect("fixture timestamp");
     c.to_wire()
 }
 
@@ -2335,8 +2328,8 @@ fn table() -> Vec<Conformance> {
             serde_json::to_value(crate::endorsements::ops::IssueResponse {
                 endorsement: endorsement_row(crate::endorsements::ops::CredentialReference {
                     credential_id: VEC_ID.into(),
-                    issued_at: Some(TS.parse().expect("fixture timestamp")),
-                    expires_at: Some(TS.parse().expect("fixture timestamp")),
+                    issued_at: Some(affinidi_time::parse_rfc3339(TS).expect("fixture timestamp")),
+                    expires_at: Some(affinidi_time::parse_rfc3339(TS).expect("fixture timestamp")),
                 }),
                 credential: credential(),
             })
@@ -2652,9 +2645,7 @@ fn table() -> Vec<Conformance> {
                 code: Some(jr::ADMIN_REJECT_CODE.into()),
                 reason: Some("insufficient evidence".into()),
                 decided_at: Some(
-                    std::time::SystemTime::from(chrono::DateTime::parse_from_rfc3339(TS)
-                        .expect("fixture ts")
-                        .with_timezone(&chrono::Utc)),
+                    vti_rooms::clock::parse_rfc3339(TS).expect("fixture ts"),
                 ),
                 credentials_delivered: None,
                 credential_resend: None,
@@ -3091,8 +3082,7 @@ fn table() -> Vec<Conformance> {
                     path: "index.html".into(),
                     size: 2048,
                     etag: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
-                    updated_at: DateTime::from_timestamp(1_755_946_800, 0)
-                        .expect("fixture timestamp"),
+                    updated_at: crate::clock::from_unix_secs(1_755_946_800).expect("fixture timestamp"),
                 }],
                 next_cursor: Some("styles/main.css".into()),
             })
@@ -3114,7 +3104,7 @@ fn table() -> Vec<Conformance> {
                 generations: vec![crate::website::ops::generations::GenerationRow {
                     generation: "1".into(),
                     current: false,
-                    deployed_at: TS.parse().expect("fixture timestamp"),
+                    deployed_at: affinidi_time::parse_rfc3339(TS).expect("fixture timestamp"),
                     size_bytes: 1_048_576,
                 }],
             })
@@ -3248,7 +3238,7 @@ fn table() -> Vec<Conformance> {
                             }))
                             .expect("vetting requirements"),
                         ),
-                        created_at: chrono::Utc::now(),
+                        created_at: std::time::SystemTime::now(),
                         created_by_did: DID.into(),
                     }],
                     Some(
@@ -4423,7 +4413,7 @@ fn table() -> Vec<Conformance> {
                 s::vetting::revoke_statement::v0_1::Response::try_from(
                     s::vetting::revoke_statement::v0_1::Response::builder()
                         .recorded_at(
-                            vta_sdk::tt_time::stamp(TS.parse::<DateTime<chrono::Utc>>().unwrap()),
+                            vta_sdk::tt_time::stamp(affinidi_time::parse_rfc3339(TS).unwrap()),
                         ),
                 )
                 .expect("revoke-statement response")
@@ -4439,12 +4429,10 @@ fn table() -> Vec<Conformance> {
                         .endorsement_id(REQUEST_ID)
                         .credential_id(format!("urn:uuid:{REQUEST_ID}"))
                         .valid_from(vta_sdk::tt_time::stamp(
-                            TS.parse::<DateTime<chrono::Utc>>().unwrap()
+                            affinidi_time::parse_rfc3339(TS).unwrap()
                         ))
                         .valid_until(vta_sdk::tt_time::stamp(
-                            "2027-08-23T00:00:00Z"
-                                .parse::<DateTime<chrono::Utc>>()
-                                .unwrap()
+                            affinidi_time::parse_rfc3339("2027-08-23T00:00:00Z").unwrap()
                         )),
                 )
                 .expect("grant response")
@@ -4467,7 +4455,7 @@ fn table() -> Vec<Conformance> {
                 s::vetting::vetters::profile::v0_1::Response::try_from(
                     s::vetting::vetters::profile::v0_1::Response::builder()
                         .listed(true)
-                        .updated_at(vta_sdk::tt_time::stamp(TS.parse::<DateTime<chrono::Utc>>().unwrap())),
+                        .updated_at(vta_sdk::tt_time::stamp(affinidi_time::parse_rfc3339(TS).unwrap())),
                 )
                 .expect("profile response")
             )
@@ -4491,7 +4479,7 @@ fn table() -> Vec<Conformance> {
                             .expect("grant id")
                         ))
                         .valid_until(Some(vta_sdk::tt_time::stamp(
-                            TS.parse::<DateTime<chrono::Utc>>().unwrap(),
+                            affinidi_time::parse_rfc3339(TS).unwrap(),
                         )))
                         .listed(Some(true)),
                 )
@@ -4540,7 +4528,7 @@ fn table() -> Vec<Conformance> {
                 s::vetting::vetters::resend::v0_2::Response::try_from(
                     s::vetting::vetters::resend::v0_2::Response::builder()
                         .credential_id(format!("urn:uuid:{REQUEST_ID}"))
-                        .valid_until(vta_sdk::tt_time::stamp(TS.parse::<DateTime<chrono::Utc>>().unwrap())),
+                        .valid_until(vta_sdk::tt_time::stamp(affinidi_time::parse_rfc3339(TS).unwrap())),
                 )
                 .expect("resend response")
             )
@@ -4657,7 +4645,7 @@ fn table() -> Vec<Conformance> {
                     kind: crate::schemas::SchemaKind::Accepts,
                     description: Some("Membership evidence".into()),
                     has_credential_schema: true,
-                    created_at: TS.parse().expect("fixture timestamp"),
+                    created_at: vti_rooms::clock::parse_rfc3339(TS).expect("fixture timestamp"),
                     created_by_did: OTHER_DID.into(),
                 })],
                 "nextCursor": "o1",
@@ -4750,7 +4738,7 @@ fn table() -> Vec<Conformance> {
                     statement_id: VEC_ID.into(),
                     statement_digest_multibase: "zQmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG".into(),
                     reason: Some("mistake".into()),
-                    recorded_at: TS.parse().expect("fixture timestamp"),
+                    recorded_at: vti_rooms::clock::parse_rfc3339(TS).expect("fixture timestamp"),
                     review_state: crate::vetting::ops::RevocationReviewState::NeedsReview,
                     affected_join_requests: vec![uuid()],
                     affected_members: vec![DID.into()],
@@ -4764,7 +4752,7 @@ fn table() -> Vec<Conformance> {
             to_v(crate::relationships::ops::LifecycleResponse {
                 id: uuid(),
                 state: crate::relationships::InForce::Suspended {
-                    since: TS.parse().expect("fixture timestamp"),
+                    since: vti_rooms::clock::parse_rfc3339(TS).expect("fixture timestamp"),
                 },
             })
         ),
@@ -4809,7 +4797,7 @@ fn table() -> Vec<Conformance> {
                         invitation_required: false,
                         satisfied: true,
                         needs: vec![],
-                        recorded_at: TS.parse().expect("fixture timestamp"),
+                        recorded_at: vti_rooms::clock::parse_rfc3339(TS).expect("fixture timestamp"),
                     }),
                 })
             }
@@ -5232,7 +5220,7 @@ fn pcs_witnesses() -> Vec<Conformance> {
 
     const MB: &str = "z3yZe7d4yBMmB6ifs9NAJ3Z6z1pkcvXq5j3HLMdjU8uK";
     let date = |d: &str| {
-        crate::tt_dates::to_rfc3339_date(d.parse::<chrono::NaiveDate>().expect("fixture date"))
+        crate::tt_dates::to_rfc3339_date(d.parse::<vti_rooms::clock::Day>().expect("fixture date"))
             .expect("fixture date")
     };
     let window = || {
@@ -5342,7 +5330,7 @@ fn pcs_witnesses() -> Vec<Conformance> {
                 s::vetting::pcs_challenge::v0_1::Response::builder()
                     .challenge("0123456789abcdef0123456789abcdef")
                     .expires_at(vta_sdk::tt_time::stamp(
-                        TS.parse::<DateTime<chrono::Utc>>().unwrap()
+                        affinidi_time::parse_rfc3339(TS).unwrap()
                     ))
             ))
         ),
@@ -5566,12 +5554,8 @@ fn status_credential_delivery_speaks_its_published_schema() {
             decided_at: None,
             credentials_delivered: Some(resend == jr::CredentialResend::NotNeeded),
             credential_resend: Some(resend),
-            retry_after: ((resend == jr::CredentialResend::RateLimited).then(|| {
-                DateTime::parse_from_rfc3339(TS)
-                    .expect("fixture ts")
-                    .with_timezone(&chrono::Utc)
-            }))
-            .map(std::time::SystemTime::from),
+            retry_after: ((resend == jr::CredentialResend::RateLimited)
+                .then(|| vti_rooms::clock::parse_rfc3339(TS).expect("fixture ts"))),
         });
         parses::<R>(v.clone()).unwrap_or_else(|e| panic!("{resend:?}: {e}\n{v:#}"));
         validates::<R>(&v).unwrap_or_else(|e| panic!("{resend:?}: {e}\n{v:#}"));

@@ -56,7 +56,7 @@ fn detail_allows(
     let Some(onward) = &detail.onward_sharing else {
         return false;
     };
-    let purpose_ok = detail.purposes.iter().any(|p| p.code.0 == purpose);
+    let purpose_ok = detail.purposes.iter().any(|p| *p.code == purpose);
     let domain_in = onward
         .domains
         .as_ref()
@@ -79,7 +79,7 @@ pub async fn report(
     grant: &VerifiedGrant,
     payload: &shares_report::Payload,
 ) -> Result<shares_report::Response, HcpError> {
-    let purpose = payload.purpose.0.clone();
+    let purpose = payload.purpose.to_string();
     let domain = payload.recipient.domain.to_string();
     let refs: Vec<String> = payload.refs.iter().map(|r| r.to_string()).collect();
 
@@ -121,7 +121,7 @@ pub async fn report(
             ShareFacts::new(
                 domain,
                 payload.recipient.name.to_string(),
-                chrono::DateTime::<chrono::Utc>::from(payload.shared_at.0.system_time()),
+                payload.shared_at.0.system_time(),
                 permitted,
             )
             .with_entries(shared),

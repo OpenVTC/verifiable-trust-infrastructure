@@ -1,6 +1,5 @@
 //! Building and signing `vtn/*` Trust Task requests, with or without the HTTP client.
 
-use chrono::Utc;
 use serde_json::Value;
 use trust_tasks_rs::{Payload, TrustTask};
 
@@ -26,7 +25,7 @@ pub fn request_document<P: Payload>(
     );
     doc.issuer = issuer.map(str::to_string);
     doc.recipient = Some(network_did.to_string());
-    doc.issued_at = Some(vta_sdk::tt_time::stamp(Utc::now()));
+    doc.issued_at = Some(vta_sdk::tt_time::stamp(affinidi_time::now()));
     Ok(serde_json::to_value(&doc)?)
 }
 

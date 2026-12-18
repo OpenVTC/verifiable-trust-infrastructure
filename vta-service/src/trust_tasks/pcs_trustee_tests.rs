@@ -100,8 +100,8 @@ fn key_from_seed(seed: u8) -> (String, HolderKey) {
 }
 
 fn manifest(trustees: &[String], ballot_box: &str) -> Value {
-    let now = chrono::Utc::now();
-    let t = |d: chrono::DateTime<chrono::Utc>| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = crate::clock::now();
+    let t = |d: std::time::SystemTime| crate::clock::rfc3339_secs(d);
     json!({
         "electionId": "sealed-2027", "community": community(),
         "questions": [{ "key": "chair", "type": "choice",
@@ -110,9 +110,9 @@ fn manifest(trustees: &[String], ballot_box: &str) -> Value {
         "secrecy": "sealed",
         "trustees": { "dids": trustees, "threshold": 2 },
         "roll": { "rule": "members" },
-        "registrationOpensAt": t(now - chrono::Duration::days(2)),
-        "votingOpensAt": t(now - chrono::Duration::hours(1)),
-        "votingClosesAt": t(now + chrono::Duration::days(1)),
+        "registrationOpensAt": t(now - crate::clock::days(2)),
+        "votingOpensAt": t(now - std::time::Duration::from_hours(1)),
+        "votingClosesAt": t(now + crate::clock::days(1)),
         "revote": "replace",
         "board": { "visibility": "public", "auditors": [] }, "ballotBox": ballot_box,
         "binding": false, "allowEarlyClose": true, "resultsBeforeClose": false,
@@ -140,7 +140,7 @@ async fn signed_by(key: &HolderKey, issuer: &str, task: &str, to: &str, payload:
         "type": format!("https://trusttasks.org/spec/voting/{task}/0.1"),
         "issuer": issuer,
         "recipient": to,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     }))
     .unwrap();
@@ -157,7 +157,7 @@ async fn authorize(
     reg: &Registrar,
     m: &Value,
     box_did: &str,
-    at: chrono::DateTime<chrono::Utc>,
+    at: std::time::SystemTime,
 ) -> Value {
     let sel = json!({ "community": community(), "electionId": m["electionId"] });
     let mut read = sel.clone();
@@ -247,12 +247,12 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
     let reg = Registrar::generate(community(), &mut rng).unwrap();
     let params = params_for(&reg, &m);
     let mut bb = BallotBox::new(&box_did);
-    let now = chrono::Utc::now;
+    let now = crate::clock::now;
     bb.register(
         community(),
         &json!({ "community": community(), "manifest": m,
                  "manifestDigest": digest_multibase(&digest), "parameters": params }),
-        now() - chrono::Duration::hours(2),
+        now() - std::time::Duration::from_hours(2),
     )
     .unwrap();
     let sel = json!({ "community": community(), "electionId": "sealed-2027" });
@@ -272,7 +272,7 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
             .clone();
         let signer = proven(&d).await;
         assert_eq!(d["recipient"], box_did.as_str());
-        let before = now() - chrono::Duration::hours(2);
+        let before = now() - std::time::Duration::from_hours(2);
         bb.trustees_enrol(&signer, &d, before).unwrap();
         // A repeat is the same transport key, which the box answers as the first.
         let again = ok(&handle_trustee_enrol(
@@ -291,7 +291,7 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
             d["payload"]["transportKey"]
         );
     }
-    let before = || now() - chrono::Duration::hours(2);
+    let before = || now() - std::time::Duration::from_hours(2);
     let status = bb
         .trustees_status(BoxCaller::Anonymous, &sel, before())
         .unwrap();
@@ -435,7 +435,7 @@ async fn trustees_and_a_voter_run_a_sealed_election_through_the_vta() {
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": "https://trusttasks.org/spec/voting/ballot/cast-encrypted/0.1#response",
         "issuer": box_did,
-        "issuedAt": now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": crate::clock::rfc3339_secs(now()),
         "payload": receipt_payload,
     }))
     .unwrap();
@@ -790,11 +790,9 @@ async fn the_trustee_tasks_refuse_with_the_codes_their_specifications_declare() 
     );
     let mut later = m.clone();
     later["electionId"] = json!("later-2027");
-    let soon = chrono::Utc::now() + chrono::Duration::days(1);
-    later["votingOpensAt"] = json!(soon.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-    later["votingClosesAt"] = json!(
-        (soon + chrono::Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    );
+    let soon = crate::clock::now() + crate::clock::days(1);
+    later["votingOpensAt"] = json!(crate::clock::rfc3339_secs(soon));
+    later["votingClosesAt"] = json!(crate::clock::rfc3339_secs(soon + crate::clock::days(1)));
     ok(&handle_voter_register(
         &state,
         &auth,
@@ -853,10 +851,10 @@ async fn a_trustee_reads_its_election_on_a_private_board_through_the_vta() {
         &json!({ "community": community(), "manifest": m,
                  "manifestDigest": digest_multibase(&digest),
                  "parameters": params_for(&reg, &m) }),
-        chrono::Utc::now() - chrono::Duration::hours(2),
+        crate::clock::now() - std::time::Duration::from_hours(2),
     )
     .unwrap();
-    let now = chrono::Utc::now() - chrono::Duration::hours(2);
+    let now = crate::clock::now() - std::time::Duration::from_hours(2);
     let sel = json!({ "community": community(), "electionId": "sealed-2027" });
     assert!(bb.show(BoxCaller::Anonymous, &sel, now).is_err());
 
@@ -961,7 +959,7 @@ async fn a_trustee_vta_acts_on_signed_steps_only() {
     let mut rng = StdRng::seed_from_u64(0xC5);
     let reg = Registrar::generate(community(), &mut rng).unwrap();
     let mut bb = BallotBox::new(&box_did);
-    let before = chrono::Utc::now() - chrono::Duration::hours(2);
+    let before = crate::clock::now() - std::time::Duration::from_hours(2);
     bb.register(
         community(),
         &json!({ "community": community(), "manifest": m,

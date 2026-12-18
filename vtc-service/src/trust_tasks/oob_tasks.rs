@@ -200,12 +200,16 @@ impl OobHost for VtcOobHost<'_> {
     }
 
     async fn sign_step(&self, response: &mut Value) -> Result<(), String> {
-        let Some(signer) = self.state.credential_signer.clone() else {
+        if self.state.credential_signer.is_none() {
             return Err(
                 "this community has no signing key, so it cannot sign the sign-in response".into(),
             );
-        };
-        signer
+        }
+        // Through the issuer: refused at key assurance level 2 or 3, where
+        // no `assertionMethod` response may be served (VTI-KEY-087).
+        crate::credentials::Issuer::of(self.state)
+            .await
+            .map_err(|e| e.to_string())?
             .sign_attested_response(response)
             .await
             .map_err(|e| e.to_string())

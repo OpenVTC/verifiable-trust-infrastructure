@@ -1,9 +1,9 @@
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
-use chrono::{DateTime, Utc};
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
+use std::time::SystemTime;
 use tracing::{info, warn};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -43,8 +43,13 @@ pub struct SeedRecord {
     /// AAD-bound to the generation id. `None` for the active generation.
     #[serde(default)]
     pub seed_enc: Option<Vec<u8>>,
-    pub created_at: DateTime<Utc>,
-    pub retired_at: Option<DateTime<Utc>>,
+    /// Stored as chrono's serde form (RFC 3339, `Z`), as before.
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    /// `null` while the generation is active. Stored as chrono wrote it: the
+    /// field is always present, `null` or RFC 3339.
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    pub retired_at: Option<SystemTime>,
 }
 
 /// Written by hand so the archived seed (plaintext or ciphertext) never reaches a log: a derived `Debug` would print it.
@@ -336,12 +341,12 @@ pub async fn rotate_seed(
             id: old_id,
             seed_hex: None,
             seed_enc: None,
-            created_at: Utc::now(),
+            created_at: affinidi_time::now(),
             retired_at: None,
         });
     old_record.seed_hex = None;
     old_record.seed_enc = Some(encrypt_archived_seed(&new_seed, &salt, old_id, &old_seed)?);
-    old_record.retired_at = Some(Utc::now());
+    old_record.retired_at = Some(affinidi_time::now());
     save_seed_record(keys_ks, &old_record).await?;
     info!(seed_id = old_id, "archived retired seed (encrypted)");
 
@@ -358,7 +363,7 @@ pub async fn rotate_seed(
         id: new_id,
         seed_hex: None,
         seed_enc: None,
-        created_at: Utc::now(),
+        created_at: affinidi_time::now(),
         retired_at: None,
     };
     save_seed_record(keys_ks, &new_record).await?;
@@ -546,6 +551,30 @@ mod tests {
     use vti_common::config::StoreConfig;
     use vti_common::store::Store;
 
+    /// A seed record as chrono's serde stored it (JSON in the keys keyspace:
+    /// RFC 3339 with `Z`, `retired_at` always present) reads back as the same
+    /// instants and writes back byte for byte.
+    #[test]
+    fn seed_records_keep_the_form_chrono_stored() {
+        let rows = [
+            r#"{"id":0,"seed_hex":null,"seed_enc":[1,2,3],"created_at":"2026-05-12T00:00:00.123456Z","retired_at":"2026-06-01T10:00:00Z"}"#,
+            r#"{"id":1,"seed_hex":null,"seed_enc":null,"created_at":"2026-06-01T10:00:00Z","retired_at":null}"#,
+        ];
+        for row in rows {
+            let record: SeedRecord = serde_json::from_str(row).expect(row);
+            assert_eq!(serde_json::to_string(&record).unwrap(), row);
+        }
+        let record: SeedRecord = serde_json::from_str(rows[0]).unwrap();
+        assert_eq!(
+            record.created_at,
+            std::time::UNIX_EPOCH + std::time::Duration::new(1_778_544_000, 123_456_000)
+        );
+        // A record written before `retired_at` existed reads as active.
+        let old: SeedRecord =
+            serde_json::from_str(r#"{"id":2,"created_at":"2026-06-01T10:00:00Z"}"#).unwrap();
+        assert_eq!(old.retired_at, None);
+    }
+
     /// In-memory seed store whose `set` persists (so rotation is permitted).
     struct MockSeedStore(Mutex<Option<Vec<u8>>>);
 
@@ -584,7 +613,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: Utc::now(),
+                created_at: affinidi_time::now(),
                 retired_at: None,
             },
         )
@@ -651,8 +680,8 @@ mod tests {
                 id: 0,
                 seed_hex: Some(hex::encode(gen0)),
                 seed_enc: None,
-                created_at: Utc::now(),
-                retired_at: Some(Utc::now()),
+                created_at: affinidi_time::now(),
+                retired_at: Some(affinidi_time::now()),
             },
         )
         .await
@@ -690,8 +719,8 @@ mod tests {
                 id: 1,
                 seed_hex: None,
                 seed_enc: Some(encrypt_archived_seed(&gen2, &salt, 1, &gen1).unwrap()),
-                created_at: Utc::now(),
-                retired_at: Some(Utc::now()),
+                created_at: affinidi_time::now(),
+                retired_at: Some(affinidi_time::now()),
             },
         )
         .await
@@ -703,8 +732,8 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: Some(encrypt_archived_seed(&gen1, &salt, 0, &gen0).unwrap()),
-                created_at: Utc::now(),
-                retired_at: Some(Utc::now()),
+                created_at: affinidi_time::now(),
+                retired_at: Some(affinidi_time::now()),
             },
         )
         .await
@@ -750,7 +779,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: Some(encrypt_archived_seed(&[0xEEu8; 32], &salt, 0, &[0u8; 32]).unwrap()),
-                created_at: Utc::now(),
+                created_at: affinidi_time::now(),
                 retired_at: None,
             },
         )
@@ -778,7 +807,7 @@ mod tests {
                 id: 1,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: Utc::now(),
+                created_at: affinidi_time::now(),
                 retired_at: None,
             },
         )
@@ -791,8 +820,8 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: Some(encrypt_archived_seed(&[0xEEu8; 32], &salt, 0, &[0u8; 32]).unwrap()),
-                created_at: Utc::now(),
-                retired_at: Some(Utc::now()),
+                created_at: affinidi_time::now(),
+                retired_at: Some(affinidi_time::now()),
             },
         )
         .await

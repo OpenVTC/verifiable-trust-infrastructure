@@ -31,8 +31,8 @@ use affinidi_data_integrity::bbs_2023_transform as bbs_tx;
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -170,7 +170,7 @@ pub async fn receive_bbs(
     vc_json: &[u8],
     issuer_pub: &[u8],
     source: Provenance,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<StoredCredential, AppError> {
     if id.trim().is_empty() {
         return Err(AppError::Validation(
@@ -216,7 +216,7 @@ fn build_stored_bbs(
     id: &str,
     vc_json: &[u8],
     source: Provenance,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> StoredCredential {
     let types = extract_types(vc);
     let subject_did = vc
@@ -252,7 +252,7 @@ fn build_stored_bbs(
         status: CredentialStatus::Valid,
         valid_from,
         valid_until,
-        received_at: now.to_rfc3339(),
+        received_at: crate::time_fmt::rfc3339_offset(now),
         source,
         tags: std::collections::BTreeMap::new(),
         body: vc_json.to_vec(),
@@ -286,7 +286,7 @@ pub async fn receive_bbs_pseudonym(
     prover_nym: &[u8],
     secret_prover_blind: &[u8],
     source: Provenance,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<StoredCredential, AppError> {
     if id.trim().is_empty() {
         return Err(AppError::Validation(
@@ -360,7 +360,7 @@ pub async fn present_bbs(
     nonce: &str,
     aud: &str,
     status_resolver: Option<&dyn super::status::StatusListResolver>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, AppError> {
     let (cred, record) = super::present::gate_present(
         vault,
@@ -593,9 +593,16 @@ mod tests {
     async fn receives_and_stores_a_valid_bbs_credential() {
         let (_dir, _store, vault) = fresh_vault();
         let (vc, pk) = signed_bbs_vc(Some("2100-01-01T00:00:00Z"));
-        let cred = receive_bbs(&vault, "bbs-1", &vc, &pk.to_bytes(), None, Utc::now())
-            .await
-            .expect("receive valid BBS VC");
+        let cred = receive_bbs(
+            &vault,
+            "bbs-1",
+            &vc,
+            &pk.to_bytes(),
+            None,
+            SystemTime::now(),
+        )
+        .await
+        .expect("receive valid BBS VC");
         assert_eq!(cred.format, CredentialFormat::Bbs2023);
         assert_eq!(cred.subject_did.as_deref(), Some("did:key:zMember"));
         assert!(cred.types.contains(&"MembershipCredential".to_string()));
@@ -612,9 +619,16 @@ mod tests {
         let mut v: Value = serde_json::from_slice(&vc).unwrap();
         v["credentialSubject"]["memberLevel"] = json!("platinum"); // tamper post-sign
         let tampered = serde_json::to_vec(&v).unwrap();
-        let err = receive_bbs(&vault, "bbs-x", &tampered, &pk.to_bytes(), None, Utc::now())
-            .await
-            .expect_err("a tampered BBS VC must be rejected");
+        let err = receive_bbs(
+            &vault,
+            "bbs-x",
+            &tampered,
+            &pk.to_bytes(),
+            None,
+            SystemTime::now(),
+        )
+        .await
+        .expect_err("a tampered BBS VC must be rejected");
         assert!(matches!(err, AppError::Validation(_)), "{err:?}");
         assert!(
             storage::get(&vault, "bbs-x").await.unwrap().is_none(),
@@ -719,9 +733,16 @@ mod tests {
     async fn rejects_an_expired_bbs_credential() {
         let (_dir, _store, vault) = fresh_vault();
         let (vc, pk) = signed_bbs_vc(Some("2001-01-01T00:00:00Z"));
-        let err = receive_bbs(&vault, "bbs-exp", &vc, &pk.to_bytes(), None, Utc::now())
-            .await
-            .expect_err("an expired BBS VC must be rejected");
+        let err = receive_bbs(
+            &vault,
+            "bbs-exp",
+            &vc,
+            &pk.to_bytes(),
+            None,
+            SystemTime::now(),
+        )
+        .await
+        .expect_err("an expired BBS VC must be rejected");
         assert!(matches!(err, AppError::Validation(_)), "{err:?}");
     }
 
@@ -730,9 +751,16 @@ mod tests {
         let (_dir, _store, vault) = fresh_vault();
         let (vc, _pk) = signed_bbs_vc(None);
         let other = bbs::sk_to_pk(&bbs::keygen(b"another-bbs-key-material-32bytes", b"").unwrap());
-        let err = receive_bbs(&vault, "bbs-w", &vc, &other.to_bytes(), None, Utc::now())
-            .await
-            .expect_err("verification under the wrong issuer key must fail");
+        let err = receive_bbs(
+            &vault,
+            "bbs-w",
+            &vc,
+            &other.to_bytes(),
+            None,
+            SystemTime::now(),
+        )
+        .await
+        .expect_err("verification under the wrong issuer key must fail");
         assert!(matches!(err, AppError::Validation(_)), "{err:?}");
     }
 
@@ -791,7 +819,7 @@ mod tests {
             &nym,
             &blind,
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect("receive pseudonym BBS VC");
@@ -830,7 +858,7 @@ mod tests {
             &wrong_nym,
             &blind,
             None,
-            Utc::now(),
+            SystemTime::now(),
         )
         .await
         .expect_err("a wrong holder link secret must fail the base check");
@@ -858,7 +886,7 @@ mod tests {
             status: CredentialStatus::Valid,
             valid_from: None,
             valid_until: None,
-            received_at: Utc::now().to_rfc3339(),
+            received_at: crate::time_fmt::rfc3339_offset(SystemTime::now()),
             source: None,
             tags: std::collections::BTreeMap::new(),
             body: vec![],

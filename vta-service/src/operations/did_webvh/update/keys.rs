@@ -9,7 +9,6 @@
 //! actual key bytes from the seed plus a stored handle.
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
-use chrono::Utc;
 use didwebvh_rs::multibase_type::Multibase;
 
 use super::errors::UpdateDidWebvhError;
@@ -121,7 +120,7 @@ pub(in crate::operations::did_webvh) async fn install_derived_webvh_keys(
     derived: &[DerivedWebvhKey],
     label_prefix: &str,
 ) -> Result<(), UpdateDidWebvhError> {
-    let now = Utc::now();
+    let now = crate::clock::now();
     for (i, key) in derived.iter().enumerate() {
         let handle = WebvhKeyHandle {
             scid: scid.to_string(),
@@ -280,7 +279,7 @@ async fn recover_signing_key_by_hash(
             seed_id: Some(key.seed_id),
             role: WebvhKeyRole::UpdateKey,
             label: "re-derived from seed (handle cache miss)".to_string(),
-            created_at: Utc::now(),
+            created_at: crate::clock::now(),
         }));
     }
     Ok(None)

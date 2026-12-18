@@ -201,7 +201,7 @@ pub(super) async fn handle_revoke(
             // Item 3: `revokedAt` is the time this agent signs — never a time the caller
             // chose, so a `subject` or `room` entry withdraws exactly what the room had
             // issued until now.
-            let signed_at = chrono::Utc::now();
+            let signed_at = crate::clock::now();
             let added: Vec<Entry> = match withdraw
                 .iter()
                 .map(|w| withdrawal(w, signed_at))
@@ -281,12 +281,11 @@ pub(super) async fn handle_revoke(
 }
 
 /// One `Withdrawal` as the entry it adds, stamped `revoked_at`.
-fn withdrawal(w: &Value, revoked_at: chrono::DateTime<chrono::Utc>) -> Result<Entry, AppError> {
+fn withdrawal(w: &Value, revoked_at: std::time::SystemTime) -> Result<Entry, AppError> {
     let until = match w.get("until").and_then(Value::as_str) {
         Some(s) => Some(
-            chrono::DateTime::parse_from_rfc3339(s)
-                .map_err(|e| AppError::Validation(format!("`until`: {e}")))?
-                .with_timezone(&chrono::Utc),
+            affinidi_time::parse_rfc3339(s)
+                .map_err(|e| AppError::Validation(format!("`until`: {e}")))?,
         ),
         None => None,
     };

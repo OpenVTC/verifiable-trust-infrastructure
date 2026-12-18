@@ -118,6 +118,17 @@ pub trait Bip32Extension {
     /// ([`ml_kem_1024_seed`]). The rule is permanent: a derived key is
     /// recovered by re-deriving it.
     fn derive_ml_kem_1024(&self, path: &str) -> Result<Secret, AppError>;
+
+    /// Derive the `MLKEM768-X25519` TSP key (`keys/_shared/0.5` §10) at a
+    /// BIP32 path.
+    ///
+    /// The private key is a 32-byte seed from which both halves follow
+    /// (`DeriveKeyPair`): the first half of the HMAC-SHA512 output under the
+    /// label `mlkem768-x25519-tsp-key-derivation`
+    /// ([`mlkem768_x25519_seed`]). It is the key's own derivation, on its own
+    /// path, and never a function of the identity's X25519 secret (§10.4).
+    /// The rule is permanent: a derived key is recovered by re-deriving it.
+    fn derive_mlkem768_x25519(&self, path: &str) -> Result<Secret, AppError>;
 }
 
 impl Bip32Extension for ExtendedSigningKey {
@@ -209,6 +220,28 @@ impl Bip32Extension for ExtendedSigningKey {
         let seed = ml_kem_1024_seed(self, path)?;
         Ok(Secret::generate_ml_kem_1024(None, Some(&seed)))
     }
+
+    fn derive_mlkem768_x25519(&self, path: &str) -> Result<Secret, AppError> {
+        let seed = mlkem768_x25519_seed(self, path)?;
+        Ok(Secret::generate_mlkem768_x25519(None, Some(&seed)))
+    }
+}
+
+/// The HMAC label that separates `MLKEM768-X25519` TSP seeds from every other
+/// key's at the same path. Changing it changes every derived TSP key.
+const MLKEM768_X25519_LABEL: &[u8] = b"mlkem768-x25519-tsp-key-derivation";
+
+/// The 32-byte `MLKEM768-X25519` seed of the TSP key at `path`: the first half
+/// of the HMAC-SHA512 output keyed by [`MLKEM768_X25519_LABEL`]. Held in
+/// zeroizing memory.
+pub(crate) fn mlkem768_x25519_seed(
+    root: &ExtendedSigningKey,
+    path: &str,
+) -> Result<zeroize::Zeroizing<[u8; 32]>, AppError> {
+    let out = root.domain_separated_hmac(path, MLKEM768_X25519_LABEL)?;
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&out[..32]);
+    Ok(seed)
 }
 
 /// The HMAC label that separates ML-KEM-1024 seeds from every other key's at
@@ -1019,5 +1052,45 @@ mod tests {
             first.get_private_keymultibase().unwrap(),
             other.get_private_keymultibase().unwrap()
         );
+    }
+
+    /// The TSP `MLKEM768-X25519` key (keys/_shared/0.5 §10): deterministic,
+    /// published under the provisional `0x300000` codec with 1,216 key bytes,
+    /// exported as its unprefixed seed under base64url, and independent of the
+    /// X25519 key at the same path (§10.4).
+    #[test]
+    fn mlkem768_x25519_is_its_own_key_and_round_trips_its_seed() {
+        use affinidi_tdk::secrets_resolver::secrets::Secret;
+        use vta_sdk::keys::KeyType;
+
+        let bip32 = get_bip32();
+        let path = "m/44'/0'/0'";
+        let a = bip32.derive_mlkem768_x25519(path).unwrap();
+        let b = bip32.derive_mlkem768_x25519(path).unwrap();
+        let public = a.get_public_keymultibase().unwrap();
+        assert_eq!(public, b.get_public_keymultibase().unwrap());
+
+        let (_base, bytes) = multibase::decode(&public).expect("valid multibase");
+        assert_eq!(&bytes[..4], &[0x80, 0x80, 0xc0, 0x01]);
+        assert_eq!(bytes.len() - 4, 1216);
+        assert_eq!(
+            KeyType::from_public_multibase(&public),
+            Some(KeyType::MlKem768X25519)
+        );
+
+        // The classical half is not the X25519 key at the same path.
+        let x = bip32.derive_x25519(path).unwrap();
+        let (_b, x_bytes) = multibase::decode(x.get_public_keymultibase().unwrap()).unwrap();
+        assert_ne!(&bytes[bytes.len() - 32..], &x_bytes[2..]);
+
+        // The exported form: `u` + base64url of the bare 32-byte seed.
+        let seed = mlkem768_x25519_seed(&bip32, path).unwrap();
+        let exported = crate::encode_private_multibase(&KeyType::MlKem768X25519, seed.as_slice());
+        assert!(exported.starts_with('u'));
+        let (base, raw) = multibase::decode(&exported).unwrap();
+        assert_eq!(base, multibase::Base::Base64Url);
+        assert_eq!(raw.len(), 32);
+        let again = Secret::from_mlkem768_x25519_seed(None, &raw).unwrap();
+        assert_eq!(again.get_public_keymultibase().unwrap(), public);
     }
 }

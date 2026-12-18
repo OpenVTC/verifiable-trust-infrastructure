@@ -74,11 +74,12 @@ impl std::fmt::Debug for ContextSecretEntry {
 }
 
 impl From<SecretEntry> for ContextSecretEntry {
-    fn from(e: SecretEntry) -> Self {
+    fn from(mut e: SecretEntry) -> Self {
+        // `SecretEntry` zeroizes on drop, so its fields are taken, not moved.
         Self {
-            key_id: e.key_id,
-            key_type: e.key_type,
-            private_key_multibase: e.private_key_multibase,
+            key_id: std::mem::take(&mut e.key_id),
+            key_type: e.key_type.clone(),
+            private_key_multibase: std::mem::take(&mut e.private_key_multibase),
         }
     }
 }

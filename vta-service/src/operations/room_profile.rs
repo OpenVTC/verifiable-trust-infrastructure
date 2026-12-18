@@ -24,8 +24,8 @@
 
 use std::future::Future;
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
 /// The members a `SealedRecordBody` may carry (`rooms/_shared/0.1/room.schema.json`).
@@ -266,8 +266,7 @@ pub async fn check_statement(
     let Some(issued_at) = st
         .get("issuedAt")
         .and_then(Value::as_str)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&Utc))
+        .and_then(crate::clock::parse)
     else {
         return Err(Rejected::new(Rejection::Malformed, named));
     };
@@ -297,13 +296,13 @@ pub async fn check_statement(
 
     // Item 4: `issuedAt` within the window the host's `updatedAt` allows, so the statement
     // cannot be back-dated into a grant its author no longer holds.
-    let Some(updated) = DateTime::parse_from_rfc3339(at.updated_at)
+    let Some(updated) = affinidi_time::parse_rfc3339(at.updated_at)
         .ok()
-        .map(|d| d.timestamp())
+        .map(crate::clock::unix_secs)
     else {
         return Err(Rejected::new(Rejection::Timing, named));
     };
-    if !vti_rooms::profile::issued_within_window(issued_at.timestamp(), updated) {
+    if !vti_rooms::profile::issued_within_window(crate::clock::unix_secs(issued_at), updated) {
         return Err(Rejected::new(Rejection::Timing, named));
     }
 
@@ -321,7 +320,7 @@ pub async fn check_statement(
     Ok(Accepted {
         profile: profile.clone(),
         author: author.to_string(),
-        issued_at: issued_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+        issued_at: crate::clock::rfc3339_secs(issued_at),
     })
 }
 
@@ -348,7 +347,7 @@ pub fn statement_body(
     version: u64,
     author: &str,
     profile: &Value,
-    issued_at: DateTime<Utc>,
+    issued_at: SystemTime,
     authority: Vec<String>,
 ) -> Value {
     serde_json::json!({
@@ -358,7 +357,7 @@ pub fn statement_body(
         "author": author,
         "roomProfile": {
             "profile": profile,
-            "issuedAt": issued_at.to_rfc3339_opts(SecondsFormat::Secs, true),
+            "issuedAt": crate::clock::rfc3339_secs(issued_at),
             "authority": authority,
             "padding": "",
         },
@@ -520,15 +519,15 @@ mod tests {
     }
 
     async fn grant(room: &Party, subject: &str, actions: &[&str]) -> String {
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut vac = DTGCredential::new_vac(
             room.did.clone(),
             IssuerScope::Public,
             subject.into(),
             room.did.clone(),
             actions.iter().map(|a| a.to_string()).collect(),
-            now - chrono::Duration::days(1),
-            now + chrono::Duration::days(1),
+            now - std::time::Duration::from_secs(86_400),
+            now + std::time::Duration::from_secs(86_400),
         )
         .unwrap()
         .with_id(format!("urn:example:{subject}"));
@@ -599,7 +598,7 @@ mod tests {
     }
 
     fn now_s() -> String {
-        Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+        vta_sdk::tt_time::now_rfc3339_secs()
     }
 
     #[tokio::test]
@@ -611,7 +610,7 @@ mod tests {
             7,
             &f.curator.did,
             &name("Board pack"),
-            Utc::now(),
+            crate::clock::now(),
             f.curator_chain.clone(),
         );
         let bytes = signed(&f.curator, body).await;
@@ -625,7 +624,7 @@ mod tests {
                 7,
                 &f.curator.did,
                 &name(&"x".repeat(1 + n * 5)),
-                Utc::now(),
+                crate::clock::now(),
                 f.curator_chain.clone(),
             );
             assert_eq!(
@@ -662,7 +661,7 @@ mod tests {
             7,
             &f.curator.did,
             &profile,
-            Utc::now(),
+            crate::clock::now(),
             f.curator_chain.clone(),
         );
         let bytes = signed(&f.curator, body).await;
@@ -683,7 +682,7 @@ mod tests {
                 7,
                 &f.curator.did,
                 &serde_json::json!({ "name": "Board", "recordMembers": bad }),
-                Utc::now(),
+                crate::clock::now(),
                 f.curator_chain.clone(),
             );
             let bytes = signed(&f.curator, body).await;
@@ -710,7 +709,7 @@ mod tests {
                 7,
                 &f.curator.did,
                 &name("Board"),
-                Utc::now(),
+                crate::clock::now(),
                 f.curator_chain.clone(),
             );
             body[member] = value;
@@ -738,7 +737,7 @@ mod tests {
             7,
             &f.writer.did,
             &name("Mallory's room"),
-            Utc::now(),
+            crate::clock::now(),
             f.writer_chain.clone(),
         );
         let bytes = signed(&f.writer, body).await;
@@ -757,7 +756,7 @@ mod tests {
             7,
             &f.writer.did,
             &name("Mallory's room"),
-            Utc::now(),
+            crate::clock::now(),
             f.curator_chain.clone(),
         );
         let bytes = signed(&f.writer, body).await;
@@ -778,7 +777,7 @@ mod tests {
             7,
             &f.curator.did,
             &name("Board"),
-            Utc::now(),
+            crate::clock::now(),
             f.curator_chain.clone(),
         );
         let forged = signed(&f.writer, body.clone()).await;
@@ -816,7 +815,7 @@ mod tests {
             7,
             &f.curator.did,
             &name("Board"),
-            Utc::now(),
+            crate::clock::now(),
             f.curator_chain.clone(),
         );
         let bytes = signed(&f.curator, body).await;
@@ -840,12 +839,12 @@ mod tests {
     #[tokio::test]
     async fn issued_at_is_bounded_by_the_hosts_updated_at() {
         let f = fx().await;
-        let now = Utc::now();
+        let now = crate::clock::now();
         for (issued, ok) in [
-            (now - chrono::Duration::minutes(59), true),
-            (now - chrono::Duration::minutes(61), false),
-            (now + chrono::Duration::minutes(4), true),
-            (now + chrono::Duration::minutes(6), false),
+            (now - std::time::Duration::from_secs(59 * 60), true),
+            (now - std::time::Duration::from_secs(61 * 60), false),
+            (now + std::time::Duration::from_secs(4 * 60), true),
+            (now + std::time::Duration::from_secs(6 * 60), false),
         ] {
             let body = statement_body(
                 &f.room.did,
@@ -857,7 +856,7 @@ mod tests {
                 f.curator_chain.clone(),
             );
             let bytes = signed(&f.curator, body).await;
-            let updated = now.to_rfc3339_opts(SecondsFormat::Secs, true);
+            let updated = crate::clock::rfc3339_secs(now);
             let got = check(&f, &bytes, &at(&f, None, &updated)).await;
             match ok {
                 true => {
@@ -900,7 +899,7 @@ mod tests {
             7,
             &f.curator.did,
             &name("Board"),
-            Utc::now(),
+            crate::clock::now(),
             f.curator_chain.clone(),
         );
         both["title"] = Value::String("and a record".into());
@@ -919,7 +918,7 @@ mod tests {
             7,
             &f.curator.did,
             &name("Board"),
-            Utc::now(),
+            crate::clock::now(),
             f.curator_chain.clone(),
         );
         unknown["surprise"] = Value::Bool(true);
@@ -938,7 +937,7 @@ mod tests {
             7,
             &f.curator.did,
             &serde_json::json!({ "name": "" }),
-            Utc::now(),
+            crate::clock::now(),
             f.curator_chain.clone(),
         );
         let bytes = signed(&f.curator, bad_profile).await;

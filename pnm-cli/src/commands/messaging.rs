@@ -55,7 +55,13 @@ pub(crate) async fn run(
                 keyring_key: keyring_key.to_string(),
             };
             let choices = source.list().await?;
-            let choice = choose(&choices, context.as_deref(), did.as_deref(), as_session)?;
+            let choice = choose(
+                &choices,
+                context.as_deref(),
+                did.as_deref(),
+                as_session,
+                &mut Star::none(),
+            )?;
             let console = connect(&source, &choice, mediator.as_deref(), mediator_hint).await?;
             if !console.capabilities().mediator_wide {
                 return Err(format!(
@@ -100,8 +106,22 @@ pub(crate) async fn run(
                 client,
                 keyring_key: keyring_key.to_string(),
             };
-            let choices = source.list().await?;
-            let choice = choose(&choices, context.as_deref(), did.as_deref(), as_session)?;
+            // The star is read beside the identity list, so it costs no
+            // extra round trip; failing to read it only means no default.
+            let (choices, mut star) = tokio::join!(source.list(), Star::read(client, keyring_key));
+            let choices = choices?;
+            let chosen = choose(
+                &choices,
+                context.as_deref(),
+                did.as_deref(),
+                as_session,
+                &mut star,
+            );
+            // Saved whatever the choice: a star set before Esc still counts.
+            if let Err(e) = star.save(client).await {
+                eprintln!("warning: could not save the starred identity: {e}");
+            }
+            let choice = chosen?;
             let console = connect(&source, &choice, mediator.as_deref(), mediator_hint).await?;
 
             // The console's address book, with every DID this VTA can name
@@ -181,6 +201,7 @@ fn choose(
     context: Option<&str>,
     did: Option<&str>,
     as_session: bool,
+    star: &mut Star,
 ) -> Result<IdentityChoice, Box<dyn std::error::Error>> {
     let choices = choices.to_vec();
     if as_session {
@@ -196,8 +217,8 @@ fn choose(
         1 => Ok(candidates[0].clone()),
         // Asked about only when nothing narrowed the choice: the whole list,
         // pnm's own session included.
-        _ if context.is_none() && did.is_none() => ask(&choices),
-        _ => ask(&candidates.into_iter().cloned().collect::<Vec<_>>()),
+        _ if context.is_none() && did.is_none() => ask(&choices, star),
+        _ => ask(&candidates.into_iter().cloned().collect::<Vec<_>>(), star),
     }
 }
 
@@ -236,20 +257,143 @@ fn first(
     })
 }
 
-fn ask(choices: &[IdentityChoice]) -> Result<IdentityChoice, Box<dyn std::error::Error>> {
-    let labels: Vec<String> = choices
-        .iter()
-        .map(|c| match &c.detail {
-            Some(d) => format!("{}  ({d})", c.label),
-            None => c.label.clone(),
-        })
-        .collect();
-    let i = dialoguer::Select::new()
-        .with_prompt("Open the mediator console as")
-        .items(&labels)
-        .default(0)
-        .interact()?;
-    Ok(choices[i].clone())
+/// The line a choice shows as, and is searched by: its label, its detail, and
+/// its DID where the detail does not already carry it.
+fn choice_line(c: &IdentityChoice) -> String {
+    let mut line = c.label.clone();
+    if let Some(d) = &c.detail {
+        line.push_str(&format!("  ({d})"));
+    }
+    if let Some(did) = &c.did
+        && !c
+            .detail
+            .as_deref()
+            .is_some_and(|d| d.contains(did.as_str()))
+    {
+        line.push_str(&format!("  {did}"));
+    }
+    line
+}
+
+fn ask(
+    choices: &[IdentityChoice],
+    star: &mut Star,
+) -> Result<IdentityChoice, Box<dyn std::error::Error>> {
+    let lines: Vec<String> = choices.iter().map(choice_line).collect();
+    let starred = star.position_in(choices);
+    let picked = crate::picker::pick("Open the mediator console as", &lines, 0, starred);
+    star.set(picked.starred.and_then(|i| choices[i].did.clone()));
+    Ok(choices[picked.choice?].clone())
+}
+
+/// The app-state namespace pnm keeps its console settings in.
+const STAR_NAMESPACE: &str = "pnm-console";
+
+/// The identity a user starred in the picker: the default the next time the
+/// console opens. Kept on the VTA in app-state, under
+/// `pnm-console` / `star/<the pnm session's DID>`, so two operators sharing a
+/// context each keep their own. Never stops the console opening: a read that
+/// fails is no star, and a write that fails is a warning.
+struct Star {
+    /// Where it is kept: `None` when there is nowhere to keep it.
+    at: Option<(String, String)>,
+    /// The starred DID as read.
+    read: Option<String>,
+    /// The record version read (`Some(0)`: none yet), for the write's
+    /// precondition. `None` when the read failed, so nothing is written.
+    version: Option<u64>,
+    /// The starred DID now.
+    now: Option<String>,
+}
+
+impl Star {
+    /// No star, and nowhere to keep one.
+    fn none() -> Self {
+        Star {
+            at: None,
+            read: None,
+            version: None,
+            now: None,
+        }
+    }
+
+    /// Read the session's star. It is kept in the context with the
+    /// lexicographically first id among those this session may act in: one
+    /// the session can always reach, chosen the same way every time.
+    async fn read(client: &VtaClient, keyring_key: &str) -> Self {
+        let Some(session) = crate::auth::loaded_session(keyring_key) else {
+            return Star::none();
+        };
+        let Ok(contexts) = client.list_contexts().await else {
+            return Star::none();
+        };
+        let Some(context) = star_context(contexts.contexts.iter().map(|c| c.id.as_str())) else {
+            return Star::none();
+        };
+        let key = format!("star/{}", session.client_did);
+        let (read, version) = match client
+            .app_state_get(&context, STAR_NAMESPACE, &key, false)
+            .await
+        {
+            Ok(reply) => {
+                let record = &reply["record"];
+                (
+                    record["value"]["did"].as_str().map(str::to_string),
+                    record["version"].as_u64(),
+                )
+            }
+            Err(vta_sdk::error::VtaError::Rejected { code, .. }) if code.ends_with(":notFound") => {
+                (None, Some(0))
+            }
+            Err(_) => (None, None),
+        };
+        Star {
+            at: Some((context, key)),
+            now: read.clone(),
+            read,
+            version,
+        }
+    }
+
+    /// Where the starred DID is among `choices`; `None` when it is not there
+    /// (removed, or out of reach), which is ignored.
+    fn position_in(&self, choices: &[IdentityChoice]) -> Option<usize> {
+        let did = self.now.as_deref()?;
+        choices.iter().position(|c| c.did.as_deref() == Some(did))
+    }
+
+    fn set(&mut self, did: Option<String>) {
+        self.now = did;
+    }
+
+    /// Write the star back if it changed. A version conflict means another
+    /// pnm changed it meanwhile: theirs is newer, so it stands, unretried.
+    async fn save(&self, client: &VtaClient) -> Result<(), String> {
+        if self.now == self.read {
+            return Ok(());
+        }
+        let (Some((context, key)), Some(version)) = (&self.at, self.version) else {
+            return Err("the star could not be read, so it was not overwritten".into());
+        };
+        let value = serde_json::json!({ "did": self.now });
+        match client
+            .app_state_put(context, STAR_NAMESPACE, key, value, Some(version))
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(vta_sdk::error::VtaError::Rejected { code, .. })
+                if code.ends_with(":versionConflict") =>
+            {
+                Err("another pnm changed it meanwhile; theirs was kept".into())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// The context the star is kept in: the first context id in byte order.
+fn star_context<'a>(ids: impl Iterator<Item = &'a str>) -> Option<String> {
+    ids.min().map(str::to_string)
 }
 
 /// Name every DID this VTA can tell us about, for the console's address book.
@@ -483,18 +627,20 @@ impl VtaIdentitySource<'_> {
             .map_err(|e| ConsoleError::Identity(format!("listing keys of {context_id}: {e}")))
     }
 
-    /// pnm's own `did:key`, from the keyring — nothing leaves the VTA.
+    /// pnm's own identity, from the keyring — a `did:key`, or the
+    /// post-quantum did:peer `pnm auth upgrade-pq` moved it to. Nothing leaves
+    /// the VTA.
     fn session_identity(&self) -> affinidi_messaging_mediator_admin::Result<Identity> {
         let session = crate::auth::loaded_session(&self.keyring_key)
             .ok_or_else(|| ConsoleError::Identity("no pnm session — run `pnm setup`".into()))?;
-        let seed = crate::auth::session_seed(&session)
-            .map_err(|e| ConsoleError::Identity(e.to_string()))?;
-        let keys = vta_sdk::did_key::secrets_from_did_key(&session.client_did, &seed)
+        let secrets = crate::auth::store()
+            .messaging_secrets(&self.keyring_key)
+            .ok_or_else(|| ConsoleError::Identity("no pnm session — run `pnm setup`".into()))?
             .map_err(|e| ConsoleError::Identity(e.to_string()))?;
         Ok(Identity {
             alias: "this pnm session".into(),
             did: session.client_did,
-            secrets: vec![keys.signing, keys.key_agreement],
+            secrets,
             mediator_did: None,
         })
     }
@@ -544,6 +690,44 @@ mod tests {
             did: Some(did.into()),
             ..choice(id)
         }
+    }
+
+    #[test]
+    fn a_choice_line_carries_the_did_once() {
+        // Searchable by DID even when the detail names only the context.
+        let c = IdentityChoice {
+            detail: Some("context admin".into()),
+            ..choice("admin")
+        };
+        assert_eq!(choice_line(&c), "admin  (context admin)  did:example:admin");
+        let c = IdentityChoice {
+            detail: Some("did:example:admin — context admin".into()),
+            ..choice("admin")
+        };
+        assert_eq!(
+            choice_line(&c),
+            "admin  (did:example:admin — context admin)"
+        );
+    }
+
+    #[test]
+    fn the_star_lives_in_the_first_context_by_id() {
+        assert_eq!(
+            star_context(["zeta", "alpha", "mid"].into_iter()).as_deref(),
+            Some("alpha")
+        );
+        assert_eq!(star_context(std::iter::empty()), None);
+    }
+
+    #[test]
+    fn a_star_that_is_gone_is_ignored() {
+        let choices = vec![choice("a"), choice("b")];
+        let mut star = Star::none();
+        assert_eq!(star.position_in(&choices), None);
+        star.set(Some("did:example:b".into()));
+        assert_eq!(star.position_in(&choices), Some(1));
+        star.set(Some("did:example:gone".into()));
+        assert_eq!(star.position_in(&choices), None);
     }
 
     #[test]

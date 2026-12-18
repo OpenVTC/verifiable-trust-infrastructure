@@ -127,6 +127,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tracing::warn;
 use vtc_audit::AuditEvent;
 use vti_common::error::AppError;
@@ -227,6 +228,11 @@ pub enum Act {
     /// VTI-EVT-081), for a holder of `vtc.events.manage` (unqualified) to uphold — which
     /// cancels the event as `vtc/events/cancel` would — or dismiss. The subject is the event.
     EventReportReview,
+    /// A **queue** item: a community room was removed and its DID is still held by the
+    /// community's VTA, which refused to delete it or could not be asked for a day (#3179).
+    /// Decided by a holder of `vtc.rooms.manage`: approving asks the VTA again
+    /// (`vta/webvh/dids/delete/1.0`), declining dismisses it. The subject is the room's DID.
+    RoomDidRetirementReview,
     /// A **direct admission** the community's `admission` policy referred for
     /// approval: adding a member without a join request
     /// (`vtc/members/admit/0.1`), or making an existing ACL entry a
@@ -328,6 +334,7 @@ impl Act {
             Self::JoinReview => "vtc/join-requests/decide",
             Self::VettingReview => "vtc/vetting/revocations",
             Self::EventReportReview => "VTI-EVT-081",
+            Self::RoomDidRetirementReview => "vta/webvh/dids/delete",
             // The community's own rule, not a fixed requirement: the
             // `admission` policy referred it.
             Self::DirectAdmission => "the admission policy",
@@ -352,6 +359,7 @@ impl Act {
             Self::JoinReview => "join-deciders",
             Self::VettingReview => "vetting-managers-except-subject",
             Self::EventReportReview => "event-managers",
+            Self::RoomDidRetirementReview => "room-managers",
             Self::DirectAdmission => "member-managers-except-subject",
             // The member a change names, or every member of a group a
             // group-wide change reaches.
@@ -390,6 +398,7 @@ impl Act {
                 | Self::JoinReview
                 | Self::VettingReview
                 | Self::EventReportReview
+                | Self::RoomDidRetirementReview
         )
     }
 
@@ -422,6 +431,7 @@ impl Act {
             Self::JoinReview => vec![CapRef::all(Capability::JoinDecide)],
             Self::VettingReview => vec![CapRef::all(Capability::VettingManage)],
             Self::EventReportReview => vec![CapRef::all(Capability::EventsManage)],
+            Self::RoomDidRetirementReview => vec![CapRef::all(Capability::RoomsManage)],
             Self::DirectAdmission => vec![CapRef::all(Capability::MembersManage)],
             Self::ChangeStorage => vec![CapRef::all(Capability::RoomsAdmin)],
             Self::ChangeTrustedWitnesses => vec![CapRef::all(Capability::ConfigAdmin)],
@@ -471,6 +481,7 @@ impl Act {
             Self::JoinReview => s::KIND_JOIN_REVIEW,
             Self::VettingReview => s::KIND_VETTING_REVIEW,
             Self::EventReportReview => s::KIND_EVENT_REPORT_REVIEW,
+            Self::RoomDidRetirementReview => s::KIND_ROOM_DID_RETIREMENT_REVIEW,
             Self::DirectAdmission
                 if type_uri == crate::trust_tasks::admission_tasks::MAKE_MEMBERSHIP_TYPE =>
             {
@@ -1464,7 +1475,7 @@ pub async fn after_reduction(
             after,
             agreement,
             decided_by,
-            chrono::Utc::now(),
+            SystemTime::now(),
             reason,
         )
         .await;
@@ -1700,9 +1711,11 @@ pub(crate) fn requester_still_authorized(
         Act::GrantsReview => true,
         // Queue items are raised by the community about a record; their
         // requester is the party the record is about, and is never asked this.
-        Act::BreakGlassReview | Act::JoinReview | Act::VettingReview | Act::EventReportReview => {
-            true
-        }
+        Act::BreakGlassReview
+        | Act::JoinReview
+        | Act::VettingReview
+        | Act::EventReportReview
+        | Act::RoomDidRetirementReview => true,
         // Admitting is `vtc.members.manage`'s; a role beyond `member` is
         // re-bounded by the handler when the action executes.
         Act::DirectAdmission => entry.admin.can(Capability::MembersManage, None),
@@ -1773,9 +1786,11 @@ pub(crate) async fn pin_for(
         Act::GrantsReview => json!(subject),
         // A queue item is settled against its record, never a pin
         // (`crate::admin_actions::queues::resolution`).
-        Act::BreakGlassReview | Act::JoinReview | Act::VettingReview | Act::EventReportReview => {
-            json!(subject)
-        }
+        Act::BreakGlassReview
+        | Act::JoinReview
+        | Act::VettingReview
+        | Act::EventReportReview
+        | Act::RoomDidRetirementReview => json!(subject),
         // What the approvers were shown is a DID with this ACL entry (none, for
         // an add) and no live membership. Either moving — the entry granted,
         // changed or revoked, a member record written — means the admission

@@ -7,7 +7,6 @@
 
 use std::sync::Arc;
 
-use chrono::{Duration as Span, Utc};
 use dtg_credentials::DTGCredential;
 use serde_json::{Value, json};
 use trust_tasks_rs::{TrustTask, TypeUri};
@@ -142,7 +141,7 @@ async fn start_host_refusing(contend: bool, refused: &'static [&'static str]) ->
                             room,
                             noise,
                             None,
-                            Utc::now().timestamp() as u64,
+                            affinidi_time::unix_seconds(crate::clock::now()) as u64,
                         )
                         .await
                         .expect("the competing write lands");
@@ -231,15 +230,15 @@ async fn vta_in(
         None => key_path.to_string(),
     };
     let persona = crate::test_support::seed_holder_key(&state, &path, context).await;
-    let now = Utc::now();
+    let now = crate::clock::now();
     let mut vac = DTGCredential::new_vac(
         room.did.clone(),
         dtg_credentials::IssuerScope::Public,
         persona.clone(),
         room.did.clone(),
         actions.iter().map(|a| a.to_string()).collect(),
-        now - Span::minutes(1),
-        now + Span::days(30),
+        now - std::time::Duration::from_mins(1),
+        now + crate::clock::days(30),
     )
     .unwrap()
     .with_id(format!("urn:example:vac:{persona}"));
@@ -248,8 +247,8 @@ async fn vta_in(
         room.did.clone(),
         dtg_credentials::IssuerScope::Public,
         persona.clone(),
-        now - Span::minutes(1),
-        Some(now + Span::days(30)),
+        now - std::time::Duration::from_mins(1),
+        Some(now + crate::clock::days(30)),
         false,
     );
     vmc.sign(&room.secret, None).await.unwrap();
@@ -1041,7 +1040,7 @@ async fn put_sealed(s: &Sealed, key: &str, epoch: u32, ciphertext: String, nonce
             body_stored_at: None,
         },
         Some(0),
-        Utc::now().timestamp() as u64,
+        affinidi_time::unix_seconds(crate::clock::now()) as u64,
     )
     .await
     .expect("the host stores the record");
@@ -1156,7 +1155,7 @@ async fn a_commit_the_host_never_got_is_cannot_open_not_delivered() {
         s.host.state.rooms(),
         &s.room.did,
         3,
-        Utc::now().timestamp() as u64,
+        affinidi_time::unix_seconds(crate::clock::now()) as u64,
     )
     .await
     .unwrap();
@@ -1350,7 +1349,7 @@ async fn put_open_v0_5(v: &Vta, room: &str, host: &Host, key: &str, cleartext: V
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": vti_rooms::wire::ROOMS_RECORDS_PUT_V5_TYPE,
         "recipient": host.did,
-        "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": { "roomId": room, "key": key, "cleartext": cleartext },
     });
     let acted = body(
@@ -1633,7 +1632,7 @@ async fn a_record_that_will_not_open_fails_only_its_own_key() {
         s.host.state.rooms(),
         &s.room.did,
         3,
-        Utc::now().timestamp() as u64,
+        affinidi_time::unix_seconds(crate::clock::now()) as u64,
     )
     .await
     .unwrap();
@@ -2250,7 +2249,7 @@ async fn messages_replies_and_reactions_round_trip_through_a_batch_read() {
     let listed: Vec<String> =
         serde_json::from_value(read["payload"]["profile"]["recordMembers"].clone())
             .unwrap_or_else(|e| panic!("{e}: {read}"));
-    let written_at = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let written_at = vta_sdk::tt_time::now_rfc3339_secs();
     let message = json!({ "body": "Shall we meet on Thursday?", "kind": "message",
                           "writtenAt": written_at });
     let reply = json!({ "body": "Thursday works.", "kind": "message",
@@ -2477,7 +2476,7 @@ async fn issue_authority_0_3_states_the_purposes_asked_within_the_callers() {
             "roomId": s.room.did, "signingKeyId": room_key,
             "subject": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
             "actions": ["read"],
-            "validUntil": (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+            "validUntil": crate::clock::rfc3339_offset(crate::clock::now() + std::time::Duration::from_hours(1)),
         });
         if let Some(p) = purposes {
             payload["purposes"] = p;

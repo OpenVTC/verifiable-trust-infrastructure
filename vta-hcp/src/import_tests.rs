@@ -3,7 +3,6 @@
 
 #![allow(deprecated)] // the superseded versions are still served and still tested.
 
-use chrono::Utc;
 use serde_json::{Value, json};
 
 use crate::VtaHcp;
@@ -26,7 +25,7 @@ const RULE_ID: &str = "urn:uuid:712a4602-9af5-401f-b0bf-8f631dd82a5b";
 /// exported whole.
 async fn exported_from_a_seeded_provider() -> (Value, String, String) {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let kept = person_creates(&h, "Prefers a window seat", &["preferences"], now).await;
     let gone = person_creates(&h, "Allergic to peanuts", &["health_context"], now).await;
     let origin = admin_origin();
@@ -79,7 +78,7 @@ async fn run(h: &Harness, received: Value) -> Result<crate::import::ImportOutcom
     let origin = admin_origin();
     VtaHcp
         .import(
-            &h.ctx(&origin, Utc::now()),
+            &h.ctx(&origin, crate::clock::now()),
             &by(&origin),
             &payload(&received),
             &received,
@@ -147,7 +146,7 @@ async fn hcp_5_4_3_an_export_round_trips_through_an_import() {
     let origin = admin_origin();
     let ex: export::Payload = serde_json::from_value(json!({})).unwrap();
     let again = VtaHcp
-        .export(&h.ctx(&origin, Utc::now()), &by(&origin), &ex)
+        .export(&h.ctx(&origin, crate::clock::now()), &by(&origin), &ex)
         .await
         .unwrap();
     let again = serde_json::to_value(&again).unwrap()["export"].clone();
@@ -189,9 +188,13 @@ async fn hcp_5_4_3_an_export_round_trips_through_an_import() {
     assert_eq!(imported[0].event.imported.len(), 2);
     // HCP 8.2: `data.outcomes`, each entry's `id` and outcome.
     let origin = admin_origin();
-    let ev = crate::audit::event_json(&h.ctx(&origin, Utc::now()), &by(&origin), imported[0])
-        .await
-        .unwrap();
+    let ev = crate::audit::event_json(
+        &h.ctx(&origin, crate::clock::now()),
+        &by(&origin),
+        imported[0],
+    )
+    .await
+    .unwrap();
     let logged = ev["data"]["outcomes"].as_array().unwrap();
     assert_eq!(logged.len(), 2);
     assert!(
@@ -398,7 +401,7 @@ async fn hcp_5_4_3_a_deleted_entry_is_skipped_before_it_is_checked() {
 #[tokio::test]
 async fn hcp_5_4_2_an_import_never_reinstates_an_erased_entry() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let id = person_creates(&h, "Lives near the station", &["preferences"], now).await;
     let origin = admin_origin();
     let ctx = h.ctx(&origin, now);

@@ -42,9 +42,10 @@
 //!
 //! There is no "renew now" task: no specification defines one.
 
+use crate::clock;
 use std::time::Duration;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use vtc_audit::{AuditEvent, GroupChangedData, GroupMembershipChangedData};
 use vti_common::error::AppError;
@@ -69,7 +70,8 @@ const RETRY_CAP: Duration = Duration::from_secs(6 * 60 * 60);
 pub struct Retry {
     pub attempts: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub next_attempt_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub next_attempt_at: Option<SystemTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -111,7 +113,7 @@ pub async fn forget_credential(
 /// The wait after `attempts` consecutive failures: half the capped exponential
 /// ceiling, plus up to the other half at random, so renewals that failed
 /// together do not retry together.
-fn backoff(attempts: u32) -> chrono::Duration {
+fn backoff(attempts: u32) -> Duration {
     use rand::RngExt as _;
     let factor = 1u32
         .checked_shl(attempts.saturating_sub(1))
@@ -119,7 +121,7 @@ fn backoff(attempts: u32) -> chrono::Duration {
     let ceiling = RETRY_BASE.saturating_mul(factor).min(RETRY_CAP).as_secs();
     let half = ceiling / 2;
     let secs = half + rand::rng().random_range(0..=ceiling - half);
-    chrono::Duration::seconds(secs as i64)
+    clock::seconds(secs as i64)
 }
 
 fn failure_text(f: &Failure) -> String {
@@ -152,7 +154,7 @@ pub fn spawn(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) 
                 _ = tokio::time::sleep(wait) => {}
             }
             wait = TICK;
-            if let Err(e) = sweep(&state, Utc::now()).await {
+            if let Err(e) = sweep(&state, SystemTime::now()).await {
                 tracing::warn!(error = %e, "group credential renewal pass failed");
             }
         }
@@ -161,7 +163,7 @@ pub fn spawn(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) 
 
 /// One pass at `now`: renew every authority and member credential that is due
 /// and not waiting out a failure.
-pub async fn sweep(state: &AppState, now: DateTime<Utc>) -> Result<SweepReport, AppError> {
+pub async fn sweep(state: &AppState, now: SystemTime) -> Result<SweepReport, AppError> {
     let mut report = SweepReport::default();
     let Some(config) = state.config.read().await.groups.clone() else {
         return Ok(report);
@@ -193,13 +195,13 @@ async fn renew_authority(
     setup: &identity::Setup,
     config: &crate::config::GroupsConfig,
     group: Group,
-    now: DateTime<Utc>,
+    now: SystemTime,
     report: &mut SweepReport,
 ) -> Result<Option<Group>, AppError> {
     let Some(authority) = group.authority.clone() else {
         return Ok(Some(group));
     };
-    if authority.valid_until - now > config.authority_renew_within() {
+    if clock::since(authority.valid_until, now) > config.authority_renew_within() {
         return Ok(Some(group));
     }
     let ks = state.directory.ks();
@@ -284,7 +286,7 @@ async fn renew_credential(
     config: &crate::config::GroupsConfig,
     group: &Group,
     m: Membership,
-    now: DateTime<Utc>,
+    now: SystemTime,
     report: &mut SweepReport,
 ) -> Result<(), AppError> {
     if m.state != "active" {
@@ -294,7 +296,7 @@ async fn renew_credential(
     else {
         return Ok(());
     };
-    if until - now > config.credential_renew_within() {
+    if clock::since(until, now) > config.credential_renew_within() {
         return Ok(());
     }
     let ks = state.directory.ks();
@@ -398,10 +400,10 @@ mod tests {
     fn backoff_is_capped_and_grows() {
         for a in 1..40 {
             let d = backoff(a);
-            assert!(d <= chrono::Duration::from_std(RETRY_CAP).unwrap());
-            assert!(d >= chrono::Duration::seconds(30));
+            assert!(d <= RETRY_CAP);
+            assert!(d >= clock::seconds(30));
         }
-        assert!(backoff(30) >= chrono::Duration::from_std(RETRY_CAP / 2).unwrap());
+        assert!(backoff(30) >= (RETRY_CAP / 2));
     }
 
     #[test]
@@ -413,19 +415,19 @@ mod tests {
             credential_valid_days: None,
             authority_renew_within_days: None,
         };
-        assert_eq!(c.authority_renew_within(), chrono::Duration::days(30));
-        assert_eq!(c.credential_renew_within(), chrono::Duration::days(10));
+        assert_eq!(c.authority_renew_within(), clock::days(30));
+        assert_eq!(c.credential_renew_within(), clock::days(10));
         let long = crate::config::GroupsConfig {
             credential_valid_days: Some(90),
             authority_valid_days: Some(120),
             ..c.clone()
         };
         // A member credential's life, bounded by half the authority's.
-        assert_eq!(long.authority_renew_within(), chrono::Duration::days(60));
+        assert_eq!(long.authority_renew_within(), clock::days(60));
         let asked = crate::config::GroupsConfig {
             authority_renew_within_days: Some(400),
             ..c
         };
-        assert_eq!(asked.authority_renew_within(), chrono::Duration::days(182));
+        assert_eq!(asked.authority_renew_within(), clock::days(182));
     }
 }

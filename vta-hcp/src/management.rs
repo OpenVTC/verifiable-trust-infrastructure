@@ -35,7 +35,7 @@
 //! operation issues a Management Client token", question 56), so [`issue`]
 //! is not reachable over the wire yet; see hcp.md §12.
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 
 use crate::ctx::{HcpCtx, ManagementAuthority};
 use crate::error::{HcpError, InvalidTokenCause, NotPermittedCause};
@@ -49,7 +49,7 @@ pub struct IssuedManagementToken {
     /// The token. Its plaintext leaves only through [`AccessToken::expose`].
     pub token: AccessToken,
     /// When it stops being honoured.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
 }
 
 /// Mint a Management Client token for `by`, storing only its hash.
@@ -58,9 +58,7 @@ pub async fn issue(
     by: &ManagementAuthority,
 ) -> Result<IssuedManagementToken, HcpError> {
     let now = ctx.now();
-    let lifetime = chrono::Duration::from_std(crate::policy::MANAGEMENT_TOKEN_LIFETIME)
-        .map_err(|e| HcpError::Internal(format!("management token lifetime: {e}")))?;
-    let expires_at = now + lifetime;
+    let expires_at = crate::clock::add(now, crate::policy::MANAGEMENT_TOKEN_LIFETIME);
     let token = AccessToken::mint();
     ctx.stores()
         .insert_management_token(
@@ -74,7 +72,7 @@ pub async fn issue(
         .await?;
     tracing::info!(
         management_client = %by.admin(),
-        %expires_at,
+        expires_at = %crate::clock::rfc3339(expires_at),
         "hcp management token issued"
     );
     Ok(IssuedManagementToken { token, expires_at })
@@ -125,7 +123,7 @@ pub async fn authority(
 
 /// Forget every Management Client token past its `expiresAt`. Returns how
 /// many rows this pass removed. Run beside [`crate::check::sweep_ended_tokens`].
-pub async fn sweep_ended(stores: &crate::HcpStores, now: DateTime<Utc>) -> Result<usize, HcpError> {
+pub async fn sweep_ended(stores: &crate::HcpStores, now: SystemTime) -> Result<usize, HcpError> {
     let mut removed = 0;
     for (key, row) in stores.management_token_rows().await? {
         if now >= row.expires_at {

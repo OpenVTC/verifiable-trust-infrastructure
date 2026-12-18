@@ -7,7 +7,7 @@ use vta_key_roles::plan::{ApplyRequest, PlanDraft, PlanSubject, request_digest};
 use vta_key_roles::role_keys::{KeySlot, PendingMaterial, RoleKeyRefusal, RoleKeyRequest};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::protocols::audit_management::list::AuditLogEntry;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 use vti_common::acl::Role;
 
 use super::*;
@@ -1020,9 +1020,7 @@ async fn stored(h: &H) -> KeyRotationRecord {
 }
 
 fn rfc3339(secs: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
-        .unwrap()
-        .to_rfc3339()
+    crate::clock::rfc3339_offset(crate::clock::from_unix_secs(secs).unwrap())
 }
 
 /// #3323 review L1: a change whose entry's `versionTime` cannot be read

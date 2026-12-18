@@ -94,7 +94,7 @@ pub(super) async fn handle_label(
     };
 
     let outcome =
-        match room_groups::set_label(&state.room_groups_ks, &member, &change, chrono::Utc::now())
+        match room_groups::set_label(&state.room_groups_ks, &member, &change, crate::clock::now())
             .await
         {
             Ok(o) => o,

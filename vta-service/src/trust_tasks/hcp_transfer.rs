@@ -30,9 +30,9 @@
 //!   is neither retrieved from nor reinstated by one.
 
 use base64::Engine;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::{RejectReason, TrustTask};
 use uuid::Uuid;
 
@@ -113,8 +113,12 @@ struct TransferMeta {
     owner: String,
     /// When the management token that opened it expires; `None` for a transfer
     /// opened by the Management Client's proof alone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    token_until: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    token_until: Option<SystemTime>,
     /// `hcp/import/initiate`'s `dryRun`, fixed for finalize.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     dry_run: Option<bool>,
@@ -175,9 +179,10 @@ fn chunked_reject(doc: &TrustTask<Value>, err: ChunkedError) -> TrustTaskOutcome
             return reject_with(
                 doc,
                 RejectReason::Unavailable {
-                    retry_after: Some(vta_sdk::tt_time::stamp(
-                        Utc::now() + chrono::Duration::seconds(retry_after_secs as i64),
-                    )),
+                    retry_after: Some(vta_sdk::tt_time::stamp(crate::clock::add(
+                        crate::clock::now(),
+                        std::time::Duration::from_secs(retry_after_secs),
+                    ))),
                 },
             );
         }
@@ -266,7 +271,7 @@ fn chunk_size(max: Option<u64>) -> u64 {
 
 /// When the management token `presented` expires, for a transfer opened by
 /// one; `None` for a transfer opened by the Management Client's proof alone.
-async fn token_until(state: &AppState, presented: Option<&str>) -> Option<DateTime<Utc>> {
+async fn token_until(state: &AppState, presented: Option<&str>) -> Option<SystemTime> {
     let presented = presented?;
     let token = AccessToken::presented(presented);
     state
@@ -333,7 +338,9 @@ async fn bound_transfer(
     }
     // The authority that opened it, held for its life (`hcp/export/initiate`,
     // *Binding*).
-    let token_ended = meta.token_until.is_some_and(|until| Utc::now() >= until);
+    let token_ended = meta
+        .token_until
+        .is_some_and(|until| crate::clock::now() >= until);
     let authority = management_authority(state, auth, origin).await;
     match authority {
         Ok(_) if !token_ended => Ok((id, meta)),
@@ -726,7 +733,7 @@ pub(in crate::trust_tasks) async fn handle_import_finalize(
         Ok(_) => return chunked_reject(&doc, ChunkedError::TerminalState("ended".into())),
         Err(e) => return chunked_reject(&doc, ChunkedError::App(e)),
     };
-    if chrono::DateTime::<chrono::Utc>::from(record.expires_at) <= Utc::now() {
+    if record.expires_at <= crate::clock::now() {
         return chunked_reject(&doc, ChunkedError::TerminalState("expired".into()));
     }
     if let Err(e) =
@@ -1002,6 +1009,29 @@ mod row_id_tests {
             entry_ids: Vec::new(),
             finalized: false,
         }
+    }
+
+    /// A row chrono wrote reads back and writes out byte for byte: the token's
+    /// expiry is RFC 3339 with `Z` and chrono's fraction digits, never
+    /// `SystemTime`'s own struct, and an absent one stays absent.
+    #[test]
+    fn a_row_chrono_wrote_round_trips_byte_identically() {
+        for stored in [
+            r#"{"kind":"export","owner":"did:example:keyring","token_until":"2026-12-13T05:00:00.250Z","finalized":false}"#,
+            r#"{"kind":"import","owner":"did:example:keyring","token_until":"2026-12-13T05:00:00Z","dry_run":true,"finalized":true}"#,
+            r#"{"kind":"result","owner":"did:example:keyring","finalized":false}"#,
+        ] {
+            let meta: TransferMeta = serde_json::from_str(stored).expect("a row chrono wrote");
+            assert_eq!(serde_json::to_string(&meta).unwrap(), stored);
+        }
+        let meta: TransferMeta = serde_json::from_str(
+            r#"{"kind":"export","owner":"o","token_until":"2026-12-13T05:00:00.250Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            meta.token_until,
+            affinidi_time::parse_rfc3339("2026-12-13T05:00:00.250Z").ok()
+        );
     }
 
     #[test]

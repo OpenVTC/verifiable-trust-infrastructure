@@ -4,8 +4,8 @@
 //! ("When a grant can be renewed"). Every refusal test asserts the wire code
 //! and the typed error.
 
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 
 use crate::ctx::{ManagementAuthority, RequestOrigin, Transport, Vid};
 use crate::error::{HcpError, NotPermittedCause};
@@ -46,7 +46,7 @@ fn key(thread: &str) -> HoldKey {
     }
 }
 
-fn evidence(at: DateTime<Utc>) -> ConsentEvidence {
+fn evidence(at: SystemTime) -> ConsentEvidence {
     ConsentEvidence {
         modality: TASK_CONSENT_MODALITY.to_owned(),
         acr: None,
@@ -59,7 +59,7 @@ async fn submit_as(
     origin: &RequestOrigin,
     payload: &grants_request::Payload,
     consent: ConsentStatus,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<GrantRequestOutcome, HcpError> {
     VtaHcp
         .request_grant(
@@ -77,7 +77,7 @@ async fn submit(
     h: &Harness,
     thread: &str,
     consent: ConsentStatus,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<GrantRequestOutcome, HcpError> {
     submit_as(
         h,
@@ -103,7 +103,7 @@ fn issued(out: GrantRequestOutcome) -> IssuedGrant {
     }
 }
 
-async fn approve(h: &Harness, thread: &str, at: DateTime<Utc>) {
+async fn approve(h: &Harness, thread: &str, at: SystemTime) {
     VtaHcp
         .record_decision(
             &h.ctx(&agent_origin(thread), at),
@@ -119,14 +119,14 @@ async fn approve(h: &Harness, thread: &str, at: DateTime<Utc>) {
 
 /// Hold a persistent-asking request on `thread` at `now` and approve it 20 s
 /// later; returns its `electBy`.
-async fn approved(h: &Harness, thread: &str, now: DateTime<Utc>) -> DateTime<Utc> {
+async fn approved(h: &Harness, thread: &str, now: SystemTime) -> SystemTime {
     let ask = held(
         submit(h, thread, ConsentStatus::NotRaised, now)
             .await
             .unwrap(),
     )
     .expect("asked");
-    approve(h, thread, now + Duration::seconds(20)).await;
+    approve(h, thread, now + Duration::from_secs(20)).await;
     ask.elect_by.expect("electBy for a persistent request")
 }
 
@@ -135,7 +135,7 @@ async fn elect(
     thread: &str,
     grant_type: &str,
     modality: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<crate::provider::ElectedGrant, HcpError> {
     let admin = admin_origin();
     let by = ManagementAuthority::from_enrolled_admin(&admin, &Vid::new(ADMIN)).unwrap();
@@ -151,7 +151,7 @@ async fn renew_as(
     h: &Harness,
     origin: &RequestOrigin,
     grant_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<grants_renew::Response, HcpError> {
     let payload: grants_renew::Payload =
         serde_json::from_value(json!({ "grantId": grant_id })).unwrap();
@@ -186,7 +186,7 @@ fn grant_json(g: &IssuedGrant) -> Value {
 #[tokio::test]
 async fn hcp_6_1_4_elect_rule_2_elect_by_is_told_with_the_request() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let ask = held(
         submit(&h, "t-ask", ConsentStatus::NotRaised, now)
             .await
@@ -194,10 +194,7 @@ async fn hcp_6_1_4_elect_rule_2_elect_by_is_told_with_the_request() {
     )
     .unwrap();
     let elect_by = ask.elect_by.expect("electBy");
-    assert_eq!(
-        elect_by,
-        ask.expires_at + Duration::from_std(h.policy.election_window).unwrap()
-    );
+    assert_eq!(elect_by, ask.expires_at + h.policy.election_window);
     let term = ask
         .effects
         .iter()
@@ -228,7 +225,7 @@ async fn hcp_6_1_4_elect_rule_2_elect_by_is_told_with_the_request() {
 #[tokio::test]
 async fn hcp_6_1_4_an_approved_persistent_request_awaits_the_election() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     approved(&h, "t-await", now).await;
     let hold = h.stores.hold(&key("t-await")).await.unwrap().unwrap();
     assert!(matches!(hold.state, HoldState::AwaitingElection { .. }));
@@ -236,8 +233,8 @@ async fn hcp_6_1_4_an_approved_persistent_request_awaits_the_election() {
         submit(
             &h,
             "t-await",
-            ConsentStatus::Approved(evidence(now + Duration::seconds(20))),
-            now + Duration::seconds(30),
+            ConsentStatus::Approved(evidence(now + Duration::from_secs(20))),
+            now + Duration::from_secs(30),
         )
         .await
         .unwrap(),
@@ -252,9 +249,9 @@ async fn hcp_6_1_4_an_approved_persistent_request_awaits_the_election() {
 #[tokio::test]
 async fn hcp_6_1_4_an_election_of_persistence_issues_a_persistent_grant() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     approved(&h, "t-p", now).await;
-    let at = now + Duration::seconds(40);
+    let at = now + Duration::from_secs(40);
     let elected = elect(&h, "t-p", "persistent", Some("voice"), at)
         .await
         .unwrap();
@@ -271,17 +268,25 @@ async fn hcp_6_1_4_an_election_of_persistence_issues_a_persistent_grant() {
     assert_eq!(election.modality.as_deref(), Some("voice"));
 
     let got = issued(
-        submit(&h, "t-p", ConsentStatus::Expired, at + Duration::seconds(5))
-            .await
-            .unwrap(),
+        submit(
+            &h,
+            "t-p",
+            ConsentStatus::Expired,
+            at + Duration::from_secs(5),
+        )
+        .await
+        .unwrap(),
     );
     assert_eq!(got.election, Some(ElectionOutcome::Persistent));
     let g = grant_json(&got);
     assert_eq!(g["grantType"], "persistent");
     assert_eq!(g["expiresAt"], Value::Null);
     assert_eq!(g["grantId"], elected.grant_id.as_str());
-    let token_life = got.token_expires_at - (at + Duration::seconds(5));
-    assert!(token_life <= Duration::hours(24) && token_life > Duration::hours(23));
+    let token_life = got
+        .token_expires_at
+        .duration_since(at + Duration::from_secs(5))
+        .unwrap();
+    assert!(token_life <= Duration::from_hours(24) && token_life > Duration::from_hours(23));
     let response = serde_json::to_value(got.into_response().unwrap()).unwrap();
     assert_eq!(response["election"], "persistent");
     assert_eq!(issued_events(&h).await.len(), 1, "one grant.issued");
@@ -292,9 +297,9 @@ async fn hcp_6_1_4_an_election_of_persistence_issues_a_persistent_grant() {
 #[tokio::test]
 async fn hcp_6_1_4_a_declined_election_issues_a_temporary_grant_now() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     approved(&h, "t-d", now).await;
-    let elected = elect(&h, "t-d", "temporary", None, now + Duration::seconds(40))
+    let elected = elect(&h, "t-d", "temporary", None, now + Duration::from_secs(40))
         .await
         .unwrap();
     assert!(!elected.persistent);
@@ -308,7 +313,7 @@ async fn hcp_6_1_4_a_declined_election_issues_a_temporary_grant_now() {
             &h,
             "t-d",
             ConsentStatus::Expired,
-            now + Duration::seconds(45),
+            now + Duration::from_secs(45),
         )
         .await
         .unwrap(),
@@ -323,14 +328,14 @@ async fn hcp_6_1_4_a_declined_election_issues_a_temporary_grant_now() {
 #[tokio::test]
 async fn hcp_6_1_4_no_election_by_elect_by_issues_temporary_and_a_late_one_is_closed() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let elect_by = approved(&h, "t-none", now).await;
     let got = issued(
         submit(
             &h,
             "t-none",
             ConsentStatus::Expired,
-            elect_by + Duration::seconds(1),
+            elect_by + Duration::from_secs(1),
         )
         .await
         .unwrap(),
@@ -352,7 +357,7 @@ async fn hcp_6_1_4_no_election_by_elect_by_issues_temporary_and_a_late_one_is_cl
         "t-none",
         "persistent",
         None,
-        elect_by + Duration::seconds(2),
+        elect_by + Duration::from_secs(2),
     )
     .await
     .unwrap_err();
@@ -368,7 +373,7 @@ async fn hcp_6_1_4_no_election_by_elect_by_issues_temporary_and_a_late_one_is_cl
 #[tokio::test]
 async fn hcp_6_1_4_a_late_election_issues_temporary_and_is_refused() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let elect_by = approved(&h, "t-late", now).await;
     let err = elect(&h, "t-late", "persistent", None, elect_by)
         .await
@@ -387,14 +392,14 @@ async fn hcp_6_1_4_a_late_election_issues_temporary_and_is_refused() {
 #[tokio::test]
 async fn hcp_6_1_4_a_second_election_is_already_elected() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     approved(&h, "t-twice", now).await;
     let first = elect(
         &h,
         "t-twice",
         "persistent",
         None,
-        now + Duration::seconds(30),
+        now + Duration::from_secs(30),
     )
     .await
     .unwrap();
@@ -403,7 +408,7 @@ async fn hcp_6_1_4_a_second_election_is_already_elected() {
         "t-twice",
         "temporary",
         None,
-        now + Duration::seconds(31),
+        now + Duration::from_secs(31),
     )
     .await
     .unwrap_err();
@@ -421,7 +426,7 @@ async fn hcp_6_1_4_a_second_election_is_already_elected() {
 #[tokio::test]
 async fn hcp_6_1_4_an_election_for_no_awaiting_request_is_not_awaiting() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let unknown = elect(&h, "t-nobody", "persistent", None, now)
         .await
         .unwrap_err();
@@ -449,14 +454,14 @@ async fn hcp_6_1_4_an_election_for_no_awaiting_request_is_not_awaiting() {
         .await
         .unwrap(),
     );
-    approve(&h, "t-temp", now + Duration::seconds(10)).await;
+    approve(&h, "t-temp", now + Duration::from_secs(10)).await;
     assert!(matches!(
         elect(
             &h,
             "t-temp",
             "persistent",
             None,
-            now + Duration::seconds(11)
+            now + Duration::from_secs(11)
         )
         .await,
         Err(HcpError::ElectNotAwaiting)
@@ -468,7 +473,7 @@ async fn hcp_6_1_4_an_election_for_no_awaiting_request_is_not_awaiting() {
 #[tokio::test]
 async fn hcp_10_an_awaiting_hold_is_remembered_past_its_elect_by() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let elect_by = approved(&h, "t-mem", now).await;
     let hold = h.stores.hold(&key("t-mem")).await.unwrap().unwrap();
     assert!(crate::request::remembered_until(&h.policy, &hold) > elect_by);
@@ -476,9 +481,9 @@ async fn hcp_10_an_awaiting_hold_is_remembered_past_its_elect_by() {
 
 // ---- renewal --------------------------------------------------------------
 
-async fn persistent_grant(h: &Harness, thread: &str, now: DateTime<Utc>) -> IssuedGrant {
+async fn persistent_grant(h: &Harness, thread: &str, now: SystemTime) -> IssuedGrant {
     approved(h, thread, now).await;
-    elect(h, thread, "persistent", None, now + Duration::seconds(30))
+    elect(h, thread, "persistent", None, now + Duration::from_secs(30))
         .await
         .unwrap();
     issued(
@@ -486,14 +491,14 @@ async fn persistent_grant(h: &Harness, thread: &str, now: DateTime<Utc>) -> Issu
             h,
             thread,
             ConsentStatus::Expired,
-            now + Duration::seconds(31),
+            now + Duration::from_secs(31),
         )
         .await
         .unwrap(),
     )
 }
 
-async fn temporary_grant(h: &Harness, thread: &str, now: DateTime<Utc>) -> IssuedGrant {
+async fn temporary_grant(h: &Harness, thread: &str, now: SystemTime) -> IssuedGrant {
     held(
         submit_as(
             h,
@@ -505,14 +510,14 @@ async fn temporary_grant(h: &Harness, thread: &str, now: DateTime<Utc>) -> Issue
         .await
         .unwrap(),
     );
-    approve(h, thread, now + Duration::seconds(10)).await;
+    approve(h, thread, now + Duration::from_secs(10)).await;
     issued(
         submit_as(
             h,
             &agent_origin(thread),
             &request_payload(),
-            ConsentStatus::Approved(evidence(now + Duration::seconds(10))),
-            now + Duration::seconds(15),
+            ConsentStatus::Approved(evidence(now + Duration::from_secs(10))),
+            now + Duration::from_secs(15),
         )
         .await
         .unwrap(),
@@ -523,10 +528,8 @@ fn id_of(g: &IssuedGrant) -> String {
     grant_json(g)["grantId"].as_str().unwrap().to_owned()
 }
 
-fn instant(v: &Value) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(v.as_str().unwrap())
-        .unwrap()
-        .with_timezone(&Utc)
+fn instant(v: &Value) -> SystemTime {
+    crate::clock::parse(v.as_str().unwrap()).unwrap()
 }
 
 /// HCP 13.4: a temporary grant renews to a token ending with the grant, and
@@ -534,7 +537,7 @@ fn instant(v: &Value) -> DateTime<Utc> {
 #[tokio::test]
 async fn hcp_13_4_a_temporary_grant_renews_until_it_expires() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let g = temporary_grant(&h, "t-rt", now).await;
     let expires = instant(&grant_json(&g)["expiresAt"]);
     let r = serde_json::to_value(
@@ -542,7 +545,7 @@ async fn hcp_13_4_a_temporary_grant_renews_until_it_expires() {
             &h,
             &agent_origin("t-rt"),
             &id_of(&g),
-            now + Duration::minutes(5),
+            now + Duration::from_mins(5),
         )
         .await
         .unwrap(),
@@ -569,10 +572,10 @@ async fn hcp_13_4_a_temporary_grant_renews_until_it_expires() {
 #[tokio::test]
 async fn hcp_13_4_a_persistent_grant_renews_within_its_horizon_then_lapses() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let g = persistent_grant(&h, "t-rp", now).await;
-    let horizon = Duration::from_std(h.policy.renewal_horizon()).unwrap();
-    let at = now + Duration::days(10);
+    let horizon = h.policy.renewal_horizon();
+    let at = now + Duration::from_hours(240);
     let r = serde_json::to_value(
         renew_as(&h, &agent_origin("t-rp"), &id_of(&g), at)
             .await
@@ -580,7 +583,10 @@ async fn hcp_13_4_a_persistent_grant_renews_within_its_horizon_then_lapses() {
     )
     .unwrap();
     let at_s = crate::request::whole_seconds(at);
-    assert_eq!(instant(&r["tokenExpiresAt"]), at_s + Duration::hours(24));
+    assert_eq!(
+        instant(&r["tokenExpiresAt"]),
+        at_s + Duration::from_hours(24)
+    );
     assert_eq!(instant(&r["renewableUntil"]), at_s + horizon);
 
     // Renewed at day 10, so day 35 is within the moved horizon.
@@ -588,7 +594,7 @@ async fn hcp_13_4_a_persistent_grant_renews_within_its_horizon_then_lapses() {
         &h,
         &agent_origin("t-rp"),
         &id_of(&g),
-        now + Duration::days(35),
+        now + Duration::from_hours(840),
     )
     .await
     .unwrap();
@@ -596,7 +602,7 @@ async fn hcp_13_4_a_persistent_grant_renews_within_its_horizon_then_lapses() {
         &h,
         &agent_origin("t-rp"),
         &id_of(&g),
-        now + Duration::days(35) + horizon,
+        now + Duration::from_hours(840) + horizon,
     )
     .await
     .unwrap_err();
@@ -609,7 +615,7 @@ async fn hcp_13_4_a_persistent_grant_renews_within_its_horizon_then_lapses() {
 #[tokio::test]
 async fn hcp_question_73_renewal_is_only_the_grants_own_clients() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let g = temporary_grant(&h, "t-own", now).await;
     let other = RequestOrigin::new(
         Vid::new(OTHER),
@@ -639,21 +645,21 @@ async fn hcp_question_73_renewal_is_only_the_grants_own_clients() {
 #[tokio::test]
 async fn hcp_6_2_2_a_revoked_grant_does_not_renew() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let g = persistent_grant(&h, "t-rev", now).await;
     let admin = admin_origin();
     let by = ManagementAuthority::from_enrolled_admin(&admin, &Vid::new(ADMIN)).unwrap();
     let p: grants_revoke::Payload =
         serde_json::from_value(json!({ "grantId": id_of(&g) })).unwrap();
     VtaHcp
-        .revoke_grant(&h.ctx(&admin, now + Duration::minutes(1)), &by, &p)
+        .revoke_grant(&h.ctx(&admin, now + Duration::from_mins(1)), &by, &p)
         .await
         .unwrap();
     let err = renew_as(
         &h,
         &agent_origin("t-rev"),
         &id_of(&g),
-        now + Duration::minutes(2),
+        now + Duration::from_mins(2),
     )
     .await
     .unwrap_err();
@@ -668,7 +674,7 @@ async fn hcp_6_2_2_a_revoked_grant_does_not_renew() {
 async fn hcp_grants_elect_a_control_character_in_the_request_thread_id_is_malformed() {
     let h = Harness::new();
     for thread in ["t-elect\0", "t-elect\u{1}x"] {
-        let err = elect(&h, thread, "persistent", None, Utc::now())
+        let err = elect(&h, thread, "persistent", None, crate::clock::now())
             .await
             .unwrap_err();
         assert!(

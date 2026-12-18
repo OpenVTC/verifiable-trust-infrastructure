@@ -44,7 +44,6 @@
 //! Transport is the [`crate::didcomm::DidcommSession`]; these functions only
 //! build/parse the JSON.
 
-use chrono::DateTime;
 use trust_tasks_rs::{Payload, TrustTask};
 use vti_specs::auth::{
     authenticate::v0_4 as authenticate, challenge::v0_1 as challenge, refresh::v0_2 as refresh,
@@ -176,8 +175,7 @@ pub fn parse_auth_challenge_response(json: String) -> Result<AuthChallenge, FfiE
     Ok(AuthChallenge {
         challenge: doc.payload.challenge.to_string(),
         session_id: doc.payload.session_id.to_string(),
-        expires_at: chrono::DateTime::<chrono::Utc>::from(doc.payload.expires_at.system_time())
-            .to_rfc3339(),
+        expires_at: offset_text(doc.payload.expires_at.system_time())?,
     })
 }
 
@@ -344,10 +342,8 @@ pub fn parse_whoami_response(json: String) -> Result<SessionInfo, FfiError> {
     Ok(SessionInfo {
         session_id: session.id.to_string(),
         subject: session.subject.to_string(),
-        issued_at: chrono::DateTime::<chrono::Utc>::from(session.issued_at.system_time())
-            .to_rfc3339(),
-        expires_at: chrono::DateTime::<chrono::Utc>::from(session.expires_at.system_time())
-            .to_rfc3339(),
+        issued_at: offset_text(session.issued_at.system_time())?,
+        expires_at: offset_text(session.expires_at.system_time())?,
         acr: session.acr,
         amr: session
             .amr
@@ -501,13 +497,21 @@ pub fn parse_revoke_session_response(json: String) -> Result<u64, FfiError> {
     Ok(doc.payload.revoked_count)
 }
 
+/// An instant handed to the app as chrono's `to_rfc3339()` wrote it: `+00:00`,
+/// as many fractional digits as it needs. The apps read this string; its form
+/// is part of the FFI surface.
+fn offset_text(at: std::time::SystemTime) -> Result<String, FfiError> {
+    vta_sdk::tt_time::rfc3339_offset(at).map_err(|e| FfiError::InvalidInput {
+        reason: format!("an instant in the answer cannot be written as RFC 3339: {e}"),
+    })
+}
+
 /// Build the request envelope (issuer/recipient/issuedAt) for an auth payload.
 fn envelope_doc<P: Payload>(env: &AuthEnvelope, payload: P) -> Result<TrustTask<P>, FfiError> {
-    let issued_at = DateTime::parse_from_rfc3339(&env.issued_at)
-        .map_err(|e| FfiError::InvalidInput {
+    let issued_at =
+        affinidi_time::parse_rfc3339(&env.issued_at).map_err(|e| FfiError::InvalidInput {
             reason: format!("issued_at is not an RFC 3339 timestamp: {e}"),
-        })?
-        .with_timezone(&chrono::Utc);
+        })?;
     let mut doc = TrustTask::for_payload(env.id.clone(), payload);
     doc.issuer = Some(env.holder_did.clone());
     doc.recipient = Some(env.vta_did.clone());
@@ -757,7 +761,7 @@ mod tests {
               "id": "sess-1",
               "subject": "did:key:zHolder",
               "issuedAt": "2026-05-30T10:00:01Z",
-              "expiresAt": "2026-05-30T10:30:01Z",
+              "expiresAt": "2026-05-30T12:30:01+02:00",
               "amr": ["did", "passkey"],
               "acr": "aal2"
             },
@@ -885,6 +889,13 @@ mod tests {
         let s = parse_whoami_response(json.to_string()).unwrap();
         assert_eq!(s.session_id, "sess-1");
         assert_eq!(s.subject, "did:key:zHolder");
+        // The app reads these strings: chrono's `to_rfc3339()` form, `+00:00`,
+        // the instant in UTC, as many fractional digits as it needs.
+        assert_eq!(s.issued_at, "2026-05-30T10:00:01+00:00");
+        assert_eq!(s.expires_at, "2026-05-30T10:30:01+00:00");
+        // A fraction of a second keeps the digits it needs, as chrono did.
+        let at = affinidi_time::parse_rfc3339("2026-05-30T10:30:01.5Z").unwrap();
+        assert_eq!(offset_text(at).unwrap(), "2026-05-30T10:30:01.500+00:00");
         assert_eq!(s.acr.as_deref(), Some("aal2"));
         assert_eq!(s.amr, vec!["did".to_string(), "passkey".to_string()]);
         assert_eq!(s.roles, vec!["admin".to_string(), "operator".to_string()]);

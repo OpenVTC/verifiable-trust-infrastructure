@@ -90,7 +90,7 @@ fn applies(rule: &rules_set::StandingRule, operator_id: &str, claims: &[&str]) -
     };
     let claims_lacking = match &rule.requires {
         None => true,
-        Some(required) => !required.iter().all(|r| claims.contains(&r.0.as_str())),
+        Some(required) => !required.iter().all(|r| claims.contains(&r.as_str())),
     };
     operators_match && claims_lacking
 }
@@ -207,7 +207,7 @@ pub(crate) fn facts(rule: &rules_set::StandingRule) -> (RuleFacts, Vec<String>) 
         .requires
         .iter()
         .flatten()
-        .map(|r| r.0.clone())
+        .map(|r| r.to_string())
         .collect();
     let categories = rule
         .categories

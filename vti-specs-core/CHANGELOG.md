@@ -2,6 +2,28 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.16.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.15.0...vti-specs-core-v0.16.0) — 2026-12-18
+
+
+### Build & CI
+
+- **specs**: Pin auth/oob/claim 0.4 and auth/oob/prove 0.6 ([#3394](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3394))
+
+Pins auth/oob/claim 0.4 and auth/oob/prove 0.6 in vti-specs-core
+  (trustoverip/dtgwg-trust-tasks-tf#1595: replies signed for authentication
+  with the operational key at key assurance level 2/3), beside the versions
+  already pinned. Nothing sends or serves them yet; the VTC's level-2 slice
+  adopts them.
+
+  trust-tasks update also re-fetched 62 already-pinned bundles whose digests
+  changed upstream at unchanged versions; those were restored from HEAD and
+  only the two new lock entries added.
+
+
+
+## [0.15.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.14.0...vti-specs-core-v0.15.0) — 2026-12-17
+
+
 ## [0.14.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-core-v0.13.0...vti-specs-core-v0.14.0) — 2026-12-16
 
 

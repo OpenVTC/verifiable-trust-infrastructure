@@ -21,8 +21,8 @@ pub(crate) async fn run(
             page_size,
         } => {
             let params = vta_sdk::protocols::audit_management::list::ListAuditLogsBody {
-                from: from.map(std::time::SystemTime::from),
-                to: to.map(std::time::SystemTime::from),
+                from,
+                to,
                 action,
                 actor,
                 outcome,

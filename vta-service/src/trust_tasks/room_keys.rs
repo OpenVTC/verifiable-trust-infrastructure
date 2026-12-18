@@ -186,10 +186,7 @@ pub(super) async fn handle_present_v0_3(
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_default();
-    let requested_until = req
-        .valid_until
-        .as_ref()
-        .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()));
+    let requested_until = req.valid_until.as_ref().map(|t| t.system_time());
 
     let principal = match held_principal(
         state,

@@ -83,14 +83,15 @@ pub struct UpdateDidWebvhOptions {
     /// change nothing into `NoChange`. See `scid_alias`.
     #[serde(default)]
     pub scid_also_known_as: Option<bool>,
-    /// `vta/webvh/dids/update/1.2`: list (`Some(true)`) or remove
-    /// (`Some(false)`) the X-Wing key-agreement method derived from the DID's
-    /// X25519 key-agreement secret, applied to [`Self::document`] or, absent
-    /// one, to the current document. `Some(_)` also turns an update that would
-    /// change nothing into `NoChange`. See `xwing::apply`.
+    /// `vta/webvh/dids/update/1.4`: `Some(false)` removes every X-Wing
+    /// key-agreement method — the derived one of 1.2 and 1.3 included — from
+    /// [`Self::document`] or, absent one, the current document. `Some(true)` is
+    /// refused `xwingKeyNotOffered`: this VTA offers the sealed transfer
+    /// version 3 alone. `Some(_)` also turns an update that would change
+    /// nothing into `NoChange`. See `xwing::apply`.
     #[serde(default)]
     pub xwing_key_agreement: Option<bool>,
-    /// `vta/webvh/dids/update/1.3`: list (`Some(true)`) an ML-KEM-1024
+    /// `vta/webvh/dids/update/1.4`: list (`Some(true)`) an ML-KEM-1024
     /// key-agreement key this VTA mints and holds, or remove (`Some(false)`)
     /// every one — with, in the same entry, the `didcomm/v2;env=pq-hybrid`
     /// profile once none is left. Applied after the X-Wing step, to
@@ -98,7 +99,7 @@ pub struct UpdateDidWebvhOptions {
     /// `ml_kem::apply`.
     #[serde(default)]
     pub ml_kem_1024_key_agreement: Option<bool>,
-    /// `vta/webvh/dids/update/1.3`: add (`Some(true)`) or remove
+    /// `vta/webvh/dids/update/1.4`: add (`Some(true)`) or remove
     /// (`Some(false)`) `didcomm/v2;env=pq-hybrid` on every `DIDCommMessaging`
     /// service, after [`Self::ml_kem_1024_key_agreement`]. On this VTA's own
     /// DID `pq_accept` stays authoritative (see [`Self::own_pq_hybrid`]);
@@ -118,6 +119,19 @@ pub struct UpdateDidWebvhOptions {
     #[serde(skip)]
     #[schema(ignore)]
     pub own_pq_hybrid: Option<OwnPqHybrid>,
+    /// Set only by a caller's `vta/webvh/dids/update/1.4` request, never read
+    /// from one. With [`Self::xwing_key_agreement`] absent, `true` refuses a
+    /// resulting document that lists an X-Wing method (`derivedXWingKey` /
+    /// `sealingKeyNotHeld`, 1.4 X-Wing item 4), so that caller decides.
+    /// `false` — every update this VTA makes on its own initiative (a passkey
+    /// revocation or cleanup, a service change, a room anchor, the TEE's own
+    /// DID) and every 1.0 / 1.1 request, which cannot ask — removes them
+    /// instead, as a rotation does: this VTA publishes no X-Wing key, and a
+    /// listed one must never stand in the way of, say, withdrawing a
+    /// compromised passkey.
+    #[serde(skip)]
+    #[schema(ignore)]
+    pub refuse_unasked_xwing: bool,
 }
 
 /// What an update needs to manage the hybrid post-quantum DIDComm profile of

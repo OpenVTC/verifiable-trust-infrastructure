@@ -648,6 +648,7 @@ pub const TASK_VTA_DIDS_UPGRADE_1_2: &str = spec_uri!(
 // name.
 
 /// `spec/vta/dids/create/1.4` — as 1.3 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by create 1.5 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_CREATE_1_4: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::create::v1_4::Payload,
@@ -655,6 +656,7 @@ pub const TASK_VTA_DIDS_CREATE_1_4: &str = spec_uri!(
 );
 
 /// `spec/vta/dids/keys/list/1.2` — as 1.1 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by keys/list 1.3 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_LIST_1_2: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::list::v1_2::Payload,
@@ -672,6 +674,7 @@ pub const TASK_VTA_DIDS_ATTEST_0_1: &str = spec_uri!(
 );
 
 /// `spec/vta/dids/update/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by update 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_UPDATE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::update::v1_3::Payload,
@@ -680,6 +683,7 @@ pub const TASK_VTA_DIDS_UPDATE_1_3: &str = spec_uri!(
 
 /// `spec/vta/dids/keys/add/1.4` — as 1.3 over `vta/dids/_shared/0.4`: an
 /// `mlkem1024` key may join `messaging`.
+#[allow(deprecated)] // superseded by keys/add 1.5 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_ADD_1_4: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::add::v1_4::Payload,
@@ -687,6 +691,7 @@ pub const TASK_VTA_DIDS_KEYS_ADD_1_4: &str = spec_uri!(
 );
 
 /// `spec/vta/dids/keys/rotate/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by keys/rotate 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_ROTATE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::rotate::v1_3::Payload,
@@ -695,6 +700,7 @@ pub const TASK_VTA_DIDS_KEYS_ROTATE_1_3: &str = spec_uri!(
 
 /// `spec/vta/dids/keys/retire/1.3` — as 1.2 over `vta/dids/_shared/0.4`: an
 /// `mlkem1024` key may be retired, completing or aborting its rotation.
+#[allow(deprecated)] // superseded by keys/retire 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_RETIRE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::retire::v1_3::Payload,
@@ -704,6 +710,7 @@ pub const TASK_VTA_DIDS_KEYS_RETIRE_1_3: &str = spec_uri!(
 /// `spec/vta/dids/keys/revoke/1.3` — as 1.2 over `vta/dids/_shared/0.4`: an
 /// `mlkem1024` key may be revoked, and its replacement is an ML-KEM key of
 /// the same or a higher parameter set (CONVENTIONS §14 item 7).
+#[allow(deprecated)] // superseded by keys/revoke 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_KEYS_REVOKE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::keys::revoke::v1_3::Payload,
@@ -711,10 +718,33 @@ pub const TASK_VTA_DIDS_KEYS_REVOKE_1_3: &str = spec_uri!(
 );
 
 /// `spec/vta/dids/upgrade/1.3` — as 1.2 over `vta/dids/_shared/0.4`.
+#[allow(deprecated)] // superseded by upgrade 1.4 (vta/dids/_shared/0.5), still served
 pub const TASK_VTA_DIDS_UPGRADE_1_3: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::upgrade::v1_3::Payload,
     "https://trusttasks.org/spec/vta/dids/upgrade/1.3"
+);
+
+// ─── vta/dids over vta/dids/_shared/0.5: cryptographic posture ────────────
+//
+// CONVENTIONS §21: an identity's posture — `classical`, `hybrid` or `pq` —
+// fixes the post-quantum keys it holds, its DIDComm `accept` lists, its
+// pre-rotation and its `cryptoPosture` declaration.
+
+/// `spec/vta/dids/create/1.5` — as 1.4 over `vta/dids/_shared/0.5`, with
+/// `posture`: the new identity's cryptographic posture.
+pub const TASK_VTA_DIDS_CREATE_1_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::create::v1_5::Payload,
+    "https://trusttasks.org/spec/vta/dids/create/1.5"
+);
+
+/// `spec/vta/dids/posture/set/1.0` — move an identity to a cryptographic
+/// posture: preview, then apply, one version. Auth: super-admin.
+pub const TASK_VTA_DIDS_POSTURE_SET_1_0: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::posture::set::v1_0::Payload,
+    "https://trusttasks.org/spec/vta/dids/posture/set/1.0"
 );
 
 /// `spec/vta/dids/methods/list/0.1` — the DID methods the VTA holds, lists and
@@ -3117,28 +3147,22 @@ pub const TASK_WEBVH_DIDS_UPDATE_1_0: &str =
 pub const TASK_WEBVH_DIDS_UPDATE_1_1: &str =
     "https://trusttasks.org/spec/vta/webvh/dids/update/1.1";
 
-/// `spec/vta/webvh/dids/update/1.2` — `update/1.1` plus `xwingKeyAgreement`:
-/// list (`true`) or remove (`false`) the `XWingKeyAgreementKey2026` method
-/// derived from the DID's X25519 key-agreement secret (`keys/_shared/0.2`
-/// CONVENTIONS §7), the VTA deriving the key. The response reports
-/// `xwingKeyAgreement`. 1.2 extends 1.1 and is served by the same handler,
-/// gated alike. Payload:
+/// `spec/vta/webvh/dids/update/1.4` — `update/1.1` plus the post-quantum
+/// members, every key minted by the VTA and none derived:
+/// `mlKem1024KeyAgreement` (the DIDComm ML-KEM-1024 key, `keys/_shared/0.4`
+/// CONVENTIONS §8) and
+/// `pqHybridDidcomm` (advertise `didcomm/v2;env=pq-hybrid`), and
+/// `xwingKeyAgreement`, whose `false` removes an X-Wing key 1.2 or 1.3 derived
+/// from the DID's X25519 secret and whose `true` this VTA refuses
+/// (`xwingKeyNotOffered`). Supersedes 1.2 and 1.3, which this VTA no longer
+/// serves: their derived X-Wing key protects nothing against a quantum
+/// adversary, who recovers the X25519 secret from its public key. 1.4 does not
+/// extend 1.3, but every 1.1 request is a 1.4 request with the same meaning,
+/// so one handler serves both. Payload:
 /// [`crate::protocols::did_management::update::UpdateDidWebvhBody`]. Auth:
 /// Admin role on the DID's context.
-pub const TASK_WEBVH_DIDS_UPDATE_1_2: &str =
-    "https://trusttasks.org/spec/vta/webvh/dids/update/1.2";
-
-/// `spec/vta/webvh/dids/update/1.3` — `update/1.2` plus
-/// `mlKem1024KeyAgreement` (list an ML-KEM-1024 key-agreement key the VTA
-/// mints and holds, `keys/_shared/0.4` CONVENTIONS §8, or remove every one)
-/// and `pqHybridDidcomm` (advertise `didcomm/v2;env=pq-hybrid`), in a new
-/// entry of the same log. The response reports `mlKem1024KeyAgreement`,
-/// `mlKem1024VerificationMethod` and `pqHybridDidcomm`. 1.3 extends 1.2 and is
-/// served by the same handler, gated alike. Payload:
-/// [`crate::protocols::did_management::update::UpdateDidWebvhBody`]. Auth:
-/// Admin role on the DID's context.
-pub const TASK_WEBVH_DIDS_UPDATE_1_3: &str =
-    "https://trusttasks.org/spec/vta/webvh/dids/update/1.3";
+pub const TASK_WEBVH_DIDS_UPDATE_1_4: &str =
+    "https://trusttasks.org/spec/vta/webvh/dids/update/1.4";
 
 /// `spec/vta/webvh/dids/rotate-keys/1.0` — rotate every
 /// verificationMethod's key bytes on a DID and apply the
@@ -3882,10 +3906,18 @@ pub const TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3: &str = spec_uri!(
 );
 
 /// `external/credentials/issue/0.4` — 0.3's request and response, sealed with the post-quantum sealed transfer v2 to the caller's `XWingKeyAgreementKey2026` key-agreement method when its DID document publishes one (keys/_shared/0.2 CONVENTIONS §7), else v1 to its X25519 key; a caller that publishes one refuses a v1 answer.
+#[allow(deprecated)] // superseded by 0.5, still served
 pub const TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4: &str = spec_uri!(
     core,
     vti_specs::external::credentials::issue::v0_4::Payload,
     "https://trusttasks.org/spec/external/credentials/issue/0.4"
+);
+
+/// `external/credentials/issue/0.5` — 0.4's request plus a required `sealingKey`, a fresh ML-KEM-1024 encapsulation key the caller makes for this request alone; the answer is sealed with the post-quantum sealed transfer v3 to that key and to nothing else, never to a key of the caller's DID document. The custodian refuses a key that is not a valid ML-KEM-1024 encapsulation key (`sealingKeyInvalid`) before anything else.
+pub const TASK_EXTERNAL_CREDENTIALS_ISSUE_0_5: &str = spec_uri!(
+    core,
+    vti_specs::external::credentials::issue::v0_5::Payload,
+    "https://trusttasks.org/spec/external/credentials/issue/0.5"
 );
 
 // ─── Hidden-vetting PCS engine (`vta/pcs/*`, trust-tasks-tf #756) ──────────
@@ -5837,6 +5869,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_KEYS_RETIRE_1_3,
     TASK_VTA_DIDS_KEYS_REVOKE_1_3,
     TASK_VTA_DIDS_UPGRADE_1_3,
+    TASK_VTA_DIDS_CREATE_1_5,
+    TASK_VTA_DIDS_POSTURE_SET_1_0,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,
     TASK_VTA_DIDS_RESOLVE_0_2,
@@ -5977,8 +6011,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_WEBVH_DIDS_DELETE_1_0,
     TASK_WEBVH_DIDS_UPDATE_1_0,
     TASK_WEBVH_DIDS_UPDATE_1_1,
-    TASK_WEBVH_DIDS_UPDATE_1_2,
-    TASK_WEBVH_DIDS_UPDATE_1_3,
+    TASK_WEBVH_DIDS_UPDATE_1_4,
     TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
     TASK_VTA_WEBS_DIDS_CREATE_0_1,
     TASK_VTA_WEBS_DIDS_CREATE_0_2,
@@ -6147,6 +6180,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_EXTERNAL_ACCOUNTS_DELETE_0_1,
     TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3,
     TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4,
+    TASK_EXTERNAL_CREDENTIALS_ISSUE_0_5,
     // Hidden-vetting PCS engine (`vta/pcs/*`)
     TASK_VTA_PCS_APPLICATIONS_CREATE_0_1,
     TASK_VTA_PCS_APPLICATIONS_SHOW_0_1,

@@ -36,7 +36,7 @@ fn failed(kind: SyncJobKind, did: &str) -> SyncJob {
     let mut job = SyncJob::fresh(kind, did);
     job.state = SyncJobState::Failed;
     job.attempts = 17;
-    job.last_attempted_at = Some(chrono::Utc::now());
+    job.last_attempted_at = Some(vti_rooms::clock::now());
     job.last_error = Some("registry rejected registry/record/put: unsupportedType".into());
     job
 }
@@ -49,7 +49,10 @@ async fn a_failed_job_lists_without_claiming_a_next_attempt() {
     let vtc = TestVtc::builder().build().await;
 
     let mut job = failed(SyncJobKind::PublishMember, "did:key:z6MkStranded");
-    job.next_attempt_at = chrono::Utc::now() + chrono::Duration::days(1);
+    job.next_attempt_at = vti_rooms::clock::add(
+        vti_rooms::clock::now(),
+        std::time::Duration::from_secs(86400),
+    );
     store_sync_job(&vtc.state.sync_queue_ks, &job)
         .await
         .unwrap();
@@ -92,7 +95,7 @@ async fn retry_requeues_a_failed_job() {
         .unwrap();
     assert_eq!(back.state, SyncJobState::Pending);
     assert_eq!(back.attempts, 0);
-    assert!(back.is_dispatchable(chrono::Utc::now()));
+    assert!(back.is_dispatchable(vti_rooms::clock::now()));
 }
 
 /// A job the reconciler still owns is reported, not moved — and not raised as
@@ -260,7 +263,10 @@ async fn the_surface_requires_an_admin() {
 fn backing_off(did: &str) -> SyncJob {
     let mut job = SyncJob::fresh(SyncJobKind::PublishMember, did);
     job.record_failure("registry timed out");
-    job.next_attempt_at = chrono::Utc::now() + chrono::Duration::minutes(40);
+    job.next_attempt_at = vti_rooms::clock::add(
+        vti_rooms::clock::now(),
+        std::time::Duration::from_secs(2400),
+    );
     job
 }
 
@@ -299,7 +305,7 @@ async fn retry_all_waiting_brings_backing_off_jobs_forward() {
     assert_eq!(back.state, SyncJobState::Pending);
     assert_eq!(back.attempts, 0, "the budget resets");
     assert!(
-        back.is_dispatchable(chrono::Utc::now()),
+        back.is_dispatchable(vti_rooms::clock::now()),
         "due on the next pass"
     );
 
@@ -322,7 +328,10 @@ async fn retry_never_releases_a_held_job() {
 
     let mut held = SyncJob::fresh(SyncJobKind::DeleteMember, "did:key:z6MkForgotten");
     held.rtbf_batched = true;
-    held.next_attempt_at = chrono::Utc::now() + chrono::Duration::hours(20);
+    held.next_attempt_at = vti_rooms::clock::add(
+        vti_rooms::clock::now(),
+        std::time::Duration::from_secs(72000),
+    );
     store_sync_job(&vtc.state.sync_queue_ks, &held)
         .await
         .unwrap();

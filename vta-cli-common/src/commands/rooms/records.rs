@@ -120,14 +120,12 @@ pub(super) async fn unread_summary(client: &VtaClient, room_id: &str, records: &
         r.get("createdAt")
             .or_else(|| r.get("updatedAt"))
             .and_then(Value::as_str)
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-            .map(|t| t.with_timezone(&chrono::Utc))
+            .and_then(|t| affinidi_time::parse_rfc3339(t).ok())
     };
     let unread = records
         .iter()
         .filter(|r| match &marker.created_at {
-            Some(seen) => stored(r)
-                .is_none_or(|t| t > chrono::DateTime::<chrono::Utc>::from(seen.system_time())),
+            Some(seen) => stored(r).is_none_or(|t| t > seen.system_time()),
             None => r.get("version").and_then(Value::as_u64).unwrap_or(0) > marker.version,
         })
         .count();
@@ -250,7 +248,7 @@ pub fn conversation_order(records: &[Value]) -> Vec<&Value> {
         r.get("createdAt")
             .or_else(|| r.get("updatedAt"))
             .and_then(Value::as_str)
-            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .and_then(|t| affinidi_time::parse_rfc3339(t).ok())
     };
     // Stable, so two records written in one instant keep the host's (descending) order
     // reversed by version below.
@@ -932,9 +930,8 @@ pub async fn cmd_rooms_name_set(
         // Create-only: a second `memberProfile` record is what a retry must not leave.
         None => (opaque_key(), 0),
     };
-    let edited_at = (held.is_some() && lists("editedAt")).then(|| {
-        serde_json::json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-    });
+    let edited_at = (held.is_some() && lists("editedAt"))
+        .then(|| serde_json::json!(vta_sdk::tt_time::now_rfc3339_secs()));
 
     let version = if !sealed_tier {
         let mut cleartext = member_profile::cleartext(name)?;
@@ -1031,7 +1028,7 @@ pub(super) async fn own_name_record_since(
         r.get("bodyStoredAt")
             .or_else(|| r.get("updatedAt"))
             .and_then(Value::as_str)
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
     };
     let created_by = |r: &Value| {
         r.get("createdBy")
@@ -1453,7 +1450,7 @@ pub(super) fn provenance_line(obj: &serde_json::Map<String, Value>) -> String {
         line.push_str(&format!("\nFor use: {purposes}{note}"));
     }
     if let Some(until) = obj.get("validUntil").and_then(Value::as_str) {
-        if vti_rooms::provenance::is_expired(obj, chrono::Utc::now()) {
+        if vti_rooms::provenance::is_expired(obj, vti_rooms::clock::now()) {
             line.push_str(&format!(
                 "\nEXPIRED: its author stopped standing behind it at {}.",
                 inert(until)

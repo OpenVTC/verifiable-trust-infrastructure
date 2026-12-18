@@ -348,6 +348,10 @@ pub async fn set_client_acl_over_tsp(
     }
 }
 
+/// The Type URI of the mediator's `messaging/account/update` 0.2.
+#[cfg(feature = "tsp")]
+const ACCOUNT_UPDATE_0_2: &str = "https://trusttasks.org/spec/messaging/account/update/0.2";
+
 /// The `messaging/account/update/0.1` request that opens `client_did`'s account,
 /// serialised as the bare Trust Task document TSP carries.
 ///
@@ -372,11 +376,19 @@ async fn build_account_update_document(
         .try_into()
         .map_err(|e| format!("account/update payload: {e:?}"))?;
 
+    // Built as JSON: the payload type is the messaging SDK's, generated for
+    // its own trust-tasks-rs, which need not be the one this crate builds its
+    // `TrustTask` with.
+    //
     // `issuer`/`recipient` are set explicitly: the mediator's
     // `validate_basic` checks the document is addressed to it, and the TSP
     // envelope's sender is what authorises the change, so both have to be on
     // the document rather than inferred.
-    let mut doc = TrustTask::for_payload(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
+    let mut doc: TrustTask<serde_json::Value> = TrustTask::new(
+        format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        ACCOUNT_UPDATE_0_2.parse()?,
+        serde_json::to_value(&payload)?,
+    );
     doc.issuer = Some(client_did.to_string());
     doc.recipient = Some(mediator_did.to_string());
     // Mediator 0.62 refuses a document without `issuedAt` (SPEC §7.2: its
@@ -384,7 +396,6 @@ async fn build_account_update_document(
     // `e.p.expired`. Whole seconds, never in the future.
     doc.issued_at = Some(trust_tasks_rs::issued_at_now());
 
-    let mut doc: TrustTask<serde_json::Value> = serde_json::from_value(serde_json::to_value(doc)?)?;
     let key = client_signing_key(atm, client_did).await?;
     crate::trust_task_sign::sign_in_place_with(&mut doc, &key).await?;
     Ok(serde_json::to_vec(&doc)?)

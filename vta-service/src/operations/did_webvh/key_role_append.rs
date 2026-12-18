@@ -124,7 +124,6 @@
 //! one would be after its publish.
 
 use affinidi_tdk::secrets_resolver::secrets::Secret;
-use chrono::Utc;
 use didwebvh_rs::Multibase;
 use didwebvh_rs::log_entry::LogEntryMethods;
 use didwebvh_rs::update::{UpdateDIDConfig, update_did};
@@ -134,7 +133,7 @@ use vta_key_roles::plan::{Plan, PlanSubject, StaleReason};
 use vta_key_roles::role_keys::{KeySlot, PendingKey, RoleKeyRequest};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::{KeyRecord, KeyStatus, KeyType as SdkKeyType};
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 use vta_sdk::webvh::WebvhDidRecord;
 
 use super::concurrency::DID_UPDATE_LOCKS;
@@ -1149,7 +1148,7 @@ pub async fn apply_for(
                 // Set aside, not released: the level-1 key's one admission is
                 // spent on this signature, so the same request could only be
                 // refused again (#3241).
-                if !plans.set_aside(claimed, Utc::now().timestamp()).await? {
+                if !plans.set_aside(claimed, crate::clock::now_secs()).await? {
                     tracing::warn!(
                         preview_id = %plan.preview_id,
                         "a raise that did not match its preview changed before it was set aside"
@@ -1188,7 +1187,7 @@ pub async fn apply_for(
                     // refused at the door. Set aside, with the recovery, as a
                     // mismatched raise is (#3241).
                     Err(e) if matches!(authority, EntryAuthority::RaiseFromLevelOne) => {
-                        if !plans.set_aside(claimed, Utc::now().timestamp()).await? {
+                        if !plans.set_aside(claimed, crate::clock::now_secs()).await? {
                             tracing::warn!(
                                 preview_id = %plan.preview_id,
                                 "a raise whose set-aside of the changes in flight failed changed \
@@ -1259,7 +1258,7 @@ pub async fn apply_for(
                 };
                 if let Err(clear) = cleared {
                     if matches!(authority, EntryAuthority::RaiseFromLevelOne) {
-                        let aside = plans.set_aside(claimed, Utc::now().timestamp()).await;
+                        let aside = plans.set_aside(claimed, crate::clock::now_secs()).await;
                         let undo = super::key_role_reconcile::undo_set_aside(
                             deps,
                             &plans,
@@ -1290,7 +1289,7 @@ pub async fn apply_for(
                 // set aside, as a mismatched raise is (#3241); anything else
                 // is handed back for its request.
                 if matches!(authority, EntryAuthority::RaiseFromLevelOne) {
-                    if !plans.set_aside(claimed, Utc::now().timestamp()).await? {
+                    if !plans.set_aside(claimed, crate::clock::now_secs()).await? {
                         tracing::warn!(
                             preview_id = %plan.preview_id,
                             "a raise refused before its entry was held changed before it was \
@@ -1393,7 +1392,7 @@ pub async fn apply_for(
             // counts it: the operator escape reads the last attempt's time
             // (`key_role_reconcile::discardable`).
             plans
-                .record_publish_attempt(&plan.preview_id, Utc::now().timestamp())
+                .record_publish_attempt(&plan.preview_id, crate::clock::now_secs())
                 .await?;
             let own_ask = own_vta.as_deref();
             match super::own_raise::as_own_ask(own_ask, publish(deps, &head.record, &full_log))
@@ -1567,7 +1566,7 @@ where
     use crate::operations::dids::plans::ClaimError;
 
     let plans = PlanStore::new(deps.plans_ks);
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let apply_request = ApplyRequest {
         type_uri: args.type_uri,
         caller: &auth.did,
@@ -1715,7 +1714,7 @@ pub(super) async fn commit_local(
     let entries = u32::try_from(entries).unwrap_or(u32::MAX);
     if record.log_entry_count != entries {
         record.log_entry_count = entries;
-        record.updated_at = std::time::SystemTime::from(Utc::now());
+        record.updated_at = crate::clock::now();
         webvh_store::store_did(deps.webvh_ks, &record).await?;
     }
     if hosted {
@@ -1766,16 +1765,40 @@ pub(super) async fn served_log(
         .await
 }
 
+/// Both reads of the slot `path_label` (in `domain`) at the hosting service
+/// `server_id` — the head it names and what its public log URL serves — for a
+/// creation, which has no DID record yet (`key_role_reconcile`; #3387
+/// review, M1).
+pub(super) async fn slot_reading_at(
+    deps: &AppendDeps<'_>,
+    server_id: &str,
+    path_label: &str,
+    domain: Option<&str>,
+    did: &str,
+) -> Result<crate::webvh_host::SlotReading, AppError> {
+    host_client_for(deps, server_id, did)
+        .await?
+        .slot_reading(path_label, domain, did)
+        .await
+}
+
 async fn host_client<'a>(
     deps: &AppendDeps<'a>,
     record: &WebvhDidRecord,
 ) -> Result<crate::webvh_host::WebvhHostClient<'a>, AppError> {
-    let server = webvh_store::get_server(deps.webvh_ks, &record.server_id)
+    host_client_for(deps, &record.server_id, &record.did).await
+}
+
+async fn host_client_for<'a>(
+    deps: &AppendDeps<'a>,
+    server_id: &str,
+    did: &str,
+) -> Result<crate::webvh_host::WebvhHostClient<'a>, AppError> {
+    let server = webvh_store::get_server(deps.webvh_ks, server_id)
         .await?
         .ok_or_else(|| {
             AppError::NotFound(format!(
-                "webvh server `{}` referenced by {} is missing",
-                record.server_id, record.did
+                "webvh server `{server_id}` referenced by {did} is missing"
             ))
         })?;
     super::create_path_host_client(

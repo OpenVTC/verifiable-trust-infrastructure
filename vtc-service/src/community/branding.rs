@@ -29,12 +29,48 @@ pub fn is_empty(branding: &CommunityBranding) -> bool {
 }
 
 /// The stored branding, or the empty branding when none has been set.
+///
+/// A row written before storing checked the manifest schema can hold a member
+/// the generated types now refuse to decode (an `http://` `logoUrl`, say).
+/// Such members are left out, with a warning that names them but never their
+/// values: branding is presentation only, and the join manifest that carries
+/// it must still be served, and an admin must still be able to replace it.
 pub async fn load_branding(ks: &KeyspaceHandle) -> Result<CommunityBranding, AppError> {
     match ks.get_raw(BRANDING_STORAGE_KEY).await? {
-        Some(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| AppError::Internal(format!("community branding decode: {e}"))),
+        Some(bytes) => decode_branding(&bytes),
         None => Ok(CommunityBranding::default()),
     }
+}
+
+fn decode_branding(bytes: &[u8]) -> Result<CommunityBranding, AppError> {
+    let decode_err =
+        |e: serde_json::Error| AppError::Internal(format!("community branding decode: {e}"));
+    if let Ok(branding) = serde_json::from_slice(bytes) {
+        return Ok(branding);
+    }
+    let serde_json::Value::Object(members) = serde_json::from_slice(bytes).map_err(decode_err)?
+    else {
+        return Err(AppError::Internal(
+            "community branding decode: the stored row is not an object".into(),
+        ));
+    };
+    let mut kept = serde_json::Map::new();
+    let mut dropped = Vec::new();
+    for (name, value) in members {
+        let alone =
+            serde_json::Value::Object(serde_json::Map::from_iter([(name.clone(), value.clone())]));
+        if serde_json::from_value::<CommunityBranding>(alone).is_ok() {
+            kept.insert(name, value);
+        } else {
+            dropped.push(name);
+        }
+    }
+    tracing::warn!(
+        members = %dropped.join(", "),
+        "the stored community branding has members that no longer decode; \
+         serving it without them until an admin replaces it"
+    );
+    serde_json::from_value(serde_json::Value::Object(kept)).map_err(decode_err)
 }
 
 /// Replace the branding, and return what was stored. Checks it against the
@@ -170,6 +206,21 @@ mod tests {
             }
         }
         assert!(is_empty(&load_branding(&ks).await.unwrap()));
+    }
+
+    /// A row stored before the schema check, with a member the generated
+    /// types now refuse, still loads, without that member.
+    #[tokio::test]
+    async fn a_member_that_no_longer_decodes_is_left_out_on_load() {
+        let (_d, _s, ks) = ks().await;
+        let mut old = branded_json();
+        old["logoUrl"] = json!("http://kernel.example.org/logo.svg");
+        ks.insert_raw(BRANDING_STORAGE_KEY, serde_json::to_vec(&old).unwrap())
+            .await
+            .unwrap();
+        let mut expected = branded_json();
+        expected.as_object_mut().unwrap().remove("logoUrl");
+        assert_eq!(wire(&load_branding(&ks).await.unwrap()), expected);
     }
 
     #[test]

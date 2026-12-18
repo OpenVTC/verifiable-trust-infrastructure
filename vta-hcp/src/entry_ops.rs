@@ -51,8 +51,8 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroU64;
 
-use chrono::{DateTime, Utc};
 use serde_json::{Map, Value, json};
+use std::time::SystemTime;
 
 use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority};
@@ -180,7 +180,7 @@ pub async fn get(
 ) -> Result<entries_get::Response, HcpError> {
     let kind = HcpEventKind::ContextRead;
     let now = ctx.now();
-    let purpose = payload.purpose.0.clone();
+    let purpose = payload.purpose.to_string();
     let r#ref = match named_ref(
         payload.ref_.as_ref().map(|r| r.as_str()),
         payload.entry_id.is_some(),
@@ -399,7 +399,7 @@ pub async fn revise_0_3(
     payload: &entries_revise_0_3::Payload,
 ) -> Result<entries_revise_0_3::Response, HcpError> {
     let earlier: entries_revise::Payload = without_purpose(payload)?;
-    let done = revise_at(ctx, grant, &earlier, Some(payload.purpose.0.as_str())).await?;
+    let done = revise_at(ctx, grant, &earlier, Some(payload.purpose.as_str())).await?;
     if withheld(ctx, grant, &done.categories, false, done.until).await? {
         return completion();
     }
@@ -412,7 +412,7 @@ pub async fn revise_0_3(
 struct Written<R> {
     response: R,
     categories: Vec<String>,
-    until: DateTime<Utc>,
+    until: SystemTime,
 }
 
 async fn revise_at(
@@ -557,7 +557,7 @@ pub async fn withdraw_0_3(
     payload: &entries_withdraw_0_3::Payload,
 ) -> Result<entries_withdraw_0_3::Response, HcpError> {
     let earlier: entries_withdraw::Payload = without_purpose(payload)?;
-    let response = withdraw_at(ctx, grant, &earlier, Some(payload.purpose.0.as_str())).await?;
+    let response = withdraw_at(ctx, grant, &earlier, Some(payload.purpose.as_str())).await?;
     let now = ctx.now();
     if ctx.stores().tombstone(&grant.grant_id()).await?.is_some()
         || grant.expires_at().is_some_and(|e| now >= e)
@@ -721,7 +721,7 @@ pub async fn get_managed(
         .with_subject(person)
         .with_entry(&entry.id);
     if let Some(purpose) = &payload.purpose {
-        ev = ev.with_purpose(purpose.0.clone());
+        ev = ev.with_purpose(purpose.to_string());
     }
     let ev = ev
         .with_categories(entry.categories())
@@ -775,7 +775,7 @@ pub async fn revise_managed_0_3(
     payload: &entries_revise_0_3::Payload,
 ) -> Result<entries_revise_0_3::Response, HcpError> {
     let earlier: entries_revise_0_2::Payload = without_purpose(payload)?;
-    let response = revise_managed_at(ctx, by, &earlier, Some(payload.purpose.0.as_str())).await?;
+    let response = revise_managed_at(ctx, by, &earlier, Some(payload.purpose.as_str())).await?;
     reread(&response, "managed revise 0.3 response")
 }
 
@@ -887,7 +887,7 @@ pub async fn withdraw_managed_0_3(
     payload: &entries_withdraw_0_3::Payload,
 ) -> Result<entries_withdraw_0_3::Response, HcpError> {
     let earlier: entries_withdraw_0_2::Payload = without_purpose(payload)?;
-    let response = withdraw_managed_at(ctx, by, &earlier, Some(payload.purpose.0.as_str())).await?;
+    let response = withdraw_managed_at(ctx, by, &earlier, Some(payload.purpose.as_str())).await?;
     reread(&response, "managed withdraw 0.3 response")
 }
 

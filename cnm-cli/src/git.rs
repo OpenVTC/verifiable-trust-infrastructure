@@ -475,7 +475,9 @@ pub(crate) fn signing_key(keyring_key: &str) -> CliResult<(String, HolderKey)> {
             bin_name()
         )
     })?;
-    let key = HolderKey::from_did_key(&session.client_did, &session.private_key_multibase)
+    let key = auth::store()
+        .holder_key(keyring_key)
+        .ok_or("no stored identity for this community profile")?
         .map_err(|e| format!("this profile's key cannot sign: {e}"))?;
     Ok((session.client_did, key))
 }
@@ -763,7 +765,7 @@ const LINK_POLL: std::time::Duration = std::time::Duration::from_secs(5);
 /// How long past its `expiresAt` a pending link is still polled: the VTC
 /// marks it expired on the first poll after that, so this only bounds a VTC
 /// that never answers with a final state.
-const LINK_GRACE: chrono::Duration = chrono::Duration::seconds(30);
+const LINK_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A string member of a response, safe to print.
 fn field(v: &Value, pointer: &str) -> String {
@@ -944,8 +946,8 @@ fn unlink_line(v: &Value, did: &str) -> String {
 /// state: the VTC marks a lapsed link expired on the next ask.
 async fn follow<P, PF, S, SF>(
     mut poll: P,
-    deadline: Option<chrono::DateTime<chrono::Utc>>,
-    now: impl Fn() -> chrono::DateTime<chrono::Utc>,
+    deadline: Option<std::time::SystemTime>,
+    now: impl Fn() -> std::time::SystemTime,
     mut sleep: S,
 ) -> CliResult<Value>
 where
@@ -959,7 +961,11 @@ where
         if v.get("state").and_then(Value::as_str) != Some("pending") {
             return Ok(v);
         }
-        if deadline.is_some_and(|d| now() > d + LINK_GRACE) {
+        // A deadline too far away to add the grace to never passes.
+        if deadline
+            .and_then(|d| d.checked_add(LINK_GRACE))
+            .is_some_and(|d| now() > d)
+        {
             return Ok(v);
         }
         sleep().await;
@@ -973,7 +979,7 @@ async fn follow_link(
     key: &HolderKey,
     did: &str,
     link_id: &str,
-    deadline: Option<chrono::DateTime<chrono::Utc>>,
+    deadline: Option<std::time::SystemTime>,
 ) -> CliResult<Value> {
     follow(
         || async {
@@ -985,7 +991,7 @@ async fn follow_link(
             )?)
         },
         deadline,
-        chrono::Utc::now,
+        affinidi_time::now,
         || tokio::time::sleep(LINK_POLL),
     )
     .await
@@ -1275,7 +1281,7 @@ fn break_glass_flag(record: &Value) -> String {
 /// `breakGlass: true`, each with its `namespace` and its `state` —
 /// `unratified`, `pending` (not yet in effect) or `ratified` — unratified and
 /// pending first, newest first within each.
-fn break_glass_items(view: &Value, now: chrono::DateTime<chrono::Utc>) -> Vec<Value> {
+fn break_glass_items(view: &Value, now: std::time::SystemTime) -> Vec<Value> {
     let namespace_of = |resource: &str| {
         let ns_resource: String = resource
             .splitn(3, '/')
@@ -1305,7 +1311,7 @@ fn break_glass_items(view: &Value, now: chrono::DateTime<chrono::Utc>) -> Vec<Va
             let bg = &r["breakGlass"];
             let pending = bg["effectiveAt"]
                 .as_str()
-                .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+                .and_then(|t| affinidi_time::parse_rfc3339(t).ok())
                 .is_some_and(|t| t > now);
             let state = if bg.get("ratifiedBy").is_some_and(|v| !v.is_null()) {
                 "ratified"
@@ -1469,8 +1475,11 @@ async fn run_task(
             });
             if let Some(d) = expires_in {
                 let secs = parse_duration_secs(&d)?;
-                let at = chrono::Utc::now() + chrono::Duration::seconds(secs as i64);
-                payload["expiresAt"] = json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+                let at = affinidi_time::now()
+                    .checked_add(std::time::Duration::from_secs(secs))
+                    .and_then(|at| vta_sdk::tt_time::rfc3339_secs(at).ok())
+                    .ok_or_else(|| format!("--expires {d} is too far away"))?;
+                payload["expiresAt"] = json!(at);
             }
             if let Some(r) = reason {
                 payload["reason"] = json!(r);
@@ -1619,7 +1628,7 @@ async fn run_task(
                 .await
                 .map_err(|e| explain(e, &did))?;
             let v = serde_json::to_value(&resp)?;
-            let items = break_glass_items(&v, chrono::Utc::now());
+            let items = break_glass_items(&v, affinidi_time::now());
             if is_json_output() {
                 return Ok(print_json(&json!({ "items": items }))?);
             }
@@ -1898,8 +1907,7 @@ async fn run_task(
                     let deadline = v
                         .get("expiresAt")
                         .and_then(Value::as_str)
-                        .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
-                        .map(|t| t.with_timezone(&chrono::Utc));
+                        .and_then(|t| affinidi_time::parse_rfc3339(t).ok());
                     let link_id = v
                         .get("linkId")
                         .and_then(Value::as_str)
@@ -2657,8 +2665,8 @@ mod tests {
     /// clock that advances one poll interval per sleep.
     async fn follow_states(
         states: &[&str],
-        deadline: Option<chrono::DateTime<chrono::Utc>>,
-        start: chrono::DateTime<chrono::Utc>,
+        deadline: Option<std::time::SystemTime>,
+        start: std::time::SystemTime,
     ) -> (Value, usize) {
         use std::cell::Cell;
         let asks = Cell::new(0usize);
@@ -2673,7 +2681,7 @@ mod tests {
             deadline,
             || clock.get(),
             || {
-                clock.set(clock.get() + chrono::Duration::seconds(5));
+                clock.set(clock.get() + std::time::Duration::from_secs(5));
                 async {}
             },
         )
@@ -2684,9 +2692,7 @@ mod tests {
 
     #[tokio::test]
     async fn following_a_link_stops_at_a_final_state_or_past_the_deadline() {
-        let t0 = chrono::DateTime::parse_from_rfc3339("2026-09-23T10:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let t0 = affinidi_time::parse_rfc3339("2026-09-23T10:00:00Z").unwrap();
         // A final state ends it at once.
         let (v, asks) = follow_states(&["pending", "pending", "linked"], None, t0).await;
         assert_eq!((v["state"].as_str(), asks), (Some("linked"), 3));
@@ -2695,14 +2701,30 @@ mod tests {
         // Pending for ever: it stops once the deadline and the grace have
         // passed — 60 s of deadline plus 30 s of grace, at 5 s a poll: the
         // 20th ask, the first made at t0 + 95 s, is the last.
-        let (v, asks) =
-            follow_states(&["pending"], Some(t0 + chrono::Duration::seconds(60)), t0).await;
+        let (v, asks) = follow_states(
+            &["pending"],
+            Some(t0 + std::time::Duration::from_secs(60)),
+            t0,
+        )
+        .await;
         assert_eq!(v["state"].as_str(), Some("pending"));
         assert_eq!(asks, 20);
         // A deadline already long past: one ask, then stop.
-        let (_, asks) =
-            follow_states(&["pending"], Some(t0 - chrono::Duration::hours(1)), t0).await;
+        let (_, asks) = follow_states(
+            &["pending"],
+            Some(t0 - std::time::Duration::from_secs(3600)),
+            t0,
+        )
+        .await;
         assert_eq!(asks, 1);
+        // A server-supplied deadline too far away to add the grace to is
+        // followed until a final state, never a panic.
+        if let Some(far) =
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(i64::MAX as u64))
+        {
+            let (v, _) = follow_states(&["pending", "expired"], Some(far), t0).await;
+            assert_eq!(v["state"].as_str(), Some("expired"));
+        }
     }
 
     #[test]
@@ -2905,9 +2927,7 @@ mod tests {
 
     #[test]
     fn break_glass_items_carry_state_and_namespace_unratified_first() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-09-26T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now = affinidi_time::parse_rfc3339("2026-09-26T12:00:00Z").unwrap();
         let view = json!({
             "namespaces": [{ "id": "ns_1", "forge": "github.com", "owner": "acme",
                              "mode": "manual", "state": "bound" }],

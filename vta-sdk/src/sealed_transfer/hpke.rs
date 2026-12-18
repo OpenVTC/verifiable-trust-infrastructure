@@ -317,29 +317,31 @@ pub fn derive_xwing_keypair(ed25519_seed: &[u8; 32]) -> (XWingSecret, XWingPubli
     xwing_pair(<XWing as KemTrait>::derive_keypair(ikm.as_slice()))
 }
 
-/// Domain tag for [`derive_xwing_keypair_for_key_agreement`]: an X-Wing key
-/// derived from an X25519 key-agreement secret, as a DID's published
-/// `XWingKeyAgreementKey2026` method is (keys/_shared/0.2 CONVENTIONS §7).
+/// Domain tag of the X-Wing key versions 1.2 and 1.3 of
+/// `vta/webvh/dids/update` derived from a DID's X25519 key-agreement secret.
+/// Kept only to recognise such a key: see
+/// [`xwing_key_is_derived_from_key_agreement`].
 const XWING_FROM_X25519_KA_TAG: &[u8] = b"vta-sealed-transfer/v2/kem-from-x25519-ka\0";
 
-/// Derive the X-Wing key pair a DID publishes beside its X25519 key-agreement
-/// key, from that key's 32-byte secret.
+/// Whether `public` is the X-Wing key that `vta/webvh/dids/update` 1.2 and 1.3
+/// derived from the X25519 key-agreement secret `x25519_secret`.
 ///
-/// Whoever holds the X25519 key-agreement secret holds the X-Wing one too, so
-/// a DID that gains the post-quantum method needs no second secret delivered or
-/// stored. The input is domain-separated (SHA-256 over a tag of its own), so
-/// the X-Wing key — its X25519 half included — is independent of the classical
-/// key it is derived from, and of the X-Wing key
-/// [`derive_xwing_keypair`] makes from an Ed25519 seed.
-pub fn derive_xwing_keypair_for_key_agreement(
+/// Such a key gives no post-quantum protection: its X25519 public key is
+/// published beside it, a quantum adversary recovers the secret from that, and
+/// the X-Wing key with it. Update 1.4 refuses to publish an entry that still
+/// lists one (`derivedXWingKey`). This only recognises the key — nothing here
+/// returns its secret, so nothing can seal or open with it.
+pub fn xwing_key_is_derived_from_key_agreement(
     x25519_secret: &[u8; 32],
-) -> (XWingSecret, XWingPublicKey) {
+    public: &XWingPublicKey,
+) -> bool {
     let mut ikm = Zeroizing::new([0u8; 32]);
     let mut h = Sha256::new();
     h.update(XWING_FROM_X25519_KA_TAG);
     h.update(x25519_secret);
     ikm.copy_from_slice(h.finalize().as_slice());
-    xwing_pair(<XWing as KemTrait>::derive_keypair(ikm.as_slice()))
+    let (_, derived) = xwing_pair(<XWing as KemTrait>::derive_keypair(ikm.as_slice()));
+    derived.as_bytes() == public.as_bytes()
 }
 
 fn xwing_pair(
@@ -423,6 +425,28 @@ impl MlKem1024PublicKey {
     pub fn to_wire(&self) -> String {
         use base64::Engine;
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(self.0.as_slice())
+    }
+
+    /// The key as `external/credentials/issue/0.5` carries it in `sealingKey`:
+    /// `z` followed by the base58btc encoding of the raw 1568-byte key, with no
+    /// multicodec prefix.
+    pub fn to_multibase(&self) -> String {
+        multibase::encode(multibase::Base::Base58Btc, self.0.as_slice())
+    }
+
+    /// Parse a key written by [`Self::to_multibase`]: base58btc (`z`), decoding
+    /// to exactly 1568 bytes that pass the FIPS 203 §7.2 encapsulation-key
+    /// check (`external/credentials/issue/0.5` Conformance item 0). Any other
+    /// base, length or encoding is an error.
+    pub fn from_multibase(text: &str) -> Result<Self, SealedTransferError> {
+        if !text.starts_with('z') {
+            return Err(SealedTransferError::Wire(
+                "an ML-KEM-1024 key must be base58btc multibase (begin with `z`)".into(),
+            ));
+        }
+        let (_, bytes) = multibase::decode(text)
+            .map_err(|e| SealedTransferError::Wire(format!("ML-KEM-1024 key: {e}")))?;
+        Self::from_bytes(&bytes)
     }
 }
 
@@ -740,6 +764,19 @@ mod tests {
         assert_eq!(pk.to_wire().len(), 2091);
         let (_, xwing) = generate_xwing_keypair();
         assert!(MlKem1024PublicKey::from_wire(&xwing.to_wire()).is_err());
+        // `sealingKey` form: base58btc of the raw key, checked the same way.
+        assert_eq!(
+            MlKem1024PublicKey::from_multibase(&pk.to_multibase()).unwrap(),
+            pk
+        );
+        assert!(pk.to_multibase().starts_with('z'));
+        let b58 = |bytes: &[u8]| multibase::encode(multibase::Base::Base58Btc, bytes);
+        assert!(MlKem1024PublicKey::from_multibase(&b58(&pk.as_bytes()[1..])).is_err());
+        assert!(
+            MlKem1024PublicKey::from_multibase(&b58(&[0xffu8; MLKEM1024_PUBLIC_KEY_LEN])).is_err()
+        );
+        let base64 = multibase::encode(multibase::Base::Base64Url, pk.as_bytes());
+        assert!(MlKem1024PublicKey::from_multibase(&base64).is_err());
     }
 
     /// Golden vectors (`tests/fixtures/sealed_transfer_v3.json`): the key a fixed

@@ -335,7 +335,7 @@ async fn vti_acl_071_a_departed_granters_git_grants_are_reviewed_then_withdrawn(
         .review
         .as_mut()
         .unwrap()
-        .deadline = "2020-01-01T00:00:00Z".parse().unwrap();
+        .deadline = affinidi_time::parse_rfc3339("2020-01-01T00:00:00Z").unwrap();
     store_acl_entry(&f.vtc.state.acl_ks, &stranger)
         .await
         .unwrap();

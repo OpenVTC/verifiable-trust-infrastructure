@@ -1581,6 +1581,9 @@ pub async fn run_with(
         // The plan sweep destroys a reaped plan's pending role keys, checking
         // the custodian records kept beside the key records (key-roles step 5).
         let storage_keys_ks = store.keyspace(crate::keyspaces::KEYS)?;
+        // The provisioning answer sweep spends an expired answer's nonce
+        // before it drops the answer (#3387 review, L3).
+        let storage_sealed_nonces_ks = store.keyspace(crate::keyspaces::SEALED_NONCES)?;
         let storage_notifications_ks = store.keyspace(crate::keyspaces::NOTIFICATIONS)?;
         let storage_notifications_retain_days = config.notifications.retain_lapsed_days;
         let storage_room_groups_ks = store.keyspace(crate::keyspaces::ROOM_GROUPS)?;
@@ -1960,7 +1963,7 @@ pub async fn run_with(
             // has no policy yet. Idempotent; never clobbers an operator upload.
             crate::policy::install_default_policy(
                 &app_state.policy_ks,
-                &chrono::Utc::now().to_rfc3339(),
+                &vta_sdk::tt_time::now_rfc3339_offset(),
             )
             .await?;
 
@@ -1983,7 +1986,7 @@ pub async fn run_with(
                     &app_state.policy_ks,
                     &cfg.policy.approvals,
                     &cfg.policy.approver_sets,
-                    &chrono::Utc::now().to_rfc3339(),
+                    &vta_sdk::tt_time::now_rfc3339_offset(),
                 )
                 .await?;
             }
@@ -1996,7 +1999,7 @@ pub async fn run_with(
             // online way to fix the rules.
             match vta_policy::approvals::migrate_retired_task_types(
                 &app_state.policy_ks,
-                &chrono::Utc::now().to_rfc3339(),
+                &vta_sdk::tt_time::now_rfc3339_offset(),
             )
             .await
             {
@@ -2365,6 +2368,7 @@ pub async fn run_with(
                     storage_witness_sessions_ks,
                     storage_dids_plans_ks,
                     storage_keys_ks,
+                    storage_sealed_nonces_ks,
                     storage_notifications_ks,
                     storage_notifications_retain_days,
                     storage_room_groups_ks,
@@ -2580,6 +2584,7 @@ fn run_storage_thread(
     witness_sessions_ks: KeyspaceHandle,
     dids_plans_ks: KeyspaceHandle,
     keys_ks: KeyspaceHandle,
+    #[cfg_attr(not(feature = "webvh"), allow(unused_variables))] sealed_nonces_ks: KeyspaceHandle,
     notifications_ks: KeyspaceHandle,
     notifications_retain_days: u32,
     room_groups_ks: KeyspaceHandle,
@@ -2670,7 +2675,7 @@ fn run_storage_thread(
                         // is the steady-state size.
                         match vti_trust_task_server::accepted_store::sweep_expired(
                             &accepted_ids_ks,
-                            std::time::SystemTime::from(chrono::Utc::now()),
+                            crate::clock::now(),
                         )
                         .await
                         {
@@ -2710,7 +2715,7 @@ fn run_storage_thread(
                         // query writes one.
                         match crate::operations::credential_exchange::pending::sweep(
                             &vault_ks,
-                            chrono::Utc::now(),
+                            crate::clock::now(),
                         )
                         .await
                         {
@@ -2724,7 +2729,7 @@ fn run_storage_thread(
                         // retire each face that leaves worn nowhere. Reads already
                         // treat a lapsed binding as cleared; this makes it durable
                         // and does the retiring (persona/binding/set, `until`).
-                        match persona.expire_bindings(chrono::Utc::now()).await {
+                        match persona.expire_bindings(std::time::SystemTime::now()).await {
                             Ok(lapsed) if !lapsed.is_empty() => {
                                 for l in &lapsed {
                                     let detail = format!(
@@ -2770,7 +2775,7 @@ fn run_storage_thread(
                         // session documents name both relationship DIDs.
                         match crate::operations::witness::sweep_expired(
                             &witness_sessions_ks,
-                            chrono::Utc::now(),
+                            crate::clock::now(),
                         )
                         .await
                         {
@@ -2786,7 +2791,7 @@ fn run_storage_thread(
                             &dids_plans_ks,
                             &keys_ks,
                             &audit_sink,
-                            chrono::Utc::now().timestamp(),
+                            crate::clock::now_secs(),
                         )
                         .await
                         {
@@ -2815,13 +2820,31 @@ fn run_storage_thread(
                             }
                             Err(e) => warn!("dids plan sweeper error: {e}"),
                         }
+                        // Drop key-role provisioning answers kept past their
+                        // expiry (#3378 re-review, L-A), each nonce spent
+                        // first (#3387 review, L3); a creation not yet sealed
+                        // is left for its request to resume.
+                        #[cfg(feature = "webvh")]
+                        match crate::operations::did_webvh::key_roles::sweep_sealed_provisions(
+                            &dids_plans_ks,
+                            &sealed_nonces_ks,
+                            crate::clock::now_secs(),
+                        )
+                        .await
+                        {
+                            Ok(n) if n > 0 => {
+                                debug!(removed = n, "provisioning answer sweeper")
+                            }
+                            Ok(_) => {}
+                            Err(e) => warn!("provisioning answer sweeper error: {e}"),
+                        }
                         // Discard held notifications that lapsed or were withdrawn
                         // longer ago than `[notifications] retain_lapsed_days`
                         // (VTI-NTF-052).
                         match crate::operations::notifications::sweep_lapsed(
                             &notifications_ks,
                             notifications_retain_days,
-                            chrono::Utc::now(),
+                            crate::clock::now(),
                         )
                         .await
                         {
@@ -2835,7 +2858,7 @@ fn run_storage_thread(
                         // when nobody asks again.
                         match crate::operations::room_groups::sweep_retained_admissions(
                             &room_groups_ks,
-                            u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0),
+                            u64::try_from(crate::clock::now_secs()).unwrap_or(0),
                         )
                         .await
                         {
@@ -2848,7 +2871,7 @@ fn run_storage_thread(
                         // (`voting/_shared/0.1` CONVENTIONS §5 item 3).
                         match crate::operations::pcs_voter::sweep(
                             &pcs_engine_ks,
-                            chrono::Utc::now(),
+                            crate::clock::now(),
                         )
                         .await
                         {
@@ -4320,7 +4343,7 @@ pub(crate) const VTA_IDENTITY_ACTOR: &str = "internal:vta-identity";
 ///
 /// The one place an own ML-KEM-1024 secret is loaded: at boot, when a
 /// `keys/add` applies, and when the completion of an own-DID entry promotes
-/// one (`vta/webvh/dids/update/1.3`'s minted key, or a rotation's successor —
+/// one (`vta/webvh/dids/update/1.4`'s minted key, or a rotation's successor —
 /// `rotate::try_complete_own_rotation`). `channel` names the caller in the
 /// custody audit row.
 pub(crate) async fn load_own_ml_kem_secrets(
@@ -5536,6 +5559,83 @@ mod tests {
         );
     }
 
+    /// VTI-KEY-196, VTI-KEY-150: the first boot of a VTA whose own did:webvh
+    /// setup minted at level 2 loads its keys by role from a document with no
+    /// level-1 convention in it — `operational` as the authentication key,
+    /// the first `messaging` key as the key-agreement key — and holds no
+    /// attestation key resident.
+    #[cfg(feature = "setup")]
+    #[tokio::test]
+    async fn boot_loads_a_fresh_level_two_identity_by_role() {
+        use crate::operations::did_webvh::key_roles::{OwnKeyRoleIdentity, create_own_identity};
+        let (mut state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        state.did_resolver = Some(
+            DIDCacheClient::new(
+                affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
+            )
+            .await
+            .unwrap(),
+        );
+        state.config.write().await.vta_did = None;
+        let did = {
+            let config = state.config.read().await;
+            let deps = crate::operations::did_webvh::CreateDidWebvhDeps::from_app_state(
+                &state,
+                &config,
+                state.did_resolver.as_ref().unwrap(),
+            );
+            create_own_identity(
+                &deps,
+                &state.dids_plans_ks,
+                &crate::first_boot::FirstBootAuthority::for_tests(),
+                OwnKeyRoleIdentity::new("https://vta.example/", Vec::new(), false),
+            )
+            .await
+            .expect("minted at level 2")
+            .did
+        };
+        let log = crate::webvh_store::get_did_log(&state.webvh_ks, &did)
+            .await
+            .unwrap()
+            .unwrap();
+        let entry: serde_json::Value = serde_json::from_str(log.lines().next().unwrap()).unwrap();
+        let doc = &entry["state"];
+
+        let mut config = state.config.read().await.clone();
+        config.vta_did = Some(did.clone());
+        let auth = init_auth(
+            &config,
+            &state.key_engine,
+            &state.keys_ks,
+            &state.contexts_ks,
+            &state.audit_sink,
+            Some(&state.webvh_ks),
+            None,
+        )
+        .await;
+        assert_eq!(
+            auth.signing_vm_id.as_deref(),
+            doc["authentication"][0].as_str(),
+            "the operational key authenticates"
+        );
+        assert_eq!(
+            auth.ka_vm_id.as_deref(),
+            doc["keyAgreement"][0].as_str(),
+            "the messaging key agrees keys"
+        );
+        for id in doc["assertionMethod"].as_array().unwrap() {
+            assert!(
+                !auth.held_ids.iter().any(|h| id == h),
+                "an attestation key is never resident: {id}"
+            );
+        }
+        assert!(
+            auth.held_ids.iter().all(|h| !h.ends_with("#key-0")),
+            "{:?}",
+            auth.held_ids
+        );
+    }
+
     /// The VTA's own identity keys load through key custody's record door
     /// (rule 6): a signing record in the `vta` context whose path lies in
     /// another context's subtree is refused at boot and audited, rather than
@@ -5561,8 +5661,8 @@ mod tests {
                     parent: None,
                     base_path: "m/26'/2'/0'".into(),
                     index: 0,
-                    created_at: std::time::SystemTime::from(chrono::Utc::now()),
-                    updated_at: std::time::SystemTime::from(chrono::Utc::now()),
+                    created_at: crate::clock::now(),
+                    updated_at: crate::clock::now(),
                     context_policy: None,
                 },
             )

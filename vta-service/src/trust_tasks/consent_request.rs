@@ -87,9 +87,11 @@ pub(super) async fn mint_signed_requests(
 
     let class_value = serde_json::to_value(class)
         .map_err(|e| AppError::Internal(format!("serialize task class: {e}")))?;
-    let expires_at = chrono::DateTime::from_timestamp(pending.expires_at as i64, 0)
-        .ok_or_else(|| AppError::Internal("consent expiry out of range".into()))?
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let expires_at = i64::try_from(pending.expires_at)
+        .ok()
+        .and_then(crate::clock::from_unix_secs)
+        .map(crate::clock::rfc3339_secs)
+        .ok_or_else(|| AppError::Internal("consent expiry out of range".into()))?;
 
     let mut signed = Vec::new();
     for approver in members {
@@ -130,7 +132,7 @@ pub(super) async fn mint_signed_requests(
             "type": TASK_CONSENT_REQUEST_0_1,
             "issuer": vta_did,
             "recipient": approver,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         });
         if let Some(parent) = parent_thread_id {
@@ -354,7 +356,7 @@ pub(super) async fn push_granted(
             "type": TASK_CONSENT_GRANTED_0_1,
             "threadId": correlator,
             "recipient": requester,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {
                 "status": "granted",
                 "payloadDigest": wire_digest,

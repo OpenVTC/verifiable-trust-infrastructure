@@ -382,7 +382,7 @@ async fn hcp_10_a_round_trip_keeps_tombstones_and_drops_token_hashes() {
     let hcp = HcpStores::open_with(|n| source_target.keyspace(n)).unwrap();
     let grant = GrantId::mint();
     let token = AccessToken::mint();
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     hcp.insert_token(
         &token.hash(),
         &TokenRecord {
@@ -532,12 +532,21 @@ async fn a_restore_into_an_enclave_writes_what_its_boot_reads() {
     let source = open_test_store().await;
     let mut config = test_app_config(source.data_dir.clone());
     config.vta_did = Some("did:webvh:scid:example.com".into());
+    let source_webvh = target_for(&source, BackupEnvironment::Hardened, &SOURCE_SEED)
+        .keyspace(vta_keyspaces::WEBVH)
+        .unwrap();
     put(
-        &target_for(&source, BackupEnvironment::Hardened, &SOURCE_SEED)
-            .keyspace(vta_keyspaces::WEBVH)
-            .unwrap(),
+        &source_webvh,
         "log:did:webvh:scid:example.com",
         b"{\"versionId\":\"1-abc\"}",
+    )
+    .await;
+    // A key-role identity (minted at level 2, or raised): the marker that
+    // makes boot read the document strictly (`webvh_store::mark_own_raised`).
+    put(
+        &source_webvh,
+        "own_raised:did:webvh:scid:example.com",
+        b"plan-1",
     )
     .await;
     let payload = export_from(&source, BackupEnvironment::Hardened, &config).await;
@@ -561,6 +570,18 @@ async fn a_restore_into_an_enclave_writes_what_its_boot_reads() {
             .as_deref(),
         Some(&b"{\"versionId\":\"1-abc\"}"[..]),
         "the parent-side proxy serves the log from the bootstrap copy"
+    );
+    assert_eq!(
+        get(
+            &after.keyspace(vta_keyspaces::WEBVH).unwrap(),
+            "own_raised:did:webvh:scid:example.com"
+        )
+        .await
+        .as_deref(),
+        Some(&b"plan-1"[..]),
+        "a key-role identity's raise marker comes with its two rows: without it the \
+         restored enclave would read its own document leniently and could sign with \
+         level-1 keys a raise retired"
     );
     assert!(
         get(&keys, restore::TEE_CARVEOUT_CLOSED_KEY).await.is_some(),
@@ -927,7 +948,7 @@ async fn a_v1_backup_restores_with_its_fidelity() {
 #[tokio::test]
 async fn replacing_an_identity_detaches_hosted_dids() {
     let source = open_test_store().await;
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let record = vta_sdk::webvh::WebvhDidRecord {
         did: "did:webvh:scid:host.example".into(),
         server_id: "prod".into(),
@@ -938,8 +959,8 @@ async fn replacing_an_identity_detaches_hosted_dids() {
         log_entry_count: 1,
         pre_rotation_count: 0,
         next_fragment_id: 1,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED)
         .keyspace(vta_keyspaces::WEBVH)
@@ -1005,7 +1026,7 @@ async fn replacing_an_identity_detaches_hosted_dids() {
 #[tokio::test]
 async fn a_move_keeps_hosted_dids_attached() {
     let source = open_test_store().await;
-    let now = chrono::Utc::now();
+    let now = affinidi_time::now();
     let record = vta_sdk::webvh::WebvhDidRecord {
         did: "did:webvh:scid:host.example".into(),
         server_id: "prod".into(),
@@ -1016,8 +1037,8 @@ async fn a_move_keeps_hosted_dids_attached() {
         log_entry_count: 1,
         pre_rotation_count: 0,
         next_fragment_id: 1,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     target_for(&source, BackupEnvironment::Plain, &SOURCE_SEED)
         .keyspace(vta_keyspaces::WEBVH)

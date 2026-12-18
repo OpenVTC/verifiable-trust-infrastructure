@@ -125,6 +125,7 @@ fn payload_kind(p: &SealedPayloadV1) -> &'static str {
         SealedPayloadV1::RawPrivateKey(_) => "RawPrivateKey",
         SealedPayloadV1::TemplateBootstrap(_) => "TemplateBootstrap",
         SealedPayloadV1::TemplateBootstrapV2(_) => "TemplateBootstrapV2",
+        SealedPayloadV1::TemplateBootstrapKeyRoles(_) => "TemplateBootstrapKeyRoles",
         SealedPayloadV1::AdminRotation(_) => "AdminRotation",
         SealedPayloadV1::IssuedCredential(_) => "IssuedCredential",
         SealedPayloadV1::MessagingBridgeCredentials(_) => "MessagingBridgeCredentials",

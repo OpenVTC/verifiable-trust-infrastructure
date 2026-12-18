@@ -115,6 +115,14 @@ const NOT_PRODUCED: &[(&str, &str)] = &[
         "https://trusttasks.org/spec/provision/integration/0.2",
         "listed in `spec_pin_census::NOT_PINNED`: a historical wire form, never sent",
     ),
+    (
+        "https://trusttasks.org/spec/vta/webvh/dids/update/1.2",
+        "listed in `spec_pin_census::NOT_PINNED`: retired, named only so its approval rules gate 1.4",
+    ),
+    (
+        "https://trusttasks.org/spec/vta/webvh/dids/update/1.3",
+        "listed in `spec_pin_census::NOT_PINNED`: retired, named only so its approval rules gate 1.4",
+    ),
 ];
 
 /// Repo root, from this test binary's manifest directory.

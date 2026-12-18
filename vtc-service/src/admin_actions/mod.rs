@@ -123,10 +123,12 @@ pub mod codes {
         a::acknowledge::v0_3::error_codes::ALREADY_ACKNOWLEDGED.code;
 }
 
+use crate::clock;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
@@ -2201,12 +2203,9 @@ async fn effect_audited(
     exec_id: &str,
     created_at: u64,
 ) -> Result<bool, AppError> {
-    let from = chrono::DateTime::<chrono::Utc>::from_timestamp(
-        created_at.saturating_sub(EFFECT_SEEK_MARGIN_SECS) as i64,
-        0,
-    )
-    .map(|t| format!("{}:", t.to_rfc3339()).into_bytes())
-    .unwrap_or_default();
+    let from = clock::from_unix_secs(created_at.saturating_sub(EFFECT_SEEK_MARGIN_SECS) as i64)
+        .map(|t| format!("{}:", clock::rfc3339_offset(t)).into_bytes())
+        .unwrap_or_default();
     for (_, value) in state.audit_ks.range_from_raw(from).await? {
         let Ok(env) = serde_json::from_slice::<vtc_audit::AuditEnvelope>(&value) else {
             continue;
@@ -2929,8 +2928,8 @@ async fn verify_evidence(
     }
 }
 
-fn epoch_utc(epoch: u64) -> chrono::DateTime<chrono::Utc> {
-    chrono::DateTime::from_timestamp(epoch as i64, 0).unwrap_or_default()
+fn epoch_utc(epoch: u64) -> SystemTime {
+    clock::from_unix_secs(epoch as i64).unwrap_or(UNIX_EPOCH)
 }
 
 // ─── cancelling ───────────────────────────────────────────────────────────
@@ -3566,7 +3565,7 @@ pub struct OperatorWrite {
     /// by the community's own DID.
     pub dids: Vec<String>,
     pub operator_host: String,
-    pub invoked_at: chrono::DateTime<chrono::Utc>,
+    pub invoked_at: SystemTime,
     /// The administrators holding a role when the write was made. `None` for
     /// an emergency bootstrap, which wiped them.
     pub acknowledgers: Option<Vec<String>>,
@@ -3666,7 +3665,7 @@ pub(crate) fn offline_write_record(
         "command": offline_write_command(write),
         "dids": dids,
         "host": host,
-        "writtenAt": write.invoked_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "writtenAt": clock::secs(write.invoked_at),
     });
     vti_specs::vtc::operator::offline_write::v0_2::Payload::validate_value(&record).map_err(
         |e| {
@@ -3717,7 +3716,7 @@ pub async fn raise_operator_item(
         json!({
             "command": write.command,
             "operatorHost": write.operator_host,
-            "invokedAt": write.invoked_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "invokedAt": clock::secs(write.invoked_at),
         })
     } else {
         offline_write_record(write, &vtc_did)?
@@ -4363,6 +4362,12 @@ pub(crate) async fn sign_requests(
             json!({ "eventId": rec.subject }),
             "Approving upholds the report and cancels the event; declining dismisses it.",
         ),
+        Act::RoomDidRetirementReview => (
+            "roomDidRetirementReview",
+            json!({ "roomId": rec.subject }),
+            "Approving asks the community's VTA again to delete the removed room's DID and keys; \
+             declining dismisses this item and the community keeps asking by itself.",
+        ),
         Act::DirectAdmission => (
             "memberAdmission",
             json!({ "subject": rec.subject }),
@@ -4471,7 +4476,7 @@ pub(crate) async fn sign_requests(
         vti_common::trust_task_push::state_delivery_expiry(
             &mut doc,
             request_delivery_window(rec),
-            std::time::SystemTime::from(chrono::Utc::now()),
+            SystemTime::now(),
         )?;
         // The operational key, under `authentication`: a request the VTC sends
         // as itself, not a credential it issues (VTI-KEY-106).
@@ -4517,9 +4522,7 @@ async fn audit(
 // ─── small helpers ───────────────────────────────────────────────────────
 
 pub(crate) fn rfc3339(epoch: u64) -> String {
-    chrono::DateTime::from_timestamp(epoch as i64, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    clock::secs(clock::from_unix_secs(epoch as i64).unwrap_or(UNIX_EPOCH))
 }
 
 fn human_duration(secs: u64) -> String {

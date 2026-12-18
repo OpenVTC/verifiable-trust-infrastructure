@@ -13,6 +13,14 @@
 //! The helpers that take `impl Into<SystemTime>` accept any time type that
 //! converts to one (chrono's `DateTime<Utc>` does), so a caller still on
 //! another time library converts at the call, not here.
+//!
+//! This is also the workspace's one home for the time helpers crates leaving
+//! chrono need (it sits under every crate that does, `vti-common` included):
+//! the forms chrono wrote ([`rfc3339_secs`], [`rfc3339_offset`], [`utc_date`],
+//! [`display_utc`]), and [`truncate_to_seconds`]. For serde, use
+//! `#[serde(with = "affinidi_time::serde_rfc3339")]` (or `serde_rfc3339_option`
+//! with `default`): it writes and reads exactly what chrono's serde did for a
+//! `DateTime<Utc>`, never `SystemTime`'s own `{secs_since_epoch, …}` struct.
 
 use std::time::SystemTime;
 
@@ -86,6 +94,19 @@ pub fn rfc3339_offset(instant: SystemTime) -> Result<String, TimeError> {
     Ok(text)
 }
 
+/// [`rfc3339_offset`] for an instant this process made or read back from its
+/// own store, where failing is not a case to handle.
+///
+/// # Panics
+///
+/// Only for a year outside 0000–9999.
+pub fn stamp_offset(instant: SystemTime) -> String {
+    match rfc3339_offset(instant) {
+        Ok(text) => text,
+        Err(e) => panic!("{instant:?} cannot be written as RFC 3339: {e}"),
+    }
+}
+
 /// The current time as [`rfc3339_offset`] writes it (chrono's
 /// `Utc::now().to_rfc3339()`).
 ///
@@ -105,6 +126,30 @@ pub fn now_rfc3339_offset() -> String {
 /// instant the platform cannot hold in whole seconds is returned unchanged.
 pub fn truncate_to_seconds(instant: SystemTime) -> SystemTime {
     affinidi_time::from_unix_seconds(affinidi_time::unix_seconds(instant)).unwrap_or(instant)
+}
+
+/// The UTC calendar day `instant` falls on, as `YYYY-MM-DD`: what chrono's
+/// `format("%Y-%m-%d")` wrote for a `DateTime<Utc>` (a day-keyed counter, a
+/// dated file name). Fails only for a year outside 0000–9999.
+pub fn utc_date(instant: SystemTime) -> Result<String, TimeError> {
+    let mut text = affinidi_time::format_rfc3339_secs(instant)?;
+    // `YYYY-MM-DDTHH:MM:SSZ`: the date is the first ten characters.
+    text.truncate(10);
+    Ok(text)
+}
+
+/// `instant` for a person to read in a message or a log line, in UTC to whole
+/// seconds: `2026-12-13 05:00:00 UTC`, the layout of chrono's `Display` for a
+/// `DateTime<Utc>` without its fraction of a second. Never fails: an instant
+/// RFC 3339 cannot write (a year past 9999) shows its `Debug` form. Not for
+/// anything stored, signed or parsed back — use [`to_timestamp`] or
+/// [`rfc3339_secs`] there.
+pub fn display_utc(instant: SystemTime) -> String {
+    match affinidi_time::format_rfc3339_secs(instant) {
+        // `YYYY-MM-DDTHH:MM:SSZ`
+        Ok(text) => format!("{} {} UTC", &text[..10], &text[11..19]),
+        Err(_) => format!("{instant:?}"),
+    }
 }
 
 /// An HTTP-date (RFC 9110 §5.6.7: `Sun, 06 Nov 1994 08:49:37 GMT`, the form of
@@ -157,6 +202,7 @@ mod tests {
         );
         // `to_rfc3339()`: `+00:00`, as many fractional digits as needed.
         assert_eq!(rfc3339_offset(t).unwrap(), "2026-12-13T05:00:00+00:00");
+        assert_eq!(stamp_offset(t), "2026-12-13T05:00:00+00:00");
         assert_eq!(
             rfc3339_offset(at(1_797_138_000, 250_000_000)).unwrap(),
             "2026-12-13T05:00:00.250+00:00"
@@ -166,6 +212,18 @@ mod tests {
             "2026-12-13T05:00:00.000001+00:00"
         );
         assert!(now_rfc3339_secs().ends_with('Z'));
+    }
+
+    #[test]
+    fn writes_dates_and_display_forms() {
+        let t = at(1_797_138_000, 999_999_999); // 2026-12-13T05:00:00.999999999Z
+        assert_eq!(utc_date(t).unwrap(), "2026-12-13");
+        assert_eq!(display_utc(t), "2026-12-13 05:00:00 UTC");
+        // The day before the epoch is a whole day earlier, not truncated to it.
+        assert_eq!(
+            utc_date(UNIX_EPOCH - Duration::from_secs(1)).unwrap(),
+            "1969-12-31"
+        );
     }
 
     #[test]

@@ -1045,10 +1045,16 @@ interleaved because D4 pulls them forward.
    with `keys/import/0.3` served without `privateKeyJwe`
    (trustoverip/dtgwg-trust-tasks-tf#1518; #3184). Still to come: removing the
    JWE opener once `keys/import` 0.1 and 0.2 are unpinned (deprecated,
-   the SDK on 0.3: #3186). `external/credentials/issue/0.4` seals v2 to an
-   `XWingKeyAgreementKey2026` key-agreement method a DID template may publish,
-   derived from the DID's X25519 key-agreement secret and re-derived on
-   rotation (trustoverip/dtgwg-trust-tasks-tf#1519; #3187, #3189).
+   the SDK on 0.3: #3186). `external/credentials/issue/0.4` sealed v2 to an
+   `XWingKeyAgreementKey2026` key-agreement method derived from the DID's
+   X25519 key-agreement secret (trustoverip/dtgwg-trust-tasks-tf#1519; #3187,
+   #3189). That key was no stronger than X25519, whose public key the same
+   document publishes, so it is withdrawn: `vta/webvh/dids/update/1.4` refuses
+   a derived X-Wing method (`derivedXWingKey`) and removes one on rotation or
+   with `xwingKeyAgreement: false`, no DID this VTA manages publishes a sealing
+   key, and `external/credentials/issue/0.5` seals v3 (ML-KEM-1024) to the
+   fresh `sealingKey` its request carries (#3333, #3351; the VTC storage
+   credentials, #3361).
    *Built:* the SDK suite, request key binding and downgrade refusal (#3090);
    `pnm`/`cnm`/`vta bootstrap request` ask for v2, producers seal what the
    request names, `--classical` for the TEE mnemonic export (#3092).
@@ -1180,6 +1186,97 @@ interleaved because D4 pulls them forward.
    the bindings its attestation key was signable through
    `keys/sign-document`.) Its `messaging` key, which signs nothing, is not
    bound yet.
+   *Slice 6, as built (decision B; the default was level 2 by the user's
+   decision of 2026-12-16, and is level 1 again since 2026-12-17 — see the
+   reversal below):* a new install mints its own did:webvh
+   (and its did:scid:vh alias) at level 2 (VTI-KEY-196, VTI-KEY-197,
+   VTI-KEY-223, VTI-KEY-224, VTI-VTA-008) unless it opts out with
+   `key_assurance_level = 1` on `[vta_did] kind = "create_webvh"` in a
+   `vta setup --from` file or Level 1 at the wizard's simple-mode "Key
+   assurance level" choice (whose default is Level 2). #3344 shipped it opt-in
+   behind decision D's default of 1; the user then decided that new VTAs and
+   services default to level 2, superseding D for new installs once vta-sdk
+   0.112.0, which carries the proof-set verifier (#3328), was released.
+   `default_key_assurance_level` is 2. A `--from` file that leaves the level
+   out but sets an advanced mode keeps level 1 (read off the raw TOML in
+   `parse_setup_inputs`), since those modes cannot be level 2; an explicit 2
+   beside one is refused. `portable = true` or a `pre_rotation_count` other
+   than 1 at an unset or explicit level 2 is refused, naming both fixes
+   (`key_assurance_level = 1`, or remove the setting) — refuse rather than
+   fall back, the coordinator's decision on the #3349 review (S1). The
+   setting's documentation, the example file, the wizard and setup's own
+   output warn, without refusing, that the VTA's credentials and
+   attestations carry an ML-DSA-44 + Ed25519 proof set which peers — the
+   mediator included — verify only with vta-sdk 0.112.0 or later, that
+   `key_assurance_level = 1` keeps the single-key layout, and that level-2
+   provisioning needs a super-admin. Setup mints
+   through the key-role creation path itself
+   (`did_webvh::key_roles::create_own_identity`): the `vta-key-roles` layout
+   with the ML-KEM-1024 key in `messaging` when DIDComm is on, setup's
+   services (TSP > DIDComm > REST, the hybrid profile on DIDComm when
+   enabled), pre-rotation on, the creation's own preview, plan, claim and
+   commit (role records, custodian bindings, the `did.create` audit), the
+   raise marker (`webvh_store::mark_own_raised`) written before the commit so
+   the identity is read strictly from its first boot. It skips the step-up a
+   network creation at level 2 is held for — there is no principal yet — on
+   the authority of a `setup::FirstBootAuthority` (since the TEE follow-up,
+   `first_boot::FirstBootAuthority`, below), whose constructor was private to
+   setup: `tests/it/first_boot_minter_census.rs` fails on any other reach, and a test shows a network `vta/dids/create/1.4` at level 2
+   still held. Boot needs nothing new: `self_keys` and `init_auth` map by role
+   (operational authenticates, messaging agrees keys, ML-KEM-1024 through
+   `load_own_ml_kem_secrets`), and an unreadable document refuses the start.
+   The advanced modes (existing keys, imported document or log) stay level 1
+   and are refused with an explicit level 2, as are `portable = true` and a
+   `pre_rotation_count` other than 1, which it would ignore; a `did:key` dev
+   VTA stays level 1, and `parse_setup_inputs` refuses a `key_assurance_level`
+   (or any field) on `create_did_key`, which serde would ignore on that unit
+   variant of an internally tagged enum. A failure after the minter begins
+   writing names the `data_dir_exists = "delete"` re-run. *The TEE first
+   boot, as built (the follow-up):* an enclave's `[tee.kms]
+   vta_did_template` mints at level 2 by default too; `[tee.kms]
+   key_assurance_level = 1` opts out, any other value refuses the boot, and
+   the setting is baked only, never in the fleet tenant overlay, which an
+   untrusted parent could otherwise use to lower the level. `vta_tee::did_autogen`,
+   below `vta-service`, keeps its store-wins, baked-DID and both-configured
+   checks and mints level 1 only; at level 2 it returns, and
+   `vta_service::tee_webvh::maybe_generate_key_role_vta_did`, called from
+   `vta-enclave`'s `main` after the did:webs step, mints through the same
+   `create_own_identity` (its `CreateDidWebvhDeps` built by hand before any
+   `AppState`, setup's services from the shared
+   `key_roles::own_level2_services`, ML-KEM-1024 when DIDComm is on, the raise
+   marker), writes `tee:vta_did` and `tee:did_log` to the `KEYS` and
+   `BOOTSTRAP` keyspaces as level 1 does, logs the vta-sdk 0.112.0 peer
+   warning, and adopts what an interrupted first boot committed (only an
+   identity carrying the marker). The token became
+   `first_boot::FirstBootAuthority`, with fields private to that module and
+   two constructors, `setup()` and `tee_first_boot()`, each with one caller;
+   the census pins both callers, and the TEE mint to `vta-enclave`'s `main`.
+   The webvh backfill leaves a key-role identity alone: copying the
+   first-entry `tee:did_log` over a lost log would hand the strict boot read a
+   document whose keys a rotation may have retired, so boot refuses instead. A
+   backup restore carries the marker as an ordinary `webvh` row beside the
+   two TEE rows.
+   *The default reversed (the user's decision of 2026-12-17):* the 12-17
+   nightlies showed the level-2 default breaking the operator guides. On a
+   level-2 VTA, provisioning an integration signs the authorization
+   credential through `vta/dids/attest` as the VTA's own identity
+   (VTI-VTA-009), which needs `sign-attestation` for the VTA's DID, i.e. a
+   super-admin — while `vtc setup` (and OpenVTC's setup) told the operator to
+   run a grant scoped to one context, which can never pass. And the nightly
+   mediator, DID host, trust registry and OpenVTC still embed vta-sdk
+   0.111.0, which cannot verify a level-2 VTA's proof sets. So new VTAs
+   default to level 1 again, in `vta setup` (the wizard's prompt lists
+   Level 1 first, and an unset `key_assurance_level` in a `--from` file is 1,
+   with `portable`, `pre_rotation_count` and the advanced modes accepted as
+   before) and in the enclave (an unset `[tee.kms] key_assurance_level` is
+   1). Level 2 stays available by choosing it explicitly, with the same
+   refusals beside it. Existing level-2 VTAs and their raise marker are
+   untouched: only the default for new installs changed. `vtc setup`'s hint
+   now prints the super-admin grant (`pnm acl create --did <did> --role admin
+   --expires 1h --handoff`, no `--contexts`) when the VTA's own DID is a
+   key-role identity, and on the VTA's refusal. This holds until peers ship
+   vta-sdk 0.112.0 or later and the VTC can run against a level-2 VTA
+   (services slices 3–4).
    *Slice 7, as built (decisions B and C: opt-in, no restart, no new DID):*
    `vta/dids/upgrade/1.3` raises the VTA's own did:webvh or did:scid identity
    in place (VTI-KEY-147); 1.1 and 1.2 still refuse it, naming 1.3, the only

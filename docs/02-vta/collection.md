@@ -202,6 +202,19 @@ pnm collection list    --context personal [--collector none]
   keys and leaves any claim in place. When the document names a different mediator the VTA
   collects at the new one; it does **not** yet keep collecting at the previous one for a period
   (a SHOULD of VTI-NTF-090).
+- **An identifier that no longer resolves.** The mediator authenticates a session by resolving
+  the identifier, so the VTA resolves it first, before it loads any key (and writes any
+  `key.internal_use` row). One that does not resolve is retried with the usual backoff, capped at
+  10 minutes, loading nothing. After **6** failures in a row it is **parked**: the VTA logs one
+  warning naming the identifier and the command that deletes it, then tries it only every
+  **6 hours**, so it starts collecting again by itself if the identifier comes back. A pass in
+  which no identifier resolves at all (two or more tried) is read as the resolver or the VTA's
+  network being down: it backs off, and counts only towards parking after **36** such passes (about six hours), so a VTA whose only collected identifiers are all gone still parks them. A session already open is closed
+  after its identifier fails to resolve **3** times in a row (or through **36** outage passes), counted at most once per retry interval. A VTA collecting for a single identifier cannot tell an outage from a retired identifier, so its failures always count. The VTA never deletes an identifier
+  because it does not resolve: a log that is no longer served looks the same as a host that is
+  down. The usual case is a purged community room whose DID the community could not retire
+  (#3179). Delete it, as an administrator of its context, with
+  `pnm did-mgmt dids delete <did> --yes`; the community also lists such a DID in its action list.
 - **Deletion** (VTI-NTF-090). Deleting a context ends its claims and drops its setting, so a
   context created again under the same id starts enabled; a deleted or deactivated DID
   stops being collected for on the collector's next pass, and its claims are swept.

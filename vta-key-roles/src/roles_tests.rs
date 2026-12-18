@@ -1,13 +1,12 @@
 //! The role model and the document: the registry, the renderer and the
 //! key-role-identity check, named by the requirement each holds.
 
-use chrono::{TimeZone, Utc};
 use serde_json::{Value, json};
 use vta_sdk::key_assurance::{
     Cap, History, KeyAssuranceLevel, RecoveryCommitment, VersionFacts, WitnessFact,
     establish_levels,
 };
-use vta_sdk::specs::vta::dids::create::v1_4::{
+use vta_sdk::specs::vta::dids::create::v1_5::{
     DidVerificationRelationship, IdentityKeyRole, KeyType,
 };
 
@@ -112,10 +111,10 @@ fn vti_key_075_no_role_permits_a_capability_relationship() {
     }
 }
 
-/// `vta/dids/_shared/0.4` CONVENTIONS §2.2: every signing role, `attestation`
+/// `vta/dids/_shared/0.5` CONVENTIONS §2.2: every signing role, `attestation`
 /// included (an `mldsa87` key signs `mldsa87-jcs-2024` proofs), takes ed25519,
-/// p256, mldsa44, mldsa65 and mldsa87; `messaging` takes x25519 and
-/// mlkem1024, and no signing role takes either.
+/// p256, mldsa44, mldsa65 and mldsa87; `messaging` takes x25519, mlkem1024
+/// and the TSP key mlkem768x25519, and no signing role takes any of them.
 #[test]
 fn conventions_2_2_algorithms_by_role() {
     let signing = [
@@ -134,9 +133,13 @@ fn conventions_2_2_algorithms_by_role() {
         assert!(signing.iter().all(|k| reg.accepts(*k)), "{role}");
         assert!(!reg.accepts(KeyType::X25519), "{role}");
         assert!(!reg.accepts(KeyType::Mlkem1024), "{role}");
+        assert!(!reg.accepts(KeyType::Mlkem768x25519), "{role}");
     }
     let messaging = registry::registration(IdentityKeyRole::Messaging).unwrap();
-    assert_eq!(messaging.key_types(), [KeyType::X25519, KeyType::Mlkem1024]);
+    assert_eq!(
+        messaging.key_types(),
+        [KeyType::X25519, KeyType::Mlkem1024, KeyType::Mlkem768x25519]
+    );
     assert!(
         registry::registration(IdentityKeyRole::Authenticator)
             .unwrap()
@@ -267,7 +270,7 @@ fn vti_key_071_a_key_reused_across_roles_is_refused() {
     let revoked = RevokedKey {
         key_type: k.key_type,
         public_key: k.public_key.clone(),
-        compromised_since: Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap(),
+        compromised_since: affinidi_time::parse_rfc3339("2026-12-01T00:00:00Z").unwrap(),
     };
     assert_eq!(
         render(&base(), &[k], &[revoked], &Assurance::RoleSeparated),
@@ -435,7 +438,7 @@ fn vti_key_126_127_a_revoked_key_keeps_its_method_with_revoked() {
     let revoked = RevokedKey {
         key_type: KeyType::Ed25519,
         public_key: vec![8; 32],
-        compromised_since: Utc.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).unwrap(),
+        compromised_since: affinidi_time::parse_rfc3339("2026-12-01T12:00:00Z").unwrap(),
     };
     let doc = render(&base(), &layout(), &[revoked], &Assurance::RoleSeparated).unwrap();
     let vms = doc["verificationMethod"].as_array().unwrap();

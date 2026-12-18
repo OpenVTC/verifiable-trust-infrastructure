@@ -15,6 +15,7 @@
 //! returned page; the next page returns entries strictly less than
 //! that key.
 
+use crate::clock;
 use serde::Serialize;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,13 +79,13 @@ impl AuditFilters for audit_list::Payload {
         field(
             self.from
                 .as_ref()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()).to_rfc3339())
+                .map(|t| clock::rfc3339_offset(t.system_time()))
                 .as_deref(),
         );
         field(
             self.to
                 .as_ref()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time()).to_rfc3339())
+                .map(|t| clock::rfc3339_offset(t.system_time()))
                 .as_deref(),
         );
         field(self.action.as_ref().map(|a| a.as_str()));
@@ -95,14 +96,12 @@ impl AuditFilters for audit_list::Payload {
     /// Does this envelope pass every supplied filter?
     fn matches(&self, env: &AuditEnvelope) -> bool {
         if let Some(from) = &self.from
-            && chrono::DateTime::<chrono::Utc>::from(env.timestamp)
-                < chrono::DateTime::<chrono::Utc>::from(from.system_time())
+            && env.timestamp < from.system_time()
         {
             return false;
         }
         if let Some(to) = &self.to
-            && chrono::DateTime::<chrono::Utc>::from(env.timestamp)
-                >= chrono::DateTime::<chrono::Utc>::from(to.system_time())
+            && env.timestamp >= to.system_time()
         {
             return false;
         }
@@ -187,7 +186,7 @@ impl From<&AuditEnvelope> for AuditEntry {
 
         Self {
             event_id: env.event_id.to_string(),
-            recorded_at: chrono::DateTime::<chrono::Utc>::from(env.timestamp).to_rfc3339(),
+            recorded_at: clock::rfc3339_offset(env.timestamp),
             action: action_of(env).to_owned(),
             actor: env.actor_did_plain.clone(),
             target: env.target_did_plain.clone(),
@@ -468,6 +467,11 @@ async fn verify_checkpoint_state(state: &AppState) -> CheckpointReport {
     // map lookup.
     let resolver = crate::credentials::vm_resolver::DidVmResolver::new(state.did_resolver.clone());
     let signer_vm = signer.assertion_method_id().to_string();
+    // At key assurance level 2 or 3 checkpoints are signed with the
+    // `operational` key (VTI-KEY-081), which is this signer's authentication
+    // key: that one is held locally too.
+    let auth_vm = signer.authentication_method_id().to_string();
+    let auth_public = signer.authentication_public_bytes().to_vec();
     let mut keys: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut unresolvable: Vec<String> = Vec::new();
     for vm in checkpoints
@@ -479,11 +483,25 @@ async fn verify_checkpoint_state(state: &AppState) -> CheckpointReport {
             keys.insert(vm, public.clone());
             continue;
         }
-        // A checkpoint attests the log's head: an assertionMethod key.
-        match resolver
+        if vm == auth_vm {
+            keys.insert(vm, auth_public.clone());
+            continue;
+        }
+        // A level-1 checkpoint was signed by the one key, listed under
+        // `assertionMethod`; a level-2 one by the `operational` key, listed
+        // under `authentication` only (VTI-KEY-081).
+        let resolved = match resolver
             .resolve_ed25519(&vm, vti_common::auth::ProofPurpose::AssertionMethod)
             .await
         {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => {
+                resolver
+                    .resolve_ed25519(&vm, vti_common::auth::ProofPurpose::Authentication)
+                    .await
+            }
+        };
+        match resolved {
             Ok(bytes) => {
                 keys.insert(vm, bytes);
             }
@@ -581,9 +599,7 @@ async fn verify_checkpoint_state(state: &AppState) -> CheckpointReport {
             verified_checkpoints,
             attested_entries: Some(attested_entries),
             unattested_entries: Some(unattested_entries),
-            newest_checkpoint_at: Some(
-                chrono::DateTime::<chrono::Utc>::from(checkpoint_at).to_rfc3339(),
-            ),
+            newest_checkpoint_at: Some(clock::rfc3339_offset(checkpoint_at)),
         },
         CheckpointAudit::Truncated { attested, found } => CheckpointReport {
             status: "truncated".to_string(),
@@ -594,8 +610,7 @@ async fn verify_checkpoint_state(state: &AppState) -> CheckpointReport {
             verified_checkpoints,
             attested_entries: Some(attested),
             unattested_entries: None,
-            newest_checkpoint_at: newest
-                .map(|c| chrono::DateTime::<chrono::Utc>::from(c.checkpoint_at).to_rfc3339()),
+            newest_checkpoint_at: newest.map(|c| clock::rfc3339_offset(c.checkpoint_at)),
         },
         CheckpointAudit::HeadMismatch {
             head_event_id,
@@ -616,8 +631,7 @@ async fn verify_checkpoint_state(state: &AppState) -> CheckpointReport {
             verified_checkpoints,
             attested_entries: newest.map(|c| c.entry_count),
             unattested_entries: None,
-            newest_checkpoint_at: newest
-                .map(|c| chrono::DateTime::<chrono::Utc>::from(c.checkpoint_at).to_rfc3339()),
+            newest_checkpoint_at: newest.map(|c| clock::rfc3339_offset(c.checkpoint_at)),
         },
     }
 }

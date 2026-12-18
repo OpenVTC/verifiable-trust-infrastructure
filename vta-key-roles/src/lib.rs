@@ -65,6 +65,7 @@ mod identity;
 pub mod key_use;
 pub mod listing;
 pub mod plan;
+pub mod posture;
 pub mod registry;
 mod render;
 pub mod retire;
@@ -72,6 +73,7 @@ pub mod revoke;
 pub mod role_keys;
 pub mod rotate;
 pub mod rotation_record;
+mod time_fmt;
 pub mod update;
 
 pub use identity::{

@@ -178,8 +178,8 @@ pub fn trigger_link(
 /// An RFC 3339 instant as epoch seconds.
 fn epoch_of(v: &Value) -> Option<i64> {
     v.as_str()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.timestamp())
+        .and_then(|s| affinidi_time::parse_rfc3339(s).ok())
+        .map(affinidi_time::unix_seconds)
 }
 
 /// The local part of a refusal code: `auth/oob/redeem:pending` → `pending`.

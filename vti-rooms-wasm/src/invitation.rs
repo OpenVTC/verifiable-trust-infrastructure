@@ -65,7 +65,6 @@
 //!   parameter exists rather than this module growing an HTTP client it could not use.
 
 use affinidi_data_integrity::crypto_suites::CryptoSuite;
-use chrono::Utc;
 use dtg_credentials::{DTGCredential, DTGCredentialType};
 
 /// The cryptosuites an invitation's proof may use: the ones VTI verifies policy for. The same
@@ -234,12 +233,12 @@ pub fn verify(
     }
 
     // 4. In window, and the proof verifies.
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let common = credential.credential();
-    if common.valid_from > now {
+    if common.valid_from() > now {
         return Err("the invitation is not valid yet".into());
     }
-    if let Some(until) = common.valid_until
+    if let Some(until) = common.valid_until()
         && until < now
     {
         return Err("the invitation has expired".into());

@@ -13,7 +13,8 @@ pub enum AssuranceUse<'a> {
     /// An attestation artefact of this kind — a credential type, `statusList`,
     /// an endorsement — as the verifier names its kinds.
     Attestation(&'a str),
-    /// Operational material: a Trust Task response, a message, an invitation.
+    /// Operational material: a Trust Task response, a message, an invitation
+    /// link (an invitation credential is an attestation artefact, VTI-KEY-080).
     Operational,
 }
 

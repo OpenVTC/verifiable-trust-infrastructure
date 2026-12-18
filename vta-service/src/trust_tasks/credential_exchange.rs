@@ -186,7 +186,7 @@ async fn push_step(
         vti_common::trust_task_push::state_delivery_expiry(
             &mut doc_value,
             EXCHANGE_DELIVER_BY,
-            std::time::SystemTime::from(chrono::Utc::now()),
+            affinidi_time::now(),
         )?;
         if !super::sign_outbound_request(state, &mut doc_value).await {
             return Err(AppError::Internal(format!(
@@ -247,7 +247,7 @@ pub(super) async fn handle_offer(
         &own_authority(state).await,
         &body.credential_offer,
         &subject_did,
-        chrono::Utc::now(),
+        crate::clock::now(),
     )
     .await
     {
@@ -291,7 +291,7 @@ pub(super) async fn handle_issue(
         &body,
         state.did_resolver.as_ref(),
         Some(auth.did.clone()),
-        chrono::Utc::now(),
+        crate::clock::now(),
     )
     .await
     {
@@ -355,7 +355,7 @@ pub(super) async fn handle_query(
         &verifier_did,
         &policy,
         state.status_list_resolver.as_deref(),
-        chrono::Utc::now(),
+        crate::clock::now(),
     )
     .await
     {
@@ -405,7 +405,7 @@ pub(super) async fn handle_query(
                     &verifier_did,
                     requested,
                     &body,
-                    chrono::Utc::now(),
+                    crate::clock::now(),
                 )
                 .await
                 {
@@ -471,8 +471,8 @@ fn summarize(record: pending::PendingPresentation) -> PendingPresentationSummary
             .map(summarize_requested)
             .collect(),
         purpose: record.purpose,
-        created_at: std::time::SystemTime::from(record.created_at),
-        expires_at: std::time::SystemTime::from(record.expires_at),
+        created_at: record.created_at,
+        expires_at: record.expires_at,
     }
 }
 
@@ -502,7 +502,7 @@ pub(super) async fn handle_pending_list(
 
     // Only surface what the holder can still act on — terminal records are
     // deleted (delete-on-terminal), and approval refuses an expired deferral.
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let pending_out: Vec<PendingPresentationSummary> = records
         .into_iter()
         .filter(|r| r.status == pending::PendingStatus::Pending && r.expires_at > now)
@@ -561,7 +561,7 @@ pub(super) async fn handle_pending_approve(
         auth,
         &body.id,
         state.status_list_resolver.as_deref(),
-        chrono::Utc::now(),
+        crate::clock::now(),
     )
     .await
     {
@@ -638,7 +638,7 @@ mod tests {
             "type": type_uri,
             "issuer": ISSUER,
             "recipient": "did:example:vta",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         }))
         .expect("a Trust Task document")
@@ -914,8 +914,8 @@ mod tests {
                 parent: None,
                 base_path: "m/26'/2'/7'".into(),
                 index: 7,
-                created_at: std::time::SystemTime::from(chrono::Utc::now()),
-                updated_at: std::time::SystemTime::from(chrono::Utc::now()),
+                created_at: affinidi_time::now(),
+                updated_at: affinidi_time::now(),
                 context_policy: Some(vta_sdk::context_policy::ContextPolicy {
                     trusted_verifiers: Some(
                         ["did:web:someone-else.example".to_string()]

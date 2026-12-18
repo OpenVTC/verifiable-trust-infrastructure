@@ -47,7 +47,6 @@
 //! Every outcome is audited `did.keys.add` — applied, held, or refused with
 //! its code (CONVENTIONS §12) — and a stored preview `did.keys.preview`.
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::add::{AddKeyError, add_key, addable};
@@ -57,7 +56,7 @@ use vta_key_roles::plan::{
 };
 use vta_key_roles::role_keys::{KeySlot, PendingKey, RoleKeyRefusal, RoleKeyRequest};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
@@ -472,9 +471,7 @@ async fn add(
 }
 
 fn rfc3339(secs: i64) -> String {
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
+    crate::clock::unix_rfc3339_secs(secs)
 }
 
 fn digest(request: &Request<'_>) -> Result<String, KeyRoleAddError> {
@@ -557,7 +554,7 @@ async fn preview(
     .await?;
     let commitment = commitment_of(&successor.public_key_multibase)?;
 
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let preview_id = new_preview_id();
     let expires_at = now.saturating_add(DEFAULT_PLAN_TTL_SECS);
     let protection = derived_protection(deps.config);

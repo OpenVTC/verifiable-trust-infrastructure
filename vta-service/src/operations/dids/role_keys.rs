@@ -31,7 +31,7 @@
 //! Nothing is served yet: the first caller is `vta/dids/create/1.2`
 //! (key-roles plan, step 7).
 
-use chrono::Utc;
+use std::time::SystemTime;
 use vta_key_roles::plan::Plan;
 use vta_key_roles::registry::registration_by_name;
 use vta_key_roles::role_keys::{
@@ -43,7 +43,7 @@ use vta_key_roles::rotation_record::KeyRotationRecord;
 use vta_key_roles::sdk_key_type;
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::KeyPurpose;
-use vta_sdk::specs::vta::dids::create::v1_4::IdentityKeyRole;
+use vta_sdk::specs::vta::dids::create::v1_5::IdentityKeyRole;
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle};
 
@@ -368,7 +368,7 @@ pub async fn resolve_mark(
         {
             batch.require_unchanged(record_key.clone(), raw.to_vec());
             record.status = KeyStatus::Revoked;
-            record.updated_at = std::time::SystemTime::from(Utc::now());
+            record.updated_at = crate::clock::now();
             batch.insert(record_key, &record)?;
         }
     }
@@ -633,7 +633,7 @@ pub async fn mark_pending_retirements(
     if scope.retire.is_empty() && compromised.is_empty() {
         return Ok(());
     }
-    let marked_at = Utc::now().timestamp();
+    let marked_at = crate::clock::now_secs();
     #[cfg(test)]
     let marked_at = marked_at.saturating_add(mark_clock_skew(&plan.preview_id));
     if !compromise {
@@ -1146,7 +1146,7 @@ async fn activation_batch(
     level: KeyAssuranceLevel,
 ) -> Result<(Batch, Vec<String>, Vec<KeyRecord>), ActivateError> {
     let plan = plan.clone();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let mut batch = Batch::new();
     let mut key_ids = Vec::with_capacity(plan.pending_keys.len());
     let mut scheduled = Vec::new();
@@ -1240,7 +1240,7 @@ async fn activation_batch(
             "revoked with the revocation for compromise of that material",
         );
         stored.status = KeyStatus::Revoked;
-        stored.updated_at = now.into();
+        stored.updated_at = now;
         batch.require_unchanged(record_key.clone(), raw.to_vec());
         batch.insert(record_key, &stored)?;
         revoked_foreign.push(stored);
@@ -1248,7 +1248,7 @@ async fn activation_batch(
     for (raw_key, value, record) in scope.retire {
         let mut retired = record;
         retired.status = KeyStatus::Revoked;
-        retired.updated_at = std::time::SystemTime::from(now);
+        retired.updated_at = now;
         retired_ids.insert(retired.key_id.clone());
         batch.require_unchanged(raw_key.clone(), value);
         batch.insert(raw_key, &retired)?;
@@ -1260,7 +1260,7 @@ async fn activation_batch(
         &plan,
         did,
         &retired_ids,
-        now.timestamp(),
+        crate::clock::unix_secs(now),
         &mut batch,
     )
     .await?;
@@ -1293,7 +1293,7 @@ async fn schedule_switch(
     successor_id: &str,
     switch: &vta_key_roles::rotate::Switch,
     did: &str,
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
     batch: &mut Batch,
 ) -> Result<[KeySchedule; 2], ActivateError> {
     let role = key.role.clone();
@@ -1314,7 +1314,7 @@ async fn schedule_switch(
         .ok_or_else(|| {
             ActivateError::Unrecordable("a rotation activated with no published entry".into())
         })?;
-    let published_at = now.timestamp();
+    let published_at = crate::clock::unix_secs(now);
     let switch_at = switch.effective_activation(published_at);
     let side = |key_id: &str, side: ScheduleSide, counterpart: &str| KeySchedule {
         key_id: key_id.to_string(),
@@ -1485,9 +1485,9 @@ fn prepared_version_time(plan: &Plan) -> Option<i64> {
     let line = plan.prepared.as_ref()?.get("logEntry")?.as_str()?;
     let entry: serde_json::Value = serde_json::from_str(line).ok()?;
     let time = entry.get("versionTime")?.as_str()?;
-    chrono::DateTime::parse_from_rfc3339(time)
+    affinidi_time::parse_rfc3339(time)
         .ok()
-        .map(|t| t.timestamp())
+        .map(crate::clock::unix_secs)
 }
 
 /// The `versionId` of the entry `plan` publishes.
@@ -2063,6 +2063,7 @@ pub(crate) fn takes_foreign_records(plan: &Plan) -> bool {
     let task = vta_key_roles::plan::bare(&plan.type_uri);
     task == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1
         || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2
+        || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3
 }
 
 /// The `publicKeyMultibase` of each `revokeKey` of `plan`.
@@ -2243,7 +2244,7 @@ fn records_for(
     key: &PendingKey,
     did: &str,
     level: KeyAssuranceLevel,
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(KeyRecord, RoleBinding), ActivateError> {
     let Some(reg) = registration_by_name(&key.role) else {
         return Err(ActivateError::Unrecordable(format!("role `{}`", key.role)));
@@ -2293,8 +2294,8 @@ fn records_for(
         } else {
             KeyPurpose::DidVerificationMethod
         }),
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     let bound = RoleBinding {
         key_id,
@@ -2304,7 +2305,7 @@ fn records_for(
         assurance_level: level.number(),
         export,
         preview_id: plan.preview_id.clone(),
-        bound_at: now.timestamp(),
+        bound_at: crate::clock::unix_secs(now),
     };
     Ok((record, bound))
 }

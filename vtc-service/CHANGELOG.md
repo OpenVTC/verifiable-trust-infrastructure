@@ -2,6 +2,390 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.54.0...vtc-service-v0.55.0) — 2026-12-18
+
+
+### Added
+
+- **vta-sdk**: Post-quantum client did:peer, hybrid holder proofs and pq sessions ([#3399](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3399))
+
+* feat(vta-sdk): post-quantum client did:peer and hybrid holder proofs
+
+  A pq VTA requires a request that changes a posture or creates an
+  identity to carry a verifying ML-DSA proof from the issuer's own DID
+  (vta/dids/_shared/0.5 §21.5, pqRequired). A did:key holds one key, so a
+  client on one cannot sign that request.
+
+  - HolderKey::with_ml_dsa_65: the holder also signs with an ML-DSA-65
+    key of the same DID (VTI-KEY-103), and every proof it makes becomes a
+    proof set of its classical proof and an mldsa65-jcs-2024 one
+    (framework SPEC §4.7.4). signs_post_quantum says which.
+  - did_peer::mint_pq_client_peer: a did:peer:2 with an Ed25519
+    verification key (#key-1), an X25519 key-agreement key (#key-2) and an
+    ML-DSA-65 verification key (#key-3), no service; about 2,700
+    characters, inside auth/authenticate/0.4's 4,096.
+    pq_client_holder_key builds its hybrid holder key.
+
+  The set verifies all or nothing through the resolver that resolves
+  did:peer with no I/O. Sessions and pnm move onto it in follow-ups.
+
+- **vtc-service**: Sign credentials through an issuer chosen by key assurance level ([#3396](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3396))
+
+Services level-2 slice 3: every credential the community signs goes
+  through one Issuer, chosen by the signing identity's key assurance level.
+
+  - Level 1 signs locally, byte-identical to before. Level 2/3 signs
+    through vta/dids/attest over the VTA link; the reply is verified into
+    VerifiedAttestation against the refreshed document, with no retry and
+    no local fallback. Invitations at level 2 use the operational key
+    under authentication (VTI-KEY-081/106); auth/oob responses are refused
+    at level 2 (VTI-KEY-087). Group authorities, group credentials, badges
+    and tickets go through sign_held (keys/sign-document at level 1,
+    attest at level 2). Audit checkpoints use the operational key at
+    level 2.
+  - The highest level ever read for a DID is kept as a floor
+    (key_assurance_floor:<did>); a lower read is ignored with a
+    security_alert, so a DID once seen at level 2 never signs locally. The
+    community's own DID takes the higher of its local did.jsonl and the
+    resolver. Level cache TTL 300 s. A role-less community bundle whose
+    document cannot be read, with a floor below 2, is treated as level 1.
+  - Status lists are signed on change, not per GET. The stored copy's
+    digest binds the list, issuer, level and signing keys; GET serves the
+    stored copy immediately after checking it against its digest. On
+    signing failure the last copy is served with an alert and a
+    diagnostics flag that goes false; an unsigned change older than 15
+    minutes answers 503 (Bitstring Status List v1.0 §3.2).
+  - Admission and invitation reserve a status-list slot under the lock,
+    sign outside it and release the slot on failure, so revocations never
+    queue behind a VTA call.
+  - issuer_census fails on any production signing call outside the issuer.
+
+
+
+### Build & CI
+
+- **deps**: Trust-tasks-rs 0.48, trust-tasks-build 0.5, messaging-sdk 0.58 and tdk 0.60 ([#3403](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3403))
+
+* build(deps)!: trust-tasks-rs 0.48, trust-tasks-build 0.5, messaging-sdk 0.58 and tdk 0.60
+
+  Move the workspace to the trust-tasks-rs 0.48 generation:
+
+  - affinidi-tdk 0.60 and affinidi-messaging-sdk 0.58
+  - trust-tasks-rs 0.48, with its siblings on the same generation:
+    trust-tasks-capability-client 0.48, trust-tasks-https 0.49,
+    trust-tasks-didcomm 0.50, trust-tasks-tsp 0.50 (trust-tasks-proof 0.50
+    follows through them)
+  - trust-tasks-build 0.5
+
+
+
+### Fixed
+
+- Park unresolvable room DIDs at the VTA, retry and surface their retirement at the VTC ([#3179](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3179)) ([#3405](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3405))
+
+A community room's DID stayed at the community's VTA after a purge: the VTA deletes a DID only for an administrator of its context, and the community's entry there is not one. With the served log gone, the VTA's collector retried a DID that 404s without limit, loading its keys and writing audit rows each attempt. On one staging stack that filled the volume and poisoned the store ([#3179](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3179)).
+
+  VTA collector (vta-service/src/messaging/collector.rs):
+  - an identifier is resolved before its keys are loaded, so one that does not resolve loads nothing;
+  - after 6 failures to resolve in a row it is parked: tried every 6 hours, with one warning naming the delete command;
+  - a pass where nothing resolves (two or more tried) counts as an outage, which counts only towards parking after 36 such passes;
+  - a held session closes after 3 failed resolutions (or 36 outage passes), counted at most once per retry interval;
+  - nothing deletes an identifier for not resolving.
+
+  VTA delete: vta/webvh/dids/delete now answers its declared notFound code for a DID it does not hold. It keeps details.reason not_found.
+
+  VTC room purge (vtc-service/src/rooms/community_lifecycle.rs):
+  - the retirement of the room's DID is asked before the served log goes, and the outcome is recorded first; it never holds the purge;
+  - notFound, in either the declared or the older form, counts as retired;
+  - a pending retirement is retried by the lifecycle worker (5 minutes doubling to a day; daily after a refusal);
+  - rooms removed earlier are picked up;
+  - a new action-list item, rooms.didRetirement.review (vtc.rooms.manage), is raised on a refusal or a day without an answer. It carries the fix command; approve retries, decline dismisses, and it closes by itself on success.
+
+  How a room's owner retires its identity in the end (rooms/owner/retire/0.1, VTI-KEY-064, VTI-VTA-021) follows separately.
+
+- **vtc-service**: Attest invitation credentials through the VTA at level 2 (VTI-KEY-080) ([#3401](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3401))
+
+## Why
+
+  trustoverip/dtgwg-vti-spec#195 (merged) made an invitation issued as a verifiable credential an **attestation artefact** (VTI-KEY-080 item 5). Before it, VTI-KEY-081 put invitations on the operational key, and VTI-KEY-107's request checks for an `authentication` proof are ones an invitation can never meet.
+
+  The community signed level-2 invitations with its operational key but checked presented invitations under `assertionMethod`, so it refused every invitation it issued at level 2. This was the open Appendix F row, and the last blocker before VTC setup can default to level 2.
+
+  ## Change
+
+  - **Signing:** `credentials::dtg::finalize` attests every credential through `Issuer::attest`, invitations included.
+    - **Level 1:** unchanged (the one key, same bytes).
+    - **Level 2 or 3:** the VTA signs the invitation with the attestation key through `vta/dids/attest`, as it signs membership credentials.
+  - **The verifier is unchanged.**
+  - **Slot handling:** the ambiguous-failure handling from #3397/#3398 now applies to invitations. A VTA failure that may have signed keeps the status-list slot.
+  - **Docs:** `docs/03-vtc/credentials.md`, the key-roles design note and the issuer census message are updated.
+
+- **vtc-service**: Settle at boot the status-list reservations a stopped process left ([#3398](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3398))
+
+The crash-window follow-up recorded in the review of #3397 (rev3397 L-B).
+
+  ## Problem
+  `status_list::reserve` marks a slot assigned, and the credential naming it is signed afterwards, outside the lock. If the process stopped in between, the slot stayed assigned with its bit clear. At level 2 the VTA may already have signed a VMC naming it. Such a credential would read valid and could never be revoked, because no record named its slot.
+
+  ## Changes
+  - **Pending set on the list row:** `StatusListState` gains a crate-private `pending: Vec<u32>` (`#[serde(default, skip_serializing_if = "Vec::is_empty")]`; not published, since the list digest reads only the bits).
+    - `reserve` adds the slot in the same row write that marks it assigned.
+    - `release`, `settle_unissued`'s keep, and the new `status_list::confirm_issued` remove it in the same row write as their own change, under the list's lock.
+    - So the record never outlives its slot: a slot freed and later taken by a direct allocator is never mistaken for an abandoned reservation. And an assigned slot is never missing its record.
+  - **Callers settle every reservation:**
+    - Admission calls `confirm_issued` only after `edit_member` stores `status_list_index`. If the member record cannot take the signed credentials (the member left meanwhile), the slot is kept (`settle_unissued(.., true)`).
+    - Invitations call `confirm_issued` after `store_invitation`. If the record cannot be stored, the slot is released at once, because the VIC is signed by the service's own key and reached nobody.
+  - **Boot sweep:** `status_list::pending::sweep` runs in `server.rs` on every stored list, whether or not `public_url` is set, before anything is served.
+    - A pending slot that a member's `status_list_index` or an invitation's `slot` names is left alone.
+    - Any other slot that is still assigned with its bit clear is kept, as an ambiguous failure is: bit set, counted in `keptSlots`, `security_alert` `status_list_slot_kept`.
+    - If the sweep cannot run, the service refuses to start.
+    - A `public_url` change re-points the same row, so its pending slots are still kept (the bit is the same bit).
+  - **Backup import:** the import runs the same sweep on the restored list, against the restored members and invitations.
+  - **Docs:** `docs/03-vtc/credentials.md` and the `vtc-service/CLAUDE.md` issuer line. `reserve`'s doc now states that the caller must settle every reservation.
+
+  **Not covered (follow-up):** badges, event tickets, endorsements, group authority and vetter grants still `allocate` directly and sign before recording, so the same crash window remains for them. The gap is recorded in `docs/03-vtc/credentials.md`.
+
+  `pending` is crate-private on a `#[non_exhaustive]` type, and `confirm_issued` and `SweepOutcome` (`#[non_exhaustive]`) are new. `release`, `settle_unissued` and `reserve` keep their signatures. Nothing here is breaking.
+
+  ## Review rounds
+  - 160605b14: the first version kept a separate `status_list_pending:` row. The review found it could outlive its reservation (a failed `store_state` after the record was written, or a release racing or failing the record's removal), so a direct allocator's slot could later be revoked. bcffc33af moves the set onto the row and also addresses the rest of that review: the sweep runs regardless of `public_url`, boot refuses on a sweep error, a failed invitation record is settled at once, the sweep runs after an import, and `reserve` is documented.
+
+  ## Tests (`status_list::pending::tests`)
+  - `a_reservation_a_stopped_process_left_is_kept_at_boot`:
+    - Three reservations are made. A member records one slot and an invitation another.
+    - The sweep keeps the third (bit set, assigned, `keptSlots == 1`) and leaves the issued slots untouched.
+    - Nothing stays pending, and a second sweep does nothing.
+  - `a_settled_reservation_leaves_nothing_pending`: a release, a keep and a confirm each leave nothing pending, and the sweep then does nothing.
+  - `a_released_slot_taken_by_another_allocator_is_not_kept`: the case from the first review.
+  - `a_reservation_from_before_a_url_change_is_still_kept`
+
+  ## Gates (at bcffc33af)
+  - `cargo fmt --all -- --check`: passed.
+  - `cargo clippy -p vtc-service --all-targets -- -D warnings`: passed.
+  - `VTC_SKIP_ADMIN_UI_BUILD=1 cargo nextest run -p vtc-service -p vtc-client`: 4214 passed and 12 failed. The 12 are the known failures that need the admin-UI and portal bundles: seven in `admin_ui::tests`, `member_portal::members_path_serves_the_portal_…`, `member_portal_oob::sign_in_config_names_the_link_host_…`, and three in `routing_modes::…`.
+  - `python3 scripts/check-docs.py`: passed.
+
+- **vtc-service**: Keep slots on ambiguous attests, persist the unpublished bound, cache status-list GETs, tighten floors ([#3397](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3397))
+
+The low-priority follow-ups from the review of #3396 (services slice 3: the VTC `Issuer`).
+
+  ## Changes
+
+
+
+## [0.54.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.53.0...vtc-service-v0.54.0) — 2026-12-17
+
+
+### Added
+
+- **vta-service**: Provision-integration mints key-role templates at level 2 ([#3378](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3378))
+
+provision-integration accepts a schemaVersion 3 key-role template and
+  mints a level-2 did:webvh integration through the VTA's own key-role
+  creation (preview, claim, publish, commit). Authority is unchanged: an
+  admin of the target context.
+
+  The operator's out-of-band context grant stands as the step-up (decision
+  D5, VTI-KEY-180 SHOULD) only when the caller is the holder the signed
+  request names: a ProvisioningGrant made by ProvisioningGrant::for_holder,
+  constructible only in provision-integration. A relayed request, by a
+  super-admin or a context admin, is refused before anything is minted, as
+  is a key-role template through the offline `vta bootstrap
+  provision-integration`.
+
+  The creation is recorded (dids_plans, provision:<holder>\0<nonce>) before
+  its claim, so a resubmission of the same signed request resumes it -
+  claims, re-publishes, commits or returns the committed identity - and
+  never mints twice (R2.1). The record goes when the bundle is sealed; a
+  spent nonce is refused before the mint. A failure between commit and
+  seal is audited.
+
+  The bundle is a new additive SealedPayloadV1 variant,
+  template_bootstrap_key_roles, carrying only the operational and
+  messaging keys (ML-KEM-1024 when the template has one), sealed at the
+  version the request names. It never carries an attestation key, the
+  update key or its successor (VTI-VTA-033, VTI-KEY-110/111/115); the
+  producer and both openers check it (check_deliverable), and the bootstrap
+  printers run the check before printing. The readback checks the published
+  publicKeyMultibase against the key. The vta-sdk opener and the VTC setup
+  accept it; the VTC default template is not switched. Level-1 templates
+  are untouched.
+
+
+
+### Fixed
+
+- **vta-tee**: Refuse a level-1 mint over an interrupted level-2 first boot; state the level-2 grant's risk ([#3385](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3385))
+
+Follow-up to #3382's review.
+
+  - vta_tee::did_autogen's level-1 path refuses (security_alert) only when
+    the vta context's DID carries the own-raise marker, read through
+    vta_webvh::webvh_store::own_raised: an interrupted level-2 first boot
+    is never re-minted at level 1, and is adopted at level 2. An interrupted
+    level-1 first boot (no marker) mints again with a plain warning; nothing
+    is published before tee:vta_did commits. tee:vta_did and the KEYS copy
+    of tee:did_log are written in one batch (the context lives in another
+    keyspace, so it is written first, as commented). vta-tee now depends on
+    vta-webvh (layer 4); the crate map and the keyspace owner census are
+    updated.
+  - The printed level-2 provisioning grant stays a full super-admin
+    (`pnm acl create --did <did> --role admin --expires 1h --handoff`):
+    the hand-off successor is capped at the setup key's capabilities
+    (VTI-ACL-055), so narrowing it would starve the integration's long-term
+    admin, and super-admin authority is role plus scope, not capabilities.
+    Every place that prints it now adds a one-line risk note
+    (vta_sdk::provision_client::grant::SUPER_ADMIN_GRANT_RISK).
+  - A vta-service test pins provisioning_refusal's text to the SDK's
+    is_attestation_refusal recogniser.
+  - The SDK's delete-then-create fix names its scope ("for a setup DID
+    scoped to one context"), and vtc setup says first, at level 2, that the
+    VTC does not support a level-2 VTA yet and recommends a level-1 VTA.
+
+
+
+## [0.53.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.52.0...vtc-service-v0.53.0) — 2026-12-17
+
+
+### Added
+
+- **vta-sdk**: Verify Trust Task proof sets, all or nothing (trust-tasks-rs 0.47, messaging-sdk 0.57) ([#3377](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3377))
+
+* chore(deps): trust-tasks-rs 0.47 / trust-tasks-proof 0.49 and did-common 0.6.6
+
+  TrustTask.proof is now a ProofOrSet (framework SPEC §4.7.4). Signers wrap
+  their one proof with .into(); the messaging/account/update document is
+  built as JSON, since its payload type is the messaging SDK's and is
+  generated for that SDK's own trust-tasks-rs.
+
+  affinidi-did-common 0.6.6 brings posture::crypto_posture, which the
+  proof-set verifier reads.
+
+
+
+### Changed
+
+- **vtc-service**: Keep time with SystemTime and jiff outside the spine modules ([#3380](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3380))
+
+Wave 3 (part B) of the chrono removal. Every module of vtc-service outside
+  the trust_tasks spine, rooms, git_ns, vetting, registry, join, credentials
+  and ceremony now keeps instants as std SystemTime and spans as std Duration,
+  together with the trust_tasks handler files that operate on these modules'
+  types (community_event_*, booking, resource, badge, board, board_anonymous,
+  election, directory, group, notification, member, signing_key,
+  wallet_session, oid4vp and event tasks). On top of part A ([#3373](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3373)) the
+  conversions at the boundary between the two halves are gone, and the last
+  chrono in part A's test code (conformance fixtures, the vetting, ceremony,
+  registry and git_ns test rows, and the community rooms, authority renewal,
+  join, vetting journey, room storage and usage report integration tests)
+  moves to SystemTime, so vtc-service no longer depends on chrono or
+  chrono-tz. The endorsement issuer hands its std validity straight to the
+  chrono-free DTG statement builders.
+
+  A crate-local `clock` module writes every instant exactly as chrono wrote it:
+  RFC 3339 with `Z` and automatic fraction digits (serde and json!), the
+  `+00:00` form `to_rfc3339` gave, whole-second stamps, `YYYY-MM-DD` dates,
+  iCal `YYYYMMDDTHHMMSSZ`, chrono's Display form in operator text, and signed
+  spans truncated toward zero. Arithmetic saturates and never panics on skew
+  or remote input. Persisted and wire fields use affinidi-time's serde_rfc3339
+  (and the `_option` form), and every json! value that was a DateTime is now
+  written through `clock::rfc3339`, so no SystemTime struct form reaches
+  storage, a response or a policy input.
+
+  Civil dates and IANA zones (booking pages, events and series, resources,
+  administrators' notes' followUp, dynamic-group dates, field values, the
+  anonymous period) are jiff 1.1 with its zone database bundled, as chrono-tz
+  bundled one. Local times resolve as chrono-tz did: an ambiguous time takes
+  the earlier instant and a skipped one moves forward a quarter hour at a
+  time. Zone names stay case-sensitive. vtc-service turns on jiff's std and
+  tzdb-bundle-always features on the workspace entry; the deny skips main
+  already has cover jiff-tzdb 0.1.
+
+  Fixture tests (old chrono-written JSON round-trips to the same JSON, every
+  timestamp byte for byte, at 0/3/6/9 fraction digits):
+  - chrono_wire_fixtures::a_member_record_round_trips
+  - chrono_wire_fixtures::an_endorsement_row_round_trips
+  - chrono_wire_fixtures::an_approver_round_trips
+  - chrono_wire_fixtures::a_resource_grant_round_trips
+  - chrono_wire_fixtures::a_group_and_a_membership_round_trip
+  - chrono_wire_fixtures::an_administrators_note_round_trips_with_its_follow_up_date
+  - chrono_wire_fixtures::a_badge_and_an_award_round_trip
+  - chrono_wire_fixtures::bookings_round_trip (resources and booking pages)
+  - chrono_wire_fixtures::an_event_registration_round_trips
+  - chrono_wire_fixtures::a_console_key_delegation_round_trips
+  and the formats and calendar rules in clock::tests: writes_as_chrono_did
+  (RFC 3339, +00:00, dates, Display, iCal), signed_spans_truncate_toward_zero,
+  arithmetic_saturates, resolves_local_times_as_chrono_tz_did (New York gap
+  and fold), reads_zones_as_chrono_tz_did, parses_local_times_as_chrono_did,
+  parses_dates_as_chrono_did. The existing openapi snapshot (every time field
+  still `string`/`date-time`) and publication iCal tests pass unchanged.
+
+  Text changes:
+  - A timestamp that does not parse is now described in affinidi-time's words
+    rather than chrono's (acl expiresAt, recognition's RFC 3339 checks, the
+    hooks cursor, feedback and poll closesAt). closesAt now takes RFC 3339
+    only; chrono's FromStr also took a space or lowercase separator.
+  - A local time with a leap second (`:60`) is refused.
+  - An event duration reaching past year 9999 is "`duration` is too long"
+    (chrono allowed instants up to year 262143); a huge recurrence interval
+    is refused instead of panicking.
+  - A room record's unix time past year 9999 is written 9999-12-31T23:59:59Z
+    (chrono wrote its own maximum, year 262142).
+
+- **vtc-service**: Move trust_tasks, rooms, git_ns, vetting, registry, join, credentials and ceremony off chrono ([#3373](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3373))
+
+* refactor(vtc-service): move trust_tasks, rooms, git_ns, vetting, registry, join, credentials and ceremony off chrono
+
+  Replace chrono with std SystemTime/Duration, affinidi-time and the
+  vti-rooms clock helpers (incl. Day) in these modules, their unit tests
+  and the tests/it files that exercise them. Stored, wire and signed forms
+  are unchanged: SystemTime fields use affinidi_time::serde_rfc3339(_option)
+  (RFC 3339, Z, 0/3/6/9 fraction digits), dates use Day (YYYY-MM-DD), and
+  offset forms chrono wrote with to_rfc3339() keep +00:00 through the new
+  vta_sdk::tt_time::stamp_offset. EnrolmentRecord.labels gets a small serde
+  module so its (label, instant) pairs keep their string form. Windows,
+  backoffs and expiries use saturating clock arithmetic; earlier-than cases
+  are handled explicitly, and a negative GCS expires_in is treated as
+  already expired rather than wrapping.
+
+  Trust-task handlers for community events, bookings, badges, boards,
+  elections, directory, groups, notifications, resources, members,
+  signing keys, wallet sessions, oid4vp and events stay on chrono because
+  they work on types in modules owned by the parallel change; calls into
+  those modules convert at the call site only.
+
+  Fixture tests (old chrono-written JSON round-trips byte-identically):
+  - git_ns::model::tests::stored_git_ns_records_written_by_chrono_round_trip
+  - git_ns::bridge::tests::stored_job_and_mirror_records_written_by_chrono_round_trip
+  - git_ns::role_map::tests::a_stored_report_written_by_chrono_round_trips
+  - git_ns::pr_gate::chrono_fixtures::an_unenforced_notice_written_by_chrono_round_trips
+  - registry::model::tests::stored_records_written_by_chrono_round_trip
+  - registry::health::chrono_fixtures::a_stored_health_snapshot_written_by_chrono_round_trips
+  - join::chrono_fixtures::a_stored_join_request_written_by_chrono_round_trips
+  - join::storage::chrono_fixtures::stored_join_records_written_by_chrono_round_trip
+  - credentials::invitation_registry::chrono_fixtures::a_stored_invitation_written_by_chrono_round_trips
+  - credentials::invitation_verify::chrono_fixtures::a_consumed_invitation_written_by_chrono_round_trips
+  - credentials::present_challenge::chrono_fixtures::a_stored_challenge_written_by_chrono_round_trips
+  - credentials::lifecycle::chrono_fixtures::lifecycle_records_written_by_chrono_round_trip
+  - vetting::pcs::chrono_fixtures::stored_pcs_records_written_by_chrono_round_trip
+  - vetting::pcs_challenge::chrono_fixtures::a_stored_challenge_written_by_chrono_round_trips
+  - vetting::pcs_event::chrono_fixtures::a_stored_event_request_written_by_chrono_round_trips
+  - vetting::pcs_issue::chrono_fixtures::stored_enrolment_records_written_by_chrono_round_trip
+  - vetting::revocation::chrono_fixtures::a_stored_revocation_notice_written_by_chrono_round_trips
+  - tt_dates::tests::a_full_date_reads_and_writes_back_unchanged
+  - vta_sdk::tt_time writes_the_forms_chrono_wrote (stamp_offset)
+
+  Text changes:
+  - Error and log messages that printed a chrono DateTime with Display
+    (credentials lifecycle, ingress, invitation_verify, present_challenge,
+    pcs_issue, git_ns bridge, rooms storage_auth) now use display_utc,
+    which drops fractional seconds.
+  - RFC 3339 parse error details come from affinidi-time, and remote
+    timestamps are parsed strictly as RFC 3339.
+  - vetting pcs tick lengths refuse negative components.
+
+
+
 ## [0.52.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.51.0...vtc-service-v0.52.0) — 2026-12-16
 
 

@@ -28,7 +28,6 @@ use std::{
     time::SystemTime,
 };
 
-use chrono::{DateTime, Utc};
 use rand::RngCore;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -534,8 +533,12 @@ fn hash_text(h: &Hash) -> String {
     digest_multibase(h)
 }
 
-fn time(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+/// A board instant: RFC 3339 to whole seconds with `Z` (what chrono's
+/// `SecondsFormat::Secs` wrote, so boards are byte-for-byte unchanged). Every
+/// instant here is the clock or a manifest's (parsed RFC 3339), so always in
+/// RFC 3339's range; empty otherwise.
+fn time(t: SystemTime) -> String {
+    affinidi_time::format_rfc3339_secs(t).unwrap_or_default()
 }
 
 /// Constant-time equality, for receipt tokens.
@@ -614,7 +617,7 @@ impl ElectionRecord {
         })
     }
 
-    fn head(&self, size: usize, now: DateTime<Utc>) -> Value {
+    fn head(&self, size: usize, now: SystemTime) -> Value {
         json!({
             "electionId": self.id(),
             "treeSize": size,
@@ -698,7 +701,7 @@ impl ElectionRecord {
         Ok(())
     }
 
-    fn summary(&self, now: DateTime<Utc>) -> Value {
+    fn summary(&self, now: SystemTime) -> Value {
         json!({
             "electionId": self.id(),
             "community": self.manifest.community.as_str(),
@@ -721,7 +724,7 @@ impl ElectionRecord {
     }
 
     /// [`Self::tally_now`] for running totals, from the cache while the board has not grown.
-    fn provisional_tally(&mut self, now: DateTime<Utc>) -> Result<Value, Failure> {
+    fn provisional_tally(&mut self, now: SystemTime) -> Result<Value, Failure> {
         let size = self.board.len();
         let (n, questions) = match &self.provisional {
             Some((at, n, questions)) if *at == size => (*n, questions.clone()),
@@ -743,7 +746,7 @@ impl ElectionRecord {
         }))
     }
 
-    fn tally_now(&self, provisional: bool, now: DateTime<Utc>) -> Result<Value, Failure> {
+    fn tally_now(&self, provisional: bool, now: SystemTime) -> Result<Value, Failure> {
         let ballots: Vec<&cast::Ballot> = self.counted.values().map(|(_, b)| b).collect();
         let (n, questions) = tally::tally(&self.manifest, ballots, provisional)?;
         Ok(json!({
@@ -757,7 +760,7 @@ impl ElectionRecord {
 
     /// Close at `at` and publish the result on the board — at the encrypted levels, once the
     /// trustees have decrypted it.
-    fn close(&mut self, kind: &str, at: DateTime<Utc>) -> Result<(), Failure> {
+    fn close(&mut self, kind: &str, at: SystemTime) -> Result<(), Failure> {
         let leaf = self.append(&json!({ "kind": kind, "occurredAt": time(at) }))?;
         self.closing = Some((leaf, time(at)));
         if self.ceremony.is_some() {
@@ -774,13 +777,12 @@ impl ElectionRecord {
     }
 
     /// Run the election's clock up to `now`.
-    fn advance(&mut self, now: DateTime<Utc>) -> Result<(), Failure> {
+    fn advance(&mut self, now: SystemTime) -> Result<(), Failure> {
         // The manifest's instants, whatever offset its text spells them in;
         // `time` writes each to the board as it always has (whole seconds, `Z`).
-        let instant = |t: SystemTime| DateTime::<Utc>::from(t);
-        let registration_opens_at = instant(self.manifest.registration_opens_at.system_time());
-        let voting_opens_at = instant(self.manifest.voting_opens_at.system_time());
-        let voting_closes_at = instant(self.manifest.voting_closes_at.system_time());
+        let registration_opens_at = self.manifest.registration_opens_at.system_time();
+        let voting_opens_at = self.manifest.voting_opens_at.system_time();
+        let voting_closes_at = self.manifest.voting_closes_at.system_time();
         if self.state == State::Registered && now >= registration_opens_at {
             self.state = State::Registration;
         }
@@ -967,7 +969,7 @@ impl BallotBox {
         &mut self,
         community: &str,
         election_id: &str,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<&mut ElectionRecord, Failure> {
         let e = self
             .elections
@@ -987,7 +989,7 @@ impl BallotBox {
         &mut self,
         signer: &str,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         self.register_at(ElectionVersion::V0_4, signer, payload, now)
     }
@@ -1005,7 +1007,7 @@ impl BallotBox {
         version: ElectionVersion,
         signer: &str,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         match version {
             ElectionVersion::V0_2 => {
@@ -1075,7 +1077,7 @@ impl BallotBox {
         &mut self,
         caller: Caller<'_>,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         self.show_at(ElectionVersion::V0_4, caller, payload, now)
     }
@@ -1092,7 +1094,7 @@ impl BallotBox {
         version: ElectionVersion,
         caller: Caller<'_>,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let p: show::Payload = parse_payload(payload)?;
         let e = self.election(p.community.as_str(), p.election_id.as_str(), now)?;
@@ -1134,7 +1136,7 @@ impl BallotBox {
         &mut self,
         signer: &str,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let p: close::Payload = parse_payload(payload)?;
         if signer != p.community.as_str() {
@@ -1162,7 +1164,7 @@ impl BallotBox {
         &mut self,
         signer: &str,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let p: cancel::Payload = parse_payload(payload)?;
         if signer != p.community.as_str() {
@@ -1187,7 +1189,7 @@ impl BallotBox {
     /// # Errors
     /// `electionUnknown`, `notOpen`, `manifestMismatch`, `ballotInvalid`, `classMismatch`,
     /// `alreadyVoted`, `castInvalid`.
-    pub fn cast(&mut self, payload: &Value, now: DateTime<Utc>) -> Result<Value, Failure> {
+    pub fn cast(&mut self, payload: &Value, now: SystemTime) -> Result<Value, Failure> {
         self.cast_with(payload, None, now)
     }
 
@@ -1200,7 +1202,7 @@ impl BallotBox {
     pub fn cast_check(
         &mut self,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Option<CastCheck>, Failure> {
         let p: cast::Payload = parse_payload(payload)?;
         let e = self.election(p.community.as_str(), p.election_id.as_str(), now)?;
@@ -1232,7 +1234,7 @@ impl BallotBox {
         &mut self,
         payload: &Value,
         verified: &VerifiedCast,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         self.cast_with(payload, Some(verified), now)
     }
@@ -1241,7 +1243,7 @@ impl BallotBox {
         &mut self,
         payload: &Value,
         verified: Option<&VerifiedCast>,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let p: cast::Payload = parse_payload(payload)?;
         let e = self.election(p.community.as_str(), p.election_id.as_str(), now)?;
@@ -1323,7 +1325,7 @@ impl BallotBox {
         &mut self,
         caller: Caller<'_>,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let p: head::Payload = parse_payload(payload)?;
         let e = self.election(p.community.as_str(), p.election_id.as_str(), now)?;
@@ -1341,7 +1343,7 @@ impl BallotBox {
         &mut self,
         caller: Caller<'_>,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let p: read::Payload = parse_payload(payload)?;
         let e = self.election(p.community.as_str(), p.election_id.as_str(), now)?;
@@ -1376,7 +1378,7 @@ impl BallotBox {
         &mut self,
         caller: Caller<'_>,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let p: inclusion::Payload = parse_payload(payload)?;
         let e = self.election(p.community.as_str(), p.election_id.as_str(), now)?;
@@ -1409,7 +1411,7 @@ impl BallotBox {
         &mut self,
         caller: Caller<'_>,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let p: consistency::Payload = parse_payload(payload)?;
         let e = self.election(p.community.as_str(), p.election_id.as_str(), now)?;
@@ -1436,7 +1438,7 @@ impl BallotBox {
         &mut self,
         caller: Caller<'_>,
         payload: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Value, Failure> {
         let p: result::Payload = parse_payload(payload)?;
         let e = self.election(p.community.as_str(), p.election_id.as_str(), now)?;
@@ -1462,7 +1464,7 @@ fn receipt(
     e: &ElectionRecord,
     a: &Admitted,
     outcome: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, Failure> {
     respond::<cast::Response>(json!({
         "electionId": e.id(),
@@ -1477,6 +1479,18 @@ fn receipt(
 #[cfg(test)]
 mod tests {
     use super::page_end;
+
+    /// A board's `occurredAt` / `issuedAt` keep the form chrono's
+    /// `to_rfc3339_opts(SecondsFormat::Secs, true)` wrote: UTC, whole seconds
+    /// (a fraction dropped, not rounded), `Z` — so a board written before this
+    /// change hashes the same when replayed.
+    #[test]
+    fn board_instants_keep_their_form() {
+        let at = affinidi_time::parse_rfc3339("2026-11-07T18:00:00.750+01:00").unwrap();
+        assert_eq!(super::time(at), "2026-11-07T17:00:00Z");
+        let at = affinidi_time::parse_rfc3339("2026-11-07T18:00:00Z").unwrap();
+        assert_eq!(super::time(at), "2026-11-07T18:00:00Z");
+    }
 
     #[test]
     fn a_page_stops_at_its_byte_budget_but_never_before_one_entry() {

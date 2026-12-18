@@ -40,11 +40,24 @@
 //!
 //! [`spawn`] is the one retry owner for what these transitions leave to do in the
 //! background: finishing a pending change, starting a purge whose grace period ended,
-//! purging, and restoring suspended members once a room leaves `noAccess`.
+//! purging, restoring suspended members once a room leaves `noAccess`, and retiring a
+//! removed room's DID at the VTA.
+//!
+//! # The room's DID (#3179)
+//!
+//! A purge asks the community's VTA to delete the room's DID (`vta/webvh/dids/delete/1.0`)
+//! **before** it stops serving the DID's log, so the VTA can still resolve what it is asked
+//! to delete. It never holds the purge: a refusal (definitive — the VTA deletes only for an
+//! administrator of the room's context today) or no answer is recorded on the room as a
+//! [`PendingRetirement`], and this worker asks again — capped backoff with jitter from five
+//! minutes to a day while the VTA cannot be reached, once a day after a refusal. The VTA's
+//! `notFound` is success: there is nothing left to delete. A refusal, or a day without an
+//! answer, raises one action-list item per room DID (`rooms.didRetirement.review`,
+//! [`crate::admin_actions::queues`]) telling a holder of `vtc.rooms.manage` what to have
+//! done; it closes itself when a retry succeeds.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Timelike as _, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use trust_tasks_rs::Payload;
@@ -68,8 +81,8 @@ pub const MAX_REMOVAL_GRACE_DAYS: u32 = 365;
 /// How often the worker looks for due work that nothing announces.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
-const BACKOFF_BASE_SECS: i64 = 30;
-const BACKOFF_CAP_SECS: i64 = 60 * 60;
+const BACKOFF_BASE_SECS: u64 = 30;
+const BACKOFF_CAP_SECS: u64 = 60 * 60;
 
 /// Where a room stands in its owner's lifecycle (`RoomState`).
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -146,17 +159,22 @@ pub struct Progress {
 }
 
 impl Progress {
-    fn due(&self, now: DateTime<Utc>) -> bool {
+    fn due(&self, now: SystemTime) -> bool {
         self.next_attempt_at
             .as_deref()
             .and_then(parse_time)
             .is_none_or(|next| next <= now)
     }
 
-    fn failed(&mut self, now: DateTime<Utc>, why: String) {
+    fn failed(&mut self, now: SystemTime, why: String) {
+        let delay = backoff(self.attempts.saturating_add(1));
+        self.failed_after(now, why, delay);
+    }
+
+    fn failed_after(&mut self, now: SystemTime, why: String, delay: Duration) {
         self.attempts = self.attempts.saturating_add(1);
         self.last_attempt_at = Some(rfc3339(now));
-        self.next_attempt_at = Some(rfc3339(now + backoff(self.attempts)));
+        self.next_attempt_at = Some(rfc3339(now + delay));
         self.last_error = Some(bounded(&why, 500));
     }
 
@@ -229,10 +247,14 @@ pub struct OwnerStatus {
     /// Failures restoring suspended members, while they fail.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore: Option<Progress>,
-    /// What became of the room's DID at the VTA when it was purged: a step that does not
-    /// hold the purge (`remove/0.1`), so it is reported rather than retried forever.
+    /// What became of the room's DID at the VTA, as last asked: a step that does not hold
+    /// the purge (`remove/0.1`). `retired: …` once done, `not retired: …` while
+    /// [`Self::did_retirement_pending`] retries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub did_retirement: Option<String>,
+    /// The room's DID while the VTA has not deleted it (#3179): retried by the worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub did_retirement_pending: Option<PendingRetirement>,
 }
 
 impl OwnerStatus {
@@ -309,6 +331,9 @@ impl OwnerStatus {
         if let Some(d) = &self.did_retirement {
             v.insert("didRetirement".into(), json!(d));
         }
+        if let Some(p) = &self.did_retirement_pending {
+            v.insert("didRetirementPending".into(), p.wire());
+        }
         (!v.is_empty()).then_some(Value::Object(v))
     }
 }
@@ -365,7 +390,7 @@ pub async fn archive(
             ..Default::default()
         });
     }
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let offers: Vec<MemberRecord> = cr
         .members(room_id)
         .await?
@@ -418,7 +443,7 @@ pub async fn archive(
                 revocation = Some((answer["head"].clone(), at));
             }
             set_frozen(state, room_id, true).await?;
-            let now = Utc::now();
+            let now = vti_rooms::clock::now();
             for mut o in offers.iter().cloned() {
                 withdraw_offer(&mut o, now);
                 cr.settle_removal(&o).await?;
@@ -467,7 +492,7 @@ pub async fn unarchive(
     }
     let from = room.status.clone();
     set_frozen(state, room_id, false).await?;
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     room.status = OwnerStatus {
         state: RoomState::Active,
         changed_at: Some(rfc3339(now)),
@@ -495,7 +520,7 @@ pub async fn unarchive(
 pub async fn remove(
     state: &AppState,
     room_id: &str,
-    grace: chrono::Duration,
+    grace: Duration,
     actor: &str,
     reason: &str,
 ) -> Result<Outcome, Refusal> {
@@ -507,9 +532,9 @@ pub async fn remove(
         RoomState::Archived | RoomState::RemovalScheduled => {}
         other => return Err(Refusal::WrongState(other)),
     }
-    let now = Utc::now();
-    let purge_at = now + grace;
-    let target = if grace <= chrono::Duration::zero() {
+    let now = vti_rooms::clock::now();
+    let purge_at = vti_rooms::clock::add(now, grace);
+    let target = if grace.is_zero() {
         RoomState::Purging
     } else {
         RoomState::RemovalScheduled
@@ -527,7 +552,7 @@ pub async fn remove(
     };
     let out = if from.closed_to_members() {
         // Already reset: nothing to ask the VTA.
-        close(state, room, pending, Utc::now()).await?
+        close(state, room, pending, vti_rooms::clock::now()).await?
     } else {
         reset_and_close(state, room, pending).await?
     };
@@ -553,7 +578,7 @@ pub async fn cancel_removal(
     room.status = OwnerStatus {
         state: RoomState::Archived,
         access: Some(Access::NoAccess),
-        changed_at: Some(rfc3339(Utc::now())),
+        changed_at: Some(rfc3339(vti_rooms::clock::now())),
         changed_by: Some(actor.to_string()),
         ..Default::default()
     };
@@ -593,7 +618,7 @@ async fn drive_pending(state: &AppState, mut room: OwnedRoom) -> Result<Outcome,
         });
     };
     let cr = &*state.community_rooms;
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let holder = match cr.key_holder() {
         Some(h) => h,
         None => {
@@ -640,8 +665,11 @@ async fn drive_pending(state: &AppState, mut room: OwnedRoom) -> Result<Outcome,
         .as_deref()
         .and_then(parse_time)
         .unwrap_or(now);
-    let after = revoked_at.with_nanosecond(0).unwrap_or(revoked_at) + chrono::Duration::seconds(1);
-    if let Ok(wait) = (after - Utc::now()).to_std() {
+    let after = vti_rooms::clock::add(
+        vta_sdk::tt_time::truncate_to_seconds(revoked_at),
+        Duration::from_secs(1),
+    );
+    if let Ok(wait) = after.duration_since(vti_rooms::clock::now()) {
         tokio::time::sleep(wait).await;
     }
     match super::community_renewal::reissue_after_reset(state, &holder, &room).await {
@@ -651,7 +679,7 @@ async fn drive_pending(state: &AppState, mut room: OwnedRoom) -> Result<Outcome,
         }
     }
 
-    close(state, room, pending, Utc::now())
+    close(state, room, pending, vti_rooms::clock::now())
         .await
         .map_err(Refusal::from)
 }
@@ -664,7 +692,7 @@ async fn close(
     state: &AppState,
     mut room: OwnedRoom,
     pending: Pending,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Outcome, AppError> {
     let cr = &*state.community_rooms;
     let at = rfc3339(now);
@@ -741,7 +769,9 @@ async fn record_failure(
             format!("the community's VTA refused: {code} {message}")
         }
     };
-    pending.progress.failed(Utc::now(), why.clone());
+    pending
+        .progress
+        .failed(vti_rooms::clock::now(), why.clone());
     room.status.pending = Some(pending);
     if let Err(e) = put_room(state, &room).await {
         return Refusal::Internal(e);
@@ -793,7 +823,7 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            if let Err(e) = run_once(&state, Utc::now()).await {
+            if let Err(e) = run_once(&state, vti_rooms::clock::now()).await {
                 tracing::warn!(error = %e, "community room lifecycle pass failed");
             }
             tokio::select! {
@@ -806,11 +836,27 @@ pub fn spawn(
 }
 
 /// One pass at `now`.
-pub async fn run_once(state: &AppState, now: DateTime<Utc>) -> Result<Report, AppError> {
+pub async fn run_once(state: &AppState, now: SystemTime) -> Result<Report, AppError> {
     let mut report = Report::default();
     let cr = &*state.community_rooms;
     for room in cr.rooms().await? {
         let id = room.room_id.clone();
+        // The room's DID at the VTA (#3179), whatever else the room is doing.
+        let backfill = needs_backfill(&room);
+        if backfill
+            || room
+                .status
+                .did_retirement_pending
+                .as_ref()
+                .is_some_and(|p| p.progress.due(now))
+        {
+            if backfill && let Err(e) = backfill_retirement(state, &id, now).await {
+                tracing::warn!(room = %id, error = %e, "could not record a removed room's DID for retirement");
+            }
+            if let Err(e) = retry_retirement(state, &id, now).await {
+                tracing::warn!(room = %id, error = %e, "could not retry a removed room's DID retirement");
+            }
+        }
         // A change begun and not finished.
         if let Some(p) = &room.status.pending {
             if !p.progress.due(now) {
@@ -863,7 +909,7 @@ pub async fn run_once(state: &AppState, now: DateTime<Utc>) -> Result<Report, Ap
     Ok(report)
 }
 
-async fn begin_purge(state: &AppState, room_id: &str, now: DateTime<Utc>) -> Result<(), AppError> {
+async fn begin_purge(state: &AppState, room_id: &str, now: SystemTime) -> Result<(), AppError> {
     let cr = &*state.community_rooms;
     let _guard = cr.lock().await;
     let Some(mut room) = cr.room(room_id).await? else {
@@ -889,7 +935,7 @@ async fn begin_purge(state: &AppState, room_id: &str, now: DateTime<Utc>) -> Res
 pub async fn purge_pass(
     state: &AppState,
     room_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<bool, AppError> {
     let cr = &*state.community_rooms;
     let Some(room) = cr.room(room_id).await? else {
@@ -897,6 +943,21 @@ pub async fn purge_pass(
     };
     if room.status.state != RoomState::Purging {
         return Ok(room.status.state == RoomState::Removed);
+    }
+
+    // The room's identity, first, while its log is still served here (#3179). Asked once
+    // per purge; not a step that holds the purge (`remove/0.1`): the VTA may refuse a context
+    // it does not let this community administer, and a DID left at the VTA admits nobody to
+    // a room that no longer exists anywhere. What did not succeed, the worker asks again.
+    if room.status.did_retirement.is_none() {
+        let outcome = retire_did(state, &room.room_id).await;
+        let _guard = cr.lock().await;
+        let Some(mut current) = cr.room(room_id).await? else {
+            return Ok(false);
+        };
+        record_retirement(&mut current, &outcome, now);
+        put_room(state, &current).await?;
+        log_retirement(&current, &outcome);
     }
 
     match purge_content(state, &room).await {
@@ -916,12 +977,7 @@ pub async fn purge_pass(
         }
     }
 
-    // The room's identity. Not a step that holds the purge (`remove/0.1`): the VTA may refuse
-    // a context it does not let this community administer, and a DID left at the VTA admits
-    // nobody to a room that no longer exists anywhere.
-    let did_note = retire_did(state, &room).await;
-
-    let _guard = cr.lock().await;
+    let guard = cr.lock().await;
     let Some(mut room) = cr.room(room_id).await? else {
         return Ok(false);
     };
@@ -948,12 +1004,13 @@ pub async fn purge_pass(
     room.status.state = RoomState::Removed;
     room.status.removed_at = Some(at);
     room.status.purge = None;
-    room.status.did_retirement = Some(did_note);
     put_room(state, &room).await?;
+    drop(guard);
     let mut row = crate::trust_tasks::community_room_tasks::change("removed", &room);
     row.note = room.status.did_retirement.clone();
     audit(state, ACTOR, row).await;
     tracing::info!(room = %room_id, "a community room was purged and removed");
+    escalate_retirement(state, &room, now).await;
     Ok(true)
 }
 
@@ -1012,43 +1069,338 @@ async fn purge_content(state: &AppState, room: &OwnedRoom) -> Result<(), String>
 }
 
 /// Have the VTA delete the room's DID (`webvh/dids/delete/1.0`), and say how it went.
-async fn retire_did(state: &AppState, room: &OwnedRoom) -> String {
+async fn retire_did(state: &AppState, did: &str) -> Retirement {
     use vti_specs::vta::webvh::dids::delete::v1_0 as did_delete;
     let Some(holder) = state.community_rooms.key_holder() else {
-        return "not retired: this community has no link to its VTA".into();
+        return Retirement::Unavailable("this community has no link to its VTA".into());
     };
-    let payload = json!({ "did": room.room_id });
+    let payload = json!({ "did": did });
     let payload = match serde_json::from_value::<did_delete::Payload>(payload)
         .and_then(serde_json::to_value)
     {
         Ok(p) => p,
-        Err(e) => return format!("not retired: {e}"),
+        Err(e) => return Retirement::Unavailable(format!("the request could not be formed: {e}")),
     };
     match holder
-        .ask(
+        .ask_answered(
             <did_delete::Payload as Payload>::TYPE_URI,
             payload,
             super::community::SIGN_TIMEOUT,
         )
         .await
     {
-        Ok(_) => "retired: the VTA deleted the room's DID and its keys".into(),
-        Err(HolderError::Refused { code, message }) => bounded(
-            &format!("not retired: the VTA refused: {code} {message}"),
-            500,
-        ),
-        Err(HolderError::Unavailable(m)) => bounded(&format!("not retired: {m}"), 500),
+        Ok(Ok(_)) => {
+            Retirement::Retired("retired: the VTA deleted the room's DID and its keys".into())
+        }
+        // Nothing left to delete: someone deleted it already (`pnm did-mgmt dids delete`).
+        Ok(Err(error)) if is_did_not_held(&error) => {
+            Retirement::Retired("retired: the VTA no longer holds the room's DID".into())
+        }
+        Ok(Err(error)) => Retirement::Refused {
+            code: error["code"].as_str().unwrap_or("unknown").to_string(),
+            message: error["message"].as_str().unwrap_or("").to_string(),
+        },
+        Err(HolderError::Unavailable(m)) => Retirement::Unavailable(m),
+        Err(HolderError::Refused { code, message }) => Retirement::Refused { code, message },
     }
+}
+
+/// Whether a VTA's refusal of `webvh/dids/delete/1.0` says it holds no such DID: the
+/// declared `notFound`, or — from a VTA before it answered that — `taskFailed` with
+/// `details.reason` `not_found` (`trust_task_reject_reasons::NOT_FOUND`). Either is "nothing left to delete".
+///
+/// The specification's `notFound` also covers a DID held in a context the caller cannot
+/// reach. The community's entry reaches the room's context — it minted the DID there — so
+/// for it the answer means the DID is gone; an entry moved out of that context would read it
+/// as retired while the VTA still holds the DID, which the VTA's own collection then bounds.
+pub fn is_did_not_held(error: &serde_json::Value) -> bool {
+    match error["code"].as_str() {
+        Some(DID_DELETE_NOT_FOUND) => true,
+        Some("taskFailed") => {
+            error["details"]["reason"].as_str()
+                == Some(vta_sdk::protocols::trust_task_reject_reasons::NOT_FOUND)
+        }
+        _ => false,
+    }
+}
+
+// ─── the room's DID at the VTA (#3179) ───────────────────────────────────
+
+/// The VTA's answer that it holds no such DID: nothing left to retire.
+pub const DID_DELETE_NOT_FOUND: &str = "vta/webvh/dids/delete:notFound";
+/// The first retry after the VTA could not be asked; doubling from here.
+const RETIRE_BASE_SECS: u64 = 5 * 60;
+/// The longest wait between retries — and the wait after a refusal.
+const RETIRE_CAP_SECS: u64 = 24 * 60 * 60;
+/// How long the VTA may stay unreachable before an administrator is asked.
+pub const RETIRE_ESCALATE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How asking the VTA to delete a room's DID went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Retirement {
+    /// Deleted, or already gone (`notFound`): the note recorded on the room.
+    Retired(String),
+    /// The VTA answered no: definitive until something changes at the VTA.
+    Refused { code: String, message: String },
+    /// No answer, no link, or none this service could read: the outcome is unknown.
+    Unavailable(String),
+}
+
+impl Retirement {
+    /// The room's `didRetirement` note.
+    pub fn note(&self) -> String {
+        match self {
+            Self::Retired(n) => n.clone(),
+            Self::Refused { code, message } => bounded(
+                &format!("not retired: the VTA refused: {code} {message}"),
+                500,
+            ),
+            Self::Unavailable(m) => bounded(&format!("not retired: {m}"), 500),
+        }
+    }
+}
+
+/// The VTA's refusal, kept for the administrator's item.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RetirementRefusal {
+    pub code: String,
+    pub message: String,
+}
+
+/// A removed room's DID the VTA has not deleted yet, and when to ask again.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingRetirement {
+    pub did: String,
+    /// RFC 3339: when the first attempt did not succeed.
+    pub since: String,
+    #[serde(default)]
+    pub progress: Progress,
+    /// The last answer, when it was a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<RetirementRefusal>,
+}
+
+impl PendingRetirement {
+    fn new(did: &str, now: SystemTime) -> Self {
+        Self {
+            did: did.to_string(),
+            since: rfc3339(now),
+            progress: Progress::default(),
+            refusal: None,
+        }
+    }
+
+    /// As the console is shown it, under `ext["org.openvtc"].lifecycle.didRetirementPending`.
+    pub fn wire(&self) -> Value {
+        let mut v = self.progress.wire();
+        v["did"] = json!(self.did);
+        v["since"] = json!(self.since);
+        if let Some(r) = &self.refusal {
+            v["refusal"] = json!({ "code": r.code, "message": r.message });
+        }
+        v
+    }
+}
+
+/// The command a VTA administrator runs to delete `did` by hand.
+pub fn retirement_command(did: &str) -> String {
+    format!("pnm did-mgmt dids delete {did} --yes")
+}
+
+/// What to do about a room DID the VTA will not delete for this community.
+pub fn retirement_fix(did: &str) -> String {
+    format!(
+        "To finish, a VTA administrator of the context holding the room's DID runs `{}` at \
+         the community's VTA, or gives this community's entry there what deleting it needs \
+         (today the VTA deletes a DID only for an administrator of its context); then approve \
+         this item to have the community ask again.",
+        retirement_command(did)
+    )
+}
+
+/// The wait before asking again after `attempts` attempts the VTA did not answer: five
+/// minutes doubling, at most a day, with jitter so many rooms do not ask in step.
+fn retirement_delay(attempts: u32) -> Duration {
+    use rand::RngExt as _;
+    let shift = attempts.saturating_sub(1).min(16);
+    let ceiling = (RETIRE_BASE_SECS << shift).min(RETIRE_CAP_SECS);
+    let half = ceiling / 2;
+    Duration::from_secs(half + rand::rng().random_range(0..=ceiling - half))
+}
+
+/// Record `outcome` on `room`: the note, and the pending retirement and its next attempt.
+fn record_retirement(room: &mut OwnedRoom, outcome: &Retirement, now: SystemTime) {
+    room.status.did_retirement = Some(outcome.note());
+    let did = room.room_id.clone();
+    match outcome {
+        Retirement::Retired(_) => room.status.did_retirement_pending = None,
+        Retirement::Refused { code, message } => {
+            let p = room
+                .status
+                .did_retirement_pending
+                .get_or_insert_with(|| PendingRetirement::new(&did, now));
+            p.refusal = Some(RetirementRefusal {
+                code: bounded(code, 128),
+                message: bounded(message, 500),
+            });
+            p.progress
+                .failed_after(now, outcome.note(), Duration::from_secs(RETIRE_CAP_SECS));
+        }
+        Retirement::Unavailable(_) => {
+            let p = room
+                .status
+                .did_retirement_pending
+                .get_or_insert_with(|| PendingRetirement::new(&did, now));
+            p.refusal = None;
+            let delay = retirement_delay(p.progress.attempts.saturating_add(1));
+            p.progress.failed_after(now, outcome.note(), delay);
+        }
+    }
+}
+
+fn log_retirement(room: &OwnedRoom, outcome: &Retirement) {
+    let did = room
+        .status
+        .did_retirement_pending
+        .as_ref()
+        .map_or(room.room_id.as_str(), |p| p.did.as_str());
+    match outcome {
+        Retirement::Retired(note) => {
+            tracing::info!(room = %room.room_id, %did, %note, "a removed community room's DID was retired at the VTA");
+        }
+        Retirement::Refused { code, message } => tracing::warn!(
+            room = %room.room_id, %did, %code, %message,
+            fix = %retirement_command(did),
+            "the community's VTA refused to delete a removed room's DID; it keeps the DID and \
+             its keys and keeps collecting for it. A VTA administrator of its context can run \
+             the fix; the community asks again daily"
+        ),
+        Retirement::Unavailable(m) => tracing::warn!(
+            room = %room.room_id, %did, error = %m,
+            fix = %retirement_command(did),
+            "the community's VTA could not be asked to delete a removed room's DID; retrying"
+        ),
+    }
+}
+
+/// The pending retirement an administrator should be asked about: a removed room's, refused,
+/// or unanswered for more than [`RETIRE_ESCALATE_AFTER`].
+pub fn needs_review(room: &OwnedRoom, now: SystemTime) -> Option<&PendingRetirement> {
+    if room.status.state != RoomState::Removed {
+        return None;
+    }
+    let p = room.status.did_retirement_pending.as_ref()?;
+    let overdue = parse_time(&p.since)
+        .and_then(|since| now.duration_since(since).ok())
+        .is_some_and(|d| d > RETIRE_ESCALATE_AFTER);
+    (p.refusal.is_some() || overdue).then_some(p)
+}
+
+/// Raise the administrator's item for `room`'s DID if it is due one. Best effort: the action
+/// list's sweeper raises any that is missing.
+async fn escalate_retirement(state: &AppState, room: &OwnedRoom, now: SystemTime) {
+    let Some(p) = needs_review(room, now) else {
+        return;
+    };
+    if let Err(e) = crate::admin_actions::queues::raise_room_did_retirement(state, room, p).await {
+        tracing::warn!(room = %room.room_id, error = %e,
+            "the review of a removed room's DID could not be raised now; the sweeper will");
+    }
+}
+
+/// Ask the VTA again to delete a removed room's DID, if one is pending: the worker when it is
+/// due, an administrator approving the action-list item at once. `None` when nothing was
+/// pending.
+pub async fn retry_retirement(
+    state: &AppState,
+    room_id: &str,
+    now: SystemTime,
+) -> Result<Option<Retirement>, AppError> {
+    let cr = &*state.community_rooms;
+    let Some(room) = cr.room(room_id).await? else {
+        return Ok(None);
+    };
+    let Some(pending) = room.status.did_retirement_pending.clone() else {
+        return Ok(None);
+    };
+    let outcome = retire_did(state, &pending.did).await;
+    let room = {
+        let _guard = cr.lock().await;
+        let Some(mut room) = cr.room(room_id).await? else {
+            return Ok(Some(outcome));
+        };
+        if room.status.did_retirement_pending.is_none() {
+            // Finished by another attempt meanwhile.
+            return Ok(Some(outcome));
+        }
+        record_retirement(&mut room, &outcome, now);
+        put_room(state, &room).await?;
+        room
+    };
+    log_retirement(&room, &outcome);
+    if matches!(outcome, Retirement::Retired(_)) {
+        let mut row = crate::trust_tasks::community_room_tasks::change("didRetired", &room);
+        row.note = room.status.did_retirement.clone();
+        audit(state, ACTOR, row).await;
+        crate::admin_actions::queues::room_did_retired(state, &pending.did).await;
+    } else {
+        escalate_retirement(state, &room, now).await;
+    }
+    Ok(Some(outcome))
+}
+
+/// A room removed before retirements were retried, whose DID the VTA did not delete: give it
+/// a pending retirement, due now. Idempotent — a room with one, or retired, is left alone.
+async fn backfill_retirement(
+    state: &AppState,
+    room_id: &str,
+    now: SystemTime,
+) -> Result<(), AppError> {
+    let cr = &*state.community_rooms;
+    let _guard = cr.lock().await;
+    let Some(mut room) = cr.room(room_id).await? else {
+        return Ok(());
+    };
+    if !needs_backfill(&room) {
+        return Ok(());
+    }
+    let mut p = PendingRetirement::new(&room.room_id, now);
+    if let Some(at) = room.status.removed_at.clone() {
+        p.since = at;
+    }
+    // A refusal recorded in the note, so the administrator is asked at once.
+    if let Some(rest) = room
+        .status
+        .did_retirement
+        .as_deref()
+        .and_then(|n| n.strip_prefix("not retired: the VTA refused: "))
+    {
+        let (code, message) = rest.split_once(' ').unwrap_or((rest, ""));
+        p.refusal = Some(RetirementRefusal {
+            code: code.to_string(),
+            message: message.to_string(),
+        });
+    }
+    room.status.did_retirement_pending = Some(p);
+    put_room(state, &room).await
+}
+
+fn needs_backfill(room: &OwnedRoom) -> bool {
+    room.status.state == RoomState::Removed
+        && room.status.did_retirement_pending.is_none()
+        && room
+            .status
+            .did_retirement
+            .as_deref()
+            .is_some_and(|n| n.starts_with("not retired"))
 }
 
 /// Restore every suspended member of a room that no longer withholds them: fresh membership
 /// and authority, the same actions and expiry, kept for the member to collect as a renewal
 /// (`unarchive/0.1`). An admission whose expiry has passed is recorded removed instead.
-async fn restore_pass(
-    state: &AppState,
-    room_id: &str,
-    now: DateTime<Utc>,
-) -> Result<u64, AppError> {
+async fn restore_pass(state: &AppState, room_id: &str, now: SystemTime) -> Result<u64, AppError> {
     let cr = &*state.community_rooms;
     let suspended: Vec<MemberRecord> = cr
         .members(room_id)
@@ -1185,7 +1537,7 @@ async fn put_room(state: &AppState, room: &OwnedRoom) -> Result<(), AppError> {
 
 /// Refuse (or accept again) every task on the room but a read, as its host.
 async fn set_frozen(state: &AppState, room_id: &str, frozen: bool) -> Result<(), AppError> {
-    let at = frozen.then(|| Utc::now().timestamp().max(0) as u64);
+    let at = frozen.then(|| vti_rooms::clock::unix_secs(vti_rooms::clock::now()));
     match vti_rooms::storage::set_frozen(&state.rooms_ks, room_id, at).await {
         Ok(()) | Err(AppError::NotFound(_)) => Ok(()),
         Err(e) => Err(e),
@@ -1201,7 +1553,7 @@ async fn snapshot(state: &AppState, room_id: &str) -> Result<Option<Value>, AppE
     }
 }
 
-fn withdraw_offer(m: &mut MemberRecord, now: DateTime<Utc>) {
+fn withdraw_offer(m: &mut MemberRecord, now: SystemTime) {
     m.state = MemberRecord::REMOVED.into();
     m.removed_at = Some(rfc3339(now));
     m.credentials = None;
@@ -1231,19 +1583,17 @@ async fn audit(state: &AppState, actor: &str, data: CommunityRoomChangedData) {
 
 /// The delay before the next attempt after `attempts` failures: 30 s doubling, at most an
 /// hour — the departure worker's.
-pub fn backoff(attempts: u32) -> chrono::Duration {
+pub fn backoff(attempts: u32) -> Duration {
     let shift = attempts.saturating_sub(1).min(16);
-    chrono::Duration::seconds((BACKOFF_BASE_SECS << shift).min(BACKOFF_CAP_SECS))
+    Duration::from_secs((BACKOFF_BASE_SECS << shift).min(BACKOFF_CAP_SECS))
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    vti_rooms::clock::rfc3339_secs(t)
 }
 
-fn parse_time(s: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(s)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
+fn parse_time(s: &str) -> Option<SystemTime> {
+    vti_rooms::clock::parse_rfc3339(s)
 }
 
 fn bounded(s: &str, max: usize) -> String {
@@ -1301,9 +1651,73 @@ mod tests {
     }
 
     #[test]
+    fn a_retirement_retries_from_five_minutes_to_a_day_with_jitter() {
+        for _ in 0..50 {
+            let first = retirement_delay(1);
+            assert!(first >= Duration::from_secs(150) && first <= Duration::from_secs(300));
+            let late = retirement_delay(40);
+            assert!(late >= Duration::from_secs(12 * 3600) && late <= Duration::from_secs(86_400));
+        }
+    }
+
+    #[test]
+    fn a_refusal_is_retried_daily_and_reviewed_at_once() {
+        let mut room: OwnedRoom = serde_json::from_value(json!({
+            "roomId": "did:webvh:Qm:example.com:room", "label": "r", "visibility": "open",
+            "signingKeyId": "k", "createdBy": "a", "createdAt": "2026-01-01T00:00:00Z",
+            "ownerAuthorityValidUntil": "2027-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        room.status.state = RoomState::Removed;
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        record_retirement(&mut room, &Retirement::Unavailable("no answer".into()), now);
+        assert!(needs_review(&room, now).is_none(), "not yet a day");
+        assert!(needs_review(&room, now + RETIRE_ESCALATE_AFTER * 2).is_some());
+        record_retirement(
+            &mut room,
+            &Retirement::Refused {
+                code: "permissionDenied".into(),
+                message: "no".into(),
+            },
+            now,
+        );
+        let p = room.status.did_retirement_pending.clone().unwrap();
+        assert_eq!(p.progress.attempts, 2);
+        assert_eq!(
+            p.progress.next_attempt_at,
+            Some(rfc3339(now + Duration::from_secs(86_400)))
+        );
+        assert!(needs_review(&room, now).is_some());
+        record_retirement(&mut room, &Retirement::Retired("retired: gone".into()), now);
+        assert!(room.status.did_retirement_pending.is_none());
+        assert!(needs_review(&room, now).is_none());
+    }
+
+    #[test]
     fn backoff_doubles_to_an_hour() {
-        assert_eq!(backoff(1), chrono::Duration::seconds(30));
-        assert_eq!(backoff(3), chrono::Duration::seconds(120));
-        assert_eq!(backoff(40), chrono::Duration::seconds(3600));
+        assert_eq!(backoff(1), Duration::from_secs(30));
+        assert_eq!(backoff(3), Duration::from_secs(120));
+        assert_eq!(backoff(40), Duration::from_secs(3600));
+    }
+
+    /// Both shapes of "the VTA holds no such DID" count as retired: the declared code, and
+    /// an older VTA's `taskFailed` with `details.reason: not_found` (#3179). Any other
+    /// refusal does not.
+    #[test]
+    fn a_did_not_held_is_recognised_in_both_shapes() {
+        use serde_json::json;
+        assert!(is_did_not_held(&json!({ "code": DID_DELETE_NOT_FOUND })));
+        assert!(is_did_not_held(
+            &json!({ "code": "taskFailed", "details": { "reason": "not_found" } })
+        ));
+        assert!(!is_did_not_held(
+            &json!({ "code": "taskFailed", "details": { "reason": "conflict" } })
+        ));
+        // The camel-cased spelling is not what any VTA sends.
+        assert!(!is_did_not_held(
+            &json!({ "code": "taskFailed", "details": { "reason": "notFound" } })
+        ));
+        assert!(!is_did_not_held(&json!({ "code": "taskFailed" })));
+        assert!(!is_did_not_held(&json!({ "code": "permissionDenied" })));
     }
 }

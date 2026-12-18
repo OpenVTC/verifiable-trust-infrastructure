@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 use trust_tasks_rs::{TrustTask, TypeUri};
 use vta_key_roles::{Assurance, RoleKey, render};
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 use vta_sdk::trust_tasks as uris;
 
 use super::*;
@@ -42,7 +42,7 @@ fn level_two(did: &str) -> Value {
 /// A webvh DID in `CTX` whose log's last entry is `document(did)`.
 async fn seed(state: &AppState, scid: &str, document: fn(&str) -> Value) -> String {
     let did = format!("did:webvh:{scid}:host.example:{CTX}");
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let record = vta_sdk::webvh::WebvhDidRecord {
         did: did.clone(),
         server_id: "serverless".into(),
@@ -53,8 +53,8 @@ async fn seed(state: &AppState, scid: &str, document: fn(&str) -> Value) -> Stri
         log_entry_count: 1,
         pre_rotation_count: 0,
         next_fragment_id: 1,
-        created_at: std::time::SystemTime::from(now),
-        updated_at: std::time::SystemTime::from(now),
+        created_at: now,
+        updated_at: now,
     };
     vta_webvh::webvh_store::store_did(&state.webvh_ks, &record)
         .await
@@ -86,11 +86,10 @@ async fn run(state: &AppState, auth: &AuthClaims, uri: &str, did: &str) -> Strin
         .to_string()
 }
 
-const LEVEL_ONE_TASKS: [&str; 5] = [
+const LEVEL_ONE_TASKS: [&str; 4] = [
     uris::TASK_WEBVH_DIDS_UPDATE_1_0,
     uris::TASK_WEBVH_DIDS_UPDATE_1_1,
-    uris::TASK_WEBVH_DIDS_UPDATE_1_2,
-    uris::TASK_WEBVH_DIDS_UPDATE_1_3,
+    uris::TASK_WEBVH_DIDS_UPDATE_1_4,
     uris::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
 ];
 

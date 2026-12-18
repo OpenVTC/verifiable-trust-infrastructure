@@ -17,8 +17,8 @@
 //! Members propose, note and vote with `pnm boards` and `pnm elections`.
 
 use std::path::PathBuf;
+use std::time::SystemTime;
 
-use chrono::{Duration, DurationRound, Utc};
 use clap::Subcommand;
 use serde_json::{Value, json};
 use vta_cli_common::render::{
@@ -162,11 +162,24 @@ pub enum FacilitatorsCommands {
 /// before proposals close until two days after, a "would you attend?" election template.
 #[must_use]
 pub fn starter_board(ballot_box: &str, title: &str, group: Option<&str>) -> Value {
-    let start = Utc::now()
-        .duration_trunc(Duration::hours(1))
-        .unwrap_or_else(|_| Utc::now())
-        + Duration::hours(1);
-    let at = |d: Duration| (start + d).format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    starter_board_at(ballot_box, title, group, affinidi_time::now())
+}
+
+/// [`starter_board`] as of `now`.
+fn starter_board_at(ballot_box: &str, title: &str, group: Option<&str>, now: SystemTime) -> Value {
+    const HOUR: i64 = 3_600;
+    const DAY: i64 = 86_400;
+    // The next whole hour after `now` (chrono's `duration_trunc` to the hour,
+    // plus one), in whole seconds since the epoch.
+    let secs = affinidi_time::unix_seconds(now);
+    let start = secs
+        .saturating_sub(secs.rem_euclid(HOUR))
+        .saturating_add(HOUR);
+    // `YYYY-MM-DDTHH:MM:SSZ`, as chrono's `format("%Y-%m-%dT%H:%M:%SZ")`.
+    let at = |days: i64| {
+        let t = affinidi_time::from_unix_seconds(start.saturating_add(days * DAY)).unwrap_or(now);
+        vta_sdk::tt_time::rfc3339_secs(t).unwrap_or_else(|_| format!("{t:?}"))
+    };
     let audience = match group {
         Some(g) => json!({ "kind": "group", "groupId": g }),
         None => json!({ "kind": "members" }),
@@ -175,8 +188,8 @@ pub fn starter_board(ballot_box: &str, title: &str, group: Option<&str>) -> Valu
         "title": title,
         "description": "Propose a session. The ones the most members would attend fill the timetable.",
         "audience": audience,
-        "proposals": { "opensAt": at(Duration::zero()), "closesAt": at(Duration::days(7)) },
-        "voting": { "opensAt": at(Duration::days(5)), "closesAt": at(Duration::days(9)) },
+        "proposals": { "opensAt": at(0), "closesAt": at(7) },
+        "voting": { "opensAt": at(5), "closesAt": at(9) },
         "formats": ["Discussion", "Talk", "Workshop", "Demo"],
         "maxIdeasPerMember": 3,
         "selectionRule": "The sessions the most members would attend.",
@@ -857,6 +870,20 @@ mod tests {
     fn the_starter_board_is_a_valid_create_for_members() {
         let board = starter_board(BOX, "Unconference", None);
         wire::checked(task::CREATE, board).expect("the starter board reads against the schema");
+    }
+
+    /// The windows start at the next whole hour, written as chrono wrote them.
+    #[test]
+    fn the_starter_board_windows_start_at_the_next_hour() {
+        let now = affinidi_time::parse_rfc3339("2027-03-04T10:20:30.5Z").unwrap();
+        let board = starter_board_at(BOX, "Unconference", None, now);
+        assert_eq!(board["proposals"]["opensAt"], "2027-03-04T11:00:00Z");
+        assert_eq!(board["proposals"]["closesAt"], "2027-03-11T11:00:00Z");
+        assert_eq!(board["voting"]["opensAt"], "2027-03-09T11:00:00Z");
+        assert_eq!(board["voting"]["closesAt"], "2027-03-13T11:00:00Z");
+        let on_the_hour = affinidi_time::parse_rfc3339("2027-03-04T10:00:00Z").unwrap();
+        let board = starter_board_at(BOX, "Unconference", None, on_the_hour);
+        assert_eq!(board["proposals"]["opensAt"], "2027-03-04T11:00:00Z");
     }
 
     #[test]

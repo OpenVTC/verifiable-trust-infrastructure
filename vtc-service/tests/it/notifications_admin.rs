@@ -4,9 +4,10 @@
 //! error-code census names these tests).
 
 use std::sync::Arc;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use axum::http::StatusCode;
-use chrono::{Duration, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use vtc_service::acl::{
     AdminAuthority, AdminRole, CapabilityScope, VtcAclEntry, VtcRole, get_acl_entry,
@@ -64,12 +65,12 @@ async fn fixture() -> Fixture {
     // The originator holds an ACL entry here: a party the stated policy counts (VTI-NTF-034).
     let originator = Party::new();
     seed_role(&vtc, &originator.did, VtcRole::Member, &[]).await;
-    let now = Utc::now();
+    let now = SystemTime::now();
     for id in [MINE, OTHER] {
         let group: vtc_service::groups::Group = serde_json::from_value(json!({
             "groupId": id, "groupDid": Identity::generate().did(), "signingKeyId": "k",
             "name": id, "joinPolicy": "closed", "visibility": "members", "showMembers": "admins",
-            "issuesCredentials": false, "createdAt": now, "updatedAt": now,
+            "issuesCredentials": false, "createdAt": vtc_service::clock::rfc3339(now), "updatedAt": vtc_service::clock::rfc3339(now),
         }))
         .unwrap();
         vtc_service::groups::put(vtc.state.directory.ks(), &group)
@@ -97,7 +98,7 @@ fn notification(id: &str, revision: u64, status: &str, relayable: bool, kind: &s
         "audience": "did:web:partner.example",
         "status": status,
         "relayable": relayable,
-        "validUntil": (Utc::now() + Duration::days(7)).to_rfc3339_opts(SecondsFormat::Secs, true),
+        "validUntil": clock::secs(SystemTime::now() + clock::days(7)),
     }})
 }
 
@@ -154,9 +155,10 @@ async fn administrator(vtc: &TestVtc, admin: AdminAuthority, grants: &[(&str, &s
 async fn member(vtc: &TestVtc) -> Party {
     let p = Party::new();
     seed_role(vtc, &p.did, VtcRole::Member, &[]).await;
-    let m: vtc_service::members::Member =
-        serde_json::from_value(json!({ "did": p.did, "joinedAt": Utc::now().to_rfc3339() }))
-            .unwrap();
+    let m: vtc_service::members::Member = serde_json::from_value(
+        json!({ "did": p.did, "joinedAt": clock::rfc3339_offset(SystemTime::now()) }),
+    )
+    .unwrap();
     vtc_service::members::store_member(&vtc.state.members_ks, &m)
         .await
         .unwrap();

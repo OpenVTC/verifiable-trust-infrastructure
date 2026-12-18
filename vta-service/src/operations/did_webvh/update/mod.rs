@@ -88,7 +88,6 @@ mod tests {
     use affinidi_tdk::secrets_resolver::secrets::Secret;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
-    use chrono::Utc;
 
     /// `into_response` reads back as the right HTTP status — we exercise
     /// the wire mapping rather than just the enum branch to catch any
@@ -472,7 +471,7 @@ mod tests {
                 seed_id: Some(1),
                 role: WebvhKeyRole::UpdateKey,
                 label: "test".into(),
-                created_at: Utc::now(),
+                created_at: crate::clock::now(),
             },
         )
         .await
@@ -516,8 +515,8 @@ mod tests {
             seed_id: Some(1),
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: std::time::SystemTime::from(Utc::now()),
-            updated_at: std::time::SystemTime::from(Utc::now()),
+            created_at: crate::clock::now(),
+            updated_at: crate::clock::now(),
         };
         ks.insert(format!("key:{key_id}"), &record).await.unwrap();
 
@@ -598,7 +597,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: Utc::now(),
+                created_at: crate::clock::now(),
                 retired_at: None,
             },
         )
@@ -749,7 +748,6 @@ mod pre_rotation_e2e_tests {
     use super::ml_kem;
     use crate::operations::did_webvh::{OwnPqHybrid, ml_kem_1024_report};
     use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
-    use chrono::Utc;
     use serde_json::json;
     use tokio::time::sleep;
 
@@ -848,7 +846,7 @@ mod pre_rotation_e2e_tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: Utc::now(),
+                created_at: crate::clock::now(),
                 retired_at: None,
             },
         )
@@ -1728,7 +1726,7 @@ mod pre_rotation_e2e_tests {
 
         // Mutate on disk to simulate the racing op.
         record.server_id = "webvh-prod-imaginary".into();
-        record.updated_at = std::time::SystemTime::from(chrono::Utc::now());
+        record.updated_at = crate::clock::now();
         crate::webvh_store::store_did(&ts.webvh_ks, &record)
             .await
             .expect("store_did");
@@ -1835,8 +1833,7 @@ mod pre_rotation_e2e_tests {
         // can run concurrently). This unit-level test pins the
         // helper-call wiring.
         let snapshot = crate::operations::did_webvh::RecordSnapshot::capture(&record);
-        record.updated_at =
-            std::time::SystemTime::from(chrono::Utc::now() + chrono::Duration::seconds(1));
+        record.updated_at = crate::clock::now() + std::time::Duration::from_secs(1);
         crate::webvh_store::store_did(&ts.webvh_ks, &record)
             .await
             .unwrap();
@@ -2615,34 +2612,17 @@ mod pre_rotation_e2e_tests {
         );
     }
 
-    /// Rotate a DID whose document carries an Ed25519 signing method, an
-    /// X25519 key-agreement method and an ML-DSA-44 method, referenced from
-    /// all five relationships including `capabilityInvocation` and
-    /// `capabilityDelegation`, one of them non-exportable.
-    ///
-    /// Holds every property the rotation used to break:
-    /// - each replacement key has its method's algorithm (VTI-KEY-012) — the
-    ///   old code minted Ed25519 for all three;
-    /// - method ids are preserved, so every relationship still resolves —
-    ///   the old code renumbered and left the capability relationships stale;
-    /// - each new key has an active record the VTA can sign with, and the
-    ///   replaced record is kept, retired, under the version it was current
-    ///   at (VTI-KEY-042) — the old code wrote no records at all;
-    /// - a non-exportable key's replacement is non-exportable;
-    /// - pre-rotation is honoured and advanced (VTI-KEY-043), and the chain
-    ///   validates (VTI-KEY-041) with the SCID unchanged (VTI-KEY-040).
-    /// keys/_shared/0.2 CONVENTIONS §7, on a real DID: an update may publish an
-    /// X-Wing key-agreement method only as the key its X25519 key-agreement
-    /// secret derives, and a rotation republishes it from the new secret, so a
-    /// bundle sealed v2 to the published key opens with the rotated key.
+    /// `vta/webvh/dids/update/1.4` on a real DID (keys/_shared/0.4 CONVENTIONS
+    /// §7): an X-Wing key is never listed — `true` is `xwingKeyNotOffered`, a
+    /// document carrying one this VTA did not mint is `sealingKeyNotHeld`, and
+    /// `false` with that document removes it.
     #[tokio::test]
-    async fn xwing_method_tracks_the_x25519_key_agreement_key_through_rotation() {
-        use vta_sdk::keys::{KeyRecord, KeyType};
+    async fn an_xwing_key_is_never_listed() {
         use vta_sdk::sealed_transfer::xwing_vm::{
             XWING_KEY_AGREEMENT_TYPE, encode_public_key_multibase,
         };
 
-        let ctx_id = "ctx-rotate-xwing";
+        let ctx_id = "ctx-xwing-never";
         let (ts, seed_store) = setup(ctx_id).await;
         let cfg = ts_app_config(&ts);
         let auth = admin_auth();
@@ -2650,141 +2630,87 @@ mod pre_rotation_e2e_tests {
         let bridge = dummy_bridge();
         let deps = webvh_deps(&ts, &seed_store, &resolver, &bridge);
         let (did, scid) = create_did(&ts, &cfg, &auth, &resolver, &bridge, ctx_id, 1).await;
-        let base = crate::contexts::get_context(&ts.contexts_ks, ctx_id)
-            .await
-            .unwrap()
-            .unwrap()
-            .base_path;
-
-        async fn head(ts: &TestStore, did: &str) -> serde_json::Value {
-            let log = crate::webvh_store::get_did_log(&ts.webvh_ks, did)
-                .await
-                .unwrap()
-                .unwrap();
-            let state = state_from_jsonl(&log).unwrap();
-            didwebvh_rs::log_entry::LogEntryMethods::get_did_document(
-                &state.log_entries().last().unwrap().log_entry,
-            )
-            .unwrap()
-        }
-        // The X25519 key-agreement key's secret, as the VTA holds it now.
-        let ka_id = format!("{did}#key-1");
-        async fn ka_bytes(
-            ts: &TestStore,
-            engine: &crate::keys::engine::KeyEngine,
-            base: &str,
-            id: &str,
-        ) -> [u8; 32] {
-            let record: KeyRecord = ts
-                .keys_ks
-                .get(crate::keys::store_key(id))
-                .await
-                .unwrap()
-                .expect("the key-agreement record");
-            assert_eq!(record.key_type, KeyType::X25519);
-            let secret = crate::keys::custody::derive_secret_in_base(
-                &ts.keys_ks,
-                engine,
-                record.seed_id,
-                base,
-                &record.derivation_path,
-                &KeyType::X25519,
-            )
-            .await
-            .unwrap();
-            secret.get_private_bytes().try_into().unwrap()
-        }
-        let with_xwing = |mut doc: serde_json::Value, mb: &str| {
-            doc["verificationMethod"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({
-                    "id": format!("{did}#key-xwing"),
-                    "type": XWING_KEY_AGREEMENT_TYPE,
-                    "controller": did,
-                    "publicKeyMultibase": mb,
-                }));
-            doc["keyAgreement"]
-                .as_array_mut()
-                .unwrap()
-                .push(json!(format!("{did}#key-xwing")));
-            doc
+        let update = |opts: UpdateDidWebvhOptions| {
+            let deps = &deps;
+            let auth = &auth;
+            let scid = scid.clone();
+            async move { update_did_webvh(deps, auth, &scid, opts, None, "test").await }
         };
 
-        // An X-Wing key the secret does not derive is refused.
-        let (_, foreign) =
-            vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement(&[0x42; 32]);
-        sleep(VERSION_TIME_GAP).await;
-        let err = update_did_webvh(
-            &deps,
-            &auth,
-            &scid,
-            UpdateDidWebvhOptions {
-                document: Some(with_xwing(
-                    head(&ts, &did).await,
-                    &encode_public_key_multibase(&foreign),
-                )),
-                ..Default::default()
-            },
-            None,
-            "test",
-        )
+        // `xwingKeyAgreement: true` is refused before anything changes.
+        let err = update(UpdateDidWebvhOptions {
+            xwing_key_agreement: Some(true),
+            ..Default::default()
+        })
         .await
-        .expect_err("an X-Wing key the X25519 secret does not derive");
+        .expect_err("this VTA offers version 3 alone");
         assert!(
-            matches!(err, UpdateDidWebvhError::InvalidDocument(_)),
+            matches!(err, UpdateDidWebvhError::XwingKeyNotOffered(_)),
             "{err:?}"
         );
 
-        // The derived one is published.
-        let before = ka_bytes(&ts, &seed_store, &base, &ka_id).await;
-        let (_, derived) =
-            vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement(&before);
-        update_did_webvh(
-            &deps,
-            &auth,
-            &scid,
-            UpdateDidWebvhOptions {
-                document: Some(with_xwing(
-                    head(&ts, &did).await,
-                    &encode_public_key_multibase(&derived),
-                )),
-                ..Default::default()
-            },
-            None,
-            "test",
-        )
-        .await
-        .expect("the derived X-Wing key is published");
-
-        // Rotate: the X25519 key changes, and the X-Wing key follows it.
-        sleep(VERSION_TIME_GAP).await;
-        rotate_did_webvh_keys(
-            &deps,
-            &auth,
-            &scid,
-            RotateDidWebvhKeysOptions::default(),
-            None,
-            None,
-            "test",
-        )
-        .await
-        .expect("rotate");
-        let after = ka_bytes(&ts, &seed_store, &base, &ka_id).await;
-        assert_ne!(before, after, "the rotation replaced the X25519 key");
-        let doc = head(&ts, &did).await;
-        let (_, published) = vta_sdk::sealed_transfer::xwing_vm::find_xwing_key_agreement(&doc)
+        // A document carrying an X-Wing key this VTA did not mint is refused.
+        let (_, foreign) = vta_sdk::sealed_transfer::generate_xwing_keypair();
+        // The entry's state as published: the resolved document adds the
+        // implicit services, which would read as a change.
+        let mut with_xwing = head_state(&ts, &did).await;
+        with_xwing["verificationMethod"]
+            .as_array_mut()
             .unwrap()
-            .expect("still published");
-        let (sk, expected) =
-            vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement(&after);
-        assert_eq!(published, expected, "derived from the new X25519 secret");
-        assert_ne!(published, derived, "not the stale key");
-        let sealed =
-            vta_sdk::sealed_transfer::hpke::seal_v2(&published, b"credential", b"aad").unwrap();
+            .push(json!({
+                "id": format!("{did}#key-xwing"),
+                "type": XWING_KEY_AGREEMENT_TYPE,
+                "controller": did,
+                "publicKeyMultibase": encode_public_key_multibase(&foreign),
+            }));
+        with_xwing["keyAgreement"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(format!("{did}#key-xwing")));
+        sleep(VERSION_TIME_GAP).await;
+        let err = update(UpdateDidWebvhOptions {
+            document: Some(with_xwing.clone()),
+            refuse_unasked_xwing: true,
+            ..Default::default()
+        })
+        .await
+        .expect_err("an X-Wing key the VTA did not mint");
+        assert!(
+            matches!(err, UpdateDidWebvhError::SealingKeyNotHeld(_)),
+            "{err:?}"
+        );
+        // `false` with the same document removes it, which leaves the head.
+        let err = update(UpdateDidWebvhOptions {
+            document: Some(with_xwing.clone()),
+            xwing_key_agreement: Some(false),
+            ..Default::default()
+        })
+        .await
+        .expect_err("removing it from the head leaves the document unchanged");
+        assert!(matches!(err, UpdateDidWebvhError::NoChange(_)), "{err:?}");
+
+        // An update this VTA makes on its own initiative — revoking a passkey,
+        // a service change — sends a document built from the head, which
+        // carries whatever X-Wing method the head lists, and does not ask. It
+        // must go through, with every X-Wing method removed, never be refused.
+        let mut internal = with_xwing;
+        internal["alsoKnownAs"] = json!(["https://example.com/internal-change"]);
+        sleep(VERSION_TIME_GAP).await;
+        update(UpdateDidWebvhOptions {
+            document: Some(internal),
+            ..Default::default()
+        })
+        .await
+        .expect("an internal update is never held up by an X-Wing method");
+        let head = head_state(&ts, &did).await;
+        assert!(
+            !crate::operations::did_webvh::publishes_xwing_key_agreement(&head),
+            "the X-Wing method is removed: {head}"
+        );
         assert_eq!(
-            vta_sdk::sealed_transfer::hpke::open_v2(&sk, &sealed, b"aad").unwrap(),
-            b"credential"
+            head["alsoKnownAs"],
+            json!(["https://example.com/internal-change"]),
+            "and the update itself is published"
         );
         assert_chain_validates(&ts, &did).await;
     }
@@ -2800,6 +2726,17 @@ mod pre_rotation_e2e_tests {
             &state.log_entries().last().unwrap().log_entry,
         )
         .unwrap()
+    }
+
+    /// The latest entry's `state` exactly as published, without the services a
+    /// resolver adds.
+    async fn head_state(ts: &TestStore, did: &str) -> serde_json::Value {
+        let log = crate::webvh_store::get_did_log(&ts.webvh_ks, did)
+            .await
+            .unwrap()
+            .unwrap();
+        let last = log.lines().rfind(|l| !l.trim().is_empty()).unwrap();
+        serde_json::from_str::<serde_json::Value>(last).unwrap()["state"].clone()
     }
 
     /// `doc` with a DIDComm service routed through a mediator DID.
@@ -2835,7 +2772,7 @@ mod pre_rotation_e2e_tests {
         })
     }
 
-    /// `vta/webvh/dids/update/1.3` on a DID that is not this VTA's own (a
+    /// `vta/webvh/dids/update/1.4` on a DID that is not this VTA's own (a
     /// mediator it manages): the ML-KEM-1024 key is minted into the same log,
     /// listed after the X25519 key, its record staged and promoted (serverless:
     /// at once) with its path; `pqHybridDidcomm` adds the profile only when
@@ -2865,6 +2802,7 @@ mod pre_rotation_e2e_tests {
                 document: Some(with_didcomm_service(created.clone())),
                 ml_kem_1024_key_agreement: Some(true),
                 own_pq_hybrid: not_own(true),
+                refuse_unasked_xwing: false,
                 ..Default::default()
             },
             None,
@@ -2944,6 +2882,7 @@ mod pre_rotation_e2e_tests {
             UpdateDidWebvhOptions {
                 ml_kem_1024_key_agreement: Some(true),
                 own_pq_hybrid: not_own(true),
+                refuse_unasked_xwing: false,
                 ..Default::default()
             },
             None,
@@ -2965,6 +2904,7 @@ mod pre_rotation_e2e_tests {
             UpdateDidWebvhOptions {
                 pq_hybrid_didcomm: Some(true),
                 own_pq_hybrid: not_own(false),
+                refuse_unasked_xwing: false,
                 ..Default::default()
             },
             None,
@@ -3030,6 +2970,7 @@ mod pre_rotation_e2e_tests {
             UpdateDidWebvhOptions {
                 ml_kem_1024_key_agreement: Some(false),
                 own_pq_hybrid: not_own(false),
+                refuse_unasked_xwing: false,
                 ..Default::default()
             },
             None,
@@ -3075,6 +3016,7 @@ mod pre_rotation_e2e_tests {
         let opts = || UpdateDidWebvhOptions {
             ml_kem_1024_key_agreement: Some(true),
             own_pq_hybrid: not_own(false),
+            refuse_unasked_xwing: false,
             ..Default::default()
         };
         let plan = plan_did_webvh_update(&deps, &auth, &scid, opts())
@@ -3133,6 +3075,7 @@ mod pre_rotation_e2e_tests {
                     document: Some(doc.clone()),
                     ml_kem_1024_key_agreement: list,
                     own_pq_hybrid: not_own(true),
+                    refuse_unasked_xwing: false,
                     ..Default::default()
                 },
                 None,
@@ -3195,6 +3138,7 @@ mod pre_rotation_e2e_tests {
                 ml_kem_1024_key_agreement: Some(true),
                 pq_hybrid_didcomm: Some(true),
                 own_pq_hybrid: None,
+                refuse_unasked_xwing: false,
                 ..Default::default()
             },
             None,
@@ -3342,7 +3286,7 @@ mod pre_rotation_e2e_tests {
             )
             .from(self.sender.clone())
             .to(vta_did.to_string())
-            .created_time(Utc::now().timestamp() as u64)
+            .created_time(crate::clock::now_secs() as u64)
             .finalize();
             let (packed, _) = atm
                 .pack_encrypted(&msg, vta_did, Some(&self.sender), None)
@@ -3407,7 +3351,7 @@ mod pre_rotation_e2e_tests {
     /// (the shared store, read by the messaging SDK through its gate), while
     /// one sealed to the successor does; the predecessor's record is retired
     /// under the version that last listed it and refused a use. Then
-    /// `vta/webvh/dids/update/1.3` with `mlKem1024KeyAgreement: false` takes
+    /// `vta/webvh/dids/update/1.4` with `mlKem1024KeyAgreement: false` takes
     /// the key out of the holders at once: nothing sealed to it opens, and
     /// a classical envelope to the same DID still does.
     #[cfg(feature = "didcomm")]
@@ -3468,6 +3412,7 @@ mod pre_rotation_e2e_tests {
             UpdateDidWebvhOptions {
                 ml_kem_1024_key_agreement: Some(true),
                 own_pq_hybrid: own(),
+                refuse_unasked_xwing: false,
                 ..Default::default()
             },
             Some(&did),
@@ -3581,6 +3526,7 @@ mod pre_rotation_e2e_tests {
             UpdateDidWebvhOptions {
                 ml_kem_1024_key_agreement: Some(false),
                 own_pq_hybrid: own(),
+                refuse_unasked_xwing: false,
                 ..Default::default()
             },
             Some(&did),

@@ -330,6 +330,43 @@ fn print_opened(
         SealedPayloadV1::RawPrivateKey(k) => {
             println!("Payload: RawPrivateKey ({})", k.key_type);
         }
+        SealedPayloadV1::TemplateBootstrapKeyRoles(p) => {
+            // Checked before anything is listed: a bundle carrying an
+            // attestation or update key (VTI-VTA-033) is refused, never
+            // described as one that does not.
+            p.integration
+                .check_deliverable()
+                .map_err(|refusal| format!("refusing this bundle: {refusal}"))?;
+            println!("Payload: TemplateBootstrapKeyRoles");
+            println!("  Template:     {}", p.config.template_name);
+            println!("  Kind:         {}", p.config.template_kind);
+            println!(
+                "  Integration:  {} (key assurance level {})",
+                p.integration.did, p.integration.assurance_level
+            );
+            println!("  Outputs:      {}", p.config.outputs.len());
+            // Name every key by role: the bundle carries only operational and
+            // messaging keys; the attestation and update keys stay in the VTA
+            // (VTI-VTA-033), and an operator should see that before installing.
+            for key in &p.integration.keys {
+                println!("    {} ({:?}) {}", key.role, key.key_type, key.key_id);
+            }
+            println!("    attestation and update keys: held by the VTA, not in this bundle");
+            for (did, material) in &p.secrets {
+                println!("  {did}");
+                println!(
+                    "    {} (signing, {:?})",
+                    material.signing_key.slot, material.signing_key.key_type
+                );
+                println!(
+                    "    {} (key agreement, {:?})",
+                    material.ka_key.slot, material.ka_key.key_type
+                );
+            }
+            if let Some(ref u) = p.config.vta_url {
+                println!("  VTA URL:      {u}");
+            }
+        }
         SealedPayloadV1::TemplateBootstrapV2(p) => {
             println!("Payload: TemplateBootstrapV2");
             println!("  Template:     {}", p.config.template_name);
@@ -1586,7 +1623,8 @@ pub async fn run_context_reprovision(
     }
     let created = match (existing, entry) {
         (None, Some(entry)) => {
-            let entry = entry.with_created_at(chrono::Utc::now().timestamp() as u64);
+            let entry =
+                entry.with_created_at(affinidi_time::unix_seconds(affinidi_time::now()) as u64);
             let written = serde_json::to_vec(&entry)?;
             crate::acl::create_acl_entry_if_absent(&state.acl_ks, &entry, None)
                 .await?

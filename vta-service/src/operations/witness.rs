@@ -40,10 +40,10 @@
 //! [`crate::operations::keys::sign_payload`] as `ProtocolDefined` input the VTA built itself, never
 //! bytes the caller supplied, so `sign` is neither required nor sufficient.
 
-use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use vta_sdk::trust_task_proof::{
     ProofPurpose, TrustTaskVmResolver, verify_proof_set, verify_trust_task_proof_value,
 };
@@ -225,7 +225,8 @@ pub struct SessionRecord {
     pub membership: Option<BoundMembership>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store_as: Option<String>,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
 }
 
 /// What an accepted session keeps until its expiry (conventions §3 item 5): enough to find it in
@@ -240,7 +241,8 @@ pub struct AcceptedStub {
     pub relationship_did: String,
     pub credential_id: String,
     pub vwc_digest_multibase: String,
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
 }
 
 /// A row of [`crate::keyspaces::WITNESS_SESSIONS`]: the session's state machine.
@@ -256,7 +258,7 @@ pub enum SessionEntry {
 }
 
 impl SessionEntry {
-    fn expires_at(&self) -> DateTime<Utc> {
+    fn expires_at(&self) -> SystemTime {
         match self {
             Self::Opened(r) | Self::Presented(r) => r.expires_at,
             Self::Accepted(s) => s.expires_at,
@@ -290,7 +292,7 @@ async fn find_session(
     ks: &KeyspaceHandle,
     auth: &AuthClaims,
     session_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(SessionEntry, Vec<u8>), WitnessError> {
     let Some(raw) = ks.get_raw(session_key(session_id)).await? else {
         return Err(WitnessError::SessionUnknown);
@@ -333,7 +335,7 @@ async fn replace_session(
 
 /// Delete every record past its expiry. The storage thread runs this on its interval; reads
 /// already treat an expired record as unknown, so a missed pass costs space and nothing else.
-pub async fn sweep_expired(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn sweep_expired(ks: &KeyspaceHandle, now: SystemTime) -> Result<usize, AppError> {
     let mut removed = 0;
     for (key, value) in ks.prefix_iter_raw("session:").await? {
         let expired = match serde_json::from_slice::<SessionEntry>(&value) {
@@ -509,7 +511,7 @@ fn check_role(
     id: &str,
     body: &Value,
     role: &Role<'_>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), WitnessError> {
     use dtg_credentials::{DTGCredential, DTGCredentialType};
     let mismatch =
@@ -614,7 +616,7 @@ pub struct OpenRequest<'a> {
 pub struct Opened {
     pub session_id: String,
     pub document: Value,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
     /// The relationship key's context, for the audit row.
     pub context_id: Option<String>,
 }
@@ -626,7 +628,7 @@ pub async fn open(
     auth: &AuthClaims,
     req: OpenRequest<'_>,
 ) -> Result<Opened, WitnessError> {
-    let now = Utc::now();
+    let now = crate::clock::now();
 
     // 1. Custody: a key of the relationship DID, and of the member DID when named.
     let relationship_key = party_key(state, auth, req.relationship_did).await?;
@@ -716,7 +718,7 @@ pub async fn open(
         "type": session_type(),
         "issuer": req.relationship_did,
         "recipient": req.witness,
-        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": crate::clock::rfc3339_secs(now),
         "threadId": session_id,
         "parentThreadId": req.relationship_thread_id,
         "payload": { "parties": [req.relationship_did, req.counterparty_did] },
@@ -731,7 +733,10 @@ pub async fn open(
     .await?;
 
     // 6. The record, `opened`.
-    let expires_at = now + TimeDelta::seconds(witness_config.session_ttl_secs as i64);
+    let expires_at = crate::clock::add(
+        now,
+        std::time::Duration::from_secs(witness_config.session_ttl_secs),
+    );
     let record = SessionRecord {
         session_id: session_id.clone(),
         context_id: relationship_key.context_id.clone(),
@@ -873,7 +878,7 @@ async fn reread(
     state: &WitnessDeps<'_>,
     auth: &AuthClaims,
     bound: &BoundCredential,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, WitnessError> {
     let held = read_credential(state, auth, &bound.id).await?;
     if held.digest != bound.digest {
@@ -901,7 +906,7 @@ pub async fn present(
     session_id: &str,
     response: &Value,
 ) -> Result<Presented, WitnessError> {
-    let now = Utc::now();
+    let now = crate::clock::now();
     // 2. The record, `opened` or `presented`.
     let (entry, raw) = find_session(state.witness_sessions_ks, auth, session_id, now).await?;
     let record = match entry {
@@ -979,7 +984,7 @@ pub async fn present(
         "type": submit_type(),
         "issuer": record.relationship_did,
         "recipient": record.witness,
-        "issuedAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": crate::clock::rfc3339_secs(now),
         "threadId": record.session_id,
         "parentThreadId": record.relationship_thread_id,
         "payload": payload,
@@ -1146,7 +1151,7 @@ fn vault_entry(
     id: &str,
     record: &SessionRecord,
     verified: &VerifiedWitnessOutcome,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<StoredCredential, AppError> {
     let types = match verified.vwc.get("type") {
         Some(Value::Array(ts)) => ts
@@ -1188,7 +1193,7 @@ fn vault_entry(
         status: CredentialStatus::Valid,
         valid_from: str_of("validFrom"),
         valid_until: str_of("validUntil"),
-        received_at: now.to_rfc3339(),
+        received_at: crate::clock::rfc3339_offset(now),
         source: Some(format!("witness/session {}", record.session_id)),
         tags,
         body: serde_json::to_vec(&verified.vwc)
@@ -1207,7 +1212,7 @@ pub async fn accept(
     session_id: &str,
     response: &Value,
 ) -> Result<Accepted, WitnessError> {
-    let now = Utc::now();
+    let now = crate::clock::now();
     let resolver = vm_resolver(state);
     // 2. The record: `presented`, or an accepted one answering the same outcome again.
     let (entry, raw) = find_session(state.witness_sessions_ks, auth, session_id, now).await?;
@@ -1408,7 +1413,7 @@ fn decode_cursor(cursor: &str) -> Option<(String, String)> {
         .ok()?;
     let raw = String::from_utf8(raw).ok()?;
     let (at, id) = raw.split_once('\n')?;
-    DateTime::parse_from_rfc3339(at).ok()?;
+    affinidi_time::parse_rfc3339(at).ok()?;
     (!id.is_empty()).then(|| (at.to_string(), id.to_string()))
 }
 
@@ -1477,7 +1482,7 @@ pub async fn list(
         }
     };
 
-    let mut rows: Vec<(DateTime<Utc>, StoredWitnessing)> = candidates
+    let mut rows: Vec<(SystemTime, StoredWitnessing)> = candidates
         .iter()
         .filter(|c| c.lifecycle == vti_common::vault::VaultStatus::Active)
         .filter(|c| in_scope(auth, c.context_id.as_deref()))
@@ -1485,16 +1490,14 @@ pub async fn list(
         .filter(|w| req.relationship_did.is_none_or(|r| w.relationship_did == r))
         .filter(|w| req.witness.is_none_or(|x| w.witness == x))
         .filter_map(|w| {
-            DateTime::parse_from_rfc3339(&w.accepted_at)
+            affinidi_time::parse_rfc3339(&w.accepted_at)
                 .ok()
-                .map(|t| (t.with_timezone(&Utc), w))
+                .map(|t| (t, w))
         })
         .collect();
     rows.sort_by(|(a, x), (b, y)| a.cmp(b).then_with(|| x.credential_id.cmp(&y.credential_id)));
     if let Some((at, id)) = &after {
-        let at = DateTime::parse_from_rfc3339(at)
-            .map_err(|_| ListError::CursorInvalid)?
-            .with_timezone(&Utc);
+        let at = affinidi_time::parse_rfc3339(at).map_err(|_| ListError::CursorInvalid)?;
         rows.retain(|(t, w)| (*t, w.credential_id.as_str()) > (at, id.as_str()));
     }
 
@@ -1544,7 +1547,7 @@ mod tests {
         .unwrap()
         .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let ks = store.keyspace(crate::keyspaces::WITNESS_SESSIONS).unwrap();
-        let now = Utc::now();
+        let now = crate::clock::now();
         let stub = |id: &str, expires_at| {
             SessionEntry::Accepted(AcceptedStub {
                 session_id: id.into(),
@@ -1558,13 +1561,13 @@ mod tests {
         };
         ks.insert(
             session_key("old"),
-            &stub("old", now - TimeDelta::seconds(1)),
+            &stub("old", now - std::time::Duration::from_secs(1)),
         )
         .await
         .unwrap();
         ks.insert(
             session_key("new"),
-            &stub("new", now + TimeDelta::minutes(5)),
+            &stub("new", now + std::time::Duration::from_secs(5 * 60)),
         )
         .await
         .unwrap();

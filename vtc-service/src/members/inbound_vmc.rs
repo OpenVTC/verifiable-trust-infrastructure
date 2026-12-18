@@ -410,8 +410,7 @@ mod binding_tests {
 
     /// [`pair`], with the grant declaring `scope`.
     fn pair_scoped(scope: dtg_credentials::IssuerScope) -> (JsonValue, JsonValue) {
-        use chrono::TimeZone;
-        let valid_from = chrono::Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+        let valid_from = crate::clock::utc(2026, 1, 1, 0, 0, 0).unwrap();
 
         let grant = dtg_credentials::DTGCredential::new_vmc(
             "did:web:community.example".to_string(),
@@ -524,7 +523,6 @@ mod binding_tests {
     /// community show consent it does not have.
     #[test]
     fn an_acknowledgement_of_a_different_grant_is_refused() {
-        use chrono::TimeZone;
         let (_, ack) = pair();
 
         // Same parties, different grant — a renewal, say.
@@ -532,7 +530,7 @@ mod binding_tests {
             "did:web:community.example".to_string(),
             dtg_credentials::IssuerScope::Public,
             "did:key:zMember".to_string(),
-            chrono::Utc.with_ymd_and_hms(2027, 1, 1, 0, 0, 0).unwrap(),
+            crate::clock::utc(2027, 1, 1, 0, 0, 0).unwrap(),
             None,
             false,
         )

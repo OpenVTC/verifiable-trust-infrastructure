@@ -34,9 +34,10 @@
 //! for, under their own prefixes, written under the events' write lock — so a booking and the
 //! event it follows change together — and are backed up with them.
 
+use crate::clock;
 use std::collections::BTreeSet;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Duration, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use vti_common::error::AppError;
@@ -126,10 +127,13 @@ pub struct Resource {
     pub link_code: Option<String>,
     /// The manager who created it, by their identifier.
     pub created_by: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retired_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub retired_at: Option<SystemTime>,
 }
 
 /// The members of a resource a manager sets (`vtc/resources/create`, `update`): what `update`
@@ -230,8 +234,8 @@ impl Resource {
     #[must_use]
     pub fn buffers(&self) -> (Duration, Duration) {
         (
-            Duration::minutes(i64::from(self.buffer_before_minutes.unwrap_or(0))),
-            Duration::minutes(i64::from(self.buffer_after_minutes.unwrap_or(0))),
+            clock::minutes(i64::from(self.buffer_before_minutes.unwrap_or(0))),
+            clock::minutes(i64::from(self.buffer_after_minutes.unwrap_or(0))),
         )
     }
 
@@ -250,8 +254,8 @@ impl Resource {
     /// Whether `length` minutes is a booking it takes (VTI-RES-012).
     #[must_use]
     pub fn takes(&self, length: Duration) -> bool {
-        let m = length.num_minutes();
-        length.num_seconds() % 60 == 0
+        let m = i64::try_from(length.as_secs() / 60).unwrap_or(i64::MAX);
+        length.as_secs().is_multiple_of(60)
             && m >= i64::from(self.min_len())
             && m <= i64::from(self.max_len())
     }
@@ -309,8 +313,10 @@ impl ReleaseReason {
 pub struct Booking {
     pub booking_id: String,
     pub resource_id: String,
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub start: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub end: SystemTime,
     /// The event it is for; for a member's standalone booking, the event it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_id: Option<String>,
@@ -329,8 +335,10 @@ pub struct Booking {
     pub booker_entry: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub booker_did: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
 }
 
 impl Booking {
@@ -611,8 +619,8 @@ pub fn free(
     r: &Resource,
     bookings: &[Booking],
     except: &BTreeSet<String>,
-    start: DateTime<Utc>,
-    end: DateTime<Utc>,
+    start: SystemTime,
+    end: SystemTime,
 ) -> bool {
     let (before, after) = r.buffers();
     let padded = Interval {
@@ -652,7 +660,7 @@ pub struct Offer<'a> {
     rule: Option<&'a Value>,
     availability: bk::Availability,
     rule_availability: Option<bk::Availability>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 }
 
 impl<'a> Offer<'a> {
@@ -663,7 +671,7 @@ impl<'a> Offer<'a> {
     pub fn new(
         r: &'a Resource,
         rule: Option<&'a Value>,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Self, (String, String)> {
         Ok(Self {
             resource: r,
@@ -678,8 +686,8 @@ impl<'a> Offer<'a> {
     }
 
     #[must_use]
-    pub fn tz(&self) -> chrono_tz::Tz {
-        self.availability.tz
+    pub fn tz(&self) -> &jiff::tz::TimeZone {
+        &self.availability.tz
     }
 
     /// The least notice, in minutes: the tier's, else the resource's (VTI-RES-011).
@@ -689,25 +697,25 @@ impl<'a> Offer<'a> {
             .rule
             .and_then(|r| r.get("minimumNoticeMinutes"))
             .and_then(Value::as_u64);
-        Duration::minutes(
+        clock::minutes(
             rule.unwrap_or(u64::from(self.resource.minimum_notice_minutes.unwrap_or(0))) as i64,
         )
     }
 
-    fn earliest(&self) -> DateTime<Utc> {
+    fn earliest(&self) -> SystemTime {
         self.now + self.notice()
     }
 
-    fn horizon(&self) -> DateTime<Utc> {
+    fn horizon(&self) -> SystemTime {
         self.now
-            + Duration::days(i64::from(
+            + clock::days(i64::from(
                 self.resource.horizon_days.unwrap_or(DEFAULT_HORIZON_DAYS),
             ))
     }
 
     /// The windows offered across `[from, to)`: the resource's, within the tier's where it
     /// states its own.
-    fn windows(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<Interval> {
+    fn windows(&self, from: SystemTime, to: SystemTime) -> Vec<Interval> {
         let w = self.availability.intervals(from, to);
         match &self.rule_availability {
             Some(r) => bk::intersect(&w, &r.intervals(from, to)),
@@ -718,11 +726,11 @@ impl<'a> Offer<'a> {
     /// Whether `[start, end)` fits wholly inside the availability, after the notice and before
     /// the horizon (VTI-RES-010).
     #[must_use]
-    pub fn fits(&self, start: DateTime<Utc>, end: DateTime<Utc>) -> bool {
+    pub fn fits(&self, start: SystemTime, end: SystemTime) -> bool {
         if start < self.earliest() || end > self.horizon() || end <= start {
             return false;
         }
-        self.windows(start - Duration::days(1), end + Duration::days(1))
+        self.windows(start - clock::days(1), end + clock::days(1))
             .iter()
             .any(|w| w.start <= start && end <= w.end)
     }
@@ -730,16 +738,18 @@ impl<'a> Offer<'a> {
     /// Whether `start` is on the resource's step: a whole number of steps after local midnight
     /// in its zone (`slotStepMinutes`).
     #[must_use]
-    pub fn on_step(&self, start: DateTime<Utc>) -> bool {
-        let local = start.with_timezone(&self.availability.tz);
+    pub fn on_step(&self, start: SystemTime) -> bool {
+        let local = clock::local_in(start, &self.availability.tz);
+        let minute_of_day = u32::try_from(i32::from(local.hour()) * 60 + i32::from(local.minute()))
+            .unwrap_or_default();
         local.second() == 0
-            && local.nanosecond() == 0
-            && (local.hour() * 60 + local.minute()).is_multiple_of(self.resource.step())
+            && local.subsec_nanosecond() == 0
+            && minute_of_day.is_multiple_of(self.resource.step())
     }
 
     /// The booker's limit for the period (`bookerLimit`): how many of their live standalone
     /// bookings of the resource start within a period of `start`, and how many it allows.
-    fn over_limit(&self, booker: Option<&str>, start: DateTime<Utc>, bookings: &[Booking]) -> bool {
+    fn over_limit(&self, booker: Option<&str>, start: SystemTime, bookings: &[Booking]) -> bool {
         let (Some(limit), Some(key)) = (self.rule.and_then(|r| r.get("bookerLimit")), booker)
         else {
             return false;
@@ -749,11 +759,11 @@ impl<'a> Offer<'a> {
             .and_then(Value::as_u64)
             .unwrap_or(u64::MAX);
         let period =
-            Duration::days(limit.get("periodDays").and_then(Value::as_u64).unwrap_or(1) as i64);
+            clock::days(limit.get("periodDays").and_then(Value::as_u64).unwrap_or(1) as i64);
         let near = bookings
             .iter()
             .filter(|b| b.live() && b.standalone && b.booker_id == key)
-            .filter(|b| (b.start - start).abs() < period)
+            .filter(|b| clock::abs_diff(b.start, start) < period)
             .count() as u64;
         near >= count
     }
@@ -762,8 +772,8 @@ impl<'a> Offer<'a> {
     #[must_use]
     pub fn judge(
         &self,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: SystemTime,
+        end: SystemTime,
         booker: Option<&str>,
         bookings: &[Booking],
     ) -> Verdict {
@@ -784,8 +794,8 @@ impl<'a> Offer<'a> {
     #[must_use]
     pub fn slots(
         &self,
-        from: DateTime<Utc>,
-        to: DateTime<Utc>,
+        from: SystemTime,
+        to: SystemTime,
         length: Duration,
         booker: Option<&str>,
         bookings: &[Booking],
@@ -795,14 +805,14 @@ impl<'a> Offer<'a> {
         if lo >= hi {
             return Vec::new();
         }
-        let step = Duration::minutes(i64::from(self.resource.step()));
+        let step = clock::minutes(i64::from(self.resource.step()));
         let mut out = Vec::new();
         for w in self.windows(lo - length, hi + length) {
             // The first start on the step at or after the window opens.
             let mut t = w.start.max(lo);
             let mut guard = 0;
             while !self.on_step(t) && guard < 24 * 60 {
-                t += Duration::minutes(1) - Duration::seconds(i64::from(t.second()));
+                t += clock::seconds(60 - clock::unix_secs(t).rem_euclid(60));
                 guard += 1;
             }
             while t < hi && t + length <= w.end {
@@ -833,7 +843,7 @@ impl<'a> Offer<'a> {
 pub fn span_of(
     ev: &EventRecord,
     occurrence: Option<&str>,
-) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, AppError> {
+) -> Result<Option<(SystemTime, SystemTime)>, AppError> {
     let bad = |e: ce::WhenError| AppError::Internal(format!("event time: {e:?}"));
     match (&ev.recurrence, occurrence) {
         (None, None) => ev.interval().map(Some).map_err(bad),
@@ -849,8 +859,8 @@ pub fn span_of(
 #[derive(Debug, Clone)]
 pub struct Move {
     pub booking: Booking,
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
+    pub start: SystemTime,
+    pub end: SystemTime,
     /// Renamed to another event, for a series split (VTI-RES-040).
     pub event_id: Option<String>,
     pub occurrence: Option<String>,
@@ -901,7 +911,7 @@ pub async fn moves_fit(ks: &KeyspaceHandle, moves: &[Move]) -> Result<bool, AppE
 pub async fn apply_moves(
     ks: &KeyspaceHandle,
     moves: &[Move],
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     for m in moves {
         let mut b = m.booking.clone();
@@ -929,7 +939,7 @@ pub async fn upcoming_for(
     ks: &KeyspaceHandle,
     event_id: &str,
     occurrence: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<Booking>, AppError> {
     Ok(bookings_for(ks, event_id)
         .await?
@@ -949,7 +959,7 @@ pub async fn moves_for(
     ks: &KeyspaceHandle,
     after: &EventRecord,
     occurrence: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<Move>, AppError> {
     let mut out = Vec::new();
     for b in upcoming_for(ks, &after.event_id, occurrence, now).await? {
@@ -1003,7 +1013,7 @@ pub async fn release(
     ks: &KeyspaceHandle,
     bookings: Vec<Booking>,
     reason: ReleaseReason,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<Booking>, AppError> {
     let mut out = Vec::new();
     for mut b in bookings {
@@ -1031,7 +1041,7 @@ pub async fn release_for_event(
     event_id: &str,
     occurrence: Option<&str>,
     reason: ReleaseReason,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Vec<Booking>, AppError> {
     let upcoming = upcoming_for(ks, event_id, occurrence, now).await?;
     release(ks, upcoming, reason, now).await
@@ -1044,7 +1054,7 @@ pub async fn release_for_event(
 pub async fn cancel_own_event(
     ks: &KeyspaceHandle,
     event_id: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), AppError> {
     if let Some(mut ev) = ce::get_event(ks, event_id).await?
         && ev.status == Lifecycle::Published
@@ -1061,8 +1071,8 @@ pub async fn cancel_own_event(
 
 // ─── what is answered ────────────────────────────────────────────────────
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// A resource's guest link (VTI-RES-013): an `https` trigger link from the community whose
@@ -1177,8 +1187,8 @@ pub fn booked_wire(intervals: &[Interval]) -> Vec<Value> {
 /// A store failure.
 pub async fn sweep(state: &AppState, retention_days: u32) -> Result<usize, AppError> {
     let ks = &state.events_ks;
-    let now = Utc::now();
-    let keep = Duration::days(i64::from(retention_days));
+    let now = SystemTime::now();
+    let keep = clock::days(i64::from(retention_days));
     let mut gone = 0;
     let _guard = ce::WRITE_LOCK.lock().await;
     for r in resources(ks).await? {
@@ -1205,7 +1215,7 @@ mod tests {
     use super::*;
 
     fn resource() -> Resource {
-        let now = Utc::now();
+        let now = SystemTime::now();
         Resource {
             resource_id: "res_test".into(),
             name: "Workshop".into(),
@@ -1246,7 +1256,7 @@ mod tests {
         }
     }
 
-    fn booking(start: DateTime<Utc>, end: DateTime<Utc>) -> Booking {
+    fn booking(start: SystemTime, end: SystemTime) -> Booking {
         Booking {
             booking_id: "rbk_a".into(),
             resource_id: "res_test".into(),
@@ -1266,12 +1276,10 @@ mod tests {
         }
     }
 
-    fn tomorrow(h: u32, m: u32) -> DateTime<Utc> {
-        (Utc::now() + Duration::days(1))
-            .date_naive()
-            .and_hms_opt(h, m, 0)
-            .unwrap()
-            .and_utc()
+    fn tomorrow(h: i8, m: i8) -> SystemTime {
+        let day = clock::utc_day(SystemTime::now() + clock::days(1));
+        clock::start_of_day(day)
+            + Duration::from_secs(u64::try_from(i32::from(h) * 3600 + i32::from(m) * 60).unwrap())
     }
 
     #[test]
@@ -1291,23 +1299,17 @@ mod tests {
     #[test]
     fn vti_res_012_a_booking_is_within_the_lengths_the_resource_takes() {
         let r = resource();
-        assert!(r.takes(Duration::minutes(30)));
-        assert!(!r.takes(Duration::minutes(15)));
-        assert!(!r.takes(Duration::minutes(241)));
+        assert!(r.takes(clock::minutes(30)));
+        assert!(!r.takes(clock::minutes(15)));
+        assert!(!r.takes(clock::minutes(241)));
     }
 
     #[test]
     fn vti_res_010_slots_fit_the_availability_and_the_step() {
         let r = resource();
-        let offer = Offer::new(&r, None, Utc::now()).unwrap();
+        let offer = Offer::new(&r, None, SystemTime::now()).unwrap();
         let from = tomorrow(0, 0);
-        let slots = offer.slots(
-            from,
-            from + Duration::days(1),
-            Duration::hours(2),
-            None,
-            &[],
-        );
+        let slots = offer.slots(from, from + clock::days(1), clock::hours(2), None, &[]);
         assert!(!slots.is_empty());
         assert_eq!(slots[0].start, tomorrow(8, 0));
         assert!(slots.iter().all(|s| s.end <= tomorrow(20, 0)));

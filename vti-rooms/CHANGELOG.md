@@ -2,6 +2,12 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.62.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.61.0...vti-rooms-v0.62.0) — 2026-12-18
+
+
+## [0.61.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.59.0...vti-rooms-v0.61.0) — 2026-12-17
+
+
 ## [0.59.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-rooms-v0.58.0...vti-rooms-v0.59.0) — 2026-12-16
 
 

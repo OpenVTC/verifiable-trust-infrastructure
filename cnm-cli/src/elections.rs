@@ -19,8 +19,8 @@
 //! profile's own key. Members take tickets and vote through their own VTA, never through here.
 
 use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Duration, DurationRound, Utc};
 use clap::Subcommand;
 use serde_json::{Value, json};
 use trust_tasks_rs::validate::ValidatedPayload;
@@ -118,19 +118,35 @@ pub enum ManifestCommands {
 
 /// A starting manifest: one yes/no question, tickets from `now`, voting for a week from a day
 /// after the next whole hour.
+const HOUR: i64 = 3_600;
+const DAY: i64 = 86_400;
+
 pub fn starter_manifest(
     community: &str,
     ballot_box: &str,
     id: Option<&str>,
     title: Option<&str>,
     member_of: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Value {
-    let rfc3339 = |t: DateTime<Utc>| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let next_hour = now.duration_trunc(Duration::hours(1)).unwrap_or(now) + Duration::hours(1);
-    let opens = next_hour + Duration::days(1);
+    // UTC, to whole seconds, as chrono's `to_rfc3339_opts(Secs, true)`; a
+    // clock RFC 3339 cannot write shows its `Debug` form, which the schema
+    // check then refuses.
+    let rfc3339 =
+        |t: SystemTime| vta_sdk::tt_time::rfc3339_secs(t).unwrap_or_else(|_| format!("{t:?}"));
+    // The next whole hour after `now` (chrono's `duration_trunc` to the hour,
+    // plus one), then a day of registration before voting opens.
+    let secs = affinidi_time::unix_seconds(now);
+    let next_hour = secs
+        .saturating_sub(secs.rem_euclid(HOUR))
+        .saturating_add(HOUR);
+    let opens = affinidi_time::from_unix_seconds(next_hour.saturating_add(DAY)).unwrap_or(now);
+    let closes = opens
+        .checked_add(Duration::from_secs(7 * DAY as u64))
+        .unwrap_or(opens);
+    let day = vta_sdk::tt_time::utc_date(now).unwrap_or_else(|_| format!("{now:?}"));
     let mut m = json!({
-        "electionId": id.map_or_else(|| format!("poll-{}", now.format("%Y-%m-%d")), str::to_string),
+        "electionId": id.map_or_else(|| format!("poll-{day}"), str::to_string),
         "community": community,
         "questions": [{
             "key": "q1",
@@ -145,7 +161,7 @@ pub fn starter_manifest(
         "roll": { "rule": "members" },
         "registrationOpensAt": rfc3339(now),
         "votingOpensAt": rfc3339(opens),
-        "votingClosesAt": rfc3339(opens + Duration::days(7)),
+        "votingClosesAt": rfc3339(closes),
         "revote": "replace",
         "board": { "visibility": "public", "auditors": [] },
         "ballotBox": ballot_box,
@@ -206,7 +222,7 @@ pub fn low_text_release(manifest: &Value) -> Option<String> {
 pub fn check_manifest_offline(
     manifest: &Value,
     community: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<String, String> {
     create::Payload::validate_value(&json!({ "manifest": manifest }))
         .map_err(|e| format!("out of schema (vtc/elections/create/0.5): {e}"))?;
@@ -241,7 +257,7 @@ pub fn run_manifest(command: ManifestCommands, community: &str) -> CliResult {
                 id.as_deref(),
                 title.as_deref(),
                 member_of.as_deref(),
-                Utc::now(),
+                affinidi_time::now(),
             );
             let text = format!("{}\n", serde_json::to_string_pretty(&m)?);
             let Some(path) = out else {
@@ -272,7 +288,7 @@ pub fn run_manifest(command: ManifestCommands, community: &str) -> CliResult {
         }
         ManifestCommands::Check { manifest } => {
             let m = read_json(&manifest)?;
-            let outcome = check_manifest_offline(&m, community, Utc::now());
+            let outcome = check_manifest_offline(&m, community, affinidi_time::now());
             if is_json_output() {
                 print_json(&match &outcome {
                     Ok(digest) => json!({ "ok": true, "manifestDigest": digest }),
@@ -703,8 +719,8 @@ mod tests {
     const COMMUNITY: &str = "did:webvh:QmCommunity:community.example";
     const BOX: &str = "did:webvh:QmBallots:votes.example.net";
 
-    fn now() -> DateTime<Utc> {
-        "2027-03-04T10:20:30Z".parse().unwrap()
+    fn now() -> SystemTime {
+        affinidi_time::parse_rfc3339("2027-03-04T10:20:30Z").unwrap()
     }
 
     #[test]
@@ -778,7 +794,7 @@ mod tests {
             "{e}"
         );
 
-        let later = now() + Duration::days(30);
+        let later = now() + Duration::from_secs(30 * 86_400);
         let e = check_manifest_offline(&m, COMMUNITY, later).unwrap_err();
         assert!(e.contains("votingClosesAt is already past"), "{e}");
 

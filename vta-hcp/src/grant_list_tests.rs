@@ -2,8 +2,8 @@
 //! forward from V2, on the harness in `tests.rs`. Every response is validated
 //! against its pinned schema.
 
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 
 use crate::VtaHcp;
 use crate::check::{Demand, verify_grant};
@@ -39,7 +39,7 @@ fn payload(v: Value) -> grants_list::Payload {
     serde_json::from_value(v).unwrap()
 }
 
-async fn list(h: &Harness, body: Value, now: chrono::DateTime<Utc>) -> Result<Value, HcpError> {
+async fn list(h: &Harness, body: Value, now: SystemTime) -> Result<Value, HcpError> {
     let (origin, by) = admin();
     let r = VtaHcp
         .list_grants(&h.ctx(&origin, now), &by, &payload(body))
@@ -57,7 +57,7 @@ fn ids(r: &Value) -> Vec<String> {
         .collect()
 }
 
-async fn revoke(h: &Harness, grant_id: &str, now: chrono::DateTime<Utc>) {
+async fn revoke(h: &Harness, grant_id: &str, now: SystemTime) {
     let (origin, by) = admin();
     let p: grants_revoke::Payload = serde_json::from_value(json!({ "grantId": grant_id })).unwrap();
     VtaHcp
@@ -69,7 +69,7 @@ async fn revoke(h: &Harness, grant_id: &str, now: chrono::DateTime<Utc>) {
 #[tokio::test]
 async fn hcp_9_4_6_the_management_client_is_listed_each_grant_by_its_status_now() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let a = issue(&h, "t-list-a", now).await.grant.grant_id.to_string();
     let b = issue(&h, "t-list-b", now).await.grant.grant_id.to_string();
     revoke(&h, &b, now).await;
@@ -86,7 +86,7 @@ async fn hcp_9_4_6_the_management_client_is_listed_each_grant_by_its_status_now(
     assert_eq!(revoked["grants"][0]["status"], "revoked");
 
     // Past its expiry, the active grant is listed as expired.
-    let later = now + Duration::days(2);
+    let later = now + Duration::from_hours(48);
     let expired = list(&h, json!({ "status": "expired" }), later)
         .await
         .unwrap();
@@ -98,7 +98,7 @@ async fn hcp_9_4_6_the_management_client_is_listed_each_grant_by_its_status_now(
 #[tokio::test]
 async fn hcp_9_5_a_page_continues_by_an_opaque_cursor_bound_to_its_status() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     for i in 0..3 {
         issue(&h, &format!("t-page-{i}"), now).await;
     }
@@ -130,7 +130,7 @@ async fn hcp_9_5_a_page_continues_by_an_opaque_cursor_bound_to_its_status() {
 #[tokio::test]
 async fn hcp_question_19_a_context_clients_token_lists_its_own_grant_alone() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     let mine = issue(&h, "t-own", now).await;
     issue(&h, "t-other", now).await;
 
@@ -178,7 +178,7 @@ async fn hcp_question_19_a_context_clients_token_lists_its_own_grant_alone() {
 #[tokio::test]
 async fn hcp_6_1_5_reading_a_grant_list_records_no_event() {
     let h = Harness::new();
-    let now = Utc::now();
+    let now = crate::clock::now();
     issue(&h, "t-quiet", now).await;
     let before = h.index().await.len();
     list(&h, json!({}), now).await.unwrap();

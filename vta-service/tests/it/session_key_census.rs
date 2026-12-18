@@ -15,7 +15,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::storage_key_census::{count_calls, production_part, rust_files};
+use super::source_scan::production_part;
+use super::storage_key_census::{count_calls, rust_files};
 
 /// `(file, writes, why this file may)`.
 const ALLOWED: &[(&str, usize, &str)] = &[

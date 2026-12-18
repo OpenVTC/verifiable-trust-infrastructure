@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 use serde_json::Value;
 use vta_sdk::key_assurance::read_declaration;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use crate::identity::{KeyRoleIdentity, NotKeyRoleIdentity, check_key_role_identity};
 use crate::registry::registration;
@@ -744,9 +744,7 @@ impl PlannedRotation {
 }
 
 fn rfc3339(secs: i64) -> Result<String, ListingError> {
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
-        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
-        .ok_or(ListingError::TimeOutOfRange(secs))
+    crate::time_fmt::unix_rfc3339_secs(secs).ok_or(ListingError::TimeOutOfRange(secs))
 }
 
 /// What one version shows of a planned rotation's keys: its successors all

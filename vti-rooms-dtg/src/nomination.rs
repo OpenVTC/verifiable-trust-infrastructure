@@ -77,7 +77,7 @@ pub async fn verify(
         room_id,
         ACTION_SUCCEED,
         claimant,
-        chrono::Utc::now(),
+        vti_rooms::clock::now(),
     )
     .map_err(|e| chain_refusal(room_id, e))?;
 
@@ -101,8 +101,9 @@ pub async fn verify(
 mod tests {
     use super::*;
     use affinidi_tdk::dids::{DID, KeyType};
-    use chrono::{Duration, Utc};
     use dtg_credentials::{DTGCredential, IssuerScope};
+    use std::time::{Duration, SystemTime};
+    use vti_rooms::clock;
 
     use crate::signed::DidKeyResolver;
 
@@ -135,8 +136,8 @@ mod tests {
         // window that does not open before it closes, so a test wanting an *expired*
         // nomination has to say when it started as well as when it ended. Passing
         // `valid_until` alone let one read as expired while being malformed.
-        valid_from: chrono::DateTime<Utc>,
-        valid_until: chrono::DateTime<Utc>,
+        valid_from: SystemTime,
+        valid_until: SystemTime,
     ) -> String {
         let mut vac = DTGCredential::new_vac(
             issuer.to_string(),
@@ -160,8 +161,8 @@ mod tests {
             &f.successor_did,
             &f.room_did,
             vec![ACTION_SUCCEED.into()],
-            Utc::now() - Duration::minutes(1),
-            Utc::now() + Duration::days(365),
+            clock::now() - Duration::from_secs(60),
+            clock::now() + Duration::from_secs(86_400 * 365),
         )
         .await
     }
@@ -198,8 +199,8 @@ mod tests {
             &f.successor_did,
             &f.room_did,
             vec![ACTION_SUCCEED.into()],
-            Utc::now() - Duration::minutes(1),
-            Utc::now() + Duration::days(365),
+            clock::now() - Duration::from_secs(60),
+            clock::now() + Duration::from_secs(86_400 * 365),
         )
         .await;
 
@@ -241,8 +242,8 @@ mod tests {
             &f.successor_did,
             &other_room,
             vec![ACTION_SUCCEED.into()],
-            Utc::now() - Duration::minutes(1),
-            Utc::now() + Duration::days(365),
+            clock::now() - Duration::from_secs(60),
+            clock::now() + Duration::from_secs(86_400 * 365),
         )
         .await;
 
@@ -268,8 +269,8 @@ mod tests {
             &f.successor_did,
             &f.room_did,
             vec![ACTION_SUCCEED.into()],
-            Utc::now() - Duration::days(2),
-            Utc::now() - Duration::days(1),
+            clock::now() - Duration::from_secs(86_400 * 2),
+            clock::now() - Duration::from_secs(86_400),
         )
         .await;
 
@@ -295,8 +296,8 @@ mod tests {
                 "curate".into(),
                 "admin".into(),
             ],
-            Utc::now() - Duration::minutes(1),
-            Utc::now() + Duration::days(365),
+            clock::now() - Duration::from_secs(60),
+            clock::now() + Duration::from_secs(86_400 * 365),
         )
         .await;
 

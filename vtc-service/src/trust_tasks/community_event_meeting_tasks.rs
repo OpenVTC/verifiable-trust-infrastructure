@@ -19,8 +19,8 @@
 //! A meeting's chair and secretary see the meeting they were appointed to whether or not its
 //! audience admits them: they could not run it otherwise.
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_audit::EventChangedData;
 use vti_specs::vtc::events::meeting::{
     actions::add::v0_1 as act_add, actions::list::v0_1 as act_list,
@@ -228,7 +228,7 @@ async fn quorum_of(
     state: &AppState,
     st: &Standing,
     m: &Meeting,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<mtg::Quorum>, vti_common::error::AppError> {
     match &m.quorum_rule {
         Some(rule) => Ok(Some(mtg::quorum(state, &st.seen.ev, rule, now).await?)),
@@ -260,7 +260,7 @@ async fn handle_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
         out["quorumRule"] = rule.clone();
         // Item 2: the counts only to its hosts and its registrants going (VTI-EVT-261).
         if (st.host() || st.going())
-            && let Some(q) = tri!(&doc, quorum_of(state, &st, &m, Utc::now()).await)
+            && let Some(q) = tri!(&doc, quorum_of(state, &st, &m, SystemTime::now()).await)
         {
             out["quorum"] = q.wire();
         }
@@ -560,7 +560,7 @@ async fn handle_quorum_set(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
     if !st.host() {
         return denied(&doc, "a meeting's quorum is set by its hosts");
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if mtg::started(&st.seen.ev, now) {
         return declared(
             &doc,
@@ -624,7 +624,7 @@ async fn handle_quorum_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tr
     }
     let ev_id = st.seen.ev.event_id.clone();
     let m = tri!(&doc, mtg::get(&state.events_ks, &ev_id).await);
-    let q = tri!(&doc, quorum_of(state, &st, &m, Utc::now()).await);
+    let q = tri!(&doc, quorum_of(state, &st, &m, SystemTime::now()).await);
     success_response(&doc, quorum_answer(&ev_id, &m, q.as_ref()))
 }
 
@@ -660,8 +660,8 @@ fn motion_refusal(doc: &Doc, r: Refusal) -> TrustTaskOutcome {
 /// The registrar, built only with `voting` (`crate::elections::ops`).
 #[cfg(feature = "voting")]
 mod registrar {
-    use chrono::{DateTime, Utc};
     use serde_json::Value;
+    use std::time::SystemTime;
     use vtc_audit::{AuditEvent, ElectionChangedData};
 
     use super::Refusal;
@@ -706,7 +706,7 @@ mod registrar {
     pub(super) async fn check(
         state: &AppState,
         manifest: &Value,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<CheckedManifest, Refusal> {
         Ok(eops::check_create(state, manifest, now).await?)
     }
@@ -718,7 +718,7 @@ mod registrar {
         requester: &str,
         manifest: &Value,
         checked: CheckedManifest,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<(), Refusal> {
         let rec = eops::create(state, requester, manifest, checked, None, now).await?;
         if let Some(writer) = state.audit_writer.as_ref() {
@@ -755,8 +755,8 @@ mod registrar {
 /// Without `voting` the community runs no elections, so no motion can be put to one.
 #[cfg(not(feature = "voting"))]
 mod registrar {
-    use chrono::{DateTime, Utc};
     use serde_json::Value;
+    use std::time::SystemTime;
 
     use super::Refusal;
     use crate::server::AppState;
@@ -770,7 +770,7 @@ mod registrar {
     pub(super) async fn check(
         _state: &AppState,
         _manifest: &Value,
-        _now: DateTime<Utc>,
+        _now: SystemTime,
     ) -> Result<CheckedManifest, Refusal> {
         Err(Refusal::Template(
             "this community does not run elections, which a motion is put to".into(),
@@ -782,7 +782,7 @@ mod registrar {
         _requester: &str,
         _manifest: &Value,
         _checked: CheckedManifest,
-        _now: DateTime<Utc>,
+        _now: SystemTime,
     ) -> Result<(), Refusal> {
         Err(Refusal::Template(
             "this community does not run elections, which a motion is put to".into(),
@@ -836,7 +836,7 @@ async fn handle_motion(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             "This meeting was cancelled.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if ev.status != Lifecycle::Published || !mtg::running(&ev, now) {
         return declared(
             &doc,
@@ -875,8 +875,8 @@ async fn handle_motion(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     };
     let closes = match str_of(&doc.payload, "votingClosesAt") {
         None => end,
-        Some(t) => match DateTime::parse_from_rfc3339(t) {
-            Ok(t) => t.with_timezone(&Utc),
+        Some(t) => match affinidi_time::parse_rfc3339(t) {
+            Ok(t) => t,
             Err(_) => return malformed(&doc, "votingClosesAt is not a date-time"),
         },
     };
@@ -1024,7 +1024,7 @@ async fn handle_minutes_record(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) ->
         }
     };
     let mut minutes = minutes;
-    minutes["recordedAt"] = json!(stamp(Utc::now()));
+    minutes["recordedAt"] = json!(stamp(SystemTime::now()));
     m.minutes = Some(minutes.clone());
     tri!(&doc, mtg::put(ks, &m).await);
     drop(_guard);
@@ -1083,7 +1083,7 @@ async fn handle_minutes_approve(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -
     };
     // Item 4.
     minutes["state"] = json!("approved");
-    minutes["approvedAt"] = json!(stamp(Utc::now()));
+    minutes["approvedAt"] = json!(stamp(SystemTime::now()));
     m.minutes = Some(minutes.clone());
     tri!(&doc, mtg::put(ks, &m).await);
     drop(_guard);
@@ -1144,7 +1144,7 @@ async fn handle_action_add(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
         );
     }
     // Item 3.
-    let now = stamp(Utc::now());
+    let now = stamp(SystemTime::now());
     let ev_id = st.seen.ev.event_id.clone();
     let id = mtg::new_action_id();
     let mut action = json!({
@@ -1265,7 +1265,7 @@ async fn handle_action_update(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
             changed.push(format!("field:{k}"));
         }
     }
-    action["updatedAt"] = json!(stamp(Utc::now()));
+    action["updatedAt"] = json!(stamp(SystemTime::now()));
     tri!(&doc, mtg::put_action(ks, &action).await);
     drop(_guard);
     // Item 4.

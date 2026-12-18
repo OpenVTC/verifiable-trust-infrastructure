@@ -154,6 +154,10 @@ pub mod did_scid;
 pub mod did_secrets;
 #[cfg(feature = "specs-vta")]
 pub mod did_templates;
+/// The caller's half of `vta/dids/attest/0.1`: the request, and the rules
+/// the VTA's answer is held to before an attested artefact is published.
+#[cfg(feature = "specs-vta")]
+pub mod dids_attest;
 /// Compact-JWS verification over a resolved key — EdDSA, ES256, ES256K.
 #[cfg(feature = "proof-verify")]
 pub mod jws;
@@ -166,6 +170,7 @@ pub mod node_keys;
 pub mod notifications;
 /// Which identifier methods a party resolves (VTI-KEY-003, VTI-KEY-009).
 pub mod resolved_methods;
+pub mod secret_string;
 /// Reading an IETF Token Status List for a credential, signed by its issuer.
 #[cfg(feature = "proof-verify")]
 pub mod token_status_list;

@@ -49,12 +49,11 @@ async fn acl(state: &AppState, seed: u8) {
 }
 
 fn now_secs() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    vta_sdk::tt_time::now_rfc3339_secs()
 }
 
 fn notification(id: &str, revision: u64, status: &str, relayable: bool) -> Value {
-    let until = (chrono::Utc::now() + chrono::Duration::days(7))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let until = crate::clock::rfc3339_secs(crate::clock::now() + crate::clock::days(7));
     json!({
         "notificationId": id,
         "revision": revision,
@@ -612,8 +611,8 @@ async fn vti_ntf_055_a_document_a_direct_delivery_would_refuse_is_document_inval
     assert_eq!(code(&out), "vta/notifications/deposit:documentInvalid");
 
     // Signed two hours ago: outside the acceptance window at the time of the deposit.
-    let stale_at = (chrono::Utc::now() - chrono::Duration::hours(2))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let stale_at =
+        crate::clock::rfc3339_secs(crate::clock::now() - std::time::Duration::from_hours(2));
     let mut stale = json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": uris::TASK_NOTIFICATIONS_NOTIFY_0_1,

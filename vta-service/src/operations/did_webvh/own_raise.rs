@@ -80,7 +80,6 @@
 
 use std::time::Duration;
 
-use chrono::Utc;
 use serde_json::{Value, json};
 use tracing::{error, info, warn};
 use vta_key_roles::plan::{Plan, PlanSubject};
@@ -144,7 +143,7 @@ async fn held_raise(
     vta_did: &str,
 ) -> Result<Option<Plan>, AppError> {
     let plans = PlanStore::new(plans_ks);
-    for plan in plans.stalled(Utc::now().timestamp(), 0).await? {
+    for plan in plans.stalled(crate::clock::now_secs(), 0).await? {
         if plan.prepared.is_none() || !crate::operations::dids::role_keys::is_raise_plan(&plan) {
             continue;
         }
@@ -258,6 +257,24 @@ pub async fn refuse_boot_if_unreadable(
 ) -> Result<(), AppError> {
     let key_record_did = crate::self_keys::key_record_did_for(vta_did, webvh_ks).await;
     if !crate::self_keys::own_identity_raised(&key_record_did, webvh_ks).await {
+        // No marker. A key-role document here means the marker was deleted:
+        // every key-role own did:webvh is marked before it is committed, and
+        // the marker is never removed. Never read that as level 1 (#3364
+        // review, S1).
+        if crate::self_keys::unmarked_key_role_document(&key_record_did, webvh_ks, webs_ks).await {
+            error!(
+                security_alert = true,
+                did = %vta_did,
+                "this VTA's own did:webvh document is a key-role identity but the raise marker \
+                 is missing; refusing to start"
+            );
+            return Err(AppError::Internal(format!(
+                "this VTA's own identity {vta_did} is a key-role identity (key assurance level \
+                 2), and the raise marker every such identity carries is missing from the store: \
+                 the store has been altered. The VTA does not start on it; recover by restoring \
+                 a backup (`vta/backup/*`), which carries the log and the marker"
+            )));
+        }
         return Ok(());
     }
     match crate::self_keys::self_keys_strict(vta_did, webvh_ks, webs_ks).await {
@@ -344,10 +361,7 @@ fn classify(served: Option<&str>, base_log: &str, full_log: &str) -> HostLog {
 /// Where the log of `did` (a did:webvh log DID) is served: the URL a
 /// resolver fetches.
 fn log_url(did: &str) -> Result<String, String> {
-    didwebvh_rs::url::WebVHURL::parse_did_url(did)
-        .and_then(|u| u.get_http_url(None))
-        .map(|u| u.to_string())
-        .map_err(|e| format!("{did} names no log URL: {e}"))
+    crate::webvh_host::did_log_url(did)
 }
 
 /// The log `did` serves publicly, read as a resolver reads it, unsigned.
@@ -421,7 +435,7 @@ async fn note_host_read(
     match served_base {
         Some(version) => {
             obs.host_version_id = Some(version.to_string());
-            obs.host_read_at = Some(Utc::now().timestamp());
+            obs.host_read_at = Some(crate::clock::now_secs());
         }
         None => {
             obs.host_version_id = None;
@@ -513,7 +527,7 @@ pub async fn settle(deps: &AppendDeps<'_>) -> Result<Settled, AppError> {
     let _guard = DID_UPDATE_LOCKS.acquire(did).await;
     let plans = PlanStore::new(deps.plans_ks);
     let Some(claimed) = plans
-        .take_over(&plan.preview_id, Utc::now().timestamp(), 0)
+        .take_over(&plan.preview_id, crate::clock::now_secs(), 0)
         .await?
     else {
         return Ok(Settled::Waiting("the raise is no longer claimed".into()));
@@ -592,7 +606,7 @@ pub async fn settle(deps: &AppendDeps<'_>) -> Result<Settled, AppError> {
     }
     // The base is served: the same entry again, signed by the level-1 key the
     // served document still lists — when due.
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let mut republish = republish_state(&plan.preview_id);
     if republish.stopped {
         return Ok(Settled::Waiting(format!(
@@ -607,7 +621,7 @@ pub async fn settle(deps: &AppendDeps<'_>) -> Result<Settled, AppError> {
         )));
     }
     plans
-        .record_publish_attempt(&plan.preview_id, Utc::now().timestamp())
+        .record_publish_attempt(&plan.preview_id, crate::clock::now_secs())
         .await?;
     match as_own_ask(Some(&vta_did), publish(deps, &head.record, &full_log)).await {
         Ok(()) => {

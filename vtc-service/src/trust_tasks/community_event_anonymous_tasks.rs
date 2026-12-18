@@ -18,8 +18,9 @@
 //! registration changes; a refusal after that point still spends it, and the member's agent
 //! makes a fresh one for every document.
 
-use chrono::Utc;
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vtc_audit::EventChangedData;
 use vti_common::error::AppError;
 use vti_specs::vtc::events::{
@@ -199,7 +200,7 @@ async fn handle_classes_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> T
     }
     let entry = tri!(&doc, own_entry(state, &who).await);
     let issuer = tri!(&doc, anon::issuer(state).await);
-    let (period, ends) = anon::period(Utc::now());
+    let (period, ends) = anon::period(SystemTime::now());
     let classes = tri!(
         &doc,
         anon::classes_of(state, &entry, who.active_member, &period).await
@@ -219,7 +220,7 @@ async fn handle_classes_show(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> T
             "verificationKey": key,
             "deployment": anon::deployment(issuer.community()),
             "period": period,
-            "periodEndsAt": ends.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "periodEndsAt": crate::clock::secs(ends),
             "classes": classes,
             "floor": floor,
         }),
@@ -247,7 +248,7 @@ async fn handle_classes_enrol(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
     }
     let who = tri!(&doc, Viewer::read(state, &did).await);
     let p = &doc.payload;
-    let now = Utc::now();
+    let now = SystemTime::now();
     let (current, _) = anon::period(now);
     let period = str_of(p, "period").unwrap_or_default();
     if period != current {
@@ -454,7 +455,7 @@ pub(crate) async fn checked_attestation(
         signer: signer.to_string(),
         challenge: challenge.map(str::to_string),
     };
-    let (period, _) = anon::period(Utc::now());
+    let (period, _) = anon::period(SystemTime::now());
     let live = anon::live_classes(&ev.audience, &period);
     let verified = match issuer.verify(&binding, &att, &live) {
         Ok(v) => v,
@@ -474,7 +475,7 @@ pub(crate) async fn checked_attestation(
             ));
         }
     };
-    if !anon::record_carried(&state.events_ks, &verified, Utc::now())
+    if !anon::record_carried(&state.events_ks, &verified, SystemTime::now())
         .await
         .map_err(fail)?
     {
@@ -583,7 +584,7 @@ async fn handle_anon_register(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
             "This event takes no registrations.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if settings.opens_at.is_some_and(|o| now < o)
         || ev
             .closes_at_for(occurrence.as_ref())
@@ -738,7 +739,7 @@ async fn handle_anon_withdraw(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> 
             "No registration at this event carries this tag.",
         );
     };
-    let now = Utc::now();
+    let now = SystemTime::now();
     let changed = reg.status.is_live() && !occurrence.as_ref().is_some_and(|o| o.cancelled);
     if changed {
         reg.status = RegStatus::Withdrawn;
@@ -797,7 +798,7 @@ async fn handle_anon_checkin(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> T
             Err(r) => return r,
         };
     let tag = att.tag().to_string();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let occurrence = match named_occurrence(ev, &doc.payload) {
         Ok(Some(o)) => Some(o),
         Ok(None) => super::current_occurrence(ev, now),
@@ -874,7 +875,7 @@ async fn handle_anon_checkin(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> T
     );
     let mut body = json!({
         "tag": tag,
-        "checkedInAt": now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "checkedInAt": clock::secs(now),
     });
     if let Some(o) = original {
         body["occurrence"] = json!(o);

@@ -293,7 +293,11 @@ mod tests {
         .expect("build a validly-signed document");
         let mut bad_sig_doc: TrustTask<Value> =
             serde_json::from_str(&signed).expect("signed doc parses");
-        let proof = bad_sig_doc.proof.as_mut().expect("document is signed");
+        let proof = bad_sig_doc
+            .proof
+            .as_mut()
+            .and_then(|p| p.iter_mut().next())
+            .expect("document is signed");
         let last = proof.proof_value.pop().expect("non-empty proofValue");
         proof.proof_value.push(if last == '1' { '2' } else { '1' });
 

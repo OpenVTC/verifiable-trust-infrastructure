@@ -1,7 +1,9 @@
+use crate::clock;
 use crate::store::keyspaces;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use std::time::SystemTime;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_tdk::common::TDKSharedState;
@@ -307,6 +309,11 @@ pub struct AppState {
     /// `secrets_resolver` holds. `None` until the secret store
     /// yields key material — credential routes 503 in that case.
     pub credential_signer: Option<Arc<crate::credentials::LocalSigner>>,
+    /// Each issuing identity's key assurance level, read from its DID document,
+    /// and how the VTA's attestations are verified ([`crate::credentials::Issuer`]).
+    pub issuance: crate::credentials::IssuanceContext,
+    /// Where publication of the signed status lists stands (decision D7).
+    pub status_list_publication: crate::status_list::publish::Publication,
     /// Wraps `install_ks` with the claim-window state machine. Cheap
     /// to clone; always present once `install_ks` is open.
     pub install_store: InstallTokenStore,
@@ -748,6 +755,26 @@ pub async fn run(
              VMC issuance + GET /v1/status-lists/* return 503 until set"
         );
     }
+    // Settle what a stopped process left reserved on any stored list, before
+    // anything is served (L-B): an issued slot is left, any other kept with
+    // its bit set, since the VTA may have signed a credential naming it. Run
+    // whether or not `public_url` is set (a list stored earlier still issues),
+    // and a boot that cannot settle them does not start.
+    let swept = crate::status_list::pending::sweep(&status_lists_ks, &members_ks, &invitations_ks)
+        .await
+        .map_err(|e| {
+            AppError::Internal(format!(
+                "status-list reservations left by a stopped process could not be \
+                     settled; refusing to start: {e}"
+            ))
+        })?;
+    if swept != Default::default() {
+        info!(
+            settled = swept.settled,
+            kept = swept.kept,
+            "status-list reservations left by a stopped process settled"
+        );
+    }
 
     let registry_health = crate::registry::RegistryHealth::new();
     let registry_drift = crate::registry::DriftState::new();
@@ -1028,9 +1055,6 @@ pub async fn run(
         if let Some(ka_id) = ka_id {
             storage = storage.with_key_agreement_id(ka_id);
         }
-        if let Some(resolver) = did_resolver.clone() {
-            storage = storage.with_did_resolver(resolver);
-        }
         room_storage.set_vta_storage(Arc::new(storage)).await?;
     }
 
@@ -1204,6 +1228,8 @@ pub async fn run(
         public_url,
         install_signer,
         credential_signer: credential_signer.clone(),
+        issuance: crate::credentials::IssuanceContext::detect(),
+        status_list_publication: Default::default(),
         install_store,
         audit_writer,
         shutdown_tx: shutdown_tx.clone(),
@@ -1882,8 +1908,7 @@ pub async fn run(
         let mut shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(e) =
-                    crate::step_up_approver::sweep_expired(&ks, chrono::Utc::now()).await
+                if let Err(e) = crate::step_up_approver::sweep_expired(&ks, SystemTime::now()).await
                 {
                     warn!(error = %e, "step-up approver sweep failed");
                 }
@@ -1902,7 +1927,7 @@ pub async fn run(
         let mut shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(e) = watches.sweep(chrono::Utc::now()).await {
+                if let Err(e) = watches.sweep(vti_rooms::clock::now()).await {
                     warn!(error = %e, "room watch sweep failed");
                 }
                 tokio::select! {
@@ -1922,7 +1947,7 @@ pub async fn run(
         let mut shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(e) = crate::oid4vp::session::sweep(&ks, chrono::Utc::now()).await {
+                if let Err(e) = crate::oid4vp::session::sweep(&ks, SystemTime::now()).await {
                     warn!(error = %e, "wallet session sweep failed");
                 }
                 tokio::select! {
@@ -1951,28 +1976,69 @@ pub async fn run(
     // *community* Ed25519 key, deliberately not the audit HMAC key (which
     // lives in the same store the adversary is assumed to have reached, and
     // whose symmetric verification would make every verifier a forger).
-    match state.credential_signer.as_ref().and_then(|s| {
-        s.ed25519_signing_key()
-            .map(|k| (k, s.assertion_method_id().to_string()))
-    }) {
-        Some((signing_key, verification_method)) => {
-            crate::audit_checkpoint::CheckpointEmitter::spawn(
-                state.audit_ks.clone(),
-                state.audit_checkpoint_ks.clone(),
-                signing_key,
-                verification_method,
-                boot_cfg.audit_checkpoints.clone(),
-                shutdown_rx.clone(),
-            );
-        }
-        None => {
-            // Not fatal — a VTC with no key material yet still runs — but it
-            // must not look like checkpointing is on when it isn't.
-            tracing::warn!(
-                "no community signing key available; audit checkpoints will NOT be \
-                 emitted and the audit log has only unkeyed-chain tamper-evidence"
-            );
-        }
+    //
+    // Which key: checkpoints are operational material (VTI-KEY-081) — the one
+    // key at key assurance level 1, as before, and the `operational` key at
+    // level 2 or 3 — so the level is read from the community's DID document
+    // first. A serverless VTC answers its own resolution only once it listens,
+    // and its local log is read meanwhile; if neither answers yet the emitter
+    // starts as soon as one does, rather than signing with a guessed key.
+    if state.credential_signer.is_some() {
+        let state = state.clone();
+        let config = boot_cfg.audit_checkpoints.clone();
+        let shutdown_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut delay = std::time::Duration::from_secs(5);
+            loop {
+                match crate::credentials::issuer::community_checkpoint_key(&state).await {
+                    Ok(Some((signing_key, verification_method))) => {
+                        crate::audit_checkpoint::CheckpointEmitter::spawn(
+                            state.audit_ks.clone(),
+                            state.audit_checkpoint_ks.clone(),
+                            signing_key,
+                            verification_method,
+                            config,
+                            shutdown_rx,
+                        );
+                        return;
+                    }
+                    Ok(None) => {
+                        tracing::warn!(
+                            "the community's checkpoint key is not Ed25519; audit checkpoints \
+                             will NOT be emitted and the audit log has only unkeyed-chain \
+                             tamper-evidence"
+                        );
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            retry_in_secs = delay.as_secs(),
+                            "audit checkpoints wait for the community's key assurance level"
+                        );
+                        if *shutdown_rx.borrow() {
+                            return;
+                        }
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(std::time::Duration::from_secs(300));
+                    }
+                }
+            }
+        });
+    } else {
+        // Not fatal — a VTC with no key material yet still runs — but it
+        // must not look like checkpointing is on when it isn't.
+        tracing::warn!(
+            "no community signing key available; audit checkpoints will NOT be \
+             emitted and the audit log has only unkeyed-chain tamper-evidence"
+        );
+    }
+
+    // Decision D7: the status lists are signed when they change and served as
+    // stored; the publisher signs a stale one and retries a failed signature
+    // with capped backoff, alerting while the last copy is served.
+    if state.credential_signer.is_some() {
+        crate::status_list::publish::spawn_publisher(state.clone(), shutdown_rx.clone());
     }
 
     // M0.10, VTI-APV-014 / VTI-APV-016 / VTI-VTC-023: audit every write an
@@ -2160,7 +2226,6 @@ async fn report_invalid_claim_schemas(state: &AppState) {
 /// written (pre-fix `vtc admin invite` + claim flow, or a partial
 /// bootstrap that crashed between PasskeyUser and AdminEntry).
 async fn heal_missing_admin_entries(state: &AppState) -> Result<(), AppError> {
-    use chrono::Utc;
     use vti_passkey::store::get_passkey_user_by_did;
 
     use crate::acl::admin::{AdminEntry, RegisteredPasskey, get_admin_entry, store_admin_entry};
@@ -2189,7 +2254,7 @@ async fn heal_missing_admin_entries(state: &AppState) -> Result<(), AppError> {
             // anyway. Leave alone; nothing to heal from.
             continue;
         };
-        let now = Utc::now();
+        let now = SystemTime::now();
         let passkeys: Vec<RegisteredPasskey> = pk_user
             .credentials
             .iter()
@@ -2909,7 +2974,19 @@ pub(crate) async fn storage_key_from(
         .await
         .map_err(|e| AppError::Config(format!("the secret store failed to load: {e}")))?
         .ok_or_else(|| AppError::Config("the secret store holds no key bundle".into()))?;
-    let own = crate::setup::bundle::own_key_material(vtc_did, &stored).map_err(AppError::Config)?;
+    storage_key_for_bundle(vtc_did, &stored)
+}
+
+/// The at-rest storage key for `vtc_did` from its key bundle's bytes, exactly
+/// as the daemon derives it: HKDF over the bundle's derivation root. The one
+/// derivation offline commands ([`storage_key_from`]) and setup (which holds
+/// the bundle before the secret store does) share, so the two cannot drift.
+pub(crate) fn storage_key_for_bundle(
+    vtc_did: &str,
+    bundle_bytes: &[u8],
+) -> Result<[u8; 32], AppError> {
+    let own =
+        crate::setup::bundle::own_key_material(vtc_did, bundle_bytes).map_err(AppError::Config)?;
     derive_storage_key(&*own.derivation_root)
         .ok_or_else(|| AppError::Internal("storage-key derivation failed".into()))
 }
@@ -3081,7 +3158,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                 marker: format!(
                     "emergency:{}:{}",
                     pending.operator_hostname,
-                    pending.invoked_at.to_rfc3339()
+                    clock::rfc3339_offset(pending.invoked_at)
                 ),
                 command: "vtc admin emergency-bootstrap".into(),
                 action: "emergencyBootstrap".into(),
@@ -3097,7 +3174,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                 Ok(false) => {
                     warn!(
                         operator_hostname = %pending.operator_hostname,
-                        invoked_at = %pending.invoked_at,
+                        invoked_at = %clock::display(pending.invoked_at),
                         "EMERGENCY BOOTSTRAP was invoked since the daemon last ran — auditing now",
                     );
                     if let Some(writer) = state.audit_writer.as_ref()
@@ -3159,7 +3236,7 @@ pub async fn audit_offline_break_glass(state: &AppState) {
                     action = %w.action,
                     did = %w.did,
                     operator_hostname = %w.operator_hostname,
-                    invoked_at = %w.invoked_at,
+                    invoked_at = %clock::display(w.invoked_at),
                     "an offline change (break-glass) was made since the daemon last ran \
                      — auditing now and raising it for every administrator to acknowledge",
                 );

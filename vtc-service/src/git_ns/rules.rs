@@ -20,7 +20,7 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 
 use super::model::{Level, Resource, Right, RightRow, Scope};
 use super::single_admin::Waivable;
@@ -73,7 +73,7 @@ pub struct Held<'a> {
 }
 
 /// Every explicit right `did` holds that has not lapsed.
-pub fn explicit_rights<'a>(snap: &'a Snapshot, did: &str, now: DateTime<Utc>) -> Vec<Held<'a>> {
+pub fn explicit_rights<'a>(snap: &'a Snapshot, did: &str, now: SystemTime) -> Vec<Held<'a>> {
     let mut out = Vec::new();
     for (scope, set) in &snap.rights {
         let Some(resource) = snap.scope_resource(scope) else {
@@ -138,7 +138,7 @@ pub fn effective_on(
     snap: &Snapshot,
     did: &str,
     target: &Resource,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> BTreeSet<Right> {
     let mut out = BTreeSet::new();
     for held in explicit_rights(snap, did, now) {
@@ -202,7 +202,7 @@ pub fn authority_to_grant(
     right: Right,
     target: &Resource,
     settings: RuleSettings,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), Refusal> {
     match (right.level(), target.is_namespace()) {
         (Level::Namespace, false) => {
@@ -261,7 +261,7 @@ pub fn authority_to_revoke(
     row: &RightRow,
     target: &Resource,
     settings: RuleSettings,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(), Refusal> {
     if row.subject == actor {
         return Ok(());
@@ -364,7 +364,7 @@ fn live_holders<'a>(
     snap: &'a Snapshot,
     scope: &Scope,
     right: Right,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Vec<&'a str> {
     snap.rows(scope)
         .iter()
@@ -388,7 +388,7 @@ fn permanent_holders<'a>(
     snap: &'a Snapshot,
     scope: &Scope,
     right: Right,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Vec<&'a str> {
     snap.rows(scope)
         .iter()
@@ -400,14 +400,14 @@ fn permanent_holders<'a>(
 /// Fixed rule 3: would removing `subject`'s `own` leave the repository with
 /// no owner by explicit, permanent record? An expiring owner does not count
 /// toward the invariant, so removing one is never refused by it.
-pub fn is_last_owner(snap: &Snapshot, repo_id: &str, subject: &str, now: DateTime<Utc>) -> bool {
+pub fn is_last_owner(snap: &Snapshot, repo_id: &str, subject: &str, now: SystemTime) -> bool {
     let owners = permanent_holders(snap, &Scope::Repo(repo_id.to_string()), Right::RepoOwn, now);
     owners.contains(&subject) && owners.iter().all(|o| *o == subject)
 }
 
 /// Fixed rule 4: would removing `subject`'s `ns.admin` leave the namespace
 /// with no admin by explicit, permanent record?
-pub fn is_last_admin(snap: &Snapshot, ns_id: &str, subject: &str, now: DateTime<Utc>) -> bool {
+pub fn is_last_admin(snap: &Snapshot, ns_id: &str, subject: &str, now: SystemTime) -> bool {
     let admins = permanent_holders(
         snap,
         &Scope::Namespace(ns_id.to_string()),
@@ -466,7 +466,7 @@ pub fn grant_admitted(
     subject_is_member: bool,
     actor_is_member: bool,
     settings: RuleSettings,
-    now: DateTime<Utc>,
+    now: SystemTime,
     waiver: Option<&Waivable>,
 ) -> Result<RulesPassed, Refusal> {
     authority_to_grant(snap, actor, right, target, settings, now)?;
@@ -504,7 +504,7 @@ pub fn create_owners_admitted(
     target: &Resource,
     owners: &[(String, bool)],
     settings: RuleSettings,
-    now: DateTime<Utc>,
+    now: SystemTime,
     waiver: Option<&Waivable>,
 ) -> Result<RulesPassed, Refusal> {
     let explicit_create =
@@ -582,7 +582,7 @@ pub fn break_glass_admitted(
     actor_community_admin: bool,
     headless: bool,
     settings: RuleSettings,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<(RulesPassed, BreakGlassEntitlement), BreakGlassRefusal> {
     if !right.is_elevated() {
         return Err(Refusal::ScopeViolation(format!(
@@ -633,7 +633,7 @@ pub fn ratify_admitted(
     target: &Resource,
     actor_community_admin: bool,
     settings: RuleSettings,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<RulesPassed, Refusal> {
     if row.subject == actor {
         return Err(Refusal::PermissionDenied(
@@ -674,7 +674,7 @@ pub fn revoke_admitted(
     row: &RightRow,
     target: &Resource,
     settings: RuleSettings,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<RulesPassed, Refusal> {
     authority_to_revoke(snap, actor, row, target, settings, now)?;
     Ok(RulesPassed::new())
@@ -698,7 +698,7 @@ pub fn unbind_admitted(
     actor: &str,
     ns_resource: &Resource,
     community_admin: bool,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<RulesPassed, Refusal> {
     if community_admin || effective_on(snap, actor, ns_resource, now).contains(&Right::NsAdmin) {
         return Ok(RulesPassed::new());
@@ -716,7 +716,7 @@ pub fn holds_admitted(
     actor: &str,
     right: Right,
     on: &Resource,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<RulesPassed, Refusal> {
     if effective_on(snap, actor, on, now).contains(&right) {
         return Ok(RulesPassed::new());
@@ -733,7 +733,7 @@ pub fn explicit_admitted(
     actor: &str,
     right: Right,
     scope: &Scope,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Option<RulesPassed> {
     snap.rows(scope)
         .iter()
@@ -765,7 +765,7 @@ pub fn drift_revert_admitted(
     snap: &Snapshot,
     actor: &str,
     repo: &Resource,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<RulesPassed, Refusal> {
     if effective_on(snap, actor, repo, now).contains(&Right::RepoOwn) {
         Ok(RulesPassed::new())
@@ -804,7 +804,7 @@ pub fn reproject_admitted(
 }
 
 /// The explicit owners of a repository, in grant order.
-pub fn owners(snap: &Snapshot, repo_id: &str, now: DateTime<Utc>) -> Vec<String> {
+pub fn owners(snap: &Snapshot, repo_id: &str, now: SystemTime) -> Vec<String> {
     live_holders(snap, &Scope::Repo(repo_id.to_string()), Right::RepoOwn, now)
         .into_iter()
         .map(str::to_string)
@@ -812,7 +812,7 @@ pub fn owners(snap: &Snapshot, repo_id: &str, now: DateTime<Utc>) -> Vec<String>
 }
 
 /// The explicit admins of a namespace.
-pub fn admins(snap: &Snapshot, ns_id: &str, now: DateTime<Utc>) -> Vec<String> {
+pub fn admins(snap: &Snapshot, ns_id: &str, now: SystemTime) -> Vec<String> {
     live_holders(
         snap,
         &Scope::Namespace(ns_id.to_string()),
@@ -827,7 +827,7 @@ pub fn admins(snap: &Snapshot, ns_id: &str, now: DateTime<Utc>) -> Vec<String> {
 /// Whether `did` governs `resource` — holds `own` on it or `ns.admin` over
 /// it, explicitly or by implication — and so may see every right on it and
 /// the reasons they were granted for (`git-ns/view`, *Request* item 3).
-pub fn governs(snap: &Snapshot, did: &str, resource: &Resource, now: DateTime<Utc>) -> bool {
+pub fn governs(snap: &Snapshot, did: &str, resource: &Resource, now: SystemTime) -> bool {
     let rights = effective_on(snap, did, resource, now);
     if resource.is_namespace() {
         rights.contains(&Right::NsAdmin)
@@ -849,8 +849,8 @@ mod tests {
     const CAROL: &str = "did:key:carol";
     const DAN: &str = "did:key:dan";
 
-    fn now() -> DateTime<Utc> {
-        "2026-09-23T12:00:00Z".parse().unwrap()
+    fn now() -> SystemTime {
+        vti_rooms::clock::parse_rfc3339("2026-09-23T12:00:00Z").unwrap()
     }
 
     fn row(subject: &str, right: Right) -> RightRow {
@@ -1039,7 +1039,7 @@ mod tests {
     fn a_lapsed_right_carries_no_authority() {
         let mut s = snap();
         s.rights.get_mut(&Scope::Repo("r1".into())).unwrap().rows[0].expires_at =
-            Some("2026-09-01T00:00:00Z".parse().unwrap());
+            Some(vti_rooms::clock::parse_rfc3339("2026-09-01T00:00:00Z").unwrap());
         assert!(
             authority_to_grant(
                 &s,

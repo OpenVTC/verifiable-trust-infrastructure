@@ -13,9 +13,10 @@
 
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use axum::http::StatusCode;
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
 use vtc_service::acl::VtcRole;
 use vtc_service::elections::link::{BallotBoxChannel, BoxAnswer, LinkError};
@@ -167,8 +168,8 @@ impl InProcessBox {
         })
     }
 
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now() + Duration::seconds(self.ahead.load(Ordering::SeqCst))
+    fn now(&self) -> SystemTime {
+        clock::add_secs(SystemTime::now(), self.ahead.load(Ordering::SeqCst))
     }
 
     fn set_tamper(&self, t: Tamper) {
@@ -189,7 +190,7 @@ impl InProcessBox {
     }
 
     /// Every entry, tampered as set, and the root over them.
-    fn entries(&self, bb: &mut BallotBox, sel: &Value, now: DateTime<Utc>) -> Vec<Value> {
+    fn entries(&self, bb: &mut BallotBox, sel: &Value, now: SystemTime) -> Vec<Value> {
         let mut read = sel.clone();
         read["from"] = json!(0);
         read["limit"] = json!(1000);
@@ -283,7 +284,7 @@ impl BallotBoxChannel for InProcessBox {
                 "type": type_uri,
                 "issuer": signer,
                 "recipient": BOX,
-                "issuedAt": stamp(Utc::now()),
+                "issuedAt": stamp(SystemTime::now()),
                 "payload": payload,
             });
             key.sign_operational_doc(&mut doc).await.unwrap();
@@ -401,13 +402,13 @@ async fn keyed_community(bx: Arc<InProcessBox>) -> (TestVtc, String) {
     (tv, p.did)
 }
 
-fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn stamp(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 /// A manifest whose ticket issuance is open now and voting open for an hour.
 fn manifest(id: &str, binding: bool) -> Value {
-    let now = Utc::now();
+    let now = SystemTime::now();
     json!({
         "electionId": id,
         "community": TEST_VTC_DID,
@@ -419,9 +420,9 @@ fn manifest(id: &str, binding: bool) -> Value {
         }],
         "secrecy": "open",
         "roll": { "rule": "members" },
-        "registrationOpensAt": stamp(now - Duration::hours(1)),
-        "votingOpensAt": stamp(now - Duration::minutes(1)),
-        "votingClosesAt": stamp(now + Duration::hours(1)),
+        "registrationOpensAt": stamp(now - clock::hours(1)),
+        "votingOpensAt": stamp(now - clock::minutes(1)),
+        "votingClosesAt": stamp(now + clock::hours(1)),
         "revote": "replace",
         "board": { "visibility": "public", "auditors": [AUDITOR] },
         "ballotBox": BOX,
@@ -725,8 +726,8 @@ async fn a_creation_is_refused_for_each_rule_it_breaks() {
     );
 
     let mut past = manifest("past", false);
-    past["votingClosesAt"] = json!(stamp(Utc::now() - Duration::seconds(1)));
-    past["votingOpensAt"] = json!(stamp(Utc::now() - Duration::seconds(2)));
+    past["votingClosesAt"] = json!(stamp(SystemTime::now() - clock::seconds(1)));
+    past["votingOpensAt"] = json!(stamp(SystemTime::now() - clock::seconds(2)));
     let (_, doc) = create(&tv, &chair, past).await;
     assert_eq!(tt_error_code(&doc), CREATE_ERR_INVALID_MANIFEST, "{doc}");
     assert!(payload(&doc)["details"]["reason"].is_string(), "{doc}");
@@ -860,10 +861,10 @@ async fn a_restore_closes_ticket_issuance_on_an_election_that_was_issuing() {
     let (status, doc) = create(&tv, &chair, manifest("agm", false)).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
     let mut later = manifest("later", false);
-    let now = Utc::now();
-    later["registrationOpensAt"] = json!(stamp(now + Duration::days(1)));
-    later["votingOpensAt"] = json!(stamp(now + Duration::days(2)));
-    later["votingClosesAt"] = json!(stamp(now + Duration::days(3)));
+    let now = SystemTime::now();
+    later["registrationOpensAt"] = json!(stamp(now + clock::days(1)));
+    later["votingOpensAt"] = json!(stamp(now + clock::days(2)));
+    later["votingClosesAt"] = json!(stamp(now + clock::days(3)));
     let (status, doc) = create(&tv, &chair, later).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
 
@@ -923,7 +924,7 @@ async fn close_and_cancel_are_refused_for_each_rule_they_break() {
 
     // Not yet voting.
     let mut later = manifest("later", false);
-    later["votingOpensAt"] = json!(stamp(Utc::now() + Duration::minutes(30)));
+    later["votingOpensAt"] = json!(stamp(SystemTime::now() + clock::minutes(30)));
     create(&tv, &chair, later).await;
     let (_, doc) = call(&tv, &chair, &uri("close"), close("later")).await;
     assert_eq!(tt_error_code(&doc), CLOSE_ERR_NOT_OPEN, "{doc}");
@@ -990,7 +991,7 @@ async fn an_unanswered_registration_is_delivered_again_until_the_ballot_box_answ
 
     // The sweeper is the one retry owner; once the ballot box answers, it is registered.
     bx.up.store(true, Ordering::SeqCst);
-    vtc_service::elections::sweeper::pass(&tv.state, Utc::now() + Duration::hours(2))
+    vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now() + clock::hours(2))
         .await
         .unwrap();
     let (_, shown) = call(&tv, &chair, &uri("show"), json!({ "electionId": "later" })).await;
@@ -1329,13 +1330,13 @@ async fn a_sealed_election_is_created_decrypted_by_its_trustees_and_certified() 
     assert!(payload(&shown).get("electionKey").is_none(), "not read yet");
     // A key formed from dealings no trustee signed is never shown.
     bx.set_tamper(Tamper::UnsignedStep);
-    vtc_service::elections::sweeper::pass(&tv.state, Utc::now())
+    vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now())
         .await
         .unwrap();
     let (_, shown) = call(&tv, &alice, &uri("show"), json!({ "electionId": "sealed" })).await;
     assert!(payload(&shown).get("electionKey").is_none(), "{shown}");
     bx.set_tamper(Tamper::None);
-    vtc_service::elections::sweeper::pass(&tv.state, Utc::now())
+    vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now())
         .await
         .unwrap();
     let (_, shown) = call(&tv, &alice, &uri("show"), json!({ "electionId": "sealed" })).await;
@@ -1399,7 +1400,7 @@ async fn a_sealed_election_is_created_decrypted_by_its_trustees_and_certified() 
             .get("authorization")
             .is_none()
     );
-    vtc_service::elections::sweeper::pass(&tv.state, Utc::now() + Duration::hours(2))
+    vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now() + clock::hours(2))
         .await
         .unwrap();
     assert!(
@@ -1550,7 +1551,7 @@ async fn an_open_election_runs_against_a_real_ballot_box_over_a_mediator() {
     m["community"] = json!(community);
     m["ballotBox"] = json!(box_did);
     m["board"]["auditors"] = json!([]);
-    m["votingOpensAt"] = json!(stamp(Utc::now() + Duration::seconds(4)));
+    m["votingOpensAt"] = json!(stamp(SystemTime::now() + clock::seconds(4)));
 
     // Registered over the mediator: until the ballot box's session is up, the create stays
     // pending and the sweeper redelivers it.
@@ -1568,7 +1569,7 @@ async fn an_open_election_runs_against_a_real_ballot_box_over_a_mediator() {
             "never registered: {shown}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        vtc_service::elections::sweeper::pass(&tv.state, Utc::now())
+        vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now())
             .await
             .unwrap();
     }
@@ -1586,7 +1587,7 @@ async fn an_open_election_runs_against_a_real_ballot_box_over_a_mediator() {
         "type": "https://trusttasks.org/spec/voting/ballot/cast/0.1",
         "issuer": one_time.did,
         "recipient": box_did,
-        "issuedAt": stamp(Utc::now()),
+        "issuedAt": stamp(SystemTime::now()),
         "payload": { "community": community, "electionId": "e2e", "cast": cast },
     }))
     .unwrap();
@@ -1781,7 +1782,7 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
     m["community"] = json!(community);
     m["ballotBox"] = json!(box_did);
     m["board"]["auditors"] = json!([]);
-    let opens = Utc::now() + Duration::seconds(8);
+    let opens = SystemTime::now() + clock::seconds(8);
     m["votingOpensAt"] = json!(stamp(opens));
     let (status, doc) = create(tv, &chair, m).await;
     assert_eq!(status, StatusCode::OK, "{doc}");
@@ -1802,7 +1803,7 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
             "never registered: {shown}"
         );
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        vtc_service::elections::sweeper::pass(&tv.state, Utc::now())
+        vtc_service::elections::sweeper::pass(&tv.state, SystemTime::now())
             .await
             .unwrap();
     }
@@ -1828,7 +1829,7 @@ async fn a_member_votes_from_pnm_through_their_own_vta() {
     assert_eq!(payload(&listed)["ticketsIssued"], 1, "{listed}");
 
     // 2. Once voting opens, the vote: built in the VTA, cast at the ballot box's HTTPS door.
-    let wait = (opens - Utc::now()).num_milliseconds().max(0) as u64 + 1_000;
+    let wait = clock::millis_between(opens, SystemTime::now()).max(0) as u64 + 1_000;
     tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
     cmd_vote(
         &client,
@@ -1946,14 +1947,14 @@ fn credential_manifest(id: &str, community: &str, member_of: &str) -> Value {
 /// `credentialStatus` where given.
 async fn membership_credential(issuer: &Party, subject: &str, status: Option<Value>) -> Value {
     use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut vc = json!({
         "@context": ["https://www.w3.org/ns/credentials/v2"],
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": ["VerifiableCredential", "MembershipCredential"],
         "issuer": issuer.did,
-        "validFrom": stamp(now - Duration::hours(1)),
-        "validUntil": stamp(now + Duration::days(1)),
+        "validFrom": stamp(now - clock::hours(1)),
+        "validUntil": stamp(now + clock::days(1)),
         "credentialSubject": { "id": subject },
     });
     if let Some(s) = status {
@@ -2205,7 +2206,7 @@ async fn vti_vot_025_a_late_joiner_claims_with_the_communitys_credential() {
         .await
         .unwrap()
         .unwrap();
-    rec.removed_at = Some(Utc::now());
+    rec.removed_at = Some(SystemTime::now());
     vtc_service::members::store_member(&tv.state.members_ks, &rec)
         .await
         .unwrap();
@@ -2436,7 +2437,7 @@ async fn vti_vot_029_a_deleted_groups_election_is_shown_to_managers_only() {
     )
     .await
     .unwrap();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let g: vtc_service::groups::Group = serde_json::from_value(json!({
         "groupId": "grp_eng",
         "groupDid": group.did,
@@ -2446,10 +2447,10 @@ async fn vti_vot_029_a_deleted_groups_election_is_shown_to_managers_only() {
         "visibility": "members",
         "showMembers": "members",
         "issuesCredentials": true,
-        "authority": { "credentialId": "urn:uuid:a", "validUntil": now + Duration::days(30),
+        "authority": { "credentialId": "urn:uuid:a", "validUntil": clock::rfc3339(now + clock::days(30)),
                        "statusListIndex": slot },
-        "createdAt": now,
-        "updatedAt": now,
+        "createdAt": vtc_service::clock::rfc3339(now),
+        "updatedAt": vtc_service::clock::rfc3339(now),
     }))
     .unwrap();
     vtc_service::groups::put(ks, &g).await.unwrap();

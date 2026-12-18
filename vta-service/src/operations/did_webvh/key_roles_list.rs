@@ -60,7 +60,7 @@ use vta_key_roles::registry::registration_by_name;
 use vta_key_roles::role_keys::{ExportPolicy, PendingKey, RoleBinding};
 use vta_sdk::key_assurance::establish_levels;
 use vta_sdk::keys::{KeyOrigin, KeyRecord};
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use crate::acl::Role;
 use crate::auth::AuthClaims;
@@ -279,7 +279,7 @@ async fn list(
     };
     if custody {
         let protection = super::key_roles::derived_protection(deps.config);
-        let now = chrono::Utc::now().timestamp();
+        let now = crate::clock::now_secs();
         for summary in roles.as_array_mut().into_iter().flatten() {
             for key in summary["keys"].as_array_mut().into_iter().flatten() {
                 add_custody(key, &held, protection)?;
@@ -318,10 +318,7 @@ async fn list(
             let times: Vec<i64> = state
                 .log_entries()
                 .iter()
-                .map(|e| {
-                    chrono::DateTime::<chrono::Utc>::from(e.log_entry.get_version_time())
-                        .timestamp()
-                })
+                .map(|e| crate::clock::unix_secs(e.log_entry.get_version_time()))
                 .collect();
             planned_rotations(
                 deps.stores.keys_ks,
@@ -396,7 +393,7 @@ async fn planned_rotations(
         asked,
         &rows,
         &records,
-        chrono::Utc::now().timestamp(),
+        crate::clock::now_secs(),
     )
     .map_err(|e| AppError::Internal(format!("read the rotations of {did}: {e}")))
 }
@@ -408,7 +405,7 @@ async fn live_plans(
     plans_ks: &crate::store::KeyspaceHandle,
     did: &str,
 ) -> Result<Vec<Plan>, AppError> {
-    let now = chrono::Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let subject = PlanSubject::Identity {
         did: did.to_string(),
     };
@@ -516,9 +513,7 @@ fn pending_record(did: &str, plan: &Plan, asked: &[IdentityKeyRole]) -> Option<V
         "kind": kind,
         "state": "pendingApproval",
         "initiatedBy": plan.caller,
-        "startedAt": chrono::DateTime::<chrono::Utc>::from_timestamp(plan.created_at, 0)
-            .unwrap_or_default()
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "startedAt": crate::clock::unix_rfc3339_secs(plan.created_at),
     });
     if !successors.is_empty() {
         record["successors"] = json!(successors);
@@ -546,11 +541,7 @@ async fn scheduled_state(
     else {
         return Ok(());
     };
-    let at = |secs: i64| {
-        chrono::DateTime::<chrono::Utc>::from_timestamp(secs, 0)
-            .unwrap_or_default()
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-    };
+    let at = |secs: i64| crate::clock::unix_rfc3339_secs(secs);
     match schedule.state_at(now) {
         vta_key_roles::rotate::ScheduledState::Staged => {
             key["state"] = json!("staged");

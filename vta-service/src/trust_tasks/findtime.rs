@@ -17,7 +17,6 @@
 //!
 //! Audited by reference only — never a title, a candidate time or an answer (VTI-PEV-057).
 
-use chrono::Utc;
 use serde_json::{Value, json};
 use trust_tasks_rs::{DeclaredErrorCode, RejectReason, TrustTask, TrustTaskCode};
 use vti_specs::vta::findtime as spec;
@@ -181,7 +180,7 @@ pub(super) async fn handle_create(
         }
     }
     // Item 4: held, and every invitation recorded, before anything is sent.
-    let r = ft::new_request(p, Utc::now());
+    let r = ft::new_request(p, crate::clock::now());
     {
         let _g = ft::lock().await;
         if let Err(e) = ft::put(&state.calendar_ks, &r).await {
@@ -264,7 +263,7 @@ pub(super) async fn handle_close(
         return r;
     }
     let chosen = str_of(&doc.payload, "chosenSlotId").map(str::to_string);
-    let now = Utc::now();
+    let now = crate::clock::now();
     let r = {
         let _g = ft::lock().await;
         let mut r = match find(state, auth, &doc, t::error_codes::NOT_FOUND).await {
@@ -359,7 +358,7 @@ pub(super) async fn handle_delete(
     // A deleted request's open notifications are withdrawn: closed first, sent, then gone.
     if r.open() {
         let mut closing = r.clone();
-        ft::close(&mut closing, None, Utc::now());
+        ft::close(&mut closing, None, crate::clock::now());
         let _ = ft::put(&state.calendar_ks, &closing).await;
         settle_now(state, &r.context_id, &r.request_id).await;
         let _ = ft::remove(&state.calendar_ks, &closing).await;
@@ -434,7 +433,14 @@ pub(crate) async fn handle_invitee_answer(
             Ok(None) => return not_found(&doc, t::error_codes::NOT_FOUND),
             Err(e) => return app_error_to_reject(&doc, e),
         };
-        match ft::take_answer(&mut r, call.sender, answers, &by, display_name, Utc::now()) {
+        match ft::take_answer(
+            &mut r,
+            call.sender,
+            answers,
+            &by,
+            display_name,
+            crate::clock::now(),
+        ) {
             Ok(()) => {}
             Err(AnswerRefusal::Closed) => {
                 return reject_declared(&doc, t::error_codes::CLOSED, "the request is closed");
@@ -688,7 +694,7 @@ pub(super) async fn handle_settings_set(
         enabled,
         also_count,
         updated_by: auth.did.clone(),
-        updated_at: Utc::now(),
+        updated_at: crate::clock::now(),
     };
     if let Err(e) = ft::set_setting(&state.calendar_ks, &setting).await {
         return app_error_to_reject(&doc, e);
@@ -704,7 +710,7 @@ pub(super) async fn handle_settings_set(
         ),
     )
     .await;
-    if enabled && let Err(e) = ft::settle_invitee(state, &ctx, Utc::now()).await {
+    if enabled && let Err(e) = ft::settle_invitee(state, &ctx, crate::clock::now()).await {
         tracing::warn!(context = %ctx, error = %e, "requests to find a time not answered now; the sweeper retries");
     }
     respond::<t::Response>(&doc, json!({ "choice": setting.to_wire() }))

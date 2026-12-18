@@ -14,7 +14,8 @@
 //! the room's revocation list — checks no credential [`AdminChain::presented`] names is
 //! withdrawn.
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
+
 use dtg_credentials::authority::verify_chain;
 use serde_json::Value;
 use vti_common::error::AppError;
@@ -31,7 +32,7 @@ pub struct PruneClaim {
     /// The request's `issuer`: who claims to have pruned.
     pub issuer: String,
     /// The request's `issuedAt`: the instant the presentation must have been valid at.
-    pub issued_at: DateTime<Utc>,
+    pub issued_at: SystemTime,
     /// The floor the prune establishes: `payload.beforeEpoch − 1` (`EpochFloor`, the
     /// off-by-one). Zero when the prune set none.
     pub floor: u32,
@@ -61,8 +62,7 @@ pub fn read_prune(document: &Value, room_id: &str) -> Result<PruneClaim, AppErro
         .to_string();
     let issued_at = document["issuedAt"]
         .as_str()
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|d| d.with_timezone(&Utc))
+        .and_then(vti_rooms::clock::parse_rfc3339)
         .ok_or_else(|| refuse("no issuedAt"))?;
     let before_epoch = payload["beforeEpoch"]
         .as_u64()
@@ -122,7 +122,8 @@ pub async fn verify_admin_chain(
         AppError::Forbidden(format!(
             "the prune's authority chain does not confer `admin` on `{}` in room `{room_id}` at \
              {}: {e}",
-            claim.issuer, claim.issued_at
+            claim.issuer,
+            vti_rooms::clock::rfc3339(claim.issued_at)
         ))
     })?;
     Ok(AdminChain {
@@ -215,7 +216,7 @@ mod chain_tests {
             "id": "urn:uuid:prune",
             "type": "https://trusttasks.org/spec/rooms/epoch/prune/0.2",
             "issuer": issuer,
-            "issuedAt": Utc::now().to_rfc3339(),
+            "issuedAt": vti_rooms::clock::rfc3339(vti_rooms::clock::now()),
             "payload": {
                 "roomId": room_id,
                 "beforeEpoch": 4,

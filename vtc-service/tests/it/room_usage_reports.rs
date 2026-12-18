@@ -5,6 +5,7 @@
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use vti_common::blob_store::sha256_digest_multibase;
 use vti_rooms::Visibility;
 use vti_rooms::blobs::Manifest;
@@ -531,7 +532,7 @@ async fn usage_is_grouped_by_room_member_config_and_day() {
     )
     .await;
     let items = reply["payload"]["items"].as_array().expect("items");
-    let today = chrono::Utc::now().date_naive().to_string();
+    let today = vtc_service::clock::date(SystemTime::now());
     let last = items.last().expect("a day");
     assert_eq!(last["date"], today, "{reply}");
     assert_eq!(last["files"], 2);
@@ -642,10 +643,10 @@ async fn the_consoles_window_on_a_young_history_is_refused_with_the_earliest_day
     upload(&vtc, &owned, 200, 21).await;
     room(&vtc, Visibility::Open).await;
 
-    let today = chrono::Utc::now().date_naive();
+    let now = SystemTime::now();
     let sorts = ["bytes", "egressBytes", "uploads", "downloads", "files"];
     for days in [30u64, 90, 365] {
-        let from = (today - chrono::Days::new(days - 1)).to_string();
+        let from = vtc_service::clock::date(vtc_service::clock::shift_days(now, 1 - days as i64));
         for (group, sort) in ["room", "member", "storageConfig"]
             .into_iter()
             .flat_map(|g| sorts.map(|s| (g, json!({ "by": s, "order": "desc" }))))
@@ -657,7 +658,7 @@ async fn the_consoles_window_on_a_young_history_is_refused_with_the_earliest_day
                 json!({
                     "groupBy": group,
                     "limit": 100,
-                    "filter": { "from": from, "to": today.to_string() },
+                    "filter": { "from": from, "to": vtc_service::clock::date(now) },
                     "sort": sort,
                 })
             };
@@ -670,7 +671,7 @@ async fn the_consoles_window_on_a_young_history_is_refused_with_the_earliest_day
             let earliest = reply["payload"]["details"]["earliest"]
                 .as_str()
                 .unwrap_or_else(|| panic!("the refusal names the earliest day: {reply}"));
-            assert_eq!(earliest, today.to_string(), "{reply}");
+            assert_eq!(earliest, vtc_service::clock::date(now), "{reply}");
 
             let reply = send(&vtc, &a, USAGE, query(earliest)).await;
             assert_eq!(

@@ -194,38 +194,32 @@ fn attach_proof<P: Serialize>(
     let proof_json = serde_json::to_value(&proof_config).map_err(|e| FfiError::InvalidInput {
         reason: format!("proof serialize: {e}"),
     })?;
-    doc.proof =
-        Some(
-            serde_json::from_value::<Proof>(proof_json).map_err(|e| FfiError::InvalidInput {
+    doc.proof = Some(
+        serde_json::from_value::<Proof>(proof_json)
+            .map_err(|e| FfiError::InvalidInput {
                 reason: format!("proof shape: {e}"),
-            })?,
-        );
+            })?
+            .into(),
+    );
     Ok(())
 }
 
 /// `created` in the one spelling the emitted document will carry.
 ///
-/// The signature covers the proof configuration built here, but the document
-/// leaves through `trust_tasks_rs::Proof`, whose `created` is a
-/// `DateTime<Utc>` — so whatever string is signed, the wire carries chrono's
-/// own rendering of it. A caller's `+00:00`, nanoseconds, `.000Z` or offset
-/// would be signed in one spelling and sent in another, and every peer, which
-/// verifies the JSON as received, would refuse the proof. `issuedAt` has no
-/// such gap: it is a `DateTime<Utc>` in both what is signed and what is sent.
-/// Render `created` through the same type and serialiser, so the signed bytes
-/// are the sent bytes and `created` agrees with `issuedAt` when the caller
-/// passes the same instant.
+/// A peer verifies the JSON as received, so the `created` that is signed must
+/// be the `created` that is sent, and should agree with `issuedAt` when the
+/// caller passes the same instant. `issuedAt` is written through
+/// `vta_sdk::tt_time::to_timestamp` (`Z`, 0/3/6/9 fractional digits — the
+/// form chrono's serde wrote for a `DateTime<Utc>`); `created` is rendered
+/// through the same function, so a caller's `+00:00`, nanoseconds, `.000Z` or
+/// offset is signed and sent in one spelling.
 fn canonical_created(created: &str) -> Result<String, FfiError> {
     let invalid = |reason: String| FfiError::InvalidInput { reason };
-    let instant = chrono::DateTime::parse_from_rfc3339(created)
-        .map_err(|e| invalid(format!("`{created}` is not an RFC 3339 timestamp: {e}")))?
-        .with_timezone(&chrono::Utc);
-    match serde_json::to_value(instant) {
-        Ok(serde_json::Value::String(s)) => Ok(s),
-        other => Err(invalid(format!(
-            "`{created}` has no wire rendering: {other:?}"
-        ))),
-    }
+    let instant = affinidi_time::parse_rfc3339(created)
+        .map_err(|e| invalid(format!("`{created}` is not an RFC 3339 timestamp: {e}")))?;
+    vta_sdk::tt_time::to_timestamp(instant)
+        .map(affinidi_time::Rfc3339Timestamp::into_string)
+        .map_err(|e| invalid(format!("`{created}` has no wire rendering: {e}")))
 }
 
 /// Verify the `eddsa-jcs-2022` Data Integrity proof on an inbound approval
@@ -558,7 +552,27 @@ pub(crate) mod test_support {
 mod tests {
     use serde_json::json;
 
-    use super::{lists_method_under, local_did_document, require_listed_under};
+    use super::{canonical_created, lists_method_under, local_did_document, require_listed_under};
+
+    /// `created` is signed and sent in the form chrono's serde wrote for a
+    /// `DateTime<Utc>`: `Z`, 0/3/6/9 fractional digits.
+    #[test]
+    fn created_takes_the_form_chrono_wrote() {
+        for (given, sent) in [
+            ("2026-05-30T10:00:00Z", "2026-05-30T10:00:00Z"),
+            ("2026-05-30T10:00:00+00:00", "2026-05-30T10:00:00Z"),
+            ("2026-05-30T10:00:00.000Z", "2026-05-30T10:00:00Z"),
+            ("2026-05-30T12:00:00.5+02:00", "2026-05-30T10:00:00.500Z"),
+            (
+                "2026-05-30T10:00:00.123456789Z",
+                "2026-05-30T10:00:00.123456789Z",
+            ),
+            ("2026-05-30T10:00:00.1234Z", "2026-05-30T10:00:00.123400Z"),
+        ] {
+            assert_eq!(canonical_created(given).unwrap(), sent, "{given}");
+        }
+        assert!(canonical_created("yesterday").is_err());
+    }
 
     /// An approval is signed only with a key the approver lists under
     /// `assertionMethod`; the device's `did:key` does.

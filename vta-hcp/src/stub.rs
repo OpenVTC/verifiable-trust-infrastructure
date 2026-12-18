@@ -38,7 +38,7 @@
 #![allow(deprecated)] // the stub serves the superseded versions, still served.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Timelike, Utc};
+use std::time::SystemTime;
 
 use crate::check::VerifiedGrant;
 use crate::ctx::{HcpCtx, ManagementAuthority};
@@ -69,12 +69,8 @@ pub struct StubHcp;
 
 /// `t` truncated to whole seconds: the suite gives `tokenExpiresAt` "in whole
 /// seconds", and it equals the grant's `expiresAt`.
-fn whole_seconds(t: DateTime<Utc>) -> DateTime<Utc> {
-    t.with_nanosecond(0).unwrap_or(t)
-}
-
-fn std_to_chrono(d: std::time::Duration) -> Duration {
-    Duration::from_std(d).unwrap_or(Duration::MAX)
+fn whole_seconds(t: SystemTime) -> SystemTime {
+    crate::clock::whole_seconds(t)
 }
 
 /// Mint a token under `grant`, store its hash, and wrap the response.
@@ -149,7 +145,8 @@ impl HcpProvider for StubHcp {
             let Some(record) = stores.grant(grant_id).await? else {
                 return Err(HcpError::NotPermitted(NotPermittedCause::ThreadEnded));
             };
-            let window_end = record.first_response_at + std_to_chrono(ctx.policy().resubmit_window);
+            let window_end =
+                crate::clock::add(record.first_response_at, ctx.policy().resubmit_window);
             let ended = stores.tombstone(grant_id).await?.is_some()
                 || ctx.now() >= window_end
                 || record.expires_at().is_none_or(|e| ctx.now() >= e);
@@ -170,7 +167,7 @@ impl HcpProvider for StubHcp {
             .map(std::time::Duration::from_secs)
             .unwrap_or(ctx.policy().default_grant_lifetime)
             .min(MAX_TEMPORARY_GRANT);
-        let expires_at = whole_seconds(now + std_to_chrono(lifetime));
+        let expires_at = whole_seconds(crate::clock::add(now, lifetime));
         let registration = match stores.client(issuer).await? {
             Some(r) => r,
             None => {
@@ -227,7 +224,7 @@ impl HcpProvider for StubHcp {
                 payload_digest: request.payload_digest.to_owned(),
                 payload: request.payload.clone(),
                 received_at: now,
-                expires_at: now + std_to_chrono(ctx.policy().hold_lifetime),
+                expires_at: crate::clock::add(now, ctx.policy().hold_lifetime),
                 state: HoldState::Approved { grant_id },
                 elect_by: None,
             })
@@ -261,7 +258,7 @@ impl HcpProvider for StubHcp {
             &HcpEvent::new(HcpEventKind::ContextRead, EventOutcome::Success)
                 .with_grant(&grant.grant_id())
                 .with_client(grant.client())
-                .with_purpose(payload.purpose.0.clone())
+                .with_purpose(payload.purpose.to_string())
                 .with_categories(grant.categories().to_vec())
                 .with_refs(vec![r#ref.clone()])
                 .with_use_until(use_until),
@@ -472,8 +469,8 @@ impl HcpProvider for StubHcp {
 /// The stub's canned answers, built as JSON and read through the generated
 /// types, so each is exactly what its task's schema admits.
 pub mod fixtures {
-    use chrono::{DateTime, Duration, Utc};
     use serde_json::{Value, json};
+    use std::time::SystemTime;
 
     use crate::error::HcpError;
     use crate::model::{ClientRegistration, GrantId};
@@ -506,8 +503,8 @@ pub mod fixtures {
         serde_json::from_value(v).map_err(|e| HcpError::Internal(format!("{what} fixture: {e}")))
     }
 
-    fn at(t: DateTime<Utc>) -> String {
-        t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    fn at(t: SystemTime) -> String {
+        crate::clock::secs(t)
     }
 
     /// The Client Operator: the policy's, else the fixture's.
@@ -524,8 +521,8 @@ pub mod fixtures {
     /// A disclosure's `useUntil`: an hour (the cap for a client with no
     /// notification endpoint, HCP 7.6), never past the grant.
     #[must_use]
-    pub fn use_until(now: DateTime<Utc>, grant_expires: Option<DateTime<Utc>>) -> DateTime<Utc> {
-        let cap = now + Duration::from_std(NO_ENDPOINT_USE_UNTIL).unwrap_or(Duration::hours(1));
+    pub fn use_until(now: SystemTime, grant_expires: Option<SystemTime>) -> SystemTime {
+        let cap = crate::clock::add(now, NO_ENDPOINT_USE_UNTIL);
         grant_expires.map_or(cap, |e| e.min(cap))
     }
 
@@ -539,8 +536,8 @@ pub mod fixtures {
         subject_id: &str,
         access: &[grants_request::AccessRequest],
         policy: &HcpPolicy,
-        now: DateTime<Utc>,
-        expires_at: DateTime<Utc>,
+        now: SystemTime,
+        expires_at: SystemTime,
     ) -> Result<grants_request::Grant, HcpError> {
         let fallback = policy.purposes.first().map_or_else(
             || json!({ "code": DEFAULT_PURPOSE, "description": "Carry out a task for the person" }),
@@ -581,7 +578,7 @@ pub mod fixtures {
         )
     }
 
-    fn disclosure(r#ref: &str, categories: &[String], use_until: DateTime<Utc>) -> Value {
+    fn disclosure(r#ref: &str, categories: &[String], use_until: SystemTime) -> Value {
         let categories: Vec<&str> = if categories.is_empty() {
             vec!["preferences"]
         } else {
@@ -602,8 +599,8 @@ pub mod fixtures {
     pub fn query_response(
         r#ref: &str,
         categories: &[String],
-        use_until: DateTime<Utc>,
-        now: DateTime<Utc>,
+        use_until: SystemTime,
+        now: SystemTime,
     ) -> Result<entries_query::Response, HcpError> {
         read(
             "query response",
@@ -622,7 +619,7 @@ pub mod fixtures {
     pub fn create_response(
         r#ref: &str,
         categories: &[String],
-        use_until: DateTime<Utc>,
+        use_until: SystemTime,
     ) -> Result<entries_create::Response, HcpError> {
         read(
             "create response",
@@ -633,7 +630,7 @@ pub mod fixtures {
     /// An audit page with one `grant.issued` event.
     pub fn audit_response(
         policy: &HcpPolicy,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<audit_read::Response, HcpError> {
         let provider = policy.provider_id.as_deref().unwrap_or(PROVIDER_ID);
         read(
@@ -660,7 +657,7 @@ pub mod fixtures {
     /// A summary with one client, notification `none`.
     pub fn summary_response(
         policy: &HcpPolicy,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<disclosures_summary::Response, HcpError> {
         let operator = operator(policy)?;
         read(

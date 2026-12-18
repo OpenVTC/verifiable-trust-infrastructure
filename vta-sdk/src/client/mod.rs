@@ -72,6 +72,38 @@ pub struct ClientIdentity {
     /// decides what its keys are called and no amount of string manipulation
     /// can guess it.
     pub verification_method: Option<String>,
+    /// The producer's ML-DSA-65 key, when it signs post-quantum as well: every
+    /// document it sends then carries a proof set of its classical proof and
+    /// an `mldsa65-jcs-2024` one ([`HolderKey::with_ml_dsa_65`]), which a `pq`
+    /// VTA requires of a request that changes a posture or creates an identity
+    /// (`vta/dids/_shared/0.5` §21.5). Its method must be a key of
+    /// `client_did`, so a `did:key` producer has none; a
+    /// [`crate::did_peer::mint_pq_client_peer`] identity does.
+    ///
+    /// [`HolderKey::with_ml_dsa_65`]: crate::trust_task_sign::HolderKey::with_ml_dsa_65
+    pub ml_dsa_65: Option<MlDsa65SigningKey>,
+}
+
+/// An ML-DSA-65 signing key a [`ClientIdentity`] signs with beside its
+/// classical key: the verification method it is listed under and its 32-byte
+/// seed, multibase-encoded.
+#[derive(Clone)]
+pub struct MlDsa65SigningKey {
+    /// The DID URL the key is listed under, e.g. `did:peer:2…#key-3`.
+    pub verification_method: String,
+    /// The key's 32-byte seed, multibase-encoded; zeroized on drop.
+    pub seed_multibase: crate::secret_string::SecretString,
+}
+
+/// Written by hand so the seed never reaches a log (the field redacts
+/// itself too; this keeps the shape the workspace's other key types print).
+impl std::fmt::Debug for MlDsa65SigningKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MlDsa65SigningKey")
+            .field("verification_method", &self.verification_method)
+            .field("seed_multibase", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Written by hand so the private key never reaches a log: a derived `Debug` would print it.
@@ -82,6 +114,7 @@ impl std::fmt::Debug for ClientIdentity {
             .field("private_key_multibase", &"<redacted>")
             .field("vta_did", &self.vta_did)
             .field("verification_method", &self.verification_method)
+            .field("ml_dsa_65", &self.ml_dsa_65)
             .finish()
     }
 }
@@ -98,6 +131,7 @@ impl ClientIdentity {
             private_key_multibase: private_key_multibase.into(),
             vta_did: vta_did.into(),
             verification_method: None,
+            ml_dsa_65: None,
         }
     }
 
@@ -108,13 +142,34 @@ impl ClientIdentity {
     pub fn holder_key(
         &self,
     ) -> Result<crate::trust_task_sign::HolderKey, crate::trust_task_sign::TrustTaskSignError> {
-        match &self.verification_method {
-            Some(vm) => crate::trust_task_sign::HolderKey::new(vm, &self.private_key_multibase),
+        let key = match &self.verification_method {
+            Some(vm) => crate::trust_task_sign::HolderKey::new(vm, &self.private_key_multibase)?,
             None => crate::trust_task_sign::HolderKey::from_did_key(
                 &self.client_did,
                 &self.private_key_multibase,
-            ),
+            )?,
+        };
+        match &self.ml_dsa_65 {
+            Some(pq) => key.with_ml_dsa_65(&pq.verification_method, pq.seed_multibase.expose()),
+            None => Ok(key),
         }
+    }
+
+    /// A producer whose DID document is a [`DidSecretsBundle`]'s: its Trust
+    /// Task signing key names its own method, and — for a `did:peer:2`
+    /// client ([`crate::did_peer::mint_pq_client_peer`]) — its ML-DSA-65 key
+    /// joins every proof as a proof set. A hosted DID's ML-DSA key is not
+    /// attached. `None` when the
+    /// bundle holds no Ed25519 signing key.
+    ///
+    /// [`DidSecretsBundle`]: crate::did_secrets::DidSecretsBundle
+    #[cfg(feature = "session")]
+    #[must_use]
+    pub fn from_bundle(
+        bundle: &crate::did_secrets::DidSecretsBundle,
+        vta_did: &str,
+    ) -> Option<Self> {
+        bundle_identity(bundle, vta_did)
     }
 }
 
@@ -410,7 +465,7 @@ pub use crate::did_templates::{
 // callers can continue to use `vta_sdk::client::*` without reaching
 // into the submodule path.
 mod types;
-pub use dids::DidListFilter;
+pub use dids::{DidListFilter, PostureRequest};
 pub use types::*;
 
 // ── Per-domain impl blocks ─────────────────────────────────────────
@@ -437,11 +492,11 @@ pub use keys::KEYS_LIST_MAX_LIMIT;
 // census lives downstream rather than in this crate's own tests.
 mod app_state;
 mod external;
-pub use external::presign_split_at;
+pub use external::{IssueAnswer, IssueSeal, presign_split_at};
 #[cfg(feature = "sealed-transfer")]
 pub use external::{
-    open_external_credential, open_external_credential_either, open_external_credential_pq,
-    seal_external_secret,
+    IssueSealingKey, IssuedPart, open_external_credential, open_external_credential_either,
+    open_external_credential_pq, open_external_credential_v3, seal_external_secret,
 };
 mod calendar;
 mod collection;
@@ -623,6 +678,7 @@ impl VtaClient {
             private_key_multibase: cred.private_key_multibase.clone(),
             vta_did: cred.vta_did.clone(),
             verification_method: None,
+            ml_dsa_65: None,
         };
 
         Ok(Self {
@@ -739,6 +795,7 @@ impl VtaClient {
                 private_key_multibase: private_key_multibase.to_string(),
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             }),
         ))
     }
@@ -863,6 +920,7 @@ impl VtaClient {
                 private_key_multibase: private_key_multibase.to_string(),
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             }),
         ))
     }
@@ -1067,7 +1125,45 @@ impl VtaClient {
                 private_key_multibase: private_key_multibase.to_string(),
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             }),
+        ))
+    }
+
+    /// Connect via **TSP** from a [`DidSecretsBundle`] — the bundle
+    /// counterpart to [`connect_tsp`](Self::connect_tsp), for an identity whose
+    /// signing and key-agreement keys are independent (a `did:peer:2`, a
+    /// hosted DID). The session's secrets come from
+    /// [`crate::did_key::secrets_from_bundle`]; the signing identity from
+    /// [`ClientIdentity::from_bundle`], so a post-quantum client `did:peer:2`
+    /// signs every Trust Task as a proof set. The same `shutdown()` contract
+    /// as [`connect_tsp`](Self::connect_tsp) applies.
+    ///
+    /// [`DidSecretsBundle`]: crate::did_secrets::DidSecretsBundle
+    #[cfg(feature = "tsp")]
+    pub async fn connect_tsp_bundle(
+        bundle: &crate::did_secrets::DidSecretsBundle,
+        vta_did: &str,
+        mediator_did: &str,
+        rest_url: Option<String>,
+    ) -> Result<Self, VtaError> {
+        let secrets = crate::did_key::secrets_from_bundle(bundle)
+            .map_err(|e| VtaError::TspTransport(e.to_string()))?;
+        let session =
+            crate::session::TspSession::connect_with_secrets(&bundle.did, secrets, mediator_did)
+                .await
+                .map_err(|e| VtaError::TspTransport(e.to_string()))?;
+        // §7.2.2: relate before any Trust Task, as `connect_tsp` does.
+        session
+            .relate(vta_did)
+            .await
+            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()))?;
+        Ok(Self::tsp_transport(
+            session,
+            vta_did,
+            mediator_did,
+            rest_url,
+            bundle_identity(bundle, vta_did),
         ))
     }
 
@@ -1124,6 +1220,7 @@ impl VtaClient {
                 private_key_multibase: private_key_multibase.to_string(),
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             }),
         ))
     }
@@ -4012,6 +4109,7 @@ mod tests {
             private_key_multibase: "z0".into(),
             vta_did: "did:key:zAgent".into(),
             verification_method: None,
+            ml_dsa_65: None,
         })
     }
 
@@ -4027,6 +4125,7 @@ mod tests {
             private_key_multibase: "z0".into(),
             vta_did: vta_did.to_string(),
             verification_method: None,
+            ml_dsa_65: None,
         });
         client.reply_resolver = std::sync::Arc::new(tokio::sync::OnceCell::new_with(Some(None)));
         client
@@ -4307,6 +4406,7 @@ mod tests {
             capabilities: Vec::new(),
             handoff: false,
             purposes: Default::default(),
+            attestation_grants: Vec::new(),
         };
         let json = serde_json::to_value(&req).unwrap();
         // The builder API is unchanged; only what it serialises moved. The wire
@@ -4365,6 +4465,74 @@ mod tests {
         );
     }
 
+    /// Appendix C.2, VTI-ACL-035: an attestation grant is a `sign-attestation`
+    /// grant qualified by one identity's DID, sent beside the role's ceiling
+    /// enumerated (a qualified grant narrows nothing) or beside the narrowing.
+    #[test]
+    fn test_create_acl_request_carries_attestation_grants() {
+        let whole = serde_json::to_value(
+            CreateAclRequest::new("did:key:zSvc", "application")
+                .attestation_grants(vec!["did:webvh:QmScid:vtc.example".into()]),
+        )
+        .unwrap();
+        let grants = whole["entry"]["capabilities"]["grants"]
+            .as_array()
+            .expect("listed")
+            .clone();
+        assert_eq!(whole["entry"]["capabilities"]["scope"], "listed");
+        assert_eq!(
+            grants.last(),
+            Some(&serde_json::json!({
+                "capability": "sign-attestation",
+                "resource": "did:webvh:QmScid:vtc.example",
+            }))
+        );
+        let ceiling = crate::acl::role_capability_ceiling("application").unwrap();
+        assert_eq!(grants.len(), ceiling.len() + 1, "{grants:?}");
+
+        let narrowed = serde_json::to_value(
+            CreateAclRequest::new("did:key:zSvc", "application")
+                .capabilities(vec!["sign".into()])
+                .attestation_grants(vec!["did:webvh:QmScid:vtc.example".into()]),
+        )
+        .unwrap();
+        assert_eq!(
+            narrowed["entry"]["capabilities"],
+            serde_json::json!({"scope": "listed", "grants": [
+                {"capability": "sign"},
+                {"capability": "sign-attestation", "resource": "did:webvh:QmScid:vtc.example"},
+            ]})
+        );
+    }
+
+    /// A qualified grant is read as an attestation grant, never as a name in
+    /// the narrowing — where it would read as the unqualified capability, and
+    /// be sent back as one by the next update.
+    #[test]
+    fn test_acl_entry_reads_attestation_grants_apart_from_the_narrowing() {
+        let entry: AclEntryResponse = serde_json::from_value(serde_json::json!({
+            "subject": "did:key:zSvc",
+            "role": "application",
+            "act": {"scope": "contexts", "contexts": ["ctx1"]},
+            "keys": {"scope": "all"},
+            "capabilities": {"scope": "listed", "grants": [
+                {"capability": "sign"},
+                {"capability": "sign-attestation", "resource": "did:webvh:QmScid:vtc.example"},
+            ]},
+        }))
+        .expect("an AclEntry 0.3");
+        assert_eq!(entry.capabilities(), vec!["sign".to_string()]);
+        assert_eq!(
+            entry.attestation_grants(),
+            ["did:webvh:QmScid:vtc.example".to_string()]
+        );
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(
+            json["attestationGrants"],
+            serde_json::json!(["did:webvh:QmScid:vtc.example"])
+        );
+    }
+
     #[test]
     fn test_update_acl_request_all_none() {
         let req = UpdateAclRequest {
@@ -4376,6 +4544,7 @@ mod tests {
             allowed_keys: None,
             capabilities: None,
             purposes: None,
+            attestation_grants: None,
         };
         let json = serde_json::to_value(&req).unwrap();
         let obj = json.as_object().unwrap();
@@ -4396,6 +4565,7 @@ mod tests {
             allowed_keys: None,
             capabilities: None,
             purposes: None,
+            attestation_grants: None,
         };
 
         let set = UpdateAclRequest {
@@ -4575,11 +4745,28 @@ fn bundle_identity(
     vta_did: &str,
 ) -> Option<ClientIdentity> {
     let entry = bundle.trust_task_signing_key()?;
+    // Only a client `did:peer:2` signs as a proof set from its bundle. A
+    // hosted DID's bundle may carry an ML-DSA-65 key minted for another
+    // purpose (a key-role identity's TSP-signing `operational` key), and
+    // turning every Trust Task it sends into a proof set is that identity's
+    // operator's decision, not a side effect of exporting its keys.
+    let ml_dsa_65 = bundle
+        .secrets
+        .iter()
+        .filter(|_| bundle.did.starts_with("did:peer:2"))
+        .find(|e| e.key_type == crate::keys::KeyType::MlDsa65)
+        .map(|e| MlDsa65SigningKey {
+            verification_method: e.key_id.clone(),
+            seed_multibase: crate::secret_string::SecretString::new(
+                e.private_key_multibase.as_str(),
+            ),
+        });
     Some(ClientIdentity {
         client_did: bundle.did.clone(),
         private_key_multibase: entry.private_key_multibase.clone(),
         vta_did: vta_did.to_string(),
         verification_method: Some(entry.key_id.clone()),
+        ml_dsa_65,
     })
 }
 
@@ -4827,6 +5014,7 @@ mod client_identity_tests {
             private_key_multibase,
             vta_did: "did:key:z6MkVta".to_string(),
             verification_method: None,
+            ml_dsa_65: None,
         }
     }
 

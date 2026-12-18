@@ -34,10 +34,10 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use tokio::sync::{Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
@@ -350,7 +350,8 @@ pub struct VetterRecord {
     pub seed_id: u32,
     /// The vetter's PCS identifier — public.
     pub id: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
 }
 
 /// An applicant engine's public record.
@@ -365,7 +366,8 @@ pub struct ApplicationRecord {
     pub path: String,
     pub seed_id: u32,
     pub id: String,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
 }
 
 /// A vetter engine's secret state. The snapshot's `usk` is always empty at rest.
@@ -664,7 +666,7 @@ pub async fn root_request(
                 path,
                 seed_id,
                 id: String::new(),
-                created_at: Utc::now(),
+                created_at: crate::clock::now(),
             };
             LoadedVetter {
                 record,
@@ -1112,7 +1114,9 @@ pub async fn vetter_recover(
         path,
         seed_id,
         id: bound_id.to_string(),
-        created_at: existing.as_ref().map_or_else(Utc::now, |r| r.created_at),
+        created_at: existing
+            .as_ref()
+            .map_or_else(crate::clock::now, |r| r.created_at),
     };
     let st = VetterState {
         snapshot: VetterSnapshot::without_keys(member_did),
@@ -1179,7 +1183,7 @@ fn application_summary(record: &ApplicationRecord, held: &[HeldAttestation]) -> 
         "suite": record.suite,
         "id": record.id,
         "attestations": held.iter().map(|h| &h.meta).collect::<Vec<_>>(),
-        "createdAt": record.created_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "createdAt": crate::clock::rfc3339_secs(record.created_at),
     })
 }
 
@@ -1299,7 +1303,7 @@ pub async fn create_application(
             .reference(&params)
             .and_then(|r| r.to_text())
             .map_err(proto)?,
-        created_at: Utc::now(),
+        created_at: crate::clock::now(),
     };
     let _guard = write_lock().await;
     save_applicant(state, &record, engine.label(), Vec::new()).await?;

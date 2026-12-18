@@ -22,7 +22,9 @@
 
 pub mod response_conformance;
 
+use crate::clock;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
@@ -90,7 +92,7 @@ pub fn oid4vp_test_eudi_identity(id: &str, seed: u8) -> crate::oid4vp::VerifierI
     let checked = crate::oid4vp::x509::check_chain(
         &record,
         format!("{leaf}{ca}").as_bytes(),
-        chrono::Utc::now().timestamp(),
+        clock::unix_secs(SystemTime::now()),
     )
     .expect("the test chain is accepted");
     record.x5c = Some(checked.x5c);
@@ -137,6 +139,8 @@ pub struct TestVtcBuilder {
     with_did_resolver: bool,
     storage_auth: crate::config::StorageAuthHostConfig,
     credential_signer: Option<Arc<LocalSigner>>,
+    /// Key assurance levels: level 1 for every identity unless a test sets one.
+    issuance: crate::credentials::IssuanceContext,
     install_signer: Option<Arc<InstallTokenSigner>>,
     public_url: Option<String>,
     /// The attestation trust store the relying party verifies against.
@@ -200,6 +204,9 @@ impl Default for TestVtcBuilder {
             with_did_resolver: false,
             storage_auth: Default::default(),
             credential_signer: None,
+            issuance: crate::credentials::IssuanceContext::fixed(
+                vta_sdk::key_assurance::KeyAssuranceLevel::SingleKey,
+            ),
             install_signer: None,
             public_url: None,
             attestation_trust: None,
@@ -369,6 +376,13 @@ impl TestVtcBuilder {
     /// credentials against it. Does not affect the install signer.
     pub fn with_credential_signer(mut self, signer: Arc<LocalSigner>) -> Self {
         self.credential_signer = Some(signer);
+        self
+    }
+
+    /// How each identity's key assurance level is read, and how the VTA's
+    /// attestations are verified — level 1 everywhere unless set.
+    pub fn with_issuance(mut self, issuance: crate::credentials::IssuanceContext) -> Self {
+        self.issuance = issuance;
         self
     }
 
@@ -980,6 +994,8 @@ impl TestVtcBuilder {
             public_url: self.public_url,
             install_signer,
             credential_signer,
+            issuance: self.issuance.clone(),
+            status_list_publication: Default::default(),
             install_store,
             audit_writer,
             shutdown_tx: watch::channel(false).0,
@@ -1382,7 +1398,7 @@ mod transport_harness {
             "id": format!("urn:uuid:{}", Uuid::new_v4()),
             "issuer": issuer,
             "recipient": recipient,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": crate::clock::secs(std::time::SystemTime::now()),
             "expiresAt": "2099-01-01T00:00:00Z",
             "payload": payload,
         })
@@ -1769,7 +1785,7 @@ mod transport_harness {
             obj.insert("recipient".into(), json!(to));
             obj.insert(
                 "issuedAt".into(),
-                json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                json!(crate::clock::secs(std::time::SystemTime::now())),
             );
             obj.remove("proof");
             // `authentication`, not the `assertionMethod` of
@@ -1893,7 +1909,7 @@ mod transport_harness {
             let header = json!({ "typ": "openid4vci-proof+jwt", "alg": "EdDSA",
                                  "kid": self.signing_secret.id });
             let payload = json!({ "iss": self.did, "aud": issuer,
-                                  "iat": chrono::Utc::now().timestamp(),
+                                  "iat": crate::clock::unix_secs(std::time::SystemTime::now()),
                                   "nonce": pre_authorized_code });
             let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).expect("header"));
             let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).expect("payload"));

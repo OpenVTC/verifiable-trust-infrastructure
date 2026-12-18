@@ -18,9 +18,9 @@
 //! reference. Phase-1 will unify these into a single VTC ACL shape
 //! when the shared crate gains generic-over-Role support.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -41,9 +41,13 @@ pub struct RegisteredPasskey {
     /// WebAuthn transports — `usb`, `nfc`, `ble`, `internal`, …
     #[serde(default)]
     pub transports: Vec<String>,
-    pub registered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    #[schema(value_type = String, format = DateTime)]
+    pub registered_at: SystemTime,
     /// Updated by passkey-login on every successful assertion.
-    pub last_used_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    #[schema(value_type = Option<String>, format = DateTime)]
+    pub last_used_at: Option<SystemTime>,
 }
 
 /// VTC-specific admin metadata. One per admin DID. The list of
@@ -61,7 +65,8 @@ pub struct AdminEntry {
     /// route handlers, not this module).
     #[serde(default)]
     pub extensions: Value,
-    pub created_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub created_at: SystemTime,
 }
 
 impl AdminEntry {
@@ -72,7 +77,7 @@ impl AdminEntry {
             did: did.into(),
             passkeys: Vec::new(),
             extensions: Value::Null,
-            created_at: Utc::now(),
+            created_at: SystemTime::now(),
         }
     }
 }
@@ -129,9 +134,7 @@ mod tests {
             credential_id: cred_id.into(),
             label: label.into(),
             transports: vec!["internal".into()],
-            registered_at: DateTime::parse_from_rfc3339("2026-05-12T00:00:00Z")
-                .unwrap()
-                .with_timezone(&Utc),
+            registered_at: affinidi_time::parse_rfc3339("2026-05-12T00:00:00Z").unwrap(),
             last_used_at: None,
         }
     }

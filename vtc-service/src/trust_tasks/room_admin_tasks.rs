@@ -18,7 +18,6 @@
 use super::routing::{Routes, on};
 use std::collections::BTreeMap;
 
-use chrono::{Days, NaiveDate, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use trust_tasks_rs::TrustTask;
@@ -27,6 +26,7 @@ use vti_common::error::AppError;
 use vti_rooms::blobs::{
     Activity, EffectiveLimits, LimitSource, LimitTarget, OverrideError, ScopeLimits, Usage,
 };
+use vti_rooms::clock::Day;
 use vti_rooms::{Room, Visibility};
 use vti_specs::vtc::rooms::get::v0_3 as get;
 use vti_specs::vtc::rooms::limits::set::v0_1 as set;
@@ -84,7 +84,8 @@ fn effective_json(e: &EffectiveLimits) -> Value {
 }
 
 fn rfc3339(secs: u64) -> Option<String> {
-    chrono::DateTime::from_timestamp(secs as i64, 0).map(|t| t.to_rfc3339())
+    let t = affinidi_time::from_unix_seconds(i64::try_from(secs).ok()?)?;
+    vta_sdk::tt_time::rfc3339_offset(t).ok()
 }
 
 /// The room, or the task's `notFound` for one this community does not host.
@@ -401,7 +402,7 @@ struct Row {
     room_id: Option<String>,
     member: Option<String>,
     storage_config: Option<String>,
-    date: Option<NaiveDate>,
+    date: Option<Day>,
     files: u64,
     bytes: u64,
     reserved_bytes: u64,
@@ -472,7 +473,7 @@ async fn handle_usage(
     // Item 2: the range, inclusive, defaulting to the last 30 days. An explicit
     // start before the oldest retained day is refused; the default is clipped to
     // it, so a community with a short history still gets its default report.
-    let today = Utc::now().date_naive();
+    let today = Day::today();
     let oldest = match files.oldest_retained_day().await {
         Ok(o) => o,
         Err(e) => return fail(e),
@@ -480,16 +481,16 @@ async fn handle_usage(
     let to = filter
         .to
         .as_ref()
-        .map(crate::tt_dates::to_naive_date)
+        .map(crate::tt_dates::to_day)
         .unwrap_or(today);
-    let from = match filter.from.as_ref().map(crate::tt_dates::to_naive_date) {
+    let from = match filter.from.as_ref().map(crate::tt_dates::to_day) {
         Some(f) => f,
         None => {
-            let default = to - Days::new(DEFAULT_RANGE_DAYS - 1);
+            let default = to.saturating_sub_days(DEFAULT_RANGE_DAYS - 1);
             oldest.map_or(default, |o| default.max(o).min(to))
         }
     };
-    let span = (to - from).num_days() + 1;
+    let span = to.days_since(from) + 1;
     let invalid = if from > to {
         Some("`from` is after `to`".to_string())
     } else if span as u64 > MAX_RANGE_DAYS {
@@ -608,7 +609,7 @@ async fn handle_usage(
         .map(Row::render)
         .collect();
     let mut body = json!({
-        "asOf": Utc::now().to_rfc3339(),
+        "asOf": vta_sdk::tt_time::now_rfc3339_offset(),
         "from": from,
         "to": to,
         "items": page,
@@ -626,8 +627,8 @@ async fn build_rows(
     config_of: &BTreeMap<String, String>,
     member: Option<&str>,
     only_configs: Option<&std::collections::HashSet<String>>,
-    from: NaiveDate,
-    to: NaiveDate,
+    from: Day,
+    to: Day,
 ) -> Result<Vec<Row>, AppError> {
     let files = &state.room_files;
     let mut out = Vec::new();
@@ -708,15 +709,16 @@ async fn build_rows(
             }));
         }
         usage::PayloadGroupBy::Day => {
-            let mut by: BTreeMap<NaiveDate, Row> = BTreeMap::new();
+            let mut by: BTreeMap<Day, Row> = BTreeMap::new();
             for room in rooms {
                 let days = match member {
                     Some(m) => files.member_days(&room.room_id, m, from, to).await?,
                     None => files.room_days(&room.room_id, from, to).await?,
                 };
                 for d in days {
-                    let row = by.entry(d.date).or_insert_with(|| Row {
-                        date: Some(d.date),
+                    let date = d.date;
+                    let row = by.entry(date).or_insert_with(|| Row {
+                        date: Some(date),
                         ..Row::default()
                     });
                     row.files += d.files;
@@ -755,8 +757,10 @@ fn sort_rows(rows: &mut [Row], group_by: usage::PayloadGroupBy, sort: Option<&us
             By::Uploads => r.activity.uploads,
             By::Downloads => r.activity.downloads,
             By::EgressBytes => r.activity.egress_bytes,
+            // Days since 0000-01-01, the first day a `full-date` names.
             By::Date => r.date.map_or(0, |d| {
-                d.signed_duration_since(NaiveDate::MIN).num_days() as u64
+                Day::from_ymd(0, 1, 1)
+                    .map_or(0, |zero| u64::try_from(d.days_since(zero)).unwrap_or(0))
             }),
             _ => r.bytes,
         }

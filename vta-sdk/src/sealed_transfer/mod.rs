@@ -38,18 +38,18 @@ pub use error::SealedTransferError;
 pub use external::{ExternalCredentialPayload, ExternalSecretPayload, PresignedEntry};
 pub use hpke::{
     HpkeSealed, HpkeSealedV2, HpkeSealedV3, MlKem1024PublicKey, MlKem1024Secret, XWingPublicKey,
-    XWingSecret, derive_mlkem1024_keypair, derive_xwing_keypair,
-    derive_xwing_keypair_for_key_agreement, generate_keypair, generate_mlkem1024_keypair,
-    generate_xwing_keypair, open as hpke_open, open_v2 as hpke_open_v2, open_v3 as hpke_open_v3,
-    seal as hpke_seal, seal_v2 as hpke_seal_v2, seal_v3 as hpke_seal_v3,
+    XWingSecret, derive_mlkem1024_keypair, derive_xwing_keypair, generate_keypair,
+    generate_mlkem1024_keypair, generate_xwing_keypair, open as hpke_open, open_v2 as hpke_open_v2,
+    open_v3 as hpke_open_v3, seal as hpke_seal, seal_v2 as hpke_seal_v2, seal_v3 as hpke_seal_v3,
+    xwing_key_is_derived_from_key_agreement,
 };
 pub use nonce::{InMemoryNonceStore, NonceStore};
 pub use request::{ACCEPTS_CONTEXT_ADMIN_GRANT, BootstrapRequest};
 pub use storage::StorageCredentialPayload;
 pub use template_bootstrap::{
-    AdminRotationPayload, DidKeyMaterial, DidKeyMaterialV2, KeyPair, SlotKeyPair,
-    TemplateBootstrapConfig, TemplateBootstrapPayload, TemplateBootstrapPayloadV2, TemplateOutput,
-    VtaTrustBundle,
+    AdminRotationPayload, DidKeyMaterial, DidKeyMaterialV2, KeyPair, RoleKeyMaterial, RoleKeyPair,
+    SealedPrivateKey, SlotKeyPair, TemplateBootstrapConfig, TemplateBootstrapKeyRolesPayload,
+    TemplateBootstrapPayload, TemplateBootstrapPayloadV2, TemplateOutput, VtaTrustBundle,
 };
 
 use sha2::{Digest, Sha256};

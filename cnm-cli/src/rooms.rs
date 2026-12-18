@@ -797,14 +797,16 @@ fn valid_until(valid_for: Option<&str>, valid_until: Option<&str>) -> CliResult<
     match (valid_for, valid_until) {
         (Some(d), None) => {
             let secs = parse_duration_secs(d)?;
-            let until = chrono::Utc::now() + chrono::Duration::seconds(secs as i64);
-            Ok(until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            affinidi_time::now()
+                .checked_add(std::time::Duration::from_secs(secs))
+                .and_then(|until| vta_sdk::tt_time::rfc3339_secs(until).ok())
+                .ok_or_else(|| format!("--expires {d} is too far away").into())
         }
         (None, Some(t)) => {
-            let t = chrono::DateTime::parse_from_rfc3339(t)
+            let t = affinidi_time::parse_rfc3339(t)
                 .map_err(|e| format!("--valid-until is not an RFC 3339 time: {e}"))?;
-            Ok(t.with_timezone(&chrono::Utc)
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+            Ok(vta_sdk::tt_time::rfc3339_secs(t)
+                .map_err(|e| format!("--valid-until is out of range: {e}"))?)
         }
         _ => Err(
             "name how long the member's authority lasts: --expires 90d, or --valid-until <time>"
@@ -1541,6 +1543,13 @@ mod tests {
     fn an_expiry_is_named_one_way() {
         assert!(valid_until(Some("90d"), None).is_ok());
         assert!(valid_until(None, Some("2027-10-01T00:00:00Z")).is_ok());
+        // Written in UTC to whole seconds, as chrono's
+        // `to_rfc3339_opts(Secs, true)` wrote it.
+        assert_eq!(
+            valid_until(None, Some("2027-10-01T02:00:00.75+02:00")).unwrap(),
+            "2027-10-01T00:00:00Z"
+        );
+        assert!(valid_until(Some("999999999999w"), None).is_err());
         assert!(valid_until(None, None).is_err());
         assert!(valid_until(None, Some("next week")).is_err());
     }

@@ -9,6 +9,8 @@
 //! configured secret backend (deterministic + keyring-free in CI).
 
 use std::path::PathBuf;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use vtc_service::backup::{export_backup, import_backup};
 use vtc_service::keys::seed_store::{PlaintextSecretStore, SecretStore};
@@ -133,6 +135,57 @@ async fn full_state_roundtrip_restores_rows_and_bundle() {
     );
 }
 
+/// **A restore never lowers a key assurance floor** (L-E): each restored
+/// `key_assurance_floor:` row is merged with the one already recorded, the
+/// higher winning; a floor the backup does not carry is kept; one only the
+/// backup carries is restored.
+#[tokio::test]
+async fn a_restore_keeps_the_higher_key_assurance_floor() {
+    use vtc_service::credentials::issuer::recorded_floor;
+    const RAISED: &str = "did:webvh:QmRaised:vtc.example";
+    const LATER: &str = "did:webvh:QmLater:vtc.example";
+    const ONLY_IN_BACKUP: &str = "did:webvh:QmBackup:vtc.example";
+    let floor = |did: &str| format!("key_assurance_floor:{did}").into_bytes();
+
+    let a = TestVtc::builder().vtc_did(VTC_DID).build().await;
+    set_config_path(&a.state, a.data_dir().join("config.toml")).await;
+    let a_store = PlaintextSecretStore::new(a.data_dir());
+    a_store.set(b"signing-bundle-A").await.unwrap();
+    for (did, level) in [(RAISED, b"1"), (ONLY_IN_BACKUP, b"2")] {
+        a.state
+            .community_ks
+            .insert_raw(floor(did), level.to_vec())
+            .await
+            .unwrap();
+    }
+    let envelope = export_backup(&a.state, &a_store, PW, false).await.unwrap();
+
+    let b = TestVtc::builder().vtc_did(VTC_DID).build().await;
+    set_config_path(&b.state, b.data_dir().join("config.toml")).await;
+    let b_store = PlaintextSecretStore::new(b.data_dir());
+    for did in [RAISED, LATER] {
+        b.state
+            .community_ks
+            .insert_raw(floor(did), b"2".to_vec())
+            .await
+            .unwrap();
+    }
+    import_backup(&b.state, &b_store, &envelope, PW, true)
+        .await
+        .unwrap();
+
+    for did in [RAISED, LATER, ONLY_IN_BACKUP] {
+        assert_eq!(
+            recorded_floor(&b.state, did)
+                .await
+                .unwrap()
+                .map(|l| l.number()),
+            Some(2),
+            "{did}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn preview_does_not_mutate() {
     let a = TestVtc::builder().vtc_did(VTC_DID).build().await;
@@ -184,7 +237,6 @@ async fn preview_does_not_mutate() {
 /// recovery (`vtc admin discard-interrupted-import`) clears it.
 #[tokio::test]
 async fn a_set_sentinel_blocks_boot_regardless_of_age() {
-    use chrono::{Duration as ChronoDuration, Utc};
     use vtc_service::backup::{import_in_progress, stamp_import_in_progress_for_test};
 
     let v = TestVtc::builder().vtc_did(VTC_DID).build().await;
@@ -193,7 +245,7 @@ async fn a_set_sentinel_blocks_boot_regardless_of_age() {
     assert!(!import_in_progress(&v.state.config_ks).await.unwrap());
 
     // A crash *just now* blocks boot.
-    stamp_import_in_progress_for_test(&v.state.config_ks, Utc::now())
+    stamp_import_in_progress_for_test(&v.state.config_ks, SystemTime::now())
         .await
         .unwrap();
     assert!(
@@ -204,7 +256,7 @@ async fn a_set_sentinel_blocks_boot_regardless_of_age() {
     // A crash from a week ago blocks boot exactly the same way — there is
     // no TTL that quietly lets the daemon serve a half-restored keyspace
     // set just because nobody has looked at it in a while.
-    stamp_import_in_progress_for_test(&v.state.config_ks, Utc::now() - ChronoDuration::days(7))
+    stamp_import_in_progress_for_test(&v.state.config_ks, SystemTime::now() - clock::days(7))
         .await
         .unwrap();
     assert!(
@@ -241,7 +293,7 @@ async fn discard_interrupted_import_resets_and_clears_the_sentinel_so_a_new_impo
         .insert_raw(b"acl:half-written".to_vec(), b"partial".to_vec())
         .await
         .unwrap();
-    vtc_service::backup::stamp_import_in_progress_for_test(&v.state.config_ks, chrono::Utc::now())
+    vtc_service::backup::stamp_import_in_progress_for_test(&v.state.config_ks, SystemTime::now())
         .await
         .unwrap();
     assert!(import_in_progress(&v.state.config_ks).await.unwrap());

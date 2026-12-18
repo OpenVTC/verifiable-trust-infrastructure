@@ -24,9 +24,9 @@
 //! the issuance record (or nothing at all) is what survives (VTI-CRD-042).
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use affinidi_data_integrity::{DataIntegrityError, ResolvedKey};
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use vti_common::auth::{ProofPurpose, PurposeVmResolver};
 
@@ -170,6 +170,14 @@ impl PurposeVmResolver for Noting<'_> {
         }
         out
     }
+
+    async fn refresh_document(&self, did: &str) -> bool {
+        self.inner.refresh_document(did).await
+    }
+
+    fn can_refresh(&self) -> bool {
+        self.inner.can_refresh()
+    }
 }
 
 /// `did` without its fragment.
@@ -185,7 +193,7 @@ pub async fn check(
     document_id: &str,
     community: &str,
     signer: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Outcome {
     match presentation {
         Value::Object(_) => {
@@ -232,7 +240,7 @@ async fn check_di(
     document_id: &str,
     community: &str,
     signer: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Outcome {
     let mut steps: Vec<(Check, Step)> = Vec::with_capacity(5);
     let resolver = Noting::new(state);
@@ -412,7 +420,7 @@ async fn check_sd_jwt(
     document_id: &str,
     community: &str,
     signer: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Outcome {
     let mut steps: Vec<(Check, Step)> = Vec::with_capacity(5);
     let kb = compact.rsplit('~').next().filter(|s| !s.is_empty());

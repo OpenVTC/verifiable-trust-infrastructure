@@ -34,10 +34,10 @@ serde_json = { workspace = true }
 trust-tasks-rs = { workspace = true }
 # The generated Trust Task wire types, at the versions VTI pins (CLAUDE.md,
 # "Pinning a task version").
-vti-specs = { path = "../vti-specs", version = "0.32" }
-# Parsing the caller-supplied `issuedAt` (RFC 3339) into the DateTime<Utc> the
+vti-specs = { path = "../vti-specs", version = "0.34" }
+# Parsing the caller-supplied `issuedAt` (RFC 3339) into the instant the
 # TrustTask envelope carries.
-chrono = { workspace = true }
+affinidi-time = { workspace = true }
 # Data Integrity proof construction for the DID-signed step-up gate.
 # `prepare_sign_input` does the eddsa-jcs-2022 canonicalization/hashing; the
 # native Signer signs the result (key never enters Rust); we assemble the proof.
@@ -71,7 +71,7 @@ affinidi-messaging-didcomm = { workspace = true }
 # lookup the approval sheets render through. Costs a DID resolution plus an
 # outbound fetch per claimed name, which is why the app resolves lazily and
 # caches; see `crate::display_name`.
-vta-sdk = { path = "../vta-sdk", version = "0.112", features = [
+vta-sdk = { path = "../vta-sdk", version = "0.115", features = [
   "session",
   "tsp",
   "agent-names",

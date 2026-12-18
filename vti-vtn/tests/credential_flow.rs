@@ -1,7 +1,7 @@
 //! The credential flow end to end, without a service: listing, offer, acknowledgement,
 //! grant, and repudiation, each verified the way the service verifies them.
 
-use chrono::{Duration, Utc};
+use std::time::{Duration, SystemTime};
 use vti_vtn::credentials::{listing_vsc, member, membership_offer};
 use vti_vtn::identity::Identity;
 use vti_vtn::model::{EntryKind, Framework};
@@ -21,7 +21,7 @@ fn framework() -> Framework {
 async fn listing_offer_ack_grant_and_departure() {
     let network = Identity::generate();
     let vtc = Identity::generate();
-    let now = Utc::now() - Duration::seconds(5);
+    let now = SystemTime::now() - Duration::from_secs(5);
     let base = "http://vtn.example";
 
     // Listing: signed by the network, about the VTC, needing nothing from it.
@@ -40,7 +40,7 @@ async fn listing_offer_ack_grant_and_departure() {
         &listing_json,
         network.did(),
         &LocalDidKeyResolver,
-        Utc::now(),
+        SystemTime::now(),
     )
     .await
     .unwrap();
@@ -50,23 +50,28 @@ async fn listing_offer_ack_grant_and_departure() {
         network.did(),
         vtc.did(),
         now,
-        Some(now + Duration::days(365)),
+        Some(now + Duration::from_secs(365 * 86_400)),
         credential_status(base, 1),
     );
     let offer_json = serde_json::to_value(&offer).unwrap();
     assert!(offer_json.get("proof").is_none());
 
     // The VTC acknowledges the unsigned offer.
-    let ack = member::acknowledge(&offer_json, &vtc, now, Some(now + Duration::days(30)))
-        .await
-        .unwrap();
+    let ack = member::acknowledge(
+        &offer_json,
+        &vtc,
+        now,
+        Some(now + Duration::from_secs(30 * 86_400)),
+    )
+    .await
+    .unwrap();
     let ack_json = serde_json::to_value(&ack).unwrap();
     verify_acknowledgement(
         &ack_json,
         &offer,
         vtc.did(),
         &LocalDidKeyResolver,
-        Utc::now(),
+        SystemTime::now(),
     )
     .await
     .unwrap();
@@ -88,7 +93,7 @@ async fn listing_offer_ack_grant_and_departure() {
         )
         .unwrap()
         .public_key_bytes,
-        Utc::now(),
+        SystemTime::now(),
     )
     .unwrap();
 
@@ -101,7 +106,7 @@ async fn listing_offer_ack_grant_and_departure() {
         &listing_json,
         Some(&grant_json),
         &LocalDidKeyResolver,
-        Utc::now(),
+        SystemTime::now(),
     )
     .await
     .unwrap();
@@ -113,7 +118,7 @@ async fn acknowledgement_from_someone_else_is_rejected() {
     let network = Identity::generate();
     let vtc = Identity::generate();
     let imposter = Identity::generate();
-    let now = Utc::now() - Duration::seconds(5);
+    let now = SystemTime::now() - Duration::from_secs(5);
 
     let offer = membership_offer(network.did(), vtc.did(), now, None, serde_json::json!([]));
     let offer_json = serde_json::to_value(&offer).unwrap();
@@ -132,7 +137,7 @@ async fn acknowledgement_from_someone_else_is_rejected() {
         &offer,
         imposter.did(),
         &LocalDidKeyResolver,
-        Utc::now(),
+        SystemTime::now(),
     )
     .await;
     assert!(err.is_err());
@@ -142,7 +147,7 @@ async fn acknowledgement_from_someone_else_is_rejected() {
 async fn repudiating_a_listing() {
     let network = Identity::generate();
     let vtc = Identity::generate();
-    let now = Utc::now() - Duration::seconds(5);
+    let now = SystemTime::now() - Duration::from_secs(5);
     let mut listing = listing_vsc(
         network.did(),
         vtc.did(),
@@ -163,7 +168,7 @@ async fn repudiating_a_listing() {
         &listing_json,
         None,
         &LocalDidKeyResolver,
-        Utc::now(),
+        SystemTime::now(),
     )
     .await
     .unwrap();
@@ -182,7 +187,7 @@ fn listing_matches_the_registered_lists_profile() {
             party.did(),
             kind,
             &framework(),
-            Utc::now(),
+            SystemTime::now(),
             credential_status("http://vtn.example", 0),
         )
         .unwrap();
@@ -231,7 +236,7 @@ async fn a_directed_member_acknowledges_and_departs() {
     let network = Identity::generate();
     let vtc = DirectedMember(Identity::generate());
     let did = vti_vtn::identity::Party::did(&vtc).to_string();
-    let now = Utc::now() - Duration::seconds(5);
+    let now = SystemTime::now() - Duration::from_secs(5);
     let base = "http://vtn.example";
 
     let mut listing = listing_vsc(
@@ -250,7 +255,7 @@ async fn a_directed_member_acknowledges_and_departs() {
         network.did(),
         &did,
         now,
-        Some(now + Duration::days(365)),
+        Some(now + Duration::from_secs(365 * 86_400)),
         credential_status(base, 1),
     );
     let offer_json = serde_json::to_value(&offer).unwrap();
@@ -259,7 +264,7 @@ async fn a_directed_member_acknowledges_and_departs() {
         .await
         .unwrap();
     assert_eq!(ack["issuerScope"], "directed");
-    verify_acknowledgement(&ack, &offer, &did, &LocalDidKeyResolver, Utc::now())
+    verify_acknowledgement(&ack, &offer, &did, &LocalDidKeyResolver, SystemTime::now())
         .await
         .unwrap();
 
@@ -274,7 +279,7 @@ async fn a_directed_member_acknowledges_and_departs() {
         &listing_json,
         Some(&grant_json),
         &LocalDidKeyResolver,
-        Utc::now(),
+        SystemTime::now(),
     )
     .await
     .unwrap();

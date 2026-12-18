@@ -10,8 +10,8 @@
 //! one tracks invitations we *issued*, the other tracks invitations someone
 //! *redeemed*.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -39,13 +39,15 @@ pub struct InvitationRecord {
     /// The operator DID that issued it.
     pub issued_by: String,
     /// When it was issued.
-    pub issued_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub issued_at: SystemTime,
     /// The VIC's `validUntil` (RFC3339), echoed for display.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub valid_until: Option<String>,
     /// When it was revoked, if it has been. `None` = live.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revoked_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub revoked_at: Option<SystemTime>,
     /// The signed VIC, kept so `vtc/invitations/deliver` can offer it to the
     /// invitee later. Never listed: `vtc/invitations/list` builds its rows
     /// field by field. `None` for an invitation issued before delivery
@@ -118,7 +120,7 @@ mod tests {
             slot: 7,
             role: Some("moderator".into()),
             issued_by: "did:key:zAdmin".into(),
-            issued_at: at.parse().unwrap(),
+            issued_at: vti_rooms::clock::parse_rfc3339(at).unwrap(),
             valid_until: None,
             revoked_at: None,
             credential: None,
@@ -143,5 +145,26 @@ mod tests {
         let all = list_invitations(&ks).await.unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!(all[0].id, "urn:uuid:b", "newest first");
+    }
+}
+
+#[cfg(test)]
+mod chrono_fixtures {
+    use super::*;
+
+    /// Reads `json` as chrono wrote it and writes it back: it must come out unchanged.
+    fn round_trips<T: serde::Serialize + serde::de::DeserializeOwned>(json: &str) {
+        let parsed: T = serde_json::from_str(json).expect(json);
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+    }
+
+    #[test]
+    fn a_stored_invitation_written_by_chrono_round_trips() {
+        round_trips::<InvitationRecord>(
+            r#"{"id":"inv-1","subjectDid":"did:key:zSub","slot":2,"issuedBy":"did:key:zAdmin","issuedAt":"2026-01-01T00:00:00Z","validUntil":"2026-02-01T00:00:00Z","revokedAt":"2026-01-15T10:20:30.123Z"}"#,
+        );
+        round_trips::<InvitationRecord>(
+            r#"{"id":"inv-2","subjectDid":"did:key:zSub","slot":0,"role":"member","issuedBy":"did:key:zAdmin","issuedAt":"2026-01-01T00:00:00.123456789Z"}"#,
+        );
     }
 }

@@ -44,7 +44,8 @@
 //! envelopes (`ConfigChanged`, `AdminPasskeyRegistered`, etc.)
 //! never reach the registry.
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
+
 use tracing::{debug, warn};
 use vtc_audit::{AuditEnvelope, AuditEvent, MemberRemovedData, MemberUpdatedData};
 use vti_common::error::AppError;
@@ -92,7 +93,7 @@ pub struct OverrideEvent {
 /// `RegistryRecordPolicyOverride` audit envelopes.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WalkOutcome {
-    pub new_cursor: Option<DateTime<Utc>>,
+    pub new_cursor: Option<SystemTime>,
     pub jobs_enqueued: usize,
     pub overrides: Vec<OverrideEvent>,
 }
@@ -116,7 +117,7 @@ pub async fn walk(
     policies_ks: &KeyspaceHandle,
     active_policies_ks: &KeyspaceHandle,
     rtbf_batch_window_hours: u64,
-    cursor: Option<DateTime<Utc>>,
+    cursor: Option<SystemTime>,
 ) -> Result<WalkOutcome, AppError> {
     // Seek past everything at-or-before the cursor instead of
     // re-scanning the whole audit log every tick (P3.8). Audit keys are
@@ -127,7 +128,7 @@ pub async fn walk(
     // (`cursor = None`) walks from the start.
     let pairs = match cursor {
         Some(c) => {
-            let lower = format!("{}:", c.to_rfc3339()).into_bytes();
+            let lower = format!("{}:", vta_sdk::tt_time::stamp_offset(c)).into_bytes();
             audit_ks.range_from_raw(lower).await?
         }
         None => audit_ks.prefix_iter_raw(Vec::new()).await?,
@@ -157,7 +158,7 @@ pub async fn walk(
         // timestamp has been processed", so equality also
         // skips.
         if let Some(c) = cursor
-            && chrono::DateTime::<chrono::Utc>::from(envelope.timestamp) <= c
+            && envelope.timestamp <= c
         {
             continue;
         }
@@ -165,10 +166,8 @@ pub async fn walk(
         // whether we enqueue — cursor advances over rows we
         // chose not to enqueue (other audit variants), so a
         // future restart doesn't re-walk them.
-        if latest_seen
-            .is_none_or(|prev| chrono::DateTime::<chrono::Utc>::from(envelope.timestamp) > prev)
-        {
-            latest_seen = Some(chrono::DateTime::<chrono::Utc>::from(envelope.timestamp));
+        if latest_seen.is_none_or(|prev| envelope.timestamp > prev) {
+            latest_seen = Some(envelope.timestamp);
         }
         if let Some((mut job, override_event)) = audit_to_sync_job(&envelope, floor.as_deref()) {
             // Derive the job id from the audit `event_id` (P3.8) — one
@@ -185,8 +184,10 @@ pub async fn walk(
             // walker having produced an OverrideEvent (the
             // only override reason in Phase 3 is RTBF).
             if override_event.is_some() && rtbf_batch_window_hours > 0 {
-                job.next_attempt_at =
-                    chrono::Utc::now() + chrono::Duration::hours(rtbf_batch_window_hours as i64);
+                job.next_attempt_at = vti_rooms::clock::add(
+                    vti_rooms::clock::now(),
+                    std::time::Duration::from_secs(rtbf_batch_window_hours.saturating_mul(3600)),
+                );
                 job.rtbf_batched = true;
             }
             store_sync_job(sync_queue_ks, &job).await?;
@@ -369,9 +370,9 @@ mod tests {
             purpose: PolicyPurpose::Registry,
             rego_source: src,
             sha256: sha,
-            activated_at: Some(chrono::Utc::now()),
+            activated_at: Some(std::time::SystemTime::now()),
             author_did: "did:key:test".into(),
-            created_at: chrono::Utc::now(),
+            created_at: std::time::SystemTime::now(),
             version: 1,
             name: None,
             description: None,
@@ -782,17 +783,20 @@ mod tests {
         assert!(jobs[0].rtbf_batched, "RTBF job must be marked batched");
         // next_attempt_at should be ~24h out — assert it's
         // beyond 23h to avoid clock-skew flake.
-        let delta = jobs[0].next_attempt_at - chrono::Utc::now();
+        let delta = vti_rooms::clock::since(jobs[0].next_attempt_at, vti_rooms::clock::now());
         assert!(
-            delta.num_hours() >= 23,
+            delta.as_secs() / 3600 >= 23,
             "next_attempt_at must be at least ~24h in the future, got {delta:?}"
         );
         assert!(
-            !jobs[0].is_dispatchable(chrono::Utc::now()),
+            !jobs[0].is_dispatchable(vti_rooms::clock::now()),
             "RTBF job must not be dispatchable until the window expires"
         );
         assert!(
-            jobs[0].is_dispatchable(chrono::Utc::now() + chrono::Duration::hours(25)),
+            jobs[0].is_dispatchable(vti_rooms::clock::add(
+                vti_rooms::clock::now(),
+                std::time::Duration::from_secs(25 * 3600)
+            )),
             "RTBF job must dispatch once the window expires"
         );
     }
@@ -809,7 +813,7 @@ mod tests {
         let jobs = list_sync_jobs(&t.queue).await.unwrap();
         assert!(!jobs[0].rtbf_batched);
         assert!(
-            jobs[0].is_dispatchable(chrono::Utc::now()),
+            jobs[0].is_dispatchable(vti_rooms::clock::now()),
             "with batching disabled, RTBF dispatches on the next tick"
         );
     }
@@ -839,7 +843,7 @@ mod tests {
             "admin-initiated purge must not be subject to the RTBF batch delay"
         );
         assert!(
-            jobs[0].is_dispatchable(chrono::Utc::now()),
+            jobs[0].is_dispatchable(vti_rooms::clock::now()),
             "non-RTBF DeleteMember must dispatch immediately"
         );
     }

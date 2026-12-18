@@ -38,7 +38,6 @@ use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use argon2::Argon2;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as BASE64;
-use chrono::Utc;
 use tracing::{info, warn};
 
 use vta_keys::KeyOrigin;
@@ -530,7 +529,7 @@ pub async fn stage_import(
     let restore_id = uuid::Uuid::new_v4().to_string();
     let meta = StageMeta {
         restore_id: restore_id.clone(),
-        staged_at: Utc::now(),
+        staged_at: affinidi_time::now(),
         staged_by: staged_by(&req.auth.did, running_did.as_deref(), &payload),
         target_environment: req.target.environment,
         cross_identity,
@@ -652,8 +651,8 @@ pub(crate) async fn write_legacy_payload(
             id: sr.id,
             seed_hex: sr.seed_hex.clone(),
             seed_enc: sr.seed_enc.clone(),
-            created_at: chrono::DateTime::<chrono::Utc>::from(sr.created_at),
-            retired_at: sr.retired_at.map(chrono::DateTime::<chrono::Utc>::from),
+            created_at: sr.created_at,
+            retired_at: sr.retired_at,
         };
         save_seed_record(keys_ks, &record)
             .await
@@ -731,7 +730,7 @@ pub(crate) async fn write_legacy_payload(
     if let Some(ref seal) = payload.seal {
         let record = SealRecord {
             sealed_by: seal.sealed_by.clone(),
-            sealed_at: chrono::DateTime::<chrono::Utc>::from(seal.sealed_at),
+            sealed_at: seal.sealed_at,
             reason: seal.reason.clone(),
         };
         acl_ks.insert("vta:sealed", &record).await?;
@@ -856,7 +855,7 @@ fn encrypt_payload(
     let mut envelope = BackupEnvelope {
         version: 2,
         format: BACKUP_FORMAT_V2.into(),
-        created_at: std::time::SystemTime::from(Utc::now()),
+        created_at: affinidi_time::now(),
         source_did: config.vta_did.clone(),
         source_version: env!("CARGO_PKG_VERSION").into(),
         kdf: KdfParams {
@@ -1241,7 +1240,7 @@ pub(crate) mod tests {
         BackupEnvelope {
             version: 1,
             format: BACKUP_FORMAT_V1.into(),
-            created_at: std::time::SystemTime::from(Utc::now()),
+            created_at: affinidi_time::now(),
             source_did: payload.config.vta_did.clone(),
             source_version: "0.0.0".into(),
             kdf: KdfParams {
@@ -1513,7 +1512,7 @@ pub(crate) mod tests {
 
     pub(crate) fn mk_key_record(key_id: &str, derivation_path: &str) -> vta_sdk::keys::KeyRecord {
         use vta_sdk::keys::{KeyOrigin, KeyRecord, KeyStatus, KeyType};
-        let now = Utc::now();
+        let now = affinidi_time::now();
         KeyRecord {
             owner: None,
             owner_handle: None,
@@ -1528,8 +1527,8 @@ pub(crate) mod tests {
             exportable: None,
             origin: KeyOrigin::Derived,
             purpose: None,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         }
     }
 

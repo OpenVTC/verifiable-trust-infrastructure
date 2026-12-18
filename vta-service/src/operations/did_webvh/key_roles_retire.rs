@@ -63,7 +63,6 @@
 //! its code — and a stored preview `did.keys.preview`. No key material is in
 //! any response, plan or audit row.
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::plan::{
@@ -77,7 +76,7 @@ use vta_key_roles::retire::{
 use vta_key_roles::role_keys::{ExportPolicy, KeySlot, RoleKeyRequest};
 use vta_key_roles::rotate::{KeySchedule, ScheduleSide, role_keys};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
@@ -388,7 +387,7 @@ async fn require_due(
             "the rotation ended meanwhile".into(),
         ));
     }
-    let due = row.auto_retire_due(Utc::now().timestamp())
+    let due = row.auto_retire_due(crate::clock::now_secs())
         && row.did == did
         && row.initiated_by.as_deref() == Some(auth.did.as_str());
     if !due {
@@ -586,7 +585,7 @@ async fn judge(
     head: &IdentityHead,
     key: PublishedRoleKey,
 ) -> Result<Target, KeyRoleRetireError> {
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let schedule = schedule(deps.keys_ks, &key.verification_method).await?;
     let retirement = decide(schedule.as_ref(), request.rotation_id, now)?;
     if let (
@@ -862,9 +861,7 @@ async fn retire(
 }
 
 fn rfc3339(secs: i64) -> String {
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
+    crate::clock::unix_rfc3339_secs(secs)
 }
 
 fn digest(request: &Request<'_>) -> Result<String, KeyRoleRetireError> {
@@ -981,7 +978,7 @@ async fn preview(
         .ok_or_else(|| AppError::Internal("no update successor was minted".into()))?;
     let commitment = commitment_of(&successor.public_key_multibase)?;
 
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let preview_id = new_preview_id();
     let expires_at = now.saturating_add(DEFAULT_PLAN_TTL_SECS);
     let protection = derived_protection(deps.config);
@@ -1190,7 +1187,7 @@ async fn apply(
     if let (Some(s), Retirement::Completes | Retirement::Aborts { .. }) =
         (&target.schedule, target.retirement)
     {
-        let now = Utc::now().timestamp();
+        let now = crate::clock::now_secs();
         let (predecessor, successor) = match s.side {
             ScheduleSide::Predecessor => (key.verification_method.clone(), s.counterpart.clone()),
             _ => (s.counterpart.clone(), key.verification_method.clone()),

@@ -70,8 +70,8 @@
 //! applied revocation alerted (`security_alert`) once, and a stored preview
 //! `did.keys.preview`. No key material is in any response, plan or audit row.
 
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_key_roles::KeyRoleRefusal;
 use vta_key_roles::RoleKey;
 use vta_key_roles::plan::{
@@ -87,7 +87,7 @@ use vta_key_roles::role_keys::{ExportPolicy, KeySlot, RoleKeyRequest};
 use vta_key_roles::rotate::{KeySchedule, ScheduleSide, role_keys};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::KeyRecord;
-use vta_sdk::specs::vta::dids::create::v1_4::{IdentityKeyRole, KeyType};
+use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, ChangePurpose, EntryChange,
@@ -257,7 +257,7 @@ pub async fn revoke_key_role_key(
     stores: DidStores<'_>,
     auth: &AuthClaims,
     type_uri: &str,
-    issued_at: Option<DateTime<Utc>>,
+    issued_at: Option<SystemTime>,
     raw: &Value,
 ) -> Result<KeyRoleRevoke, KeyRoleRevokeError> {
     let did = raw.get("did").and_then(Value::as_str).unwrap_or_default();
@@ -385,7 +385,7 @@ struct Request<'a> {
     verification_method: Option<&'a str>,
     scope: Option<Scope>,
     replacement: Option<Option<KeyType>>,
-    compromised_since: DateTime<Utc>,
+    compromised_since: SystemTime,
     dry_run: bool,
     preview_id: Option<&'a str>,
     expected_version_id: Option<&'a str>,
@@ -400,9 +400,8 @@ fn read_request<'a>(
     let role =
         serde_json::from_value::<IdentityKeyRole>(raw.get("role").cloned().unwrap_or_default())
             .map_err(|e| AppError::Validation(format!("role: {e}")))?;
-    let compromised_since = DateTime::parse_from_rfc3339(s("compromisedSince").unwrap_or_default())
-        .map_err(|e| AppError::Validation(format!("compromisedSince: {e}")))?
-        .with_timezone(&Utc);
+    let compromised_since = affinidi_time::parse_rfc3339(s("compromisedSince").unwrap_or_default())
+        .map_err(|e| AppError::Validation(format!("compromisedSince: {e}")))?;
     let scope = match s("scope") {
         None => None,
         Some(v) => {
@@ -487,7 +486,7 @@ async fn revoke(
     stores: DidStores<'_>,
     auth: &AuthClaims,
     type_uri: &str,
-    issued_at: Option<DateTime<Utc>>,
+    issued_at: Option<SystemTime>,
     did: &str,
     raw: &Value,
     seen: &mut Seen,
@@ -519,7 +518,7 @@ async fn revoke(
     // §9.2, *Conformance* item 2: never later than the request.
     check_compromise_time(
         request.compromised_since,
-        issued_at.unwrap_or_else(Utc::now),
+        issued_at.unwrap_or_else(crate::clock::now),
     )?;
     vta_key_roles::require_eligible(summary.method)?;
     if !matches!(summary.method, "webvh" | "scid:vh") {
@@ -767,7 +766,7 @@ async fn judge(
             ),
         ));
     }
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let schedule = schedule(deps.keys_ks, &key.verification_method)
         .await?
         .filter(|s| s.did == head.record.did);
@@ -905,9 +904,7 @@ fn foreign_list(records: &[KeyRecord]) -> String {
 }
 
 fn rfc3339(secs: i64) -> String {
-    DateTime::<Utc>::from_timestamp(secs, 0)
-        .unwrap_or_default()
-        .to_rfc3339_opts(SecondsFormat::Secs, true)
+    crate::clock::unix_rfc3339_secs(secs)
 }
 
 fn digest(request: &Request<'_>) -> Result<String, KeyRoleRevokeError> {
@@ -925,7 +922,7 @@ fn revoked_view(
     key_type: KeyType,
     public_key_multibase: &str,
     verification_method: Option<&str>,
-    compromised_since: DateTime<Utc>,
+    compromised_since: SystemTime,
     level: KeyAssuranceLevel,
     protection: &'static str,
 ) -> Value {
@@ -935,7 +932,7 @@ fn revoked_view(
         "keyType": key_type,
         "state": "revoked",
         "publicKeyMultibase": public_key_multibase,
-        "compromisedSince": compromised_since.to_rfc3339_opts(SecondsFormat::Secs, true),
+        "compromisedSince": crate::clock::rfc3339_secs(compromised_since),
         "relationships": [],
         "custody": {
             "exportable": false,
@@ -1239,7 +1236,7 @@ async fn preview(
         warnings.push("selfPublish");
     }
 
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let preview_id = new_preview_id();
     let expires_at = now.saturating_add(DEFAULT_PLAN_TTL_SECS);
     let response = json!({
@@ -1332,7 +1329,7 @@ async fn preview(
                 })
                 .collect::<Vec<_>>()
                 .join(","),
-            compromised.to_rfc3339_opts(SecondsFormat::Secs, true),
+            crate::clock::rfc3339_secs(compromised),
             replace,
             committed.public_key,
             foreign_list(&also_revoked),
@@ -1390,7 +1387,7 @@ async fn apply(
             // run never asked for one does not block them (#3279 re-review,
             // R6).
             PlanStore::new(deps.plans_ks)
-                .mark_step_up_held(&plan.preview_id, Utc::now().timestamp())
+                .mark_step_up_held(&plan.preview_id, crate::clock::now_secs())
                 .await?;
             return Ok(KeyRoleRevoke::AwaitingStepUp(plan));
         }
@@ -1454,7 +1451,7 @@ async fn apply(
                     "state": "aborted",
                     "startedInVersionId": s.started_in_version_id,
                     "endedInVersionId": version,
-                    "endedAt": rfc3339(Utc::now().timestamp()),
+                    "endedAt": rfc3339(crate::clock::now_secs()),
                     "cacheHorizonAt": rfc3339(s.cache_horizon_at),
                     "activatesAt": rfc3339(s.switch_at),
                     "overlapUntil": rfc3339(s.overlap_until),

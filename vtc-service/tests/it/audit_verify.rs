@@ -9,6 +9,7 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use tower::ServiceExt;
 
 use vtc_service::server::AppState;
@@ -278,7 +279,7 @@ async fn checkpoint_now(fix: &Fixture) -> AuditCheckpoint {
         &fix.state.audit_checkpoint_ks,
         &key,
         signer.assertion_method_id(),
-        chrono::Utc::now(),
+        SystemTime::now(),
     )
     .await
     .expect("emit")
@@ -445,7 +446,7 @@ async fn a_checkpoint_forged_with_a_foreign_key_is_rejected() {
             head: [0u8; 32],
             entry_count: 0,
             head_event_id: uuid::Uuid::nil(),
-            checkpoint_at: std::time::SystemTime::from(chrono::Utc::now()),
+            checkpoint_at: SystemTime::now(),
             prev_checkpoint: None,
             // Names the community's real key — but is not signed by it.
             verification_method: signer.assertion_method_id().to_string(),
@@ -558,7 +559,7 @@ async fn a_checkpoint_naming_an_unknown_key_is_not_verified_against_the_live_one
             head: [0u8; 32],
             entry_count: 0,
             head_event_id: uuid::Uuid::nil(),
-            checkpoint_at: std::time::SystemTime::from(chrono::Utc::now()),
+            checkpoint_at: SystemTime::now(),
             prev_checkpoint: None,
             verification_method: "did:webvh:scid:vtc.example#key-retired".to_string(),
         },

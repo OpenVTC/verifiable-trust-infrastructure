@@ -1,4 +1,4 @@
-//! A presign batch (`external/credentials/issue/0.4`, `PresignBatch`):
+//! A presign batch (`external/credentials/issue/0.5`, `PresignBatch`):
 //! up to 64 operations on one object and at most one multipart upload of it, each
 //! presigned with exactly the method, query and headers the specification's
 //! table names.
@@ -11,7 +11,7 @@
 
 use std::collections::BTreeSet;
 
-pub use vti_specs::external::credentials::issue::v0_4::{PresignBatch, PresignRequest};
+pub use vti_specs::external::credentials::issue::v0_5::{PresignBatch, PresignRequest};
 
 use crate::model::{Binding, ScopeCeiling};
 use crate::scope::{validate_object_key, validate_prefix};

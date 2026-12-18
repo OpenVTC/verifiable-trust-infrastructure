@@ -52,7 +52,7 @@ const RP_ID: &str = "abcdefghijklmnopabcdefghijklmnop";
 const ORIGIN: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
 
 fn now() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    vta_sdk::tt_time::now_rfc3339_secs()
 }
 
 fn k_a() -> String {
@@ -281,8 +281,7 @@ fn grant(app: &App) -> Value {
             "approverKey": k_a(),
             "origin": "https://portal.vtc.example",
             "contextDigest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR",
-            "sessionEndsAt": (chrono::Utc::now() + chrono::TimeDelta::hours(1))
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "sessionEndsAt": vta_sdk::tt_time::stamp_secs(affinidi_time::now() + std::time::Duration::from_hours(1)),
         },
     })
 }
@@ -666,10 +665,9 @@ async fn a_grant_must_match_the_schema_exactly() {
         ("decision", json!("deny")),
         (
             "sessionEndsAt",
-            json!(
-                (chrono::Utc::now() - chrono::TimeDelta::seconds(10))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-            ),
+            json!(vta_sdk::tt_time::stamp_secs(
+                affinidi_time::now() - std::time::Duration::from_secs(10)
+            )),
         ),
         ("contextDigest", json!("sha-256:abc")),
         ("origin", json!("https://portal.vtc.example/members")),
@@ -1368,7 +1366,7 @@ fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 fn now_secs() -> i64 {
-    chrono::Utc::now().timestamp()
+    affinidi_time::unix_seconds(affinidi_time::now())
 }
 
 /// Move the device's PIN lock into the past, as waiting it out would.
@@ -1882,7 +1880,7 @@ async fn a_member_of_an_approver_set_may_be_named_too() {
         &app.ctx.policy_ks,
         &[],
         &std::collections::HashMap::from([("phones".to_string(), vec![tablet.did()])]),
-        &chrono::Utc::now().to_rfc3339(),
+        &vta_sdk::tt_time::now_rfc3339_offset(),
     )
     .await
     .unwrap();
@@ -2057,15 +2055,13 @@ fn key_authorization(app: &App) -> Value {
         "issuer": app.principal,
         "recipient": VTC,
         "issuedAt": now(),
-        "expiresAt": (chrono::Utc::now() + chrono::TimeDelta::minutes(5))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "expiresAt": vta_sdk::tt_time::stamp_secs(affinidi_time::now() + std::time::Duration::from_mins(5)),
         "payload": {
             "signingKeyDid": k_b(),
             "identityDid": app.principal,
             "scope": "console",
             "deviceLabel": "Work laptop",
-            "expiresAt": (chrono::Utc::now() + chrono::TimeDelta::days(14))
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "expiresAt": vta_sdk::tt_time::stamp_secs(affinidi_time::now() + std::time::Duration::from_secs(86_400 * 14)),
         },
     })
 }

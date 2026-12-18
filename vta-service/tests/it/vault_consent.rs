@@ -12,7 +12,6 @@
 
 use affinidi_crypto::did_key;
 use affinidi_secrets_resolver::secrets::Secret;
-use chrono::{Duration, Utc};
 use ed25519_dalek::SigningKey;
 use vta_service::vault::consent::{self, ConsentGrant, ConsentStatusType};
 use vta_service::vault::{ConsentRecord, authorizes};
@@ -53,8 +52,8 @@ async fn consent_lifecycle_end_to_end() {
     let (_dir, _store, vault) = fresh_vault();
     let (holder, key) = holder_identity([11u8; 32]);
     let verifier = "did:web:acme-verifier.example";
-    let now = Utc::now();
-    let valid_until = now + Duration::hours(1);
+    let now = affinidi_time::now();
+    let valid_until = now + std::time::Duration::from_hours(1);
 
     // create — build + sign + store.
     let grant = ConsentGrant {
@@ -158,7 +157,7 @@ async fn expired_consent_authorizes_nothing_end_to_end() {
     let (holder, key) = holder_identity([12u8; 32]);
     let verifier = "did:web:acme-verifier.example";
     // Validity window already in the past.
-    let valid_until = Utc::now() - Duration::minutes(1);
+    let valid_until = affinidi_time::now() - std::time::Duration::from_mins(1);
 
     let grant = ConsentGrant {
         holder: vta_service::vault::consent::HolderIdentity::Subject(&holder),
@@ -173,7 +172,13 @@ async fn expired_consent_authorizes_nothing_end_to_end() {
     // Even with the right credential, verifier and an in-scope claim, expiry
     // denies.
     assert!(
-        !authorizes(&rec, "cred-1", verifier, &["givenName".into()], Utc::now()),
+        !authorizes(
+            &rec,
+            "cred-1",
+            verifier,
+            &["givenName".into()],
+            affinidi_time::now()
+        ),
         "an expired consent record must authorize nothing"
     );
 }

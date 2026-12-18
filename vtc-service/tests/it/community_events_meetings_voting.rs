@@ -7,9 +7,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use axum::http::StatusCode;
-use chrono::Utc;
 use serde_json::{Value, json};
 use vtc_service::elections::link::{BallotBoxChannel, BoxAnswer, LinkError};
 use vtc_service::elections::{TrustedBallotBox, VotingConfig};
@@ -65,7 +65,7 @@ impl BallotBoxChannel for InProcessBox {
         let mut bb = self.bb.lock().unwrap();
         let out = match slug {
             "voting/election/register" => {
-                bb.register_at(ElectionVersion::V0_4, signer, payload, Utc::now())
+                bb.register_at(ElectionVersion::V0_4, signer, payload, SystemTime::now())
             }
             other => panic!("the community sent {other}"),
         };

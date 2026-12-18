@@ -23,7 +23,6 @@ use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use aws_credential_types::Credentials;
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::OnceCell;
@@ -140,7 +139,7 @@ pub struct SessionRequest {
 /// A scoped session credential and what the provider said of it.
 pub struct Issued {
     pub credentials: Credentials,
-    pub expiry: Option<DateTime<Utc>>,
+    pub expiry: Option<SystemTime>,
     pub request_id: Option<String>,
 }
 
@@ -152,18 +151,19 @@ pub trait SessionIssuer: Send + Sync {
     async fn issue(&self, req: &SessionRequest) -> Result<Issued, String>;
 }
 
-fn smithy_time(t: &aws_smithy_types::DateTime) -> Option<DateTime<Utc>> {
-    DateTime::from_timestamp(t.secs(), t.subsec_nanos())
+fn smithy_time(t: &aws_smithy_types::DateTime) -> Option<SystemTime> {
+    let at = affinidi_time::from_unix_seconds(t.secs())?;
+    at.checked_add(std::time::Duration::from_nanos(u64::from(t.subsec_nanos())))
 }
 
-fn sts_credentials(c: &aws_sdk_sts::types::Credentials) -> (Credentials, Option<DateTime<Utc>>) {
+fn sts_credentials(c: &aws_sdk_sts::types::Credentials) -> (Credentials, Option<SystemTime>) {
     let expiry = smithy_time(c.expiration());
     (
         Credentials::new(
             c.access_key_id(),
             c.secret_access_key(),
             Some(c.session_token().to_string()),
-            expiry.map(SystemTime::from),
+            expiry,
             "vtc-room-scoped",
         ),
         expiry,
@@ -467,7 +467,7 @@ impl S3Backend {
 
     /// How many rooms hold a live credential now.
     pub fn rooms_holding(&self) -> usize {
-        self.cache.rooms_holding(Utc::now())
+        self.cache.rooms_holding(vti_rooms::clock::now())
     }
 
     /// The store for `scope`: every request it makes is presigned for that scope
@@ -515,13 +515,12 @@ impl S3Backend {
             S3Authority::PresignOnly(key) => {
                 return Ok(Held {
                     credential: key.clone(),
-                    stop_at: Utc::now()
-                        + chrono::Duration::from_std(super::MAX_LIFETIME).expect("fits"),
+                    stop_at: vti_rooms::clock::add(vti_rooms::clock::now(), super::MAX_LIFETIME),
                 });
             }
             S3Authority::Scoped(issuer) => issuer,
         };
-        let now = Utc::now();
+        let now = vti_rooms::clock::now();
         if let Some(held) = self.cache.get(scope, access, now) {
             return Ok(held);
         }
@@ -555,7 +554,7 @@ impl S3Backend {
             config = %self.target.config_id,
             scope = scope.tag(),
             access = ?access,
-            expires = %held.stop_at,
+            expires = %vta_sdk::tt_time::display_utc(held.stop_at),
             request_id = issued.request_id.as_deref().unwrap_or("-"),
             "room-scoped storage credential issued"
         );
@@ -577,11 +576,8 @@ impl S3Backend {
             PercentEncodingMode, SignableBody, SignableRequest, SignatureLocation, SigningSettings,
             UriPathNormalizationMode, sign,
         };
-        let now = Utc::now();
-        let lifetime = (cred.stop_at - now)
-            .to_std()
-            .unwrap_or_default()
-            .min(super::MAX_LIFETIME);
+        let now = vti_rooms::clock::now();
+        let lifetime = vti_rooms::clock::since(cred.stop_at, now).min(super::MAX_LIFETIME);
         if lifetime < Duration::from_secs(1) {
             return Err(AppError::Internal(
                 "the room-scoped credential stopped before it could sign".into(),
@@ -607,7 +603,7 @@ impl S3Backend {
             .identity(&identity)
             .region(&self.target.region)
             .name("s3")
-            .time(SystemTime::from(now))
+            .time(now)
             .settings(settings)
             .build()
             .map_err(|e| AppError::Internal(format!("signing parameters: {e}")))?
@@ -635,9 +631,7 @@ impl S3Backend {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect(),
-            expires_at: std::time::SystemTime::from(
-                now + chrono::Duration::from_std(lifetime).expect("fits"),
-            ),
+            expires_at: vti_rooms::clock::add(now, lifetime),
         })
     }
 }
@@ -873,7 +867,10 @@ mod tests {
                     None,
                     "test",
                 ),
-                expiry: Some(Utc::now() + chrono::Duration::hours(1)),
+                expiry: Some(vti_rooms::clock::add(
+                    vti_rooms::clock::now(),
+                    std::time::Duration::from_secs(3600),
+                )),
                 request_id: Some("req-1".into()),
             })
         }
@@ -933,8 +930,11 @@ mod tests {
         );
         // At most 15 minutes, whatever STS granted.
         assert!(
-            chrono::DateTime::<chrono::Utc>::from(r1.expires_at)
-                <= Utc::now() + chrono::Duration::minutes(15)
+            r1.expires_at
+                <= vti_rooms::clock::add(
+                    vti_rooms::clock::now(),
+                    std::time::Duration::from_secs(900)
+                )
         );
         let expires: i64 = url::Url::parse(&r1.url)
             .unwrap()

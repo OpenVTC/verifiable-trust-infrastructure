@@ -414,7 +414,8 @@ mod tests {
         assert_eq!(enclave.stored_did().await, None);
     }
 
-    /// Without `vta_did_webs` a boot is what it was: the template's did:webvh.
+    /// Without `vta_did_webs` a boot is what it was: the template's did:webvh
+    /// (level 1 here, which `did_autogen` mints; level 2 is `tee_webvh`'s).
     #[tokio::test]
     async fn without_vta_did_webs_first_boot_is_unchanged() {
         let enclave = Enclave::new(
@@ -422,6 +423,7 @@ mod tests {
                 "region": "eu-west-1",
                 "key_arn": "unused-in-did-generation",
                 "vta_did_template": "did:webvh:{SCID}:identity.example.com:vta",
+                "key_assurance_level": 1,
             }),
             true,
         );

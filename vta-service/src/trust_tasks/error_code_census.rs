@@ -394,7 +394,6 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         s::vta::webvh::agent_name::set::v1_0::error_codes::NOT_FOUND,
         s::vta::webvh::dids::create::v1_2::error_codes::PATH_TAKEN,
         s::vta::webvh::dids::create::v1_2::error_codes::TEMPLATE_NOT_FOUND,
-        s::vta::webvh::dids::delete::v1_0::error_codes::NOT_FOUND,
         s::vta::webvh::dids::get::v1_0::error_codes::NOT_FOUND,
         s::vta::webvh::dids::realign_keys::v1_0::error_codes::CONFLICT,
         s::vta::webvh::dids::realign_keys::v1_0::error_codes::NOT_FOUND,

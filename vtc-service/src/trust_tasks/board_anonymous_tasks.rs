@@ -19,8 +19,8 @@
 //! to this document's type, `id` and signer, and recorded as carried; a refusal after that
 //! point still spends it.
 
-use chrono::Utc;
 use serde_json::Value;
+use std::time::SystemTime;
 use trust_tasks_rs::TrustTask;
 use vtc_audit::{AuditEvent, BoardChangedData};
 use vti_specs::vtc::boards::anonymous::{
@@ -260,7 +260,7 @@ async fn handle_propose(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustT
     }
     // Item 5 (VTI-BRD-010), counted per tag.
     let p = &doc.payload;
-    let now = Utc::now();
+    let now = SystemTime::now();
     if board.status != boards::BoardStatus::Open || !board.proposals.contains(now) {
         return declared(
             &doc,
@@ -421,7 +421,7 @@ async fn handle_note(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
             "This board takes no new notes.",
         );
     }
-    let now = Utc::now();
+    let now = SystemTime::now();
     if !super::note_allowed(&author, now) {
         return declared(
             &doc,

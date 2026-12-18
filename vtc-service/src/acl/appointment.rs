@@ -26,9 +26,10 @@
 //! resource grants under it (`acl::ops::commit_grant`), so a grant written here is
 //! never lost to a racing role change.
 
+use crate::clock;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::SystemTime;
 
-use chrono::{DateTime, Duration, Utc};
 use tracing::info;
 use vti_common::error::AppError;
 
@@ -132,7 +133,7 @@ pub struct Held {
 /// unqualified: that is no appointment).
 #[must_use]
 pub fn appointed(entry: &VtcAclEntry, kind: Kind, id: &str) -> bool {
-    let now = Utc::now();
+    let now = SystemTime::now();
     entry
         .resource_grants
         .iter()
@@ -163,7 +164,7 @@ pub async fn appoint(
         "capability": kind.capability().as_str(),
         "resource": kind.qualifier(id).to_string(),
         "delegatedBy": granter,
-        "grantedAt": Utc::now(),
+        "grantedAt": crate::clock::rfc3339(SystemTime::now()),
         "reason": reason,
         "subjectWasMember": true,
         "granterWasMember": crate::member_portal::active::active_member(state, granter)
@@ -245,9 +246,9 @@ pub struct Appointment {
     pub subject: String,
     /// The granter's DID.
     pub granter: String,
-    pub granted_at: DateTime<Utc>,
+    pub granted_at: SystemTime,
     /// When it is withdrawn unless re-affirmed, while it is under review.
-    pub review_deadline: Option<DateTime<Utc>>,
+    pub review_deadline: Option<SystemTime>,
 }
 
 /// Every live appointment of `kind` to `id`, oldest first.
@@ -255,7 +256,7 @@ pub struct Appointment {
 /// # Errors
 /// A store failure.
 pub async fn holders(state: &AppState, kind: Kind, id: &str) -> Result<Vec<Appointment>, AppError> {
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut out = Vec::new();
     for entry in crate::acl::list_acl_entries(&state.acl_ks).await? {
         for g in &entry.resource_grants {
@@ -323,7 +324,7 @@ async fn stands_behind(
 pub struct Swept {
     pub withdrawn: Vec<Held>,
     pub raised: BTreeMap<String, Vec<Held>>,
-    pub deadline: DateTime<Utc>,
+    pub deadline: SystemTime,
 }
 
 /// One pass over every appointment of `kind`: a granter who departed or no longer covers
@@ -337,8 +338,8 @@ pub async fn sweep(state: &AppState, kind: Kind) -> Result<Swept, AppError> {
     let lifetime = crate::admin_actions::setting(state, crate::config_store::ACTION_LIFETIME)
         .await
         .unwrap_or(7 * 24 * 3600);
-    let now = Utc::now();
-    let deadline = now + Duration::seconds(lifetime.min(i64::MAX as u64) as i64);
+    let now = SystemTime::now();
+    let deadline = now + clock::seconds(lifetime.min(i64::MAX as u64) as i64);
     let mut raised: BTreeMap<String, Vec<Held>> = BTreeMap::new();
     let mut withdrawn = Vec::new();
     let _guard = crate::git_ns::store::write_lock().await;
@@ -467,7 +468,7 @@ pub async fn reaffirm(
             Ok(Some(match decider {
                 Some(d) => {
                     g.delegated_by = d.did.clone();
-                    g.granted_at = Utc::now();
+                    g.granted_at = SystemTime::now();
                     g.review = None;
                     true
                 }

@@ -25,9 +25,9 @@
 //! handlers, M0.8) calls this **before** persisting the event so
 //! sensitive values never reach the audit keyspace in cleartext.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::SystemTime;
 
 use vti_common::audit::key_store::RotationReason;
 
@@ -1074,7 +1074,8 @@ pub struct CommunityRoomChangedData {
     /// `memberRemoved`, `offerWithdrawn`, `authorityRenewed`,
     /// `authorityRenewalFailed`, or — a room's owner lifecycle — `archived`,
     /// `unarchived`, `removalScheduled`, `removedNow`, `removalCancelled`,
-    /// `purgeStarted`, `removed` or `memberRestored`.
+    /// `purgeStarted`, `removed`, `memberRestored` or `didRetired` (the room's DID
+    /// deleted at the VTA by a retry after the purge).
     pub event: String,
     /// The room: its DID.
     pub room_id: String,
@@ -1694,7 +1695,8 @@ pub struct GitNsBreakGlassData {
     /// The elevated right (`git.repo.own`).
     pub right: String,
     /// The record's `breakGlass.at` — which break-glass this row is about.
-    pub break_glass_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub break_glass_at: SystemTime,
     /// The subject's justification, verbatim. Required by
     /// `git-ns/right/break-glass/0.3` step 9 to be in the audit record.
     pub justification: String,
@@ -1702,8 +1704,12 @@ pub struct GitNsBreakGlassData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement: Option<String>,
     /// When the right takes effect, where policy deferred it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effective_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub effective_at: Option<SystemTime>,
     /// Which entitlement the break-glass relied on: `grantAuthority` or
     /// `communityAdministratorHeadless`. Absent on ratify and revoke.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1774,7 +1780,8 @@ pub struct EmergencyBootstrapData {
     /// envelope timestamp, which is when the daemon next started
     /// and emitted the event — the gap between the two is itself
     /// audit-worthy.
-    pub invoked_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub invoked_at: SystemTime,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2009,7 +2016,8 @@ pub struct AuthSteppedUpData {
     pub acr: String,
     /// When the elevation lapses. After this, the same session must re-run the
     /// ceremony before it can authorise anything else.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
 }
 
 /// Payload for [`AuditEvent::OperationStepUpRecorded`].
@@ -2025,7 +2033,8 @@ pub struct OperationStepUpData {
     /// Credential id (hex) of the passkey that asserted user verification.
     pub credential_id: String,
     /// When the unspent authorization lapses.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
 }
 
 /// Payload for [`AuditEvent::AclBreakGlassWritten`].
@@ -2044,7 +2053,8 @@ pub struct BreakGlassAclData {
     pub contexts: Vec<String>,
     /// The host the command ran on, and when.
     pub operator_hostname: String,
-    pub invoked_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub invoked_at: SystemTime,
 }
 
 /// Payload for [`AuditEvent::StepUpApproverChanged`].
@@ -2076,8 +2086,12 @@ pub struct StepUpApproverData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// When an issued invite lapses unredeemed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub expires_at: Option<SystemTime>,
 }
 
 /// Payload for [`AuditEvent::OperationStepUpApproved`].
@@ -2093,7 +2107,8 @@ pub struct OperationStepUpApprovedData {
     /// The step-up approver `did:key` whose statement answered.
     pub approver_did: String,
     /// When the unspent authorization lapses.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
 }
 
 /// Payload for [`AuditEvent::StepUpPasskeyChanged`].
@@ -2111,8 +2126,12 @@ pub struct StepUpPasskeyData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
     /// When an issued invite lapses unredeemed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "affinidi_time::serde_rfc3339_option"
+    )]
+    pub expires_at: Option<SystemTime>,
 }
 
 /// Payload for [`AuditEvent::MemberWalletSignIn`] and
@@ -3479,11 +3498,49 @@ mod tests {
         round_trip(&e);
     }
 
+    /// Every event that carries an instant, as chrono's serde wrote it (`Z`,
+    /// with none, 3, 6 or 9 fractional digits): it reads back as the instant
+    /// it names and re-serializes byte for byte, so a hash-chained row stored
+    /// before the move off chrono still verifies.
+    #[test]
+    fn instants_keep_the_form_chrono_stored() {
+        let rows = [
+            r#"{"type":"GitNsBreakGlass","data":{"event":"breakGlass","namespace":"ns_1","resource":"github.com/acme/widgets","right":"git.repo.own","breakGlassAt":"2026-05-12T00:00:00.123456Z","justification":"owners unreachable","effectiveAt":"2026-05-13T00:00:00Z","notified":2}}"#,
+            r#"{"type":"EmergencyBootstrapInvoked","data":{"operatorHostname":"ops-01","invokedAt":"2026-05-12T00:00:00Z"}}"#,
+            r#"{"type":"AuthSteppedUp","data":{"sessionId":"s","credentialId":"c","acr":"phr","expiresAt":"2026-05-12T00:05:00.250Z"}}"#,
+            r#"{"type":"OperationStepUpRecorded","data":{"task":"t","boundTo":"b","credentialId":"c","expiresAt":"2026-05-12T00:05:00.123456789Z"}}"#,
+            r#"{"type":"AclBreakGlassWritten","data":{"command":"acl","action":"grant","did":"did:key:z","operatorHostname":"ops-01","invokedAt":"2026-05-12T00:00:00Z"}}"#,
+            r#"{"type":"StepUpApproverChanged","data":{"stage":"invited","subject":"did:key:z","expiresAt":"2026-05-19T00:00:00Z"}}"#,
+            r#"{"type":"OperationStepUpApproved","data":{"task":"t","boundTo":"b","evidenceKind":"statement","approverDid":"did:key:z","expiresAt":"2026-05-12T00:05:00Z"}}"#,
+            r#"{"type":"StepUpPasskeyChanged","data":{"stage":"invited","subject":"did:key:z","expiresAt":"2026-05-19T00:00:00.500Z"}}"#,
+        ];
+        for row in rows {
+            let event: AuditEvent = serde_json::from_str(row).expect(row);
+            let again = serde_json::to_string(&event).unwrap();
+            assert_eq!(again, row, "{row}");
+        }
+
+        let AuditEvent::GitNsBreakGlass(d) = serde_json::from_str(rows[0]).unwrap() else {
+            panic!("row 0 is a break-glass");
+        };
+        assert_eq!(
+            d.break_glass_at,
+            std::time::UNIX_EPOCH + std::time::Duration::new(1_778_544_000, 123_456_000)
+        );
+        // A missing optional instant stays missing, never `null`.
+        let e = AuditEvent::StepUpPasskeyChanged(StepUpPasskeyData {
+            stage: "enrolled".into(),
+            subject: "did:key:z".into(),
+            invited_by: None,
+            credential_id: None,
+            expires_at: None,
+        });
+        assert!(!serde_json::to_string(&e).unwrap().contains("expiresAt"));
+    }
+
     #[test]
     fn emergency_bootstrap_tagged_wire_shape() {
-        let invoked_at = DateTime::parse_from_rfc3339("2026-05-12T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let invoked_at = affinidi_time::parse_rfc3339("2026-05-12T00:00:00Z").unwrap();
         let e = AuditEvent::EmergencyBootstrapInvoked(EmergencyBootstrapData {
             operator_hostname: "ops-01.example.com".into(),
             invoked_at,
@@ -3501,7 +3558,7 @@ mod tests {
             namespace: "ns_1".into(),
             resource: "github.com/acme/widgets".into(),
             right: "git.repo.own".into(),
-            break_glass_at: chrono::Utc::now(),
+            break_glass_at: affinidi_time::now(),
             justification: "owners unreachable".into(),
             statement: None,
             effective_at: None,
@@ -4400,7 +4457,7 @@ mod tests {
             (
                 AuditEvent::EmergencyBootstrapInvoked(EmergencyBootstrapData {
                     operator_hostname: "h".into(),
-                    invoked_at: Utc::now(),
+                    invoked_at: affinidi_time::now(),
                 }),
                 "EmergencyBootstrapInvoked",
             ),

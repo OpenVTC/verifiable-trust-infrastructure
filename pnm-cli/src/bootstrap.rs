@@ -290,6 +290,45 @@ pub async fn run_open(
             println!();
             println!("Install via the provision-integration flow on the integration host.");
         }
+        SealedPayloadV1::TemplateBootstrapKeyRoles(p) => {
+            // Checked before anything is listed: a bundle carrying an
+            // attestation or update key (VTI-VTA-033) is refused, never
+            // described as one that does not, and nothing of it is written.
+            p.integration
+                .check_deliverable()
+                .map_err(|refusal| format!("refusing this bundle: {refusal}"))?;
+            println!("Payload: TemplateBootstrapKeyRoles");
+            println!("  Template:     {}", p.config.template_name);
+            println!("  Kind:         {}", p.config.template_kind);
+            println!(
+                "  Integration:  {} (key assurance level {})",
+                p.integration.did, p.integration.assurance_level
+            );
+            println!("  Outputs:      {}", p.config.outputs.len());
+            // Name every key by role: the bundle carries only operational and
+            // messaging keys; the attestation and update keys stay in the VTA
+            // (VTI-VTA-033), and an operator should see that before installing.
+            for key in &p.integration.keys {
+                println!("    {} ({:?}) {}", key.role, key.key_type, key.key_id);
+            }
+            println!("    attestation and update keys: held by the VTA, not in this bundle");
+            for (did, material) in &p.secrets {
+                println!("  {did}");
+                println!(
+                    "    {} (signing, {:?})",
+                    material.signing_key.slot, material.signing_key.key_type
+                );
+                println!(
+                    "    {} (key agreement, {:?})",
+                    material.ka_key.slot, material.ka_key.key_type
+                );
+            }
+            if let Some(ref u) = p.config.vta_url {
+                println!("  VTA URL:      {u}");
+            }
+            println!();
+            println!("Install via the provision-integration flow on the integration host.");
+        }
         SealedPayloadV1::TemplateBootstrapV2(p) => {
             println!("Payload: TemplateBootstrapV2");
             println!("  Template:     {}", p.config.template_name);
@@ -686,19 +725,44 @@ fn config_report_request(
     Ok(serde_json::to_string(&doc)?)
 }
 
-/// The report from the VTA's `#response` document. The wire type denies
-/// unknown fields, so a refusal or any other shape fails here.
+/// The report from the VTA's `#response` document, read as the generated
+/// `vta/attestation/config-report/0.1` response (so a refusal or any other
+/// shape fails here) and handed to the SDK's verifier form. The task carries
+/// `generatedAt` as an RFC 3339 `date-time`, where the verifier form (the
+/// REST-era report) holds Unix seconds; both treat it as informational.
 fn parse_config_report(
     bytes: &[u8],
 ) -> Result<vta_sdk::attestation_report::ConfigAttestationReport, Box<dyn std::error::Error>> {
+    use vta_sdk::specs::vta::attestation::config_report::v0_1 as spec;
+
     let mut doc: serde_json::Value = serde_json::from_slice(bytes)
         .map_err(|e| format!("config attestation: not a Trust Task document: {e}"))?;
     let payload = doc
         .get_mut("payload")
         .map(serde_json::Value::take)
         .ok_or("config attestation: the response has no payload")?;
-    serde_json::from_value(payload)
-        .map_err(|e| format!("config attestation: the payload is not a config report: {e}").into())
+    let response: spec::Response = serde_json::from_value(payload)
+        .map_err(|e| format!("config attestation: the payload is not a config report: {e}"))?;
+    let wire = serde_json::to_value(&response)?;
+    let field = |name: &str| -> Result<String, Box<dyn std::error::Error>> {
+        wire.get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("config attestation: the report has no `{name}`").into())
+    };
+    let generated_at = affinidi_time::parse_rfc3339(&field("generatedAt")?)
+        .map(affinidi_time::unix_seconds)
+        .map_err(|e| format!("config attestation: `generatedAt` is not a date-time: {e}"))?;
+    Ok(vta_sdk::attestation_report::ConfigAttestationReport {
+        config_digest_sha384: field("configDigestSha384")?,
+        config_view: field("configView")?,
+        nonce: field("nonce")?,
+        tee_type: field("teeType")?,
+        evidence: field("evidence")?,
+        // Informational only (freshness is the signed nonce); a pre-1970
+        // stamp is no reason to refuse a report that verifies.
+        generated_at: u64::try_from(generated_at).unwrap_or(0),
+    })
 }
 
 /// VTI-B034: before anything is claimed, check that the enclave sealed its
@@ -1188,6 +1252,7 @@ async fn hand_over_claim(
                 private_key_multibase: claim.private_key_multibase.to_string(),
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             },
             token.access_token,
         )
@@ -1239,8 +1304,10 @@ async fn hand_over_claim(
 
 /// Epoch seconds as RFC 3339, for messages.
 fn format_epoch(epoch: u64) -> String {
-    chrono::DateTime::from_timestamp(epoch as i64, 0)
-        .map(|t| t.to_rfc3339())
+    i64::try_from(epoch)
+        .ok()
+        .and_then(affinidi_time::from_unix_seconds)
+        .and_then(|t| vta_sdk::tt_time::rfc3339_offset(t).ok())
         .unwrap_or_else(|| epoch.to_string())
 }
 
@@ -1455,8 +1522,17 @@ fn default_slug(vta_did: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_var;
+    use super::{format_epoch, parse_var};
     use serde_json::Value;
+
+    /// chrono's `DateTime::from_timestamp(..).to_rfc3339()`: `+00:00`; past
+    /// what it could write, the number.
+    #[test]
+    fn format_epoch_writes_chronos_form() {
+        assert_eq!(format_epoch(1_797_138_000), "2026-12-13T05:00:00+00:00");
+        assert_eq!(format_epoch(0), "1970-01-01T00:00:00+00:00");
+        assert_eq!(format_epoch(u64::MAX), u64::MAX.to_string());
+    }
 
     const CLAIM_DID: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
     const VTA_DID: &str =
@@ -1901,17 +1977,25 @@ mod tests {
 
     #[test]
     fn config_report_parsing_fails_closed() {
+        // What the VTA sends (vta-service `handle_config_report`): the
+        // schema's patterns, and `generatedAt` as an RFC 3339 date-time.
         let report = serde_json::json!({
-            "configDigestSha384": "AAAA",
+            "configDigestSha384": "A".repeat(64),
             "configView": "e30=",
-            "nonce": "00",
+            "nonce": "0".repeat(64),
             "teeType": "nitro",
             "evidence": "AAAA",
-            "generatedAt": 0
+            "generatedAt": "2026-12-16T17:01:52Z"
         });
         let ok = serde_json::json!({ "type": "x#response", "payload": report });
-        super::parse_config_report(ok.to_string().as_bytes()).unwrap();
+        let parsed = super::parse_config_report(ok.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.generated_at, 1_797_440_512);
+        assert_eq!(parsed.tee_type, "nitro");
+        assert_eq!(parsed.config_view, "e30=");
+        let mut unix_seconds = report.clone();
+        unix_seconds["generatedAt"] = serde_json::json!(0);
         for bad in [
+            serde_json::json!({ "type": "x#response", "payload": unix_seconds }),
             serde_json::json!({ "type": "x#error", "payload": { "code": "notAttested" } }),
             serde_json::json!({ "type": "x#response" }),
             serde_json::json!({ "type": "x#response", "payload": { "extra": 1 } }),
@@ -1947,12 +2031,12 @@ mod tests {
                 let body = serde_json::json!({
                     "type": "https://trusttasks.org/spec/vta/attestation/config-report/0.1#response",
                     "payload": {
-                        "configDigestSha384": "AAAA",
+                        "configDigestSha384": "A".repeat(64),
                         "configView": "e30=",
-                        "nonce": "00",
+                        "nonce": "0".repeat(64),
                         "teeType": "nitro",
                         "evidence": "AAAA",
-                        "generatedAt": 0
+                        "generatedAt": "2026-12-16T17:01:52Z"
                     }
                 })
                 .to_string();

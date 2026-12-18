@@ -27,13 +27,15 @@
 //! }
 //! ```
 
+use crate::clock;
 use affinidi_status_list::BitstringStatusList;
 use affinidi_vc::{CredentialBuilder, VerifiableCredential};
-use chrono::Utc;
 use serde_json::{Map, Value as JsonValue};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 
-use crate::credentials::LocalSigner;
+use crate::credentials::Issuer;
+use crate::credentials::issuer::ArtefactKind;
 
 use super::storage::StatusListState;
 
@@ -42,17 +44,22 @@ use super::storage::StatusListState;
 pub const BITSTRING_STATUS_LIST_VC_TYPE: &str = "BitstringStatusListCredential";
 
 /// Build + sign a `BitstringStatusListCredential` for the given
-/// state. `issuer = signer.issuer_did()`; the VC's `id` is the
+/// state. `issuer = issuer.issuer_did()`; the VC's `id` is the
 /// state's `list_credential_id` (the canonical public URL).
 ///
 /// The encoded bitstring uses the same GZIP+base64url format
 /// `affinidi-status-list::BitstringStatusList::encode` produces;
 /// we reuse that crate to avoid a second compressor in the
 /// workspace.
+///
+/// A status list is an attestation artefact (VTI-KEY-080 item 4): signed by
+/// the community's key at level 1, by its VTA through `vta/dids/attest` at
+/// level 2 or 3. Returns the signed credential as the JSON to publish — at
+/// level 2 exactly as the VTA returned it.
 pub async fn build_status_list_credential(
-    signer: &LocalSigner,
+    issuer: &Issuer,
     state: &StatusListState,
-) -> Result<VerifiableCredential, AppError> {
+) -> Result<JsonValue, AppError> {
     // Materialise into the upstream BitstringStatusList shape
     // long enough to call `encode`. The state we persist owns
     // the truth (`assigned` mask, etc.); the upstream type's
@@ -76,9 +83,9 @@ pub async fn build_status_list_credential(
     );
     subject.insert("encodedList".into(), JsonValue::String(encoded));
 
-    let now = Utc::now();
+    let now = SystemTime::now();
     let mut vc = CredentialBuilder::v2()
-        .issuer_uri(signer.issuer_did().to_string())
+        .issuer_uri(issuer.issuer_did().to_string())
         .add_type(BITSTRING_STATUS_LIST_VC_TYPE)
         .valid_from(rfc3339(now))
         .subject(subject)
@@ -89,8 +96,7 @@ pub async fn build_status_list_credential(
     // splice it via JSON like the VMC's credentialStatus.
     attach_top_level_id(&mut vc, &state.list_credential_id)?;
 
-    signer.sign(&mut vc).await?;
-    Ok(vc)
+    issuer.attest_typed(ArtefactKind::StatusList, vc).await
 }
 
 /// Encode the raw bits via `affinidi-status-list`'s GZIP+base64url
@@ -110,8 +116,8 @@ fn encode_bits(state: &StatusListState) -> Result<String, affinidi_status_list::
     bsl.encode()
 }
 
-fn rfc3339(t: chrono::DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    clock::secs(t)
 }
 
 fn attach_top_level_id(vc: &mut VerifiableCredential, id: &str) -> Result<(), AppError> {
@@ -162,9 +168,12 @@ mod tests {
         flip(&mut state, a, true).unwrap();
         flip(&mut state, b, true).unwrap();
 
-        let vc = build_status_list_credential(&signer, &state)
-            .await
-            .expect("build status-list VC");
+        let vc: VerifiableCredential = serde_json::from_value(
+            build_status_list_credential(&signer.issuer(), &state)
+                .await
+                .expect("build status-list VC"),
+        )
+        .expect("a credential");
 
         // Type array carries BitstringStatusListCredential.
         assert!(
@@ -211,7 +220,12 @@ mod tests {
         let b = allocate(&mut state).unwrap();
         flip(&mut state, b, true).unwrap();
 
-        let vc = build_status_list_credential(&signer, &state).await.unwrap();
+        let vc: VerifiableCredential = serde_json::from_value(
+            build_status_list_credential(&signer.issuer(), &state)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
         let subject = match &vc.credential_subject {
             SubjectValue::Single(m) => m.clone(),
             SubjectValue::Multiple(v) => v[0].clone(),

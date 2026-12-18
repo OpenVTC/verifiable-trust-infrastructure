@@ -108,6 +108,12 @@ async fn attest_deps<'a>(
     }
 }
 
+/// `vta_sdk::provision_client::grant::SUPER_ADMIN_GRANT_RISK`, which this
+/// crate's library cannot name (the SDK's `provision-client` feature is a
+/// dev-dependency here); the test below holds the two equal.
+const SUPER_ADMIN_GRANT_RISK: &str = "Until it hands off or expires, this setup key is a \
+    super-admin of the whole VTA: run the setup promptly, on a trusted host.";
+
 /// The operator's way past a level-2 provisioning refusal: provisioning
 /// signs the authorization credential as this VTA's own identity, which needs
 /// `sign-attestation` for it, so only a super-admin provisions.
@@ -124,10 +130,14 @@ fn provisioning_refusal(
                  identity ({vta_did}), which is at key assurance level 2 or 3, so the caller must \
                  hold sign-attestation for it (vta/dids/attest/0.1, VTI-VTA-009): an administrator \
                  with unrestricted act scope whose capabilities include sign-attestation. {} does \
-                 not. Run the provisioning from a super-admin's session, or have a super-admin \
-                 restore the capability to an entry it narrowed: `pnm acl update {} \
-                 --capabilities-all`",
-                auth.did, auth.did
+                 not. Run the provisioning from a super-admin's session; for a setup DID \
+                 scoped to one context, replace its grant with the super-admin form (no \
+                 --contexts): `pnm acl delete {did}` then `pnm acl create --did {did} --role \
+                 admin --expires 1h --handoff`; or have a super-admin restore the capability \
+                 to an entry it narrowed: `pnm acl update {did} --capabilities-all`. \
+                 {SUPER_ADMIN_GRANT_RISK}",
+                auth.did,
+                did = auth.did
             ))
         }
         other => other.into_app_error(),
@@ -417,6 +427,38 @@ pub(super) async fn build_did_signed_assertion(
 #[cfg(all(test, feature = "webs"))]
 mod tests {
     use super::*;
+
+    /// #3382 review, L2: the SDK's runners recognise this refusal by its
+    /// wording (`grant::is_attestation_refusal`) to print the super-admin
+    /// grant; a reworded refusal would silently turn that off. Both refusals
+    /// that reach the operator are pinned to the recogniser here.
+    #[test]
+    fn the_provisioning_refusal_is_recognised_by_the_sdk() {
+        use crate::operations::did_attest::AttestRefusal;
+        use vta_sdk::provision_client::grant;
+
+        assert_eq!(SUPER_ADMIN_GRANT_RISK, grant::SUPER_ADMIN_GRANT_RISK);
+        let auth = crate::test_support::super_admin_claims();
+        for refusal in [
+            AttestRefusal::NotFound,
+            AttestRefusal::PermissionDenied("narrowed".into()),
+        ] {
+            let AppError::Forbidden(detail) =
+                provisioning_refusal(refusal, &auth, "did:webvh:QmVta:vta.example")
+            else {
+                panic!("a provisioning refusal is Forbidden");
+            };
+            assert!(
+                grant::is_attestation_refusal(&vta_sdk::error::VtaError::Forbidden(detail.clone())),
+                "{detail}"
+            );
+            assert!(detail.contains(grant::SUPER_ADMIN_GRANT_RISK), "{detail}");
+            assert!(
+                detail.contains("for a setup DID scoped to one context"),
+                "{detail}"
+            );
+        }
+    }
 
     /// S6: a did:webs VTA provisions from its own key event log — its trust
     /// bundle is the document its log derives (offline, and before its

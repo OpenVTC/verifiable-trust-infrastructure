@@ -28,12 +28,13 @@
 //! Refuses to re-run on an already-set-up daemon (config or seed
 //! present).
 
+use crate::clock;
 use crate::store::keyspaces;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use chrono::{Duration as ChronoDuration, Utc};
 use dialoguer::{Confirm, Input};
 use serde_json::Value as JsonValue;
 use tokio::sync::mpsc;
@@ -43,6 +44,7 @@ use vta_sdk::did_templates::{
     DIDCOMM_SERVICE_VAR, TRUST_REGISTRY_SERVICE_VAR, TSP_SERVICE_VAR, didcomm_service,
     referral_service, tsp_service,
 };
+use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::provision_client::{
     EphemeralSetupKey, OperatorMessages, Protocol, ProvisionAsk, ProvisionResultV2, ResolvedVta,
     VtaEvent, VtaIntent, VtaReply, resolve_vta, run_connection_test, run_provision_flight,
@@ -150,7 +152,15 @@ async fn collect_interactive(
     //    before asking them anything else).
     let setup_key = EphemeralSetupKey::generate()
         .map_err(|e| AppError::Internal(format!("failed to generate ephemeral setup key: {e}")))?;
-    print_acl_step(&inputs, &setup_key);
+    // A VTA whose own identity is at key assurance level 2 provisions only
+    // for a super-admin (VTI-VTA-009): read it off its DID document so the
+    // grant printed is one that can pass. Unknown (the document did not
+    // resolve) prints the scoped form, and the VTA's refusal names the fix.
+    let needs_super_admin =
+        vta_sdk::provision_client::grant::vta_provisioning_needs_super_admin(&inputs.vta_did)
+            .await
+            .unwrap_or(false);
+    print_acl_step(&inputs, &setup_key, needs_super_admin);
     if !Confirm::new()
         .with_prompt("Has the ACL grant been created at the VTA?")
         .default(false)
@@ -340,6 +350,19 @@ pub(crate) async fn persist_provisioned(
     //    to pay the partition-create cost.
     open_keyspaces(&app_config)?;
 
+    // 8a. Seed the key assurance floor from what the bundle declares (L-D):
+    //     a community provisioned at level 2 is then never assumed to be at
+    //     level 1 when nothing can read its document — not even on its first
+    //     boot, before any document has been read.
+    let level = crate::credentials::issuer::provisioned_level(
+        provision.integration_role_keys().map(|k| k.assurance_level),
+        &provision.payload.config.did_document,
+        provision.webvh_log(),
+    );
+    if let Some(level) = level.filter(|l| *l >= KeyAssuranceLevel::RoleSeparated) {
+        seed_key_assurance_floor(&app_config, &integration_did, &bundle_bytes, level).await?;
+    }
+
     // 8b. Hand the long-term admin key over as an owner-only file in the data
     // directory — never on a terminal (#2703). The integration key doesn't
     // contain the admin private key; it comes from the provision result.
@@ -487,10 +510,7 @@ pub(crate) fn write_admin_key_file(
     match vti_common::secure_file::write_secret_file(&path, &json) {
         Ok(()) => Ok(path),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let path = dir.join(format!(
-                "admin-key.{}.json",
-                Utc::now().format("%Y%m%dT%H%M%SZ")
-            ));
+            let path = dir.join(format!("admin-key.{}.json", clock::ical(SystemTime::now())));
             vti_common::secure_file::write_secret_file(&path, &json)
                 .map_err(|e| io_err("write admin key", &path, e))?;
             Ok(path)
@@ -1370,6 +1390,7 @@ async fn connect_setup_client(
                 private_key_multibase: setup_key.private_key_multibase().to_string(),
                 vta_did: resolved.vta_did.clone(),
                 verification_method: None,
+                ml_dsa_65: None,
             },
             auth.access_token,
         )
@@ -2115,7 +2136,17 @@ fn provision_failed(msg: &str) -> AppError {
         "failed to send message",
     ];
     let lower = msg.to_ascii_lowercase();
-    let hint = if TRANSPORT_MARKERS.iter().any(|m| lower.contains(m)) {
+    let hint = if lower.contains("sign-attestation") {
+        // A level-2 VTA's refusal (VTI-VTA-009): the SDK's message already
+        // carries the corrected commands; the scoped hint below would
+        // contradict them.
+        "This VTA's own identity is at key assurance level 2, and the VTC does not support \
+         running against a level-2 VTA yet: set it up against a VTA at key assurance level 1 \
+         instead. To go on against this one anyway, the ephemeral DID needs the super-admin \
+         grant (`pnm acl create --did <did> --role admin --expires 1h --handoff`, no \
+         --contexts), not one scoped to the context; until it hands off or expires, that key \
+         is a super-admin of the whole VTA."
+    } else if TRANSPORT_MARKERS.iter().any(|m| lower.contains(m)) {
         "The VTA accepted the request but could not complete it — this is a transport failure \
          between the VTA and one of its peers (its DID-hosting server or mediator), not an \
          authorization problem. Check the VTA's own logs for the operation that stalled, and \
@@ -2161,6 +2192,28 @@ mod provision_failed_tests {
         assert!(
             rendered.contains("pnm contexts create"),
             "the default hint must survive: {rendered}"
+        );
+    }
+
+    /// A level-2 VTA's refusal names the super-admin grant, never the scoped
+    /// one it refused (VTI-VTA-009).
+    #[test]
+    fn a_level_two_refusal_names_the_super_admin_grant() {
+        let err = provision_failed(
+            "Provisioning failed after auth. (provision-integration call failed: forbidden: \
+             provisioning an integration issues its authorization credential as this VTA's own \
+             identity, which is at key assurance level 2 or 3, so the caller must hold \
+             sign-attestation for it)",
+        );
+        let rendered = format!("{err:?}");
+        assert!(
+            rendered.contains("pnm acl create --did <did> --role admin --expires 1h --handoff"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("pnm contexts create"), "{rendered}");
+        assert!(
+            rendered.contains("the VTC does not support running against a level-2 VTA yet"),
+            "{rendered}"
         );
     }
 
@@ -2323,6 +2376,40 @@ fn open_keyspaces(config: &AppConfig) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Record `level` as the community DID's key assurance floor (L-D), in the
+/// `community` keyspace opened under the storage key the daemon derives from
+/// the bundle just stored (SEC-4254), so what this writes the daemon reads.
+/// The key is derived from `bundle_bytes` in hand, not read back through the
+/// secret store: the inline `config` backend is read-only at runtime.
+async fn seed_key_assurance_floor(
+    config: &AppConfig,
+    did: &str,
+    bundle_bytes: &[u8],
+    level: KeyAssuranceLevel,
+) -> Result<(), AppError> {
+    let store = at_rest_store(config, did, bundle_bytes).await?;
+    let community = store.keyspace(keyspaces::COMMUNITY)?;
+    crate::credentials::issuer::seed_floor(&community, did, level)
+        .await
+        .map_err(AppError::Internal)?;
+    store.persist().await
+}
+
+/// The store under the storage key the daemon derives from `bundle_bytes`.
+async fn at_rest_store(
+    config: &AppConfig,
+    did: &str,
+    bundle_bytes: &[u8],
+) -> Result<crate::store::at_rest::AtRestStore, AppError> {
+    let key = crate::server::storage_key_for_bundle(did, bundle_bytes)?;
+    let store = Store::open(&StoreConfig {
+        data_dir: config.store.data_dir.clone(),
+    })?;
+    Ok(crate::store::at_rest::AtRestStore::open(store, Some(key))
+        .await?
+        .0)
+}
+
 /// Mint the first install token: a **passkey** invitation. Its token names no
 /// DID; the founder is the `did:key` of the passkey that claims it
 /// (`vtc/install/claim/passkey/finish/0.1` item 5), written by
@@ -2354,7 +2441,7 @@ async fn mint_initial_install_token(
     })?;
     let install_ks = store.keyspace(keyspaces::INSTALL)?;
     let install_store = InstallTokenStore::new(install_ks);
-    let exp = Utc::now() + ChronoDuration::seconds(INSTALL_TOKEN_DEFAULT_TTL_SECS as i64);
+    let exp = SystemTime::now() + clock::seconds(INSTALL_TOKEN_DEFAULT_TTL_SECS as i64);
     install_store
         .record_issued_passkey(
             &minted.jti,
@@ -2398,32 +2485,158 @@ fn intro_banner() {
     println!();
 }
 
-fn print_acl_step(inputs: &WizardInputs, setup_key: &EphemeralSetupKey) {
+fn print_acl_step(inputs: &WizardInputs, setup_key: &EphemeralSetupKey, needs_super_admin: bool) {
     println!();
     println!("\x1b[1;33m── Operator action required ──\x1b[0m");
-    println!();
-    println!("Authorize this ephemeral DID at the VTA before continuing:");
-    println!();
-    println!("  DID:      {}", setup_key.did);
-    println!("  Context:  {}", inputs.context);
-    println!();
-    println!(
-        "Run on a machine with PNM admin access to the VTA ({}):",
-        inputs.vta_did
+    print!(
+        "{}",
+        acl_step_text(
+            &inputs.context,
+            &inputs.vta_did,
+            &setup_key.did,
+            needs_super_admin
+        )
     );
-    println!();
-    println!(
-        "  {}",
-        VtcHostMessages.pnm_admin_command_hint(&inputs.context, &setup_key.did)
+}
+
+/// What the wizard says first about a level-2 VTA, before any grant: the VTC
+/// does not support running against one yet, as `vta setup` and the enclave
+/// warn of the same VTA (`LEVEL_TWO_PEER_WARNING`).
+const LEVEL_TWO_VTC_UNSUPPORTED: [&str; 3] = [
+    "This VTA's own identity is at key assurance level 2. The VTC does not support running",
+    "against a level-2 VTA yet: set it up against a VTA at key assurance level 1 (vta setup's",
+    "default) instead.",
+];
+
+/// What the operator runs at the VTA to authorize the ephemeral setup DID.
+///
+/// At level 1 that is the context-scoped grant. At level 2 the VTA signs the
+/// community's authorization credential as its own identity (VTI-VTA-009),
+/// which needs `sign-attestation` for it — a super-admin's — so a grant
+/// scoped to the context can never pass: print the super-admin form, no
+/// `--contexts`, with why and the level-1 alternative.
+fn acl_step_text(context: &str, vta_did: &str, setup_did: &str, needs_super_admin: bool) -> String {
+    use std::fmt::Write as _;
+    use vta_sdk::provision_client::grant;
+
+    let mut out = String::new();
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Authorize this ephemeral DID at the VTA before continuing:"
     );
-    println!();
-    println!("  If the context already exists, grant admin access to the ephemeral DID instead:");
-    println!();
-    println!(
-        "  pnm acl create --did {} \\\n    --role admin --contexts {} --expires 1h --handoff",
-        setup_key.did, inputs.context,
+    let _ = writeln!(out);
+    let _ = writeln!(out, "  DID:      {setup_did}");
+    let _ = writeln!(out, "  Context:  {context}");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Run on a machine with PNM admin access to the VTA ({vta_did}):"
     );
-    println!();
+    let _ = writeln!(out);
+    if needs_super_admin {
+        // Said first, before any command (#3382 review, L4): the same release
+        // calls a level-2 VTA unsupported for a VTC (`vta setup`'s and the
+        // enclave's level-2 warning), so the operator must not be walked into
+        // a super-admin grant without hearing that.
+        for line in LEVEL_TWO_VTC_UNSUPPORTED {
+            let _ = writeln!(out, "  {line}");
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "  To go on against this VTA anyway, the ephemeral DID needs a"
+        );
+        let _ = writeln!(
+            out,
+            "  super-admin grant (no --contexts). Create the context if it does not exist yet:"
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  pnm contexts create --id {context} --name \"VTC\"");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  then grant the ephemeral DID:");
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "  {}",
+            grant::super_admin_grant_command(setup_did, true, false)
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(out, "  Why: {}.", grant::SUPER_ADMIN_GRANT_WHY);
+        let _ = writeln!(out, "  {}", grant::SUPER_ADMIN_GRANT_RISK);
+    } else {
+        let _ = writeln!(
+            out,
+            "  {}",
+            VtcHostMessages.pnm_admin_command_hint(context, setup_did)
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "  If the context already exists, grant admin access to the ephemeral DID instead:"
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "  pnm acl create --did {setup_did} \\\n    --role admin --contexts {context} --expires 1h --handoff"
+        );
+    }
+    let _ = writeln!(out);
+    out
+}
+
+#[cfg(test)]
+mod acl_step_tests {
+    use super::acl_step_text;
+
+    const SETUP: &str = "did:key:z6MkSetup";
+    const VTA: &str = "did:webvh:QmVta:vta.example";
+
+    /// A level-1 VTA: the context-scoped grant, as before.
+    #[test]
+    fn a_level_one_vta_gets_the_context_scoped_grant() {
+        let text = acl_step_text("vtc", VTA, SETUP, false);
+        assert!(text.contains("--admin-did did:key:z6MkSetup"), "{text}");
+        assert!(text.contains("--role admin --contexts vtc"), "{text}");
+    }
+
+    /// VTI-VTA-009: against a level-2 VTA the hint prints the super-admin
+    /// form — no `--contexts` anywhere — with why and the level-1
+    /// alternative.
+    #[test]
+    fn a_level_two_vta_gets_the_super_admin_grant() {
+        let text = acl_step_text("vtc", VTA, SETUP, true);
+        assert!(
+            text.contains(
+                "  pnm acl create --did did:key:z6MkSetup --role admin --expires 1h --handoff\n"
+            ),
+            "{text}"
+        );
+        // No command carries `--contexts` (the why names the flag).
+        assert!(
+            text.lines()
+                .filter(|l| l.trim_start().starts_with("pnm "))
+                .all(|l| !l.contains("--contexts")),
+            "{text}"
+        );
+        assert!(!text.contains("--admin-did"), "{text}");
+        assert!(
+            text.contains("pnm contexts create --id vtc --name \"VTC\"\n"),
+            "{text}"
+        );
+        assert!(text.contains("VTI-VTA-009"), "{text}");
+        assert!(text.contains("key assurance level 1"), "{text}");
+        assert!(
+            text.contains(vta_sdk::provision_client::grant::SUPER_ADMIN_GRANT_RISK),
+            "{text}"
+        );
+        // #3382 review, L4: unsupported is said before any command.
+        let unsupported = text
+            .find("The VTC does not support running")
+            .expect("says the VTC does not support a level-2 VTA");
+        let first_command = text.find("  pnm ").expect("a command");
+        assert!(unsupported < first_command, "{text}");
+    }
 }
 
 fn default_data_dir_for(config_path: &std::path::Path) -> PathBuf {
@@ -2637,6 +2850,7 @@ mod tests {
                     },
                 },
             },
+            role_keys: None,
         };
         (result, document)
     }
@@ -2682,6 +2896,157 @@ mod tests {
         assert_eq!(signer.assertion_method_id(), ids.signing);
         assert_eq!(signer.authentication_method_id(), ids.signing);
         assert_eq!(signer.key_count(), 1);
+    }
+
+    /// Services at level 2, slice 2: a VTC can consume a level-2
+    /// (`TemplateBootstrapKeyRoles`) provisioning. The opener lifts the role
+    /// keys to the pair this setup stores (operational → Ed25519, messaging →
+    /// X25519), the did.jsonl is written, and the stored bundle holds those
+    /// two keys under the document's ids and nothing else: no attestation or
+    /// update key ever reaches the VTC (VTI-VTA-033). The default template is
+    /// unchanged; what the VTC signs credentials with at level 2 is slice 3's.
+    #[tokio::test]
+    async fn a_vtc_consumes_a_level_2_key_role_bundle() {
+        use affinidi_secrets_resolver::secrets::Secret;
+        use vta_sdk::sealed_transfer::template_bootstrap::{
+            RoleKeyMaterial, RoleKeyPair, SealedPrivateKey, TemplateBootstrapConfig,
+            TemplateBootstrapPayloadV2, TemplateOutput, VtaTrustBundle,
+        };
+        let did = "did:webvh:QmScid:vtc.example".to_string();
+        let operational = Secret::generate_ed25519(None, Some(&[0x51; 32]));
+        let messaging = Secret::generate_x25519(None, Some(&[0x52; 32])).unwrap();
+        let key = |role: &str, key_type, fragment: &str, s: &Secret| RoleKeyPair {
+            role: role.into(),
+            key_type,
+            key_id: format!("{did}#{fragment}"),
+            public_key_multibase: s.get_public_keymultibase().unwrap(),
+            private_key_multibase: SealedPrivateKey::new(s.get_private_keymultibase().unwrap()),
+        };
+        let role_keys = RoleKeyMaterial {
+            did: did.clone(),
+            assurance_level: 2,
+            keys: vec![
+                key(
+                    "operational",
+                    vta_sdk::keys::KeyType::Ed25519,
+                    "z6MkOp",
+                    &operational,
+                ),
+                key(
+                    "messaging",
+                    vta_sdk::keys::KeyType::X25519,
+                    "z6LSMsg",
+                    &messaging,
+                ),
+            ],
+        };
+        role_keys.check_deliverable().unwrap();
+        let pair = role_keys.as_pair().unwrap();
+        let summary = serde_json::from_value(serde_json::json!({
+            "clientDid": "did:key:z6MkSetup",
+            "adminDid": "did:key:z6MkAdmin",
+            "adminRolledOver": true,
+            "integrationDid": did,
+            "templateName": "vtc-key-roles",
+            "templateKind": "vtc-host",
+            "bundleIdHex": "00".repeat(16),
+            "secretCount": 1,
+            "outputCount": 1,
+        }))
+        .unwrap();
+        let provision = ProvisionResultV2 {
+            bundle_id_hex: "00".repeat(16),
+            digest: "sha256:test".into(),
+            summary,
+            payload: TemplateBootstrapPayloadV2 {
+                authorization: serde_json::json!({}),
+                secrets: [(did.clone(), pair)].into_iter().collect(),
+                config: TemplateBootstrapConfig {
+                    template_name: "vtc-key-roles".into(),
+                    template_kind: "vtc-host".into(),
+                    did_document: serde_json::json!({ "id": did }),
+                    outputs: vec![TemplateOutput::WebvhLog {
+                        did: did.clone(),
+                        log: "{}\n".into(),
+                    }],
+                    vta_url: None,
+                    vta_trust: VtaTrustBundle {
+                        vta_did: "did:webvh:QmVta:vta.example".into(),
+                        vta_did_document: serde_json::json!({}),
+                        vta_did_log: None,
+                    },
+                },
+            },
+            role_keys: Some(role_keys),
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let outcome = persist_provisioned(
+            config_path.clone(),
+            webs_inputs(IdentityMethod::Webvh),
+            inline_secrets(),
+            Some(mediator()),
+            provision,
+        )
+        .await
+        .expect("setup completes on a level-2 bundle");
+        assert_eq!(outcome.vtc_did, did);
+
+        let config = AppConfig::load(Some(config_path)).unwrap();
+        let stored = hex::decode(config.secrets.secret.as_deref().unwrap()).unwrap();
+        let bundle = crate::setup::bundle::VtcKeyBundle::from_secret_store_bytes(&stored).unwrap();
+        assert_eq!(bundle.ed25519_key_id, format!("{did}#z6MkOp"));
+        assert_eq!(
+            bundle.ed25519_public_multibase,
+            operational.get_public_keymultibase().unwrap()
+        );
+        assert_eq!(bundle.x25519_key_id, format!("{did}#z6LSMsg"));
+        assert!(bundle.additional_signing_keys.is_empty());
+        let own = crate::setup::bundle::own_key_material(&did, &stored).unwrap();
+        let ids = own.key_role_ids.expect("named by the document's ids");
+        assert_eq!(ids.authentication, format!("{did}#z6MkOp"));
+        assert_eq!(
+            ids.key_agreement.as_deref(),
+            Some(&*format!("{did}#z6LSMsg"))
+        );
+
+        // L-D: the floor is seeded from the bundle's declared level, under the
+        // storage key the daemon derives, so its first boot reads level 2 even
+        // with no readable document.
+        let store = at_rest_store(&config, &did, &stored).await.unwrap();
+        let floor = store
+            .keyspace(keyspaces::COMMUNITY)
+            .unwrap()
+            .get_raw(format!("key_assurance_floor:{did}"))
+            .await
+            .unwrap()
+            .expect("the floor is seeded at setup");
+        assert_eq!(serde_json::from_slice::<u64>(&floor).unwrap(), 2);
+    }
+
+    /// L-D: a level-1 bundle seeds nothing; the level a bundle declares is the
+    /// highest of its role keys, its document and its log.
+    #[test]
+    fn the_provisioned_level_is_the_highest_the_bundle_declares() {
+        use crate::credentials::issuer::provisioned_level;
+        let doc = serde_json::json!({ "id": "did:webvh:Qm:x" });
+        assert_eq!(
+            provisioned_level(None, &doc, None),
+            Some(KeyAssuranceLevel::SingleKey)
+        );
+        assert_eq!(
+            provisioned_level(Some(2), &doc, None),
+            Some(KeyAssuranceLevel::RoleSeparated)
+        );
+        let log = format!(
+            "{}\n",
+            serde_json::json!({ "state": { "id": "did:webvh:Qm:x", "keyAssurance": { "level": 2 } } })
+        );
+        assert_eq!(
+            provisioned_level(None, &doc, Some(&log)),
+            Some(KeyAssuranceLevel::RoleSeparated)
+        );
     }
 
     /// End to end on the tester's host, a plain Linux VPS: take the secret

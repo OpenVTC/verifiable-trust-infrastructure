@@ -208,7 +208,7 @@ impl HostState {
     pub async fn sweep_accepted_ids(&self) -> Result<usize, AppError> {
         vti_trust_task_server::accepted_store::sweep_expired(
             &self.accepted_ids,
-            std::time::SystemTime::from(chrono::Utc::now()),
+            vti_rooms::clock::now(),
         )
         .await
     }
@@ -255,7 +255,7 @@ impl HostState {
     /// Forget the watches whose lease ran out, returning how many. Run on a timer beside
     /// [`Self::sweep_accepted_ids`]; a room's own watches are also swept when it moves.
     pub async fn sweep_watches(&self) -> Result<usize, AppError> {
-        self.watches.sweep(chrono::Utc::now()).await
+        self.watches.sweep(vti_rooms::clock::now()).await
     }
 
     /// A task may have moved `room_id`: fire the watches it put past their watermark.
@@ -670,7 +670,7 @@ impl vti_trust_task_server::SpineHooks for Hooks<'_> {
             return None;
         }
         let own = doc.recipient.clone().unwrap_or_default();
-        doc.validate_basic(std::time::SystemTime::from(chrono::Utc::now()), &own)
+        doc.validate_basic(vti_rooms::clock::now(), &own)
             .err()
             .map(|reason| vti_trust_task_server::reject::reject_with(doc, reason))
     }
@@ -1223,7 +1223,11 @@ mod tests {
         .expect("build a validly-signed document");
         let mut bad_sig_doc: TrustTask<Value> =
             serde_json::from_str(&signed).expect("signed doc parses");
-        let proof = bad_sig_doc.proof.as_mut().expect("document is signed");
+        let proof = bad_sig_doc
+            .proof
+            .as_mut()
+            .and_then(|p| p.iter_mut().next())
+            .expect("document is signed");
         let last = proof.proof_value.pop().expect("non-empty proofValue");
         proof.proof_value.push(if last == '1' { '2' } else { '1' });
 
@@ -2241,7 +2245,7 @@ mod tests {
         let app = router(st);
         let f = RoomFixture::new(Visibility::Open).await;
         register(&app, &f).await;
-        let now = chrono::Utc::now();
+        let now = vti_rooms::clock::now();
 
         // The control: in its window, addressed to this host.
         let ok = list_doc(&f, &f.owner, |_| {}).await;
@@ -2253,15 +2257,20 @@ mod tests {
             (
                 "stale: issued an hour ago",
                 Box::new(move |d| {
-                    d.issued_at = Some(vta_sdk::tt_time::stamp(now - chrono::Duration::hours(1)))
+                    d.issued_at = Some(vta_sdk::tt_time::stamp(
+                        now - std::time::Duration::from_secs(3600),
+                    ))
                 }),
             ),
             (
                 "expired",
                 Box::new(move |d| {
-                    d.issued_at = Some(vta_sdk::tt_time::stamp(now - chrono::Duration::minutes(1)));
-                    d.expires_at =
-                        Some(vta_sdk::tt_time::stamp(now - chrono::Duration::seconds(10)));
+                    d.issued_at = Some(vta_sdk::tt_time::stamp(
+                        now - std::time::Duration::from_secs(60),
+                    ));
+                    d.expires_at = Some(vta_sdk::tt_time::stamp(
+                        now - std::time::Duration::from_secs(10),
+                    ));
                 }),
             ),
             ("no issuedAt", Box::new(|d| d.issued_at = None)),

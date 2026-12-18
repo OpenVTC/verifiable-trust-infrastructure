@@ -75,6 +75,7 @@ use serde_json::Value;
 use trust_tasks_rs::TrustTask;
 
 use crate::auth::AuthClaims;
+use crate::clock;
 use crate::error::AppError;
 use crate::server::AppState;
 use vti_common::trust_task::envelope::EnvelopeRole;
@@ -125,6 +126,8 @@ mod dids_keys_retire;
 mod dids_keys_revoke;
 #[cfg(feature = "webvh")]
 mod dids_keys_rotate;
+#[cfg(feature = "webvh")]
+mod dids_posture;
 mod dids_step_up;
 #[cfg(feature = "webvh")]
 mod dids_update;
@@ -159,6 +162,10 @@ mod policy;
 mod policy_gate;
 #[cfg(test)]
 mod produced_census;
+// The VTA's own identity minted at level 2 at first-boot setup, booted
+// (PQC step 9, slice 6).
+#[cfg(all(test, feature = "setup"))]
+mod own_level2_tests;
 // Every Type URI this workspace serves, sends or names is a pinned version
 // (`vti-specs`), or the gates that read the index fail open for it.
 #[cfg(feature = "webvh")]
@@ -180,6 +187,11 @@ mod room_profile;
 mod room_read;
 mod room_read_marker;
 mod seeds;
+// The source censuses' lexer (production text = the file less its test
+// modules), one implementation shared by path with the `tests/it` censuses.
+#[cfg(test)]
+#[path = "../../tests/it/source_scan.rs"]
+mod source_scan;
 #[cfg(test)]
 mod spec_pin_census;
 mod strict_unspecced;
@@ -318,8 +330,7 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_DELETE_1_0,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_0,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
-    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2,
-    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3,
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
     // did:webs DIDs — requires `webs`.
     vta_sdk::trust_tasks::TASK_VTA_WEBS_DIDS_CREATE_0_1,
@@ -1029,7 +1040,7 @@ fn response_carries_token(type_uri: &str) -> bool {
 fn completion_on_replay(
     type_uri: &str,
     prior: &Value,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Option<Value> {
     #[cfg(feature = "hcp")]
     {
@@ -1822,9 +1833,8 @@ pub(crate) async fn over_budget(
             restart: false,
         };
     }
-    let retry_after = chrono::Duration::from_std(refused.retry_after)
-        .ok()
-        .and_then(|d| chrono::Utc::now().checked_add_signed(d))
+    let retry_after = clock::now()
+        .checked_add(refused.retry_after)
         .and_then(|t| vta_sdk::tt_time::to_timestamp(t).ok());
     sign_response(
         state,
@@ -2383,9 +2393,9 @@ pub(super) fn freshness_policy() -> trust_tasks_rs::FreshnessPolicy {
 /// how long this node must remember an `id`.
 fn retain_until(
     doc: &TrustTask<Value>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Option<std::time::SystemTime> {
-    vti_trust_task_server::retain_until(&freshness_policy(), doc, now.into())
+    vti_trust_task_server::retain_until(&freshness_policy(), doc, now)
 }
 
 /// Apply this node's own §7.2 receipt checks to a document **carried** to it rather than sent
@@ -2404,15 +2414,15 @@ fn retain_until(
 pub(crate) async fn admit_carried_document(
     state: &AppState,
     doc: &TrustTask<Value>,
-    now: chrono::DateTime<chrono::Utc>,
+    now: std::time::SystemTime,
 ) -> Result<Option<vti_trust_task_server::Claim>, RejectReason> {
-    doc.validate_freshness(std::time::SystemTime::from(now), &freshness_policy())?;
+    doc.validate_freshness(now, &freshness_policy())?;
     if let Some(recipient) = doc.recipient.as_deref() {
-        doc.validate_basic(std::time::SystemTime::from(now), recipient)?;
+        doc.validate_basic(now, recipient)?;
     }
     match state
         .accepted_ids()
-        .claim(doc, retain_until(doc, now), now.into())
+        .claim(doc, retain_until(doc, now), now)
         .await
     {
         Ok(Acceptance::Fresh(claim)) => Ok(Some(claim)),
@@ -2446,7 +2456,7 @@ async fn dispatch_trust_task_validated(
     // One instant for every temporal decision in this dispatch: the freshness
     // bound and the replay record's retention are the same bound (SPEC §7.2),
     // so reading the clock twice could place them on opposite sides of it.
-    let now = chrono::Utc::now();
+    let now = clock::now();
     {
         // SPEC §4.2 / §7.2 item 4 + Framework 0.5.0 Consumer Requirements item
         // 13. Checked before `validate_basic` because it is decided from the
@@ -2457,14 +2467,12 @@ async fn dispatch_trust_task_validated(
         // This was a hand-rolled `check_freshness_bounds` between #1117 and
         // this change, because `trust-tasks-rs` 0.12 — which ships the real
         // thing — was blocked on an external crate. It is the library's now.
-        if let Err(reason) =
-            doc.validate_freshness(std::time::SystemTime::from(now), &freshness_policy())
-        {
+        if let Err(reason) = doc.validate_freshness(now, &freshness_policy()) {
             return reject_with(&doc, reason);
         }
         let vta_did = state.config.read().await.vta_did.clone();
         if let Some(my_vid) = vta_did.as_deref()
-            && let Err(reason) = doc.validate_basic(std::time::SystemTime::from(now), my_vid)
+            && let Err(reason) = doc.validate_basic(now, my_vid)
         {
             return reject_with(&doc, reason);
         }
@@ -2508,7 +2516,7 @@ async fn dispatch_trust_task_validated(
     // every binding; all three transports reach it through here.
     let claim = match state
         .accepted_ids()
-        .claim(&doc, retain_until(&doc, now), now.into())
+        .claim(&doc, retain_until(&doc, now), now)
         .await
     {
         Ok(Acceptance::Fresh(claim)) => claim,
@@ -3568,6 +3576,8 @@ dispatch_table! {
         [ Mutating Secret true ],
     vta_sdk::trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4 => external::handle_issue
         [ Mutating Secret true ],
+    vta_sdk::trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_5 => external::handle_issue
+        [ Mutating Secret true ],
     // ─── Hidden-vetting PCS engine (`vta/pcs/*`) ───────────────────
     // Classes match each specification's own declarations. `actsAsSubject` is
     // true wherever the engine exercises the member's PCS key.
@@ -4479,6 +4489,10 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_4 => dids_create::handle_create
         [ Mutating None false ],
+    // 1.5 over `vta/dids/_shared/0.5`: `posture` (CONVENTIONS §21).
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_5 => dids_create::handle_create
+        [ Mutating None false ],
     // A key-role identity's keys, role by role (key-roles plan, step 8): a
     // read of its log and custodian records. The custody projection discloses
     // the custody layout to the identity's administrators only (CONVENTIONS
@@ -4533,6 +4547,12 @@ dispatch_table! {
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_ADD_1_4 => dids_keys_add::handle_keys_add
+        [ Destructive None false ],
+    // An identity moved to a cryptographic posture (CONVENTIONS §21.7): one
+    // did:webvh log entry minting or retiring role keys and rewriting the
+    // DIDComm `accept` lists, held for a step-up bound to its preview.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0 => dids_posture::handle_posture_set
         [ Destructive None false ],
     // A role of a key-role identity rotated (key-roles plan, step 9): one
     // did:webvh log entry that moves the update key, and for every role but
@@ -4604,17 +4624,15 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1 => webvh::handle_dids_update
         [ Destructive None false ],
-    // 1.2 extends 1.1 (`xwingKeyAgreement`), the same handler, class and —
-    // down the `gated_as` chain — approval rules. Listing or removing the
-    // X-Wing key is a document change and rotates the update key.
+    // 1.4 (`mlKem1024KeyAgreement`, `pqHybridDidcomm`, and
+    // `xwingKeyAgreement`, whose `true` this VTA refuses): the same
+    // handler, class and — down the `gated_as` chain, through the 1.2 and 1.3
+    // it replaces — approval rules. Each member is a document change and
+    // rotates the update key. 1.2 and 1.3 are not served: their X-Wing key is
+    // derived from the DID's X25519 secret, which protects nothing against a
+    // quantum adversary.
     #[cfg(feature = "webvh")]
-    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_2 => webvh::handle_dids_update
-        [ Destructive None false ],
-    // 1.3 extends 1.2 (`mlKem1024KeyAgreement`, `pqHybridDidcomm`), the same
-    // handler, class and — down the `gated_as` chain — approval rules. Each is
-    // a document change and rotates the update key.
-    #[cfg(feature = "webvh")]
-    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_3 => webvh::handle_dids_update
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4 => webvh::handle_dids_update
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0 => webvh::handle_dids_rotate_keys
@@ -5212,9 +5230,11 @@ mod tests {
                 .replace('\\', "/");
             let src = std::fs::read_to_string(file).expect("read a transport source");
             // Test code is exempt: a test constructing a document to feed the
-            // spine is the spine being tested, not a second one.
-            let production = src.split("#[cfg(test)]").next().unwrap_or(&src);
-            for (n, line) in production.lines().enumerate() {
+            // spine is the spine being tested, not a second one. Only test
+            // modules are exempt — not everything below the first
+            // `#[cfg(test)]`, which may sit on a function (#3344 review).
+            for (n, line) in super::source_scan::production_lines(&src) {
+                let line = line.trim_end_matches('\n');
                 let parses = line.contains("TrustTask<")
                     && (line.contains("from_slice")
                         || line.contains("from_str")
@@ -5228,7 +5248,7 @@ mod tests {
                     }
                     continue;
                 }
-                offenders.push(format!("{rel}:{}  {}", n + 1, line.trim()));
+                offenders.push(format!("{rel}:{n}  {}", line.trim()));
             }
         }
 
@@ -5451,7 +5471,7 @@ mod tests {
             "type": "https://trusttasks.org/spec/auth/revoke-session/0.1",
             "issuer": "did:example:alice",
             "recipient": "did:example:vta",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": { "session_id": "sess-1" }
         });
         let bytes = serde_json::to_vec(&canonical).unwrap();
@@ -5468,7 +5488,7 @@ mod tests {
             "type": "https://trusttasks.org/vta/auth/revoke-session/1.0",
             "issuer": "did:example:alice",
             "recipient": "did:example:vta",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": { "session_id": "sess-1" }
         });
         let bytes = serde_json::to_vec(&flat).unwrap();
@@ -5797,7 +5817,7 @@ mod payload_validation_tests {
             "type": WEBVH_UPDATE,
             "issuer": crate::test_support::test_admin_did().0,
             "recipient": "did:example:vta",
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         }))
         .expect("valid trust task")
@@ -6051,7 +6071,7 @@ mod superseded_task_dispatch_tests {
             "type": type_uri,
             "issuer": crate::test_support::test_admin_did().0,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         }))
         .unwrap();
@@ -6149,8 +6169,9 @@ mod superseded_task_dispatch_tests {
 #[cfg(test)]
 mod freshness_bounds {
     use super::*;
-    use chrono::{TimeDelta, Utc};
+    use crate::clock;
     use serde_json::json;
+    use std::time::Duration;
 
     fn doc(issued_at: Option<&str>, expires_at: Option<&str>) -> TrustTask<Value> {
         let mut v = json!({
@@ -6174,11 +6195,11 @@ mod freshness_bounds {
 
     #[test]
     fn a_document_inside_the_skew_window_is_accepted() {
-        let now = Utc::now();
-        let soon = (now + TimeDelta::seconds(30)).to_rfc3339();
+        let now = clock::now();
+        let soon = clock::rfc3339_offset(now + Duration::from_secs(30));
         assert!(
             doc(Some(&soon), None)
-                .validate_freshness(std::time::SystemTime::from(now), &freshness_policy())
+                .validate_freshness(now, &freshness_policy())
                 .is_ok(),
             "a modestly fast producer clock is the ordinary case, not a defect"
         );
@@ -6186,10 +6207,10 @@ mod freshness_bounds {
 
     #[test]
     fn a_future_dated_document_is_malformed_not_expired() {
-        let now = Utc::now();
-        let far = (now + TimeDelta::seconds(600)).to_rfc3339();
+        let now = clock::now();
+        let far = clock::rfc3339_offset(now + Duration::from_secs(600));
         let err = doc(Some(&far), None)
-            .validate_freshness(std::time::SystemTime::from(now), &freshness_policy())
+            .validate_freshness(now, &freshness_policy())
             .expect_err("beyond the skew tolerance must be refused");
         assert!(
             matches!(err, RejectReason::MalformedRequest { .. }),
@@ -6201,11 +6222,11 @@ mod freshness_bounds {
 
     #[test]
     fn an_expiry_at_or_before_issuance_is_malformed() {
-        let now = Utc::now();
-        let issued = now.to_rfc3339();
-        for expiry in [now, now - TimeDelta::seconds(1)] {
-            let err = doc(Some(&issued), Some(&expiry.to_rfc3339()))
-                .validate_freshness(std::time::SystemTime::from(now), &freshness_policy())
+        let now = clock::now();
+        let issued = clock::rfc3339_offset(now);
+        for expiry in [now, now - Duration::from_secs(1)] {
+            let err = doc(Some(&issued), Some(&clock::rfc3339_offset(expiry)))
+                .validate_freshness(now, &freshness_policy())
                 .expect_err("a validity interval containing no instant is malformed");
             assert!(
                 matches!(err, RejectReason::MalformedRequest { .. }),
@@ -6231,7 +6252,7 @@ mod freshness_bounds {
     #[test]
     fn a_document_with_no_timestamps_is_malformed_not_expired() {
         let err = doc(None, None)
-            .validate_freshness(std::time::SystemTime::from(Utc::now()), &freshness_policy())
+            .validate_freshness(affinidi_time::now(), &freshness_policy())
             .expect_err("an unbounded document cannot sit in a bounded window");
         assert!(
             matches!(
@@ -6253,13 +6274,12 @@ mod freshness_bounds {
     /// The difference between the two policies is the whole point of the test.
     #[test]
     fn an_expiry_alone_bounds_the_record_but_not_this_consumers_window() {
-        let expires =
-            (Utc::now() + TimeDelta::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let expires = clock::rfc3339_secs(clock::now() + Duration::from_mins(5));
 
         assert!(
             doc(None, Some(&expires))
                 .validate_freshness(
-                    std::time::SystemTime::from(Utc::now()),
+                    affinidi_time::now(),
                     &trust_tasks_rs::FreshnessPolicy::default()
                 )
                 .is_ok(),
@@ -6268,7 +6288,7 @@ mod freshness_bounds {
         );
 
         let err = doc(None, Some(&expires))
-            .validate_freshness(std::time::SystemTime::from(Utc::now()), &freshness_policy())
+            .validate_freshness(affinidi_time::now(), &freshness_policy())
             .expect_err("this service runs a replay guard, so it needs the window too");
         assert!(
             matches!(err, RejectReason::MalformedRequest { .. }),
@@ -6285,7 +6305,7 @@ mod freshness_bounds {
         let policy = freshness_policy();
         assert_eq!(
             policy.max_age,
-            (Some(TimeDelta::minutes(10))).map(|d| d.to_std().unwrap()),
+            Some(Duration::from_mins(10)),
             "the acceptance window is also the replay record's retention \
              (SPEC §7.2); dropping it makes the guard's horizon load-dependent"
         );
@@ -6301,21 +6321,22 @@ mod freshness_bounds {
 #[cfg(test)]
 mod record_retention {
     use super::*;
-    use chrono::{SubsecRound, TimeDelta, Utc};
+    use crate::clock;
     use serde_json::json;
+    use std::time::{Duration, SystemTime};
 
     /// The document's timestamps round-trip at second precision, so the
     /// instant compared against them has to sit on a second boundary too —
     /// otherwise every assertion here fails by a few hundred microseconds.
-    fn now() -> chrono::DateTime<Utc> {
-        Utc::now().trunc_subsecs(0)
+    fn now() -> SystemTime {
+        vta_sdk::tt_time::truncate_to_seconds(clock::now())
     }
 
-    fn doc(issued_at: chrono::DateTime<Utc>, expires_at: Option<&str>) -> TrustTask<Value> {
+    fn doc(issued_at: SystemTime, expires_at: Option<&str>) -> TrustTask<Value> {
         let mut v = json!({
             "id": "urn:uuid:22222222-2222-2222-2222-222222222222",
             "type": vta_sdk::trust_tasks::TASK_AUTH_WHOAMI_0_1,
-            "issuedAt": issued_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": clock::rfc3339_secs(issued_at),
             "issuer": crate::test_support::test_admin_did().0,
             "payload": {},
         });
@@ -6346,12 +6367,10 @@ mod record_retention {
     #[test]
     fn vti_ops_029_a_far_future_expiry_is_retained_to_the_horizon() {
         let now = now();
-        let far = (now + TimeDelta::days(3650)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let far = clock::rfc3339_secs(now + clock::days(3650));
         let d = doc(now, Some(&far));
         assert_eq!(
-            retain_until(&d, now)
-                .map(chrono::DateTime::<chrono::Utc>::from)
-                .expect("a bounded policy always yields one"),
+            retain_until(&d, now).expect("a bounded policy always yields one"),
             now + vti_common::trust_task::acceptance::EXPIRY_HORIZON + trust_tasks_rs::DEFAULT_SKEW,
         );
     }
@@ -6363,23 +6382,15 @@ mod record_retention {
     #[test]
     fn vti_ops_029_a_stated_expiry_is_retained_past_the_maximum_age() {
         let now = now();
-        let day = now + TimeDelta::days(1);
-        let d = doc(
-            now,
-            Some(&day.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        );
+        let day = now + clock::days(1);
+        let d = doc(now, Some(&clock::rfc3339_secs(day)));
         assert!(
-            d.validate_freshness(
-                std::time::SystemTime::from(now + TimeDelta::hours(1)),
-                &freshness_policy()
-            )
-            .is_ok(),
+            d.validate_freshness(now + Duration::from_hours(1), &freshness_policy())
+                .is_ok(),
             "precondition: an hour on, the document is still acceptable"
         );
         assert_eq!(
-            retain_until(&d, now)
-                .map(chrono::DateTime::<chrono::Utc>::from)
-                .expect("a bounded policy always yields one"),
+            retain_until(&d, now).expect("a bounded policy always yields one"),
             day + trust_tasks_rs::DEFAULT_SKEW,
         );
     }
@@ -6390,15 +6401,10 @@ mod record_retention {
     #[test]
     fn a_near_expiry_ends_the_record() {
         let now = now();
-        let soon = now + TimeDelta::minutes(2);
-        let d = doc(
-            now,
-            Some(&soon.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-        );
+        let soon = now + Duration::from_mins(2);
+        let d = doc(now, Some(&clock::rfc3339_secs(soon)));
         assert_eq!(
-            retain_until(&d, now)
-                .map(chrono::DateTime::<chrono::Utc>::from)
-                .expect("a bounded policy always yields one"),
+            retain_until(&d, now).expect("a bounded policy always yields one"),
             soon + trust_tasks_rs::DEFAULT_SKEW,
         );
     }
@@ -6410,10 +6416,8 @@ mod record_retention {
     fn without_an_expiry_the_window_is_the_retention() {
         let now = now();
         assert_eq!(
-            retain_until(&doc(now, None), now)
-                .map(chrono::DateTime::<chrono::Utc>::from)
-                .expect("a bounded policy always yields one"),
-            now + TimeDelta::minutes(10) + trust_tasks_rs::DEFAULT_SKEW,
+            retain_until(&doc(now, None), now).expect("a bounded policy always yields one"),
+            now + Duration::from_mins(10) + trust_tasks_rs::DEFAULT_SKEW,
             "`issuedAt + max_age + skew`, the bound acceptance runs to"
         );
     }
@@ -6435,7 +6439,7 @@ mod replay_guard {
             "type": type_uri,
             "issuer": crate::test_support::test_admin_did().0,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         }))
         .expect("envelope");
@@ -6543,7 +6547,7 @@ mod replay_guard {
             serde_json::to_vec(&json!({
                 "id": "urn:uuid:5eaf00d0-0000-4000-8000-0000000c0nf1",
                 "type": vta_sdk::trust_tasks::TASK_CONTEXTS_LIST_1_0,
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                 "issuer": crate::test_support::test_admin_did().0,
                 "recipient": vta_did,
                 // Differing only here is deliberate and is exactly §8.4's
@@ -6560,7 +6564,7 @@ mod replay_guard {
         let first = super::dispatch_trust_task_core(
             &state,
             &claims,
-            &envelope(&chrono::Utc::now().to_rfc3339()),
+            &envelope(&vta_sdk::tt_time::now_rfc3339_offset()),
             transport::TransportConfidentiality::HopByHop,
         )
         .await;
@@ -6569,7 +6573,9 @@ mod replay_guard {
         let second = super::dispatch_trust_task_core(
             &state,
             &claims,
-            &envelope(&(chrono::Utc::now() - chrono::TimeDelta::seconds(5)).to_rfc3339()),
+            &envelope(&clock::rfc3339_offset(
+                clock::now() - std::time::Duration::from_secs(5),
+            )),
             transport::TransportConfidentiality::HopByHop,
         )
         .await;
@@ -6618,7 +6624,7 @@ mod response_coverage {
             "type": uri,
             "issuer": crate::test_support::test_admin_did().0,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": payload,
         }))
         .expect("envelope deserialises");
@@ -7138,7 +7144,7 @@ mod response_coverage {
             "type": t::TASK_AUTH_WHOAMI_0_1,
             "issuer": crate::test_support::test_admin_did().0,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         }))
         .expect("envelope");
@@ -7216,8 +7222,7 @@ mod response_coverage {
 
         // Tampered after signing: still refused at the proof.
         let mut tampered = vti_45_javascript_ping(&vta_did);
-        tampered["issuedAt"] =
-            json!(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        tampered["issuedAt"] = json!(vta_sdk::tt_time::now_rfc3339_secs());
         let outcome = super::dispatch_trust_task_core(
             &state,
             &crate::test_support::super_admin_claims(),
@@ -7818,7 +7823,7 @@ mod response_coverage {
                 &state.drains_ks,
                 mediator_did,
                 "wss://drained.example".into(),
-                chrono::Utc::now() + chrono::Duration::minutes(30),
+                clock::now() + std::time::Duration::from_mins(30),
             )
             .await
             .expect("seed an active drain");
@@ -7955,8 +7960,8 @@ mod response_coverage {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 1,
-            created_at: std::time::SystemTime::from(chrono::Utc::now()),
-            updated_at: std::time::SystemTime::from(chrono::Utc::now()),
+            created_at: affinidi_time::now(),
+            updated_at: affinidi_time::now(),
         };
         crate::webvh_store::store_did(&state.webvh_ks, &record)
             .await
@@ -8239,7 +8244,7 @@ mod response_coverage {
             "did:webvh:QmGone:host.example:{}",
             context.replace('/', ":")
         );
-        let now = chrono::Utc::now();
+        let now = clock::now();
         crate::webvh_store::store_did(
             &state.webvh_ks,
             &vta_sdk::webvh::WebvhDidRecord {
@@ -8252,8 +8257,8 @@ mod response_coverage {
                 log_entry_count: 1,
                 pre_rotation_count: 0,
                 next_fragment_id: 2,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
             },
         )
         .await
@@ -8371,15 +8376,15 @@ mod response_coverage {
     async fn an_unreachable_registered_host_is_unconfirmed_and_answered_promptly() {
         let (mut state, _dir) = build_signing_test_app_state().await;
         a_context(&state, "unreachable").await;
-        let now = chrono::Utc::now();
+        let now = clock::now();
         crate::webvh_store::store_server(
             &state.webvh_ks,
             &vta_sdk::webvh::WebvhServerRecord {
                 id: "dark".into(),
                 did: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".into(),
                 label: None,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
             },
         )
         .await
@@ -8719,7 +8724,7 @@ mod didcomm_sender_binding {
             "type": vta_sdk::trust_tasks::TASK_CONTEXTS_LIST_1_0,
             "issuer": issuer,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         });
         if let Some(signer) = signer {
@@ -8864,7 +8869,7 @@ mod didcomm_sender_binding {
             "type": vta_sdk::trust_tasks::TASK_ATTESTATION_STATUS_0_1,
             "issuer": issuer,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         }))
         .unwrap()
@@ -8950,7 +8955,7 @@ mod didcomm_sender_binding {
                 "type": vta_sdk::trust_tasks::TASK_AUTH_CHALLENGE_0_1,
                 "issuer": victim.did,
                 "recipient": vta_did,
-                "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                 "payload": { "subject": victim.did },
             }))
             .unwrap()
@@ -8990,7 +8995,7 @@ mod didcomm_sender_binding {
             "type": vta_sdk::trust_tasks::TASK_ATTESTATION_STATUS_0_1,
             "issuer": victim.did,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": {},
         }))
         .unwrap();

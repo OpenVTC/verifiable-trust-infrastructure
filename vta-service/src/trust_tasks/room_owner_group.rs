@@ -1684,14 +1684,11 @@ pub(super) async fn handle_remove_v0_4(
                 return app_error_to_reject(&doc, e);
             }
         };
-        let signed_at = chrono::Utc::now();
+        let signed_at = crate::clock::now();
         let entry = vti_rooms::revocation::Entry::Subject {
             subject: member.clone(),
             revoked_at: signed_at,
-            until: req
-                .until
-                .as_ref()
-                .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
+            until: req.until.as_ref().map(|t| t.system_time()),
         };
         let signed = match revocation::sign_next(
             signing_context(state, auth),
@@ -1730,7 +1727,7 @@ pub(super) async fn handle_remove_v0_4(
             list: signed.raw().clone(),
             previous: held.map(|h| h.raw().clone()),
             // As the entry writes it, sub-second part included.
-            revoked_at: signed_at.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            revoked_at: crate::clock::rfc3339(signed_at),
             confirmed: false,
         });
         if let Err(e) = room_groups::update_pending_advance(
@@ -1873,7 +1870,6 @@ mod tests {
 
     use std::sync::{Arc, Mutex};
 
-    use chrono::{Duration as Span, Utc};
     use dtg_credentials::DTGCredential;
     use trust_tasks_rs::TypeUri;
     use vti_rooms_dtg::test_support::Party;
@@ -2086,7 +2082,7 @@ mod tests {
                             "type": ty,
                             "issuer": host_did,
                             "recipient": vta_did,
-                            "issuedAt": Utc::now().to_rfc3339(),
+                            "issuedAt": vta_sdk::tt_time::now_rfc3339_offset(),
                             "threadId": req["id"],
                             "payload": payload,
                         }))
@@ -2224,15 +2220,15 @@ mod tests {
         );
         let room = Party::new();
 
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut vac = DTGCredential::new_vac(
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             member.clone(),
             room.did.clone(),
             vec!["read".into(), "write".into(), "admin".into()],
-            now - Span::minutes(1),
-            now + Span::days(30),
+            now - std::time::Duration::from_mins(1),
+            now + crate::clock::days(30),
         )
         .unwrap()
         .with_id("urn:uuid:vac-owner");
@@ -2241,8 +2237,8 @@ mod tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             member.clone(),
-            now - Span::minutes(1),
-            Some(now + Span::days(30)),
+            now - std::time::Duration::from_mins(1),
+            Some(now + crate::clock::days(30)),
             false,
         );
         vmc.sign(&room.secret, None).await.unwrap();
@@ -2771,7 +2767,7 @@ mod tests {
         create(&o, &o.room_key).await;
         let (_s, _d, j_did, kp) = joiner(&o.room.did).await;
         add_v0_3(&o, &j_did, &kp).await;
-        let now = u64::try_from(Utc::now().timestamp()).unwrap();
+        let now = u64::try_from(affinidi_time::unix_seconds(crate::clock::now())).unwrap();
         assert_eq!(
             room_groups::sweep_retained_admissions(&o.state.room_groups_ks, now)
                 .await
@@ -5164,10 +5160,10 @@ mod tests {
             &o.room.did,
             None,
             &[vti_rooms::revocation::Entry::Room {
-                revoked_at: Utc::now(),
+                revoked_at: crate::clock::now(),
                 until: None,
             }],
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .expect("the room signs its list");
@@ -6124,7 +6120,7 @@ mod tests {
         use super::super::room_owner as owner_tasks;
         use vta_sdk::trust_tasks as uris;
         let auth = crate::test_support::super_admin_claims();
-        let until = (Utc::now() + Span::days(7)).to_rfc3339();
+        let until = crate::clock::rfc3339_offset(crate::clock::now() + crate::clock::days(7));
         let subject = Party::new().did;
         let credential = |uri: &str, extra: Value| {
             let mut payload = serde_json::json!({

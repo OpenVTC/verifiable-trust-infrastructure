@@ -7,7 +7,8 @@
 //! can use.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
+
 use serde_json::Value;
 
 use vta_sdk::sealed_transfer::ExternalCredentialPayload;
@@ -27,7 +28,7 @@ pub struct IssueRequest<'a> {
     /// The binding's `sourceCidrs`, for providers that can pin a credential to
     /// a network.
     pub source_cidrs: &'a [String],
-    pub now: DateTime<Utc>,
+    pub now: SystemTime,
 }
 
 /// What a presign-batch issuance (`external/credentials/issue/0.3`, `presign`)
@@ -38,14 +39,14 @@ pub struct BatchIssueRequest<'a> {
     pub secret: Option<&'a str>,
     pub batch: &'a crate::batch::PresignBatch,
     pub ttl_seconds: u32,
-    pub now: DateTime<Utc>,
+    pub now: SystemTime,
 }
 
 /// An issued credential, before sealing. The payload carries the provider's
 /// request id, when there is one.
 pub struct Issued {
     pub credential: ExternalCredentialPayload,
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
 }
 
 /// A setting this custodian cannot use, naming the member at fault
@@ -141,7 +142,7 @@ pub trait ExternalAuthDriver: Send + Sync {
         account: &AccountRecord,
         secret: Option<&str>,
         http: &reqwest::Client,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Value;
 }
 

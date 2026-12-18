@@ -136,7 +136,7 @@ fn check_target(url: &str, got: &str, method: &str) -> Result<(), VtcError> {
 /// signature covers, so storage refuses any other bytes). The URL is never logged.
 pub async fn put_part(target: &WriteTarget, part: &[u8]) -> Result<(), VtcError> {
     check_target(&target.url, &target.method.to_string(), "PUT")?;
-    let mut req = storage_client()?.put(&target.url);
+    let mut req = storage_client()?.put(target.url.as_str());
     for (name, value) in target.headers.iter().flatten() {
         req = req.header(name.as_str(), value.as_str());
     }
@@ -165,7 +165,7 @@ pub async fn get_range(
     if range.end <= range.start {
         return Ok(Vec::new());
     }
-    let mut req = storage_client()?.get(&target.url);
+    let mut req = storage_client()?.get(target.url.as_str());
     for (name, value) in target.headers.iter().flatten() {
         req = req.header(name.as_str(), value.as_str());
     }

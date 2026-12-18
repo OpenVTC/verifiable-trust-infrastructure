@@ -89,7 +89,6 @@
 //! stores and the log for the token after a grant, a re-delivery, a query and
 //! a create.
 
-use chrono::Utc;
 use serde_json::Value;
 use sha2::Digest;
 use trust_tasks_rs::{StandardCode, TrustTask, TrustTaskCode};
@@ -369,7 +368,7 @@ pub(crate) fn reissued_on_redelivery(type_uri: &str) -> bool {
 pub(crate) fn completion_on_replay(
     type_uri: &str,
     prior: &Value,
-    now: chrono::DateTime<Utc>,
+    now: std::time::SystemTime,
 ) -> Option<Value> {
     let uri = type_uri.split('#').next().unwrap_or(type_uri);
     if ![TASK_HCP_ENTRIES_CREATE_0_2, TASK_HCP_ENTRIES_REVISE_0_3].contains(&uri) {
@@ -378,7 +377,7 @@ pub(crate) fn completion_on_replay(
     let until = prior
         .pointer("/payload/entry/useUntil")
         .and_then(Value::as_str)
-        .and_then(|u| chrono::DateTime::parse_from_rfc3339(u).ok())?;
+        .and_then(crate::clock::parse)?;
     (now >= until).then(|| {
         serde_json::json!({
             "completion": { "outcome": "committed", "representation": "not-included" }
@@ -500,7 +499,7 @@ fn ctx<'a>(
         &*state.hcp.keys,
         policy,
         origin,
-        Utc::now(),
+        std::time::SystemTime::now(),
     )
     // VC Evidence (HCP 14): credentials are verified through the VTA's own
     // DID resolver and status-list resolver.
@@ -530,9 +529,7 @@ fn to_wire(doc: &TrustTask<Value>, err: &HcpError) -> TrustTaskOutcome {
         // task's Errors table maps it.
         RefusalCode::Standard(code) => match refusal.retry_after() {
             Some(wait) => {
-                let when = Utc::now()
-                    + chrono::Duration::from_std(wait)
-                        .unwrap_or_else(|_| chrono::Duration::hours(1));
+                let when = crate::clock::retry_at(crate::clock::now(), wait);
                 let payload = trust_tasks_rs::ErrorPayload::new(TrustTaskCode::Standard(code))
                     .with_message(refusal.message())
                     .with_retry_after(vta_sdk::tt_time::stamp(when));
@@ -742,7 +739,7 @@ fn consent_key(origin: &RequestOrigin, payload_digest: &str) -> Option<ConsentKe
 }
 
 fn now_secs() -> u64 {
-    u64::try_from(Utc::now().timestamp()).unwrap_or(0)
+    crate::clock::now_secs_u64()
 }
 
 /// Where the person's decision on this request's hold stands, from the
@@ -788,8 +785,8 @@ async fn consent_status(
     {
         let decided_at = i64::try_from(grant.granted_at)
             .ok()
-            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-            .unwrap_or_else(Utc::now);
+            .and_then(crate::clock::from_unix_secs)
+            .unwrap_or_else(crate::clock::now);
         let evidence = ConsentEvidence {
             modality: vta_hcp::request::TASK_CONSENT_MODALITY.to_owned(),
             acr: None,
@@ -1028,7 +1025,7 @@ async fn raise_consent(
         .ok_or(HcpError::Malformed("a grant request carries a threadId"))?;
     let approver = management_client(state).await?;
     let now = now_secs();
-    let expires_at = u64::try_from(ask.expires_at.timestamp()).unwrap_or(now);
+    let expires_at = u64::try_from(affinidi_time::unix_seconds(ask.expires_at)).unwrap_or(now);
     // 256 bits: the replay nonce and the wire digest's salt.
     let challenge = format!(
         "{}{}",
@@ -1088,7 +1085,7 @@ async fn raise_consent(
         let ext = ask.elect_by.map(|t| {
             serde_json::json!({
                 "vnd.trusttasks.hcp-carriage": {
-                    "electBy": t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "electBy": crate::clock::rfc3339_secs(t),
                 }
             })
         });
@@ -1138,10 +1135,10 @@ async fn raise_consent(
 fn held_next_step(
     doc: &TrustTask<Value>,
     retry_after: std::num::NonZeroU32,
-    elect_by: Option<chrono::DateTime<Utc>>,
+    elect_by: Option<std::time::SystemTime>,
     version: RequestVersion,
 ) -> TrustTaskOutcome {
-    let elect_by = elect_by.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    let elect_by = elect_by.map(crate::clock::rfc3339_secs);
     let reason = match &elect_by {
         Some(t) => format!("The person approved; a persistence choice is pending until {t}."),
         None => "The request is with the person, who has not decided yet.".to_owned(),
@@ -1413,7 +1410,7 @@ pub(super) async fn handle_entries_query(
         .categories
         .as_ref()
         .map(|cs| cs.iter().map(|c| c.to_string()).collect());
-    let demand = Demand::read(categories, payload.purpose.0.clone());
+    let demand = Demand::read(categories, payload.purpose.as_str().to_owned());
     let grant = match verify_grant(&ctx, &token, &demand).await {
         Ok(g) => g,
         Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
@@ -1512,7 +1509,7 @@ pub(super) async fn handle_entries_create_0_2(
         &doc,
         payload.access_token.as_ref().map(|t| t.as_str()),
         &categories,
-        Some(payload.purpose.0.as_str()),
+        Some(payload.purpose.as_str()),
     )
     .await
     {
@@ -1777,20 +1774,21 @@ async fn send_notice(
     let Some(vta_did) = state.config.read().await.vta_did.clone() else {
         return Err("no VTA DID".into());
     };
-    let deliver_by = (plan.gives_up_at - Utc::now())
-        .to_std()
+    let deliver_by = plan
+        .gives_up_at
+        .duration_since(crate::clock::now())
         .map_err(|_| "past its 24 hours".to_string())?;
     let mut doc = serde_json::json!({
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": TASK_HCP_GRANTS_REVOKED_0_1,
         "issuer": vta_did,
         "recipient": plan.recipient.as_str(),
-        "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "threadId": plan.notice_id.as_str(),
         "payload": {
             "noticeId": plan.notice_id.as_str(),
             "grantId": plan.grant_id.as_str(),
-            "revokedAt": plan.revoked_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "revokedAt": crate::clock::rfc3339_secs(plan.revoked_at),
         },
     });
     if !super::sign_outbound_request(state, &mut doc).await {
@@ -1823,17 +1821,18 @@ pub(crate) async fn requeue_notices(state: &AppState) {
                 return;
             }
         };
-    let unsent = match vta_hcp::notify::unsent(&state.hcp.stores, Utc::now(), |n| {
-        in_flight.contains(n.as_str())
-    })
-    .await
-    {
-        Ok(unsent) => unsent,
-        Err(e) => {
-            tracing::warn!(error = %e, "hcp notices not read; none re-queued");
-            return;
-        }
-    };
+    let unsent =
+        match vta_hcp::notify::unsent(&state.hcp.stores, std::time::SystemTime::now(), |n| {
+            in_flight.contains(n.as_str())
+        })
+        .await
+        {
+            Ok(unsent) => unsent,
+            Err(e) => {
+                tracing::warn!(error = %e, "hcp notices not read; none re-queued");
+                return;
+            }
+        };
     for plan in unsent {
         match send_notice(state, &plan).await {
             Ok(push) => tracing::info!(
@@ -1876,7 +1875,9 @@ pub(crate) async fn notice_still_owed(state: &AppState, document: &Value) -> boo
     let Some(notice) = notice_of(document) else {
         return true;
     };
-    match vta_hcp::notify::still_owed(&state.hcp.stores, &notice, Utc::now()).await {
+    match vta_hcp::notify::still_owed(&state.hcp.stores, &notice, std::time::SystemTime::now())
+        .await
+    {
         Ok(owed) => owed,
         Err(e) => {
             // A store fault is not an answer: keep the notice going.
@@ -1889,7 +1890,9 @@ pub(crate) async fn notice_still_owed(state: &AppState, document: &Value) -> boo
 /// Count an attempt at a revocation notice as it is signed.
 pub(crate) async fn notice_attempted(state: &AppState, document: &Value) {
     if let Some(notice) = notice_of(document)
-        && let Err(e) = vta_hcp::notify::attempted(&state.hcp.stores, &notice, Utc::now()).await
+        && let Err(e) =
+            vta_hcp::notify::attempted(&state.hcp.stores, &notice, std::time::SystemTime::now())
+                .await
     {
         tracing::warn!(notice = %notice, error = %e, "hcp notice attempt not counted");
     }
@@ -2386,18 +2389,13 @@ fn set_request(doc: &TrustTask<Value>) -> Result<vta_hcp::management_client::Set
         .and_then(Value::as_str)
         .ok_or(HcpError::Malformed("did is required"))?;
     let compromised_since = match p.get("compromisedSince").and_then(Value::as_str) {
-        Some(t) => Some(
-            chrono::DateTime::parse_from_rfc3339(t)
-                .map_err(|_| HcpError::Malformed("compromisedSince is an RFC 3339 instant"))?
-                .with_timezone(&Utc),
-        ),
+        Some(t) => Some(crate::clock::parse(t).ok_or(HcpError::Malformed(
+            "compromisedSince is an RFC 3339 instant",
+        ))?),
         None => None,
     };
-    let mut req = SetRequest::new(action, Vid::new(did)).issued_at(
-        doc.issued_at
-            .as_ref()
-            .map(|t| chrono::DateTime::<chrono::Utc>::from(t.system_time())),
-    );
+    let mut req = SetRequest::new(action, Vid::new(did))
+        .issued_at(doc.issued_at.as_ref().map(|t| t.system_time()));
     req.replace = p.get("replace").and_then(Value::as_bool);
     req.compromised = p.get("compromised").and_then(Value::as_bool);
     req.compromised_since = compromised_since;
@@ -2446,10 +2444,10 @@ async fn management_client_view(state: &AppState) -> Result<Value, HcpError> {
                 #[allow(unreachable_patterns)]
                 _ => return None,
             };
-            let at = chrono::DateTime::<Utc>::from_timestamp((ms / 1000) as i64, 0)?;
+            let at = crate::clock::from_unix_secs(i64::try_from(ms / 1000).ok()?)?;
             Some(serde_json::json!({
                 "transport": transport,
-                "lastSeenAt": at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                "lastSeenAt": crate::clock::rfc3339_secs(at),
             }))
         })
         .collect();
@@ -3475,11 +3473,16 @@ async fn entries_get_with_token(
         Ok(None) => {}
         Err(e) => return refuse_token(state, &ctx, doc, &token, e).await,
     }
-    let grant =
-        match verify_grant(&ctx, &token, &Demand::read(None, payload.purpose.0.clone())).await {
-            Ok(g) => g,
-            Err(e) => return refuse_token(state, &ctx, doc, &token, e).await,
-        };
+    let grant = match verify_grant(
+        &ctx,
+        &token,
+        &Demand::read(None, payload.purpose.as_str().to_owned()),
+    )
+    .await
+    {
+        Ok(g) => g,
+        Err(e) => return refuse_token(state, &ctx, doc, &token, e).await,
+    };
     match state.hcp.provider.get_entry(&ctx, &grant, &payload).await {
         Ok(response) => success_response(doc, response),
         Err(e) => to_wire(doc, &e),
@@ -3639,7 +3642,7 @@ pub(super) async fn handle_entries_revise_0_3(
         Ok(None) => {}
         Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
     }
-    let demand = Demand::write_any_for(payload.purpose.0.as_str());
+    let demand = Demand::write_any_for(payload.purpose.as_str());
     let grant = match verify_grant(&ctx, &token, &demand).await {
         Ok(g) => g,
         Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
@@ -3808,7 +3811,7 @@ pub(super) async fn handle_entries_withdraw_0_3(
         Ok(None) => {}
         Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
     }
-    let demand = Demand::write_any_for(payload.purpose.0.as_str());
+    let demand = Demand::write_any_for(payload.purpose.as_str());
     let grant = match verify_grant(&ctx, &token, &demand).await {
         Ok(g) => g,
         Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,

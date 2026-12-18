@@ -56,13 +56,14 @@
 //! - `pk_user:` / `pk_did:` / `pk_cred:` — the credentials, in the passkey
 //!   store's own row format ([`vti_passkey::store`]).
 
+use crate::clock;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
-use chrono::{DateTime, Utc};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -225,10 +226,12 @@ pub struct CredentialMeta {
     pub device_label: Option<String>,
     /// The administrator whose invite it came from.
     pub invited_by: String,
-    pub registered_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub registered_at: SystemTime,
     /// The last step-up it answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_used_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub last_used_at: Option<SystemTime>,
 }
 
 fn invite_key(token: &str) -> String {
@@ -253,8 +256,8 @@ fn cred_hex(p: &Passkey) -> String {
     hex::encode(<_ as AsRef<[u8]>>::as_ref(p.cred_id()))
 }
 
-fn epoch_to_utc(t: u64) -> DateTime<Utc> {
-    DateTime::<Utc>::from_timestamp(t as i64, 0).unwrap_or_default()
+fn epoch_to_utc(t: u64) -> SystemTime {
+    clock::from_unix_secs(t as i64).unwrap_or(UNIX_EPOCH)
 }
 
 fn require_webauthn(state: &AppState) -> Result<&RelyingParty, AppError> {
@@ -347,7 +350,7 @@ pub async fn record_use(
     store_passkey_user(ks, &user).await?;
     let hex_id = hex::encode(<_ as AsRef<[u8]>>::as_ref(result.cred_id()));
     if let Some(mut meta) = ks.get::<CredentialMeta>(meta_key(&hex_id)).await? {
-        meta.last_used_at = Some(Utc::now());
+        meta.last_used_at = Some(SystemTime::now());
         ks.insert(meta_key(&hex_id), &meta).await?;
     }
     Ok(())
@@ -480,7 +483,7 @@ pub async fn admin_list(
     metas.sort_by_key(|m| std::cmp::Reverse(m.registered_at));
     // Built as JSON, not the generated `ListedCredential`/`Response` structs
     // directly: their members are validated newtypes (`registeredAt` a
-    // `DateTime<Utc>`, `credentialId` a non-empty string, …), and this is the
+    // `SystemTime`, `credentialId` a non-empty string, …), and this is the
     // one place that already holds those shapes as plain `String`/`DateTime`
     // — the same route `git_ns::wire` takes for its own generated responses.
     let credentials: Vec<Value> = metas
@@ -490,8 +493,8 @@ pub async fn admin_list(
             json!({
                 "credentialId": m.credential_id,
                 "deviceLabel": m.device_label,
-                "registeredAt": m.registered_at,
-                "lastUsedAt": m.last_used_at,
+                "registeredAt": crate::clock::rfc3339(m.registered_at),
+                "lastUsedAt": m.last_used_at.map(crate::clock::rfc3339),
                 "signCount": sign_count,
             })
         })
@@ -668,7 +671,7 @@ pub async fn issue_invite(
             "invite": { "token": token, "url": url },
             "subject": subject,
             "purpose": "stepUp",
-            "expiresAt": epoch_to_utc(expires_at),
+            "expiresAt": crate::clock::rfc3339(epoch_to_utc(expires_at)),
             "claimCode": claim_code,
         }),
     )?)
@@ -827,7 +830,7 @@ pub async fn redeem_start(
         "subject": subject,
         "purpose": "stepUp",
         "options": webauthn_options(&ccr.public_key)?,
-        "expiresAt": epoch_to_utc(expires_at),
+        "expiresAt": crate::clock::rfc3339(epoch_to_utc(expires_at)),
     });
     if let Some(label) = device_label {
         response["deviceLabel"] = json!(label);
@@ -1008,7 +1011,7 @@ pub async fn redeem_finish(
         .as_ref()
         .map(|l| l.to_string())
         .or(c.device_label);
-    let registered_at = Utc::now();
+    let registered_at = SystemTime::now();
     ks.insert(
         meta_key(&hex_id),
         &CredentialMeta {
@@ -1061,7 +1064,7 @@ pub async fn redeem_finish(
         "credentialId": hex_id,
         "subject": c.subject,
         "purpose": "stepUp",
-        "registeredAt": registered_at,
+        "registeredAt": crate::clock::rfc3339(registered_at),
     });
     if let Some(label) = label {
         response["deviceLabel"] = json!(label);
@@ -1282,7 +1285,7 @@ pub async fn revoke_finish(
     )
     .await?;
     info!(producer = %producer_did, subject = %r.subject, credential_id = %r.credential_id, self_revoke, "step-up passkey revoked");
-    let revoked_at = Utc::now();
+    let revoked_at = SystemTime::now();
     // Tell the member, best-effort and after the fact: `by` is the producer —
     // the member's own DID for a self-revoke, the administrator's otherwise —
     // so the recipient can tell which this was (step-up-passkey-notice/0.2,
@@ -1303,7 +1306,7 @@ pub async fn revoke_finish(
             "credentialId": r.credential_id,
             "subject": r.subject,
             "purpose": "stepUp",
-            "revokedAt": revoked_at,
+            "revokedAt": crate::clock::rfc3339(revoked_at),
             "remaining": remaining,
         }),
     )?)
@@ -1313,12 +1316,12 @@ pub async fn revoke_finish(
 
 /// Remove every invite and ceremony whose life has ended. A storage bound:
 /// every read above already treats an expired row as absent.
-pub async fn sweep_expired(ks: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn sweep_expired(ks: &KeyspaceHandle, now: SystemTime) -> Result<usize, AppError> {
     #[derive(Deserialize)]
     struct Expiring {
         expires_at: u64,
     }
-    let now = now.timestamp().max(0) as u64;
+    let now = clock::unix_secs(now).max(0) as u64;
     let mut removed = 0;
     for prefix in [&b"invite:"[..], b"redeem:", b"revoke:"] {
         for (key, value) in ks.prefix_iter_raw(prefix.to_vec()).await? {

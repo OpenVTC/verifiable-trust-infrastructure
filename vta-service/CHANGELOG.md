@@ -2,6 +2,373 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.108.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.107.0...vta-service-v0.108.0) — 2026-12-18
+
+
+### Added
+
+- **vta**: Turn on [crypto] posture = "pq" now that proof sets verify ([#3404](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3404))
+
+* feat(vta): turn on [crypto] posture = "pq" now that proof sets verify
+
+  PQ_POSTURE_AVAILABLE is on. The compile-time assertion that held the
+  blanket pqRequired refusal to the switch is replaced by the real check:
+  under posture = "pq", posture/set and dids/create 1.5 require the
+  request to carry a proof set with an ML-DSA member that verifies — every
+  member verified, all or nothing (trust_tasks::received::pq_protected).
+  A request with only an Ed25519 proof is refused pqRequired.
+
+  VTA replies stay a single Ed25519 proof.
+
+- **vta-sdk**: Post-quantum client did:peer, hybrid holder proofs and pq sessions ([#3399](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3399))
+
+* feat(vta-sdk): post-quantum client did:peer and hybrid holder proofs
+
+  A pq VTA requires a request that changes a posture or creates an
+  identity to carry a verifying ML-DSA proof from the issuer's own DID
+  (vta/dids/_shared/0.5 §21.5, pqRequired). A did:key holds one key, so a
+  client on one cannot sign that request.
+
+  - HolderKey::with_ml_dsa_65: the holder also signs with an ML-DSA-65
+    key of the same DID (VTI-KEY-103), and every proof it makes becomes a
+    proof set of its classical proof and an mldsa65-jcs-2024 one
+    (framework SPEC §4.7.4). signs_post_quantum says which.
+  - did_peer::mint_pq_client_peer: a did:peer:2 with an Ed25519
+    verification key (#key-1), an X25519 key-agreement key (#key-2) and an
+    ML-DSA-65 verification key (#key-3), no service; about 2,700
+    characters, inside auth/authenticate/0.4's 4,096.
+    pq_client_holder_key builds its hybrid holder key.
+
+  The set verifies all or nothing through the resolver that resolves
+  did:peer with no I/O. Sessions and pnm move onto it in follow-ups.
+
+
+
+### Build & CI
+
+- **deps**: Trust-tasks-rs 0.48, trust-tasks-build 0.5, messaging-sdk 0.58 and tdk 0.60 ([#3403](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3403))
+
+* build(deps)!: trust-tasks-rs 0.48, trust-tasks-build 0.5, messaging-sdk 0.58 and tdk 0.60
+
+  Move the workspace to the trust-tasks-rs 0.48 generation:
+
+  - affinidi-tdk 0.60 and affinidi-messaging-sdk 0.58
+  - trust-tasks-rs 0.48, with its siblings on the same generation:
+    trust-tasks-capability-client 0.48, trust-tasks-https 0.49,
+    trust-tasks-didcomm 0.50, trust-tasks-tsp 0.50 (trust-tasks-proof 0.50
+    follows through them)
+  - trust-tasks-build 0.5
+
+- **deps**: Move to the mediator 0.67 crates and drop the transition skips ([#3392](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3392))
+
+The mediator 0.67 release (affinidi-messaging-mediator #435) is on
+  affinidi-messaging-sdk 0.57, trust-tasks-rs 0.47 and jiff 1, so the
+  test mediator (0.66 -> 0.67) and pnm's mediator admin and console
+  (0.65 -> 0.67) no longer pull the previous generation.
+
+  - deny.toml: remove the eleven "Mediator / trust-tasks 0.47 transition"
+    duplicate skips; the jiff 0.2 skip now names google-cloud-auth, its
+    only remaining source.
+  - vta-service: affinidi-tdk-common floor 0.10 -> 0.11, the version the
+    messaging SDK and the mediator now share.
+  - jsonschema 0.64 -> 0.66, the version trust-tasks-rs 0.47 validates
+    with, so the graph keeps one.
+
+  The mediator 0.67 release carries requirePq accounts, Trust Task proof
+  sets and the hybrid TSP key from the VTA.
+
+
+
+### Fixed
+
+- Park unresolvable room DIDs at the VTA, retry and surface their retirement at the VTC ([#3179](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3179)) ([#3405](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3405))
+
+A community room's DID stayed at the community's VTA after a purge: the VTA deletes a DID only for an administrator of its context, and the community's entry there is not one. With the served log gone, the VTA's collector retried a DID that 404s without limit, loading its keys and writing audit rows each attempt. On one staging stack that filled the volume and poisoned the store ([#3179](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3179)).
+
+  VTA collector (vta-service/src/messaging/collector.rs):
+  - an identifier is resolved before its keys are loaded, so one that does not resolve loads nothing;
+  - after 6 failures to resolve in a row it is parked: tried every 6 hours, with one warning naming the delete command;
+  - a pass where nothing resolves (two or more tried) counts as an outage, which counts only towards parking after 36 such passes;
+  - a held session closes after 3 failed resolutions (or 36 outage passes), counted at most once per retry interval;
+  - nothing deletes an identifier for not resolving.
+
+  VTA delete: vta/webvh/dids/delete now answers its declared notFound code for a DID it does not hold. It keeps details.reason not_found.
+
+  VTC room purge (vtc-service/src/rooms/community_lifecycle.rs):
+  - the retirement of the room's DID is asked before the served log goes, and the outcome is recorded first; it never holds the purge;
+  - notFound, in either the declared or the older form, counts as retired;
+  - a pending retirement is retried by the lifecycle worker (5 minutes doubling to a day; daily after a refusal);
+  - rooms removed earlier are picked up;
+  - a new action-list item, rooms.didRetirement.review (vtc.rooms.manage), is raised on a refusal or a day without an answer. It carries the fix command; approve retries, decline dismisses, and it closes by itself on success.
+
+  How a room's owner retires its identity in the end (rooms/owner/retire/0.1, VTI-KEY-064, VTI-VTA-021) follows separately.
+
+- **vtc-service**: Keep slots on ambiguous attests, persist the unpublished bound, cache status-list GETs, tighten floors ([#3397](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3397))
+
+The low-priority follow-ups from the review of #3396 (services slice 3: the VTC `Issuer`).
+
+  ## Changes
+
+- **vta-service**: Provisioning and TEE first-boot review follow-ups ([#3393](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3393))
+
+Review follow-ups to #3388 and #3385.
+
+  - The key-role creation lock is keyed by holder and context (the scope a
+    creation plan supersedes within), not process-wide, so a slow hosting
+    service stalls only that holder's provisionings into that context.
+  - A hosted slot reads as absent only when did/info names no head and both
+    the host's log URL and the DID's own resolution URL (didwebvh-rs's
+    derivation, webvh_host::did_log_url) answer 404.
+  - A hand-off rollover whose marker or granter bound has expired is
+    terminal: one security_alert naming the fix, one acl.handoff failure
+    audit row, row dropped. The rollover: row is bound to the marker it was
+    checked against, so it never exercises a later re-grant of the same
+    holder DID.
+  - SlotEvidence, CreationVerdict, SlotReading and ServedLog are
+    #[non_exhaustive] (none released yet).
+  - vta_tee::did_autogen maps the context DID through log_did_for before
+    reading the own-raise marker, so an interrupted level-2 first boot
+    presented as did:scid is not re-minted at level 1; an unmapped did:scid
+    is refused. A level-1 re-mint revokes the interrupted attempt's key
+    records once the new identity is recorded.
+
+
+
+## [0.107.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.106.0...vta-service-v0.107.0) — 2026-12-17
+
+
+### Added
+
+- **vta-service**: Provision-integration mints key-role templates at level 2 ([#3378](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3378))
+
+provision-integration accepts a schemaVersion 3 key-role template and
+  mints a level-2 did:webvh integration through the VTA's own key-role
+  creation (preview, claim, publish, commit). Authority is unchanged: an
+  admin of the target context.
+
+  The operator's out-of-band context grant stands as the step-up (decision
+  D5, VTI-KEY-180 SHOULD) only when the caller is the holder the signed
+  request names: a ProvisioningGrant made by ProvisioningGrant::for_holder,
+  constructible only in provision-integration. A relayed request, by a
+  super-admin or a context admin, is refused before anything is minted, as
+  is a key-role template through the offline `vta bootstrap
+  provision-integration`.
+
+  The creation is recorded (dids_plans, provision:<holder>\0<nonce>) before
+  its claim, so a resubmission of the same signed request resumes it -
+  claims, re-publishes, commits or returns the committed identity - and
+  never mints twice (R2.1). The record goes when the bundle is sealed; a
+  spent nonce is refused before the mint. A failure between commit and
+  seal is audited.
+
+  The bundle is a new additive SealedPayloadV1 variant,
+  template_bootstrap_key_roles, carrying only the operational and
+  messaging keys (ML-KEM-1024 when the template has one), sealed at the
+  version the request names. It never carries an attestation key, the
+  update key or its successor (VTI-VTA-033, VTI-KEY-110/111/115); the
+  producer and both openers check it (check_deliverable), and the bootstrap
+  printers run the check before printing. The readback checks the published
+  publicKeyMultibase against the key. The vta-sdk opener and the VTC setup
+  accept it; the VTC default template is not switched. Level-1 templates
+  are untouched.
+
+
+
+### Fixed
+
+- **vta-service**: Destroy a creation's keys only on proof of absence; hand off after the sealed answer is recorded ([#3388](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3388))
+
+#3387 merged before its review fixes; this carries them.
+
+  - M1: a hosted creation is abandoned (and its keys destroyed) only on
+    positive evidence of absence: did/info names no head AND the log URL
+    answers exactly 404 (no-cache, no redirects), on two reads at least
+    CREATION_GRACE_SECS apart, the first kept as an `absent:<previewId>`
+    row in dids_plans. Any other reading (a head, served content, an
+    error, a missing URL) resets the evidence and the plan waits with its
+    keys. A host omitting latestVersionId/logSummary is unknown, never
+    absent.
+  - S1: on the key-role path the hand-off (VTI-ACL-055/056) is checked in
+    full before the seal (acl::check_handoff) and performed only after the
+    answer is recorded, from a `rollover:` row written in the same batch;
+    a resubmission (answer_again) settles it at most once, so a lost
+    response can be fetched again under a --expires --handoff grant.
+  - L1: a failed rollover is alerted, audited, recorded and retried by the
+    reconciler.
+  - L2: hosted publish attempts are counted before they are made; a lapsed
+    or aborted creation with an attempt keeps its keys until the reconciler
+    has read its host (vta/dids/create and provisioning alike).
+  - L3: the sweep spends the nonce before dropping an expired sealed
+    answer, so a late resubmission cannot mint a second identity.
+  - Racing copies of one request no longer supersede each other's preview
+    (PROVISION_CREATION_LOCK around record-through-claim).
+
+- **vta-tee**: Refuse a level-1 mint over an interrupted level-2 first boot; state the level-2 grant's risk ([#3385](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3385))
+
+Follow-up to #3382's review.
+
+  - vta_tee::did_autogen's level-1 path refuses (security_alert) only when
+    the vta context's DID carries the own-raise marker, read through
+    vta_webvh::webvh_store::own_raised: an interrupted level-2 first boot
+    is never re-minted at level 1, and is adopted at level 2. An interrupted
+    level-1 first boot (no marker) mints again with a plain warning; nothing
+    is published before tee:vta_did commits. tee:vta_did and the KEYS copy
+    of tee:did_log are written in one batch (the context lives in another
+    keyspace, so it is written first, as commented). vta-tee now depends on
+    vta-webvh (layer 4); the crate map and the keyspace owner census are
+    updated.
+  - The printed level-2 provisioning grant stays a full super-admin
+    (`pnm acl create --did <did> --role admin --expires 1h --handoff`):
+    the hand-off successor is capped at the setup key's capabilities
+    (VTI-ACL-055), so narrowing it would starve the integration's long-term
+    admin, and super-admin authority is role plus scope, not capabilities.
+    Every place that prints it now adds a one-line risk note
+    (vta_sdk::provision_client::grant::SUPER_ADMIN_GRANT_RISK).
+  - A vta-service test pins provisioning_refusal's text to the SDK's
+    is_attestation_refusal recogniser.
+  - The SDK's delete-then-create fix names its scope ("for a setup DID
+    scoped to one context"), and vtc setup says first, at level 2, that the
+    VTC does not support a level-2 VTA yet and recommends a level-1 VTA.
+
+- **vta-service**: Key-role provisioning keeps its sealed answer and reconciles abandoned creations ([#3387](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3387))
+
+These are the remaining review findings on #3378.
+
+  L-C. The provisioning record now holds the request digest. A request whose
+  id was first used for a different request is refused previewStale on every
+  branch, the committed identity included.
+
+  L-A. The record keeps the sealed bundle for an hour, and the same request
+  sent again gets that same bundle back. Nothing is ever sealed again. The
+  storage sweeper drops expired answers.
+
+  L-B. The answer is recorded by compare-and-set before the nonce is spent,
+  and the seal only checks that the nonce is unspent. A copy of the request
+  racing the first one gets the first answer. A process that dies between the
+  seal and the record leaves the request answerable.
+
+  L-D. With an admin rollover, the holder's grant is retired after the seal
+  rather than before it. A failure before the seal leaves the holder able to
+  send the request again. A failed retirement is alerted and audited.
+
+  S2. PlanStore::stalled now returns creation plans. Once a creation's claim
+  is older than the lease plus a grace period, the reconciler settles it:
+
+  - if the DID was committed here, it finishes the commit;
+  - if nothing published it, it sets the plan aside so the sweep destroys
+    the pending keys;
+  - if the host serves the entry, it keeps the plan, alerts and audits
+    (Published), and never drops it.
+
+  The operator discard takes a creation only when nothing can have published
+  it.
+
+
+
+## [0.106.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.105.0...vta-service-v0.106.0) — 2026-12-17
+
+
+### Added
+
+- **vta-sdk**: Verify Trust Task proof sets, all or nothing (trust-tasks-rs 0.47, messaging-sdk 0.57) ([#3377](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3377))
+
+* chore(deps): trust-tasks-rs 0.47 / trust-tasks-proof 0.49 and did-common 0.6.6
+
+  TrustTask.proof is now a ProofOrSet (framework SPEC §4.7.4). Signers wrap
+  their one proof with .into(); the messaging/account/update document is
+  built as JSON, since its payload type is the messaging SDK's and is
+  generated for that SDK's own trust-tasks-rs.
+
+  affinidi-did-common 0.6.6 brings posture::crypto_posture, which the
+  proof-set verifier reads.
+
+
+
+### Changed
+
+- **vta-service**: Move trust_tasks and tests off chrono ([#3379](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3379))
+
+The Trust Task handlers in vta-service/src/trust_tasks and the
+  vta-service integration tests now keep time as std SystemTime and
+  Duration, through crate::clock, affinidi-time and vta_sdk::tt_time.
+  They write the forms they wrote with chrono: RFC 3339 with Z and auto
+  fraction, whole-second Z, +00:00 offset, and chrono's Display and
+  Debug forms (kept for cursor bindings and audit detail strings).
+  Arithmetic saturates and never panics on remote input or clock skew.
+  Freshness, expiry, approval, consent and step-up windows compare the
+  same instants as before and still fail closed; an earlier-than case
+  is handled explicitly instead of through a negative duration.
+
+  With operations, messaging and test_support on SystemTime ([#3374](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3374)),
+  the call-site conversions between the two are gone; no chrono type is
+  named in trust_tasks or tests.
+
+- **vta-service**: Replace chrono with SystemTime outside trust_tasks ([#3374](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3374))
+
+Every instant in vta-service's operations, messaging, routes, server, setup,
+  restore, hosting-account, webvh and CLI modules is now a std
+  `SystemTime` (durations `std::time::Duration`), through a crate-local
+  `clock` module (saturating arithmetic, never a panic on skew or remote
+  input; chrono's text forms) and `affinidi_time` / `vta_sdk::tt_time`.
+  Stored, wire, signed and hashed forms are unchanged: every serde field uses
+  `affinidi_time::serde_rfc3339{,_option}` (`Z`, 0/3/6/9 fraction digits, as
+  chrono's serde wrote), and every `to_rfc3339()` site keeps `+00:00`.
+
+  Breaking (public API): pub fields and function arguments of the changed
+  modules are `SystemTime` instead of `DateTime<Utc>`;
+  `PRESENTATION_LIFETIME`, `MAX_DRAIN_TTL`, `RECEIPT_RETENTION` and
+  `LAST_SEEN_WRITE_INTERVAL` are `std::time::Duration`;
+  `RegistryError::DrainDeadlineInPast` and `RaceDetected::UpdatedAtChanged`
+  carry `SystemTime`; `calendar::parse_duration` returns
+  `Option<std::time::Duration>`.
+
+  Calendar time zones: `operations::calendar_tz` is the one adapter left on
+  chrono / chrono-tz (zone rules need a bundled tz database; no approved
+  replacement yet). `time` 0.3 is added for civil dates and fixed layouts.
+  Local-time display in the offline CLIs (`keys_cli`, `webvh_cli`,
+  `acl_cli`, `main`) still uses `chrono::Local`.
+
+  Stored-form fixture tests (old chrono JSON with 0, 3, 6 and 9 fraction
+  digits reads and re-serialises byte for byte):
+  - chrono_forms_tests: hosting_account_records_keep_their_form,
+    witness_session_records_keep_their_form (SessionRecord, AcceptedStub),
+    erased_markers_keep_their_form (hcp), pcs_records_keep_their_form
+    (TrusteeRecord, VoterRecord, VetterRecord, ApplicationRecord,
+    MemberRecord), held_notifications_keep_their_form,
+    collection_records_keep_their_form (ClaimRecord, ConflictRecord,
+    ContextSetting, BackfillRecord), drain_entries_keep_their_form,
+    webvh_key_handles_keep_their_form, mediator_reports_keep_their_form
+  - credential_exchange: pending_presentations_keep_their_chrono_form
+  - pcs_member: form_holds_keep_their_chrono_form (FormHold, MemberState)
+  - notifications: list_cursors_keep_their_chrono_form
+  - room_groups::personal: personal_labels_keep_their_chrono_form
+  - calendar, calendar_connectors, hosted_events, findtime, poll_answering,
+    invited_events, hosted_invitations, agenda: *_chrono_form_round_trips,
+    wire_stamps_keep_their_form, a_feed_line_keeps_its_form,
+    provider::written_times_keep_their_exact_form,
+    provider::ical_instants_are_read_as_before
+  - clock: writes_as_chrono_did, reads_seconds_as_chrono_did,
+    arithmetic_saturates_and_never_goes_negative
+
+  Operator-visible text: instants in errors keep chrono's Display form
+  (`2026-12-13 05:00:00.500 UTC`), pinned by
+  errors_show_instants_as_chrono_did and
+  a_moved_updated_at_reads_as_chrono_showed_it. Changed:
+  - a malformed `created` (keys/sign-document) or `--since/--until`
+    (`vta services report`) now reports affinidi-time's parse error
+    (`not an RFC 3339 ...`) in place of chrono's;
+  - an out-of-range drain TTL reports `drain TTL out of range: <duration>`;
+  - acl/0.3 renders an epoch past year 9999 as 9999-12-31T23:59:59Z rather
+    than leaving `expiresAt` out (fail closed: never reads as no expiry).
+  Behaviour: ICS dates outside years -9999..=9999 are refused, a `:60` leap
+  second reads as :59.999999999, and oversized remote ICS/token numbers no
+  longer panic.
+
+  trust_tasks/ and tests: only call-site conversions
+  (`SystemTime::from` / `DateTime::<Utc>::from`) where this change broke them.
+
+
+
 ## [0.105.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-service-v0.104.0...vta-service-v0.105.0) — 2026-12-16
 
 

@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 
 use vti_specs::schema_index;
 
+use super::source_scan::production_part;
+
 /// String Type URIs, found by the source scan, that are not pinned on purpose
 /// (an entry covers its `#response` URI too). Each says why. A URI here must still be found by the scan and must not be
 /// pinned, so the list can only shrink.
@@ -41,6 +43,14 @@ const NOT_PINNED: &[(&str, &str)] = &[
     (
         "https://trusttasks.org/spec/git-ns/right/grant/0.1",
         "the `framework` label a projected right carries (git_ns::projection::FRAMEWORK), not a task this workspace sends or serves",
+    ),
+    (
+        "https://trusttasks.org/spec/vta/webvh/dids/update/1.2",
+        "retired (its X-Wing key was derived from the X25519 secret); named only by `policy_gate::GATED_AS` so an approval rule written for it still gates 1.4 — never sent or served",
+    ),
+    (
+        "https://trusttasks.org/spec/vta/webvh/dids/update/1.3",
+        "retired (its X-Wing key was derived from the X25519 secret); named only by `policy_gate::GATED_AS` so an approval rule written for it still gates 1.4 — never sent or served",
     ),
 ];
 
@@ -155,24 +165,55 @@ fn is_type_uri(value: &str) -> bool {
         && parts.next().is_none()
 }
 
-/// Where a file's test module starts, if it has one.
-fn test_module_start(text: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(at) = text[from..].find("#[cfg(test)]") {
-        let start = from + at;
-        let after = text[start + "#[cfg(test)]".len()..].trim_start();
-        let after = after
-            .strip_prefix("pub(crate)")
-            .or_else(|| after.strip_prefix("pub(super)"))
-            .or_else(|| after.strip_prefix("pub"))
-            .unwrap_or(after)
-            .trim_start();
-        if after.starts_with("mod ") {
-            return Some(start);
-        }
-        from = start + 1;
-    }
-    None
+/// The Type URI constants (see [`is_type_uri`]) in a file's production text:
+/// the file less its test modules, read by the lexer every source census
+/// shares (`tests/it/source_scan.rs`). Not the file cut at its first test
+/// module, which hid everything below an early `#[cfg(test)] mod x;` and kept
+/// `#[cfg(all(test, …))]` modules (#3344 review).
+fn type_uri_constants(text: &str) -> Vec<(String, String)> {
+    string_constants(&production_part(text))
+        .into_iter()
+        .filter(|(_, value)| is_type_uri(value))
+        .collect()
+}
+
+/// A Type URI constant below a test-module declaration is still scanned; one
+/// inside an inline test module, `cfg(all(test, …))` included, is not; and
+/// one inside a module whose cfg only *includes* test builds is production.
+#[test]
+fn a_type_uri_constant_after_a_test_module_declaration_is_caught() {
+    let text = r#"
+#[cfg(test)]
+mod declared_tests;
+#[cfg(all(test, feature = "didcomm"))]
+#[path = "x_tests.rs"]
+mod other_tests;
+
+const LATE: &str = "TT/example/late/0.1";
+
+#[cfg(all(test, feature = "didcomm"))]
+mod inline_tests {
+    const HIDDEN: &str = "TT/example/hidden/0.1";
+}
+
+#[cfg(any(test, feature = "test-store"))]
+mod fixture {
+    pub const FIXTURE: &str = "TT/example/fixture/0.1";
+}
+
+#[cfg(test)] fn helper() {}
+mod after_a_one_line_test_fn {
+    const AFTER: &str = "TT/example/after/0.1";
+}
+"#
+    // Spelled out only here, so the workspace scans (this file is one of
+    // them) do not count the fixture's URIs as constants.
+    .replace("TT/", "https://trusttasks.org/spec/");
+    let names: Vec<String> = type_uri_constants(&text)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(names, ["LATE", "FIXTURE", "AFTER"], "{names:?}");
 }
 
 #[test]
@@ -248,7 +289,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Every Type URI constant (see [`is_type_uri`]) outside a file's test
-/// module, as `uri -> ["path:NAME", …]`. The `#response` fragment is kept: a
+/// modules, as `uri -> ["path:NAME", …]`. The `#response` fragment is kept: a
 /// response URI is pinned only when the version defines a response.
 fn sent_constants() -> BTreeMap<String, Vec<String>> {
     let root = workspace_root();
@@ -258,19 +299,16 @@ fn sent_constants() -> BTreeMap<String, Vec<String>> {
         rust_files(&member.join("src"), &mut files);
         for file in files {
             let text = std::fs::read_to_string(&file).unwrap_or_default();
-            let text = &text[..test_module_start(&text).unwrap_or(text.len())];
             let rel = file
                 .strip_prefix(&root)
                 .unwrap_or(&file)
                 .display()
                 .to_string();
-            for (name, value) in string_constants(text) {
-                if is_type_uri(&value) {
-                    found
-                        .entry(value)
-                        .or_default()
-                        .push(format!("{rel}:{name}"));
-                }
+            for (name, value) in type_uri_constants(&text) {
+                found
+                    .entry(value)
+                    .or_default()
+                    .push(format!("{rel}:{name}"));
             }
         }
     }

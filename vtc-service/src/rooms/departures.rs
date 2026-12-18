@@ -41,8 +41,8 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::Payload;
 use vtc_audit::{AuditEvent, CommunityRoomChangedData};
 use vti_common::error::AppError;
@@ -60,14 +60,14 @@ use crate::server::AppState;
 pub const ACTOR: &str = "vtc:member-departure";
 
 /// How long the reconciler sees a member no longer active before it records the departure.
-pub const GRACE: chrono::Duration = chrono::Duration::seconds(60);
+pub const GRACE: Duration = Duration::from_secs(60);
 
 /// How often the worker runs when nothing wakes it.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The first retry's delay; each further one doubles, up to [`BACKOFF_CAP_SECS`].
-const BACKOFF_BASE_SECS: i64 = 30;
-const BACKOFF_CAP_SECS: i64 = 60 * 60;
+const BACKOFF_BASE_SECS: u64 = 30;
+const BACKOFF_CAP_SECS: u64 = 60 * 60;
 
 /// What removal does not do — said in the audit row of every removal, and in the answer's
 /// `ext` of an administrator's as a courtesy. `vtc/rooms/community/members/remove` item 4
@@ -291,13 +291,13 @@ pub fn latest_revoked_at(answer: &Value, which: impl Fn(&Value) -> bool) -> Stri
 }
 
 /// The delay before the next attempt, after `attempts` have failed.
-pub fn backoff(attempts: u32) -> chrono::Duration {
+pub fn backoff(attempts: u32) -> Duration {
     let shift = attempts.saturating_sub(1).min(16);
-    chrono::Duration::seconds((BACKOFF_BASE_SECS << shift).min(BACKOFF_CAP_SECS))
+    Duration::from_secs((BACKOFF_BASE_SECS << shift).min(BACKOFF_CAP_SECS))
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    vti_rooms::clock::rfc3339_secs(t)
 }
 
 /// Have the community's VTA remove `member` from a `private` room's group, advancing the
@@ -350,7 +350,7 @@ pub async fn on_departure(
 ) -> Result<(), AppError> {
     state
         .community_rooms
-        .record_departure(member, cause, Utc::now())
+        .record_departure(member, cause, vti_rooms::clock::now())
         .await
         .map(|_| ())
 }
@@ -360,7 +360,7 @@ pub async fn on_departure(
 async fn departure_of(
     state: &AppState,
     did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Option<DepartureCause>, AppError> {
     let entry = crate::acl::get_acl_entry(&state.acl_ks, did).await?;
     let member = crate::members::storage::get_member(&state.members_ks, did).await?;
@@ -368,7 +368,9 @@ async fn departure_of(
         return Ok(Some(DepartureCause::Removed));
     }
     Ok(match entry {
-        Some(e) if e.is_expired(now.timestamp().max(0) as u64) => Some(DepartureCause::Expired),
+        Some(e) if e.is_expired(affinidi_time::unix_seconds(now).max(0) as u64) => {
+            Some(DepartureCause::Expired)
+        }
         Some(e) if e.is_suspended() => Some(DepartureCause::Suspended),
         Some(_) => None,
         // No entry, member row still in place: the entry was revoked. No entry and no member
@@ -382,7 +384,7 @@ async fn departure_of(
 /// Find departures nothing recorded — an ACL entry that expired, or a recording a crash cut
 /// off — among the members holding an admission or an open offer, and record each once it
 /// has been seen for [`GRACE`]. Answers how many removals were recorded.
-pub async fn reconcile(state: &AppState, now: DateTime<Utc>) -> Result<usize, AppError> {
+pub async fn reconcile(state: &AppState, now: SystemTime) -> Result<usize, AppError> {
     let cr = &state.community_rooms;
     let mut holding = HashSet::new();
     for room in cr.rooms().await? {
@@ -404,7 +406,11 @@ pub async fn reconcile(state: &AppState, now: DateTime<Utc>) -> Result<usize, Ap
         seen.retain(|did, _| departed.iter().any(|(d, _)| d == did));
         for (did, cause) in departed {
             let first = *seen.entry(did.clone()).or_insert(now);
-            if now - first >= GRACE {
+            // A first sighting after `now` (the clock stepped back) has not waited.
+            if now
+                .duration_since(first)
+                .is_ok_and(|seen_for| seen_for >= GRACE)
+            {
                 seen.remove(&did);
                 due.push((did, cause));
             }
@@ -429,14 +435,14 @@ pub struct DriveReport {
 }
 
 /// Drive every owed removal whose time has come.
-pub async fn drive(state: &AppState, now: DateTime<Utc>) -> Result<DriveReport, AppError> {
+pub async fn drive(state: &AppState, now: SystemTime) -> Result<DriveReport, AppError> {
     let mut report = DriveReport::default();
     // Once the VTA has not answered in a pass, the pass stops asking it: each ask waits out
     // its timeout, and the rows wait for the next pass without spending an attempt.
     let mut vta_down = false;
     for p in state.community_rooms.pending_removals().await? {
-        let due = DateTime::parse_from_rfc3339(&p.next_attempt_at)
-            .map(|t| t.with_timezone(&Utc) <= now)
+        let due = affinidi_time::parse_rfc3339(&p.next_attempt_at)
+            .map(|t| t <= now)
             .unwrap_or(true);
         if due {
             drive_one(
@@ -457,7 +463,7 @@ async fn drive_one(
     state: &AppState,
     room_id: &str,
     member: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
     vta_down: &mut bool,
     report: &mut DriveReport,
 ) -> Result<(), AppError> {
@@ -591,7 +597,7 @@ async fn drive_one(
 }
 
 /// One pass: find unrecorded departures, then drive what is owed.
-pub async fn run_once(state: &AppState, now: DateTime<Utc>) -> Result<DriveReport, AppError> {
+pub async fn run_once(state: &AppState, now: SystemTime) -> Result<DriveReport, AppError> {
     reconcile(state, now).await?;
     drive(state, now).await
 }
@@ -618,7 +624,7 @@ pub fn spawn(
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            if let Err(e) = run_once(&state, Utc::now()).await {
+            if let Err(e) = run_once(&state, vti_rooms::clock::now()).await {
                 tracing::warn!(error = %e, "community-room departure sweep failed");
             }
             tokio::select! {
@@ -636,10 +642,10 @@ mod tests {
 
     #[test]
     fn backoff_doubles_to_an_hour() {
-        assert_eq!(backoff(1), chrono::Duration::seconds(30));
-        assert_eq!(backoff(2), chrono::Duration::seconds(60));
-        assert_eq!(backoff(3), chrono::Duration::seconds(120));
-        assert_eq!(backoff(8), chrono::Duration::seconds(3600));
-        assert_eq!(backoff(u32::MAX), chrono::Duration::seconds(3600));
+        assert_eq!(backoff(1), Duration::from_secs(30));
+        assert_eq!(backoff(2), Duration::from_secs(60));
+        assert_eq!(backoff(3), Duration::from_secs(120));
+        assert_eq!(backoff(8), Duration::from_secs(3600));
+        assert_eq!(backoff(u32::MAX), Duration::from_secs(3600));
     }
 }

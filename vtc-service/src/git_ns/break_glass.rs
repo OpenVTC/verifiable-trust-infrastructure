@@ -26,8 +26,8 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 use tracing::{error, info, warn};
 use vtc_audit::{AuditEvent, GitNsBreakGlassData};
 use vti_common::capability_client::build_document;
@@ -213,7 +213,7 @@ fn notice_payload(
     row: &RightRow,
     event: Event,
     by: &str,
-    at: DateTime<Utc>,
+    at: SystemTime,
     statement: Option<&str>,
 ) -> Result<Value, AppError> {
     let mut v = json!({
@@ -254,7 +254,7 @@ async fn send_notice(state: &AppState, recipient: &str, payload: &Value) -> Resu
     vti_common::trust_task_push::state_delivery_expiry(
         &mut doc_value,
         crate::server::REMOVAL_NOTICE_DELIVER_BY,
-        std::time::SystemTime::from(chrono::Utc::now()),
+        vti_rooms::clock::now(),
     )?;
     signer.sign_operational_doc(&mut doc_value).await?;
     // An administrator who is away still needs to hear of it: the long window.
@@ -419,7 +419,7 @@ pub async fn right_break_glass(
 
     // Step 8.
     let effective_at = (st.break_glass.delay_seconds > 0)
-        .then(|| t + Duration::seconds(st.break_glass.delay_seconds as i64));
+        .then(|| vti_rooms::clock::add(t, Duration::from_secs(st.break_glass.delay_seconds)));
     let mut set = store::get_rights(&state.git_ns, &scope).await?;
     set.rows
         .retain(|r| !(r.subject == actor.did && r.right == right));
@@ -515,7 +515,7 @@ pub async fn right_ratify(
     let resource = ops::parse_resource(pj["resource"].as_str().unwrap_or_default())?;
     let subject = pj["subject"].as_str().unwrap_or_default().to_string();
     ops::did_core("subject", &subject)?;
-    let read_at = chrono::DateTime::<chrono::Utc>::from(p.break_glass_at.system_time());
+    let read_at = p.break_glass_at.system_time();
     let statement = p.statement.as_ref().map(|s| s.to_string());
 
     let _guard = store::write_lock().await;

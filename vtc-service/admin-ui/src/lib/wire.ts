@@ -2258,6 +2258,18 @@ export interface components {
             failedJobs: components["schemas"]["FailedSyncJob"][];
             registryDrift?: components["schemas"]["DriftSnapshot"] | null;
             /**
+             * @description Publication of the signed status lists (decision D7): each list is
+             *     signed when it changes and served as stored. `current` is `true` only
+             *     when the publisher's last look found the stored copy's digest equal to
+             *     the digest of the list and of the issuer now signing it; `false` before
+             *     the first look, while a change is unsigned (at key assurance level 2,
+             *     the community's VTA did not answer or refused — verifiers get the last
+             *     signed copy, so a revocation since then is not yet published), and
+             *     after a key rotation or raise until the list is signed again. Derived
+             *     at each look, so it goes `true` again once a signature lands (R6.2).
+             */
+            statusLists: components["schemas"]["PublicationStatus"][];
+            /**
              * @description What the document-versus-binary comparison actually *means*, from
              *     [`transport_capability::findings_for_build`](crate::transport_capability::findings_for_build)
              *     — the same list `vtc status` prints and the daemon logs at messaging
@@ -2869,6 +2881,36 @@ export interface components {
             url: string;
             /** Format: int32 */
             width: number;
+        };
+        /** @description One list's publication, as diagnostics report it. */
+        PublicationStatus: {
+            /**
+             * Format: int32
+             * @description Attempts failed in a row.
+             */
+            consecutiveFailures: number;
+            /**
+             * @description `true` only when the publisher's last look found the stored copy's
+             *     digest equal to the digest of the list as it stands and the issuer
+             *     that now signs it; `false` before any look, while the list is unsigned,
+             *     and after a rotation or raise until it is signed again. Goes `true`
+             *     again once a signature lands (R6.2).
+             */
+            current: boolean;
+            /**
+             * Format: date-time
+             * @description Since when signing has been failing.
+             */
+            failingSince?: string | null;
+            /** @description The last failure, as logged. */
+            lastError?: string | null;
+            /**
+             * Format: date-time
+             * @description When this process last stored a signed copy.
+             */
+            lastSignedAt?: string | null;
+            /** @description `revocation` or `suspension`. */
+            purpose: string;
         };
         /**
          * @description The messaging SDK's [`ReceiveHealth`], as a health endpoint reports it.
@@ -26363,6 +26405,24 @@ export interface components {
             /** @description The absolute DID URL of the verification method in the community's DID document that publishes `recipientKey`: its signing key, by role. */
             verificationMethod: string;
         };
+        /** @description Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework. */
+        VtcStorageCredentialsRecipientV0_4Ext: {
+            [key: string]: unknown;
+        };
+        /** @description The Ed25519 key the community opens a sealed block with, and where its DID document publishes it. */
+        VtcStorageCredentialsRecipientV0_4Response: {
+            /** @description The community's DID: the document's `issuer`, stated in the payload so the answer still names it once separated from its envelope. */
+            communityDid: string;
+            ext?: components["schemas"]["VtcStorageCredentialsRecipientV0_4Ext"];
+            /** @description The community's X-Wing (ML-KEM-768 + X25519) encapsulation key, 1216 bytes base64url without padding, for the post-quantum sealed transfer v2 (`vta-sealed-transfer/v2`). A producer that implements v2 SHOULD seal a credential to it rather than to `recipientKey`: a storage credential is long-lived, which is the case harvest-now-decrypt-later is about. It is authenticated exactly as `recipientKey` is, by the response's proof or an authenticated transport, and a producer MUST NOT accept one it could not accept `recipientKey` from. Absent from a community that opens v1 only. */
+            kemKey?: string;
+            /** @description The community's ML-KEM-1024 encapsulation key (US NIST FIPS 203), 1568 bytes base64url without padding, for the post-quantum sealed transfer v3 (`vta-sealed-transfer/v3`). A producer that implements v3 SHOULD seal a credential to it rather than to `kemKey` or `recipientKey`. It is authenticated exactly as `recipientKey` is, and a producer MUST NOT accept one it could not accept `recipientKey` from. A producer MUST NOT seal with another suite because this value fails to decode to an ML-KEM-1024 encapsulation key FIPS 203 §7.2 accepts: it refuses the response. Absent from a community that does not open v3. */
+            mlKem1024Key?: string;
+            /** @description That Ed25519 public key, as its `did:key`. A sealed block's recipient is this key's X25519 derivation, for a v1 seal. */
+            recipientKey: string;
+            /** @description The absolute DID URL of the verification method in the community's DID document that publishes `recipientKey`: its signing key, by role. Up to 8,192 characters, the bound the registry sets for a DID URL member. */
+            verificationMethod: string;
+        };
         /** @description Whether a config can authenticate now, and how — never the credential. `status`: `vta-account`, `ambient` and `sealed` are usable; `required` means the config cannot store until a credential is provided (a `sealed` config never set, or set before a restore, which carries no credential); `notAllowed` means the config's mode is one the community's host configuration no longer permits, so it cannot store until its `auth` is changed; `none` is a `local` config. */
         VtcStorageCredentialsSetV0_3CredentialState: {
             account?: components["schemas"]["VtcStorageCredentialsSetV0_3ExternalAccountId"];
@@ -27087,6 +27147,13 @@ export interface operations {
                 content: {
                     "application/json": unknown;
                 };
+            };
+            /** @description Not modified: If-None-Match names the current ETag */
+            304: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Unknown or unprovisioned purpose */
             404: {

@@ -141,13 +141,30 @@ pub(super) async fn verify_authorization(
         // the operator who has run `pnm acl create` already will have run it
         // for one of those against the other.
         Err(VtaError::Forbidden(detail)) => {
+            // A level-2 VTA provisions only for a super-admin (VTI-VTA-009):
+            // the scoped grant could never pass there, so name the one that
+            // does, and why.
+            let rolls_over = required_task.is_some();
+            let (hint, why) =
+                if super::grant::vta_provisioning_needs_super_admin(vta_did).await == Some(true) {
+                    (
+                        super::grant::super_admin_grant_command(setup_did, rolls_over, ask.holder),
+                        format!(
+                            " Why no --contexts: {}. {} {}",
+                            super::grant::SUPER_ADMIN_GRANT_WHY,
+                            super::grant::SUPER_ADMIN_GRANT_RISK,
+                            super::grant::LEVEL_ONE_ALTERNATIVE
+                        ),
+                    )
+                } else {
+                    (grant_hint(setup_did, ask, rolls_over), String::new())
+                };
             // Plain text, no markdown: this string is rendered verbatim into a
             // terminal checklist row, where `**that**` is four stray asterisks.
             let msg = format!(
-                "{setup_did} is not authorized on {vta_did}. Run `{}` against that VTA \
+                "{setup_did} is not authorized on {vta_did}. Run `{hint}` against that VTA \
                  — an ACL grant is per-VTA and one made on a different VTA does not \
-                 carry — and confirm {vta_did} is the VTA you meant. ({detail})",
-                grant_hint(setup_did, ask, required_task.is_some())
+                 carry — and confirm {vta_did} is the VTA you meant.{why} ({detail})"
             ) + &note;
             let _ = tx.send(VtaEvent::CheckDone(
                 DiagCheck::VerifyAuthorization,
@@ -292,6 +309,7 @@ mod tests {
                 private_key_multibase: secret,
                 vta_did: "did:key:zAgent".into(),
                 verification_method: None,
+                ml_dsa_65: None,
             },
             "token".into(),
         )

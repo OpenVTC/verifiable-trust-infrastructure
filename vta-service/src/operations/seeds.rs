@@ -48,8 +48,8 @@ pub async fn list_seeds(
             } else {
                 "active".into()
             },
-            created_at: std::time::SystemTime::from(r.created_at),
-            retired_at: r.retired_at.map(std::time::SystemTime::from),
+            created_at: r.created_at,
+            retired_at: r.retired_at,
         })
         .collect();
 
@@ -250,7 +250,7 @@ mod tests {
                 Arc::new(MockSeedStore(Mutex::new(Some(initial_seed))));
 
             // Bootstrap: create a seed record for generation 0 so rotation works
-            let now = chrono::Utc::now();
+            let now = crate::clock::now();
             save_seed_record(
                 &keys_ks,
                 &SeedRecord {
@@ -411,7 +411,7 @@ mod tests {
                 id: 0,
                 seed_hex: None,
                 seed_enc: None,
-                created_at: chrono::Utc::now(),
+                created_at: crate::clock::now(),
                 retired_at: None,
             },
         )

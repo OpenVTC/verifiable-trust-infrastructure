@@ -20,6 +20,7 @@
 //! members-list approach (M1.4.1) and trades a slightly noisier
 //! cursor for a stable page-size invariant.
 
+use crate::clock;
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
@@ -135,8 +136,8 @@ impl From<&Policy> for PolicyModuleResponse {
                 .unwrap_or_else(|| p.purpose.as_str().to_owned()),
             module: p.rego_source.clone(),
             version: p.version,
-            created_at: p.created_at.to_rfc3339(),
-            updated_at: p.activated_at.unwrap_or(p.created_at).to_rfc3339(),
+            created_at: clock::rfc3339_offset(p.created_at),
+            updated_at: clock::rfc3339_offset(p.activated_at.unwrap_or(p.created_at)),
             ext: serde_json::json!({
                 PURPOSE_EXT_KEY: p.purpose.as_str(),
                 "org.openvtc.sha256": hex::encode(p.sha256),

@@ -40,10 +40,10 @@
 #![allow(deprecated)]
 
 use super::routing::{Routes, on};
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 use trust_tasks_rs::{Payload, RejectReason, TrustTask};
 use vtc_audit::{AuditEvent, CommunityRoomChangedData, FieldChange};
 use vti_common::error::AppError;
@@ -168,12 +168,12 @@ pub(super) fn register(routes: Routes) -> Routes {
 
 // ─── shared ──────────────────────────────────────────────────────────────
 
-fn now() -> DateTime<Utc> {
-    Utc::now()
+fn now() -> SystemTime {
+    vti_rooms::clock::now()
 }
 
-fn rfc3339(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(t: SystemTime) -> String {
+    vti_rooms::clock::rfc3339_secs(t)
 }
 
 /// `payload`, read as the generated request type and written back: what the VTA is sent
@@ -586,7 +586,7 @@ async fn govern(
         .await
         .unwrap_or(None);
     let verified = room_policy::VerifiedRoomCreation::assemble(room_policy::RoomCreationFacts {
-        now: Utc::now(),
+        now: vti_rooms::clock::now(),
         actor: room_policy::Actor {
             did: actor.to_string(),
             role,
@@ -820,7 +820,10 @@ async fn handle_create(
         return reject;
     }
 
-    let authority_until = now() + chrono::Duration::days(i64::from(setup.authority_days));
+    let authority_until = vti_rooms::clock::add(
+        now(),
+        Duration::from_secs(u64::from(setup.authority_days) * 86_400),
+    );
     let (room_id, signing_key_id, did_path, vault_ids) =
         match mint_and_equip(&setup, &label, visibility, authority_until, state).await {
             Ok(v) => v,
@@ -843,7 +846,7 @@ async fn handle_create(
 
     // Item 4: only now, the one local write — the room as its host, owned by the
     // community, then the owner's record of it.
-    let at = Utc::now().timestamp().max(0) as u64;
+    let at = vti_rooms::clock::unix_secs(vti_rooms::clock::now());
     let room = vti_rooms::Room {
         room_id: room_id.clone(),
         owner_did: setup.community_did.clone(),
@@ -992,7 +995,7 @@ async fn mint_and_equip(
     setup: &Setup,
     label: &str,
     visibility: vti_rooms::Visibility,
-    authority_until: DateTime<Utc>,
+    authority_until: SystemTime,
     state: &AppState,
 ) -> Result<(String, String, Option<String>, (String, String)), CreateFailure> {
     let holder = &setup.holder;
@@ -1083,7 +1086,7 @@ async fn equip(
     room_id: &str,
     signing_key_id: &str,
     visibility: vti_rooms::Visibility,
-    authority_until: DateTime<Utc>,
+    authority_until: SystemTime,
 ) -> Result<(String, String), HolderError> {
     let holder = &setup.holder;
     let internal = |e: AppError| HolderError::Unavailable(e.to_string());
@@ -1604,7 +1607,7 @@ async fn handle_update(
     if changed {
         // Item 3, together or not at all: the host record first, put back if the owner's
         // record then cannot be written. A watch is never touched; the next signal reads it.
-        let at = Utc::now().timestamp().max(0) as u64;
+        let at = vti_rooms::clock::unix_secs(vti_rooms::clock::now());
         if delay_changed
             && let Err(e) =
                 vti_rooms::storage::set_signal_delay(&state.rooms_ks, &room_id, delay_after, at)
@@ -1737,9 +1740,7 @@ async fn handle_members_add(
     let room_id = checked.room_id.to_string();
     let member = checked.member.to_string();
     let actions: Vec<String> = checked.actions.0.iter().map(|a| a.to_string()).collect();
-    let valid_until = rfc3339(chrono::DateTime::<chrono::Utc>::from(
-        checked.valid_until.system_time(),
-    ));
+    let valid_until = rfc3339(checked.valid_until.system_time());
 
     let room = match owned(state, &doc, &room_id, c::ADD_NOT_FOUND).await {
         Ok(r) => r,
@@ -2280,9 +2281,7 @@ async fn handle_offers_list(
             let Some(renewal) = &r.renewal else {
                 continue;
             };
-            if chrono::DateTime::parse_from_rfc3339(&renewal.renews)
-                .is_ok_and(|t| t.with_timezone(&Utc) <= at)
-            {
+            if affinidi_time::parse_rfc3339(&renewal.renews).is_ok_and(|t| t <= at) {
                 continue;
             }
             let room = match state.community_rooms.room(&r.room_id).await {
@@ -2449,13 +2448,7 @@ async fn handle_memberships_list(
 
 /// The `RoomMembership` of `vtc/_shared/0.1/community-room` for one record, at `at`.
 /// `RoomMembership` (0.1), or `RoomMembershipV2` (0.2) with the room's own state.
-fn membership(
-    host: &str,
-    room: &OwnedRoom,
-    r: &MemberRecord,
-    at: DateTime<Utc>,
-    v2: bool,
-) -> Value {
+fn membership(host: &str, room: &OwnedRoom, r: &MemberRecord, at: SystemTime, v2: bool) -> Value {
     use crate::rooms::community_lifecycle::RoomState;
     // 0.1 has no `suspended`: the admission still is one.
     let state = if !v2 && r.state == MemberRecord::SUSPENDED {
@@ -2515,16 +2508,15 @@ fn membership(
 }
 
 /// Until when a repeated accept is answered with the kept Welcome, while it still is.
-fn repeat_accept_until(
-    room: &OwnedRoom,
-    r: &MemberRecord,
-    at: DateTime<Utc>,
-) -> Option<DateTime<Utc>> {
+fn repeat_accept_until(room: &OwnedRoom, r: &MemberRecord, at: SystemTime) -> Option<SystemTime> {
     if !sealed(room) || r.welcome.is_none() || !r.welcome_kept(at) {
         return None;
     }
-    let admitted = DateTime::parse_from_rfc3339(r.admitted_at.as_deref()?).ok()?;
-    Some(admitted.with_timezone(&Utc) + crate::rooms::community::WELCOME_KEPT)
+    let admitted = vti_rooms::clock::parse_rfc3339(r.admitted_at.as_deref()?)?;
+    Some(vti_rooms::clock::add(
+        admitted,
+        crate::rooms::community::WELCOME_KEPT,
+    ))
 }
 
 async fn handle_offers_accept(
@@ -2606,8 +2598,7 @@ async fn handle_offers_accept(
         };
     }
 
-    if DateTime::parse_from_rfc3339(&record.valid_until).is_ok_and(|v| v.with_timezone(&Utc) <= at)
-    {
+    if affinidi_time::parse_rfc3339(&record.valid_until).is_ok_and(|v| v <= at) {
         return refuse(
             &doc,
             c::ACCEPT_OFFER_EXPIRED,
@@ -3122,7 +3113,7 @@ async fn handle_remove_room(
     {
         return reject;
     }
-    let grace = chrono::Duration::days(i64::from(grace_days));
+    let grace = Duration::from_secs(u64::from(grace_days) * 86_400);
     let out = match lc::remove(state, &room_id, grace, &actor.did, &reason).await {
         Ok(o) => o,
         Err(r) => return lifecycle_refusal(state, &doc, &room_id, &codes, r).await,

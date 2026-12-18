@@ -6,9 +6,9 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::time::{Duration, SystemTime};
 use tower::ServiceExt;
 use trust_tasks_rs::TrustTask;
 use uuid::Uuid;
@@ -77,8 +77,8 @@ fn accepted_ids(dir: &std::path::Path) -> vti_common::store::KeyspaceHandle {
 /// A registration of `community`'s election `id` on the box `service_did`.
 fn registration(community: &Identity, service_did: &str, id: &str) -> Value {
     let reg = Registrar::generate(&community.did, &mut StdRng::seed_from_u64(1)).unwrap();
-    let now = Utc::now();
-    let t = |d: chrono::DateTime<Utc>| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let now = SystemTime::now();
+    let t = |d: SystemTime| affinidi_time::format_rfc3339_secs(d).unwrap();
     let manifest = json!({
         "electionId": id,
         "community": community.did,
@@ -87,9 +87,9 @@ fn registration(community: &Identity, service_did: &str, id: &str) -> Value {
             "minSelections": 1, "maxSelections": 1, "optional": false }],
         "secrecy": "open",
         "roll": { "rule": "members" },
-        "registrationOpensAt": t(now - Duration::days(2)),
-        "votingOpensAt": t(now - Duration::hours(1)),
-        "votingClosesAt": t(now + Duration::days(1)),
+        "registrationOpensAt": t(now - Duration::from_secs(2 * 86_400)),
+        "votingOpensAt": t(now - Duration::from_secs(3600)),
+        "votingClosesAt": t(now + Duration::from_secs(86_400)),
         "revote": "replace",
         "board": { "visibility": "public", "auditors": [] },
         "ballotBox": service_did,
@@ -468,7 +468,7 @@ async fn doc_at(
         "id": format!("urn:uuid:{}", Uuid::new_v4()),
         "type": format!("https://trusttasks.org/spec/voting/{task}/{version}#request"),
         "recipient": to,
-        "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": affinidi_time::format_rfc3339_secs(SystemTime::now()).unwrap(),
         "payload": payload,
     });
     if let Some(s) = signer {
@@ -499,7 +499,7 @@ async fn an_election_over_http_with_a_restart() {
 
     let community = Identity::from_seed(&[7; 32]).unwrap();
     let reg = Registrar::generate(&community.did, &mut StdRng::seed_from_u64(1)).unwrap();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let manifest = json!({
         "electionId": "board-2027",
         "community": community.did,
@@ -508,9 +508,9 @@ async fn an_election_over_http_with_a_restart() {
             "minSelections": 1, "maxSelections": 1, "optional": false }],
         "secrecy": "open",
         "roll": { "rule": "members" },
-        "registrationOpensAt": (now - Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "votingOpensAt": (now - Duration::hours(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "votingClosesAt": (now + Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "registrationOpensAt": affinidi_time::format_rfc3339_secs(now - Duration::from_secs(2 * 86_400)).unwrap(),
+        "votingOpensAt": affinidi_time::format_rfc3339_secs(now - Duration::from_secs(3600)).unwrap(),
+        "votingClosesAt": affinidi_time::format_rfc3339_secs(now + Duration::from_secs(86_400)).unwrap(),
         "revote": "replace",
         "board": { "visibility": "public", "auditors": [] },
         "ballotBox": service_did,
@@ -711,7 +711,7 @@ async fn a_reply_is_never_answered() {
             "type": type_uri,
             "issuer": "did:key:z6MkOther",
             "recipient": st.identity.did,
-            "issuedAt": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": affinidi_time::format_rfc3339_secs(SystemTime::now()).unwrap(),
             "payload": {},
         });
         let bytes = serde_json::to_vec(&reply).unwrap();
@@ -734,7 +734,7 @@ async fn trustees_enrol_over_http() {
         .map(|i| Identity::from_seed(&[20 + i; 32]).unwrap())
         .collect();
     let reg = Registrar::generate(&community.did, &mut StdRng::seed_from_u64(2)).unwrap();
-    let now = Utc::now();
+    let now = SystemTime::now();
     let manifest = json!({
         "electionId": "sealed-2027",
         "community": community.did,
@@ -744,9 +744,9 @@ async fn trustees_enrol_over_http() {
         "secrecy": "sealed",
         "trustees": { "dids": trustees.iter().map(|t| t.did.clone()).collect::<Vec<_>>(), "threshold": 2 },
         "roll": { "rule": "members" },
-        "registrationOpensAt": (now - Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "votingOpensAt": (now + Duration::days(1)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        "votingClosesAt": (now + Duration::days(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "registrationOpensAt": affinidi_time::format_rfc3339_secs(now - Duration::from_secs(86_400)).unwrap(),
+        "votingOpensAt": affinidi_time::format_rfc3339_secs(now + Duration::from_secs(86_400)).unwrap(),
+        "votingClosesAt": affinidi_time::format_rfc3339_secs(now + Duration::from_secs(2 * 86_400)).unwrap(),
         "revote": "replace",
         "board": { "visibility": "public", "auditors": [] },
         "ballotBox": service_did,
@@ -1154,7 +1154,8 @@ async fn a_communitys_request_older_than_the_acceptance_window_is_refused() {
     let mut old = doc("election/register", &service_did, None, register.clone()).await;
     old["issuer"] = json!(community.did);
     old["issuedAt"] = json!(
-        (Utc::now() - Duration::minutes(20)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        affinidi_time::format_rfc3339_secs(SystemTime::now() - Duration::from_secs(20 * 60))
+            .unwrap()
     );
     let (status, answer) = send(&svc, sign(old, &community).await).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
@@ -1163,7 +1164,8 @@ async fn a_communitys_request_older_than_the_acceptance_window_is_refused() {
     let mut recent = doc("election/register", &service_did, None, register).await;
     recent["issuer"] = json!(community.did);
     recent["issuedAt"] = json!(
-        (Utc::now() - Duration::minutes(5)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        affinidi_time::format_rfc3339_secs(SystemTime::now() - Duration::from_secs(5 * 60))
+            .unwrap()
     );
     let (status, answer) = send(&svc, sign(recent, &community).await).await;
     assert_eq!(status, StatusCode::OK, "{answer}");

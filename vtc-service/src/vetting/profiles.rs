@@ -56,10 +56,12 @@ use std::num::NonZeroU64;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, NaiveDate, Utc};
+use std::time::SystemTime;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
+use vti_rooms::clock::Day;
 
 use crate::endorsements::VETTER_GRANT_ROW_TYPE;
 use crate::endorsements::{Endorsement, endorsements_by_type};
@@ -97,10 +99,12 @@ pub struct StoredProfile {
     /// The profile as published: the `vtc/vetting/vetters/profile/0.1` payload.
     pub profile: profile_wire::Payload,
     /// When it was published.
-    pub updated_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub updated_at: SystemTime,
     /// The publishing document's `issuedAt`, when it carried one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub issued_at: Option<DateTime<Utc>>,
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub issued_at: Option<SystemTime>,
 }
 
 impl StoredProfile {
@@ -114,7 +118,7 @@ impl StoredProfile {
             languages: p.languages.iter().map(|l| l.as_str().to_owned()).collect(),
             methods: p.methods.0.clone(),
             event_count: u32::try_from(p.events.len()).unwrap_or(u32::MAX),
-            updated_at: std::time::SystemTime::from(self.updated_at),
+            updated_at: self.updated_at,
         }
     }
 }
@@ -175,11 +179,11 @@ pub async fn publish(
     state: &AppState,
     vetter_did: &str,
     body: &profile_wire::Payload,
-    issued_at: Option<DateTime<Utc>>,
+    issued_at: Option<SystemTime>,
 ) -> Result<profile_wire::Response, AppError> {
     body.check_shape()
         .map_err(|e| AppError::Validation(e.to_string()))?;
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let stored = StoredProfile {
         vetter_did: vetter_did.to_string(),
         profile: body.clone(),
@@ -240,7 +244,7 @@ pub(crate) async fn delete_unless_granted_locked(
     vetter_did: &str,
     reason: &str,
 ) -> Result<bool, AppError> {
-    if vetters::live_grant(state, vetter_did, Utc::now())
+    if vetters::live_grant(state, vetter_did, vti_rooms::clock::now())
         .await?
         .is_some()
     {
@@ -298,8 +302,8 @@ pub async fn list(
     )
     .unwrap_or(usize::MAX)
     .max(1);
-    let now = Utc::now();
-    let today = now.date_naive();
+    let now = vti_rooms::clock::now();
+    let today = Day::of(now);
 
     let live = vetters::live_grants(state, now).await?;
     let mut rows: Vec<(SortKey, list_wire::ListedVetter)> = Vec::new();
@@ -370,7 +374,7 @@ pub async fn show(
     body: &show_wire::Payload,
 ) -> Result<show_wire::Response, AppError> {
     let vetter_did = body.vetter_did.as_str();
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
 
     let mut builder = show_wire::Response::builder()
         .vetter_did(
@@ -449,7 +453,7 @@ fn build_show(builder: show_wire::builder::Response) -> Result<show_wire::Respon
 /// names and DIDs by Unicode code point.
 #[derive(Debug, PartialEq, Eq)]
 struct SortKey {
-    event_date: Option<NaiveDate>,
+    event_date: Option<Day>,
     name: Option<String>,
     did: String,
 }
@@ -481,8 +485,8 @@ impl PartialOrd for SortKey {
 fn matches(
     profile: &profile_wire::Payload,
     body: &list_wire::Payload,
-    today: NaiveDate,
-) -> Option<Option<NaiveDate>> {
+    today: Day,
+) -> Option<Option<Day>> {
     if let Some(language) = &body.language {
         let wanted = language.to_ascii_lowercase();
         let prefix = format!("{wanted}-");
@@ -531,24 +535,22 @@ fn matches(
     profile
         .events
         .iter()
-        .filter(|e| crate::tt_dates::to_naive_date(&e.end_date.0) >= today)
+        .filter(|e| crate::tt_dates::to_day(&e.end_date.0) >= today)
         .filter(|e| {
             body.event_from.as_ref().is_none_or(|from| {
-                crate::tt_dates::to_naive_date(&e.end_date.0)
-                    >= crate::tt_dates::to_naive_date(&from.0)
+                crate::tt_dates::to_day(&e.end_date.0) >= crate::tt_dates::to_day(&from.0)
             })
         })
         .filter(|e| {
             body.event_to.as_ref().is_none_or(|to| {
-                crate::tt_dates::to_naive_date(&e.start_date.0)
-                    <= crate::tt_dates::to_naive_date(&to.0)
+                crate::tt_dates::to_day(&e.start_date.0) <= crate::tt_dates::to_day(&to.0)
             })
         })
         .filter(|e| {
             name.as_deref()
                 .is_none_or(|n| e.name.to_lowercase().contains(n))
         })
-        .map(|e| crate::tt_dates::to_naive_date(&e.start_date.0))
+        .map(|e| crate::tt_dates::to_day(&e.start_date.0))
         .min()
         .map(Some)
 }
@@ -566,8 +568,8 @@ fn same_text(a: &str, b: &str) -> bool {
 /// reaching an applicant.
 fn listed(
     stored: StoredProfile,
-    grant_valid_until: DateTime<Utc>,
-    today: NaiveDate,
+    grant_valid_until: SystemTime,
+    today: Day,
 ) -> Result<list_wire::ListedVetter, AppError> {
     let internal =
         |e: &dyn std::fmt::Display| AppError::Internal(format!("vetter listing row: {e}"));
@@ -575,7 +577,7 @@ fn listed(
         .profile
         .events
         .iter()
-        .filter(|e| crate::tt_dates::to_naive_date(&e.end_date.0) >= today)
+        .filter(|e| crate::tt_dates::to_day(&e.end_date.0) >= today)
         .collect();
     let events = serde_json::to_value(current).map_err(|e| internal(&e))?;
     let mut row = serde_json::to_value(&stored.profile).map_err(|e| internal(&e))?;
@@ -590,11 +592,11 @@ fn listed(
     fields.insert("vetterDid".into(), Value::String(stored.vetter_did));
     fields.insert(
         "grantValidUntil".into(),
-        serde_json::to_value(grant_valid_until).map_err(|e| internal(&e))?,
+        Value::String(vti_rooms::clock::rfc3339(grant_valid_until)),
     );
     fields.insert(
         "updatedAt".into(),
-        serde_json::to_value(stored.updated_at).map_err(|e| internal(&e))?,
+        Value::String(vti_rooms::clock::rfc3339(stored.updated_at)),
     );
     serde_json::from_value(row).map_err(|e| internal(&e))
 }
@@ -641,8 +643,8 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
-    fn today() -> NaiveDate {
-        NaiveDate::from_ymd_opt(2026, 9, 11).unwrap()
+    fn today() -> Day {
+        Day::from_ymd(2026, 9, 11).unwrap()
     }
 
     fn carol() -> profile_wire::Payload {
@@ -713,7 +715,7 @@ mod tests {
             }
             matches(&p, &filter(f), today())
         };
-        let d = |s: &str| Some(Some(s.parse::<NaiveDate>().unwrap()));
+        let d = |s: &str| Some(Some(s.parse::<Day>().unwrap()));
         // Overlap at either end counts.
         assert_eq!(
             date(Some("2026-10-08"), Some("2026-10-20"), None),
@@ -787,10 +789,10 @@ mod tests {
         let stored = StoredProfile {
             vetter_did: "did:key:zCarol".into(),
             profile: carol(),
-            updated_at: Utc::now(),
+            updated_at: vti_rooms::clock::now(),
             issued_at: None,
         };
-        let row = listed(stored, Utc::now(), today()).unwrap();
+        let row = listed(stored, vti_rooms::clock::now(), today()).unwrap();
         let names: Vec<&str> = row.events.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["Kernel Maintainer Summit", "Plumbers"]);
         assert_eq!(row.methods.0, vec![list_wire::VettingMethod::InPerson]);

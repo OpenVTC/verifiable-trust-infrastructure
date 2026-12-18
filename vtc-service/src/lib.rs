@@ -34,6 +34,9 @@ pub mod boards;
 pub mod booking;
 pub mod capability_modules;
 pub mod ceremony;
+#[cfg(test)]
+mod chrono_wire_fixtures;
+pub mod clock;
 pub mod community;
 pub mod community_events;
 pub mod community_payments;

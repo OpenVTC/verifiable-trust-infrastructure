@@ -113,6 +113,7 @@ async fn acl_lifecycle_round_trips_through_the_real_client() {
                 allowed_keys: None,
                 capabilities: None,
                 purposes: None,
+                attestation_grants: None,
             },
         )
         .await
@@ -237,6 +238,233 @@ async fn acl_step_up_require_is_refused_rather_than_stored() {
     );
 }
 
+/// DID-qualified `sign-attestation` grants (Appendix C.2, VTI-ACL-035) round
+/// trip through the real client: written by `acl/grant/0.3` on an
+/// `application` entry, read back as grants and never as a name in the
+/// narrowing, kept when another member of the entry changes — the narrowing
+/// included, which travels in the same wire member — and removed only when
+/// asked.
+#[tokio::test]
+async fn acl_attestation_grants_round_trip_through_the_real_client() {
+    let mock = MockVta::start().await;
+    let client = admin_client(&mock).await;
+    let own = mock.vta_did().to_string();
+    let service = "did:key:z6MkAttestingServiceProcess";
+
+    // ── grant: a super-admin confers the VTA's own seal ────────────────
+    let created = client
+        .create_acl(
+            CreateAclRequest::new(service, "application")
+                .contexts(vec!["ctx1".into()])
+                .attestation_grants(vec![own.clone()]),
+        )
+        .await
+        .expect("a super-admin writes an own-identity grant");
+    assert_eq!(created.attestation_grants(), std::slice::from_ref(&own));
+    assert!(
+        !created
+            .capabilities()
+            .iter()
+            .any(|c| c == "sign-attestation"),
+        "a qualified grant is not the unqualified capability: {:?}",
+        created.capabilities()
+    );
+
+    // ── show and list read it the same way ─────────────────────────────
+    let shown = client.get_acl(service).await.expect("show");
+    assert_eq!(shown.attestation_grants(), std::slice::from_ref(&own));
+    let listed = client.list_acl(None).await.expect("list");
+    let row = listed
+        .entries
+        .iter()
+        .find(|e| e.did == service)
+        .expect("listed");
+    assert_eq!(row.attestation_grants(), std::slice::from_ref(&own));
+
+    // ── another member changes; the grant stays ────────────────────────
+    let relabelled = client
+        .update_acl(
+            service,
+            UpdateAclRequest {
+                label: Some("community service".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("label update");
+    assert_eq!(relabelled.attestation_grants(), std::slice::from_ref(&own));
+
+    // The narrowing shares the wire member: changing it must not drop the
+    // grant, which the client carries over from the stored entry.
+    let narrowed = client
+        .update_acl(
+            service,
+            UpdateAclRequest {
+                capabilities: Some(vec!["sign".into(), "vault-read".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("narrowing update");
+    assert_eq!(narrowed.attestation_grants(), std::slice::from_ref(&own));
+    let mut caps = narrowed.capabilities();
+    caps.sort();
+    assert_eq!(caps, ["sign".to_string(), "vault-read".to_string()]);
+
+    // And changing the grants keeps the narrowing.
+    let cleared = client
+        .update_acl(
+            service,
+            UpdateAclRequest {
+                attestation_grants: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("clearing the grants");
+    assert!(cleared.attestation_grants().is_empty());
+    let mut caps = cleared.capabilities();
+    caps.sort();
+    assert_eq!(caps, ["sign".to_string(), "vault-read".to_string()]);
+
+    let regranted = client
+        .update_acl(
+            service,
+            UpdateAclRequest {
+                attestation_grants: Some(vec![own.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("granting again by update");
+    assert_eq!(regranted.attestation_grants(), std::slice::from_ref(&own));
+}
+
+/// A grant named in both spellings — `sign-attestation@<DID>` in
+/// `capabilities` and `attestation_grants` — is refused before anything is
+/// sent, and the entry is left as it was (#3358 review N2).
+#[tokio::test]
+async fn acl_attestation_grant_named_both_ways_is_refused() {
+    let mock = MockVta::start().await;
+    let client = admin_client(&mock).await;
+    let own = mock.vta_did().to_string();
+    let service = "did:key:z6MkGrantNamedTwice";
+    client
+        .create_acl(CreateAclRequest::new(service, "application").contexts(vec!["ctx1".into()]))
+        .await
+        .expect("entry without a grant");
+
+    let err = client
+        .update_acl(
+            service,
+            UpdateAclRequest {
+                capabilities: Some(vec![format!("sign-attestation@{own}")]),
+                attestation_grants: Some(vec![own.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("one spelling per update");
+    assert!(
+        matches!(&err, vta_sdk::error::VtaError::Validation(m) if m.contains("one form")),
+        "{err:?}"
+    );
+    let shown = client.get_acl(service).await.expect("show");
+    assert!(shown.attestation_grants().is_empty());
+
+    #[cfg(feature = "cli-synthesis")]
+    {
+        let message = vta_cli_common::commands::acl::cmd_acl_update(
+            &client,
+            service,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(vec![format!("sign-attestation@{own}")]),
+            None,
+            Some(vec![own.clone()]),
+            None,
+        )
+        .await
+        .expect_err("the CLI refuses both flags")
+        .to_string();
+        assert!(
+            message.contains("--capabilities sign-attestation@<did>")
+                && message.contains("--attestation-grant <did>"),
+            "{message}"
+        );
+    }
+}
+
+/// A writer who may not confer the grant is refused `permissionDenied`, and
+/// `pnm acl update` turns the refusal into the command a super-admin runs
+/// (Appendix C.2 `may_confer_own_identity`; the operator-errors rule).
+#[cfg(feature = "cli-synthesis")]
+#[tokio::test]
+async fn acl_attestation_grant_refusal_names_the_fix() {
+    let mock = MockVta::start().await;
+    let client = admin_client(&mock).await;
+    let own = mock.vta_did().to_string();
+    let service = "did:key:z6MkServiceWithoutSeal";
+    client
+        .create_acl(CreateAclRequest::new(service, "application").contexts(vec!["ctx1".into()]))
+        .await
+        .expect("entry without a grant");
+
+    // A context administrator holds sign-attestation by role within its
+    // scope, never for the VTA's own identity, and cannot confer that.
+    let ctx_admin = mock
+        .signing_client(0x31, "admin", vec!["ctx1".into()])
+        .await;
+    let err = ctx_admin
+        .update_acl(
+            service,
+            UpdateAclRequest {
+                attestation_grants: Some(vec![own.clone()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect_err("a context admin cannot hand out the VTA's seal");
+    assert!(
+        matches!(err, vta_sdk::error::VtaError::Forbidden(_))
+            || err.rejection_code() == Some("permissionDenied"),
+        "refused as permissionDenied, got {err:?}"
+    );
+
+    let message = vta_cli_common::commands::acl::cmd_acl_update(
+        &ctx_admin,
+        service,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(vec![own.clone()]),
+        None,
+    )
+    .await
+    .expect_err("the CLI reports the refusal")
+    .to_string();
+    assert!(
+        message.contains(&format!("acl update {service} --attestation-grant {own}")),
+        "the refusal names the command to run: {message}"
+    );
+    assert!(message.contains("super-admin"), "{message}");
+
+    // Nothing was written.
+    let shown = client.get_acl(service).await.expect("show");
+    assert!(shown.attestation_grants().is_empty());
+}
+
 // ── Config ──────────────────────────────────────────────────────────
 
 /// The config registry round-trips, and identity is readable but not writable.
@@ -354,7 +582,7 @@ async fn audit_list_round_trips_through_the_real_client() {
         "eventId must survive: {entry:?}"
     );
     assert!(
-        chrono::DateTime::parse_from_rfc3339(&entry.recorded_at).is_ok(),
+        affinidi_time::parse_rfc3339(&entry.recorded_at).is_ok(),
         "recordedAt must be RFC 3339, got {:?}",
         entry.recorded_at
     );
@@ -470,8 +698,8 @@ async fn webvh_get_did_round_trips_after_the_get_log_fold() {
         log_entry_count: 1,
         pre_rotation_count: 0,
         next_fragment_id: 1,
-        created_at: std::time::SystemTime::from(chrono::Utc::now()),
-        updated_at: std::time::SystemTime::from(chrono::Utc::now()),
+        created_at: affinidi_time::now(),
+        updated_at: affinidi_time::now(),
     };
     vta_service::webvh_store::store_did(&mock.ctx.webvh_ks, &record)
         .await
@@ -512,7 +740,7 @@ async fn webvh_get_did_round_trips_after_the_get_log_fold() {
                 serde_json::from_value(serde_json::json!({
                     "id": format!("urn:uuid:webvh-get-{include_log}"),
                     "type": vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0,
-                    "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
                     "issuer": issuer,
                     "recipient": recipient,
                     "payload": { "did": did, "includeLog": include_log },
@@ -737,6 +965,7 @@ async fn acl_change_role_compare_and_swaps() {
                 allowed_keys: None,
                 capabilities: None,
                 purposes: None,
+                attestation_grants: None,
             },
         )
         .await

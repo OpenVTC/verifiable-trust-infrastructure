@@ -39,8 +39,8 @@ use affinidi_did_resolver_cache_sdk::DIDCacheClient;
 use affinidi_openid4vp::{CandidateCredential, ClaimPathSegment, DcqlQuery, Oid4vpError};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
 use serde_json::Value;
+use std::time::SystemTime;
 use uuid::Uuid;
 use vta_sdk::protocols::credential_exchange::Oid4vpSession;
 use vta_sdk::protocols::credential_exchange::{IssueBody, PresentBody, QueryBody, RequestBody};
@@ -72,7 +72,7 @@ pub async fn receive_issued_credential(
     issue: &IssueBody,
     did_resolver: Option<&DIDCacheClient>,
     source: Option<String>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<StoredCredential, AppError> {
     if issue.sealed.is_some() {
         return Err(AppError::Validation(
@@ -102,7 +102,7 @@ async fn store_issued_credential(
     credential: &Value,
     did_resolver: Option<&DIDCacheClient>,
     source: Option<String>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<StoredCredential, AppError> {
     let id = format!("urn:uuid:{}", Uuid::new_v4());
 
@@ -213,7 +213,7 @@ pub async fn receive_sealed_issued_credential(
     expect_digest: Option<&str>,
     did_resolver: Option<&DIDCacheClient>,
     source: Option<String>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<StoredCredential, AppError> {
     use vta_sdk::sealed_transfer::{SealedPayloadV1, armor, open_bundle};
 
@@ -309,7 +309,7 @@ pub async fn build_credential_request_for_offer(
     auth: &AuthClaims,
     offer: &affinidi_openid4vci::CredentialOffer,
     subject_did: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<RequestBody, AppError> {
     use affinidi_sd_jwt::signer::JwtSigner;
 
@@ -346,7 +346,7 @@ pub async fn build_credential_request_for_offer(
     let payload = serde_json::json!({
         "iss": subject_did,
         "aud": offer.credential_issuer,
-        "iat": now.timestamp(),
+        "iat": crate::clock::unix_secs(now),
         "nonce": pre_auth_code,
     });
     let proof_jwt = keys
@@ -641,7 +641,7 @@ async fn present_single(
     verifier_aud: &str,
     iat_unix: u64,
     status_resolver: Option<&dyn crate::vault::status::StatusListResolver>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, AppError> {
     match &stored.format {
         CredentialFormat::SdJwtVc => {
@@ -848,7 +848,7 @@ async fn present_matched_set(
     query: &QueryBody,
     verifier_did: &str,
     status_resolver: Option<&dyn crate::vault::status::StatusListResolver>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<PresentBody, AppError> {
     // Everything the requesting party supplied that the mdoc path signs over
     // is checked here, before the loop mints any consent or signs anything:
@@ -889,7 +889,7 @@ async fn present_matched_set(
             .iter()
             .filter_map(|path| path.last().cloned())
             .collect();
-        let valid_until = now + chrono::Duration::minutes(5);
+        let valid_until = now + std::time::Duration::from_secs(5 * 60);
 
         // Holder identity is format-shaped, not universal. Every other format
         // names its holder as a subject DID; an mdoc names a device *key*, so
@@ -978,7 +978,7 @@ async fn present_matched_set(
                 &keys.signer,
                 &query.nonce,
                 verifier_did,
-                now.timestamp() as u64,
+                crate::clock::unix_secs(now) as u64,
                 status_resolver,
                 now,
             )
@@ -1116,7 +1116,7 @@ pub async fn present_query(
     verifier_did: &str,
     policy: &ConsentPolicy,
     status_resolver: Option<&dyn crate::vault::status::StatusListResolver>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<PresentOutcome, AppError> {
     // A malformed session is refused before anything is matched or deferred,
     // so a pending record never carries one (VTI-B071).
@@ -1261,10 +1261,12 @@ pub mod pending {
         /// Lifecycle state.
         pub status: PendingStatus,
         /// When the deferral was recorded.
-        pub created_at: DateTime<Utc>,
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        pub created_at: SystemTime,
         /// After this the deferral is stale — approval refuses (the verifier's
         /// nonce is no longer fresh).
-        pub expires_at: DateTime<Utc>,
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        pub expires_at: SystemTime,
     }
 
     /// Persist (or overwrite) a pending-presentation record.
@@ -1312,7 +1314,7 @@ pub mod pending {
     /// Tolerant by design (mirrors the steady-state list paths): one bad or
     /// stuck row never aborts the whole pass — a delete that errors is left for
     /// the next pass rather than failing the sweep.
-    pub async fn sweep(vault: &KeyspaceHandle, now: DateTime<Utc>) -> Result<usize, AppError> {
+    pub async fn sweep(vault: &KeyspaceHandle, now: SystemTime) -> Result<usize, AppError> {
         let raw = vault.prefix_iter_raw(PREFIX.as_bytes().to_vec()).await?;
         let mut removed = 0usize;
         for (k, v) in raw {
@@ -1352,7 +1354,7 @@ pub async fn defer_presentation(
     verifier_did: &str,
     requested: Vec<RequestedCredential>,
     query: &QueryBody,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<pending::PendingPresentation, AppError> {
     let record = pending::PendingPresentation {
         id: id.to_string(),
@@ -1363,7 +1365,7 @@ pub async fn defer_presentation(
         status: pending::PendingStatus::Pending,
         created_at: now,
         // The verifier's nonce ages out; keep the approval window bounded.
-        expires_at: now + chrono::Duration::hours(24),
+        expires_at: now + std::time::Duration::from_secs(24 * 3600),
     };
     pending::put(vault, &record).await?;
     Ok(record)
@@ -1387,7 +1389,7 @@ pub async fn approve_pending_presentation(
     auth: &AuthClaims,
     id: &str,
     status_resolver: Option<&dyn crate::vault::status::StatusListResolver>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<PresentBody, AppError> {
     let record = pending::get(vault, id)
         .await?
@@ -1404,7 +1406,7 @@ pub async fn approve_pending_presentation(
     if now >= record.expires_at {
         return Err(AppError::Validation(format!(
             "pending presentation `{id}` expired at {} — the verifier must re-ask",
-            record.expires_at
+            crate::clock::display(record.expires_at)
         )));
     }
 
@@ -1618,11 +1620,10 @@ fn subject_claims(stored: &StoredCredential) -> Result<SubjectClaims, AppError> 
 /// Whether `stored` may be presented at `now`, before anything is recorded: its
 /// lifecycle, its stored status and its validity period. A status list is
 /// re-read later, by the presentation gate itself.
-fn presentable_now(stored: &StoredCredential, now: DateTime<Utc>) -> bool {
+fn presentable_now(stored: &StoredCredential, now: SystemTime) -> bool {
     let within = |bound: Option<&str>, before: bool| {
         bound.is_none_or(|t| {
-            t.parse::<DateTime<Utc>>()
-                .is_ok_and(|t| if before { now >= t } else { now < t })
+            crate::clock::parse(t).is_some_and(|t| if before { now >= t } else { now < t })
         })
     };
     stored.is_active()
@@ -1678,7 +1679,7 @@ pub async fn present_to_audience(
     nonce: &str,
     claims: &[String],
     purpose: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<PresentedTo, PresentToError> {
     present_named(
         state,
@@ -1705,7 +1706,7 @@ async fn present_named(
     nonce: &str,
     claims: &[String],
     purpose: Option<&str>,
-    now: DateTime<Utc>,
+    now: SystemTime,
     subject_only: bool,
 ) -> Result<PresentedTo, PresentToError> {
     let stored = vault::storage::get(state.vault_ks, credential_id)
@@ -1791,7 +1792,7 @@ async fn present_named(
             verifier_did: audience,
             purpose: purpose.unwrap_or("vault/credentials/present"),
             claims: claims.to_vec(),
-            valid_until: now + chrono::Duration::minutes(5),
+            valid_until: now + std::time::Duration::from_secs(5 * 60),
         },
         &keys.signer,
     )
@@ -1805,7 +1806,7 @@ async fn present_named(
         &keys.signer,
         nonce,
         audience,
-        now.timestamp() as u64,
+        crate::clock::unix_secs(now) as u64,
         state.status_list_resolver,
         now,
     )
@@ -1843,7 +1844,7 @@ pub async fn presentable_as(
     auth: &AuthClaims,
     credential_id: &str,
     subject: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<StoredCredential, PresentToError> {
     let stored = vault::storage::get(state.vault_ks, credential_id)
         .await?
@@ -1880,7 +1881,7 @@ pub async fn present_least(
     audience: &str,
     nonce: &str,
     purpose: &str,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<PresentedTo, PresentToError> {
     let stored = vault::storage::get(state.vault_ks, credential_id)
         .await?
@@ -2002,8 +2003,8 @@ mod tests {
                 parent: None,
                 base_path: "m/26'/2'/0'".into(),
                 index: 0,
-                created_at: std::time::SystemTime::from(Utc::now()),
-                updated_at: std::time::SystemTime::from(Utc::now()),
+                created_at: crate::clock::now(),
+                updated_at: crate::clock::now(),
                 context_policy: None,
             },
         )
@@ -2060,8 +2061,8 @@ mod tests {
                 parent: None,
                 base_path: "m/26'/2'/7'".into(),
                 index: 7,
-                created_at: std::time::SystemTime::from(Utc::now()),
-                updated_at: std::time::SystemTime::from(Utc::now()),
+                created_at: crate::clock::now(),
+                updated_at: crate::clock::now(),
                 context_policy: Some(vta_sdk::context_policy::ContextPolicy {
                     trusted_verifiers: Some(
                         ["did:web:approved.example".to_string()]
@@ -2081,7 +2082,7 @@ mod tests {
             ..Default::default()
         };
         let query = membership_query();
-        let now = Utc::now();
+        let now = crate::clock::now();
 
         // Forbidden verifier → the only match is excluded → NotFound.
         let forbidden = present_query(
@@ -2197,10 +2198,15 @@ mod tests {
         .expect("mint SD-JWT-VC");
 
         let body = issue_body(Value::String(compact), None);
-        let cred =
-            receive_issued_credential(&vault, &body, None, Some("thread-1".into()), Utc::now())
-                .await
-                .expect("receive issued SD-JWT-VC");
+        let cred = receive_issued_credential(
+            &vault,
+            &body,
+            None,
+            Some("thread-1".into()),
+            crate::clock::now(),
+        )
+        .await
+        .expect("receive issued SD-JWT-VC");
         assert_eq!(cred.format, CredentialFormat::SdJwtVc);
         assert_eq!(cred.subject_did.as_deref(), Some(subject.as_str()));
         assert!(
@@ -2217,7 +2223,7 @@ mod tests {
         // The plaintext receive path now redirects a `sealed` bundle to the
         // dedicated opener rather than claiming it is unimplemented.
         let body = issue_body(Value::Null, Some("-----BEGIN VTA SEALED-----…".into()));
-        let err = receive_issued_credential(&vault, &body, None, None, Utc::now())
+        let err = receive_issued_credential(&vault, &body, None, None, crate::clock::now())
             .await
             .unwrap_err();
         assert!(
@@ -2289,7 +2295,7 @@ mod tests {
             Some(&digest),
             None,
             None,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .expect("receive sealed issued credential");
@@ -2307,7 +2313,7 @@ mod tests {
             Some("deadbeef"),
             None,
             None,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .unwrap_err();
@@ -2333,9 +2339,15 @@ mod tests {
                 "proofValue": "z2V1p3vLnQ8kZ9YbW3xJ5tR7mN4qS6dF8gH1jK2lM3nP"
             }
         });
-        let err = receive_issued_credential(&vault, &issue_body(vc, None), None, None, Utc::now())
-            .await
-            .unwrap_err();
+        let err = receive_issued_credential(
+            &vault,
+            &issue_body(vc, None),
+            None,
+            None,
+            crate::clock::now(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(&err, AppError::Validation(m) if m.contains("DID resolver")),
             "expected a resolver-not-configured error, got {err:?}"
@@ -2359,9 +2371,15 @@ mod tests {
                 "verificationMethod": "did:web:attacker.example#key-0"
             }
         });
-        let err = receive_issued_credential(&vault, &issue_body(vc, None), None, None, Utc::now())
-            .await
-            .unwrap_err();
+        let err = receive_issued_credential(
+            &vault,
+            &issue_body(vc, None),
+            None,
+            None,
+            crate::clock::now(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(&err, AppError::Validation(m) if m.contains("not under the credential issuer")),
             "expected an issuer-binding rejection, got {err:?}"
@@ -2408,9 +2426,15 @@ mod tests {
         vc["proof"] = serde_json::to_value(&proof).unwrap();
 
         // No resolver needed — did:key resolves locally.
-        let cred = receive_issued_credential(&vault, &issue_body(vc, None), None, None, Utc::now())
-            .await
-            .expect("receive did:key DI VC");
+        let cred = receive_issued_credential(
+            &vault,
+            &issue_body(vc, None),
+            None,
+            None,
+            crate::clock::now(),
+        )
+        .await
+        .expect("receive did:key DI VC");
         assert_eq!(cred.format, CredentialFormat::EddsaJcs2022);
         assert_eq!(cred.issuer_did.as_deref(), Some(issuer_did.as_str()));
     }
@@ -2451,10 +2475,15 @@ mod tests {
         .unwrap();
 
         // No resolver needed — the did:key G2 issuer resolves locally.
-        let cred =
-            receive_issued_credential(&vault, &issue_body(signed, None), None, None, Utc::now())
-                .await
-                .expect("receive did:key BBS VC over the issue path");
+        let cred = receive_issued_credential(
+            &vault,
+            &issue_body(signed, None),
+            None,
+            None,
+            crate::clock::now(),
+        )
+        .await
+        .expect("receive did:key BBS VC over the issue path");
         assert_eq!(cred.format, CredentialFormat::Bbs2023);
         assert_eq!(cred.issuer_did.as_deref(), Some(issuer_did.as_str()));
     }
@@ -2466,7 +2495,7 @@ mod tests {
             credential_response: None,
             sealed: None,
         };
-        let err = receive_issued_credential(&vault, &empty, None, None, Utc::now())
+        let err = receive_issued_credential(&vault, &empty, None, None, crate::clock::now())
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Validation(_)), "{err:?}");
@@ -2505,7 +2534,7 @@ mod tests {
         )
         .expect("mint SD-JWT-VC");
         let body = issue_body(Value::String(compact), None);
-        let cred = receive_issued_credential(vault, &body, None, None, Utc::now())
+        let cred = receive_issued_credential(vault, &body, None, None, crate::clock::now())
             .await
             .expect("receive");
         crate::vault::storage::get(vault, &cred.id)
@@ -2651,7 +2680,7 @@ mod tests {
         let stored = mint_and_store(&vault).await; // subject did:key[5], givenName disclosable
         let (subject_did, kb_signer, consent_key) = subject_holder();
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = crate::clock::now();
 
         // Consent to disclose givenName to this verifier for this credential.
         let rec = create_consent(
@@ -2662,7 +2691,7 @@ mod tests {
                 verifier_did: verifier,
                 purpose: "join the Acme community",
                 claims: vec!["givenName".into()],
-                valid_until: now + chrono::Duration::hours(1),
+                valid_until: now + std::time::Duration::from_secs(3600),
             },
             &consent_key,
         )
@@ -2677,7 +2706,7 @@ mod tests {
             &consent_key,
             "verifier-nonce-1",
             verifier,
-            now.timestamp() as u64,
+            crate::clock::unix_secs(now) as u64,
             None,
             now,
         )
@@ -2743,7 +2772,7 @@ mod tests {
         let (_dir, _store, vault) = fresh_vault();
         let (subject_did, kb_signer, holder_secret) = subject_holder();
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = crate::clock::now();
 
         store_di_membership(&vault, "di-membership", &subject_did).await;
         let stored = crate::vault::storage::get(&vault, "di-membership")
@@ -2760,7 +2789,7 @@ mod tests {
                 verifier_did: verifier,
                 purpose: "join the Acme community",
                 claims: vec!["givenName".into()],
-                valid_until: now + chrono::Duration::hours(1),
+                valid_until: now + std::time::Duration::from_secs(3600),
             },
             &holder_secret,
         )
@@ -2776,7 +2805,7 @@ mod tests {
             &holder_secret,
             "verifier-nonce-di",
             verifier,
-            now.timestamp() as u64,
+            crate::clock::unix_secs(now) as u64,
             None,
             now,
         )
@@ -2864,8 +2893,8 @@ mod tests {
                     seed_id: None,
                     origin: KeyOrigin::Derived,
                     purpose: None,
-                    created_at: std::time::SystemTime::from(Utc::now()),
-                    updated_at: std::time::SystemTime::from(Utc::now()),
+                    created_at: crate::clock::now(),
+                    updated_at: crate::clock::now(),
                 },
             )
             .await
@@ -2897,14 +2926,14 @@ mod tests {
             &issue_body(Value::String(compact), None),
             None,
             None,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .unwrap();
         assert_eq!(cred.subject_did.as_deref(), Some(subject_did.as_str()));
 
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = crate::clock::now();
         // The VTA acts on its own behalf (super-admin over its own contexts).
         let auth = AuthClaims {
             role: Role::Admin,
@@ -3001,13 +3030,13 @@ mod tests {
             &issue_body(Value::String(compact), None),
             None,
             None,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .unwrap();
 
         let verifier = "did:web:acme-verifier.example";
-        let now = Utc::now();
+        let now = crate::clock::now();
         let auth = AuthClaims {
             role: Role::Admin,
             allowed_contexts: Vec::new(),
@@ -3131,8 +3160,8 @@ mod tests {
                     seed_id: None,
                     origin: KeyOrigin::Derived,
                     purpose: None,
-                    created_at: std::time::SystemTime::from(Utc::now()),
-                    updated_at: std::time::SystemTime::from(Utc::now()),
+                    created_at: crate::clock::now(),
+                    updated_at: crate::clock::now(),
                 },
             )
             .await
@@ -3163,7 +3192,7 @@ mod tests {
             &issue_body(Value::String(compact), None),
             None,
             None,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .unwrap();
@@ -3187,7 +3216,7 @@ mod tests {
             allowed_contexts: Vec::new(),
             ..Default::default()
         };
-        let now = Utc::now();
+        let now = crate::clock::now();
 
         let offer = affinidi_openid4vci::wallet::parse_credential_offer(
             r#"{
@@ -3287,7 +3316,7 @@ mod tests {
             &auth,
             &offer,
             &subject_did,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .unwrap_err();
@@ -3303,7 +3332,7 @@ mod tests {
 
         let (_dir, vault, keys_ks, engine, _subject) = holder_fixture().await;
         let verifier = "did:web:stranger.example";
-        let now = Utc::now();
+        let now = crate::clock::now();
         let auth = AuthClaims {
             role: Role::Admin,
             allowed_contexts: Vec::new(),
@@ -3403,7 +3432,7 @@ mod tests {
         let (_cd, _cs, contexts_ks) = fresh_contexts().await;
         let (_ad, _as, audit) = fresh_audit();
         let verifier = "did:web:stranger.example";
-        let now = Utc::now();
+        let now = crate::clock::now();
         let query = membership_query();
 
         let requested = vec![RequestedCredential {
@@ -3447,6 +3476,26 @@ mod tests {
         assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
     }
 
+    #[test]
+    fn pending_presentations_keep_their_chrono_form() {
+        let at = crate::clock::parse("2026-12-05T10:00:00Z").unwrap();
+        let record = pending::PendingPresentation {
+            id: "p".into(),
+            verifier_did: "did:web:v.example".into(),
+            requested: vec![],
+            purpose: "membership".into(),
+            query: membership_query(),
+            status: pending::PendingStatus::Pending,
+            created_at: at,
+            expires_at: at,
+        };
+        let template = serde_json::to_string(&record)
+            .unwrap()
+            .replace("2026-12-05T10:00:00Z", "{T}");
+        assert_eq!(template.matches("{T}").count(), 2, "{template}");
+        crate::clock::assert_chrono_forms_round_trip::<pending::PendingPresentation>(&template);
+    }
+
     #[tokio::test]
     async fn sweep_reclaims_terminal_and_stale_records_keeps_live() {
         let (_dir, vault, _keys_ks, _engine, _subject) = holder_fixture().await;
@@ -3459,7 +3508,7 @@ mod tests {
                 claims: vec!["givenName".into()],
             }]
         };
-        let now = Utc::now();
+        let now = crate::clock::now();
 
         // (1) Live pending (future expiry) — must survive the sweep.
         defer_presentation(&vault, "live", verifier, requested(), &query, now)
@@ -3479,7 +3528,7 @@ mod tests {
                 query: query.clone(),
                 status: pending::PendingStatus::Denied,
                 created_at: now,
-                expires_at: now + chrono::Duration::hours(24),
+                expires_at: now + std::time::Duration::from_secs(24 * 3600),
             },
         )
         .await
@@ -3491,7 +3540,7 @@ mod tests {
             verifier,
             requested(),
             &query,
-            now - chrono::Duration::hours(48),
+            now - std::time::Duration::from_secs(48 * 3600),
         )
         .await
         .expect("defer stale");
@@ -3515,7 +3564,7 @@ mod tests {
         let (_cd, _cs, contexts_ks) = fresh_contexts().await;
         let (_ad, _as, audit) = fresh_audit();
         let query = membership_query();
-        let created = Utc::now() - chrono::Duration::hours(48);
+        let created = crate::clock::now() - std::time::Duration::from_secs(48 * 3600);
 
         // A deferral recorded 48h ago — past the 24h window.
         let requested = vec![RequestedCredential {
@@ -3548,7 +3597,7 @@ mod tests {
             &auth,
             "req-3",
             None,
-            Utc::now(),
+            crate::clock::now(),
         )
         .await
         .unwrap_err();
@@ -3596,7 +3645,7 @@ mod tests {
             status: vta_vault::model::CredentialStatus::Valid,
             valid_from: None,
             valid_until: None,
-            received_at: Utc::now().to_rfc3339(),
+            received_at: vta_sdk::tt_time::now_rfc3339_offset(),
             source: None,
             tags: std::collections::BTreeMap::from([(
                 vta_vault::model::MDOC_DEVICE_KEY_TAG.to_string(),

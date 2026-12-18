@@ -34,11 +34,11 @@
 //! the proof + validity-window paths in isolation.
 
 use affinidi_vc::VerifiableCredential;
-use chrono::Duration;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use vti_common::error::AppError;
 
-use super::LocalSigner;
+use super::Issuer;
 
 /// The membership type the catalog stamps in the VC's `type` array (alongside
 /// the universal `VerifiableCredential`). Sourced from the DTG catalog
@@ -142,7 +142,7 @@ impl VmcParams {
     }
 }
 
-/// Build + sign a VMC. `issuer = signer.issuer_did()`,
+/// Build + sign a VMC. `issuer = issuer.issuer_did()`,
 /// `validFrom = now()`, `validUntil = now() + params.validity`.
 /// Returns the signed VC with `proof` attached.
 ///
@@ -151,11 +151,11 @@ impl VmcParams {
 /// (lossless, JSON-backed) [`VerifiableCredential`] so every consumer is
 /// unchanged.
 pub async fn build_vmc(
-    signer: &LocalSigner,
+    issuer: &Issuer,
     params: VmcParams,
 ) -> Result<VerifiableCredential, AppError> {
     let doc = super::dtg::issue_membership(
-        signer,
+        issuer,
         &params.member_did,
         params.id.as_deref(),
         params.status_ref.as_ref(),
@@ -169,6 +169,7 @@ pub async fn build_vmc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::LocalSigner;
     use serde_json::Value as JsonValue;
 
     const TEST_VTC_DID: &str = "did:webvh:vtc.example.com:abc";
@@ -184,7 +185,7 @@ mod tests {
     #[tokio::test]
     async fn vmc_happy_path_verifies() {
         let signer = signer();
-        let vc = build_vmc(&signer, VmcParams::new(MEMBER_DID))
+        let vc = build_vmc(&signer.issuer(), VmcParams::new(MEMBER_DID))
             .await
             .expect("build VMC");
 
@@ -212,14 +213,17 @@ mod tests {
     #[tokio::test]
     async fn vmc_valid_until_pinned_to_validity_window() {
         let signer = signer();
-        let validity = Duration::days(7);
-        let vc = build_vmc(&signer, VmcParams::new(MEMBER_DID).with_validity(validity))
-            .await
-            .unwrap();
-        let vf = chrono::DateTime::parse_from_rfc3339(vc.valid_from.as_deref().unwrap()).unwrap();
-        let vu = chrono::DateTime::parse_from_rfc3339(vc.valid_until.as_deref().unwrap()).unwrap();
+        let validity = Duration::from_secs(604800);
+        let vc = build_vmc(
+            &signer.issuer(),
+            VmcParams::new(MEMBER_DID).with_validity(validity),
+        )
+        .await
+        .unwrap();
+        let vf = affinidi_time::parse_rfc3339(vc.valid_from.as_deref().unwrap()).unwrap();
+        let vu = affinidi_time::parse_rfc3339(vc.valid_until.as_deref().unwrap()).unwrap();
         // Build clamps the seconds — diff matches exactly.
-        assert_eq!((vu - vf).num_seconds(), validity.num_seconds());
+        assert_eq!(vu.duration_since(vf).unwrap().as_secs(), validity.as_secs());
     }
 
     /// Personhood adds a `PersonhoodCredential` to the `type` array (the DTG
@@ -227,9 +231,12 @@ mod tests {
     #[tokio::test]
     async fn vmc_personhood_adds_personhood_type() {
         let signer = signer();
-        let vc = build_vmc(&signer, VmcParams::new(MEMBER_DID).with_personhood(true))
-            .await
-            .unwrap();
+        let vc = build_vmc(
+            &signer.issuer(),
+            VmcParams::new(MEMBER_DID).with_personhood(true),
+        )
+        .await
+        .unwrap();
         assert!(
             vc.types.iter().any(|t| t == "PersonhoodCredential"),
             "personhood=true must add the PersonhoodCredential type, got {:?}",
@@ -247,7 +254,7 @@ mod tests {
             7,
         );
         let vc = build_vmc(
-            &signer,
+            &signer.issuer(),
             VmcParams::new(MEMBER_DID).with_status_ref(status.clone()),
         )
         .await
@@ -265,7 +272,7 @@ mod tests {
     #[tokio::test]
     async fn vmc_tampered_subject_invalidates_proof() {
         let signer = signer();
-        let mut vc = build_vmc(&signer, VmcParams::new(MEMBER_DID))
+        let mut vc = build_vmc(&signer.issuer(), VmcParams::new(MEMBER_DID))
             .await
             .unwrap();
 

@@ -11,6 +11,7 @@
 //! event, VTI-EVT-257) are appointed by its hosts and recorded the same way; their reviews
 //! travel in the same `eventGrants` list, each item naming its `role`.
 
+use crate::clock;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use vti_common::error::AppError;
@@ -155,7 +156,7 @@ pub async fn sweep(state: &AppState) -> Result<usize, AppError> {
                 }));
         }
     }
-    let deadline = deadline.map_or(0, |d| d.timestamp().max(0) as u64);
+    let deadline = deadline.map_or(0, |d| clock::unix_secs(d).max(0) as u64);
     for (granter, items) in raised {
         warn!(
             granter,

@@ -14,9 +14,9 @@ use affinidi_sd_jwt::error::SdJwtError;
 use affinidi_sd_jwt::hasher::Sha256Hasher;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{Duration, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde_json::{Value, json};
+use std::time::Duration;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -80,8 +80,8 @@ fn a_credential() -> Value {
 #[test]
 fn verifies_a_fresh_holder_proof() {
     let holder = Holder::new(7);
-    let now = Utc::now();
-    let jwt = holder.proof_jwt(ISSUER, now.timestamp(), Some("n-1"));
+    let now = vti_rooms::clock::now();
+    let jwt = holder.proof_jwt(ISSUER, affinidi_time::unix_seconds(now), Some("n-1"));
     let proven = verify_oid4vci_proof(&jwt, ISSUER, now).expect("verify proof");
     assert_eq!(proven.holder_did, holder.did);
     assert_eq!(proven.nonce.as_deref(), Some("n-1"));
@@ -90,8 +90,8 @@ fn verifies_a_fresh_holder_proof() {
 #[tokio::test]
 async fn issues_to_the_bound_holder() {
     let holder = Holder::new(11);
-    let now = Utc::now();
-    let req = request_with(holder.proof_jwt(ISSUER, now.timestamp(), None));
+    let now = vti_rooms::clock::now();
+    let req = request_with(holder.proof_jwt(ISSUER, affinidi_time::unix_seconds(now), None));
     let resp = issue_on_request(&req, a_credential(), &holder.did, ISSUER, now, &NO_RESOLVER)
         .await
         .expect("issue to bound holder");
@@ -102,9 +102,9 @@ async fn issues_to_the_bound_holder() {
 async fn refuses_when_the_proof_binds_a_different_holder() {
     let bound = Holder::new(1);
     let attacker = Holder::new(2);
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     // The attacker signs a perfectly valid proof — for *their own* DID.
-    let req = request_with(attacker.proof_jwt(ISSUER, now.timestamp(), None));
+    let req = request_with(attacker.proof_jwt(ISSUER, affinidi_time::unix_seconds(now), None));
     let err = issue_on_request(&req, a_credential(), &bound.did, ISSUER, now, &NO_RESOLVER)
         .await
         .unwrap_err();
@@ -117,8 +117,12 @@ async fn refuses_when_the_proof_binds_a_different_holder() {
 #[test]
 fn refuses_a_proof_for_another_audience() {
     let holder = Holder::new(3);
-    let now = Utc::now();
-    let jwt = holder.proof_jwt("did:web:other.example", now.timestamp(), None);
+    let now = vti_rooms::clock::now();
+    let jwt = holder.proof_jwt(
+        "did:web:other.example",
+        affinidi_time::unix_seconds(now),
+        None,
+    );
     let err = verify_oid4vci_proof(&jwt, ISSUER, now).unwrap_err();
     assert!(
         matches!(&err, AppError::Validation(m) if m.contains("aud")),
@@ -129,8 +133,8 @@ fn refuses_a_proof_for_another_audience() {
 #[test]
 fn refuses_a_stale_proof() {
     let holder = Holder::new(4);
-    let now = Utc::now();
-    let stale = now.timestamp() - (PROOF_MAX_AGE_SECS + 60);
+    let now = vti_rooms::clock::now();
+    let stale = affinidi_time::unix_seconds(now) - (PROOF_MAX_AGE_SECS + 60);
     let err =
         verify_oid4vci_proof(&holder.proof_jwt(ISSUER, stale, None), ISSUER, now).unwrap_err();
     assert!(
@@ -142,8 +146,8 @@ fn refuses_a_stale_proof() {
 #[test]
 fn refuses_a_tampered_signature() {
     let holder = Holder::new(5);
-    let now = Utc::now();
-    let mut jwt = holder.proof_jwt(ISSUER, now.timestamp(), None);
+    let now = vti_rooms::clock::now();
+    let mut jwt = holder.proof_jwt(ISSUER, affinidi_time::unix_seconds(now), None);
     // Flip the last signature character.
     let last = jwt.pop().unwrap();
     jwt.push(if last == 'A' { 'B' } else { 'A' });
@@ -153,7 +157,7 @@ fn refuses_a_tampered_signature() {
 
 #[tokio::test]
 async fn refuses_a_request_with_no_proof() {
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let req = CredentialRequest {
         format: FORMAT_SD_JWT_VC.to_string(),
         vct: Some("https://openvtc.org/credentials/MembershipCredential".into()),
@@ -180,10 +184,10 @@ async fn refuses_a_request_with_no_proof() {
 #[test]
 fn refuses_a_non_did_key_holder_proof_for_now() {
     // A structurally-valid proof whose kid is a did:web — resolver deferred.
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let header =
         json!({ "typ": OID4VCI_PROOF_TYP, "alg": "EdDSA", "kid": "did:web:holder.example#k" });
-    let payload = json!({ "aud": ISSUER, "iat": now.timestamp() });
+    let payload = json!({ "aud": ISSUER, "iat": affinidi_time::unix_seconds(now) });
     let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
     let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
     // Signature is irrelevant — the kid is rejected before verification.
@@ -227,7 +231,7 @@ fn fresh_ks() -> (tempfile::TempDir, vti_common::store::Store, KeyspaceHandle) {
 async fn make_offer_then_redeem_delivers_and_consumes() {
     let (_d, _s, ks) = fresh_ks();
     let holder = Holder::new(30);
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
 
     let (offer, code) = make_offer(
         &ks,
@@ -252,7 +256,7 @@ async fn make_offer_then_redeem_delivers_and_consumes() {
     );
 
     // Holder redeems: proof nonce == the pre-authorized code.
-    let req = request_with(holder.proof_jwt(ISSUER, now.timestamp(), Some(&code)));
+    let req = request_with(holder.proof_jwt(ISSUER, affinidi_time::unix_seconds(now), Some(&code)));
     let resp = redeem(&ks, &req, now, &NO_RESOLVER).await.expect("redeem");
     assert_eq!(resp.credential, Some(a_credential()));
 
@@ -265,7 +269,7 @@ async fn make_offer_then_redeem_delivers_and_consumes() {
 async fn sweep_expired_pending_removes_only_expired() {
     let (_d, _s, ks) = fresh_ks();
     let holder = Holder::new(40);
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     // Expired offer: made an hour ago with the 30-min TTL.
     make_offer(
         &ks,
@@ -274,7 +278,7 @@ async fn sweep_expired_pending_removes_only_expired() {
         a_credential(),
         &holder.did,
         DEFAULT_OFFER_TTL,
-        now - Duration::hours(1),
+        vti_rooms::clock::sub(now, std::time::Duration::from_secs(3600)),
     )
     .await
     .expect("expired offer");
@@ -306,8 +310,12 @@ async fn sweep_expired_pending_removes_only_expired() {
 async fn redeem_rejects_unknown_code() {
     let (_d, _s, ks) = fresh_ks();
     let holder = Holder::new(31);
-    let now = Utc::now();
-    let req = request_with(holder.proof_jwt(ISSUER, now.timestamp(), Some("pac_missing")));
+    let now = vti_rooms::clock::now();
+    let req = request_with(holder.proof_jwt(
+        ISSUER,
+        affinidi_time::unix_seconds(now),
+        Some("pac_missing"),
+    ));
     let err = redeem(&ks, &req, now, &NO_RESOLVER).await.unwrap_err();
     assert!(matches!(err, AppError::NotFound(_)), "{err:?}");
 }
@@ -316,21 +324,22 @@ async fn redeem_rejects_unknown_code() {
 async fn redeem_rejects_an_expired_offer() {
     let (_d, _s, ks) = fresh_ks();
     let holder = Holder::new(32);
-    let issued = Utc::now();
+    let issued = vti_rooms::clock::now();
     let (_offer, code) = make_offer(
         &ks,
         ISSUER,
         vec!["m".into()],
         a_credential(),
         &holder.did,
-        Duration::seconds(1),
+        Duration::from_secs(1),
         issued,
     )
     .await
     .unwrap();
 
-    let later = issued + Duration::seconds(30);
-    let req = request_with(holder.proof_jwt(ISSUER, later.timestamp(), Some(&code)));
+    let later = vti_rooms::clock::add(issued, std::time::Duration::from_secs(30));
+    let req =
+        request_with(holder.proof_jwt(ISSUER, affinidi_time::unix_seconds(later), Some(&code)));
     let err = redeem(&ks, &req, later, &NO_RESOLVER).await.unwrap_err();
     assert!(
         matches!(&err, AppError::Validation(m) if m.contains("expired")),
@@ -343,7 +352,7 @@ async fn redeem_refuses_wrong_holder_without_burning_the_offer() {
     let (_d, _s, ks) = fresh_ks();
     let bound = Holder::new(33);
     let attacker = Holder::new(34);
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let (_offer, code) = make_offer(
         &ks,
         ISSUER,
@@ -357,12 +366,13 @@ async fn redeem_refuses_wrong_holder_without_burning_the_offer() {
     .unwrap();
 
     // Attacker signs a valid proof for *their own* DID, echoing the code.
-    let bad = request_with(attacker.proof_jwt(ISSUER, now.timestamp(), Some(&code)));
+    let bad =
+        request_with(attacker.proof_jwt(ISSUER, affinidi_time::unix_seconds(now), Some(&code)));
     let err = redeem(&ks, &bad, now, &NO_RESOLVER).await.unwrap_err();
     assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
 
     // The legitimate offer was NOT consumed — the real holder still redeems.
-    let good = request_with(bound.proof_jwt(ISSUER, now.timestamp(), Some(&code)));
+    let good = request_with(bound.proof_jwt(ISSUER, affinidi_time::unix_seconds(now), Some(&code)));
     assert!(redeem(&ks, &good, now, &NO_RESOLVER).await.is_ok());
 }
 
@@ -549,9 +559,12 @@ fn gen_fuzz_seed_corpus() {
 
     let aud = "did:web:vtc.example";
     let nonce = "fuzz-seed-nonce";
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
-    let exp = (now + Duration::hours(1)).timestamp();
+    let now = vti_rooms::clock::now();
+    let iat = affinidi_time::unix_seconds(now) as u64;
+    let exp = affinidi_time::unix_seconds(vti_rooms::clock::add(
+        now,
+        std::time::Duration::from_secs(3600),
+    ));
 
     // A single SD-JWT-VC presentation: the compact string (for the
     // `parse_sd_jwt_presentation` target) and the bare-string `vp_token`
@@ -586,7 +599,11 @@ fn gen_fuzz_seed_corpus() {
 
     // An OID4VCI key-binding proof JWT (the `verify_oid4vci_proof` target).
     let holder = Holder::new(7);
-    let proof = holder.proof_jwt(ISSUER, now.timestamp(), Some("fuzz-seed-cnonce"));
+    let proof = holder.proof_jwt(
+        ISSUER,
+        affinidi_time::unix_seconds(now),
+        Some("fuzz-seed-cnonce"),
+    );
     std::fs::write(proof_dir.join("holder-proof.jwt"), proof).unwrap();
 
     eprintln!(
@@ -599,9 +616,12 @@ fn gen_fuzz_seed_corpus() {
 async fn verify_vp_token_verifies_a_dcql_map() {
     let aud = "did:web:vtc.example";
     let nonce = "verifier-nonce-multi";
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
-    let exp = (now + Duration::hours(1)).timestamp();
+    let now = vti_rooms::clock::now();
+    let iat = affinidi_time::unix_seconds(now) as u64;
+    let exp = affinidi_time::unix_seconds(vti_rooms::clock::add(
+        now,
+        std::time::Duration::from_secs(3600),
+    ));
 
     // Two presentations from the SAME holder under different query ids.
     let (_i1, holder_did, vp_membership) =
@@ -628,9 +648,12 @@ async fn verify_vp_token_verifies_a_dcql_map() {
 async fn verify_vp_token_accepts_a_bare_string() {
     let aud = "did:web:vtc.example";
     let nonce = "n";
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
-    let exp = (now + Duration::hours(1)).timestamp();
+    let now = vti_rooms::clock::now();
+    let iat = affinidi_time::unix_seconds(now) as u64;
+    let exp = affinidi_time::unix_seconds(vti_rooms::clock::add(
+        now,
+        std::time::Duration::from_secs(3600),
+    ));
     let (_did, vp) = make_presentation(aud, nonce, iat, exp, true);
 
     let set = verify_vp_token(&vp, aud, nonce, None, now)
@@ -643,9 +666,12 @@ async fn verify_vp_token_accepts_a_bare_string() {
 async fn verify_vp_token_rejects_mixed_holders() {
     let aud = "did:web:vtc.example";
     let nonce = "n";
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
-    let exp = (now + Duration::hours(1)).timestamp();
+    let now = vti_rooms::clock::now();
+    let iat = affinidi_time::unix_seconds(now) as u64;
+    let exp = affinidi_time::unix_seconds(vti_rooms::clock::add(
+        now,
+        std::time::Duration::from_secs(3600),
+    ));
 
     // Two presentations from DIFFERENT holders (seeds 5 and 6).
     let (_i1, _h1, vp_a) = make_presentation_holder(5, MEMBERSHIP_VCT, aud, nonce, iat, exp);
@@ -756,7 +782,7 @@ async fn build_di_vp_placed(
 async fn verify_vp_token_verifies_a_w3c_di_vp() {
     let aud = "did:web:vtc.example";
     let nonce = "verifier-nonce-di";
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let (holder_did, issuer_did, vp) = build_di_vp(5, 9, aud, nonce).await;
     let vp_token = json!({ "membership": vp });
 
@@ -776,7 +802,7 @@ async fn verify_vp_token_verifies_a_w3c_di_vp() {
 #[tokio::test]
 async fn verify_vp_token_rejects_a_di_vp_with_a_wrong_nonce() {
     let aud = "did:web:vtc.example";
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let (_h, _i, vp) = build_di_vp(5, 9, aud, "right-nonce").await;
     let vp_token = json!({ "membership": vp });
 
@@ -800,7 +826,14 @@ async fn verify_placed(
     proof: Option<(&str, &str)>,
 ) -> Result<VerifiedPresentationSet, AppError> {
     let (_h, _i, vp) = build_di_vp_placed(5, 9, body, proof).await;
-    verify_vp_token(&json!({ "membership": [vp] }), AUD, NONCE, None, Utc::now()).await
+    verify_vp_token(
+        &json!({ "membership": [vp] }),
+        AUD,
+        NONCE,
+        None,
+        vti_rooms::clock::now(),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -870,9 +903,15 @@ async fn the_proof_challenge_is_covered_by_the_holder_signature() {
     // `challenge` is a proof option, hashed into the eddsa-jcs-2022 signature.
     let (_h, _i, mut vp) = build_di_vp_placed(5, 9, None, Some(("old-nonce", AUD))).await;
     vp["proof"]["challenge"] = json!(NONCE);
-    let err = verify_vp_token(&json!({ "membership": [vp] }), AUD, NONCE, None, Utc::now())
-        .await
-        .unwrap_err();
+    let err = verify_vp_token(
+        &json!({ "membership": [vp] }),
+        AUD,
+        NONCE,
+        None,
+        vti_rooms::clock::now(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         matches!(&err, AppError::Validation(m) if m.contains("did not verify")),
         "{err:?}"
@@ -883,7 +922,7 @@ async fn the_proof_challenge_is_covered_by_the_holder_signature() {
 async fn verify_vp_token_rejects_a_di_vp_with_a_tampered_claim() {
     let aud = "did:web:vtc.example";
     let nonce = "n";
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let (_h, _i, mut vp) = build_di_vp(5, 9, aud, nonce).await;
     // Tamper a credential subject claim. The embedded VC is covered by the
     // holder's VP proof, so the tamper is caught at the holder-proof stage —
@@ -907,7 +946,7 @@ async fn verify_vp_token_rejects_a_di_vc_signed_outside_its_issuer() {
 
     let aud = "did:web:vtc.example";
     let nonce = "n";
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let (_h, _i, mut vp) = build_di_vp(5, 9, aud, nonce).await;
     // Re-label the VC `issuer` to a DID that did not sign the VC's proof, then
     // re-sign the VP so the holder proof stays valid — the issuer-binding
@@ -944,7 +983,7 @@ async fn verify_vp_token_rejects_a_di_vc_signed_outside_its_issuer() {
 
 #[tokio::test]
 async fn verify_vp_token_rejects_an_empty_object() {
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let err = verify_vp_token(&json!({}), "did:web:vtc.example", "n", None, now)
         .await
         .unwrap_err();
@@ -957,9 +996,12 @@ async fn verify_vp_token_rejects_an_empty_object() {
 #[tokio::test]
 async fn verify_vp_token_propagates_a_wrong_nonce() {
     let aud = "did:web:vtc.example";
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
-    let exp = (now + Duration::hours(1)).timestamp();
+    let now = vti_rooms::clock::now();
+    let iat = affinidi_time::unix_seconds(now) as u64;
+    let exp = affinidi_time::unix_seconds(vti_rooms::clock::add(
+        now,
+        std::time::Duration::from_secs(3600),
+    ));
     let (_i, _h, vp) = make_presentation_holder(5, MEMBERSHIP_VCT, aud, "right", iat, exp);
     let vp_token = json!({ "membership": vp });
 
@@ -975,9 +1017,12 @@ async fn verify_vp_token_propagates_a_wrong_nonce() {
 async fn verifies_a_well_formed_presentation() {
     let aud = "did:web:vtc.example";
     let nonce = "verifier-nonce-1";
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
-    let exp = (now + Duration::hours(1)).timestamp();
+    let now = vti_rooms::clock::now();
+    let iat = affinidi_time::unix_seconds(now) as u64;
+    let exp = affinidi_time::unix_seconds(vti_rooms::clock::add(
+        now,
+        std::time::Duration::from_secs(3600),
+    ));
     let (issuer_did, vp) = make_presentation(aud, nonce, iat, exp, true);
 
     let verified = verify_presentation(&vp, aud, nonce, None, now)
@@ -995,9 +1040,12 @@ fn parse_core_extracts_a_well_formed_presentation_without_io() {
     // (the proven holder DID, issuer binding) with no clock and no network.
     let aud = "did:web:vtc.example";
     let nonce = "n";
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
-    let exp = (now + Duration::hours(1)).timestamp();
+    let now = vti_rooms::clock::now();
+    let iat = affinidi_time::unix_seconds(now) as u64;
+    let exp = affinidi_time::unix_seconds(vti_rooms::clock::add(
+        now,
+        std::time::Duration::from_secs(3600),
+    ));
     let (issuer_did, vp) = make_presentation(aud, nonce, iat, exp, true);
 
     let parsed = parse_sd_jwt_presentation(vp.as_str().unwrap()).expect("parse");
@@ -1018,9 +1066,12 @@ fn parse_core_extracts_a_well_formed_presentation_without_io() {
 
 #[test]
 fn parse_core_refuses_an_unbound_presentation() {
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
-    let exp = (now + Duration::hours(1)).timestamp();
+    let now = vti_rooms::clock::now();
+    let iat = affinidi_time::unix_seconds(now) as u64;
+    let exp = affinidi_time::unix_seconds(vti_rooms::clock::add(
+        now,
+        std::time::Duration::from_secs(3600),
+    ));
     let (_did, vp) = make_presentation("did:web:vtc.example", "n", iat, exp, false);
 
     let err = parse_sd_jwt_presentation(vp.as_str().unwrap()).unwrap_err();
@@ -1054,9 +1105,12 @@ fn flatten_vp_token_shreds_the_dcql_envelope_shapes() {
 
 #[tokio::test]
 async fn rejects_a_wrong_nonce_or_audience() {
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
-    let exp = (now + Duration::hours(1)).timestamp();
+    let now = vti_rooms::clock::now();
+    let iat = affinidi_time::unix_seconds(now) as u64;
+    let exp = affinidi_time::unix_seconds(vti_rooms::clock::add(
+        now,
+        std::time::Duration::from_secs(3600),
+    ));
     let (_did, vp) = make_presentation("did:web:vtc.example", "right-nonce", iat, exp, true);
 
     assert!(
@@ -1073,9 +1127,15 @@ async fn rejects_a_wrong_nonce_or_audience() {
 
 #[tokio::test]
 async fn rejects_an_expired_presentation() {
-    let now = Utc::now();
-    let iat = (now - Duration::hours(3)).timestamp() as u64;
-    let exp = (now - Duration::hours(2)).timestamp();
+    let now = vti_rooms::clock::now();
+    let iat = affinidi_time::unix_seconds(vti_rooms::clock::sub(
+        now,
+        std::time::Duration::from_secs(10800),
+    )) as u64;
+    let exp = affinidi_time::unix_seconds(vti_rooms::clock::sub(
+        now,
+        std::time::Duration::from_secs(7200),
+    ));
     // A fresh kb-jwt over an expired credential: the credential's own window
     // is what refuses it.
     let (_did, vp) = make_presentation_kb_at(
@@ -1084,7 +1144,7 @@ async fn rejects_an_expired_presentation() {
         iat,
         exp,
         true,
-        now.timestamp() as u64,
+        affinidi_time::unix_seconds(now) as u64,
     );
 
     let err = verify_presentation(&vp, "did:web:vtc.example", "n", None, now)
@@ -1100,10 +1160,16 @@ async fn rejects_an_expired_presentation() {
 /// valid the credential (affinidi-sd-jwt 0.2's `KbFreshness`; 600 s here).
 #[tokio::test]
 async fn rejects_a_stale_kb_jwt() {
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
-    let exp = (now + Duration::hours(1)).timestamp();
-    let stale = (now - Duration::minutes(11)).timestamp() as u64;
+    let now = vti_rooms::clock::now();
+    let iat = affinidi_time::unix_seconds(now) as u64;
+    let exp = affinidi_time::unix_seconds(vti_rooms::clock::add(
+        now,
+        std::time::Duration::from_secs(3600),
+    ));
+    let stale = affinidi_time::unix_seconds(vti_rooms::clock::sub(
+        now,
+        std::time::Duration::from_secs(660),
+    )) as u64;
     let (_did, vp) = make_presentation_kb_at("did:web:vtc.example", "n", iat, exp, true, stale);
     let err = verify_presentation(&vp, "did:web:vtc.example", "n", None, now)
         .await
@@ -1116,9 +1182,12 @@ async fn rejects_a_stale_kb_jwt() {
 
 #[tokio::test]
 async fn rejects_an_unbound_presentation_without_a_kb_jwt() {
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
-    let exp = (now + Duration::hours(1)).timestamp();
+    let now = vti_rooms::clock::now();
+    let iat = affinidi_time::unix_seconds(now) as u64;
+    let exp = affinidi_time::unix_seconds(vti_rooms::clock::add(
+        now,
+        std::time::Duration::from_secs(3600),
+    ));
     let (_did, vp) = make_presentation("did:web:vtc.example", "n", iat, exp, false);
 
     let err = verify_presentation(&vp, "did:web:vtc.example", "n", None, now)
@@ -1134,9 +1203,12 @@ async fn rejects_an_unbound_presentation_without_a_kb_jwt() {
 async fn rejects_a_tampered_issuer_signature() {
     let aud = "did:web:vtc.example";
     let nonce = "n";
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
-    let exp = (now + Duration::hours(1)).timestamp();
+    let now = vti_rooms::clock::now();
+    let iat = affinidi_time::unix_seconds(now) as u64;
+    let exp = affinidi_time::unix_seconds(vti_rooms::clock::add(
+        now,
+        std::time::Duration::from_secs(3600),
+    ));
     let (_did, vp) = make_presentation(aud, nonce, iat, exp, true);
 
     // Flip the last char of the issuer JWS (the segment before the first `~`)
@@ -1201,9 +1273,15 @@ async fn verify_vp_token_accepts_a_bbs_2023_presentation() {
 
     // vp_token is the DCQL map keyed by query id → the derived VC.
     let vp_token = json!({ "membership": derived });
-    let set = verify_vp_token(&vp_token, "did:web:vtc.example", nonce, None, Utc::now())
-        .await
-        .expect("a valid bbs-2023 presentation must verify");
+    let set = verify_vp_token(
+        &vp_token,
+        "did:web:vtc.example",
+        nonce,
+        None,
+        vti_rooms::clock::now(),
+    )
+    .await
+    .expect("a valid bbs-2023 presentation must verify");
 
     assert_eq!(set.holder, subject, "holder is the disclosed subject id");
     assert_eq!(set.presentations.len(), 1);
@@ -1305,7 +1383,7 @@ async fn verify_vp_token_accepts_a_holder_bound_bbs_pseudonym() {
     let vp_token = json!({ "membership": derived });
 
     // Verifies and is reported as holder-bound when aud matches the verifier id.
-    let set = verify_vp_token(&vp_token, aud, nonce, None, Utc::now())
+    let set = verify_vp_token(&vp_token, aud, nonce, None, vti_rooms::clock::now())
         .await
         .expect("a holder-bound bbs-2023 pseudonym must verify");
     assert_eq!(set.holder, subject);
@@ -1322,7 +1400,7 @@ async fn verify_vp_token_accepts_a_holder_bound_bbs_pseudonym() {
             "did:web:other-vtc.example",
             nonce,
             None,
-            Utc::now()
+            vti_rooms::clock::now()
         )
         .await
         .is_err(),
@@ -1346,7 +1424,7 @@ async fn verify_vp_token_rejects_a_bbs_presentation_with_a_wrong_nonce() {
             "did:web:vtc.example",
             "a-different-nonce",
             None,
-            Utc::now()
+            vti_rooms::clock::now()
         )
         .await
         .is_err()
@@ -1365,9 +1443,15 @@ async fn verify_vp_token_rejects_a_tampered_bbs_disclosed_claim() {
     derived["credentialSubject"]["memberLevel"] = json!("platinum");
     let vp_token = json!({ "membership": derived });
     assert!(
-        verify_vp_token(&vp_token, "did:web:vtc.example", nonce, None, Utc::now())
-            .await
-            .is_err()
+        verify_vp_token(
+            &vp_token,
+            "did:web:vtc.example",
+            nonce,
+            None,
+            vti_rooms::clock::now()
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -1401,9 +1485,9 @@ async fn a_did_web_holder_redeems_through_the_resolver() {
         .await;
     let resolver = crate::credentials::vm_resolver::DidVmResolver::new(Some(client));
 
-    let now = Utc::now();
+    let now = vti_rooms::clock::now();
     let header = json!({ "typ": OID4VCI_PROOF_TYP, "alg": "EdDSA", "kid": format!("{did}#key-0") });
-    let payload = json!({ "iss": did, "aud": ISSUER, "iat": now.timestamp(), "nonce": "n-web" });
+    let payload = json!({ "iss": did, "aud": ISSUER, "iat": affinidi_time::unix_seconds(now), "nonce": "n-web" });
     let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).unwrap());
     let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&payload).unwrap());
     let sig: Signature = key.sign(format!("{h}.{p}").as_bytes());
@@ -1483,8 +1567,8 @@ fn make_p256_presentation(
 ) -> (String, Value) {
     use affinidi_sd_jwt::holder::{KbJwtInput, present, select_disclosures};
 
-    let now = Utc::now();
-    let iat = now.timestamp() as u64;
+    let now = vti_rooms::clock::now();
+    let iat = affinidi_time::unix_seconds(now) as u64;
     let (issuer_priv, _, _) = p256(0x81);
     let (holder_priv, holder_jwk, holder_did) = p256(0x82);
     let issuer = Es256Signer {
@@ -1499,7 +1583,7 @@ fn make_p256_presentation(
     };
     let claims = json!({
         "iss": iss, "sub": holder_did, "vct": MEMBERSHIP_VCT,
-        "iat": iat, "exp": (now + Duration::hours(1)).timestamp(), "givenName": "Alice"
+        "iat": iat, "exp": affinidi_time::unix_seconds(vti_rooms::clock::add(now, std::time::Duration::from_secs(3600))), "givenName": "Alice"
     });
     let hasher = Sha256Hasher;
     let sd = affinidi_sd_jwt::issuer::issue(
@@ -1534,7 +1618,7 @@ async fn verifies_an_es256_presentation_with_a_p256_holder() {
     let iss = p256_issuer_did();
     let (holder_did, vp) =
         make_p256_presentation(&iss, Some(format!("{iss}#key-0")), aud, nonce, "ES256");
-    let verified = verify_presentation(&vp, aud, nonce, None, Utc::now())
+    let verified = verify_presentation(&vp, aud, nonce, None, vti_rooms::clock::now())
         .await
         .expect("ES256 issuer + P-256 holder");
     assert_eq!(verified.issuer_did, iss);
@@ -1549,9 +1633,15 @@ async fn verifies_an_es256_presentation_with_a_p256_holder() {
 
     // The wrong audience still fails the binding.
     assert!(
-        verify_presentation(&vp, "did:web:other.example", nonce, None, Utc::now())
-            .await
-            .is_err()
+        verify_presentation(
+            &vp,
+            "did:web:other.example",
+            nonce,
+            None,
+            vti_rooms::clock::now()
+        )
+        .await
+        .is_err()
     );
 }
 
@@ -1562,7 +1652,7 @@ async fn a_kb_jwt_alg_that_disagrees_with_the_cnf_key_is_refused() {
     let (aud, nonce) = ("did:web:vtc.example", "n-alg");
     let iss = p256_issuer_did();
     let (_, vp) = make_p256_presentation(&iss, None, aud, nonce, "EdDSA");
-    let err = verify_presentation(&vp, aud, nonce, None, Utc::now())
+    let err = verify_presentation(&vp, aud, nonce, None, vti_rooms::clock::now())
         .await
         .expect_err("alg must match the cnf key");
     assert!(
@@ -1604,8 +1694,8 @@ fn p256_proof_jwt(seed: u8, aud: &str, iat: i64, alg: &str) -> (String, String) 
 /// one alike.
 #[tokio::test]
 async fn issues_to_a_p256_holder() {
-    let now = Utc::now();
-    let (jwt, did) = p256_proof_jwt(0x91, ISSUER, now.timestamp(), "ES256");
+    let now = vti_rooms::clock::now();
+    let (jwt, did) = p256_proof_jwt(0x91, ISSUER, affinidi_time::unix_seconds(now), "ES256");
     assert!(did.starts_with("did:key:zDn"), "{did}");
     let proven = verify_oid4vci_proof(&jwt, ISSUER, now).expect("ES256 proof");
     assert_eq!(proven.holder_did, did);
@@ -1627,8 +1717,8 @@ async fn issues_to_a_p256_holder() {
 /// `EdDSA` is refused before any signature work.
 #[test]
 fn refuses_a_proof_whose_alg_is_not_its_keys() {
-    let now = Utc::now();
-    let (jwt, _) = p256_proof_jwt(0x92, ISSUER, now.timestamp(), "EdDSA");
+    let now = vti_rooms::clock::now();
+    let (jwt, _) = p256_proof_jwt(0x92, ISSUER, affinidi_time::unix_seconds(now), "EdDSA");
     let err = verify_oid4vci_proof(&jwt, ISSUER, now).unwrap_err();
     assert!(
         matches!(&err, AppError::Validation(m) if m.contains("alg")),
@@ -1759,16 +1849,22 @@ async fn vti_key_222_a_presented_credential_stripped_from_a_hybrid_set_is_refuse
     };
 
     let full = hybrid_vp(&issuer, &[0, 1], aud, nonce).await;
-    let out = super::verify::verify_di_vp_with(&full, aud, nonce, &issuer, Utc::now())
+    let out = super::verify::verify_di_vp_with(&full, aud, nonce, &issuer, vti_rooms::clock::now())
         .await
         .expect("the whole set verifies");
     assert_eq!(out[0].issuer_did, HYBRID_ISSUER);
 
     for kept in [0, 1] {
         let stripped = hybrid_vp(&issuer, &[kept], aud, nonce).await;
-        let err = super::verify::verify_di_vp_with(&stripped, aud, nonce, &issuer, Utc::now())
-            .await
-            .expect_err("a stripped set is refused");
+        let err = super::verify::verify_di_vp_with(
+            &stripped,
+            aud,
+            nonce,
+            &issuer,
+            vti_rooms::clock::now(),
+        )
+        .await
+        .expect_err("a stripped set is refused");
         assert!(
             matches!(&err, AppError::Validation(m) if m.contains("VTI-KEY-222")),
             "kept {kept}: {err:?}"

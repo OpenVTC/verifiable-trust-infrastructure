@@ -15,6 +15,7 @@ pub mod key_roles;
 pub mod key_roles_add;
 pub mod key_roles_auto_retire;
 pub mod key_roles_list;
+pub mod key_roles_posture;
 pub mod key_roles_retire;
 pub mod key_roles_revoke;
 pub mod key_roles_rotate;
@@ -71,7 +72,6 @@ pub(crate) use update::{ml_kem_1024_report, publishes_xwing_key_agreement};
 use std::sync::Arc;
 
 use affinidi_did_resolver_cache_sdk::DIDCacheClient;
-use chrono::Utc;
 use didwebvh_rs::create::{CreateDIDConfig, create_did};
 use didwebvh_rs::log_entry::{LogEntry, LogEntryMethods};
 use didwebvh_rs::parameters::Parameters as WebVHParameters;
@@ -453,10 +453,6 @@ struct KeySlotPlan {
     signing: Vec<KeyType>,
     /// Extra signing slots, in the template's own (sorted) slot order.
     additional_signing: Vec<(String, Vec<KeyType>)>,
-    /// The X-Wing key-agreement slot, if the template declares one
-    /// (`vta_sdk::did_templates::XWING_ALGORITHM`): published from the `ka`
-    /// slot's X25519 secret, never minted at a path of its own.
-    xwing_slot: Option<String>,
     /// An ML-KEM-1024 key-agreement slot, minted at a path of its own and
     /// published beside the `ka` slot's X25519 key.
     ml_kem_slot: Option<String>,
@@ -468,7 +464,6 @@ impl Default for KeySlotPlan {
         Self {
             signing: vec![KeyType::Ed25519],
             additional_signing: Vec::new(),
-            xwing_slot: None,
             ml_kem_slot: None,
         }
     }
@@ -516,22 +511,6 @@ fn log_entry_capable_signing(preference: &[KeyType]) -> Result<Vec<KeyType>, App
     Ok(usable)
 }
 
-/// The `publicKeyMultibase` of the X-Wing key-agreement key a DID publishes
-/// beside its X25519 one (`keys/_shared/0.2` CONVENTIONS §7.1), derived from
-/// that key's secret as its holder derives the X-Wing secret to open with.
-pub(in crate::operations::did_webvh) fn xwing_key_agreement_multibase(
-    ka_secret: &Secret,
-) -> Result<String, AppError> {
-    let bytes: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new(
-        ka_secret
-            .get_private_bytes()
-            .try_into()
-            .map_err(|_| AppError::Internal("the key-agreement secret is not 32 bytes".into()))?,
-    );
-    let (_, public) = vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement(&bytes);
-    Ok(vta_sdk::sealed_transfer::xwing_vm::encode_public_key_multibase(&public))
-}
-
 /// Turn the template's declared slots into a [`KeySlotPlan`].
 ///
 /// The key-agreement slot takes no preference: X25519 is the only algorithm
@@ -541,8 +520,8 @@ pub(in crate::operations::did_webvh) fn xwing_key_agreement_multibase(
 /// entry changes which key an inbound JWE resolves to
 /// (`did_secrets::select_secret_kid`), and minting one without answering that is
 /// how a message becomes undecryptable at a mediator rather than here. The
-/// exceptions are an X-Wing slot and one `["mlkem1024"]` slot: the VTA holds
-/// every secret behind them, so whichever key a sender picks opens.
+/// exception is one `["mlkem1024"]` slot: the VTA holds every secret behind
+/// it, so whichever key a sender picks opens.
 fn plan_key_slots(
     slots: &std::collections::BTreeMap<String, vta_sdk::did_templates::KeySlot>,
 ) -> Result<KeySlotPlan, AppError> {
@@ -572,7 +551,6 @@ fn plan_key_slots(
     let mut plan = KeySlotPlan {
         signing: Vec::new(),
         additional_signing: Vec::new(),
-        xwing_slot: None,
         ml_kem_slot: None,
     };
 
@@ -583,15 +561,6 @@ fn plan_key_slots(
             (_, KeyPurpose::Signing) => {
                 plan.additional_signing
                     .push((slot.clone(), parse(slot, spec)?));
-            }
-            // An X-Wing key-agreement method (`keys/_shared/0.2` CONVENTIONS §7)
-            // is not a second key to mint: it is derived from the `ka` slot's
-            // X25519 secret, so whoever holds that holds it, and an inbound
-            // DIDComm or TSP message still resolves to the one X25519 key.
-            (_, KeyPurpose::KeyAgreement)
-                if spec.algorithms == [vta_sdk::did_templates::XWING_ALGORITHM] =>
-            {
-                plan.xwing_slot = Some(slot.clone());
             }
             // A post-quantum key-agreement key beside the X25519 one. A sender
             // that can use it picks it; any other still has the X25519 key,
@@ -1213,7 +1182,7 @@ pub async fn create_did_webvh(
         .await?
         .ok_or_else(|| AppError::NotFound(format!("context not found: {}", params.context_id)))?;
 
-    let now = Utc::now();
+    let now = crate::clock::now();
 
     // ── Final mode: client-provided pre-signed log entry ────────────
     if let Some(ref did_log) = params.did_log {
@@ -1263,7 +1232,7 @@ pub async fn create_did_webvh(
         // Optionally set as primary DID
         if params.set_primary {
             ctx.did = Some(identity.context_did());
-            ctx.updated_at = std::time::SystemTime::from(now);
+            ctx.updated_at = now;
             crate::contexts::store_context(contexts_ks, &ctx)
                 .await
                 .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -1289,8 +1258,8 @@ pub async fn create_did_webvh(
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 1,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, did_log).await?;
@@ -1319,7 +1288,7 @@ pub async fn create_did_webvh(
             // keys it already holds — nothing was minted here to report.
             additional_key_ids: std::collections::BTreeMap::new(),
             pre_rotation_key_count: 0,
-            created_at: std::time::SystemTime::from(now),
+            created_at: now,
             did_document: Some(final_did_document),
             log_entry: Some(did_log.clone()),
             did_method: Some(applied.method),
@@ -1415,7 +1384,6 @@ pub async fn create_did_webvh(
         .map(|r| r.template.key_slots())
         .unwrap_or_default();
     let slot_plan = plan_key_slots(&key_slots)?;
-
     // Extra slots are minted from the VTA's own seed. When the caller brings its
     // own keys — `signing_key_id` or `pre_derived` — there is nothing to mint
     // them from and nothing that may invent one on the caller's behalf, so the
@@ -1744,26 +1712,12 @@ pub async fn create_did_webvh(
         if let Some(ref did) = ctx.did {
             vars.insert_string("CONTEXT_DID", did.clone());
         }
-        vars.insert_string("NOW", Utc::now().to_rfc3339());
+        vars.insert_string("NOW", vta_sdk::tt_time::now_rfc3339_offset());
         // The ML-KEM-1024 key-agreement key this VTA minted.
         if let Some(key) = &ml_kem_key {
             vars.insert_string(
                 vta_sdk::did_templates::DidTemplate::slot_var(&key.slot),
                 key.public_multibase.clone(),
-            );
-        }
-        // The X-Wing key-agreement key, derived from the X25519 one.
-        if let Some(slot) = &slot_plan.xwing_slot {
-            if !has_ka {
-                return Err(AppError::Validation(format!(
-                    "template '{template_name}' declares the X-Wing key-agreement slot \
-                     '{slot}', which is derived from the DID's X25519 key-agreement key, and \
-                     this DID has none"
-                )));
-            }
-            vars.insert_string(
-                vta_sdk::did_templates::DidTemplate::slot_var(slot),
-                xwing_key_agreement_multibase(&derived.ka_secret)?,
             );
         }
 
@@ -2076,7 +2030,7 @@ pub async fn create_did_webvh(
 
     let signing_hash = Secret::base58_hash_string(&derived.signing_pub)
         .map_err(|e| AppError::Internal(format!("hash genesis signing pubkey: {e}")))?;
-    let now_ts = Utc::now();
+    let now_ts = crate::clock::now();
     let signing_handle = webvh_keys::WebvhKeyHandle {
         scid: scid.clone(),
         version_id: genesis_version_id.clone(),
@@ -2121,7 +2075,7 @@ pub async fn create_did_webvh(
     // Optionally set as primary DID
     if params.set_primary {
         ctx.did = Some(identity.context_did());
-        ctx.updated_at = std::time::SystemTime::from(now);
+        ctx.updated_at = now;
         crate::contexts::store_context(contexts_ks, &ctx)
             .await
             .map_err(|e| AppError::Internal(format!("{e}")))?;
@@ -2153,8 +2107,8 @@ pub async fn create_did_webvh(
             log_entry_count: 1,
             pre_rotation_count: pre_rotation_keys.len() as u32,
             next_fragment_id: vm_ids.next_fragment_id,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, &log_content).await?;
@@ -2181,7 +2135,7 @@ pub async fn create_did_webvh(
             ka_key_id: ka_vm_id.clone(),
             additional_key_ids: vm_ids.additional_signing.clone(),
             pre_rotation_key_count: pre_rotation_keys.len() as u32,
-            created_at: std::time::SystemTime::from(now),
+            created_at: now,
             did_document: Some(final_did_document),
             log_entry: Some(log_content),
             did_method: Some(applied.method),
@@ -2227,8 +2181,8 @@ pub async fn create_did_webvh(
             log_entry_count: 1,
             pre_rotation_count: pre_rotation_keys.len() as u32,
             next_fragment_id: vm_ids.next_fragment_id,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         };
         webvh_store::store_did(webvh_ks, &did_record).await?;
         webvh_store::store_did_log(webvh_ks, &final_did, &log_content).await?;
@@ -2266,7 +2220,7 @@ pub async fn create_did_webvh(
             ka_key_id: ka_vm_id.clone(),
             additional_key_ids: vm_ids.additional_signing.clone(),
             pre_rotation_key_count: pre_rotation_keys.len() as u32,
-            created_at: std::time::SystemTime::from(now),
+            created_at: now,
             did_document: Some(final_did_document),
             log_entry: Some(log_content),
             did_method: Some(applied.method),
@@ -2672,7 +2626,7 @@ pub async fn delete_did_webvh_with(
         }
         crate::operations::key_custody::delete_key_record(deps.keys_ks, &key_id).await?;
     }
-    // ML-KEM-1024 key-agreement keys `vta/webvh/dids/update/1.3` minted
+    // ML-KEM-1024 key-agreement keys `vta/webvh/dids/update/1.4` minted
     // (`#mlkem1024-N`, the first N unused when minted). No early break: the
     // document may have kept a later N while an earlier one was removed.
     for i in 0..32 {
@@ -3015,7 +2969,7 @@ async fn revoke_credentials_for_did(
         if record.holder != did || record.revoked_at.is_some() {
             continue;
         }
-        record.revoked_at = Some(chrono::Utc::now().to_rfc3339());
+        record.revoked_at = Some(vta_sdk::tt_time::now_rfc3339_offset());
         record.revocation_reason = Some("holder DID deleted".to_string());
         let bytes = serde_json::to_vec(&record)
             .map_err(|e| AppError::Internal(format!("re-encode credential record: {e}")))?;
@@ -3129,7 +3083,7 @@ mod tests {
         .with_layouts(crate::keyspaces::layouts::LAYOUTS);
         let webvh_ks = store.keyspace(crate::keyspaces::WEBVH).expect("keyspace");
 
-        let now = Utc::now();
+        let now = crate::clock::now();
         let did = "did:webvh:QmTest:example.com:abc";
         webvh_store::store_did(
             &webvh_ks,
@@ -3143,8 +3097,8 @@ mod tests {
                 log_entry_count: 1,
                 pre_rotation_count: 0,
                 next_fragment_id: 1,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
             },
         )
         .await
@@ -3692,47 +3646,6 @@ mod key_slot_plan_tests {
         );
     }
 
-    /// An X-Wing slot is the one extra key-agreement slot planned: it mints
-    /// nothing, and is published from the `ka` slot's secret.
-    #[test]
-    fn an_xwing_slot_is_planned_beside_the_x25519_one() {
-        let slots = BTreeMap::from([
-            (
-                "signing".to_string(),
-                slot(KeyPurpose::Signing, &["ed25519"]),
-            ),
-            (
-                "ka".to_string(),
-                slot(KeyPurpose::KeyAgreement, &["x25519"]),
-            ),
-            (
-                "pq-ka".to_string(),
-                slot(
-                    KeyPurpose::KeyAgreement,
-                    &[vta_sdk::did_templates::XWING_ALGORITHM],
-                ),
-            ),
-        ]);
-        let plan = plan_key_slots(&slots).expect("valid");
-        assert_eq!(plan.xwing_slot.as_deref(), Some("pq-ka"));
-        assert!(plan.additional_signing.is_empty());
-    }
-
-    /// The published X-Wing key is the one the holder of the X25519 secret
-    /// derives to open with — the bytes the VTA reads from its `Secret` are the
-    /// ones a holder built that `Secret` from (the VTC's
-    /// `Secret::generate_x25519(None, Some(&x25519))`).
-    #[test]
-    fn the_published_xwing_key_is_the_one_the_ka_secret_holder_derives() {
-        let raw = [9u8; 32];
-        let secret = Secret::generate_x25519(None, Some(&raw)).unwrap();
-        let mb = xwing_key_agreement_multibase(&secret).unwrap();
-        let published =
-            vta_sdk::sealed_transfer::xwing_vm::decode_public_key_multibase(&mb).unwrap();
-        let (_, derived) = vta_sdk::sealed_transfer::derive_xwing_keypair_for_key_agreement(&raw);
-        assert_eq!(published, derived);
-    }
-
     /// An algorithm name this build does not know is refused **with the slot
     /// that named it**. The derivation functions only see a `KeyType`, so by
     /// the time one of them could complain the slot is gone — and "unknown
@@ -3830,7 +3743,7 @@ mod reserved_template_vars_tests {
                     id: 0,
                     seed_hex: None,
                     seed_enc: None,
-                    created_at: Utc::now(),
+                    created_at: crate::clock::now(),
                     retired_at: None,
                 },
             )
@@ -4016,15 +3929,14 @@ mod reserved_template_vars_tests {
         );
     }
 
-    /// A community minted from the built-in `vtc-host` publishes the X-Wing key
-    /// derived from its X25519 secret, after that key, and a DIDComm or TSP
-    /// peer still finds the X25519 key: TDK's TSP resolver takes the first
-    /// `keyAgreement` method that decodes as X25519, and its DIDComm key
-    /// negotiation skips a method it cannot read. A peer that broke on the
-    /// unknown method would lose the community altogether, so this runs the
-    /// real resolver and negotiation on the minted document.
+    /// A community minted from the built-in `vtc-host` publishes its X25519
+    /// key as its one key-agreement key — no sealing key and no X-Wing key:
+    /// the VTA seals its storage credentials v3 to a key the community names
+    /// in each `external/credentials/issue/0.5` request — and a DIDComm or TSP
+    /// peer finds it. This runs the real resolver and negotiation on the
+    /// minted document.
     #[tokio::test]
-    async fn a_vtc_host_community_publishes_xwing_and_peers_still_find_its_x25519_key() {
+    async fn a_vtc_host_community_publishes_only_its_x25519_key_agreement_key() {
         use affinidi_crypto::jose::key_agreement::Curve;
         use affinidi_did_common::key_negotiation::{DEFAULT_CURVE_PREFERENCE, negotiate_authcrypt};
 
@@ -4054,12 +3966,12 @@ mod reserved_template_vars_tests {
                 .unwrap()
                 .clone()
         };
-        assert_eq!(ka.len(), 2, "{doc}");
-        assert_eq!(method(ka[0])["type"], "Multikey", "X25519 first");
-        let xwing = method(ka[1]);
+        assert_eq!(ka.len(), 1, "{doc}");
+        assert_eq!(method(ka[0])["type"], "Multikey", "X25519");
         assert_eq!(
-            xwing["type"],
-            vta_sdk::sealed_transfer::xwing_vm::XWING_KEY_AGREEMENT_TYPE
+            doc["verificationMethod"].as_array().unwrap().len(),
+            3,
+            "{doc}"
         );
 
         let x25519_mb = method(ka[0])["publicKeyMultibase"]

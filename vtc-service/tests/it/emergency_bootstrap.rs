@@ -21,11 +21,12 @@
 //! - `vtc://install?token=...` fallback when `public_url` is unset.
 
 use std::sync::Arc;
+use std::time::SystemTime;
+use vtc_service::clock;
 
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
@@ -309,7 +310,7 @@ async fn build_fixture(public_url: Option<&str>) -> Fixture {
         credential_id: "deadbeef".into(),
         label: "lost device".into(),
         transports: vec![],
-        registered_at: Utc::now(),
+        registered_at: SystemTime::now(),
         last_used_at: None,
     });
     store_admin_entry(&passkey_ks, &admin_entry).await.unwrap();
@@ -434,6 +435,10 @@ async fn build_fixture(public_url: Option<&str>) -> Fixture {
         registry_drift: vtc_service::registry::DriftState::new(),
         syncer_health: vtc_service::registry::SyncerHealth::new(),
         credential_signer: None,
+        issuance: vtc_service::credentials::IssuanceContext::fixed(
+            vta_sdk::key_assurance::KeyAssuranceLevel::SingleKey,
+        ),
+        status_list_publication: Default::default(),
         audit_ks,
         audit_key_ks,
         audit_checkpoint_ks,
@@ -679,7 +684,7 @@ async fn fresh_install_url_works_for_claim_start_after_emergency_bootstrap() {
     let doc = json!({
         "id": "urn:uuid:emergency-claim-start-test",
         "type": CLAIM_START_TASK,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": clock::secs(SystemTime::now()),
         "recipient": "did:webvh:vtc.example.com:abc",
         "issuer": "did:key:z6MkAnonymousInstallCaller",
         "payload": {

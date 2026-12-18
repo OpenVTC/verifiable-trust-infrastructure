@@ -1,0 +1,495 @@
+//! A searchable, scrolling picker for long lists, such as the identities the
+//! messaging console may open as.
+//!
+//! A search line at the top filters the list as you type: every
+//! space-separated term must appear, case-insensitively, somewhere in the item's
+//! text. The list renders only the rows that fit on screen, so a list of
+//! thousands scrolls as fast as one of ten.
+//!
+//! Keys: type to search, Backspace to edit, Up/Down, PgUp/PgDn, Home/End to
+//! move, `*` to star or unstar the highlighted item, Enter to choose, Esc or
+//! Ctrl-C to cancel.
+//!
+//! One item may be starred. While the search is empty the starred item is
+//! pinned to the top and preselected; the caller persists the star.
+
+use std::io::IsTerminal;
+
+use ratatui::{
+    DefaultTerminal, Frame,
+    crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    layout::{Constraint, Layout},
+    style::{Modifier, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+};
+
+/// Why [`pick`] returned no item.
+#[derive(Debug)]
+pub enum PickError {
+    /// The user pressed Esc or Ctrl-C.
+    Cancelled,
+    /// stdin or stdout is not a terminal, so nobody can be asked.
+    NotATerminal,
+    /// Reading the terminal failed.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for PickError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PickError::Cancelled => write!(f, "cancelled"),
+            PickError::NotATerminal => write!(
+                f,
+                "several choices and no terminal to ask on: narrow the choice with an option"
+            ),
+            PickError::Io(e) => write!(f, "terminal: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for PickError {}
+
+impl From<std::io::Error> for PickError {
+    fn from(e: std::io::Error) -> Self {
+        PickError::Io(e)
+    }
+}
+
+/// The indices of `items` that match `query`: every whitespace-separated term
+/// of the query is a case-insensitive substring of the item. An empty query
+/// matches everything. Order is kept.
+pub fn filter(items: &[String], query: &str) -> Vec<usize> {
+    let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            let item = item.to_lowercase();
+            terms.iter().all(|t| item.contains(t.as_str()))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// The order to show `matches` in: the starred item first when the search is
+/// empty, the rest in their own order. A star not among the matches changes
+/// nothing.
+pub fn order(mut matches: Vec<usize>, query: &str, starred: Option<usize>) -> Vec<usize> {
+    if query.trim().is_empty()
+        && let Some(star) = starred
+        && let Some(at) = matches.iter().position(|&i| i == star)
+    {
+        let star = matches.remove(at);
+        matches.insert(0, star);
+    }
+    matches
+}
+
+/// The byte ranges of `item` where a term of `query` matches, merged and in
+/// order, for highlighting. Case-insensitive; empty for an empty query.
+fn highlights(item: &str, query: &str) -> Vec<(usize, usize)> {
+    // Lowercasing can change byte lengths outside ASCII; highlight only when it
+    // does not, so the ranges stay valid in `item`.
+    let lower = item.to_lowercase();
+    if lower.len() != item.len() {
+        return Vec::new();
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    for term in query.split_whitespace().map(str::to_lowercase) {
+        let mut from = 0;
+        while let Some(at) = lower[from..].find(&term) {
+            let start = from + at;
+            let end = start + term.len();
+            if !item.is_char_boundary(start) || !item.is_char_boundary(end) {
+                break;
+            }
+            ranges.push((start, end));
+            from = end;
+        }
+    }
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in ranges {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    merged
+}
+
+fn highlighted(item: &str, query: &str) -> Line<'static> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    for (s, e) in highlights(item, query) {
+        if s > at {
+            spans.push(Span::raw(item[at..s].to_string()));
+        }
+        spans.push(Span::styled(
+            item[s..e].to_string(),
+            Style::new().add_modifier(Modifier::BOLD).yellow(),
+        ));
+        at = e;
+    }
+    if at < item.len() {
+        spans.push(Span::raw(item[at..].to_string()));
+    }
+    Line::from(spans)
+}
+
+/// The picker's state, apart from the terminal.
+struct Picker<'a> {
+    items: &'a [String],
+    query: String,
+    matches: Vec<usize>,
+    state: ListState,
+    /// Rows the list showed last frame, for PgUp/PgDn.
+    page: usize,
+    /// The starred item, if any.
+    starred: Option<usize>,
+}
+
+enum Step {
+    Continue,
+    Chosen(usize),
+    Cancelled,
+}
+
+impl<'a> Picker<'a> {
+    fn new(items: &'a [String], default: usize, starred: Option<usize>) -> Self {
+        let starred = starred.filter(|&s| s < items.len());
+        let matches = order((0..items.len()).collect(), "", starred);
+        let mut state = ListState::default();
+        if !matches.is_empty() {
+            // The star wins: it is what the user asked to start on.
+            let at = if starred.is_some() {
+                0
+            } else {
+                matches.iter().position(|&i| i == default).unwrap_or(0)
+            };
+            state.select(Some(at));
+        }
+        Picker {
+            items,
+            query: String::new(),
+            matches,
+            state,
+            page: 10,
+            starred,
+        }
+    }
+
+    fn refilter(&mut self) {
+        self.matches = order(filter(self.items, &self.query), &self.query, self.starred);
+        self.state = ListState::default();
+        if !self.matches.is_empty() {
+            self.state.select(Some(0));
+        }
+    }
+
+    fn move_by(&mut self, delta: isize) {
+        if self.matches.is_empty() {
+            return;
+        }
+        let last = self.matches.len() as isize - 1;
+        let at = self.state.selected().unwrap_or(0) as isize;
+        self.state
+            .select(Some((at + delta).clamp(0, last) as usize));
+    }
+
+    fn key(&mut self, key: KeyEvent) -> Step {
+        if key.kind != KeyEventKind::Press {
+            return Step::Continue;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => return Step::Cancelled,
+            KeyCode::Char('c') if ctrl => return Step::Cancelled,
+            KeyCode::Enter => {
+                if let Some(i) = self.state.selected().and_then(|s| self.matches.get(s)) {
+                    return Step::Chosen(*i);
+                }
+            }
+            KeyCode::Up => self.move_by(-1),
+            KeyCode::Down => self.move_by(1),
+            KeyCode::Char('p') if ctrl => self.move_by(-1),
+            KeyCode::Char('n') if ctrl => self.move_by(1),
+            KeyCode::PageUp => self.move_by(-(self.page.max(1) as isize)),
+            KeyCode::PageDown => self.move_by(self.page.max(1) as isize),
+            KeyCode::Home => self.move_by(isize::MIN / 2),
+            KeyCode::End => self.move_by(isize::MAX / 2),
+            KeyCode::Backspace => {
+                if self.query.pop().is_some() {
+                    self.refilter();
+                }
+            }
+            KeyCode::Char('*') => {
+                if let Some(&i) = self.state.selected().and_then(|s| self.matches.get(s)) {
+                    self.starred = if self.starred == Some(i) {
+                        None
+                    } else {
+                        Some(i)
+                    };
+                }
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.query.clear();
+                self.refilter();
+            }
+            KeyCode::Char(c) if !ctrl => {
+                self.query.push(c);
+                self.refilter();
+            }
+            _ => {}
+        }
+        Step::Continue
+    }
+
+    fn draw(&mut self, prompt: &str, frame: &mut Frame) {
+        let [search, list, help] = Layout::vertical([
+            Constraint::Length(3),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .areas(frame.area());
+
+        let title = format!(" {prompt} ");
+        let count = format!(" {}/{} ", self.matches.len(), self.items.len());
+        frame.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::raw("Search: ").dim(),
+                Span::raw(self.query.clone()),
+                Span::raw("▏").dim(),
+            ]))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(title)
+                    .title_bottom(Line::from(count).right_aligned()),
+            ),
+            search,
+        );
+
+        // Only the visible window becomes ListItems: ListState keeps the
+        // offset, and we hand List just the slice it can show.
+        let rows = list.height.saturating_sub(2) as usize;
+        self.page = rows;
+        let selected = self.state.selected().unwrap_or(0);
+        let mut offset = self.state.offset();
+        if selected < offset {
+            offset = selected;
+        } else if rows > 0 && selected >= offset + rows {
+            offset = selected + 1 - rows;
+        }
+        *self.state.offset_mut() = offset;
+        let end = (offset + rows).min(self.matches.len());
+        let items: Vec<ListItem> = self.matches[offset..end]
+            .iter()
+            .map(|&i| {
+                let mut line = highlighted(&self.items[i], &self.query);
+                let mark = if self.starred == Some(i) {
+                    "★ "
+                } else {
+                    "  "
+                };
+                line.spans
+                    .insert(0, Span::styled(mark, Style::new().yellow()));
+                ListItem::new(line)
+            })
+            .collect();
+        let mut window = ListState::default();
+        if !self.matches.is_empty() {
+            window.select(Some(selected - offset));
+        }
+        let body = if self.matches.is_empty() {
+            List::new(vec![ListItem::new(Line::from("no match").dim())])
+        } else {
+            List::new(items)
+        };
+        frame.render_stateful_widget(
+            body.block(Block::default().borders(Borders::ALL))
+                .highlight_style(Style::new().add_modifier(Modifier::REVERSED))
+                .highlight_symbol("› "),
+            list,
+            &mut window,
+        );
+        frame.render_widget(
+            Paragraph::new(
+                "type to search · ↑↓ PgUp PgDn Home End move · * star (default next time) · Enter choose · Esc cancel",
+            )
+            .dim(),
+            help,
+        );
+    }
+
+    fn run(&mut self, prompt: &str, terminal: &mut DefaultTerminal) -> Result<usize, PickError> {
+        // Loops until a choice or a cancel; the star is read off `self` after.
+        loop {
+            terminal.draw(|f| self.draw(prompt, f))?;
+            if let Event::Key(key) = event::read()? {
+                match self.key(key) {
+                    Step::Continue => {}
+                    Step::Chosen(i) => return Ok(i),
+                    Step::Cancelled => return Err(PickError::Cancelled),
+                }
+            }
+        }
+    }
+}
+
+/// Restores the terminal however [`pick`] ends. `ratatui::init` also restores
+/// it on a panic, through the panic hook it installs.
+struct Restore;
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        ratatui::restore();
+    }
+}
+
+/// What [`pick`] ended with.
+#[derive(Debug)]
+pub struct Picked {
+    /// The chosen item's index, or why there is none.
+    pub choice: Result<usize, PickError>,
+    /// The starred item when the picker closed, cancelled or not.
+    pub starred: Option<usize>,
+}
+
+/// Ask the user to pick one of `items`, starting on `default` (or on
+/// `starred`, pinned to the top). Refuses with [`PickError::NotATerminal`] off
+/// a terminal.
+pub fn pick(prompt: &str, items: &[String], default: usize, starred: Option<usize>) -> Picked {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Picked {
+            choice: Err(PickError::NotATerminal),
+            starred,
+        };
+    }
+    let mut picker = Picker::new(items, default, starred);
+    let choice = {
+        let mut terminal = ratatui::init();
+        let _restore = Restore;
+        picker.run(prompt, &mut terminal)
+    };
+    Picked {
+        choice,
+        starred: picker.starred,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn items() -> Vec<String> {
+        [
+            "Admin context  (did:webvh:abc:example.com:admin)",
+            "Payments  (did:key:z6MkPay — context payments)",
+            "this pnm session  (did:key:z6MkSession)",
+            "ADMIN backup  (did:web:backup.example.com)",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn an_empty_query_matches_everything_in_order() {
+        assert_eq!(filter(&items(), ""), vec![0, 1, 2, 3]);
+        assert_eq!(filter(&items(), "   "), vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn a_substring_matches_anywhere_ignoring_case() {
+        assert_eq!(filter(&items(), "admin"), vec![0, 3]);
+        assert_eq!(filter(&items(), "AdMiN"), vec![0, 3]);
+        assert_eq!(filter(&items(), "z6mk"), vec![1, 2]);
+        assert_eq!(filter(&items(), "example.com"), vec![0, 3]);
+    }
+
+    #[test]
+    fn every_term_must_match() {
+        assert_eq!(filter(&items(), "admin webvh"), vec![0]);
+        assert_eq!(filter(&items(), "webvh admin"), vec![0]);
+        assert_eq!(filter(&items(), "admin payments"), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn no_match_is_empty() {
+        assert!(filter(&items(), "nothing-like-this").is_empty());
+    }
+
+    #[test]
+    fn highlights_merge_and_ignore_case() {
+        assert_eq!(highlights("Admin admin", "ADMIN"), vec![(0, 5), (6, 11)]);
+        assert_eq!(highlights("abcdef", "bc cd"), vec![(1, 4)]);
+        assert!(highlights("abc", "").is_empty());
+    }
+
+    #[test]
+    fn keys_move_filter_choose_and_cancel() {
+        let items = items();
+        let mut p = Picker::new(&items, 0, None);
+        let press = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        for c in "admin".chars() {
+            p.key(press(KeyCode::Char(c)));
+        }
+        assert_eq!(p.matches, vec![0, 3]);
+        p.key(press(KeyCode::Down));
+        p.key(press(KeyCode::Down)); // clamps at the last match
+        assert!(matches!(p.key(press(KeyCode::Enter)), Step::Chosen(3)));
+        p.key(press(KeyCode::Home));
+        assert!(matches!(p.key(press(KeyCode::Enter)), Step::Chosen(0)));
+        for _ in 0..5 {
+            p.key(press(KeyCode::Backspace));
+        }
+        assert_eq!(p.matches.len(), 4);
+        assert!(matches!(p.key(press(KeyCode::Esc)), Step::Cancelled));
+        assert!(matches!(
+            p.key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            Step::Cancelled
+        ));
+    }
+
+    #[test]
+    fn enter_with_no_match_does_nothing() {
+        let items = items();
+        let mut p = Picker::new(&items, 0, None);
+        for c in "zzz".chars() {
+            p.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        }
+        assert!(matches!(
+            p.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Step::Continue
+        ));
+    }
+
+    #[test]
+    fn the_star_is_pinned_first_only_while_the_search_is_empty() {
+        assert_eq!(order(vec![0, 1, 2, 3], "", Some(2)), vec![2, 0, 1, 3]);
+        assert_eq!(order(vec![0, 1, 2, 3], "  ", Some(2)), vec![2, 0, 1, 3]);
+        assert_eq!(order(vec![0, 3], "admin", Some(3)), vec![0, 3]);
+        assert_eq!(order(vec![0, 1], "", None), vec![0, 1]);
+        // A star that is not among the matches changes nothing.
+        assert_eq!(order(vec![0, 1], "", Some(7)), vec![0, 1]);
+    }
+
+    #[test]
+    fn the_star_is_preselected_and_toggles() {
+        let items = items();
+        let mut p = Picker::new(&items, 0, Some(2));
+        assert_eq!(p.matches, vec![2, 0, 1, 3]);
+        let press = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        assert!(matches!(p.key(press(KeyCode::Enter)), Step::Chosen(2)));
+        // Star another: one star, which moves.
+        p.key(press(KeyCode::Down));
+        p.key(press(KeyCode::Char('*')));
+        assert_eq!(p.starred, Some(0));
+        // Unstar it.
+        p.key(press(KeyCode::Char('*')));
+        assert_eq!(p.starred, None);
+        // A star out of range is ignored.
+        assert_eq!(Picker::new(&items, 1, Some(99)).starred, None);
+    }
+}

@@ -250,6 +250,7 @@ pub(crate) async fn read_member_credentials(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::time::SystemTime;
 
     const DID: &str = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
 
@@ -286,7 +287,7 @@ mod tests {
     fn a_receipt_time_without_its_body_is_not_sent() {
         let mut m = Member::fresh(DID);
         m.member_vmc_id = Some("urn:uuid:ack".into());
-        m.member_vmc_received_at = Some(chrono::Utc::now());
+        m.member_vmc_received_at = Some(SystemTime::now());
         let v = serde_json::to_value(credentials_response(&m).unwrap()).unwrap();
         assert!(v.get("memberVmc").is_none());
         assert!(v.get("memberVmcReceivedAt").is_none(), "{v}");

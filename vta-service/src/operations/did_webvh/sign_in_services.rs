@@ -763,7 +763,7 @@ mod tests {
     }
 
     fn record(did: &str, server_id: &str) -> WebvhDidRecord {
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         WebvhDidRecord {
             did: did.into(),
             server_id: server_id.into(),
@@ -774,19 +774,19 @@ mod tests {
             log_entry_count: 1,
             pre_rotation_count: 0,
             next_fragment_id: 2,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         }
     }
 
     fn server(id: &str, did: &str) -> WebvhServerRecord {
-        let now = chrono::Utc::now();
+        let now = crate::clock::now();
         WebvhServerRecord {
             id: id.into(),
             did: did.into(),
             label: None,
-            created_at: std::time::SystemTime::from(now),
-            updated_at: std::time::SystemTime::from(now),
+            created_at: now,
+            updated_at: now,
         }
     }
 
@@ -832,7 +832,7 @@ mod tests {
                     id: 0,
                     seed_hex: None,
                     seed_enc: None,
-                    created_at: chrono::Utc::now(),
+                    created_at: crate::clock::now(),
                     retired_at: None,
                 },
             )

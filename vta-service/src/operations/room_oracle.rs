@@ -66,9 +66,9 @@
 //! **less** ([`present_as_until`]): the leaf ends at the earliest of its `validUntil`, the
 //! entry's end time for the room, the entry's cap and the constant, so no value extends it.
 
-use chrono::{Duration, Utc};
 use dtg_credentials::DTGCredential;
 use serde_json::Value;
+use std::time::{Duration, SystemTime};
 use vti_common::acl::ActScope;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
@@ -82,7 +82,7 @@ use crate::server::AppState;
 /// for the standing credential this task exists not to hand over, and "the agent needed
 /// longer" is a reason to ask again, not a reason to mint longer. `rooms/keys/present/0.3`'s
 /// `validUntil` is only ever a candidate for an *earlier* end.
-pub const PRESENTATION_LIFETIME: Duration = Duration::hours(4);
+pub const PRESENTATION_LIFETIME: Duration = Duration::from_secs(4 * 3600);
 
 /// The VC `type` tag a room's authority credential carries.
 pub(crate) const AUTHORITY_TYPE: &str = "AuthorityCredential";
@@ -101,7 +101,7 @@ pub struct MintedPresentation {
     /// The caller's entry's end time for this room, where it had one, whether or not it
     /// was what bounded the leaf. For the audit row; never sent.
     #[serde(skip)]
-    pub room_until: Option<chrono::DateTime<Utc>>,
+    pub room_until: Option<SystemTime>,
     /// The caller's entry's leaf lifetime cap, in seconds, where it had one. For the audit
     /// row; never sent.
     #[serde(skip)]
@@ -121,20 +121,18 @@ impl MintedPresentation {
     /// never interpreted, compared or placed in the presentation.
     pub fn audit_detail_for(
         &self,
-        requested_until: Option<chrono::DateTime<Utc>>,
+        requested_until: Option<SystemTime>,
         grant_id: Option<&str>,
     ) -> String {
         let mut detail = serde_json::json!({ "validUntil": self.expires_at });
         if let Some(requested) = requested_until {
-            detail["requestedValidUntil"] =
-                Value::String(requested.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true));
+            detail["requestedValidUntil"] = Value::String(crate::clock::rfc3339(requested));
         }
         if let Some(grant_id) = grant_id {
             detail["grantId"] = Value::String(grant_id.to_string());
         }
         if let Some(until) = self.room_until {
-            detail["roomUntil"] =
-                Value::String(until.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            detail["roomUntil"] = Value::String(crate::clock::rfc3339_secs(until));
         }
         if let Some(cap) = self.lifetime_cap_secs {
             detail["lifetimeCapSecs"] = Value::from(cap);
@@ -219,7 +217,7 @@ pub async fn principals(
     crate::operations::room_member::require_room_in_scope(state, auth, room_id).await?;
     let scope = auth.act_scope();
     let stores = crate::operations::persona::PersonaStores::from_state(state);
-    let now = Utc::now();
+    let now = crate::clock::now();
 
     // Every authority credential whose subject is a persona the caller may act as, grouped
     // by that persona.
@@ -278,8 +276,8 @@ pub async fn principals(
 /// credential.
 struct Held {
     id: String,
-    valid_from: chrono::DateTime<Utc>,
-    valid_until: Option<chrono::DateTime<Utc>>,
+    valid_from: SystemTime,
+    valid_until: Option<SystemTime>,
     credential: Value,
 }
 
@@ -293,7 +291,7 @@ impl Held {
         }
     }
 
-    fn in_force(&self, now: chrono::DateTime<Utc>) -> bool {
+    fn in_force(&self, now: SystemTime) -> bool {
         self.valid_from <= now && self.valid_until.is_none_or(|until| now < until)
     }
 }
@@ -310,7 +308,7 @@ fn current(
     mut held: Vec<Held>,
     type_tag: &str,
     room_id: &str,
-    now: chrono::DateTime<Utc>,
+    now: SystemTime,
 ) -> Result<Value, AppError> {
     if held.iter().any(|h| h.in_force(now)) {
         held.retain(|h| h.in_force(now));
@@ -328,7 +326,7 @@ fn current(
              same validFrom ({}); which one is current is not a question this can answer \
              safely — archive the one you do not mean: {}",
             tied.len(),
-            latest.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            crate::clock::rfc3339_secs(latest),
             tied.join(", ")
         )));
     }
@@ -418,7 +416,7 @@ pub async fn present_until(
     agent_did: &str,
     room_id: &str,
     action: &str,
-    requested_until: Option<chrono::DateTime<Utc>>,
+    requested_until: Option<SystemTime>,
 ) -> Result<MintedPresentation, AppError> {
     let principal = principal(state, auth, room_id).await?;
     present_as_until(
@@ -463,7 +461,7 @@ pub async fn present_as_until(
     agent_did: &str,
     room_id: &str,
     action: &str,
-    requested_until: Option<chrono::DateTime<Utc>>,
+    requested_until: Option<SystemTime>,
 ) -> Result<MintedPresentation, AppError> {
     let root: DTGCredential = serde_json::from_value(principal.vac.clone()).map_err(|e| {
         vti_common::error::internal_with_correlation(
@@ -475,7 +473,7 @@ pub async fn present_as_until(
     // Attenuation, not issuance. `attenuate` refuses to widen, so a caller asking for more
     // than the principal holds fails in the credential library rather than at a check here
     // that somebody could forget to write.
-    let now = Utc::now();
+    let now = crate::clock::now();
     let (expires, room_until, lifetime_cap_secs) =
         leaf_expiry(state, auth, room_id, now, requested_until).await?;
     // There is no audience argument any more. The leaf is bound to its subject —
@@ -562,7 +560,7 @@ pub async fn present_as_until(
 
     Ok(MintedPresentation {
         presentation,
-        expires_at: expires.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        expires_at: crate::clock::rfc3339_secs(expires),
         room_until,
         lifetime_cap_secs,
     })
@@ -583,16 +581,9 @@ async fn leaf_expiry(
     state: &AppState,
     auth: &AuthClaims,
     room_id: &str,
-    now: chrono::DateTime<Utc>,
-    requested_until: Option<chrono::DateTime<Utc>>,
-) -> Result<
-    (
-        chrono::DateTime<Utc>,
-        Option<chrono::DateTime<Utc>>,
-        Option<u64>,
-    ),
-    AppError,
-> {
+    now: SystemTime,
+    requested_until: Option<SystemTime>,
+) -> Result<(SystemTime, Option<SystemTime>, Option<u64>), AppError> {
     let entry = crate::acl::get_acl_entry(&state.acl_ks, &auth.did).await?;
     let room_until = entry
         .as_ref()
@@ -600,20 +591,14 @@ async fn leaf_expiry(
         .map(|t| {
             i64::try_from(t)
                 .ok()
-                .and_then(|t| chrono::DateTime::<Utc>::from_timestamp(t, 0))
-                .unwrap_or(chrono::DateTime::<Utc>::MAX_UTC)
+                .and_then(crate::clock::from_unix_secs)
+                .unwrap_or_else(crate::clock::latest)
         });
     let cap = entry.as_ref().and_then(|e| e.presentation_lifetime_secs);
 
     let mut expires = now + PRESENTATION_LIFETIME;
     if let Some(secs) = cap {
-        expires = expires.min(
-            now + Duration::seconds(
-                i64::try_from(secs)
-                    .unwrap_or(i64::MAX)
-                    .min(PRESENTATION_LIFETIME.num_seconds()),
-            ),
-        );
+        expires = expires.min(now + Duration::from_secs(secs.min(PRESENTATION_LIFETIME.as_secs())));
     }
     if let Some(until) = room_until {
         if until <= now {
@@ -678,7 +663,6 @@ async fn room_credentials(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration as Span;
     use dtg_credentials::DTGCredential;
     use vti_rooms::authz::{Action, ChainVerifier};
     use vti_rooms::wire::AuthorityPresentation;
@@ -743,7 +727,7 @@ mod tests {
             crate::test_support::seed_holder_key(&state, "m/44'/0'/7'/0'/1'", None).await;
         let room = Party::new();
         let agent = Party::new();
-        let now = Utc::now();
+        let now = crate::clock::now();
 
         let mut vac = DTGCredential::new_vac(
             room.did.clone(),
@@ -751,8 +735,8 @@ mod tests {
             member_did.clone(),
             room.did.clone(),
             vec!["read".into(), "write".into()],
-            now - Span::minutes(1),
-            now + Span::days(30),
+            now - std::time::Duration::from_secs(60),
+            now + std::time::Duration::from_secs(30 * 86_400),
         )
         .expect("the room's grant to the member")
         .with_id("urn:uuid:vac-member");
@@ -762,8 +746,8 @@ mod tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             member_did.clone(),
-            now - Span::minutes(1),
-            Some(now + Span::days(30)),
+            now - std::time::Duration::from_secs(60),
+            Some(now + std::time::Duration::from_secs(30 * 86_400)),
             false,
         );
         vmc.sign(&room.secret, None).await.expect("sign the VMC");
@@ -835,7 +819,7 @@ mod tests {
             crate::test_support::seed_holder_key(&state, "m/44'/0'/7'/0'/2'", None).await;
         let room = Party::new();
         let agent = Party::new();
-        let now = Utc::now();
+        let now = crate::clock::now();
 
         let mut vac = DTGCredential::new_vac(
             room.did.clone(),
@@ -843,8 +827,8 @@ mod tests {
             member_did.clone(),
             room.did.clone(),
             vec!["read".into()],
-            now - Span::minutes(1),
-            now + Span::days(30),
+            now - std::time::Duration::from_secs(60),
+            now + std::time::Duration::from_secs(30 * 86_400),
         )
         .expect("the room's grant")
         .with_id("urn:uuid:vac-member-2");
@@ -854,8 +838,8 @@ mod tests {
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             member_did.clone(),
-            now - Span::minutes(1),
-            Some(now + Span::days(30)),
+            now - std::time::Duration::from_secs(60),
+            Some(now + std::time::Duration::from_secs(30 * 86_400)),
             false,
         );
         vmc.sign(&room.secret, None).await.expect("sign the VMC");
@@ -1008,7 +992,7 @@ mod tests {
             subject,
             tag,
             actions,
-            Utc::now() - Span::minutes(1),
+            crate::clock::now() - std::time::Duration::from_secs(60),
         )
         .await;
     }
@@ -1020,7 +1004,7 @@ mod tests {
         subject: &str,
         tag: &str,
         actions: &[&str],
-        from: chrono::DateTime<Utc>,
+        from: SystemTime,
     ) -> (Value, Value) {
         let now = from;
         let mut vac = DTGCredential::new_vac(
@@ -1030,7 +1014,7 @@ mod tests {
             room.did.clone(),
             actions.iter().map(|a| a.to_string()).collect(),
             now,
-            now + Span::days(30),
+            now + std::time::Duration::from_secs(30 * 86_400),
         )
         .expect("the room's grant")
         .with_id(format!("urn:uuid:vac-{tag}"));
@@ -1040,7 +1024,7 @@ mod tests {
             dtg_credentials::IssuerScope::Public,
             subject.to_string(),
             now,
-            Some(now + Span::days(30)),
+            Some(now + std::time::Duration::from_secs(30 * 86_400)),
             false,
         );
         vmc.sign(&room.secret, None).await.expect("sign the VMC");
@@ -1304,13 +1288,13 @@ mod tests {
         let room = Party::new();
         grant(&state, &room, &alice.did, "alice", &["read"]).await;
         // Somebody else's membership in the same room.
-        let now = Utc::now();
+        let now = crate::clock::now();
         let mut other = DTGCredential::new_vmc(
             room.did.clone(),
             dtg_credentials::IssuerScope::Public,
             Party::new().did,
-            now - Span::minutes(1),
-            Some(now + Span::days(30)),
+            now - std::time::Duration::from_secs(60),
+            Some(now + std::time::Duration::from_secs(30 * 86_400)),
             false,
         );
         other.sign(&room.secret, None).await.unwrap();
@@ -1345,7 +1329,7 @@ mod tests {
         two_contexts(&state).await;
         let alice = did_key_persona(&state, "alice", "alice-persona").await;
         let room = Party::new();
-        let now = Utc::now();
+        let now = crate::clock::now();
         // The re-admission's grant is stored first, so vault order cannot be what decides.
         let (vac_new, vmc_new) = grant_from(
             &state,
@@ -1353,7 +1337,7 @@ mod tests {
             &alice.did,
             "again",
             &["read", "write"],
-            now - Span::minutes(1),
+            now - std::time::Duration::from_secs(60),
         )
         .await;
         let (vac_old, vmc_old) = grant_from(
@@ -1362,7 +1346,7 @@ mod tests {
             &alice.did,
             "first",
             &["read"],
-            now - Span::days(2),
+            now - std::time::Duration::from_secs(2 * 86_400),
         )
         .await;
 
@@ -1388,14 +1372,14 @@ mod tests {
         two_contexts(&state).await;
         let alice = did_key_persona(&state, "alice", "alice-persona").await;
         let room = Party::new();
-        let now = Utc::now();
+        let now = crate::clock::now();
         let (vac_now, vmc_now) = grant_from(
             &state,
             &room,
             &alice.did,
             "now",
             &["read"],
-            now - Span::days(1),
+            now - std::time::Duration::from_secs(86_400),
         )
         .await;
         grant_from(
@@ -1404,7 +1388,7 @@ mod tests {
             &alice.did,
             "later",
             &["read"],
-            now + Span::days(1),
+            now + std::time::Duration::from_secs(86_400),
         )
         .await;
 
@@ -1427,7 +1411,7 @@ mod tests {
         two_contexts(&state).await;
         let alice = did_key_persona(&state, "alice", "alice-persona").await;
         let room = Party::new();
-        let at = Utc::now() - Span::minutes(1);
+        let at = crate::clock::now() - std::time::Duration::from_secs(60);
         grant_from(&state, &room, &alice.did, "one", &["read"], at).await;
         grant_from(&state, &room, &alice.did, "two", &["write"], at).await;
 

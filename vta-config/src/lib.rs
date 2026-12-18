@@ -1665,6 +1665,26 @@ pub struct TeeKmsConfig {
     /// Ignored if `vta_did` is already set in config or the store.
     #[serde(default)]
     pub vta_did_template: Option<String>,
+    /// The key assurance level of the `did:webvh` minted from
+    /// [`vta_did_template`](Self::vta_did_template) on first boot
+    /// (VTI-KEY-196). **Default: 1**, by the decision of 2026-12-17 (which
+    /// reverses the level-2 default of 2026-12-16 until peers ship vta-sdk
+    /// 0.112.0 or later and the VTC runs against a level-2 VTA): the
+    /// single-key layout `vta_tee::did_autogen` mints, which every peer
+    /// verifies. `2` opts in to the `vta-key-roles` layout (attestation
+    /// Ed25519 + ML-DSA-44, operational Ed25519, messaging X25519 plus
+    /// ML-KEM-1024 when DIDComm is on, a level-2 update key with
+    /// pre-rotation), minted by
+    /// `vta_service::tee_webvh::maybe_generate_key_role_vta_did`, whose proof
+    /// sets peers and the mediator verify only with vta-sdk 0.112.0 or later;
+    /// no other value is accepted.
+    ///
+    /// Read only on the boot that mints the identity; a stored identity keeps
+    /// its level (raise a level-1 one with `vta/dids/upgrade/1.3`). Not
+    /// overlay-settable: an untrusted parent must not be able to lower the
+    /// level a fleet enclave mints (`tenant-config-allowlist.md` §3.3).
+    #[serde(default = "default_tee_key_assurance_level")]
+    pub key_assurance_level: u8,
     /// Mint a key-role `did:webs` as this VTA's identity on first boot instead
     /// of a `did:webvh` (alpha; VTI-KEY-001, design note did-webs-in-the-vta
     /// §4, S8). The enclave derives the identity from its bootstrapped seed —
@@ -1781,6 +1801,13 @@ pub struct TeeKmsConfig {
     /// is no channel for the parent to set it.
     #[serde(default)]
     pub allow_unanchored: bool,
+}
+
+/// [`TeeKmsConfig::key_assurance_level`]'s default: a new enclave VTA is
+/// key assurance level 1 (the decision of 2026-12-17); level 2 is opt-in.
+#[cfg(feature = "tee")]
+fn default_tee_key_assurance_level() -> u8 {
+    1
 }
 
 /// The `did:webs` a TEE VTA mints as its identity on first boot
@@ -2272,6 +2299,9 @@ impl AppConfig {
             // Non-KMS mode: apply all env var overrides (existing behavior)
             Self::apply_env_overrides(&mut config)?;
         }
+        // Fail fast: a posture this build cannot serve is an operator error
+        // here, not a VTA that boots and refuses its own operator.
+        config.crypto.check_posture()?;
 
         Ok(config)
     }
@@ -3157,6 +3187,22 @@ mod validate_tests {
         std::fs::write(&path, contents).expect("write config");
         let config = AppConfig::load(Some(path)).expect("load config");
         (config, dir)
+    }
+
+    /// `[crypto] posture = "pq"` is refused when the file is loaded while
+    /// `PQ_POSTURE_AVAILABLE` is off, naming `hybrid`.
+    #[test]
+    fn a_pq_posture_is_refused_at_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[crypto]\nposture = \"pq\"\n").expect("write config");
+        let loaded = AppConfig::load(Some(path));
+        if vti_common::config::PQ_POSTURE_AVAILABLE {
+            assert!(loaded.is_ok());
+        } else {
+            let err = loaded.expect_err("refused").to_string();
+            assert!(err.contains("posture = \"hybrid\""), "{err}");
+        }
     }
 
     /// The hardened / KMS boot writes the JWT signing key into memory only

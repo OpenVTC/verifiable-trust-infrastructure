@@ -26,7 +26,6 @@ use affinidi_sd_jwt::verifier::{KbFreshness, KeyBindingCheck, VerificationOption
 use affinidi_secrets_resolver::secrets::Secret;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, Utc};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier as _, VerifyingKey};
 use serde_json::{Value, json};
 
@@ -186,7 +185,7 @@ fn grant<'a>(
     credential_id: &'a str,
     verifier_did: &'a str,
     claims: Vec<String>,
-    valid_until: DateTime<Utc>,
+    valid_until: std::time::SystemTime,
 ) -> ConsentGrant<'a> {
     ConsentGrant {
         holder: vta_service::vault::consent::HolderIdentity::Subject(holder_did),
@@ -227,7 +226,7 @@ fn verify_presentation(
     let opts = VerificationOptions::with_key_binding(KeyBindingCheck::new(
         aud,
         nonce,
-        KbFreshness::new(Utc::now().timestamp(), 300),
+        KbFreshness::new(affinidi_time::unix_seconds(affinidi_time::now()), 300),
         &holder_key,
     ));
     let result = verify(&sd_jwt, &iv, &hasher, &opts).expect("verifies");
@@ -241,7 +240,7 @@ async fn present_discloses_only_consented_claims_with_kb_jwt_end_to_end() {
     let (issuer_signer, issuer_did, issuer_vk) = issuer(40);
     let (holder_did, kb_signer, consent_key, holder_vk) = holder(41);
     let verifier = "did:web:acme-verifier.example";
-    let now = Utc::now();
+    let now = affinidi_time::now();
 
     // The credential makes THREE claims disclosable.
     let claims = json!({
@@ -271,7 +270,7 @@ async fn present_discloses_only_consented_claims_with_kb_jwt_end_to_end() {
             "cred-1",
             verifier,
             vec!["givenName".into(), "memberSince".into()],
-            now + Duration::hours(1),
+            now + std::time::Duration::from_hours(1),
         ),
         &consent_key,
     )
@@ -286,7 +285,7 @@ async fn present_discloses_only_consented_claims_with_kb_jwt_end_to_end() {
         &kb_signer,
         nonce,
         verifier,
-        now.timestamp() as u64,
+        affinidi_time::unix_seconds(now) as u64,
         None,
         now,
     )
@@ -313,7 +312,7 @@ async fn present_refused_for_missing_withdrawn_and_expired_consent() {
     let (issuer_signer, issuer_did, _ivk) = issuer(42);
     let (holder_did, kb_signer, consent_key, _hvk) = holder(43);
     let verifier = "did:web:acme-verifier.example";
-    let now = Utc::now();
+    let now = affinidi_time::now();
 
     let claims = json!({ "givenName": "Alice" });
     mint_and_put(
@@ -338,7 +337,7 @@ async fn present_refused_for_missing_withdrawn_and_expired_consent() {
         &kb_signer,
         "n",
         verifier,
-        now.timestamp() as u64,
+        affinidi_time::unix_seconds(now) as u64,
         None,
         now,
     )
@@ -354,7 +353,7 @@ async fn present_refused_for_missing_withdrawn_and_expired_consent() {
             "cred-1",
             verifier,
             vec!["givenName".into()],
-            now + Duration::hours(1),
+            now + std::time::Duration::from_hours(1),
         ),
         &consent_key,
     )
@@ -371,7 +370,7 @@ async fn present_refused_for_missing_withdrawn_and_expired_consent() {
         &kb_signer,
         "n",
         verifier,
-        now.timestamp() as u64,
+        affinidi_time::unix_seconds(now) as u64,
         None,
         now,
     )
@@ -387,7 +386,7 @@ async fn present_refused_for_missing_withdrawn_and_expired_consent() {
             "cred-1",
             verifier,
             vec!["givenName".into()],
-            now - Duration::minutes(1),
+            now - std::time::Duration::from_mins(1),
         ),
         &consent_key,
     )
@@ -400,7 +399,7 @@ async fn present_refused_for_missing_withdrawn_and_expired_consent() {
         &kb_signer,
         "n",
         verifier,
-        now.timestamp() as u64,
+        affinidi_time::unix_seconds(now) as u64,
         None,
         now,
     )
@@ -415,7 +414,7 @@ async fn present_refused_for_revoked_or_temporally_invalid_credential() {
     let (issuer_signer, issuer_did, _ivk) = issuer(44);
     let (holder_did, kb_signer, consent_key, _hvk) = holder(45);
     let verifier = "did:web:acme-verifier.example";
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let claims = json!({ "givenName": "Alice" });
 
     // Revoked credential.
@@ -459,7 +458,7 @@ async fn present_refused_for_revoked_or_temporally_invalid_credential() {
                 cred_id,
                 verifier,
                 vec!["givenName".into()],
-                now + Duration::hours(1),
+                now + std::time::Duration::from_hours(1),
             ),
             &consent_key,
         )
@@ -473,7 +472,7 @@ async fn present_refused_for_revoked_or_temporally_invalid_credential() {
             &kb_signer,
             "n",
             verifier,
-            now.timestamp() as u64,
+            affinidi_time::unix_seconds(now) as u64,
             None,
             now,
         )

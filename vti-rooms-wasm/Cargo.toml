@@ -23,7 +23,7 @@ crate-type = ["cdylib", "rlib"]
 # The member half, and nothing else from the workspace. `default-features =
 # false` is the whole point: with `host` on, this would pull `vti-common` and
 # with it axum, fjall and tokio, none of which reach wasm.
-vti-rooms = { path = "../vti-rooms", version = "0.59", default-features = false, features = [
+vti-rooms = { path = "../vti-rooms", version = "0.62", default-features = false, features = [
   "mls",
 ] }
 
@@ -54,7 +54,6 @@ getrandom = { workspace = true, features = ["wasm_js"] }
 # in it, so blocking on it is exact rather than a workaround.
 futures-lite = "2"
 
-chrono = { workspace = true }
 multibase = { workspace = true }
 # Resolving a `did:peer` — pure computation, so it reaches wasm and needs no network.
 # The same resolver `vta-sdk`'s verifier uses, so a member and a host cannot disagree

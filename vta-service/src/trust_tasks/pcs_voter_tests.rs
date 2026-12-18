@@ -79,7 +79,7 @@ async fn signed(uri: &str, issuer: &str, key: &HolderKey, payload: Value) -> Val
         "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
         "type": uri,
         "issuer": issuer,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
         "payload": payload,
     }))
     .unwrap();
@@ -90,26 +90,23 @@ async fn signed(uri: &str, issuer: &str, key: &HolderKey, payload: Value) -> Val
 }
 
 fn manifest(id: &str, ballot_box: &str, open: bool, secrecy: &str) -> Value {
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let (opens, closes) = if open {
         (
-            now - chrono::Duration::hours(1),
-            now + chrono::Duration::days(1),
+            now - std::time::Duration::from_hours(1),
+            now + crate::clock::days(1),
         )
     } else {
-        (
-            now - chrono::Duration::days(3),
-            now - chrono::Duration::days(1),
-        )
+        (now - crate::clock::days(3), now - crate::clock::days(1))
     };
-    let t = |d: chrono::DateTime<chrono::Utc>| d.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let t = |d: std::time::SystemTime| crate::clock::rfc3339_secs(d);
     json!({
         "electionId": id, "community": COMMUNITY,
         "questions": [{ "key": "budget", "type": "choice",
             "options": [{ "key": "yes" }, { "key": "no" }],
             "minSelections": 1, "maxSelections": 1, "optional": false }],
         "secrecy": secrecy, "roll": { "rule": "members" },
-        "registrationOpensAt": t(opens - chrono::Duration::days(1)), "votingOpensAt": t(opens),
+        "registrationOpensAt": t(opens - crate::clock::days(1)), "votingOpensAt": t(opens),
         "votingClosesAt": t(closes), "revote": "replace",
         "board": { "visibility": "public", "auditors": [] }, "ballotBox": ballot_box,
         "binding": false, "allowEarlyClose": false, "resultsBeforeClose": false,
@@ -227,7 +224,7 @@ async fn a_member_votes_through_the_vta_and_checks_the_receipt() {
 
     // The ballot box admits it; its signed receipt and head come back to the VTA.
     let mut bb = BallotBox::new(&box_did);
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     bb.register(
         COMMUNITY,
         &json!({ "community": COMMUNITY, "manifest": m,
@@ -616,7 +613,7 @@ async fn the_vta_keeps_no_clear_pairing_and_discards_after_the_election() {
     let voted = ok(&handle_vote(&state, &auth, vote_doc(&params, &m, ballot(&m, "no"))).await);
 
     let mut bb = BallotBox::new(&box_did);
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     bb.register(
         COMMUNITY,
         &json!({ "community": COMMUNITY, "manifest": m,
@@ -663,8 +660,8 @@ async fn the_vta_keeps_no_clear_pairing_and_discards_after_the_election() {
         let ks = state.pcs_engine_ks.clone();
         async move { ks.prefix_iter_raw(prefix).await.unwrap().len() }
     };
-    let closes: chrono::DateTime<chrono::Utc> =
-        m["votingClosesAt"].as_str().unwrap().parse().unwrap();
+    let closes: std::time::SystemTime =
+        crate::clock::parse(m["votingClosesAt"].as_str().unwrap()).unwrap();
     let sweep = |at| crate::operations::pcs_voter::sweep(&state.pcs_engine_ks, at);
 
     // Before voting closes nothing goes.

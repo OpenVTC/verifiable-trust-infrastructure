@@ -28,8 +28,8 @@
 //! [`super::VtcAclEntry::conferring`]). A row confers nothing to approve:
 //! approve scope is its own axis (VTI-ACL-040) and stays a direct assignment.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 use super::capability::{AdminAuthority, CapRef, Capability, ResourceQualifier};
 
@@ -48,7 +48,8 @@ pub struct GroupGrant {
     /// The administrator whose authority the binding was made under
     /// (**VTI-ACL-072**).
     pub delegated_by: String,
-    pub granted_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub granted_at: SystemTime,
 }
 
 impl GroupGrant {
@@ -95,7 +96,7 @@ mod tests {
             group_id: group.into(),
             binding_id: format!("gb_{group}"),
             delegated_by: "did:key:zBinder".into(),
-            granted_at: Utc::now(),
+            granted_at: SystemTime::now(),
         }
     }
 

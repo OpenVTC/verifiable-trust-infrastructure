@@ -10,8 +10,9 @@
 //! (VTI-PEV-001), and a listing never says another context holds anything. The domain logic
 //! is [`crate::operations::hosted_events`].
 
-use chrono::{DateTime, Duration, Utc};
+use crate::clock;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use trust_tasks_rs::{RejectReason, TrustTask};
 use vti_common::error::AppError;
 use vti_specs::vta::events as spec;
@@ -158,7 +159,7 @@ pub(super) async fn handle_create(
             t::error_codes::WHEN_INVALID,
         );
     }
-    let event = ev::draft_from(p, Utc::now());
+    let event = ev::draft_from(p, clock::now());
     {
         let _g = ev::lock().await;
         if let Err(e) = ev::put(&state.calendar_ks, &event).await {
@@ -183,7 +184,7 @@ pub(super) async fn handle_update(
         Ok(e) => e,
         Err(r) => return r,
     };
-    match ev::apply_update(&mut event, &doc.payload, Utc::now()) {
+    match ev::apply_update(&mut event, &doc.payload, clock::now()) {
         Ok(_raised) => {}
         Err(UpdateRefusal::Cancelled) => {
             return reject_declared(
@@ -230,7 +231,7 @@ pub(super) async fn handle_publish(
         Ok(e) => e,
         Err(r) => return r,
     };
-    let now = Utc::now();
+    let now = clock::now();
     if event.status != "draft" {
         return reject_declared(
             &doc,
@@ -269,7 +270,7 @@ pub(super) async fn handle_cancel(
         Ok(e) => e,
         Err(r) => return r,
     };
-    let now = Utc::now();
+    let now = clock::now();
     if event.status != "published" {
         return reject_declared(
             &doc,
@@ -336,10 +337,8 @@ pub(super) async fn handle_delete(
 
 // ─── list, show ──────────────────────────────────────────────────────────
 
-fn instant(v: &Value, key: &str) -> Option<DateTime<Utc>> {
-    str_of(v, key)
-        .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-        .map(|t| t.with_timezone(&Utc))
+fn instant(v: &Value, key: &str) -> Option<SystemTime> {
+    str_of(v, key).and_then(clock::parse)
 }
 
 fn digest(s: &str) -> String {
@@ -382,7 +381,7 @@ pub(super) async fn handle_list(state: &AppState, auth: &AuthClaims, doc: Doc) -
     let from = instant(p, "from");
     let to = instant(p, "to");
     if let (Some(f), Some(t_)) = (from, to)
-        && (t_ <= f || t_ - f > Duration::days(400))
+        && (t_ <= f || clock::since(t_, f) > clock::days(400))
     {
         return reject_declared(
             &doc,
@@ -436,7 +435,11 @@ pub(super) async fn handle_list(state: &AppState, auth: &AuthClaims, doc: Doc) -
     all.sort_by(|a, b| {
         (a.period().map(|p| p.0), &a.event_id).cmp(&(b.period().map(|p| p.0), &b.event_id))
     });
-    let binding = format!("list|{contexts:?}|{from:?}|{to:?}|{statuses:?}");
+    let binding = format!(
+        "list|{contexts:?}|{}|{}|{statuses:?}",
+        clock::debug_opt(from),
+        clock::debug_opt(to)
+    );
     let Some(offset) = cursor_offset(&auth.did, &binding, str_of(p, "cursor")) else {
         return app_error_to_reject(
             &doc,

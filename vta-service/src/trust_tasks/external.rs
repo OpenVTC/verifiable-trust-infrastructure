@@ -22,7 +22,6 @@
 //! generated response type of each task, so a response that drifted from its
 //! schema fails here rather than at a consumer.
 
-use chrono::Utc;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -406,7 +405,7 @@ pub(super) async fn handle_create(
         return invalid(e.member, e.why);
     }
 
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let rec = AccountRecord {
         id: id.clone(),
         label: req.label.to_string(),
@@ -519,7 +518,7 @@ pub(super) async fn handle_update(
             rec.provider_setup_required = true;
         }
     }
-    rec.updated_at = Utc::now();
+    rec.updated_at = affinidi_time::now();
     if let Err(e) = store::put(&state.external_accounts_ks, &rec).await {
         return app_error_to_reject(&doc, e);
     }
@@ -627,7 +626,7 @@ pub(super) async fn handle_secret_set(
     let print = fingerprint::of(&key, bundle.secret.as_bytes());
     drop(bundle);
 
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let _guard = store::write_lock().await;
     let mut rec = match load_for_manage(state, &doc, &context, &id, t::error_codes::NOT_FOUND).await
     {
@@ -761,7 +760,7 @@ pub(super) async fn handle_bindings_grant(
     if let Err(why) = scope::validate_ceiling(rec.model(), binding.scope_ceiling.as_ref()) {
         return reject_declared(&doc, t::error_codes::CEILING_NOT_APPLICABLE, why);
     }
-    let now = Utc::now();
+    let now = affinidi_time::now();
     binding.granted_at = Some(now);
     // One binding per consumer: a grant replaces, never adds a second.
     rec.bindings.retain(|b| b.consumer != binding.consumer);
@@ -816,7 +815,7 @@ pub(super) async fn handle_bindings_revoke(
             format!("account {id} has no binding for {consumer}"),
         );
     }
-    rec.updated_at = Utc::now();
+    rec.updated_at = affinidi_time::now();
     if let Err(e) = store::put(&state.external_accounts_ks, &rec).await {
         return app_error_to_reject(&doc, e);
     }
@@ -878,7 +877,7 @@ pub(super) async fn handle_probe(
             &rec,
             secret.as_deref().map(String::as_str),
             vta_external::driver::probe_client(),
-            Utc::now(),
+            affinidi_time::now(),
         )
         .await;
     drop(secret);
@@ -898,7 +897,7 @@ pub(super) async fn handle_probe(
         if ok && complete {
             rec.provider_setup_required = false;
         }
-        rec.updated_at = Utc::now();
+        rec.updated_at = affinidi_time::now();
         if let Err(e) = store::put(&state.external_accounts_ks, &rec).await {
             return app_error_to_reject(&doc, e);
         }
@@ -1026,7 +1025,7 @@ async fn transition<R: DeserializeOwned + Serialize>(
         return resp;
     }
     rec.state = to;
-    rec.updated_at = Utc::now();
+    rec.updated_at = affinidi_time::now();
     if let Err(e) = store::put(&state.external_accounts_ks, &rec).await {
         return app_error_to_reject(doc, e);
     }
@@ -1189,7 +1188,7 @@ pub(super) async fn handle_delete(
     {
         return app_error_to_reject(&doc, e);
     }
-    let now = Utc::now();
+    let now = affinidi_time::now();
     audit(
         state,
         "external.account.delete",
@@ -1224,7 +1223,7 @@ fn take_rate(
     }
     Err(reject_declared_with(
         doc,
-        ext::credentials::issue::v0_4::error_codes::RATE_LIMITED,
+        ext::credentials::issue::v0_5::error_codes::RATE_LIMITED,
         format!("the binding's rate of {per_minute} per minute is exhausted"),
         json!({ "retryAfterSeconds": 60 }),
     ))
@@ -1305,7 +1304,7 @@ async fn refuse_outside(
     .await;
     reject_declared(
         doc,
-        ext::credentials::issue::v0_4::error_codes::SCOPE_OUTSIDE_CEILING,
+        ext::credentials::issue::v0_5::error_codes::SCOPE_OUTSIDE_CEILING,
         refusal,
     )
 }
@@ -1328,11 +1327,21 @@ fn reject_declared_with(
     )
 }
 
-/// `external/credentials/issue/0.3`: a credential under `scope`, or a batch of
-/// at most 64 presigned requests under `presign` for an `s3-static-presign`
-/// account.
+/// `external/credentials/issue/0.3` – `0.5`: a credential under `scope`, or a
+/// batch of at most 64 presigned requests under `presign` for an
+/// `s3-static-presign` account.
 ///
-/// The checks run in the specification's order, before anything is signed:
+/// At 0.5 the request names the key to seal to (`sealingKey`, a fresh
+/// ML-KEM-1024 encapsulation key), and Conformance item 0 runs before anything
+/// else is read: the key must be 1568 bytes and pass the FIPS 203 §7.2 modulus
+/// check (`sealingKeyInvalid`), and a caller whose DID document lists ML-DSA
+/// methods under `authentication` must have signed with one of them
+/// (`permissionDenied`). The answer is sealed version 3 to that key alone
+/// (item 13); no key is ever resolved from the caller's DID at 0.5. 0.4 seals
+/// to the caller's published X-Wing key (v2), else its X25519 key (v1), and
+/// 0.3 always to the X25519 key (v1).
+///
+/// The checks then run in the specification's order, before anything is signed:
 /// the binding (1), the capability (2), the account (3), the request's shape and
 /// the batch rules (4), the ceiling (5) and the TTL (6). A `scope` then counts
 /// against the binding's rate before the provider is asked. For `presign`, the
@@ -1351,11 +1360,18 @@ pub(super) async fn handle_issue(
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use ext::credentials::issue::v0_4 as t;
-    // 0.3 and 0.4 take the same request and give the same response; they
-    // differ only in what an answer is sealed to (0.4 Conformance item 13).
-    let v0_4 =
-        doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4;
+    use ext::credentials::issue::v0_5 as t;
+    // 0.3 and 0.4 take the same request and give the same response, and differ
+    // only in what an answer is sealed to (0.4 Conformance item 13). 0.5 adds
+    // `sealingKey`, the one key its answer is sealed to.
+    let uri = doc.type_uri.to_string();
+    let version = if uri == vta_sdk::trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_5 {
+        IssueVersion::V0_5
+    } else if uri == vta_sdk::trust_tasks::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_4 {
+        IssueVersion::V0_4
+    } else {
+        IssueVersion::V0_3
+    };
     use vta_external::batch::{self, BatchRefusal};
     // The schema bounds a batch at 64; refused as the malformed request it is,
     // before any domain check.
@@ -1373,46 +1389,35 @@ pub(super) async fn handle_issue(
             },
         );
     }
-    let req: t::Payload = match parse_payload(&doc) {
+
+    // 0. (0.5) The key to seal to, then the signer, before the binding: an
+    //    unbound caller with a bad key learns only that the key is bad.
+    let request_key = if version == IssueVersion::V0_5 {
+        let key = match request_sealing_key(&doc) {
+            Ok(k) => k,
+            Err(why) => return reject_declared(&doc, t::error_codes::SEALING_KEY_INVALID, why),
+        };
+        if let Err(why) = require_post_quantum_signer(state, &doc, &auth.did).await {
+            return reject_with(&doc, RejectReason::PermissionDenied { reason: why });
+        }
+        Some(key)
+    } else {
+        None
+    };
+
+    let req = match read_issue_request(&doc, version) {
         Ok(r) => r,
         Err(resp) => return resp,
     };
-    let (context, id, ttl, scope_req, batch_req) = match &req {
-        t::Payload::Variant0 {
-            context,
-            account,
-            scope,
-            ttl_seconds,
-            ..
-        } => (
-            context.to_string(),
-            account.to_string(),
-            *ttl_seconds,
-            Some(scope),
-            None,
-        ),
-        t::Payload::Variant1 {
-            context,
-            account,
-            presign,
-            ttl_seconds,
-            ..
-        } => (
-            context.to_string(),
-            account.to_string(),
-            *ttl_seconds,
-            None,
-            Some(presign),
-        ),
-        _ => {
-            return reject_with(
-                &doc,
-                RejectReason::MalformedRequest {
-                    reason: "neither scope nor presign".into(),
-                },
-            );
-        }
-    };
+    let IssueAsk {
+        context,
+        account: id,
+        ttl_seconds: ttl,
+        scope: scope_req,
+        presign: batch_req,
+    } = req;
+    let scope_req = scope_req.as_ref();
+    let batch_req = batch_req.as_ref();
     let ttl = u32::try_from(ttl).unwrap_or(u32::MAX);
     let resource = format!("{context}/{id}");
 
@@ -1525,7 +1530,7 @@ pub(super) async fn handle_issue(
     };
     let requested_scope: Option<RequestedScope> = match scope_req {
         Some(scope) => {
-            let requested: RequestedScope = match serde_json::from_value(json_of(scope)) {
+            let requested: RequestedScope = match serde_json::from_value(scope.clone()) {
                 Ok(s) => s,
                 Err(e) => {
                     return reject_with(
@@ -1602,18 +1607,26 @@ pub(super) async fn handle_issue(
         return refused;
     }
 
-    // The key to seal to, before anything is presigned (item 13): a caller with
-    // none is refused before the answer is sized (item 7).
-    let recipient = match sealing_key(&auth.did, v0_4).await {
-        Ok(k) => k,
-        Err(why) => return reject_declared(&doc, t::error_codes::NO_KEY_AGREEMENT, why),
+    // The key to seal to, before anything is presigned (item 13): at 0.5 the
+    // request's own key alone; before it, a caller with none is refused before
+    // the answer is sized (item 7).
+    let recipient = match request_key {
+        Some(key) => vta_sdk::sealed_transfer::Recipient::MlKem1024(key),
+        None => match sealing_key(&auth.did, version == IssueVersion::V0_4).await {
+            Ok(k) => k,
+            Err(why) => {
+                #[allow(deprecated)] // 0.3 and 0.4 declare it; 0.5 does not.
+                let code = ext::credentials::issue::v0_4::error_codes::NO_KEY_AGREEMENT;
+                return reject_declared(&doc, code, why);
+            }
+        },
     };
 
     let secret = match load_secret(state, rec).await {
         Ok(s) => s,
         Err(e) => return app_error_to_reject(&doc, e),
     };
-    let now = Utc::now();
+    let now = affinidi_time::now();
     let issued = match (&requested_scope, batch_req) {
         (Some(scope), _) => {
             d.issue(IssueRequest {
@@ -1752,23 +1765,271 @@ pub(super) async fn handle_issue(
     )
     .await;
     let answer = json!({ "sealedCredential": sealed, "expiresAt": expires_at, echo_key: echo });
-    if v0_4 {
-        respond::<t::Response>(&doc, answer)
-    } else {
-        #[allow(deprecated)] // 0.3, still served.
-        respond::<ext::credentials::issue::v0_3::Response>(&doc, answer)
+    match version {
+        IssueVersion::V0_5 => respond::<t::Response>(&doc, answer),
+        IssueVersion::V0_4 => {
+            #[allow(deprecated)] // 0.4, still served.
+            respond::<ext::credentials::issue::v0_4::Response>(&doc, answer)
+        }
+        IssueVersion::V0_3 => {
+            #[allow(deprecated)] // 0.3, still served.
+            respond::<ext::credentials::issue::v0_3::Response>(&doc, answer)
+        }
     }
 }
 
-/// The consumer's key-agreement key (`issue/0.4` Conformance item 13).
+/// Which `external/credentials/issue` version a request was sent as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IssueVersion {
+    V0_3,
+    V0_4,
+    V0_5,
+}
+
+/// What an issue request asks for, whichever version carried it.
+struct IssueAsk {
+    context: String,
+    account: String,
+    ttl_seconds: i64,
+    /// The `scope` member, as sent; read as a [`RequestedScope`] in step 4.
+    scope: Option<Value>,
+    presign: Option<vta_external::batch::PresignBatch>,
+}
+
+/// Parse an issue request with its own version's generated type, then read
+/// the members every version shares. 0.3 and 0.4 have no `sealingKey`, which
+/// 0.5 requires, so each is parsed as itself; the presign batch has one shape
+/// in all three.
+fn read_issue_request(
+    doc: &TrustTask<Value>,
+    version: IssueVersion,
+) -> Result<IssueAsk, TrustTaskOutcome> {
+    use ext::credentials::issue::v0_5 as t;
+    let neither = || {
+        reject_with(
+            doc,
+            RejectReason::MalformedRequest {
+                reason: "neither scope nor presign".into(),
+            },
+        )
+    };
+    let ask = match version {
+        IssueVersion::V0_5 => match parse_payload::<t::Payload>(doc)? {
+            t::Payload::Variant0 {
+                context,
+                account,
+                scope,
+                ttl_seconds,
+                ..
+            } => IssueAsk {
+                context: context.to_string(),
+                account: account.to_string(),
+                ttl_seconds,
+                scope: Some(json_of(&scope)),
+                presign: None,
+            },
+            t::Payload::Variant1 {
+                context,
+                account,
+                presign,
+                ttl_seconds,
+                ..
+            } => IssueAsk {
+                context: context.to_string(),
+                account: account.to_string(),
+                ttl_seconds,
+                scope: None,
+                presign: Some(presign),
+            },
+            _ => return Err(neither()),
+        },
+        IssueVersion::V0_3 | IssueVersion::V0_4 => {
+            #[allow(deprecated)] // 0.3 and 0.4, still served.
+            use ext::credentials::issue::v0_4 as old;
+            #[allow(deprecated)]
+            let (context, account, ttl_seconds, scope, presign) =
+                match parse_payload::<old::Payload>(doc)? {
+                    old::Payload::Variant0 {
+                        context,
+                        account,
+                        scope,
+                        ttl_seconds,
+                        ..
+                    } => (
+                        context.to_string(),
+                        account.to_string(),
+                        ttl_seconds,
+                        Some(json_of(&scope)),
+                        None,
+                    ),
+                    old::Payload::Variant1 {
+                        context,
+                        account,
+                        presign,
+                        ttl_seconds,
+                        ..
+                    } => (
+                        context.to_string(),
+                        account.to_string(),
+                        ttl_seconds,
+                        None,
+                        Some(json_of(&presign)),
+                    ),
+                    _ => return Err(neither()),
+                };
+            let presign = match presign.map(serde_json::from_value) {
+                None => None,
+                Some(Ok(p)) => Some(p),
+                Some(Err(e)) => {
+                    return Err(reject_with(
+                        doc,
+                        RejectReason::MalformedRequest {
+                            reason: format!("presign: {e}"),
+                        },
+                    ));
+                }
+            };
+            IssueAsk {
+                context,
+                account,
+                ttl_seconds,
+                scope,
+                presign,
+            }
+        }
+    };
+    Ok(ask)
+}
+
+/// `issue/0.5` Conformance item 0, the key: `sealingKey` decoded from
+/// base58btc to exactly the 1568 bytes of an ML-KEM-1024 encapsulation key,
+/// which pass the FIPS 203 §7.2 modulus check.
+fn request_sealing_key(
+    doc: &TrustTask<Value>,
+) -> Result<vta_sdk::sealed_transfer::MlKem1024PublicKey, String> {
+    let text = doc
+        .payload
+        .get("sealingKey")
+        .and_then(Value::as_str)
+        .ok_or("the request names no sealingKey")?;
+    vta_sdk::sealed_transfer::MlKem1024PublicKey::from_multibase(text)
+        .map_err(|e| format!("sealingKey is not a valid ML-KEM-1024 encapsulation key: {e}"))
+}
+
+/// `issue/0.5` Conformance item 0, the signer: when the caller's DID document
+/// lists ML-DSA methods under `authentication`, the request's one proof must
+/// be made by one of them, so a request for a post-quantum seal is not signed
+/// with a classical key a quantum adversary could forge. A `did:key` is one
+/// key, the one that signed, and needs no resolution. A document that cannot
+/// be resolved refuses the request: the check is not skipped.
+async fn require_post_quantum_signer(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    signer: &str,
+) -> Result<(), String> {
+    if signer.starts_with("did:key:") {
+        return Ok(());
+    }
+    let resolver = match state.did_resolver.clone() {
+        Some(r) => r,
+        None => vta_sdk::resolver::shared_did_resolver(None)
+            .await
+            .map_err(|e| format!("the DID resolver is unavailable: {e}"))?,
+    };
+    let resolved = resolver
+        .resolve(signer)
+        .await
+        .map_err(|e| format!("{signer} could not be resolved to check its signing key: {e}"))?;
+    let document = serde_json::to_value(&resolved.doc)
+        .map_err(|e| format!("{signer}'s DID document could not be read: {e}"))?;
+    let ml_dsa = ml_dsa_authentication_methods(&document, signer);
+    if ml_dsa.is_empty() {
+        return Ok(());
+    }
+    let received = super::received::document_as_received(doc);
+    let proof_method = match received.get("proof") {
+        Some(Value::Object(p)) => p.get("verificationMethod").and_then(Value::as_str),
+        Some(Value::Array(set)) if set.len() == 1 => {
+            set[0].get("verificationMethod").and_then(Value::as_str)
+        }
+        _ => None,
+    };
+    match proof_method.map(|m| absolute_method_id(signer, m)) {
+        Some(m) if ml_dsa.contains(&m) => Ok(()),
+        _ => Err(format!(
+            "{signer} lists ML-DSA methods under authentication, and this request is not \
+             signed by exactly one of them; sign it with one of: {}",
+            ml_dsa.join(", ")
+        )),
+    }
+}
+
+/// The absolute ids of the ML-DSA methods `document` lists under
+/// `authentication`, embedded or referenced.
+fn ml_dsa_authentication_methods(document: &Value, did: &str) -> Vec<String> {
+    use vta_sdk::keys::KeyType;
+    let is_ml_dsa = |vm: &Value| {
+        vm.get("publicKeyMultibase")
+            .and_then(Value::as_str)
+            .and_then(KeyType::from_public_multibase)
+            .is_some_and(|k| matches!(k, KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87))
+    };
+    let methods = document
+        .get("verificationMethod")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let by_id = |id: &str| {
+        methods.iter().find(|vm| {
+            vm.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|v| absolute_method_id(did, v) == id)
+        })
+    };
+    let mut out = Vec::new();
+    for entry in document
+        .get("authentication")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let (id, vm) = match entry {
+            Value::String(id) => {
+                let id = absolute_method_id(did, id);
+                let vm = by_id(&id).cloned();
+                (id, vm)
+            }
+            Value::Object(_) => match entry.get("id").and_then(Value::as_str) {
+                Some(id) => (absolute_method_id(did, id), Some(entry.clone())),
+                None => continue,
+            },
+            _ => continue,
+        };
+        if vm.as_ref().is_some_and(is_ml_dsa) && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// A method id made absolute against `did` (`#key-2` → `<did>#key-2`).
+fn absolute_method_id(did: &str, id: &str) -> String {
+    if id.starts_with('#') {
+        format!("{did}{id}")
+    } else {
+        id.to_string()
+    }
+}
+
+/// The consumer's key-agreement key at `issue/0.3` and `0.4` (0.4 Conformance
+/// item 13). 0.5 never comes here: it seals to the request's `sealingKey`.
 ///
 /// At 0.4, the first `XWingKeyAgreementKey2026` method under its resolved
-/// document's `keyAgreement`, checked as `keys/_shared/0.2` CONVENTIONS §7.2
-/// requires — and a method that fails those checks is refused, never replaced
-/// by the X25519 key, since a caller that published a post-quantum key asked
-/// for the post-quantum seal. With none published, and always at 0.3: for a
-/// `did:key`, the X25519 derivation of its Ed25519 key; otherwise the first
-/// X25519 `keyAgreement` method of its resolved document.
+/// document's `keyAgreement` (`keys/_shared/0.2` CONVENTIONS §7.2), sealed
+/// version 2; a method that fails its checks is refused, never replaced by the
+/// classical key. With none, and always at 0.3: for a `did:key`, the X25519
+/// derivation of its Ed25519 key; otherwise the first X25519 `keyAgreement`
+/// method of its resolved document.
 async fn sealing_key(
     consumer: &str,
     v0_4: bool,
@@ -2193,15 +2454,146 @@ mod tests {
             .expect("v1, to the consumer's X25519 key");
     }
 
+    /// An `issue/0.5` request: `issue_doc`'s, at 0.5, naming `sealing_key`.
+    fn issue_doc_0_5(id: &str, sealing_key: &str) -> TrustTask<Value> {
+        let mut d = issue_doc(id, "rooms/3f9a/", "get", "blob", 300);
+        d.type_uri = uris::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_5.parse().unwrap();
+        d.payload["sealingKey"] = json!(sealing_key);
+        d
+    }
+
+    /// `issue/0.5` Conformance item 13: the answer is a v3 bundle sealed to the
+    /// request's `sealingKey` alone, which its decapsulation key opens and the
+    /// consumer's X25519 key does not — the caller's DID is not asked for a
+    /// key at all.
+    #[tokio::test]
+    async fn issue_0_5_seals_v3_to_the_request_key_alone() {
+        let (state, _dir) = ready("r2-v05", 60).await;
+        let (secret, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+        let out = handle_issue(
+            &state,
+            &consumer(),
+            issue_doc_0_5("r2-v05", &pk.to_multibase()),
+        )
+        .await;
+        let payload = body(&out);
+        assert_eq!(code(&out), "<success>", "{payload}");
+        let armored = payload["sealedCredential"].as_str().unwrap();
+        let opened = vta_sdk::client::open_external_credential_v3(armored, &secret)
+            .expect("v3, to the request's key");
+        assert!(matches!(
+            opened,
+            ExternalCredentialPayload::PresignedRequests { .. }
+        ));
+        let x_secret = ed25519_seed_to_x25519_secret(&[CONSUMER_SEED; 32]);
+        assert!(
+            vta_sdk::client::open_external_credential(armored, &x_secret).is_err(),
+            "not to the consumer's X25519 key"
+        );
+        let (other, _) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+        assert!(
+            vta_sdk::client::open_external_credential_v3(armored, &other).is_err(),
+            "nor to any other ML-KEM-1024 key"
+        );
+    }
+
+    /// `issue/0.5` Conformance item 0: a `sealingKey` of the wrong length, or
+    /// one that fails the FIPS 203 §7.2 modulus check, is `sealingKeyInvalid`
+    /// before the binding is read — so an unbound caller, or one naming no
+    /// account, learns that and not `notFound` — and before the rate is taken.
+    #[tokio::test]
+    async fn issue_0_5_refuses_a_bad_sealing_key_before_the_binding() {
+        let (state, _dir) = ready("r2-badkey", 1).await;
+        // One byte short of an encapsulation key; and 1568 bytes of 0xff,
+        // whose coefficients all exceed the modulus.
+        let short = multibase::encode(multibase::Base::Base58Btc, vec![7u8; 1567]);
+        let off_modulus = multibase::encode(multibase::Base::Base58Btc, vec![0xffu8; 1568]);
+        let stranger = claims(&did_for_seed(0x77).0, Role::Application);
+        for bad in [&short, &off_modulus] {
+            for (who, account) in [
+                (consumer(), "r2-badkey"),
+                (stranger.clone(), "r2-badkey"),
+                (consumer(), "no-such-account"),
+            ] {
+                assert_eq!(
+                    code(&handle_issue(&state, &who, issue_doc_0_5(account, bad)).await),
+                    "external/credentials/issue:sealingKeyInvalid",
+                    "{} asking for {account}",
+                    who.did
+                );
+            }
+        }
+        // None of that took the binding's one issuance a minute.
+        let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+        let out = handle_issue(
+            &state,
+            &consumer(),
+            issue_doc_0_5("r2-badkey", &pk.to_multibase()),
+        )
+        .await;
+        assert_eq!(code(&out), "<success>", "{}", body(&out));
+    }
+
+    /// `issue/0.5` Conformance item 0, the signer: a DID document listing an
+    /// ML-DSA method under `authentication` needs the proof made by one of
+    /// them; one listing none, or listing it only elsewhere, does not.
+    #[test]
+    fn ml_dsa_authentication_methods_are_read_from_the_document() {
+        let did = "did:webvh:scid:vtc.example";
+        let ml_dsa = {
+            let mut bytes = vta_sdk::keys::KeyType::MlDsa44.multicodec_public().to_vec();
+            bytes.extend([3u8; 1312]);
+            multibase::encode(multibase::Base::Base58Btc, bytes)
+        };
+        let ed25519 = {
+            let mut bytes = vta_sdk::keys::KeyType::Ed25519.multicodec_public().to_vec();
+            bytes.extend([4u8; 32]);
+            multibase::encode(multibase::Base::Base58Btc, bytes)
+        };
+        let vm = |id: &str, mb: &str| json!({ "id": id, "type": "Multikey", "controller": did, "publicKeyMultibase": mb });
+        let doc = json!({
+            "id": did,
+            "verificationMethod": [vm("#key-0", &ed25519), vm(&format!("{did}#key-2"), &ml_dsa)],
+            "authentication": ["#key-0", format!("{did}#key-2")],
+            "assertionMethod": ["#key-0"],
+        });
+        assert_eq!(
+            ml_dsa_authentication_methods(&doc, did),
+            vec![format!("{did}#key-2")]
+        );
+        let mut classical = doc.clone();
+        classical["authentication"] = json!(["#key-0"]);
+        classical["assertionMethod"] = json!([format!("{did}#key-2")]);
+        assert!(ml_dsa_authentication_methods(&classical, did).is_empty());
+        let mut embedded = doc.clone();
+        embedded["authentication"] = json!([vm("#pq", &ml_dsa)]);
+        assert_eq!(
+            ml_dsa_authentication_methods(&embedded, did),
+            vec![format!("{did}#pq")]
+        );
+    }
+
+    /// A `did:key` caller is one key, the one that signed: item 0's signer
+    /// check resolves nothing for it.
+    #[tokio::test]
+    async fn a_did_key_caller_passes_the_signer_check_unresolved() {
+        let (state, _dir) = state_with_account("r2-signer").await;
+        let (_, pk) = vta_sdk::sealed_transfer::generate_mlkem1024_keypair();
+        let d = issue_doc_0_5("r2-signer", &pk.to_multibase());
+        require_post_quantum_signer(&state, &d, &consumer().did)
+            .await
+            .expect("a did:key signer");
+    }
+
     /// `issue/0.4` Conformance item 13: a credential sealed to a consumer's
     /// X-Wing key is a v2 bundle, which its X-Wing secret opens and which a
     /// consumer insisting on the post-quantum seal accepts; a v1 one it refuses
     /// (consumer item 6).
     #[tokio::test]
     async fn an_answer_to_a_published_xwing_key_is_sealed_v2() {
-        use vta_sdk::sealed_transfer::{Recipient, derive_xwing_keypair_for_key_agreement};
+        use vta_sdk::sealed_transfer::{Recipient, generate_xwing_keypair};
         let (state, _dir) = state_with_account("r2-pq").await;
-        let (xwing, pk) = derive_xwing_keypair_for_key_agreement(&[0x33; 32]);
+        let (xwing, pk) = generate_xwing_keypair();
         let payload = vta_sdk::sealed_transfer::SealedPayloadV1::ExternalCredential(Box::new(
             ExternalCredentialPayload::PresignedRequests {
                 requests: vec![],
@@ -2226,7 +2618,7 @@ mod tests {
     async fn response_too_large_is_sized_for_the_version_sealed() {
         use vta_sdk::sealed_transfer::{
             InMemoryNonceStore, PresignedEntry, Recipient, SealedPayloadV1, armor,
-            derive_xwing_keypair_for_key_agreement, seal_payload_to,
+            generate_mlkem1024_keypair, generate_xwing_keypair, seal_payload_to,
         };
         let entry = |i: u32| PresignedEntry {
             index: i,
@@ -2251,9 +2643,14 @@ mod tests {
             producer_did: "did:key:zVta".into(),
             proof: vta_sdk::sealed_transfer::AssertionProof::PinnedOnly,
         };
-        let (_, xwing) = derive_xwing_keypair_for_key_agreement(&[0x21; 32]);
+        let (_, xwing) = generate_xwing_keypair();
+        let (_, ml_kem) = generate_mlkem1024_keypair();
         let mut counts = Vec::new();
-        for recipient in [Recipient::X25519([0x22; 32]), Recipient::XWing(xwing)] {
+        for recipient in [
+            Recipient::X25519([0x22; 32]),
+            Recipient::XWing(xwing),
+            Recipient::MlKem1024(ml_kem),
+        ] {
             let k = max_operations_that_fit(recipient.version(), &set(64), &producer)
                 .expect("some operations fit");
             assert!(k < 64, "the batch is built not to fit whole");
@@ -2523,7 +2920,7 @@ mod tests {
             );
             assert!(!body(out).to_string().contains("X-Amz-Signature"));
             let details = body(out)["details"].clone();
-            ext::credentials::issue::v0_4::error_codes::RESPONSE_TOO_LARGE
+            ext::credentials::issue::v0_5::error_codes::RESPONSE_TOO_LARGE
                 .check_details(&details)
                 .expect("details conform to the declared schema (1..=63)");
             details["maxOperations"].as_u64().expect("maxOperations")
@@ -2932,7 +3329,7 @@ mod tests {
             "type": uris::TASK_EXTERNAL_CREDENTIALS_ISSUE_0_3,
             "issuer": did,
             "recipient": vta_did,
-            "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
             "payload": { "context": CTX, "account": "r2-spine",
                          "presign": { "prefix": "rooms/ab/", "objectKey": "blob",
                                       "requests": [{ "operation": "get" }] },

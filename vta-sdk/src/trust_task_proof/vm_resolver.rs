@@ -172,10 +172,98 @@ impl TrustTaskVmResolver {
         was_cached && evict_for_fresh_resolve(resolver, did).await
     }
 
+    /// Evict `did` for a fresh resolution whenever the cache holds it, whether
+    /// or not this resolver was handed that copy: for a verifier that must
+    /// judge against the current document before it verifies, rather than
+    /// only retry after a failure ([`Self::refresh_if_cached`]). Returns
+    /// whether it evicted.
+    ///
+    /// Rate-limited per DID as every forced refresh is
+    /// ([`crate::did_refresh::FRESH_RESOLVE_MIN_INTERVAL`], 5 s), and the limit
+    /// is one per process, shared with the failure-triggered retries
+    /// (VTI-KEY-134). A refresh asked for within that window of the last one
+    /// is refused, returns `false`, and the caller proceeds on the cached
+    /// copy, which that last refresh fetched anew: so it is at most about 5 s
+    /// old (plus its fetch time).
+    ///
+    /// The eviction is of this process's cache. With a remote resolver
+    /// (`resolver_url`, the cache's network mode) the remote resolver keeps
+    /// answering from its own cache until that entry expires, so the next
+    /// resolution is fresh only as far as the remote copy is. This resolver
+    /// still reports [`PurposeVmResolver::can_refresh`] as `true` in that
+    /// mode: the refresh is real for the local cache and does nothing for the
+    /// remote one.
+    pub async fn refresh_now(&self, did: &str) -> bool {
+        let Some(resolver) = self.resolver.as_ref() else {
+            return false;
+        };
+        self.served_from_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(did);
+        evict_for_fresh_resolve(resolver, did).await
+    }
+
     /// Whether this resolver can resolve a method other than `did:key`.
     #[must_use]
     pub fn resolves_over_the_network(&self) -> bool {
         self.resolver.is_some()
+    }
+
+    /// The signer's current DID document, as this verifier resolves it: `None`
+    /// for a `did:key`, which is one key and has no document to read.
+    async fn signer_document(
+        &self,
+        did: &str,
+    ) -> Result<Option<affinidi_did_common::Document>, DataIntegrityError> {
+        if did.starts_with("did:key:") {
+            return Ok(None);
+        }
+        if did.starts_with("did:peer:") {
+            use affinidi_did_common::DID;
+            use affinidi_did_resolver_traits::{PeerResolver, Resolver};
+            let parsed = DID::try_from(did).map_err(|e| {
+                DataIntegrityError::Resolver(format!("the signer's DID is not well-formed: {e}"))
+            })?;
+            return PeerResolver
+                .resolve(&parsed)
+                .ok_or_else(|| {
+                    DataIntegrityError::Resolver(
+                        "the signer's did:peer is not one this build resolves".to_string(),
+                    )
+                })?
+                .map(Some)
+                .map_err(|e| {
+                    DataIntegrityError::Resolver(format!("the signer's DID did not resolve: {e}"))
+                });
+        }
+        let resolver = self.resolver.as_ref().ok_or_else(|| {
+            unretrievable(
+                "reading the signer's published keys needs a DID resolver, but this \
+                 verifier is configured for did:key only",
+            )
+        })?;
+        Ok(Some(
+            resolver
+                .resolve(did)
+                .await
+                .map_err(|e| unretrievable(format_args!("the signer's DID did not resolve: {e}")))?
+                .doc,
+        ))
+    }
+
+    /// Whether `did`'s current document declares the `pq` cryptographic
+    /// posture, capped at what it publishes (`vta/dids/_shared/0.5` §21.1). Such
+    /// a signer must carry a proof under every algorithm it publishes for the
+    /// proof's relationship. A `did:key` never does.
+    ///
+    /// Fails closed: a document that cannot be read is an error, never "not
+    /// `pq`", so a resolver outage cannot waive the rule.
+    pub async fn declares_pq(&self, did: &str) -> Result<bool, DataIntegrityError> {
+        Ok(self.signer_document(did).await?.is_some_and(|doc| {
+            affinidi_did_common::posture::crypto_posture(&doc).effective
+                == affinidi_did_common::posture::CryptoPosture::Pq
+        }))
     }
 
     async fn resolve(
@@ -384,6 +472,7 @@ pub(crate) fn declared_key_type(
         crate::keys::KeyType::MlDsa65,
         crate::keys::KeyType::MlDsa87,
         crate::keys::KeyType::MlKem1024,
+        crate::keys::KeyType::MlKem768X25519,
     ] {
         if bytes.starts_with(candidate.multicodec_public()) {
             return Ok(match candidate {
@@ -395,6 +484,8 @@ pub(crate) fn declared_key_type(
                 crate::keys::KeyType::MlDsa87 => KeyType::MlDsa87,
                 // Classified so the verifier refuses it as a key that cannot sign.
                 crate::keys::KeyType::MlKem1024 => KeyType::MlKem1024,
+                // Likewise: a TSP KEM key encapsulates and never signs.
+                crate::keys::KeyType::MlKem768X25519 => KeyType::MlKem768X25519,
                 // No wildcard: `#[non_exhaustive]` binds other crates, not the
                 // one that defines the type, and this module is inside it. So
                 // adding a `KeyType` variant breaks this match on purpose —
@@ -477,6 +568,24 @@ impl PurposeVmResolver for TrustTaskVmResolver {
         self.resolve(vm, purpose).await
     }
 
+    /// [`TrustTaskVmResolver::refresh_now`]: evicts this process's DID cache
+    /// entry. In network mode (`resolver_url`) that does **not** reach the
+    /// remote resolver's copy, which keeps answering until its own entry
+    /// expires.
+    async fn refresh_document(&self, did: &str) -> bool {
+        self.refresh_now(did).await
+    }
+
+    /// `true` whenever a DID resolver is configured, **including network mode
+    /// (`resolver_url`)**, where a refresh evicts only the local cache and the
+    /// remote resolver may still serve a stale copy. So `true` means "this
+    /// process will not answer from its own stale copy", not "the next
+    /// resolution is current". A caller that needs the latter must resolve
+    /// locally, not through a remote resolver.
+    fn can_refresh(&self) -> bool {
+        self.resolves_over_the_network()
+    }
+
     async fn published_key_types(
         &self,
         did: &str,
@@ -484,37 +593,8 @@ impl PurposeVmResolver for TrustTaskVmResolver {
     ) -> Result<Vec<KeyType>, DataIntegrityError> {
         // A did:key is one key, so it publishes one algorithm and no proof
         // set requirement follows from it.
-        if did.starts_with("did:key:") {
+        let Some(doc) = self.signer_document(did).await? else {
             return Ok(Vec::new());
-        }
-        let doc = if did.starts_with("did:peer:") {
-            use affinidi_did_common::DID;
-            use affinidi_did_resolver_traits::{PeerResolver, Resolver};
-            let parsed = DID::try_from(did).map_err(|e| {
-                DataIntegrityError::Resolver(format!("the signer's DID is not well-formed: {e}"))
-            })?;
-            PeerResolver
-                .resolve(&parsed)
-                .ok_or_else(|| {
-                    DataIntegrityError::Resolver(
-                        "the signer's did:peer is not one this build resolves".to_string(),
-                    )
-                })?
-                .map_err(|e| {
-                    DataIntegrityError::Resolver(format!("the signer's DID did not resolve: {e}"))
-                })?
-        } else {
-            let resolver = self.resolver.as_ref().ok_or_else(|| {
-                unretrievable(
-                    "reading the signer's published keys needs a DID resolver, but this \
-                     verifier is configured for did:key only",
-                )
-            })?;
-            resolver
-                .resolve(did)
-                .await
-                .map_err(|e| unretrievable(format_args!("the signer's DID did not resolve: {e}")))?
-                .doc
         };
         Ok(super::purpose::published_key_types(&doc, did, purpose))
     }
@@ -796,6 +876,7 @@ mod tests {
         assert_eq!(key.public_key_bytes, sk.verifying_key().to_bytes().to_vec());
     }
 
+    #[cfg(feature = "client")] // `affinidi_tdk` (did:peer resolution) comes with `client`
     /// A `did:peer` resolves with **no resolver configured**, which is the point.
     ///
     /// Its keys are in its identifier, so this needs no network — and a verifier configured
@@ -938,6 +1019,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "client")] // `affinidi_tdk` (did:peer resolution) comes with `client`
     /// VTI-KEY-022, did:peer: a V key is listed under authentication and
     /// assertionMethod only, and an E key under keyAgreement only — so the
     /// E key signs for nothing and the V key cannot invoke a capability.
@@ -984,6 +1066,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "client")] // `affinidi_tdk` (did:peer resolution) comes with `client`
     /// End to end: a Trust Task proof declaring a purpose its key is not
     /// listed under is refused, although the signature itself is genuine.
     #[tokio::test]
@@ -1038,5 +1121,41 @@ mod tests {
     fn the_debug_rendering_says_whether_it_can_reach_the_network() {
         let s = format!("{:?}", TrustTaskVmResolver::did_key_only());
         assert!(s.contains("network_resolution: false"), "got {s}");
+    }
+
+    /// `refresh_document` evicts a cached document whether or not this
+    /// resolver was the one handed it, so a verifier asking before it verifies
+    /// resolves the current document (#3358 review L1); a DID not cached is
+    /// left alone, and a resolver with no network evicts nothing.
+    #[tokio::test]
+    async fn refresh_document_evicts_a_cached_document() {
+        use super::super::purpose::PurposeVmResolver;
+        use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+        use affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder;
+
+        let mut cache = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        let key = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+        let doc = cache.resolve(key).await.unwrap().doc;
+        let did = format!("did:web:refresh-now-{}.example", std::process::id());
+        cache.add_did_document(&did, doc).await;
+
+        let resolver = super::TrustTaskVmResolver::new(cache.clone());
+        assert!(resolver.can_refresh(), "a network resolver can refresh");
+        assert!(!super::TrustTaskVmResolver::did_key_only().can_refresh());
+        assert!(
+            resolver.refresh_document(&did).await,
+            "a cached document is evicted"
+        );
+        assert!(
+            !resolver.refresh_document(&did).await,
+            "nothing left to evict"
+        );
+        assert!(
+            !super::TrustTaskVmResolver::did_key_only()
+                .refresh_document(&did)
+                .await
+        );
     }
 }

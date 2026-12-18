@@ -38,10 +38,10 @@
 //! Every request writes a `did.attest` audit row, refusals included, with the
 //! refusal code in `detail`.
 
-use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use vta_sdk::protocols::key_management::sign::SignAlgorithm;
 use vta_signing::di::{Cryptosuite, ProofSetMember};
 use vti_specs::vta::dids::attest::v0_1::ArtefactKind;
@@ -339,7 +339,7 @@ pub struct Attested {
     /// The document as sent, with `proof` added.
     pub document: Value,
     pub proofs: Vec<ProofEntry>,
-    pub created: DateTime<Utc>,
+    pub created: SystemTime,
     pub record_id: String,
 }
 
@@ -472,8 +472,8 @@ async fn attest_inner(
 
     // 4. Sign with every active key.
     let members = active_keys(deps, auth, did, &keys.attestation, channel).await?;
-    let created = Utc::now().trunc_subsecs(0);
-    let created_str = created.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let created = vta_sdk::tt_time::truncate_to_seconds(crate::clock::now());
+    let created_str = crate::clock::rfc3339_secs(created);
     let unsigned = Value::Object(document.clone());
     let set_members: Vec<ProofSetMember> = members
         .iter()
@@ -857,7 +857,7 @@ async fn active_keys<'k>(
     channel: &str,
 ) -> Result<Vec<ActiveKey<'k>>, AttestRefusal> {
     use vta_key_roles::rotate::ScheduledState;
-    let now = Utc::now().timestamp();
+    let now = crate::clock::now_secs();
     let mut out = Vec::with_capacity(attestation.len());
     for key in attestation {
         let unavailable = || AttestRefusal::KeyUnavailable {

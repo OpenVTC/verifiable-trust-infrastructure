@@ -26,6 +26,7 @@ pub use vta_backup::ops as backup;
 pub mod agenda;
 pub mod calendar;
 pub mod calendar_connectors;
+pub(crate) mod calendar_tz;
 /// Collection for the principal's identifiers (`vta/collection/*`,
 /// VTI-NTF-080 – 093): who holds each persona DID's mediator connection.
 pub mod collection;

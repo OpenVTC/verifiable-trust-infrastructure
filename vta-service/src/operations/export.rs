@@ -158,6 +158,24 @@ pub async fn build_did_secrets_bundle(
             break;
         }
         for key in &page.keys {
+            // A key-role identity's `attestation` and `update` keys are never
+            // exported (CONVENTIONS §5.5 item 2; VTI-KEY-110): they are not
+            // operating secrets, so the bundle leaves them out rather than
+            // failing for the whole context. The export door below refuses
+            // them anyway; this only keeps them from sinking the bundle of a
+            // level-2 identity's operating keys (operational, messaging).
+            if crate::operations::dids::role_keys::binding(deps.keys_ks, &key.key_id)
+                .await?
+                .is_some_and(|b| b.export.never_exportable)
+            {
+                debug!(
+                    channel,
+                    %context_id,
+                    key_id = %key.key_id,
+                    "excluding a never-exportable role key from the did-secrets bundle"
+                );
+                continue;
+            }
             let secret = super::keys::get_key_secret(
                 deps.keys_ks,
                 deps.imported_ks,
@@ -612,7 +630,6 @@ mod tests {
     async fn seed_context_with_keys(env: &TestEnv, context_id: &str) -> String {
         use crate::keys::paths::allocate_path;
         use crate::keys::{KeyRecord, store_key};
-        use chrono::Utc;
         use vta_sdk::keys::{KeyOrigin, KeyStatus, KeyType};
 
         // Seed the external store so derived keys can be minted + read back.
@@ -650,7 +667,7 @@ mod tests {
             let path = allocate_path(&env.keys_ks, base_path)
                 .await
                 .expect("allocate path");
-            let now = Utc::now();
+            let now = crate::clock::now();
             let record = KeyRecord {
                 owner: None,
                 owner_handle: None,
@@ -665,8 +682,8 @@ mod tests {
                 seed_id: None,
                 origin: KeyOrigin::Derived,
                 purpose: None,
-                created_at: std::time::SystemTime::from(now),
-                updated_at: std::time::SystemTime::from(now),
+                created_at: now,
+                updated_at: now,
             };
             env.keys_ks
                 .insert(store_key(kid), &record)
@@ -748,7 +765,7 @@ mod tests {
     }
 
     /// A mediator whose DID this VTA manages receives the hybrid post-quantum
-    /// envelope with the ML-KEM-1024 key `vta/webvh/dids/update/1.3` minted
+    /// envelope with the ML-KEM-1024 key `vta/webvh/dids/update/1.4` minted
     /// for it, so `vta/contexts/secrets` must carry that key — once it is in
     /// force, and never while it is a staged (unpublished) record.
     #[tokio::test]

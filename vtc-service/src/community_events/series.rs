@@ -6,8 +6,12 @@
 //! event's is ([`super::When::interval`]), so a skipped local time moves forward and a repeated
 //! one takes the first.
 
-use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Utc, Weekday};
+use std::time::SystemTime;
+
+use jiff::civil::{Date, DateTime as NaiveDateTime, Weekday};
 use serde_json::{Value, json};
+
+use crate::clock;
 
 use super::{EventRecord, When, WhenError};
 
@@ -48,24 +52,24 @@ struct Rule {
 }
 
 fn local(s: &str) -> Option<NaiveDateTime> {
-    NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok()
+    clock::parse_local(s)
 }
 
 /// A local date-time in JSCalendar's form.
 #[must_use]
 pub fn local_text(t: NaiveDateTime) -> String {
-    t.format("%Y-%m-%dT%H:%M:%S").to_string()
+    clock::format_local(t)
 }
 
 fn weekday(s: &str) -> Option<Weekday> {
     Some(match s {
-        "mo" => Weekday::Mon,
-        "tu" => Weekday::Tue,
-        "we" => Weekday::Wed,
-        "th" => Weekday::Thu,
-        "fr" => Weekday::Fri,
-        "sa" => Weekday::Sat,
-        "su" => Weekday::Sun,
+        "mo" => Weekday::Monday,
+        "tu" => Weekday::Tuesday,
+        "we" => Weekday::Wednesday,
+        "th" => Weekday::Thursday,
+        "fr" => Weekday::Friday,
+        "sa" => Weekday::Saturday,
+        "su" => Weekday::Sunday,
         _ => return None,
     })
 }
@@ -144,27 +148,34 @@ fn parse_rule(recurrence: &Value) -> Result<Rule, RecurrenceError> {
     })
 }
 
-fn days_in_month(y: i32, m: u32) -> u32 {
-    let next = if m == 12 {
-        NaiveDate::from_ymd_opt(y + 1, 1, 1)
-    } else {
-        NaiveDate::from_ymd_opt(y, m + 1, 1)
-    };
-    next.and_then(|n| n.pred_opt()).map_or(28, |d| d.day())
+/// The day `d` of month `m` (1-based) of year `y`, if the calendar has it.
+fn ymd(y: i32, m: i32, d: i32) -> Option<Date> {
+    Date::new(
+        i16::try_from(y).ok()?,
+        i8::try_from(m).ok()?,
+        i8::try_from(d).ok()?,
+    )
+    .ok()
 }
 
-fn month_day(y: i32, m: u32, md: i32) -> Option<NaiveDate> {
-    let dim = days_in_month(y, m) as i32;
+fn days_in_month(y: i32, m: i32) -> i32 {
+    ymd(y, m, 1).map_or(28, |d| i32::from(d.days_in_month()))
+}
+
+fn month_day(y: i32, m: i32, md: i32) -> Option<Date> {
+    let dim = days_in_month(y, m);
     let d = if md > 0 { md } else { dim + md + 1 };
-    (1..=dim)
-        .contains(&d)
-        .then(|| NaiveDate::from_ymd_opt(y, m, d as u32))
-        .flatten()
+    (1..=dim).contains(&d).then(|| ymd(y, m, d)).flatten()
+}
+
+/// Days since Monday of `d`'s weekday.
+fn from_monday(d: Weekday) -> i64 {
+    i64::from(d.to_monday_zero_offset())
 }
 
 /// The dates in `days` matching `nday` (every such weekday, or the nth / nth-from-last).
-fn nth_weekdays(days: &[NaiveDate], nday: &NDay) -> Vec<NaiveDate> {
-    let matching: Vec<NaiveDate> = days
+fn nth_weekdays(days: &[Date], nday: &NDay) -> Vec<Date> {
+    let matching: Vec<Date> = days
         .iter()
         .copied()
         .filter(|d| d.weekday() == nday.day)
@@ -183,62 +194,76 @@ fn nth_weekdays(days: &[NaiveDate], nday: &NDay) -> Vec<NaiveDate> {
     }
 }
 
-/// The candidate dates of period `k` (0 = the period holding `start`), sorted.
-fn period_dates(rule: &Rule, start: NaiveDate, k: i64) -> Vec<NaiveDate> {
-    let step = k * i64::from(rule.interval);
+/// The candidate dates of period `k` (0 = the period holding `start`), sorted. A period past the
+/// calendar's range has none.
+fn period_dates(rule: &Rule, start: Date, k: i64) -> Vec<Date> {
+    let step = k.saturating_mul(i64::from(rule.interval));
+    let year = i32::from(start.year());
+    let month = i32::from(start.month());
     let mut out = match rule.freq {
         Freq::Daily => {
-            let d = start + Duration::days(step);
+            let Some(d) = clock::add_days(start, step) else {
+                return Vec::new();
+            };
             let ok_day = rule.by_day.is_empty() || rule.by_day.iter().any(|n| n.day == d.weekday());
             let ok_md = rule.by_month_day.is_empty()
                 || rule
                     .by_month_day
                     .iter()
-                    .any(|md| month_day(d.year(), d.month(), *md) == Some(d));
+                    .any(|md| month_day(i32::from(d.year()), i32::from(d.month()), *md) == Some(d));
             if ok_day && ok_md { vec![d] } else { Vec::new() }
         }
         Freq::Weekly => {
-            let week_start = start
-                - Duration::days(i64::from(start.weekday().num_days_from_monday()))
-                + Duration::weeks(step);
+            let Some(week_start) = clock::add_days(start, -from_monday(start.weekday()))
+                .and_then(|d| clock::add_days(d, step.saturating_mul(7)))
+            else {
+                return Vec::new();
+            };
             if rule.by_day.is_empty() {
-                vec![week_start + Duration::days(i64::from(start.weekday().num_days_from_monday()))]
+                clock::add_days(week_start, from_monday(start.weekday()))
+                    .into_iter()
+                    .collect()
             } else {
                 rule.by_day
                     .iter()
-                    .map(|n| week_start + Duration::days(i64::from(n.day.num_days_from_monday())))
+                    .filter_map(|n| clock::add_days(week_start, from_monday(n.day)))
                     .collect()
             }
         }
         Freq::Monthly => {
-            let months = i64::from(start.month0()) + step;
-            let y = start.year() + months.div_euclid(12) as i32;
-            let m = months.rem_euclid(12) as u32 + 1;
+            let months = i64::from(month - 1).saturating_add(step);
+            let Ok(y) = i32::try_from(i64::from(year).saturating_add(months.div_euclid(12))) else {
+                return Vec::new();
+            };
+            let m = months.rem_euclid(12) as i32 + 1;
             if !rule.by_month_day.is_empty() {
                 rule.by_month_day
                     .iter()
                     .filter_map(|md| month_day(y, m, *md))
                     .collect()
             } else if !rule.by_day.is_empty() {
-                let days: Vec<NaiveDate> = (1..=days_in_month(y, m))
-                    .filter_map(|d| NaiveDate::from_ymd_opt(y, m, d))
+                let days: Vec<Date> = (1..=days_in_month(y, m))
+                    .filter_map(|d| ymd(y, m, d))
                     .collect();
                 rule.by_day
                     .iter()
                     .flat_map(|n| nth_weekdays(&days, n))
                     .collect()
             } else {
-                NaiveDate::from_ymd_opt(y, m, start.day())
-                    .into_iter()
-                    .collect()
+                ymd(y, m, i32::from(start.day())).into_iter().collect()
             }
         }
         Freq::Yearly => {
-            let y = start.year() + step as i32;
+            let Ok(y) = i32::try_from(i64::from(year).saturating_add(step)) else {
+                return Vec::new();
+            };
             if !rule.by_day.is_empty() {
-                let days: Vec<NaiveDate> = NaiveDate::from_ymd_opt(y, 1, 1)
+                let days: Vec<Date> = ymd(y, 1, 1)
                     .into_iter()
-                    .flat_map(|first| first.iter_days().take_while(move |d| d.year() == y))
+                    .flat_map(|first| {
+                        (0..i64::from(first.days_in_year()))
+                            .filter_map(move |n| clock::add_days(first, n))
+                    })
                     .collect();
                 rule.by_day
                     .iter()
@@ -247,12 +272,10 @@ fn period_dates(rule: &Rule, start: NaiveDate, k: i64) -> Vec<NaiveDate> {
             } else if !rule.by_month_day.is_empty() {
                 rule.by_month_day
                     .iter()
-                    .filter_map(|md| month_day(y, start.month(), *md))
+                    .filter_map(|md| month_day(y, month, *md))
                     .collect()
             } else {
-                NaiveDate::from_ymd_opt(y, start.month(), start.day())
-                    .into_iter()
-                    .collect()
+                ymd(y, month, i32::from(start.day())).into_iter().collect()
             }
         }
     };
@@ -268,7 +291,7 @@ fn original_starts(rule: &Rule, start: NaiveDateTime) -> Vec<NaiveDateTime> {
     let mut out = Vec::new();
     for k in 0..MAX_PERIODS as i64 {
         for d in period_dates(rule, start.date(), k) {
-            let t = d.and_time(time);
+            let t = d.to_datetime(time);
             if t < start {
                 continue;
             }
@@ -319,8 +342,8 @@ pub struct Occurrence {
     /// Its original start: the name it keeps however it is changed (VTI-EVT-191).
     pub original: String,
     pub when: When,
-    pub start: DateTime<Utc>,
-    pub end: DateTime<Utc>,
+    pub start: SystemTime,
+    pub end: SystemTime,
     pub cancelled: bool,
     pub title: Option<String>,
     pub place_summary: Option<String>,
@@ -421,8 +444,8 @@ pub fn all(ev: &EventRecord) -> Result<Vec<Occurrence>, WhenError> {
 /// As [`all`].
 pub fn within(
     ev: &EventRecord,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
+    from: SystemTime,
+    to: SystemTime,
 ) -> Result<Vec<Occurrence>, WhenError> {
     let mut v: Vec<Occurrence> = all(ev)?
         .into_iter()
@@ -442,7 +465,7 @@ pub fn find(ev: &EventRecord, original: &str) -> Result<Option<Occurrence>, When
 
 /// The instant the series (or event) ends: its last occurrence's end.
 #[must_use]
-pub fn last_end(ev: &EventRecord) -> Option<DateTime<Utc>> {
+pub fn last_end(ev: &EventRecord) -> Option<SystemTime> {
     all(ev)
         .ok()?
         .iter()
@@ -578,12 +601,12 @@ mod tests {
     }
 
     fn series(rec: Value, start: &str) -> EventRecord {
-        let t = Utc::now();
+        let t = SystemTime::now();
         serde_json::from_value(json!({
             "eventId": "evt_x", "calendarId": "cal_x", "kind": "event", "status": "published",
             "title": "t", "when": when(start), "audience": { "scope": "members" },
             "registration": { "mode": "open" }, "roster": "hidden", "listed": true,
-            "sequence": 0, "createdAt": t, "updatedAt": t, "createdBy": "dir_x",
+            "sequence": 0, "createdAt": crate::clock::rfc3339(t), "updatedAt": crate::clock::rfc3339(t), "createdBy": "dir_x",
             "recurrence": rec,
         }))
         .unwrap()
@@ -604,15 +627,19 @@ mod tests {
         let occ = all(&ev).unwrap();
         assert_eq!(occ.len(), 3);
         // BST: 18:00 local is 17:00 UTC; after 25 October, GMT: 18:00 is 18:00 UTC.
-        assert_eq!(occ[0].start.to_rfc3339(), "2026-10-20T17:00:00+00:00");
+        assert_eq!(
+            clock::rfc3339_offset(occ[0].start),
+            "2026-10-20T17:00:00+00:00"
+        );
         assert_eq!(occ[1].original, "2026-10-27T18:00:00");
         assert_eq!(occ[1].when.start, "2026-10-28T19:00:00");
-        assert_eq!(occ[1].start.to_rfc3339(), "2026-10-28T19:00:00+00:00");
+        assert_eq!(
+            clock::rfc3339_offset(occ[1].start),
+            "2026-10-28T19:00:00+00:00"
+        );
         assert!(occ[2].cancelled);
-        let from = DateTime::parse_from_rfc3339("2026-10-25T00:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
-        let to = from + Duration::days(30);
+        let from = affinidi_time::parse_rfc3339("2026-10-25T00:00:00Z").unwrap();
+        let to = from + clock::days(30);
         assert_eq!(within(&ev, from, to).unwrap().len(), 2);
     }
 

@@ -188,22 +188,6 @@ fn is_true(b: &bool) -> bool {
     *b
 }
 
-/// The algorithm name of an **X-Wing key-agreement** slot: a template that
-/// declares a `keyAgreement` slot naming `["xwing"]` publishes, as an
-/// `XWingKeyAgreementKey2026` method (`keys/_shared/0.2` CONVENTIONS §7), the
-/// X-Wing key derived from its `ka` slot's X25519 secret
-/// (`sealed_transfer::derive_xwing_keypair_for_key_agreement`).
-///
-/// Opt-in, per template; of the built-ins only `vtc-host` declares one (a
-/// community is what a VTA seals short-lived storage credentials to). The key
-/// rides under `keyAgreement` after the X25519 one, which must stay first: TDK's
-/// TSP resolver takes the first method that decodes as X25519, and an X-Wing
-/// key has no multicodec prefix to stop its bytes being read as one. Derived rather than minted at a path of its own, so whoever
-/// holds the DID's X25519 key-agreement secret holds the X-Wing one too and
-/// nothing new is delivered or stored. The slot's placeholder is
-/// `{SLOT_KEY_MB}` by the usual rule; it has no JWK form.
-pub const XWING_ALGORITHM: &str = "xwing";
-
 /// The slot name a v1 template's `{SIGNING_KEY_MB}` refers to.
 pub const SLOT_SIGNING: &str = "signing";
 /// The slot name a v1 template's `{KA_KEY_MB}` refers to.

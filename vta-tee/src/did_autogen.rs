@@ -6,6 +6,13 @@
 //! to disk for the operator to upload to their WebVH server.
 //!
 //! On subsequent boots, the DID is restored from the store.
+//!
+//! Only a level-1 identity (`[tee.kms] key_assurance_level = 1`, the default
+//! again since 2026-12-17) is minted here. At level 2, the explicit choice
+//! (VTI-KEY-196), this module still settles the store-wins, baked-DID and
+//! both-configured checks, then returns without minting: `vta_service::
+//! tee_webvh::maybe_generate_key_role_vta_did` mints the key-role identity,
+//! through the creation `vta setup` runs.
 
 use std::sync::Arc;
 
@@ -23,7 +30,7 @@ use vta_keys::seeds::{get_active_seed_id, load_seed_bytes};
 use vta_support::contexts;
 use vta_support::version_time::next_version_time;
 use vti_common::error::AppError;
-use vti_common::store::{KeyspaceHandle, Store};
+use vti_common::store::{Batch, KeyspaceHandle, Store};
 
 /// Well-known store key for the auto-generated VTA DID.
 ///
@@ -52,6 +59,11 @@ pub const DID_LOG_STORE_KEY: &str = "tee:did_log";
 ///
 /// Sets `config.vta_did` on success (either from store or newly generated).
 /// Returns `Ok(())` on success or if no template is configured (no-op).
+///
+/// Refuses (`Config`) a level-1 mint when the `vta` context already names a
+/// key-role DID (the own-raise marker) the store does not record: an
+/// interrupted level-2 first boot, whose identity a new mint would orphan.
+/// An interrupted level-1 first boot, with no marker, is minted again.
 pub async fn maybe_generate_vta_did(
     config: &mut AppConfig,
     seed_store: &dyn SeedStore,
@@ -143,9 +155,65 @@ pub async fn maybe_generate_vta_did(
     };
     let template = kms_config.vta_did_template.as_ref().unwrap();
 
+    // VTI-KEY-196: a new VTA is key assurance level 1 by default (the
+    // decision of 2026-12-17, until peers ship vta-sdk 0.112.0 or later and
+    // the VTC runs against a level-2 VTA); level 2 is opt-in, minted by
+    // `vta_service::tee_webvh::maybe_generate_key_role_vta_did`, which runs
+    // next: the key-role creation lives in the service's `did:webvh`
+    // operations, above this crate. Only level 1 is minted here.
+    match kms_config.key_assurance_level {
+        1 => {}
+        2 => {
+            info!(
+                template = %template,
+                "the VTA's did:webvh is minted at key assurance level 2 by the service's \
+                 first boot"
+            );
+            return Ok(());
+        }
+        other => {
+            return Err(AppError::Config(format!(
+                "[tee.kms] key_assurance_level = {other}: a VTA's own did:webvh is level 1 \
+                 (the default) or 2"
+            )));
+        }
+    }
+
+    // An interrupted first boot. The store names no identity
+    // (`VTA_DID_STORE_KEY`, checked above), yet the `vta` context may already
+    // name one: an earlier first boot set it and died before recording it.
+    // The two writes are in different keyspaces, which no store batch spans.
+    //
+    // - The DID carries the own-raise marker (`webvh_store::own_raised`):
+    //   a level-2 boot (`maybe_generate_key_role_vta_did`) minted it, now
+    //   booting at the default level 1. Fail closed: minting a level-1 DID
+    //   over it would orphan that identity, its keys, its raise marker and
+    //   any log already published. Level 2 adopts it (`tee_webvh::adopt`).
+    // - No marker: this path's own interrupted mint. Nothing was published
+    //   (the log copy the parent proxy serves is written after
+    //   `VTA_DID_STORE_KEY`), so mint again below, as before; the new DID
+    //   replaces the context's.
+    let contexts_ks = apply_enc(store.keyspace(vta_keyspaces::CONTEXTS)?);
+    let mut interrupted = None;
+    if let Some(existing) = contexts::get_context(&contexts_ks, "vta")
+        .await?
+        .and_then(|ctx| ctx.did)
+    {
+        let webvh_ks = apply_enc(store.keyspace(vta_keyspaces::WEBVH)?);
+        if interrupted_level_two(&webvh_ks, &existing).await? {
+            return Err(refuse_interrupted_level_two_boot(&existing));
+        }
+        warn!(
+            did = %existing,
+            "the vta context names a did:webvh the store does not record: an earlier \
+             level-1 first boot stopped before recording it, before anything was \
+             published. Minting the level-1 identity again"
+        );
+        interrupted = Some(existing);
+    }
+
     // First boot: generate the DID
     info!(template = %template, "auto-generating VTA did:webvh identity from template");
-    let contexts_ks = apply_enc(store.keyspace(vta_keyspaces::CONTEXTS)?);
 
     // Load seed
     let active_seed_id = get_active_seed_id(&keys_ks)
@@ -284,23 +352,34 @@ pub async fn maybe_generate_vta_did(
         .map_err(|e| AppError::Internal(format!("{e}")))?;
     }
 
-    // Update context with the new DID
+    // Update context with the new DID. Written before `VTA_DID_STORE_KEY`,
+    // which is in another keyspace (no store batch spans two): a boot that
+    // dies between them leaves a context DID with no stored identity, which
+    // the next boot mints again (above). The other order would leave a stored
+    // identity the next boot restores ("store wins") with a context that names
+    // no DID.
     let mut ctx = ctx;
     ctx.did = Some(final_did.clone());
-    ctx.updated_at = std::time::SystemTime::from(chrono::Utc::now());
+    ctx.updated_at = affinidi_time::now();
     contexts::store_context(&contexts_ks, &ctx)
         .await
         .map_err(|e| AppError::Internal(format!("{e}")))?;
 
-    // Persist the DID in a well-known key for subsequent boots
-    keys_ks
+    // Persist the DID in a well-known key for subsequent boots, and did.jsonl
+    // in the encrypted keyspace for REST API access, as one batch: a stored
+    // identity never lacks its log.
+    let mut identity = Batch::new();
+    identity
         .insert_raw(VTA_DID_STORE_KEY, final_did.as_bytes().to_vec())
-        .await?;
+        .insert_raw(DID_LOG_STORE_KEY, log_content.as_bytes().to_vec());
+    keys_ks.apply_batch(identity).await?;
 
-    // Store did.jsonl in encrypted keyspace for REST API access
-    keys_ks
-        .insert_raw(DID_LOG_STORE_KEY, log_content.as_bytes().to_vec())
-        .await?;
+    // The interrupted attempt's key records, saved before its context write,
+    // are never used again: retired once the new identity is recorded, so a
+    // boot dying before this leaves the next one to re-mint and retire.
+    if let Some(old) = interrupted.filter(|old| *old != final_did) {
+        retire_interrupted_keys(&keys_ks, &old).await?;
+    }
 
     // Also store in bootstrap keyspace (no encryption) so the parent proxy
     // can read it and write did.jsonl to disk for the operator.
@@ -322,6 +401,81 @@ pub async fn maybe_generate_vta_did(
 
     config.vta_did = Some(final_did);
     Ok(())
+}
+
+/// Whether the `vta` context's DID `existing`, which the store does not
+/// record, is an interrupted level-2 first boot's: the own-raise marker is
+/// on its log DID. A `did:scid` presentation (VTI-KEY-166) is mapped to the
+/// log DID first, as `tee_webvh::adopt` does (#3385 review, L1); one that
+/// maps to nothing is not this path's either (a level-1 mint records a
+/// did:webvh), so it is refused as level 2's rather than minted over.
+async fn interrupted_level_two(
+    webvh_ks: &KeyspaceHandle,
+    existing: &str,
+) -> Result<bool, AppError> {
+    match vta_webvh::webvh_store::log_did_for(webvh_ks, existing).await? {
+        Some(log_did) => vta_webvh::webvh_store::own_raised(webvh_ks, &log_did).await,
+        None => Ok(true),
+    }
+}
+
+/// Retire every key record an interrupted level-1 mint saved for `old_did`
+/// (`#key-0`, `#key-1`, `#sealed-transfer-0`, `#pre-rotation-*`): that
+/// identity was never recorded or published, so nothing may use its keys
+/// (a retired key is never usable). Its paths are never re-allocated, so the
+/// new identity's keys differ.
+pub(crate) async fn retire_interrupted_keys(
+    keys_ks: &KeyspaceHandle,
+    old_did: &str,
+) -> Result<usize, AppError> {
+    // The whole family is scanned: a scan prefix may not end inside a key id
+    // (the store's key census).
+    let prefix = keys::store_key(&format!("{old_did}#"));
+    let mut retired = 0;
+    for (key, raw) in keys_ks.prefix_iter_raw(keys::store_key("")).await? {
+        if !key.starts_with(prefix.as_bytes()) {
+            continue;
+        }
+        let Ok(mut record) = serde_json::from_slice::<keys::KeyRecord>(&raw) else {
+            warn!(key = %String::from_utf8_lossy(&key), "an interrupted mint's key record cannot be read; left as it is");
+            continue;
+        };
+        if record.status == keys::KeyStatus::Revoked {
+            continue;
+        }
+        record.status = keys::KeyStatus::Revoked;
+        record.updated_at = affinidi_time::now();
+        let mut batch = Batch::new();
+        batch.require_unchanged(key.clone(), raw);
+        batch.insert(key, &record)?;
+        if keys_ks.apply_batch(batch).await?.is_applied() {
+            retired += 1;
+        }
+    }
+    if retired > 0 {
+        info!(did = %old_did, retired, "retired the key records of an interrupted level-1 first boot");
+    }
+    Ok(retired)
+}
+
+/// The refusal of a level-1 first boot whose `vta` context already names
+/// `existing`, raised to key roles (the own-raise marker), while the store
+/// names no identity: an earlier level-2 first boot committed it and died
+/// before recording it. Logged as a security alert, since an altered store
+/// reads the same way.
+fn refuse_interrupted_level_two_boot(existing: &str) -> AppError {
+    tracing::error!(
+        did = %existing,
+        security_alert = true,
+        "the vta context already names a level-2 identity the store does not record \
+         (`{VTA_DID_STORE_KEY}`); refusing to mint a level-1 did:webvh over it"
+    );
+    AppError::Config(format!(
+        "the vta context already names {existing}, a key-role (level-2) identity, but the \
+         store records no identity (`{VTA_DID_STORE_KEY}`): an earlier level-2 first boot \
+         committed it and stopped before recording it. Refusing to mint a level-1 did:webvh \
+         over it, which would orphan it. Set `[tee.kms] key_assurance_level = 2` to finish it"
+    ))
 }
 
 /// Build a minimal DID document for the VTA identity.
@@ -423,7 +577,10 @@ fn build_vta_did_document(
 ///
 /// `did:webvh:{SCID}:example.com:vta` → `https://example.com/vta`
 /// `did:webvh:{SCID}:example.com%3A8080:vta` → `https://example.com:8080/vta`
-fn template_to_url(template: &str) -> Result<String, AppError> {
+///
+/// Public for the level-2 first boot (`vta_service::tee_webvh`), which mints
+/// from the same template.
+pub fn template_to_url(template: &str) -> Result<String, AppError> {
     // Strip "did:webvh:{SCID}:" prefix
     let rest = template.strip_prefix("did:webvh:{SCID}:").ok_or_else(|| {
         AppError::Config(format!(
@@ -590,15 +747,14 @@ mod tests {
             "the log entry must carry the versionTime the config set"
         );
 
-        let entry_time = chrono::DateTime::<chrono::Utc>::from(entry_time).fixed_offset();
-        let now = chrono::Utc::now().fixed_offset();
+        let now = affinidi_time::now();
         assert!(
             entry_time <= now,
-            "genesis must not be future-dated, got {entry_time} against now={now}"
+            "genesis must not be future-dated, got {entry_time:?} against now={now:?}"
         );
         assert!(
-            entry_time > now - chrono::Duration::seconds(5),
-            "genesis should be essentially now, not backdated, got {entry_time} against now={now}"
+            entry_time > now - std::time::Duration::from_secs(5),
+            "genesis should be essentially now, not backdated, got {entry_time:?} against now={now:?}"
         );
     }
 
@@ -610,7 +766,7 @@ mod tests {
     /// end to end rather than one half at a time.
     ///
     /// Deliberately **not** `start_paused`: the final assertion checks against
-    /// the real wall clock (`chrono::Utc::now`), which a paused tokio clock
+    /// the real wall clock (`affinidi_time::now`), which a paused tokio clock
     /// does not advance — `next_version_time` would then return a target a
     /// virtual second ahead of a real clock that never actually moved, and
     /// this test would fail on exactly the property it means to prove.
@@ -634,23 +790,19 @@ mod tests {
             .get_version_time();
 
         let update_time = next_version_time(Some(genesis_time)).await;
-        let (update_time, genesis_time) = (
-            chrono::DateTime::<chrono::Utc>::from(update_time).fixed_offset(),
-            chrono::DateTime::<chrono::Utc>::from(genesis_time).fixed_offset(),
-        );
 
         assert!(
             update_time > genesis_time,
             "first update must be strictly after genesis: \
-             update={update_time}, genesis={genesis_time}"
+             update={update_time:?}, genesis={genesis_time:?}"
         );
         assert_ne!(
-            update_time.timestamp(),
-            genesis_time.timestamp(),
+            affinidi_time::unix_seconds(update_time),
+            affinidi_time::unix_seconds(genesis_time),
             "must differ after did:webvh's second-granularity truncation"
         );
         assert!(
-            update_time <= chrono::Utc::now().fixed_offset(),
+            update_time <= affinidi_time::now(),
             "first update must not be future-dated"
         );
     }

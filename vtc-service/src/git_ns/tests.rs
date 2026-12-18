@@ -1527,7 +1527,7 @@ async fn a_lapsed_right_is_withdrawn_and_recorded() {
     let mut row = set.rows[0].clone();
     row.subject = f.carol.did.clone();
     row.right = super::model::Right::CommitSign;
-    row.expires_at = Some("2020-01-01T00:00:00Z".parse().unwrap());
+    row.expires_at = Some(vti_rooms::clock::parse_rfc3339("2020-01-01T00:00:00Z").unwrap());
     set.rows.push(row);
     store::put_rights(&f.vtc.state.git_ns, &scope, &set)
         .await
@@ -1907,7 +1907,7 @@ async fn a_departed_member_with_no_rights_loses_their_linked_accounts() {
     let ns = bind_bridge(&f).await;
     link_account(&f, &ns, &f.carol, "5550001", "carol-c").await;
     crate::members::storage::edit_member(&f.vtc.state.members_ks, &f.carol.did, |m| {
-        m.removed_at = Some(chrono::Utc::now());
+        m.removed_at = Some(std::time::SystemTime::now());
         true
     })
     .await
@@ -2920,7 +2920,7 @@ async fn finding_6_account_linked_is_refused_on_another_forge_or_after_expiry() 
         .await
         .unwrap()
         .unwrap();
-    attempt.expires_at = "2020-01-01T00:00:00Z".parse().unwrap();
+    attempt.expires_at = vti_rooms::clock::parse_rfc3339("2020-01-01T00:00:00Z").unwrap();
     store::put_link(&f.vtc.state.git_ns.ks, &attempt)
         .await
         .unwrap();
@@ -3507,7 +3507,7 @@ async fn r4_a_transfer_leaves_the_recipient_as_permanent_an_owner_as_the_caller_
     assert_eq!(admin.len(), 1);
     assert_eq!(
         admin[0].expires_at,
-        Some(later.parse().unwrap()),
+        Some(vti_rooms::clock::parse_rfc3339(later).unwrap()),
         "the recipient inherits the caller's expiry"
     );
 }
@@ -4412,7 +4412,7 @@ async fn activate_git_policy(f: &Fixture, source: &str) {
         2,
     );
     policy.id = id;
-    policy.activated_at = Some(chrono::Utc::now());
+    policy.activated_at = Some(std::time::SystemTime::now());
     store_policy(&f.vtc.state.policies_ks, &policy)
         .await
         .unwrap();
@@ -4558,7 +4558,7 @@ async fn reseat_refuses_a_pending_namespace_and_counts_a_lapsed_admin_as_gone() 
         .await
         .unwrap();
     for r in &mut set.rows {
-        r.expires_at = Some("2020-01-01T00:00:00Z".parse().unwrap());
+        r.expires_at = Some(vti_rooms::clock::parse_rfc3339("2020-01-01T00:00:00Z").unwrap());
     }
     store::put_rights(&f.vtc.state.git_ns, &scope, &set)
         .await
@@ -5815,7 +5815,7 @@ async fn reseat_evidence_reports_revocations_and_replaces_a_lapsed_record() {
         .unwrap();
     let mut lapsed = set.rows[0].clone();
     lapsed.subject = f.bob.did.clone();
-    lapsed.expires_at = Some("2020-01-01T00:00:00Z".parse().unwrap());
+    lapsed.expires_at = Some(vti_rooms::clock::parse_rfc3339("2020-01-01T00:00:00Z").unwrap());
     set.rows.push(lapsed);
     store::put_rights(&f.vtc.state.git_ns, &scope, &set)
         .await
@@ -6033,7 +6033,7 @@ async fn grant_rule_7_counts_a_right_the_role_map_projects_to_admin() {
         &f.bridge_party,
         &ns,
         json!({ "type": "roleMapReported", "roleMap": { "own": "admin", "maintain": "admin", "commit": "none" } }),
-        chrono::TimeDelta::zero(),
+        Duration::ZERO,
     )
     .await);
     let out = grant(&f, &f.bob, &f.bob.did, "git.repo.maintain", RES).await;
@@ -6485,7 +6485,7 @@ async fn report_role_map_from(
     bridge: &Party,
     ns: &str,
     mut event: Value,
-    ago: chrono::TimeDelta,
+    ago: Duration,
 ) -> TrustTaskOutcome {
     if event.get("ladder").is_none() {
         event["ladder"] = org_ladder();
@@ -6497,9 +6497,10 @@ async fn report_role_map_from(
         TEST_VTC_DID,
     )
     .unwrap();
-    doc.issued_at = doc.issued_at.as_ref().map(|t| {
-        vta_sdk::tt_time::stamp(chrono::DateTime::<chrono::Utc>::from(t.system_time()) - ago)
-    });
+    doc.issued_at = doc
+        .issued_at
+        .as_ref()
+        .map(|t| vta_sdk::tt_time::stamp(t.system_time() - ago));
     let key =
         vta_sdk::trust_task_sign::HolderKey::from_did_key(&bridge.did, &bridge.secret_multibase)
             .unwrap();
@@ -6511,7 +6512,7 @@ async fn report_role_map_from(
 }
 
 async fn report_role_map(f: &Fixture, ns: &str, event: Value) -> TrustTaskOutcome {
-    report_role_map_from(f, &f.bridge_party, ns, event, chrono::TimeDelta::zero()).await
+    report_role_map_from(f, &f.bridge_party, ns, event, Duration::ZERO).await
 }
 
 /// The default map, as a bridge on a GitHub organisation reports it.
@@ -6879,7 +6880,7 @@ async fn adopt_is_refused_after_the_namespace_changes_bridge_until_the_new_one_r
         &new_bridge,
         &ns,
         json!({ "type": "roleMapReported", "roleMap": { "own": "admin", "maintain": "maintain", "commit": "none" } }),
-        chrono::TimeDelta::seconds(30),
+        Duration::from_secs(30),
     )
     .await);
     let body = ok(&resolve(&f, &f.bob, maintain_adopt(), "adopt").await);
@@ -6897,7 +6898,7 @@ async fn a_role_map_report_issued_before_the_one_held_is_acknowledged_and_ignore
         &f.bridge_party,
         &ns,
         json!({ "type": "roleMapReported", "roleMap": { "own": "write", "maintain": "write", "commit": "none" }, "stale": [RES] }),
-        chrono::TimeDelta::seconds(60),
+        Duration::from_secs(60),
     )
     .await);
     let n = namespace_now(&f, &ns).await;
@@ -7137,7 +7138,7 @@ async fn an_admin_whose_own_lapses_falls_back_to_no_role() {
         .await
         .unwrap();
     for r in set.rows.iter_mut().filter(|r| r.subject == f.carol.did) {
-        r.expires_at = Some("2020-01-01T00:00:00Z".parse().unwrap());
+        r.expires_at = Some(vti_rooms::clock::parse_rfc3339("2020-01-01T00:00:00Z").unwrap());
     }
     store::put_rights(&f.vtc.state.git_ns, &scope, &set)
         .await
@@ -7915,8 +7916,8 @@ async fn namespace_list_signed_by_a_console_key_answers_its_administrator() {
             admin_did: f.carol.did.clone(),
             scope: crate::acl::console_key::DelegationScope::Console,
             label: None,
-            created_at: chrono::Utc::now(),
-            expires_at: chrono::Utc::now() + chrono::Duration::days(1),
+            created_at: std::time::SystemTime::now(),
+            expires_at: crate::clock::add(std::time::SystemTime::now(), crate::clock::days(1)),
             last_used_at: None,
             revoked_at: None,
             revoked_by: None,
