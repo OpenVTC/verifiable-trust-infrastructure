@@ -25,6 +25,7 @@ pub const STATUS_LIST_PREFIX: &[u8] = b"status_lists:";
 /// every allocate / flip.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct StatusListState {
     /// Purpose this list serves (`revocation` / `suspension`).
     pub purpose: StatusPurpose,
@@ -343,25 +344,59 @@ pub async fn release(ks: &KeyspaceHandle, purpose: StatusPurpose, slot: u32) {
 /// the publisher, which signs the list with the bit set. A process that dies
 /// between the reservation and this call leaves the slot assigned with its bit
 /// clear ([`reserve`]); a failure of this write is logged as an alert too.
+///
+/// `list_credential_id` is the list [`reserve`] handed the slot out of. The
+/// slot is settled only on that list: were the purpose's list re-provisioned
+/// in between (a `public_url` change), the slot names a list no longer stored,
+/// so nothing here is touched and the mismatch is alerted (rev3397b L-A).
 pub async fn settle_unissued(
     ks: &KeyspaceHandle,
     purpose: StatusPurpose,
     slot: u32,
+    list_credential_id: &str,
     may_have_been_signed: bool,
 ) {
+    match get_state(ks, purpose.clone()).await {
+        Ok(Some(row)) if row.list_credential_id != list_credential_id => {
+            tracing::warn!(
+                security_alert = true,
+                event = "status_list_slot_list_changed",
+                purpose = %purpose,
+                slot,
+                reserved_from = list_credential_id,
+                stored = %row.list_credential_id,
+                "a status-list slot whose issuance failed was reserved from a list that is no \
+                 longer the stored one; it is left as it is"
+            );
+            return;
+        }
+        _ => {}
+    }
     if !may_have_been_signed {
         release(ks, purpose, slot).await;
         return;
     }
     let kept = with_locked(ks, purpose.clone(), |row| {
+        if row.list_credential_id != list_credential_id {
+            return Ok(None);
+        }
         super::flip(row, slot, true).map_err(|e| AppError::Internal(e.into()))?;
         row.assigned[slot as usize] = true;
         row.kept_slots += 1;
-        Ok(row.kept_slots)
+        Ok(Some(row.kept_slots))
     })
     .await;
     match kept {
-        Ok(kept_slots) => tracing::warn!(
+        Ok(None) => tracing::warn!(
+            security_alert = true,
+            event = "status_list_slot_list_changed",
+            purpose = %purpose,
+            slot,
+            reserved_from = list_credential_id,
+            "a status-list slot whose issuance failed was reserved from a list that is no \
+             longer the stored one; it is left as it is"
+        ),
+        Ok(Some(kept_slots)) => tracing::warn!(
             security_alert = true,
             event = "status_list_slot_kept",
             purpose = %purpose,
@@ -710,6 +745,31 @@ mod tests {
         }
     }
 
+    /// A slot settled against a list that is no longer the stored one is left
+    /// untouched: neither kept nor released on the list that replaced it
+    /// (rev3397b L-A).
+    #[tokio::test]
+    async fn a_slot_from_a_replaced_list_is_left_alone() {
+        let (ks, _dir) = temp_ks().await;
+        seed_small_list(&ks, 64).await;
+        let (slot, _) = reserve(&ks, StatusPurpose::Revocation).await.unwrap();
+        settle_unissued(
+            &ks,
+            StatusPurpose::Revocation,
+            slot,
+            "https://example.invalid/old-list",
+            true,
+        )
+        .await;
+        let row = get_state(&ks, StatusPurpose::Revocation)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!row.is_set(slot as usize), "no bit set on the stored list");
+        assert!(row.assigned[slot as usize], "nor the slot given back");
+        assert_eq!(row.kept_slots, 0);
+    }
+
     /// **A kept slot is revoked, counted and alerted** (L1): after an ambiguous
     /// failure the slot stays assigned and its bit is set, so a credential the
     /// VTA may have signed naming it reads revoked; the count goes up with each
@@ -734,9 +794,9 @@ mod tests {
                 .unwrap()
         };
 
-        let (first, _) = reserve(&ks, StatusPurpose::Revocation).await.unwrap();
+        let (first, first_list) = reserve(&ks, StatusPurpose::Revocation).await.unwrap();
         assert!(!row().await.is_set(first as usize), "reserved clear");
-        settle_unissued(&ks, StatusPurpose::Revocation, first, true).await;
+        settle_unissued(&ks, StatusPurpose::Revocation, first, &first_list, true).await;
         let after = row().await;
         assert!(after.is_set(first as usize), "a kept slot reads revoked");
         assert!(after.assigned[first as usize], "and is never reused");
@@ -747,15 +807,15 @@ mod tests {
         assert!(logs.contains(&format!("slot={first}")), "{logs}");
         assert!(logs.contains("kept_slots=1"), "{logs}");
 
-        let (second, _) = reserve(&ks, StatusPurpose::Revocation).await.unwrap();
-        settle_unissued(&ks, StatusPurpose::Revocation, second, true).await;
+        let (second, second_list) = reserve(&ks, StatusPurpose::Revocation).await.unwrap();
+        settle_unissued(&ks, StatusPurpose::Revocation, second, &second_list, true).await;
         let after = row().await;
         assert!(after.is_set(second as usize));
         assert_eq!(after.kept_slots, 2, "the count goes up per slot kept");
 
         // A definitive failure gives the slot back and counts nothing.
-        let (third, _) = reserve(&ks, StatusPurpose::Revocation).await.unwrap();
-        settle_unissued(&ks, StatusPurpose::Revocation, third, false).await;
+        let (third, third_list) = reserve(&ks, StatusPurpose::Revocation).await.unwrap();
+        settle_unissued(&ks, StatusPurpose::Revocation, third, &third_list, false).await;
         let after = row().await;
         assert!(!after.assigned[third as usize] && !after.is_set(third as usize));
         assert_eq!(after.kept_slots, 2);

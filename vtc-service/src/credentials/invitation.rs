@@ -51,7 +51,7 @@ pub async fn issue_invitation(
     let signed_before = issuer.vta_signatures();
     let (slot, list_id) = status_list::reserve(status_lists_ks, StatusPurpose::Revocation).await?;
     let issued = async {
-        let status_ref = CredentialStatusRef::revocation(list_id, slot);
+        let status_ref = CredentialStatusRef::revocation(list_id.clone(), slot);
         let id = format!("urn:uuid:{}", Uuid::new_v4());
 
         // An optional role grant rides in `credentialSubject.scopes` as
@@ -84,6 +84,7 @@ pub async fn issue_invitation(
             status_lists_ks,
             StatusPurpose::Revocation,
             slot,
+            &list_id,
             issuer.vta_signatures() > signed_before,
         )
         .await;

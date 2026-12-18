@@ -422,7 +422,7 @@ pub(crate) async fn issue_member_credentials(
     let (slot, list_id) =
         status_list::reserve(&state.status_lists_ks, StatusPurpose::Revocation).await?;
     let issued = async {
-        let status_ref = CredentialStatusRef::revocation(list_id, slot);
+        let status_ref = CredentialStatusRef::revocation(list_id.clone(), slot);
 
         let vmc_id = format!("urn:uuid:{}", Uuid::new_v4());
         let vmc = build_vmc(
@@ -464,6 +464,7 @@ pub(crate) async fn issue_member_credentials(
                 &state.status_lists_ks,
                 StatusPurpose::Revocation,
                 slot,
+                &list_id,
                 issuer.vta_signatures() > signed_before,
             )
             .await;
