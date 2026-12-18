@@ -3374,7 +3374,7 @@ mod tests {
         odd.write = serde_json::from_value(json!({
             "schema": vta_hcp::entries::ENTRY_SCHEMA,
             "subject": { "id": "urn:x:s" },
-            "content": { "profile": "p", "value": { "structured": true } },
+            "content": { "profile": "urn:x:p", "value": { "structured": true } },
             "assertion": { "declarationType": "person-declared" },
             "classification": { "categories": ["preferences"] },
             "record": { "provenance": { "source": "person-input" } },
