@@ -5064,6 +5064,15 @@ pub(crate) enum AuthCommands {
     /// If no token is cached, performs a fresh authentication first.
     /// Fails if PNM hasn't been set up (`pnm setup`).
     ShowToken,
+    /// Move this session onto a fresh post-quantum identity.
+    ///
+    /// Mints a `did:peer:2` holding an Ed25519, an X25519 and an ML-DSA-65
+    /// key, moves this session's ACL entry onto it with `acl/swap-key` (the
+    /// entry's role, scope, expiry and granter are unchanged), signs in as it
+    /// to confirm, and replaces the stored session, dropping the old did:key.
+    /// From then on every Trust Task this session sends carries an Ed25519 +
+    /// ML-DSA-65 proof set — what a VTA whose posture is `pq` requires.
+    UpgradePq,
 }
 
 #[derive(Subcommand)]

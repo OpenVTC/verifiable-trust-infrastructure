@@ -309,6 +309,7 @@ mod tests {
                 private_key_multibase: secret,
                 vta_did: "did:key:zAgent".into(),
                 verification_method: None,
+                ml_dsa_65: None,
             },
             "token".into(),
         )

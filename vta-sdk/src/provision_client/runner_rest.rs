@@ -170,6 +170,7 @@ pub(crate) async fn run_rest_attempt_full_setup(
             private_key_multibase: setup_privkey_mb.clone(),
             vta_did: vta_did.to_string(),
             verification_method: None,
+            ml_dsa_65: None,
         },
         token_result.access_token,
     )
@@ -372,6 +373,7 @@ pub(crate) async fn run_rest_attempt_admin_rotated(
             private_key_multibase: setup_privkey_mb.clone(),
             vta_did: vta_did.to_string(),
             verification_method: None,
+            ml_dsa_65: None,
         },
         token_result.access_token,
     )

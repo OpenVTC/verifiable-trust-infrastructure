@@ -130,6 +130,18 @@ pub fn secrets_from_bundle(
 
     let mut secrets = Vec::with_capacity(bundle.secrets.len());
     for entry in &bundle.secrets {
+        // A post-quantum signature key signs Trust Task proofs through the
+        // holder key ([`crate::client::ClientIdentity::from_bundle`]); it is
+        // never a messaging secret, and its seed is not a key this loader
+        // reads.
+        if matches!(
+            entry.key_type,
+            crate::keys::KeyType::MlDsa44
+                | crate::keys::KeyType::MlDsa65
+                | crate::keys::KeyType::MlDsa87
+        ) {
+            continue;
+        }
         // Validate the multibase decodes to a 32-byte key before handing it to
         // the resolver, so a malformed entry yields our typed error (and the
         // round-trip is exercised) rather than an opaque resolver string.

@@ -83,7 +83,9 @@ pub async fn watch(
             vta_cli_common::render::bin_name()
         )
     })?;
-    let key = HolderKey::from_did_key(&session.client_did, &session.private_key_multibase)?;
+    let key: HolderKey = crate::auth::store()
+        .holder_key(keyring_key)
+        .ok_or("no stored identity for this community profile")??;
     let topics: Vec<&str> = if topics.is_empty() {
         ALL_TOPICS.to_vec()
     } else {

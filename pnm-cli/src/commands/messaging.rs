@@ -627,18 +627,20 @@ impl VtaIdentitySource<'_> {
             .map_err(|e| ConsoleError::Identity(format!("listing keys of {context_id}: {e}")))
     }
 
-    /// pnm's own `did:key`, from the keyring — nothing leaves the VTA.
+    /// pnm's own identity, from the keyring — a `did:key`, or the
+    /// post-quantum did:peer `pnm auth upgrade-pq` moved it to. Nothing leaves
+    /// the VTA.
     fn session_identity(&self) -> affinidi_messaging_mediator_admin::Result<Identity> {
         let session = crate::auth::loaded_session(&self.keyring_key)
             .ok_or_else(|| ConsoleError::Identity("no pnm session — run `pnm setup`".into()))?;
-        let seed = crate::auth::session_seed(&session)
-            .map_err(|e| ConsoleError::Identity(e.to_string()))?;
-        let keys = vta_sdk::did_key::secrets_from_did_key(&session.client_did, &seed)
+        let secrets = crate::auth::store()
+            .messaging_secrets(&self.keyring_key)
+            .ok_or_else(|| ConsoleError::Identity("no pnm session — run `pnm setup`".into()))?
             .map_err(|e| ConsoleError::Identity(e.to_string()))?;
         Ok(Identity {
             alias: "this pnm session".into(),
             did: session.client_did,
-            secrets: vec![keys.signing, keys.key_agreement],
+            secrets,
             mediator_did: None,
         })
     }

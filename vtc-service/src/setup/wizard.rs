@@ -1390,6 +1390,7 @@ async fn connect_setup_client(
                 private_key_multibase: setup_key.private_key_multibase().to_string(),
                 vta_did: resolved.vta_did.clone(),
                 verification_method: None,
+                ml_dsa_65: None,
             },
             auth.access_token,
         )

@@ -634,9 +634,16 @@ pub async fn bootstrap_test_vta(ts: &TestStore) -> (String, ProvisionIntegration
     config.vta_did = Some(vta_did.clone());
     config.public_url = Some("https://vta.test".into());
 
-    let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
-        .await
-        .expect("DID resolver");
+    let resolver = DIDCacheClient::new(
+        // The size bound the running VTA resolves with
+        // (`build_verifier_did_cache_config`), not the SDK's 1,000-byte
+        // default: a post-quantum client did:peer is ~2,700 characters.
+        DIDCacheConfigBuilder::default()
+            .with_max_did_size_in_bytes(vta_sdk::resolver::MAX_RESOLVABLE_DID_BYTES)
+            .build(),
+    )
+    .await
+    .expect("DID resolver");
 
     let deps = ProvisionIntegrationDeps {
         keys_ks: ts.keys_ks.clone(),
@@ -973,6 +980,7 @@ impl TestAppContext {
                 private_key_multibase,
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             },
             token,
         )
@@ -1500,9 +1508,16 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
     // cache. Without the chain entry, that forced re-resolution of a stub DID
     // has nothing to answer it.
     let did_resolver = {
-        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
-            .await
-            .ok();
+        let mut resolver = DIDCacheClient::new(
+            // The size bound the running VTA resolves with
+            // (`build_verifier_did_cache_config`), not the SDK's 1,000-byte
+            // default: a post-quantum client did:peer is ~2,700 characters.
+            DIDCacheConfigBuilder::default()
+                .with_max_did_size_in_bytes(vta_sdk::resolver::MAX_RESOLVABLE_DID_BYTES)
+                .build(),
+        )
+        .await
+        .ok();
         if let Some(client) = resolver.as_mut() {
             let mut preseeded_docs = std::collections::HashMap::new();
             for (did, doc_json) in &opts.preseed_did_docs {
