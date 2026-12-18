@@ -1,7 +1,7 @@
 # The Stripe Link rail: research (M4)
 
-**Status:** research only, 2026-12-18. No code until the decisions in §4 are
-made.
+**Status:** research, 2026-12-18. The decisions in §4 were made the same day;
+the rail may now be built as §3 and §4 say.
 **Companion to:** [payments.md](payments.md) (§3 rails, §10 deployment modes)
 and [payments-plan.md](payments-plan.md) (§4 provider checks: "Third-party
 access to Stripe Link wallets", previously *not run*).
@@ -61,19 +61,24 @@ correctly. Leave approval policies (balance-funded unattended spending) to a
 later phase: they are US-only, tied to a pre-funded balance, and let money move
 with no prompt on any device we see.
 
-## 4. Decisions needed
+## 4. Decisions (made 2026-12-18)
 
-1. **Who registers the OAuth client.** Each operator registers its own, which keeps
-   decision 2 ("no shared broker"), but every self-hosted VTA then needs a Stripe
-   account and a Stripe review. The alternative is one client that Affinidi
-   registers for the reference deployment, which makes Affinidi a broker and the
-   data recipient for every user. Recommended: each operator registers its own,
-   with Affinidi's own deployment as one such operator.
-2. **Accept US and Canada only** for card spending in personal and community modes,
-   with x402 and stablecoin wallet links for everyone else.
+1. **Each operator registers its own OAuth client.** That keeps decision 2 (no
+   shared broker). Every self-hosted VTA that wants the Link rail needs a Stripe
+   account and a Stripe review, and Affinidi's own deployment is one such
+   operator. The client id and secret are operator configuration, held in the
+   VTA's secret store like any adapter secret.
+2. **US and Canada only for now, built for any currency.** Nothing in the rail
+   names a country or a currency: the owner countries Link serves are a
+   descriptor value read from configuration, and a policy line's currency is
+   passed through as Link accepts it. When Link widens, the configuration
+   changes and the code does not. Everyone else uses x402 and stablecoin
+   wallet links meanwhile.
 3. **Approval policies later, not now** (as §3).
-4. **Ask Stripe** about test-mode OAuth, pricing, and whether the agent-services
-   terms restrict a server holding a person's Link tokens.
+4. **Bhanu asks Stripe** about test-mode OAuth, pricing, and whether the
+   agent-services terms restrict a server holding a person's Link tokens. Until
+   test-mode OAuth is confirmed, the rail is tested against the SPT sandbox and
+   a recorded OAuth exchange, never a live account.
 
 ## Sources
 

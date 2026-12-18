@@ -300,6 +300,11 @@ mandate per member, which is left for later.
 11. The payment `reference` is the one idempotency key end to end.
 12. A community instrument is governed by the administrators of its context:
     one administrator decides alone; two or more need a quorum (§10).
+13. The Stripe Link rail (2026-12-18, [payments-link-rail.md](payments-link-rail.md)):
+    each operator registers its own Link OAuth client; Shared Payment Tokens
+    only, prompting every time; US and Canada owners for now, with countries and
+    currencies as configuration so nothing in code limits them; approval
+    policies (unattended spending from a Link balance) later.
 
 ## 12. Open
 
