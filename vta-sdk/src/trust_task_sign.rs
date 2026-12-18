@@ -31,7 +31,7 @@
 use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
 use affinidi_secrets_resolver::secrets::Secret;
 use serde_json::Value;
-use trust_tasks_rs::{Proof, TrustTask};
+use trust_tasks_rs::{ProofOrSet, TrustTask};
 
 use crate::did_key::decode_private_key_multibase;
 
@@ -132,6 +132,18 @@ pub fn build_unsigned(
 pub struct HolderKey {
     verification_method: String,
     private_key_multibase: String,
+    /// The holder's ML-DSA-65 key, when it signs post-quantum as well: every
+    /// proof is then a proof set, the classical key's and this key's
+    /// (`mldsa65-jcs-2024`), both under the same DID.
+    ml_dsa_65: Option<PqKey>,
+}
+
+/// An ML-DSA-65 signing key: the verification method it is listed under and
+/// its 32-byte seed, multibase-encoded.
+#[derive(Clone, PartialEq, Eq)]
+struct PqKey {
+    verification_method: String,
+    seed_multibase: String,
 }
 
 /// Written by hand so the private key never reaches a log: a derived `Debug` would print it.
@@ -140,6 +152,10 @@ impl std::fmt::Debug for HolderKey {
         f.debug_struct("HolderKey")
             .field("verification_method", &self.verification_method)
             .field("private_key_multibase", &"<redacted>")
+            .field(
+                "ml_dsa_65",
+                &self.ml_dsa_65.as_ref().map(|k| &k.verification_method),
+            )
             .finish()
     }
 }
@@ -167,7 +183,51 @@ impl HolderKey {
         Ok(Self {
             verification_method,
             private_key_multibase: private_key_multibase.into(),
+            ml_dsa_65: None,
         })
+    }
+
+    /// The same holder, also signing with its ML-DSA-65 key: every proof
+    /// becomes a proof set of the classical proof and an `mldsa65-jcs-2024`
+    /// one (framework SPEC §4.7.4), which a `pq` VTA requires of a request
+    /// that changes a posture or creates an identity (`vta/dids/_shared/0.5`
+    /// §21.5, `pqRequired`).
+    ///
+    /// `verification_method` must name a key of the same DID as the classical
+    /// one (VTI-KEY-103: one controller per set), so a `did:key` holder, whose
+    /// document has one key, cannot take one. `seed_multibase` is the key's
+    /// 32-byte seed.
+    pub fn with_ml_dsa_65(
+        mut self,
+        verification_method: impl Into<String>,
+        seed_multibase: impl Into<String>,
+    ) -> Result<Self, TrustTaskSignError> {
+        let verification_method = verification_method.into();
+        let (did, fragment) = verification_method.split_once('#').ok_or_else(|| {
+            TrustTaskSignError::NotAVerificationMethod(verification_method.clone())
+        })?;
+        if did != self.holder_did() || fragment.is_empty() {
+            return Err(TrustTaskSignError::NotAVerificationMethod(
+                verification_method.clone(),
+            ));
+        }
+        if self.verification_method == verification_method {
+            return Err(TrustTaskSignError::NotAVerificationMethod(
+                verification_method.clone(),
+            ));
+        }
+        self.ml_dsa_65 = Some(PqKey {
+            verification_method,
+            seed_multibase: seed_multibase.into(),
+        });
+        Ok(self)
+    }
+
+    /// Whether this holder signs with an ML-DSA-65 key as well, so its proofs
+    /// are proof sets.
+    #[must_use]
+    pub fn signs_post_quantum(&self) -> bool {
+        self.ml_dsa_65.is_some()
     }
 
     /// A `did:key` holder, whose verification method is `<did>#<multibase>` and
@@ -181,6 +241,7 @@ impl HolderKey {
         Ok(Self {
             verification_method: vm,
             private_key_multibase: private_key_multibase.into(),
+            ml_dsa_65: None,
         })
     }
 
@@ -255,9 +316,8 @@ pub async fn sign_in_place_with(
         serde_json::to_value(&*doc).map_err(|e| TrustTaskSignError::Sign(e.to_string()))?;
     let proof_json = proof_over(signing_doc, key, purpose.as_str()).await?;
     doc.proof = Some(
-        serde_json::from_value::<Proof>(proof_json)
-            .map_err(|e| TrustTaskSignError::Sign(e.to_string()))?
-            .into(),
+        serde_json::from_value::<ProofOrSet>(proof_json)
+            .map_err(|e| TrustTaskSignError::Sign(e.to_string()))?,
     );
     Ok(())
 }
@@ -285,7 +345,8 @@ pub async fn sign_object_for_assertion(
 }
 
 /// The holder's Data Integrity proof over `signing_doc` (with any `proof`
-/// removed), as JSON.
+/// removed), as JSON: one proof object, or — for a holder with an ML-DSA-65
+/// key — the proof set of both, as an array.
 async fn proof_over(
     mut signing_doc: Value,
     key: &HolderKey,
@@ -307,6 +368,22 @@ async fn proof_over(
 
     if let Some(obj) = signing_doc.as_object_mut() {
         obj.remove("proof");
+    }
+    if let Some(pq) = &key.ml_dsa_65 {
+        let pq_seed = decode_private_key_multibase(&pq.seed_multibase)
+            .map_err(|e| TrustTaskSignError::BadPrivateKey(e.to_string()))?;
+        let pq_signer = Secret::generate_ml_dsa_65(Some(&pq.verification_method), Some(&pq_seed));
+        let signers: [&dyn affinidi_data_integrity::signer::Signer; 2] = [&signer, &pq_signer];
+        let proofs = DataIntegrityProof::sign_multi(
+            &signing_doc,
+            &signers,
+            SignOptions::new()
+                .with_proof_purpose(purpose)
+                .with_created(std::time::SystemTime::now()),
+        )
+        .await
+        .map_err(|e| TrustTaskSignError::Sign(e.to_string()))?;
+        return serde_json::to_value(&proofs).map_err(|e| TrustTaskSignError::Sign(e.to_string()));
     }
     let di_proof = DataIntegrityProof::sign(
         &signing_doc,
