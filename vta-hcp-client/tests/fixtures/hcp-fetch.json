@@ -1,42 +1,42 @@
 {
   "description": "The one-scan fetch (hcp/grants/fetch-request 0.1 and hcp/grants/issued 0.1, VTI #3030) as the plugin (vta-agent-memory, `hcp connect --await-fetch`) shows the code, answers the VTA's fetch and acknowledges the pushed grant. Written by the plugin from a run against its fake VTA (tests/hcp_await_fetch.rs, WRITE_HCP_FETCH_FIXTURE=1); Keyring copies it unchanged. Keyring reads `code.link` (type /vti/flow/hcp-fetch/0.1: `_from` is sitePeerDid, `_id` is requestId, `_exp` epoch seconds, `_label` the site name, optional `_c=site`) and sends `legA` (its shape; Keyring signs it as the Management Client) to the person's VTA. `legB` to `ack` are what the VTA and the site exchange, all signed (eddsa-jcs-2022): a did:key stands in for the VTA, the site is a did:peer whose one `tsp` service names its mediator. Test values only.",
   "ack": {
-    "id": "urn:uuid:57ae13d6-6417-41dc-8c77-c47df3e6bda4",
+    "id": "urn:uuid:6a27c115-b0f8-4e46-9c6f-cf6b1dd2156c",
     "issuedAt": "2027-01-15T08:00:05Z",
-    "issuer": "did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
+    "issuer": "did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
     "payload": {
-      "grantId": "urn:uuid:37c95d7d-8237-464d-b651-777d18f86efb"
+      "grantId": "urn:uuid:53595a55-4c77-454b-b99b-2d59bc51bc29"
     },
     "proof": {
-      "created": "2026-12-05T20:48:22Z",
+      "created": "2026-12-18T00:49:25Z",
       "cryptosuite": "eddsa-jcs-2022",
       "proofPurpose": "authentication",
-      "proofValue": "z2Vu3fjGBUjTkp1PDKtFVAiTVAVUnZi3FrVc92YEDibMhRUyEspaX2g86gC6VLMr3fj4MeVvtRYTuJ1YhpZw2BD7X",
+      "proofValue": "z3sUN8VcqTdAnHUh6VSpPfpncM2ucvPZjoQXKCmrfaqrTVXryF5U5qj34SKSuZXR8A1LB1Nyrifpofj34SbvzJmec",
       "type": "DataIntegrityProof",
-      "verificationMethod": "did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ#key-1"
+      "verificationMethod": "did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ#key-1"
     },
-    "recipient": "did:key:z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX",
-    "threadId": "urn:uuid:b536efa3-e8a3-4ea5-94ef-e7a3d9a0c049",
+    "recipient": "did:key:z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD",
+    "threadId": "urn:uuid:b3ef0d4f-5ed5-4b6d-8906-32fcec8ec811",
     "type": "https://trusttasks.org/spec/hcp/grants/issued/0.1#response"
   },
   "code": {
     "createdAt": 1800000000,
     "exp": 1800000600,
     "label": "Test site",
-    "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3e&_exp=1800000600&_label=Test%20site&_type=/vti/flow/hcp-fetch/0.1",
-    "linkFromSite": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3e&_exp=1800000600&_label=Test%20site&_type=/vti/flow/hcp-fetch/0.1&_c=site",
-    "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3e",
-    "sitePeerDid": "did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ"
+    "link": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3c&_exp=1800000600&_label=Test%20site&_type=/vti/flow/hcp-fetch/0.1",
+    "linkFromSite": "https://link.trustoverip.org/t#_from=did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ&_id=u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3c&_exp=1800000600&_label=Test%20site&_type=/vti/flow/hcp-fetch/0.1&_c=site",
+    "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3c",
+    "sitePeerDid": "did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ"
   },
   "issued": {
-    "id": "urn:uuid:fef8922a-ac7a-4a4e-b73a-b65b274201b4",
+    "id": "urn:uuid:73eb0ad1-b8c8-40e3-bb79-ef36950f5b13",
     "issuedAt": "2027-01-15T08:00:05Z",
-    "issuer": "did:key:z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX",
+    "issuer": "did:key:z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD",
     "payload": {
       "response": {
-        "id": "urn:uuid:916bde35-f309-496f-9d0f-0e549b4370e1",
+        "id": "urn:uuid:4d96eec6-2233-438f-bd54-dced4e1a34d7",
         "issuedAt": "2027-01-15T08:00:05Z",
-        "issuer": "did:key:z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX",
+        "issuer": "did:key:z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD",
         "payload": {
           "accessToken": "hcp_at_fake_1",
           "grant": {
@@ -61,15 +61,15 @@
               "id": "urn:vti:hcp:subject:00112233445566778899aabbccddeeff"
             },
             "client": {
-              "id": "did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
+              "id": "did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
               "name": "Agent ….example",
               "operator": {
-                "id": "did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
+                "id": "did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
                 "name": "Client Operator not configured"
               }
             },
             "expiresAt": "2027-01-15T12:00:05Z",
-            "grantId": "urn:uuid:37c95d7d-8237-464d-b651-777d18f86efb",
+            "grantId": "urn:uuid:53595a55-4c77-454b-b99b-2d59bc51bc29",
             "grantType": "temporary",
             "issuedAt": "2027-01-15T08:00:05Z",
             "status": "active",
@@ -80,28 +80,28 @@
           "tokenExpiresAt": "2027-01-15T12:00:05Z"
         },
         "proof": {
-          "created": "2026-12-05T20:48:21Z",
+          "created": "2026-12-18T00:49:25Z",
           "cryptosuite": "eddsa-jcs-2022",
           "proofPurpose": "authentication",
-          "proofValue": "zJV79dwFTqWm7xa7qjAD1Gvx1DKG6rZJdAXEZvJEmoDv4CcTWGsvwzUeKFiNMHYqsiCEvvx3yhH4iw7JcAf5yPnx",
+          "proofValue": "z61Q6x7HvvMNup19F8VSLiXKxnndLJfV7vyZv1KyPwCHxwPEdXmub4F4WKqtBznvVdKEZikqneXdMeFDVMJFALNxV",
           "type": "DataIntegrityProof",
-          "verificationMethod": "did:key:z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX#z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX"
+          "verificationMethod": "did:key:z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD#z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD"
         },
-        "recipient": "did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
-        "threadId": "urn:uuid:413e0b11-f1a0-4dcb-a91d-17a726102421",
+        "recipient": "did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
+        "threadId": "urn:uuid:96833a70-7e8a-4603-86ad-ddafce2cd057",
         "type": "https://trusttasks.org/spec/hcp/grants/request/0.1#response"
       }
     },
     "proof": {
-      "created": "2026-12-05T20:48:21Z",
+      "created": "2026-12-18T00:49:25Z",
       "cryptosuite": "eddsa-jcs-2022",
       "proofPurpose": "authentication",
-      "proofValue": "z63Nmo2WkWagS9i2i9qhMNgVXETdfejtuKXgUUGy49kNPSfiMpwP6p9unV2M263HqN9LuQZqEi1nKrwLDk9H3p6t",
+      "proofValue": "z5s2V7hkfi3KnJU3dCazcMBiUijhPifed3vFV2rsHYfjPHf9QFiUinfMbFBmMc8z7hrmTd922jJcfYfwoMb7QaEwa",
       "type": "DataIntegrityProof",
-      "verificationMethod": "did:key:z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX#z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX"
+      "verificationMethod": "did:key:z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD#z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD"
     },
-    "recipient": "did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
-    "threadId": "urn:uuid:b536efa3-e8a3-4ea5-94ef-e7a3d9a0c049",
+    "recipient": "did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
+    "threadId": "urn:uuid:b3ef0d4f-5ed5-4b6d-8906-32fcec8ec811",
     "type": "https://trusttasks.org/spec/hcp/grants/issued/0.1"
   },
   "legA": {
@@ -109,62 +109,62 @@
     "issuedAt": "<now>",
     "issuer": "<the Management Client's DID>",
     "payload": {
-      "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3e",
-      "sitePeerDid": "did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ"
+      "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3c",
+      "sitePeerDid": "did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ"
     },
     "proof": "<the Management Client's authentication proof>",
-    "recipient": "did:key:z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX",
+    "recipient": "did:key:z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD",
     "threadId": "urn:uuid:<fresh>",
     "type": "https://trusttasks.org/spec/hcp/grants/fetch-request/0.1"
   },
   "legB": {
-    "id": "urn:uuid:9883fdba-c526-4c36-97f1-4d8c128352ab",
+    "id": "urn:uuid:5362ace9-21c3-4f2f-9bf3-22dd03e56d49",
     "issuedAt": "2027-01-15T08:00:00Z",
-    "issuer": "did:key:z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX",
+    "issuer": "did:key:z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD",
     "payload": {
-      "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3e"
+      "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3c"
     },
     "proof": {
-      "created": "2026-12-05T20:48:21Z",
+      "created": "2026-12-18T00:49:25Z",
       "cryptosuite": "eddsa-jcs-2022",
       "proofPurpose": "authentication",
-      "proofValue": "z5aACJezKqtwy9AEnXhppnX1VFuiigpP7ZXZ4HkSFABdxYzVqor13B8XhQt7T8hshNRxodFaCPbypKgR15x7KPHb1",
+      "proofValue": "z4o4jzXNewdsH6uZCYtB5bEr8qzHZ8DmDZqX3a8NBGReYGzeSiRSpageNponJJ1TTyCpW7bpHrUU627NnKJi9d7KW",
       "type": "DataIntegrityProof",
-      "verificationMethod": "did:key:z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX#z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX"
+      "verificationMethod": "did:key:z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD#z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD"
     },
-    "recipient": "did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
-    "threadId": "urn:uuid:7befe6df-1254-46b4-b40b-7a530c88ab33",
+    "recipient": "did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
+    "threadId": "urn:uuid:5131c565-af94-46da-aa18-daffb107fbc8",
     "type": "https://trusttasks.org/spec/hcp/grants/fetch-request/0.1"
   },
   "legBOtherRequest": {
-    "id": "urn:uuid:89ce5c94-4c7d-44f8-845e-28b9cbcb131b",
+    "id": "urn:uuid:e5f76438-a9f5-4f87-9ad9-0dd23097104a",
     "issuedAt": "2027-01-15T08:00:00Z",
-    "issuer": "did:key:z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX",
+    "issuer": "did:key:z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD",
     "payload": {
       "requestId": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
     },
     "proof": {
-      "created": "2026-12-05T20:48:21Z",
+      "created": "2026-12-18T00:49:25Z",
       "cryptosuite": "eddsa-jcs-2022",
       "proofPurpose": "authentication",
-      "proofValue": "z5wHVbLc65Me8o1nVrS68ufbGvDDHZFHQ7aupN3MeHHZfmRp5wH2CFyhQV6GKzvzVyd1vZfqGcn9fJeqabmfY5H3C",
+      "proofValue": "z3wAy8yMhrXkLysJYWUuhgSmzwKeuEi3LeyiWiNNjg5ygaVH7z85XUUW9oLz3kMWA9JtdeERpe6tPRrZhxw45i1Lm",
       "type": "DataIntegrityProof",
-      "verificationMethod": "did:key:z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX#z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX"
+      "verificationMethod": "did:key:z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD#z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD"
     },
-    "recipient": "did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
-    "threadId": "urn:uuid:768dc1f6-fe62-4bf6-97a9-0255244601d1",
+    "recipient": "did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
+    "threadId": "urn:uuid:66648cb3-d8d1-41b2-a37f-9b61ecd35180",
     "type": "https://trusttasks.org/spec/hcp/grants/fetch-request/0.1"
   },
   "readAt": 1800000000,
   "siteAnswer": {
-    "id": "urn:uuid:b6492d19-82bc-4dde-bfd0-9b21cd94fad5",
+    "id": "urn:uuid:44de5a39-7499-425c-bc67-2eafc231652b",
     "issuedAt": "2027-01-15T08:00:00Z",
-    "issuer": "did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
+    "issuer": "did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
     "payload": {
       "request": {
-        "id": "urn:uuid:c3da5963-077d-452b-a580-e00c7eef47e2",
+        "id": "urn:uuid:7c6be24c-8000-48cc-a313-59f7e2ae4bd4",
         "issuedAt": "2027-01-15T08:00:00Z",
-        "issuer": "did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
+        "issuer": "did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ",
         "payload": {
           "access": [
             {
@@ -185,29 +185,29 @@
           ]
         },
         "proof": {
-          "created": "2026-12-05T20:48:21Z",
+          "created": "2026-12-18T00:49:25Z",
           "cryptosuite": "eddsa-jcs-2022",
           "proofPurpose": "authentication",
-          "proofValue": "z4KCtP9kap4BppCPZ4voP3n7yi7YybjmxxWPy4uexQ875GTizyt8LP7dqtU1o5Pq8VgAN87VSo7CWCq9qC9PjjKqn",
+          "proofValue": "z4smPoLoiN5MaMERU8dEW9QfkYs9nHW41JN1FC5BAa679wTtCK9HMBYBi3Zo2k5cQE7ATgMdhvMrxB5wLEbxfpq6A",
           "type": "DataIntegrityProof",
-          "verificationMethod": "did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ#key-1"
+          "verificationMethod": "did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ#key-1"
         },
-        "recipient": "did:key:z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX",
-        "threadId": "urn:uuid:413e0b11-f1a0-4dcb-a91d-17a726102421",
+        "recipient": "did:key:z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD",
+        "threadId": "urn:uuid:96833a70-7e8a-4603-86ad-ddafce2cd057",
         "type": "https://trusttasks.org/spec/hcp/grants/request/0.1"
       }
     },
     "proof": {
-      "created": "2026-12-05T20:48:21Z",
+      "created": "2026-12-18T00:49:25Z",
       "cryptosuite": "eddsa-jcs-2022",
       "proofPurpose": "authentication",
-      "proofValue": "z5mD9hpCJ5f21LyrKXBZzEPri46ikSN1vhfTUJ5e3em52gctZvEpkHQz3Gyc5vULGnCSPmSPnUcvfNDM3iMYSMFBu",
+      "proofValue": "z4HMnSwKAP3LdjouLssZMogbaHE756dMgqFvCMm5AR57jbrdtVDUWcB38DJBe8uh9rJMUrEuXbQ3hsF4s8JgTQ5cq",
       "type": "DataIntegrityProof",
-      "verificationMethod": "did:peer:2.Vz6Mkk7tmxa1GoruGVwA4QP91fZKMS1hpSRagzhF6dknsZYkZ.Ez6LSdsZBLX5dFAQg6ihBcy3XMsQvic1syhpazdQGZw9rEKJC.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ#key-1"
+      "verificationMethod": "did:peer:2.Vz6Mkobd24SYZ2puALQeuvqJK1ejDTGGDsMLk94yyryZeQXEY.Ez6LSisDdE8w44iaavutJS7xwfxU8KhKL115rQGBq88NGGzGJ.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IuZXhhbXBsZS5vcmcifQ#key-1"
     },
-    "recipient": "did:key:z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX",
-    "threadId": "urn:uuid:7befe6df-1254-46b4-b40b-7a530c88ab33",
+    "recipient": "did:key:z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD",
+    "threadId": "urn:uuid:5131c565-af94-46da-aa18-daffb107fbc8",
     "type": "https://trusttasks.org/spec/hcp/grants/fetch-request/0.1#response"
   },
-  "vtaDid": "did:key:z6MkpVjBemrVAHV5DjwjQy9nYJxYoudMEWHEqMmNboBbaooX"
+  "vtaDid": "did:key:z6MkeaLBcBqBu8upnfoktwm29nEBNhSYyFBRkGR5jaX9UUiD"
 }

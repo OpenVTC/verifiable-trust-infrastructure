@@ -15,6 +15,12 @@ that plugin's `tests/hcp_await_fetch.rs` from a run against its fake VTA. The
 commit is archived at the tag `archive/agent-connect-with-hcp-2026-12-06` on
 `bmiller59/vta-agent-memory`. Keyring copies the same file.
 
+It was written again on 2026-12-17 by the same generator with one change: the
+request id (`REQUEST_ID`) now ends `cD3c`, not `cD3e`. It is also the code's
+`_id`, and `cD3e` left an unused bit of the base64url non-zero, which
+VTI-LNK-033 does not allow. The generator makes its keys on each run, so every
+DID, message id and proof in the file changed with it.
+
 `src/one_scan/tests.rs` reads it (`the_fixture_is_read_and_checked_as_it_says`):
 the code's link is rebuilt and parsed, every proof is verified as its issuer,
 the fetch is read as this crate reads one, and the threads and grant ids that

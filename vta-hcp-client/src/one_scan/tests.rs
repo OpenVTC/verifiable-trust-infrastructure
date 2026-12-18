@@ -12,7 +12,7 @@ use vta_sdk::trust_task_sign::HolderKey;
 
 const SITE: &str = "did:peer:2.Vz6Mksite.Ez6LSsite.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IifQ";
 /// The fixture's request id: 43 base64url characters, as a new code's.
-const REQUEST_ID: &str = "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3e";
+const REQUEST_ID: &str = "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3c";
 const VECTOR: &str = include_str!("../../tests/fixtures/hcp-fetch.json");
 
 fn at(secs: i64) -> SystemTime {
