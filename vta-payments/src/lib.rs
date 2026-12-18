@@ -36,6 +36,9 @@
 //!   who may do what, the wire mapping, the audit row before each change.
 //! - [`stripe`]: the Stripe account rail (Shared Payment Tokens). Written
 //!   from the published reference and **not yet run against Stripe**.
+//! - [`link`]: the Stripe Link rail (Shared Payment Tokens from the owner's
+//!   own Link wallet, approved in Link each time). Written from Link's
+//!   documentation and SDK source and **not yet run against Link**.
 //! - [`mandate`]: the owner's signed authority to spend, and
 //!   [`mandate::MandateFormat`], which makes a seller's view of it into an
 //!   external document.
@@ -66,6 +69,7 @@ pub mod http;
 pub mod identity;
 pub mod ledger;
 pub mod limits;
+pub mod link;
 pub mod mandate;
 pub mod model;
 pub mod money;
@@ -83,6 +87,8 @@ pub mod wallet_link;
 
 #[cfg(test)]
 mod engine_tests;
+#[cfg(test)]
+mod link_tests;
 #[cfg(test)]
 mod service_tests;
 

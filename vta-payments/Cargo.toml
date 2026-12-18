@@ -42,6 +42,11 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 # A credential's secret is wiped when dropped.
 zeroize = { workspace = true }
+# `link`: the PKCE challenge (SHA-256) and the OAuth state and verifier.
+sha2 = { workspace = true }
+getrandom = { workspace = true }
+# `link`: one refresh at a time, since Link rotates the refresh token.
+tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 # `store::test_fixture`, which opens a test store from a template.

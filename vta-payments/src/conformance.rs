@@ -12,8 +12,7 @@ use crate::guard;
 use crate::model::PaymentReference;
 use crate::money::Money;
 use crate::rail::{
-    Credential, CredentialRef, MintOutcome, MintRequest, ProviderState, Rail, RailError,
-    RevokeOutcome,
+    Credential, MintOutcome, MintRequest, ProviderState, Rail, RailError, RevokeOutcome,
 };
 
 /// How the suite makes a rail misbehave on its next call.
@@ -264,15 +263,30 @@ impl Run<'_> {
                 format!("after the outage the lookup answered {other:?}"),
             ),
         }
+        // A revoke during an outage, of a credential the rail minted: a
+        // reference it never issued says nothing about the outage.
+        let Some(live) = self.key(CHECK, "outage-revoke") else {
+            return;
+        };
+        let Some(credential) = self.minted(CHECK, &live).await else {
+            return;
+        };
         self.faults.outage_next();
         if !matches!(
-            self.rail.revoke(&CredentialRef("none".to_owned())).await,
+            self.rail.revoke(&credential.reference).await,
             Err(RailError::Unavailable)
         ) {
             self.fail(
                 CHECK,
                 "a revoke during an outage did not fail as unavailable",
             );
+        }
+        match self.rail.lookup(&live).await {
+            Ok(Some(record)) if record.state == ProviderState::Active => {}
+            other => self.fail(
+                CHECK,
+                format!("after a revoke during an outage the lookup answered {other:?}"),
+            ),
         }
     }
 
@@ -319,6 +333,7 @@ pub async fn run(
 mod tests {
     use super::*;
     use crate::money::Currency;
+    use crate::rail::CredentialRef;
     use crate::rail::{
         Cursor, EnrolOutcome, EnrolRequest, EventPage, ProviderRecord, RailDescriptor,
     };

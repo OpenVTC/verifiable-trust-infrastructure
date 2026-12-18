@@ -152,4 +152,9 @@ Rules to keep:
   (`to_wire`), so a response the schema refuses is an internal error, never
   sent. Never hand-write a payload or response struct for a pinned task.
 - **A new rail passes `conformance::run`** before it is offered to the router.
+- **The Link rail asks for a Shared Payment Token and nothing else.** Never
+  send `credential_type` other than `shared_payment_token` (Link's default,
+  `card`, may be a card number), and refuse an answer of another kind or a
+  token without `spt_`. Store a rotated refresh token before using the access
+  token it came with, and keep refreshes one at a time.
 - Public enums are `#[non_exhaustive]`: they are designed to grow.

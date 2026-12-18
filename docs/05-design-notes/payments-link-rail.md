@@ -1,7 +1,7 @@
 # The Stripe Link rail: research (M4)
 
-**Status:** research, 2026-12-18. The decisions in §4 were made the same day;
-the rail may now be built as §3 and §4 say.
+**Status:** research, 2026-12-18. The decisions in §4 were made the same day,
+and the adapter is built (§5); its host side in `vta-service` is not.
 **Companion to:** [payments.md](payments.md) (§3 rails, §10 deployment modes)
 and [payments-plan.md](payments-plan.md) (§4 provider checks: "Third-party
 access to Stripe Link wallets", previously *not run*).
@@ -79,6 +79,50 @@ with no prompt on any device we see.
    agent-services terms restrict a server holding a person's Link tokens. Until
    test-mode OAuth is confirmed, the rail is tested against the SPT sandbox and
    a recorded OAuth exchange, never a live account.
+
+## 5. The adapter (built 2026-12-18)
+
+`vta_payments::link::LinkRail`, tested against a scripted Link
+(`vta-payments/src/link_tests.rs`), including `conformance::run`. Not yet run
+against Link. What it does, and what it read to do it:
+
+- **Wire shapes** come from the Stripe docs above and the `stripe/link-cli`
+  SDK source (`packages/sdk/src`), read 2026-12-18. The API is
+  `https://api.link.com`, JSON bodies, `Authorization: Bearer <access token>`,
+  no version header. Spend requests: `POST /spend_requests`,
+  `GET /spend_requests/{id}?include=shared_payment_token`,
+  `POST /spend_requests/{id}/cancel`, `POST /spend_requests/{id}/request_approval`,
+  `GET /spend_requests?include_history=true`. Payment methods:
+  `GET /payment-details`. Account: `GET /userinfo`. The idempotency key is a
+  body field (`idempotency_key`), not a header. A duplicate create answers
+  429 with the original under `error.duplicate_spend_request`.
+- **OAuth** is `login.link.com/auth` (code + PKCE `S256`), `/auth/token` and
+  `/auth/revoke`, `client_secret_post` with the publishable key as the Bearer
+  header, as the docs show. Scopes: `payment_methods.agentic userinfo:read`.
+  The refresh token is stored before the access token is used, and one
+  refresh runs at a time, because Link rotates it.
+- **Grants** live in the host, behind `LinkGrants`: the pending
+  authorization (state, owner, PKCE verifier; the state is single use) and the
+  refresh token. The host's redirect callback calls
+  `LinkRail::finish_authorization(state, code)`.
+- **Country** is read from `/userinfo` at enrolment and checked against
+  `LinkConfig::owner_countries`. An account elsewhere, or with no country, is
+  unlinked (revoked at Link and forgotten).
+- **Mint** asks only for `shared_payment_token`, refuses an answer of any
+  other kind, and refuses a token without the `spt_` prefix. A repeat under
+  the key with other terms is `KeyReused` (amount, currency, seller, payment
+  method). The VTA's expiry is its own: a spend request lasts at least three
+  hours, so the descriptor does not claim the provider enforces expiry.
+- **Lookup** after a lost answer lists the grant's spend requests and
+  matches `metadata.vta_payment_reference`.
+
+Marked `UNVERIFIED` in the code: the `spt_` prefix on a Link-issued token,
+whether the list carries `metadata`, which statuses can still be charged,
+and brand and last four digits, which the payment-details list does not
+declare (none is shown). Still to build: the host side in `vta-service` (a
+`[payments.link]` configuration whose client secret is in the secret store,
+the grants keyspace, and the redirect callback, a declared REST exception
+for an OAuth ceremony).
 
 ## Sources
 
