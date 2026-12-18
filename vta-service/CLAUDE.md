@@ -1158,17 +1158,30 @@ When adding a flow, add it here and a line to the root index.
   `did_webvh::deactivation` checks who asks, so no other caller may reach it without
   deciding that itself. Order is the spec's: `noSigningKey`, `noAuthority`,
   `notDeactivatable` before anything is signed (a serverless log under pre-rotation is
-  `notDeactivatable`: its deactivation is two entries and `logEntry` carries one); the
+  `notDeactivatable`: its deactivation is two entries and `logEntry` carries one). The
+  named key must be the room's own (`room_retirement::key_belongs_to_room`: its public
+  key that of a method under the room's DID that the room's held document — the log this
+  VTA keeps, a `did:key` from the identifier — lists under `assertionMethod`, compared by
+  key material, never id or name), else `noSigningKey`, checked again in `begin` before
+  the first write — never mark, sign with or destroy a key on "the caller may name it"
+  alone. The
   room's keys marked **retiring** as the first write (`room_retirement::begin`: one
   `keys` batch of `room_retiring:{did,key,ns,scid}:` marks — the room DID, so every
   `<room DID>#…` record whatever its name, the signing record, the DID's owner
-  namespace, the log's SCID — never removed), then the retirement record
+  namespace, the log's SCID — never removed; a mark already held for another room refuses
+  the whole batch, nothing written, answered `noSigningKey`, never overwritten), then the
+  retirement record
   (`room_groups` ▸ `room-retired/<roomId>`, backed up, never removed), all **before**
   signing. A marked key is out of force at every door: `key_custody::key_out_of_force`
   (signing of every kind, export, key agreement, derivation; `sign_payload_bytes`
   reads it again after the signature is made and drops one a mark overtook) and
-  `did_webvh::update::keys::derive_secret_for_handle` for the log. Only a
-  `RetirementPass` — private field, made only by `room_retirement::{begin,resume}` —
+  `did_webvh::update::keys::derive_secret_for_handle` for the log (`key_refusal` reads
+  the owner namespace from the storage id and from the record's `owner_handle`). Right
+  after the marks, collection for the room DID stops (identifier lock, `stop`, `kick`),
+  before anything is signed; the collector's `may_open` and `candidates` skip a DID
+  marked retiring (`did_marked_retiring`, `keys` alone). Only a `RetirementPass` — private field, made only by the crate-private
+  `room_retirement::{begin,resume}` (`begin` refuses an existing record; `resume` reads
+  the kept record itself, never a caller-built one; the module is `pub(crate)`) —
   admits the room's keys, only for the future its `run` scopes (a task-local, never a
   spawned task): the final list and the deactivation. Never add a constructor, never
   run anything else under it, never clear the marks; then the final list signed under

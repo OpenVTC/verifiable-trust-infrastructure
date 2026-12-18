@@ -440,6 +440,13 @@ async fn may_open(state: &AppState, cand: &Candidate) -> Result<bool, vti_common
     {
         return Ok(false);
     }
+    // A room being retired: its keys are out of force from the retirement's first write and
+    // its retirement closes the session under this lock (`rooms/owner/retire/0.1`).
+    if crate::operations::room_retirement::did_marked_retiring(&state.keys_ks, &cand.log_did)
+        .await?
+    {
+        return Ok(false);
+    }
     let skew = std::time::Duration::from_secs(state.config.read().await.collection.clock_skew_secs);
     let now = crate::clock::now();
     if engine::get_claim(&state.collection_ks, &cand.context_id, &cand.log_did)

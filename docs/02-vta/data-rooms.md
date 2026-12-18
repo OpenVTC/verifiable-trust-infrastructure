@@ -2630,7 +2630,10 @@ pnm rooms retire <room-did> --signing-key <room's key> \
 It asks first; without a terminal it refuses unless `--yes` is given. In order:
 
 1. **Refusals before anything is signed**: `noSigningKey` (you may not name the
-   key), `noAuthority` (your VTA holds no `admin` grant of the room for a persona
+   key, or it is not one of the room's own signing keys — its public key must be
+   that of a method under the room's DID which the room's own document, as your VTA
+   holds it, lists under `assertionMethod`; a persona's key or another room's is
+   refused, whatever it is called), `noAuthority` (your VTA holds no `admin` grant of the room for a persona
    you act as), `notDeactivatable` (the room's identifier is not a single-key
    `did:webvh` your VTA holds the update key of — a `did:key` room, one it does not
    hold, one with key roles, or a serverless room whose log uses pre-rotation: its
@@ -2646,7 +2649,12 @@ It asks first; without a terminal it refuses unless `--yes` is given. In order:
    the retirement's own two signatures — the final list and the deactivating entry —
    are let through. Every other `rooms/owner/*` act for the room is refused, as if
    your VTA did not hold its key (each task's own `noSigningKey`, `permissionDenied`
-   where it declares none) — no credential can postdate the final list.
+   where it declares none) — no credential can postdate the final list. A mark is
+   never moved from one room to another: if any of them is already held for another
+   room's retirement, nothing is written and the answer is `noSigningKey`. Collection
+   for the room's identifier stops at once, before anything is signed, so a
+   retirement that fails part way leaves no session open for it, and the collector
+   opens none for a room being retired.
 3. **The final list**: everything live on the room's list plus one `room`
    withdrawal, stamped when it is signed, kept before it goes anywhere, and
    delivered to every host you name. A host that does not answer gets it again

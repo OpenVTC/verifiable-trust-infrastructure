@@ -141,7 +141,7 @@ pub mod room_oracle;
 /// A room's own profile (`rooms/keys/profile/{read,write}`): the statement a member holding
 /// `curate` or `admin` signs, and every check a reader applies before showing one.
 pub mod room_profile;
-pub mod room_retirement;
+pub(crate) mod room_retirement;
 pub mod room_revocation;
 pub mod seeds;
 /// Sending a document as one of the principal's identifiers (VTI-TRN-023, 024).

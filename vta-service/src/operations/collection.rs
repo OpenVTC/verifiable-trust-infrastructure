@@ -654,7 +654,12 @@ pub async fn candidates(
             else {
                 continue;
             };
-            if log_deactivated(&log) {
+            // A deactivated identifier, or a room being retired (its keys out of force from
+            // the retirement's first write, `rooms/owner/retire/0.1`).
+            if log_deactivated(&log)
+                || crate::operations::room_retirement::did_marked_retiring(&state.keys_ks, &rec.did)
+                    .await?
+            {
                 continue;
             }
             let Ok(document) =
