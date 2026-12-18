@@ -278,29 +278,20 @@ pub async fn set_posture(
     outcome
 }
 
-// Turning the switch on means replacing the refusal below with the proof check.
-const _: () = assert!(
-    !vti_common::config::PQ_POSTURE_AVAILABLE,
-    "PQ_POSTURE_AVAILABLE is on: replace refuse_unless_pq_protected (and create 1.5's \
-     pqRequired) with the verifying ML-DSA proof check"
-);
-
 /// `vta/dids:pqRequired` (CONVENTIONS §21.5): under `[crypto] posture =
-/// "pq"` a request must carry a verifying ML-DSA proof. Defence in depth only:
-/// such a config is refused at load while
-/// [`vti_common::config::PQ_POSTURE_AVAILABLE`] is off, and this build
-/// verifies no ML-DSA proof on a Trust Task, so a `pq` setting that reached
-/// here anyway refuses rather than serving on a classical proof alone.
-pub(crate) fn refuse_unless_pq_protected(
+/// "pq"` a request must carry a verifying ML-DSA proof — a proof set with an
+/// ML-DSA member, every member verified ([`crate::trust_tasks::received::pq_protected`]).
+pub(crate) async fn refuse_unless_pq_protected(
     config: &crate::config::AppConfig,
+    resolver: &vti_common::auth::TrustTaskVmResolver,
 ) -> Result<(), KeyRolePostureError> {
-    if config.crypto.posture == Some(vti_common::config::CryptoPostureSetting::Pq) {
+    if config.crypto.posture == Some(vti_common::config::CryptoPostureSetting::Pq)
+        && !crate::trust_tasks::received::pq_protected(resolver).await
+    {
         return Err(refused(
             vta_key_roles::posture::PQ_REQUIRED,
             "this VTA's own identity is `pq`, and the request carries no verifying ML-DSA proof: \
-             this build verifies none on a Trust Task yet, so it changes no identity's posture \
-             while [crypto] posture = \"pq\". Set [crypto] posture = \"hybrid\" to make the \
-             change",
+             sign it with a proof set that includes the signer's ML-DSA-65 key",
         ));
     }
     Ok(())
@@ -346,7 +337,11 @@ async fn set(
         )));
     }
     let request = read_request(raw, type_uri, did)?;
-    refuse_unless_pq_protected(deps.config)?;
+    refuse_unless_pq_protected(
+        deps.config,
+        &vti_common::auth::TrustTaskVmResolver::new(deps.did_resolver.clone()),
+    )
+    .await?;
     if summary.method == "webs" {
         return Err(refused(
             POSTURE_UNSUPPORTED,

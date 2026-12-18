@@ -598,6 +598,60 @@ async fn an_own_pq_posture_refuses_a_classical_request_pq_required() {
     assert_eq!(code(&b), "vta/dids:pqRequired", "{b}");
 }
 
+/// CONVENTIONS §21.5: a `pq` VTA accepts a request that carries a proof set
+/// with an ML-DSA member that verifies — here from a post-quantum did:peer
+/// operator (`pnm auth upgrade-pq`) — and still refuses that same operator's
+/// request signed with its Ed25519 key alone.
+#[tokio::test]
+async fn an_own_pq_posture_accepts_a_request_with_a_verifying_ml_dsa_proof_set() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    h.state.config.write().await.crypto.posture =
+        Some(vti_common::config::CryptoPostureSetting::Pq);
+    let peer = vta_sdk::did_peer::mint_pq_client_peer().unwrap();
+    let auth = auth_as(&peer.did, Role::Admin, &[]);
+    let payload = json!({ "did": did, "posture": "hybrid", "dryRun": true });
+
+    let send = |key: vta_sdk::trust_task_sign::HolderKey| {
+        let state = h.state.clone();
+        let auth = auth.clone();
+        let mut doc = doc_with(&peer.did, POSTURE, payload.clone());
+        async move {
+            vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, &key)
+                .await
+                .unwrap();
+            let received = std::sync::Arc::new(serde_json::to_value(&doc).unwrap());
+            body(
+                &crate::trust_tasks::received::scope(
+                    received,
+                    handle_posture_set(&state, &auth, doc),
+                )
+                .await,
+            )
+        }
+    };
+
+    let hybrid = send(vta_sdk::did_peer::pq_client_holder_key(&peer).unwrap()).await;
+    assert_ne!(code(&hybrid), "vta/dids:pqRequired", "{hybrid}");
+    assert!(
+        hybrid.pointer("/payload/preview").is_some()
+            || hybrid.pointer("/payload/expects/0/hint/preview").is_some(),
+        "a dry run answers its preview: {hybrid}"
+    );
+
+    let ed = peer
+        .trust_task_signing_key()
+        .expect("the peer's Ed25519 key");
+    let classical = vta_sdk::trust_task_sign::HolderKey::new(
+        ed.key_id.clone(),
+        ed.private_key_multibase.clone(),
+    )
+    .unwrap();
+    let refused = send(classical).await;
+    assert_eq!(code(&refused), "vta/dids:pqRequired", "{refused}");
+}
+
 /// Only a super-admin sets a posture.
 #[tokio::test]
 async fn a_context_admin_is_denied() {

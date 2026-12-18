@@ -982,20 +982,22 @@ When adding a flow, add it here and a line to the root index.
   `u`+base64url with `keyType: mlkem768x25519` (no private multicodec exists:
   never invent one), and leaves out a key-role identity's never-exportable
   `attestation`/`update` keys rather than failing the bundle; `pq` while the own identity does not reach the hybrid
-  envelope is `ownIdentityClassical`. `[crypto] posture = "pq"` is refused at
-  config load (and by `apply` at boot) while
-  `vti_common::config::PQ_POSTURE_AVAILABLE` is off — it needs Trust Task
-  proof sets (framework #57); the per-request `pqRequired` is defence in depth,
-  and a compile-time assertion makes turning the switch on replace it with the
-  ML-DSA proof check. Never let a config value boot a VTA that then refuses
-  its own operator. The
+  envelope is `ownIdentityClassical`. `[crypto] posture = "pq"` is available
+  (`vti_common::config::PQ_POSTURE_AVAILABLE`, on since Trust Task proof sets
+  landed): under it `posture/set` and `create/1.5` require the request to carry
+  a proof set with an ML-DSA member that verifies, all or nothing
+  (`trust_tasks::received::pq_protected`), else `pqRequired`. Every other task
+  is unchanged, so a classical operator is never locked out: `pnm auth
+  upgrade-pq` moves its session onto a post-quantum did:peer whose requests
+  carry that proof set. Never require the ML-DSA proof on a task that would
+  leave an operator no way back. The
   operational ML-DSA-65 key (`PLAN_OPERATIONAL_ML_DSA`, on) is minted under
   `authentication` for **TSP signing only** (VTI-KEY-223), so `hybrid`
-  publishes the whole suite and declares `cryptoPosture`. Trust Task requests
-  and replies stay single Ed25519: never require or emit an ML-DSA proof on a
-  Trust Task document, and never apply the published-algorithm rule
-  (VTI-KEY-222, attestation only) to authentication proofs, until proof sets
-  land in vta-sdk (`dids_posture_tests` holds this). Never change an existing attestation key's
+  publishes the whole suite and declares `cryptoPosture`. VTA replies stay a
+  single Ed25519 proof; a request's ML-DSA proof is required only as above
+  (`pq`), never elsewhere, and the published-algorithm rule (VTI-KEY-222,
+  attestation only) is never applied to authentication proofs
+  (`dids_posture_tests` holds this). Never change an existing attestation key's
   algorithm; a new one is mldsa44 unless `attestationKeyType` names a draft.
   `[crypto] posture` absent keeps today's behaviour (`pq_hybrid_didcomm`);
   `pq`, once available, derives `min_sealed_transfer_version = 3`, which an

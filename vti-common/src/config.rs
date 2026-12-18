@@ -644,12 +644,11 @@ impl Default for CryptoPolicyConfig {
 }
 
 /// Whether `[crypto] posture = "pq"` may be configured: the one switch that
-/// turns it on. A `pq` VTA accepts only requests carrying a verifying ML-DSA
-/// proof (CONVENTIONS §21.5), and nothing verifies one on a Trust Task until
-/// Trust Task proof sets land (trust-tasks framework #57, then the libraries
-/// and vta-sdk). Until then `pq` is refused at load, so a config value cannot
-/// lock an operator out of their own VTA.
-pub const PQ_POSTURE_AVAILABLE: bool = false;
+/// turns it on. A `pq` VTA accepts a posture or identity-creating request only
+/// when it carries a verifying ML-DSA proof (CONVENTIONS §21.5), which vta-sdk
+/// verifies now that Trust Task proof sets are supported (trust-tasks framework
+/// 0.7.0, SPEC §4.7.4). Off, `pq` is refused at load.
+pub const PQ_POSTURE_AVAILABLE: bool = true;
 
 /// Why `posture = "pq"` is refused while [`PQ_POSTURE_AVAILABLE`] is off.
 const PQ_POSTURE_UNAVAILABLE: &str = "[crypto] posture = \"pq\" is not available yet: a pq VTA \
