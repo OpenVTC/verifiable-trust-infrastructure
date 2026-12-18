@@ -244,6 +244,16 @@ the running count. Each kept slot costs one slot of capacity, so a count that
 keeps rising means the VTA link is failing: fix it. The occupancy warning
 (`status_list_occupancy_warning`) reports `members` and `kept_slots` apart.
 
+Each reservation is also written down (`status_list_pending:<purpose>:<slot>`
+in the status-list keyspace) until it is settled: released or kept as above,
+or confirmed once the member record or invitation naming the slot is stored.
+If the service stops in between, the next start settles what it left before
+serving anything. A slot a member or invitation records was issued and is
+left alone. Any other is kept exactly as an ambiguous failure is (bit set,
+counted, `status_list_slot_kept`), because whether the VTA signed a credential
+naming it cannot be known. A reservation from a list since replaced (a
+`public_url` change) is dropped and its slot left as it is.
+
 When signing fails — at level 2, the community's VTA unreachable or refusing
 — the last signed copy keeps being served, the failure is logged as a
 `security_alert` (a revocation since then is not yet published), the

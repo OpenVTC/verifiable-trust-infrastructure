@@ -43,11 +43,13 @@
 
 pub mod allocator;
 pub mod credential;
+pub mod pending;
 pub mod publish;
 pub mod storage;
 
 pub use allocator::{add_initial_decoys, allocate, flip, occupancy};
 pub use credential::{BITSTRING_STATUS_LIST_VC_TYPE, build_status_list_credential};
+pub use pending::confirm_issued;
 pub use storage::{
     STATUS_LIST_PREFIX, StatusListState, ensure_initial, get_state, list_states, lock, release,
     reserve, settle_unissued, store_state, with_locked,

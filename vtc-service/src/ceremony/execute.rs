@@ -361,22 +361,46 @@ async fn create_membership(
         new_row
     };
 
-    let (vmc, role_vac, status_list_index) =
+    let (vmc, role_vac, status_list_index, list_id) =
         issue_member_credentials(state, subject_did, role).await?;
-    // Keep the bodies, not just the ids: the member's acknowledgement carries a
-    // digest of the grant, and an id cannot be digested. See
-    // [`crate::members::Member::current_vmc`].
-    let vmc_value = serde_json::to_value(&vmc)
-        .map_err(|e| AppError::Internal(format!("serialise VMC: {e}")))?;
-    let role_vac_value = serde_json::to_value(&role_vac)
-        .map_err(|e| AppError::Internal(format!("serialise role VAC: {e}")))?;
-    crate::members::storage::edit_member(&state.members_ks, subject_did, |m| {
-        m.status_list_index = Some(status_list_index);
-        m.record_issued_credentials(vmc_value, role_vac_value);
-        true
-    })
-    .await?
-    .ok_or_else(|| AppError::Conflict("the member left while this was in progress".into()))?;
+    // The slot's owner is recorded before its reservation is settled, so the
+    // boot sweep never takes an issued slot for an abandoned one (L-B). The
+    // credentials are signed by now; if recording them fails they reach
+    // nobody, and the slot is kept (bit set), never reused.
+    let recorded = async {
+        // Keep the bodies, not just the ids: the member's acknowledgement
+        // carries a digest of the grant, and an id cannot be digested. See
+        // [`crate::members::Member::current_vmc`].
+        let vmc_value = serde_json::to_value(&vmc)
+            .map_err(|e| AppError::Internal(format!("serialise VMC: {e}")))?;
+        let role_vac_value = serde_json::to_value(&role_vac)
+            .map_err(|e| AppError::Internal(format!("serialise role VAC: {e}")))?;
+        crate::members::storage::edit_member(&state.members_ks, subject_did, |m| {
+            m.status_list_index = Some(status_list_index);
+            m.record_issued_credentials(vmc_value, role_vac_value);
+            true
+        })
+        .await?
+        .ok_or_else(|| AppError::Conflict("the member left while this was in progress".into()))
+    }
+    .await;
+    if let Err(e) = recorded {
+        status_list::settle_unissued(
+            &state.status_lists_ks,
+            StatusPurpose::Revocation,
+            status_list_index,
+            &list_id,
+            true,
+        )
+        .await;
+        return Err(e);
+    }
+    status_list::confirm_issued(
+        &state.status_lists_ks,
+        StatusPurpose::Revocation,
+        status_list_index,
+    )
+    .await;
 
     // A new member row exists; keep the cached count in step (still under
     // LAST_ADMIN_LOCK, so it's serialised with the duplicate-admit guard).
@@ -403,7 +427,7 @@ pub(crate) async fn issue_member_credentials(
     state: &AppState,
     subject_did: &str,
     role: VtcRole,
-) -> Result<(VerifiableCredential, VerifiableCredential, u32), AppError> {
+) -> Result<(VerifiableCredential, VerifiableCredential, u32, String), AppError> {
     state.credential_signer.as_ref().ok_or_else(|| {
         AppError::Internal(
             "credential signer not initialised — cannot mint VMC (run setup first)".into(),
@@ -416,8 +440,9 @@ pub(crate) async fn issue_member_credentials(
     // VTA round trip, and a revocation or suspension must never queue behind
     // them. The slot is persisted as assigned (which publishes nothing), so no
     // concurrent writer hands it out; a failure releases it unless the VTA may
-    // have signed a credential naming it (L-A). If the process dies between
-    // the two, the slot stays reserved and unused (R2.1): wasted, never shared.
+    // have signed a credential naming it (L-A). The caller settles a success
+    // with `confirm_issued` once the slot's owner is recorded; if the process
+    // dies first, the boot sweep keeps the slot (L-B).
     let signed_before = issuer.vta_signatures();
     let (slot, list_id) =
         status_list::reserve(&state.status_lists_ks, StatusPurpose::Revocation).await?;
@@ -456,7 +481,7 @@ pub(crate) async fn issue_member_credentials(
     }
     .await;
     match issued {
-        Ok((vmc, role_vac)) => Ok((vmc, role_vac, slot)),
+        Ok((vmc, role_vac)) => Ok((vmc, role_vac, slot, list_id)),
         Err(e) => {
             // Released only if the VTA cannot have signed anything naming the
             // slot (L-A); kept, never reused, otherwise.

@@ -206,6 +206,15 @@ pub(crate) async fn issue(
         },
     )
     .await?;
+    // The slot's owner is recorded: its reservation is settled (L-B). A
+    // failure above leaves the reservation to the boot sweep, which keeps the
+    // slot — the VIC was signed, though it reached nobody.
+    crate::status_list::confirm_issued(
+        &state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+        slot,
+    )
+    .await;
 
     if let Some(writer) = state.audit_writer.as_ref() {
         writer

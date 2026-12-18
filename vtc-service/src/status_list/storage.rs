@@ -267,10 +267,13 @@ where
 /// Returns the slot and the list's credential URL.
 ///
 /// The `assigned` mask is not published ([`super::publish::list_digest`]), so
-/// a reservation signs nothing. **Remote first (R2.1):** if the process dies
-/// after this and before the credential is signed or [`release`]d, the slot
-/// stays assigned with its bit clear and no credential naming it — one wasted
-/// slot, never handed out again, never a slot two holders share.
+/// a reservation signs nothing. **Remote first (R2.1):** the reservation is
+/// recorded ([`super::pending`]) and settled by the caller —
+/// [`super::confirm_issued`] once the credential's owner is recorded,
+/// [`settle_unissued`] on a failure. If the process dies in between, the boot
+/// sweep ([`super::pending::sweep`]) settles it: an issued slot is left, any
+/// other kept (bit set, never handed out again), never a slot two holders
+/// share and never one a lost credential reads valid on (L-B).
 pub async fn reserve(
     ks: &KeyspaceHandle,
     purpose: StatusPurpose,
@@ -287,6 +290,9 @@ pub async fn reserve(
             row.capacity
         ))
     })?;
+    // Written down before the slot is stored as assigned, so no slot is ever
+    // assigned by a reservation the boot sweep cannot see (L-B).
+    super::pending::record(ks, &purpose, slot, &row.list_credential_id).await?;
     store_state(ks, &row).await?;
     super::maybe_emit_occupancy_warning(&row);
     Ok((slot, row.list_credential_id))
@@ -301,6 +307,11 @@ pub async fn reserve(
 /// logged rather than returned: the caller is already returning the error that
 /// made it release.
 pub async fn release(ks: &KeyspaceHandle, purpose: StatusPurpose, slot: u32) {
+    try_release(ks, purpose, slot).await;
+}
+
+/// [`release`], answering whether the row write landed.
+async fn try_release(ks: &KeyspaceHandle, purpose: StatusPurpose, slot: u32) -> bool {
     let released = with_locked(ks, purpose.clone(), |row| {
         let i = slot as usize;
         if i < row.capacity && row.assigned[i] && !row.is_set(i) {
@@ -317,7 +328,9 @@ pub async fn release(ks: &KeyspaceHandle, purpose: StatusPurpose, slot: u32) {
             "a reserved status-list slot whose credential was never issued could not be \
              released; it stays reserved and unused"
         );
+        return false;
     }
+    true
 }
 
 /// What becomes of a slot [`reserve`] handed out once its credential's
@@ -356,6 +369,28 @@ pub async fn settle_unissued(
     list_credential_id: &str,
     may_have_been_signed: bool,
 ) {
+    // The reservation's record goes only once it is settled; a write that
+    // failed leaves it for the boot sweep, which keeps the slot (L-B).
+    if settle_inner(
+        ks,
+        purpose.clone(),
+        slot,
+        list_credential_id,
+        may_have_been_signed,
+    )
+    .await
+    {
+        super::pending::forget(ks, &purpose, slot).await;
+    }
+}
+
+async fn settle_inner(
+    ks: &KeyspaceHandle,
+    purpose: StatusPurpose,
+    slot: u32,
+    list_credential_id: &str,
+    may_have_been_signed: bool,
+) -> bool {
     match get_state(ks, purpose.clone()).await {
         Ok(Some(row)) if row.list_credential_id != list_credential_id => {
             tracing::warn!(
@@ -368,13 +403,12 @@ pub async fn settle_unissued(
                 "a status-list slot whose issuance failed was reserved from a list that is no \
                  longer the stored one; it is left as it is"
             );
-            return;
+            return true;
         }
         _ => {}
     }
     if !may_have_been_signed {
-        release(ks, purpose, slot).await;
-        return;
+        return try_release(ks, purpose, slot).await;
     }
     let kept = with_locked(ks, purpose.clone(), |row| {
         if row.list_credential_id != list_credential_id {
@@ -387,35 +421,44 @@ pub async fn settle_unissued(
     })
     .await;
     match kept {
-        Ok(None) => tracing::warn!(
-            security_alert = true,
-            event = "status_list_slot_list_changed",
-            purpose = %purpose,
-            slot,
-            reserved_from = list_credential_id,
-            "a status-list slot whose issuance failed was reserved from a list that is no \
-             longer the stored one; it is left as it is"
-        ),
-        Ok(Some(kept_slots)) => tracing::warn!(
-            security_alert = true,
-            event = "status_list_slot_kept",
-            purpose = %purpose,
-            slot,
-            kept_slots,
-            "issuance failed after the VTA may have signed a credential naming this \
-             status-list slot: its bit is set, so any such credential reads as revoked, \
-             and the slot is never handed out again"
-        ),
-        Err(e) => tracing::error!(
-            security_alert = true,
-            event = "status_list_slot_kept",
-            purpose = %purpose,
-            slot,
-            error = %e,
-            "issuance failed after the VTA may have signed a credential naming this \
-             status-list slot, and its bit could not be set: the slot stays reserved and \
-             unused, but a credential naming it would read as not revoked"
-        ),
+        Ok(None) => {
+            tracing::warn!(
+                security_alert = true,
+                event = "status_list_slot_list_changed",
+                purpose = %purpose,
+                slot,
+                reserved_from = list_credential_id,
+                "a status-list slot whose issuance failed was reserved from a list that is no \
+                 longer the stored one; it is left as it is"
+            );
+            true
+        }
+        Ok(Some(kept_slots)) => {
+            tracing::warn!(
+                security_alert = true,
+                event = "status_list_slot_kept",
+                purpose = %purpose,
+                slot,
+                kept_slots,
+                "issuance failed after the VTA may have signed a credential naming this \
+                 status-list slot: its bit is set, so any such credential reads as revoked, \
+                 and the slot is never handed out again"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::error!(
+                security_alert = true,
+                event = "status_list_slot_kept",
+                purpose = %purpose,
+                slot,
+                error = %e,
+                "issuance failed after the VTA may have signed a credential naming this \
+                 status-list slot, and its bit could not be set: the slot stays reserved and \
+                 unused, and the boot sweep keeps it"
+            );
+            false
+        }
     }
 }
 
