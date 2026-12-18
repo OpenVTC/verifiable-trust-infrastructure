@@ -412,8 +412,8 @@ dtg-credentials = "0.19"
 # `idna` is kept: it is the `hostname`/`idn-hostname` format check, pure
 # computation and no I/O. `tls-aws-lc-rs` goes with `resolve-http` — it exists
 # only to fetch over HTTPS.
-# 0.64: the version `trust-tasks-rs` 0.46 validates with, so the graph keeps one.
-jsonschema = { version = "0.64", default-features = false, features = ["idna"] }
+# 0.66: the version `trust-tasks-rs` 0.47 validates with, so the graph keeps one.
+jsonschema = { version = "0.66", default-features = false, features = ["idna"] }
 
 # Async runtime. 1.49 stabilised `runtime::Id`, which
 # `vta_sdk::resolver::shared_did_resolver` keys on.
@@ -1171,7 +1171,7 @@ affinidi-messaging-didcomm = "0.17.3"
 # metrics 0.25.
 # 0.66 is the first on didwebvh-rs 0.11, the workspace's own line, so the graph
 # holds one didwebvh-rs again.
-affinidi-messaging-test-mediator = { version = "0.66", features = ["tsp"] }
+affinidi-messaging-test-mediator = { version = "0.67", features = ["tsp"] }
 openmls_rust_crypto = "0.6"
 # Hidden vetting and community voting (`vti-vetting-pcs`, `vti-voting`, and
 # their hosts).
