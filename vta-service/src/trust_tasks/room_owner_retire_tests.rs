@@ -535,6 +535,36 @@ async fn rooms_owner_retire_0_1_vti_vta_021_the_final_list_names_the_rooms_own_m
     );
 }
 
+/// #3406 final review: `rooms/owner/revoke` names the method the room's held document lists
+/// the signing key under (`revocation::list_method`) — here not `#key-1` — so the list a host
+/// verifies against that document is accepted.
+#[tokio::test]
+async fn rooms_owner_revoke_0_2_names_the_rooms_own_method() {
+    let r = retiring(0, true).await;
+    let document = held_document(&r).await;
+    let method = assertion_method_of(&r, &document);
+    assert!(!method.ends_with("#key-1"), "{method}");
+    let out = body(
+        crate::trust_tasks::room_owner_revoke::handle_revoke(
+            &r.state,
+            &crate::test_support::super_admin_claims(),
+            request(
+                vta_sdk::trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2,
+                serde_json::json!({
+                    "roomId": r.room, "signingKeyId": r.room_key, "hosts": [r.host.did],
+                    "withdraw": [{ "kind": "subject",
+                        "subject": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK" }],
+                }),
+            ),
+        )
+        .await,
+    );
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    let list = &out["payload"]["list"];
+    assert_eq!(list["proof"]["verificationMethod"], method, "{list}");
+    assert_list_verifies(&r, &document, list).await;
+}
+
 /// Item 2, VTI-KEY-064: a room whose identifier this VTA cannot deactivate — here a `did:key`
 /// whose one key it holds, which has no log — is `notDeactivatable`, refused before anything
 /// is signed or recorded.

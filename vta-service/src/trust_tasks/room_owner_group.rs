@@ -1727,7 +1727,7 @@ pub(super) async fn handle_remove_v0_4(
                 return app_error_to_reject(&doc, e);
             }
         };
-        let signed = match revocation::sign_next(
+        let signed = match revocation::sign_next_as(
             signing_context(state, auth),
             &signing_key_id,
             &method,
@@ -5192,7 +5192,7 @@ mod tests {
     async fn retain_list_for(o: &Owner, persona: &str) {
         use crate::operations::room_revocation as revocation;
         let auth = crate::test_support::super_admin_claims();
-        let list = revocation::sign_next(
+        let list = revocation::sign_next_as(
             super::super::room_group::signing_context(&o.state, &auth),
             &o.room_key,
             &format!("{}#key-1", o.room.did),

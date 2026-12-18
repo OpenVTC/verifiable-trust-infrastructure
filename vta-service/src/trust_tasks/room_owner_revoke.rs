@@ -225,7 +225,7 @@ pub(super) async fn handle_revoke(
                 Ok(m) => m,
                 Err(e) => return app_error_to_reject(&doc, e),
             };
-            let signed = match revocation::sign_next(
+            let signed = match revocation::sign_next_as(
                 signing_context(state, auth),
                 &signing_key_id,
                 &method,

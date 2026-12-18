@@ -1166,7 +1166,7 @@ When adding a flow, add it here and a line to the root index.
   the first write — never mark, sign with or destroy a key on "the caller may name it"
   alone. `key_belongs_to_room` returns the matched method id; `begin` keeps it in the
   record (`verification_method`) and the final list's proof names exactly it
-  (`revocation::sign_next` takes the method; `RoomKeySigner::with_method`) — never the
+  (`revocation::sign_next_as` takes the method; `RoomKeySigner::with_method`; the released `sign_next` keeps its signature and names `#key-1`) — never the
   template's `#key-1` by assumption, or every host refuses the list while the room is
   deactivated and its keys destroyed. A record without it (kept before) is re-derived by
   `resume` while the key exists and kept; failing that the final list is refused, never

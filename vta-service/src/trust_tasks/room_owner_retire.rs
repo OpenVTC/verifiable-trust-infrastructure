@@ -457,7 +457,7 @@ async fn final_list(
         )));
     };
     let signed_at = crate::clock::now();
-    let list = revocation::sign_next(
+    let list = revocation::sign_next_as(
         signing_context(state, auth),
         &rec.signing_key_id,
         method,

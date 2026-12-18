@@ -351,9 +351,10 @@ fn signed_by_room(document: &Value, room_id: &str, public_key: &[u8]) -> bool {
 /// kept**. Called under [`signing_lock`].
 ///
 /// `verification_method` is the method the room's document lists the key under
-/// (`room_retirement::room_signing_method`): a host verifies the list against that document,
-/// so a proof naming any other method is a list every host refuses.
-pub async fn sign_next(
+/// ([`room_retirement::key_belongs_to_room`](crate::operations::room_retirement::key_belongs_to_room),
+/// [`list_method`]): a host verifies the list against that document, so a proof naming any
+/// other method is a list every host refuses.
+pub async fn sign_next_as(
     ctx: SigningContext<'_>,
     signing_key_id: &str,
     verification_method: &str,
@@ -390,6 +391,21 @@ pub async fn sign_next(
         .map_err(|e| AppError::Internal(format!("serialise the list's proof: {e}")))?;
     RevocationList::parse(&document, room_id)
         .map_err(|e| AppError::Internal(format!("this agent built a list it cannot read: {e}")))
+}
+
+/// [`sign_next_as`] naming the `room` template's `#key-1`, as every list was signed before the
+/// method was taken from the room's document. Kept for callers outside this crate; this crate
+/// signs through [`sign_next_as`] with [`list_method`].
+pub async fn sign_next(
+    ctx: SigningContext<'_>,
+    signing_key_id: &str,
+    room_id: &str,
+    held: Option<&RevocationList>,
+    added: &[Entry],
+    now: SystemTime,
+) -> Result<RevocationList, AppError> {
+    let method = format!("{room_id}#key-1");
+    sign_next_as(ctx, signing_key_id, &method, room_id, held, added, now).await
 }
 
 /// The verification method a list of `room_id` signed with `key` names
