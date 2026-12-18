@@ -179,36 +179,63 @@ pub(crate) async fn issue(
 
     // Record the issued VIC so it can be listed + revoked. The id + revocation
     // slot are read back from the freshly-signed credential.
-    let id = vic
-        .get("id")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| AppError::Internal("issued VIC has no `id`".into()))?
-        .to_string();
-    let slot = vic
-        .pointer("/credentialStatus/statusListIndex")
-        .and_then(JsonValue::as_str)
-        .and_then(|s| s.parse::<u32>().ok())
-        .ok_or_else(|| AppError::Internal("issued VIC has no usable statusListIndex".into()))?;
-    store_invitation(
-        &state.invitations_ks,
-        &InvitationRecord {
-            id: id.clone(),
-            subject_did: subject_did.clone(),
-            slot,
-            role: role.clone(),
-            issued_by: actor.to_string(),
-            issued_at: vti_rooms::clock::now(),
-            valid_until: valid_until.clone(),
-            revoked_at: None,
-            // Kept for `deliver`, which offers it to the invitee later.
-            credential: Some(vic.clone()),
-            offer_code: None,
-        },
-    )
-    .await?;
-    // The slot's owner is recorded: its reservation is settled (L-B). A
-    // failure above leaves the reservation to the boot sweep, which keeps the
-    // slot — the VIC was signed, though it reached nobody.
+    let slot_of = |vic: &JsonValue| {
+        vic.pointer("/credentialStatus/statusListIndex")
+            .and_then(JsonValue::as_str)
+            .and_then(|s| s.parse::<u32>().ok())
+    };
+    let recorded = async {
+        let id = vic
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| AppError::Internal("issued VIC has no `id`".into()))?
+            .to_string();
+        let slot = slot_of(&vic)
+            .ok_or_else(|| AppError::Internal("issued VIC has no usable statusListIndex".into()))?;
+        store_invitation(
+            &state.invitations_ks,
+            &InvitationRecord {
+                id: id.clone(),
+                subject_did: subject_did.clone(),
+                slot,
+                role: role.clone(),
+                issued_by: actor.to_string(),
+                issued_at: vti_rooms::clock::now(),
+                valid_until: valid_until.clone(),
+                revoked_at: None,
+                // Kept for `deliver`, which offers it to the invitee later.
+                credential: Some(vic.clone()),
+                offer_code: None,
+            },
+        )
+        .await?;
+        Ok::<_, AppError>((id, slot))
+    }
+    .await;
+    let (id, slot) = match recorded {
+        Ok(recorded) => recorded,
+        Err(e) => {
+            // The VIC was signed by this service's own key (VTI-KEY-081) and
+            // reached nobody, so the slot is released at once rather than left
+            // to the boot sweep. A VIC whose slot cannot be read leaves the
+            // reservation to the sweep, which keeps it.
+            let list_id = vic
+                .pointer("/credentialStatus/statusListCredential")
+                .and_then(JsonValue::as_str);
+            if let (Some(slot), Some(list_id)) = (slot_of(&vic), list_id) {
+                crate::status_list::settle_unissued(
+                    &state.status_lists_ks,
+                    affinidi_status_list::StatusPurpose::Revocation,
+                    slot,
+                    list_id,
+                    false,
+                )
+                .await;
+            }
+            return Err(e.into());
+        }
+    };
+    // The slot's owner is stored: its reservation is settled (L-B).
     crate::status_list::confirm_issued(
         &state.status_lists_ks,
         affinidi_status_list::StatusPurpose::Revocation,

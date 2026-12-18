@@ -57,6 +57,15 @@ pub struct StatusListState {
     /// apart. Only ever goes up. Absent (zero) in a row written before it.
     #[serde(default)]
     pub kept_slots: usize,
+    /// Slots [`reserve`] handed out whose issuance is not settled yet
+    /// (rev3397 L-B), in the same row as `assigned` so a reservation, its
+    /// release, its keep and its confirmation ([`super::confirm_issued`]) each
+    /// change both in one write: no record outlives its slot, and none is
+    /// missing for an assigned one. What a stopped process left here is settled
+    /// at boot by [`super::pending::sweep`]. Not published
+    /// ([`super::publish::list_digest`] reads only the bits).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pending: Vec<u32>,
 }
 
 impl StatusListState {
@@ -72,6 +81,7 @@ impl StatusListState {
             assigned: vec![false; capacity],
             list_credential_id,
             kept_slots: 0,
+            pending: Vec::new(),
         }
     }
 
@@ -268,12 +278,14 @@ where
 ///
 /// The `assigned` mask is not published ([`super::publish::list_digest`]), so
 /// a reservation signs nothing. **Remote first (R2.1):** the reservation is
-/// recorded ([`super::pending`]) and settled by the caller —
-/// [`super::confirm_issued`] once the credential's owner is recorded,
-/// [`settle_unissued`] on a failure. If the process dies in between, the boot
-/// sweep ([`super::pending::sweep`]) settles it: an issued slot is left, any
-/// other kept (bit set, never handed out again), never a slot two holders
-/// share and never one a lost credential reads valid on (L-B).
+/// recorded on the row ([`StatusListState::pending`]) and **the caller must
+/// settle it**: [`super::confirm_issued`] once the credential's owner is
+/// stored (a member's `status_list_index`, an invitation's `slot`), or
+/// [`settle_unissued`] on a failure. A reservation left unsettled — the process
+/// died, or a caller forgot — is kept by the boot sweep
+/// ([`super::pending::sweep`]) unless a member or invitation names the slot:
+/// bit set, never handed out again. Never a slot two holders share, and never
+/// one a lost credential reads valid on (L-B).
 pub async fn reserve(
     ks: &KeyspaceHandle,
     purpose: StatusPurpose,
@@ -290,9 +302,9 @@ pub async fn reserve(
             row.capacity
         ))
     })?;
-    // Written down before the slot is stored as assigned, so no slot is ever
-    // assigned by a reservation the boot sweep cannot see (L-B).
-    super::pending::record(ks, &purpose, slot, &row.list_credential_id).await?;
+    // Recorded in the same row write that stores the slot as assigned, so no
+    // slot is assigned by a reservation the boot sweep cannot see (L-B).
+    row.pending.push(slot);
     store_state(ks, &row).await?;
     super::maybe_emit_occupancy_warning(&row);
     Ok((slot, row.list_credential_id))
@@ -307,16 +319,12 @@ pub async fn reserve(
 /// logged rather than returned: the caller is already returning the error that
 /// made it release.
 pub async fn release(ks: &KeyspaceHandle, purpose: StatusPurpose, slot: u32) {
-    try_release(ks, purpose, slot).await;
-}
-
-/// [`release`], answering whether the row write landed.
-async fn try_release(ks: &KeyspaceHandle, purpose: StatusPurpose, slot: u32) -> bool {
     let released = with_locked(ks, purpose.clone(), |row| {
         let i = slot as usize;
         if i < row.capacity && row.assigned[i] && !row.is_set(i) {
             row.assigned[i] = false;
         }
+        row.pending.retain(|p| *p != slot);
         Ok(())
     })
     .await;
@@ -326,11 +334,9 @@ async fn try_release(ks: &KeyspaceHandle, purpose: StatusPurpose, slot: u32) -> 
             slot,
             error = %e,
             "a reserved status-list slot whose credential was never issued could not be \
-             released; it stays reserved and unused"
+             released; it stays reserved and unused, and the boot sweep keeps it"
         );
-        return false;
     }
-    true
 }
 
 /// What becomes of a slot [`reserve`] handed out once its credential's
@@ -369,28 +375,6 @@ pub async fn settle_unissued(
     list_credential_id: &str,
     may_have_been_signed: bool,
 ) {
-    // The reservation's record goes only once it is settled; a write that
-    // failed leaves it for the boot sweep, which keeps the slot (L-B).
-    if settle_inner(
-        ks,
-        purpose.clone(),
-        slot,
-        list_credential_id,
-        may_have_been_signed,
-    )
-    .await
-    {
-        super::pending::forget(ks, &purpose, slot).await;
-    }
-}
-
-async fn settle_inner(
-    ks: &KeyspaceHandle,
-    purpose: StatusPurpose,
-    slot: u32,
-    list_credential_id: &str,
-    may_have_been_signed: bool,
-) -> bool {
     match get_state(ks, purpose.clone()).await {
         Ok(Some(row)) if row.list_credential_id != list_credential_id => {
             tracing::warn!(
@@ -403,12 +387,13 @@ async fn settle_inner(
                 "a status-list slot whose issuance failed was reserved from a list that is no \
                  longer the stored one; it is left as it is"
             );
-            return true;
+            return;
         }
         _ => {}
     }
     if !may_have_been_signed {
-        return try_release(ks, purpose, slot).await;
+        release(ks, purpose, slot).await;
+        return;
     }
     let kept = with_locked(ks, purpose.clone(), |row| {
         if row.list_credential_id != list_credential_id {
@@ -417,6 +402,7 @@ async fn settle_inner(
         super::flip(row, slot, true).map_err(|e| AppError::Internal(e.into()))?;
         row.assigned[slot as usize] = true;
         row.kept_slots += 1;
+        row.pending.retain(|p| *p != slot);
         Ok(Some(row.kept_slots))
     })
     .await;
@@ -431,7 +417,6 @@ async fn settle_inner(
                 "a status-list slot whose issuance failed was reserved from a list that is no \
                  longer the stored one; it is left as it is"
             );
-            true
         }
         Ok(Some(kept_slots)) => {
             tracing::warn!(
@@ -444,7 +429,6 @@ async fn settle_inner(
                  status-list slot: its bit is set, so any such credential reads as revoked, \
                  and the slot is never handed out again"
             );
-            true
         }
         Err(e) => {
             tracing::error!(
@@ -457,7 +441,6 @@ async fn settle_inner(
                  status-list slot, and its bit could not be set: the slot stays reserved and \
                  unused, and the boot sweep keeps it"
             );
-            false
         }
     }
 }
