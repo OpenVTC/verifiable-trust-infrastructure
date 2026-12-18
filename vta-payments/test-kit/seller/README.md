@@ -50,7 +50,13 @@ never a second charge.
 - `paid` always carries a `receipt`. Without one the VTA does not count it as
   paid.
 - A refusal of `status` with anything but `payments:sellerSurfaceNotFound`
-  tells the VTA you cannot say, and it then relies on its provider alone.
+  or `unavailable` tells the VTA you cannot say, and it then relies on its
+  provider alone.
+- Refuse with `unavailable` (with `retryAfter` if you like) when you are
+  rate limiting or cannot record the request. Before `pay` the VTA asks
+  again later; after `pay` it treats the outcome as unknown and asks
+  `status`. Any other refusal of `describe` or `quote` ends the payment: the
+  VTA does not ask again.
 - Your answers must be signed by the DID the target names. An answer the VTA
   cannot attribute to that DID is no answer.
 

@@ -146,6 +146,21 @@ impl<M: SellerMessenger> TrustTaskCheckout<M> {
     }
 }
 
+/// A refusal before anything could charge: the seller's `unavailable` (its
+/// rate limit, or a request it could not record) is "try later"; any other
+/// refusal ends the payment with the seller's code, since asking again gets
+/// the same answer (`sellerSurfaceNotFound` also says this VTA's DID is not
+/// admitted to the surface, which only the seller's operator can change).
+fn before_paying(what: &str) -> impl Fn(SellerMessageError) -> CheckoutError + '_ {
+    move |error| match error {
+        SellerMessageError::Refused { code } if code == "unavailable" => CheckoutError::Unavailable,
+        SellerMessageError::Refused { code } => {
+            CheckoutError::Unsupported(format!("the seller refused to {what}: {code}"))
+        }
+        _ => CheckoutError::Unavailable,
+    }
+}
+
 fn reason(text: &str) -> String {
     guard::check_text(text).map_or_else(|_| "withheld".to_owned(), |()| text.to_owned())
 }
@@ -188,14 +203,13 @@ impl<M: SellerMessenger> CheckoutProtocol for TrustTaskCheckout<M> {
         reference: &PaymentReference,
     ) -> Result<Quote, CheckoutError> {
         let target = Target::parse(target)?;
-        let unavailable = |_| CheckoutError::Unavailable;
         let described: Value = self
             .ask::<wire::describe::v0_1::Payload, wire::describe::v0_1::Response>(
                 &target.seller,
                 json!({"surfaceId": target.surface}),
             )
             .await
-            .map_err(unavailable)
+            .map_err(before_paying("describe the surface"))
             .and_then(|r| serde_json::to_value(r).map_err(|_| CheckoutError::Unavailable))?;
         let point = described["paymentPoints"]
             .as_array()
@@ -222,12 +236,7 @@ impl<M: SellerMessenger> CheckoutProtocol for TrustTaskCheckout<M> {
         let quoted: Value = self
             .ask::<wire::quote::v0_1::Payload, wire::quote::v0_1::Response>(&target.seller, ask)
             .await
-            .map_err(|error| match error {
-                SellerMessageError::Refused { code } => {
-                    CheckoutError::Unsupported(format!("the seller refused to quote: {code}"))
-                }
-                _ => CheckoutError::Unavailable,
-            })
+            .map_err(before_paying("quote"))
             .and_then(|r| serde_json::to_value(r).map_err(|_| CheckoutError::Unavailable))?;
         let expires_at: DateTime<Utc> =
             quoted["expiresAt"]
@@ -323,6 +332,10 @@ impl<M: SellerMessenger> CheckoutProtocol for TrustTaskCheckout<M> {
                 if code == "payments:sellerSurfaceNotFound" =>
             {
                 return Ok(SellerStatus::NotSeen);
+            }
+            // Rate limited: ask again later, never "cannot say".
+            Err(SellerMessageError::Refused { code }) if code == "unavailable" => {
+                return Err(CheckoutError::Unavailable);
             }
             // Any other refusal is an answer that the seller cannot say (a
             // seller without the lookup yet): the rail decides. Only a seller

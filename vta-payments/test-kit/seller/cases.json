@@ -117,8 +117,24 @@
           }
         }
       ],
+      "expect": "unsupported",
+      "wallet": "Sends no quote. Nothing is held; the payment ends refused with the seller's code. The same code says this VTA's DID is not admitted to the surface: asking again gets the same answer."
+    },
+    {
+      "id": "describe-rate-limited",
+      "operation": "quote",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "describe",
+          "request": "describe.json",
+          "answer": {
+            "error": "unavailable"
+          }
+        }
+      ],
       "expect": "unavailable",
-      "wallet": "Sends no quote. Nothing is held; the payment does not go ahead."
+      "wallet": "Sends no quote and holds nothing; asks again later, after any retryAfter."
     },
     {
       "id": "describe-no-such-point",
@@ -271,6 +287,48 @@
       ],
       "expect": "unsupported",
       "wallet": "The payment ends refused; nothing is held."
+    },
+    {
+      "id": "quote-rate-limited",
+      "operation": "quote",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "describe",
+          "request": "describe.json",
+          "answer": {
+            "response": {
+              "surfaceId": "shop",
+              "name": "Weather reports",
+              "price": {
+                "kind": "fixed",
+                "amount": {
+                  "amount": 1250,
+                  "currency": "USD"
+                }
+              },
+              "paymentPoints": [
+                {
+                  "pointId": "card",
+                  "label": "Card",
+                  "credentialKinds": [
+                    "sharedPaymentToken"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        {
+          "task": "quote",
+          "request": "quote.json",
+          "answer": {
+            "error": "unavailable"
+          }
+        }
+      ],
+      "expect": "unavailable",
+      "wallet": "Holds nothing; asks again later, after any retryAfter."
     },
     {
       "id": "quote-outside-the-schema",
@@ -598,6 +656,22 @@
       ],
       "expect": "notSeen",
       "wallet": "Read as: this seller never took a token under this reference."
+    },
+    {
+      "id": "status-rate-limited",
+      "operation": "status",
+      "target": "did:example:agent-pay-gateway?surface=shop&point=card",
+      "exchanges": [
+        {
+          "task": "status",
+          "request": "status.json",
+          "answer": {
+            "error": "unavailable"
+          }
+        }
+      ],
+      "expect": "unavailable",
+      "wallet": "Keeps the budget held and asks status again later; never reads it as the seller having no lookup."
     },
     {
       "id": "status-not-served",
