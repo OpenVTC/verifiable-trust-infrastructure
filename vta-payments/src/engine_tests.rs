@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Duration, Utc};
+use std::time::{Duration, SystemTime};
 
 use crate::checkout_conformance::CheckoutFaults;
 use crate::conformance::FaultInjection;
@@ -30,9 +30,9 @@ fn usd(amount: u64) -> Money {
     Money::new(amount, Currency::new("USD").unwrap())
 }
 
-fn start() -> DateTime<Utc> {
+fn start() -> SystemTime {
     // A Wednesday.
-    "2026-12-16T12:00:00Z".parse().unwrap()
+    crate::time::parse("2026-12-16T12:00:00Z").unwrap()
 }
 
 fn policy(per_payment: u64, day: u64) -> Policy {
@@ -57,7 +57,7 @@ struct World {
     policy: Policy,
     mandates: Vec<Mandate>,
     ledger: Ledger,
-    now: DateTime<Utc>,
+    now: SystemTime,
     config: EngineConfig,
 }
 
@@ -104,7 +104,7 @@ impl World {
             terms: MandateTerms::Open {
                 policy: policy(2_000, 3_000),
                 sellers: SellerRule::AnyVerified,
-                not_after: start() + Duration::days(30),
+                not_after: start() + crate::time::days(30),
             },
         });
         self
@@ -123,7 +123,7 @@ impl World {
                 reference: record.reference.clone(),
                 seller: quote.seller.id.clone(),
                 amount: quote.amount.clone(),
-                not_after: self.now + Duration::minutes(15),
+                not_after: self.now + crate::time::minutes(15),
             },
         });
     }
@@ -465,7 +465,7 @@ async fn a_slow_approval_is_paid_on_a_fresh_quote_with_the_same_terms() {
     let first = record.quote.clone().unwrap();
 
     // The owner takes eight minutes; the quote lived five.
-    world.pass(Duration::minutes(8));
+    world.pass(crate::time::minutes(8));
     world.approve(&record);
     assert_eq!(world.drive(&mut record).await, Step::Paid);
     let paid_on = record.quote.clone().unwrap();
@@ -480,7 +480,7 @@ async fn a_price_that_changed_during_approval_goes_back_to_the_owner() {
     assert_eq!(world.drive(&mut record).await, Step::NeedsApproval);
     world.approve(&record);
 
-    world.pass(Duration::minutes(8));
+    world.pass(crate::time::minutes(8));
     world
         .seller
         .set_price(TARGET, usd(1_300), "one forecast, dearer");
@@ -498,7 +498,7 @@ async fn a_price_that_changed_after_the_hold_lets_the_hold_go() {
     while record.state != PaymentState::Held {
         world.step(&mut record).await;
     }
-    world.pass(Duration::minutes(6));
+    world.pass(crate::time::minutes(6));
     world.seller.set_price(TARGET, usd(1_300), "dearer");
     assert_eq!(world.drive(&mut record).await, Step::Ended);
     assert_eq!(record.state, PaymentState::Released);
@@ -513,7 +513,7 @@ async fn a_credential_that_lapsed_unsent_ends_the_payment_unpaid() {
     while record.state != PaymentState::Submitted {
         world.step(&mut record).await;
     }
-    world.pass(Duration::minutes(11));
+    world.pass(crate::time::minutes(11));
     assert_eq!(world.drive(&mut record).await, Step::Ended);
     assert_eq!(record.state, PaymentState::Failed);
     assert_eq!(record.denial, Some(Denial::NeverCharged));

@@ -4,9 +4,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use crate::engine::EngineConfig;
 use crate::model::DeploymentMode;
@@ -24,8 +24,8 @@ const AGENT: &str = "did:example:agent";
 const OTHER_AGENT: &str = "did:example:other-agent";
 const TARGET: &str = "https://seller.example/forecast";
 
-fn now() -> DateTime<Utc> {
-    "2026-12-16T12:00:00Z".parse().unwrap()
+fn now() -> SystemTime {
+    crate::time::parse("2026-12-16T12:00:00Z").unwrap()
 }
 
 fn everywhere(_: &str) -> bool {
@@ -95,30 +95,27 @@ fn limits(per_payment: u64, day: u64) -> Value {
 #[derive(Default)]
 struct TestDirectory {
     /// When `home` was created; `None` once it is deleted.
-    home: std::sync::Mutex<Option<DateTime<Utc>>>,
+    home: std::sync::Mutex<Option<SystemTime>>,
     gone: std::sync::Mutex<Vec<String>>,
     /// Entries made again, and when.
-    remade: std::sync::Mutex<Vec<(String, DateTime<Utc>)>>,
+    remade: std::sync::Mutex<Vec<(String, SystemTime)>>,
     /// The administrators of every context.
     admins: std::sync::Mutex<Vec<String>>,
 }
 
 #[async_trait::async_trait]
 impl Directory for TestDirectory {
-    async fn context_created_at(
-        &self,
-        path: &str,
-    ) -> Result<Option<DateTime<Utc>>, DirectoryError> {
+    async fn context_created_at(&self, path: &str) -> Result<Option<SystemTime>, DirectoryError> {
         Ok(in_home(path).then(|| *self.home.lock().unwrap()).flatten())
     }
-    async fn entry_made_at(&self, did: &str) -> Result<Option<DateTime<Utc>>, DirectoryError> {
+    async fn entry_made_at(&self, did: &str) -> Result<Option<SystemTime>, DirectoryError> {
         if self.gone.lock().unwrap().iter().any(|gone| gone == did) {
             return Ok(None);
         }
         let remade = self.remade.lock().unwrap();
         let made = remade.iter().rev().find(|(remade, _)| remade == did);
         // Otherwise an entry as old as the test's world.
-        Ok(Some(made.map_or(DateTime::<Utc>::MIN_UTC, |(_, at)| *at)))
+        Ok(Some(made.map_or(std::time::UNIX_EPOCH, |(_, at)| *at)))
     }
     async fn administrators_of(&self, _: Option<&str>) -> Result<Vec<String>, DirectoryError> {
         Ok(self.admins.lock().unwrap().clone())
@@ -185,7 +182,7 @@ impl World {
         );
         let serial = AtomicU64::new(0);
         let directory = Arc::new(TestDirectory::default());
-        *directory.home.lock().unwrap() = Some(now() - chrono::Duration::days(1));
+        *directory.home.lock().unwrap() = Some(now() - crate::time::days(1));
         let payments = Payments::new(
             PaymentStores::open(&store).unwrap(),
             vec![rail.clone() as Arc<dyn Rail>],
@@ -976,7 +973,7 @@ async fn a_deleted_context_takes_its_instrument_out_of_use_and_a_new_one_at_its_
         codes::INSTRUMENT_NOT_FOUND
     );
     // A context made again at the same path is another context.
-    *world.directory.home.lock().unwrap() = Some(now() + chrono::Duration::seconds(1));
+    *world.directory.home.lock().unwrap() = Some(now() + std::time::Duration::from_secs(1));
     assert_eq!(
         declared(
             world
@@ -1076,7 +1073,7 @@ async fn a_mandate_does_not_pass_to_an_agent_entry_made_after_it() {
 
     // The agent's entry is deleted and granted again: the same identifier,
     // and not the entry the owner gave the mandate to.
-    let later = now() + chrono::Duration::hours(1);
+    let later = now() + crate::time::hours(1);
     let remade = (AGENT.to_owned(), later);
     world.directory.remade.lock().unwrap().push(remade);
     let asked = world.pay(&agent(AGENT), &id, "order-2").await;
@@ -1106,7 +1103,7 @@ async fn a_key_rotation_carries_an_owners_instruments_and_an_agents_mandates() {
     let world = World::new();
     let id = world.enrolled().await;
     world.open_mandate(&id, AGENT).await;
-    let later = now() + chrono::Duration::hours(1);
+    let later = now() + crate::time::hours(1);
 
     // The agent rotates: its successor's entry is new, and the mandate is
     // carried to it. The old identifier pays nothing more.
@@ -2001,7 +1998,7 @@ async fn an_account_link_is_handed_back_by_its_owner_and_activates_the_instrumen
     let rail = Arc::new(LinkingRail::default());
     let seller = Arc::new(SimulatedSeller::new(Arc::new(SimulatedRail::new()), now()));
     let directory = Arc::new(TestDirectory::default());
-    *directory.home.lock().unwrap() = Some(now() - chrono::Duration::days(1));
+    *directory.home.lock().unwrap() = Some(now() - crate::time::days(1));
     let payments = Payments::new(
         PaymentStores::open(&store).unwrap(),
         vec![rail.clone() as Arc<dyn Rail>],

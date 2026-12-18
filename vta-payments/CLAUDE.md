@@ -15,7 +15,7 @@ Rules to keep:
   `Display`, `Clone` or a plain `Serialize`.
 - **The core names no provider.** A provider's name belongs in an adapter's
   `RailDescriptor::id` and nowhere else. No `if stripe`.
-- **The core reads no clock.** Every time is a `DateTime<Utc>` argument, so
+- **The core reads no clock.** Every time is a `SystemTime` argument (`crate::time`; a stored or wire instant is RFC 3339 through `affinidi_time::serde_rfc3339`, never a bare `SystemTime`), so
   the ledger's windows are testable and one request sees one "now".
 - **The ledger is exclusive.** `Ledger` takes `&mut self`; whoever stores it
   serialises access per instrument, so check-and-hold is one step. Never check

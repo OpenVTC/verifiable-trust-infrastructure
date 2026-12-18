@@ -25,17 +25,19 @@ vti-specs-payments = { path = "../vti-specs-payments", version = "0.1" }
 # `trust_task_checkout`: a generated payload's Type URI (`Payload::TYPE_URI`).
 trust-tasks-rs = { workspace = true }
 # `service`: the chained audit sink every change is recorded in first.
-vta-audit = { path = "../vta-audit", version = "0.60" }
+vta-audit = { path = "../vta-audit", version = "0.63" }
 tracing = { workspace = true }
 # `store`: `KeyspaceHandle`, `Store`, `Batch` and `AppError`.
-vti-common = { path = "../vti-common", version = "0.88" }
+vti-common = { path = "../vti-common", version = "0.91" }
 # `store`: the keyspace names (`PAYMENTS_*`), so none is named by a literal.
-vta-keyspaces = { path = "../vta-keyspaces", version = "0.62" }
+vta-keyspaces = { path = "../vta-keyspaces", version = "0.65" }
 # `mpp`: a challenge's request and a credential are base64url JSON.
 base64 = { workspace = true }
-# Every time the core reads is handed in as a `DateTime<Utc>`; it reads no
-# clock of its own.
-chrono = { workspace = true }
+# Every time the core reads is handed in as a `SystemTime`; it reads no clock
+# of its own. Stored and wire instants are RFC 3339 through `affinidi-time`'s
+# serde helpers; the calendar windows (day, week, month) use `jiff`.
+affinidi-time = { workspace = true }
+jiff = { workspace = true, features = ["std"] }
 serde = { workspace = true }
 # `guard::check_json`, which reads an adapter's result as JSON.
 serde_json = { workspace = true }
@@ -50,10 +52,10 @@ tokio = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
 # `store::test_fixture`, which opens a test store from a template.
-vti-common = { path = "../vti-common", version = "0.88", features = ["test-support"] }
+vti-common = { path = "../vti-common", version = "0.91", features = ["test-support"] }
 # The audit entry type, to stand in an audit sink a test can take down; and (`client`) the
 # Trust Task signer and verifier the seller test kit is signed and checked with.
-vta-sdk = { path = "../vta-sdk", version = "0.112", features = ["client"] }
+vta-sdk = { path = "../vta-sdk", version = "0.115", features = ["client"] }
 tempfile = { workspace = true }
 # The seller test kit (`test-kit/seller/`): its wallet's test key.
 ed25519-dalek = { workspace = true }

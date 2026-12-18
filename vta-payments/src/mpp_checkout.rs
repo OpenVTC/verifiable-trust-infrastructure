@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 
 use crate::checkout::{
     CheckoutDescriptor, CheckoutError, CheckoutOutcome, CheckoutProtocol, Delivery, Quote, Receipt,
@@ -51,7 +51,7 @@ pub struct MppCheckout<H, C> {
 impl<H, C> MppCheckout<H, C>
 where
     H: HttpFetch,
-    C: Fn() -> DateTime<Utc> + Send + Sync,
+    C: Fn() -> SystemTime + Send + Sync,
 {
     /// An adapter over `http`. `clock` dates a challenge that names no
     /// expiry; `livemode` is the mode the card rail runs in, and a challenge
@@ -137,7 +137,7 @@ fn problem_of(response: &HttpResponse) -> (Problem, String) {
 impl<H, C> CheckoutProtocol for MppCheckout<H, C>
 where
     H: HttpFetch,
-    C: Fn() -> DateTime<Utc> + Send + Sync,
+    C: Fn() -> SystemTime + Send + Sync,
 {
     fn describe(&self) -> CheckoutDescriptor {
         CheckoutDescriptor {
@@ -246,7 +246,7 @@ where
                         document: serde_json::json!({
                             "method": "stripe",
                             "reference": receipt.reference,
-                            "timestamp": receipt.timestamp.to_rfc3339(),
+                            "timestamp": crate::time::rfc3339(receipt.timestamp),
                         })
                         .to_string(),
                         // An MPP receipt is not signed.
@@ -346,11 +346,11 @@ mod tests {
         }
     }
 
-    fn now() -> DateTime<Utc> {
-        "2026-12-16T12:00:00Z".parse().unwrap()
+    fn now() -> SystemTime {
+        crate::time::parse("2026-12-16T12:00:00Z").unwrap()
     }
 
-    fn checkout(script: &Script) -> MppCheckout<&Script, fn() -> DateTime<Utc>> {
+    fn checkout(script: &Script) -> MppCheckout<&Script, fn() -> SystemTime> {
         MppCheckout::new(script, now, true)
     }
 
@@ -378,7 +378,7 @@ mod tests {
             reference: CredentialRef("spt_ref_1".to_owned()),
             kind: CredentialKind::SharedPaymentToken,
             secret: CredentialSecret::new("spt_secret_1".to_owned()),
-            expires_at: "2026-12-16T12:10:00Z".parse().unwrap(),
+            expires_at: crate::time::parse("2026-12-16T12:10:00Z").unwrap(),
         }
     }
 
@@ -406,7 +406,7 @@ mod tests {
         assert_eq!(quote.seller.identity, SellerIdentity::Unverified);
         assert_eq!(
             quote.expires_at,
-            "2026-12-16T12:05:00Z".parse::<DateTime<Utc>>().unwrap()
+            crate::time::parse("2026-12-16T12:05:00Z").unwrap()
         );
         // The first request carried no credential.
         assert!(script.sent.lock().unwrap()[0].headers.is_empty());

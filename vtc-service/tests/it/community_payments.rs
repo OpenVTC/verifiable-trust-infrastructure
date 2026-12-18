@@ -19,7 +19,6 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
-use chrono::Utc;
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 use vti_rooms_dtg::test_support::Party;
@@ -105,7 +104,7 @@ fn reply(type_uri: &str, payload: Value) -> TrustTask<Value> {
         "threadId": "urn:uuid:00000000-0000-4000-8000-000000000001",
         "issuer": "did:example:community-vta",
         "recipient": TEST_VTC_DID,
-        "issuedAt": Utc::now().to_rfc3339(),
+        "issuedAt": affinidi_time::format_rfc3339(std::time::SystemTime::now()).unwrap(),
         "payload": payload,
     }))
     .unwrap()
@@ -344,7 +343,7 @@ impl Fixture {
     /// A group with the member in it, seeded as the groups tasks would leave it.
     async fn group_with_member(&self) {
         let ks = self.vtc.state.directory.ks();
-        let now = Utc::now();
+        let now = affinidi_time::format_rfc3339(std::time::SystemTime::now()).unwrap();
         let group = serde_json::from_value(json!({
             "groupId": GROUP,
             "groupDid": "did:key:z6MkGroup",
@@ -975,6 +974,7 @@ mod end_to_end {
                 ),
                 vta_did: vta.vta_did().to_string(),
                 verification_method: Some(vm),
+                ml_dsa_65: None,
             },
         );
         client.set_token_async(token).await;

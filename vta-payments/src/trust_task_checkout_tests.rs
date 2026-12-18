@@ -10,8 +10,8 @@ use crate::simulated_seller::SimulatedSeller;
 const SELLER: &str = "did:example:agent-pay-gateway";
 const TARGET: &str = "did:example:agent-pay-gateway?surface=shop&point=mpp:stripe:stripe";
 
-fn now() -> DateTime<Utc> {
-    "2026-12-16T12:00:00Z".parse().unwrap()
+fn now() -> SystemTime {
+    crate::time::parse("2026-12-16T12:00:00Z").unwrap()
 }
 
 /// A seller serving the `payments/seller/*` tasks, in front of the
@@ -96,7 +96,7 @@ impl SellerMessenger for &TaskSeller {
                     "amount": {"amount": quote.amount.amount, "currency": quote.amount.currency.as_str()},
                     "payee": quote.seller.provider_account,
                     "description": quote.description,
-                    "expiresAt": quote.expires_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    "expiresAt": crate::time::rfc3339_secs(quote.expires_at),
                 }))
             }
             "pay" => {
@@ -172,7 +172,7 @@ async fn a_trust_task_seller_passes_the_checkout_checks() {
     let fixture = CheckoutFixture {
         target: TARGET.to_owned(),
         provider_reference: "pm_simulated".to_owned(),
-        credential_expires_at: "2026-12-16T12:10:00Z".parse().unwrap(),
+        credential_expires_at: crate::time::parse("2026-12-16T12:10:00Z").unwrap(),
         reference_prefix: "tt".to_owned(),
     };
     assert_eq!(

@@ -151,7 +151,7 @@ fn kit_quote() -> Quote {
         amount: Money::new(1_250, Currency::new("USD").unwrap()),
         description: "one forecast".to_owned(),
         accepted: vec![CredentialKind::SharedPaymentToken],
-        expires_at: "2026-12-17T12:05:00Z".parse().unwrap(),
+        expires_at: crate::time::parse("2026-12-17T12:05:00Z").unwrap(),
         state: "q_kit_1".to_owned(),
     }
 }

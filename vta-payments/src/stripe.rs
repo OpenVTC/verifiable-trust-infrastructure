@@ -272,7 +272,7 @@ impl<H: HttpFetch> StripeRail<H> {
             ),
             (
                 "usage_limits[expires_at]",
-                request.expires_at.timestamp().to_string(),
+                crate::time::unix_secs(request.expires_at).to_string(),
             ),
         ]
     }
@@ -531,7 +531,7 @@ mod tests {
             provider_reference: "pm_1".to_owned(),
             amount: Money::new(1_250, Currency::new("USD").unwrap()),
             seller: "profile_61".to_owned(),
-            expires_at: "2026-12-16T12:10:00Z".parse().unwrap(),
+            expires_at: crate::time::parse("2026-12-16T12:10:00Z").unwrap(),
         }
     }
 

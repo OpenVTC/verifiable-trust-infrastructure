@@ -8,8 +8,8 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 use crate::limits::{Policy, Window};
 use crate::model::PaymentReference;
@@ -75,7 +75,7 @@ pub struct HoldRequest {
     /// The seller, as the VTA verified it.
     pub seller: String,
     /// When the hold lapses if nothing has been sent by then.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
     /// The open mandate it is held under, if any: its limits count only the
     /// entries held under it.
     pub mandate: Option<String>,
@@ -106,9 +106,11 @@ pub struct Entry {
     /// The seller.
     pub seller: String,
     /// When it was authorised. This fixes the windows it counts in.
-    pub placed_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub placed_at: SystemTime,
     /// When an unsent hold lapses.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
     /// Where it stands.
     pub state: EntryState,
     /// How much of a captured payment has been refunded, in minor units.
@@ -201,7 +203,7 @@ impl Ledger {
         &mut self,
         policy: &Policy,
         request: &HoldRequest,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Authorized, LedgerError> {
         self.authorize_within(policy, None, request, now)
     }
@@ -214,7 +216,7 @@ impl Ledger {
         policy: &Policy,
         mandate: Option<&Policy>,
         request: &HoldRequest,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<Authorized, LedgerError> {
         if let Some(existing) = self.entries.get(&request.reference) {
             return if existing.amount == request.amount && existing.seller == request.seller {
@@ -332,7 +334,7 @@ impl Ledger {
 
     /// Releases every unsent hold that has lapsed by `now`, and says how
     /// many.
-    pub fn release_lapsed(&mut self, now: DateTime<Utc>) -> usize {
+    pub fn release_lapsed(&mut self, now: SystemTime) -> usize {
         let mut released = 0;
         for entry in self.entries.values_mut() {
             if entry.state == EntryState::Held && entry.expires_at <= now {
@@ -350,7 +352,7 @@ impl Ledger {
         policy: &Policy,
         currency: &Currency,
         window: Window,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Option<WindowUsage> {
         let limit = policy.limits_for(currency)?.window(window);
         let (used, payments) = self.usage_since(currency, window.start(now), None).ok()?;
@@ -366,7 +368,7 @@ impl Ledger {
     fn usage_since(
         &self,
         currency: &Currency,
-        since: DateTime<Utc>,
+        since: SystemTime,
         under: Option<&str>,
     ) -> Result<(u64, u32), LedgerError> {
         let mut used: u64 = 0;
@@ -411,15 +413,14 @@ impl Ledger {
 mod tests {
     use super::*;
     use crate::limits::{Limits, WindowLimit};
-    use chrono::Duration;
 
     fn usd() -> Currency {
         Currency::new("USD").unwrap()
     }
 
-    fn now() -> DateTime<Utc> {
+    fn now() -> SystemTime {
         // A Wednesday.
-        "2026-12-16T12:00:00Z".parse().unwrap()
+        crate::time::parse("2026-12-16T12:00:00Z").unwrap()
     }
 
     fn policy(per_payment: u64, day: u64, week: u64, month: u64, count: u32) -> Policy {
@@ -442,7 +443,7 @@ mod tests {
             reference: PaymentReference::new(reference).unwrap(),
             amount: Money::new(amount, usd()),
             seller: "seller-1".to_owned(),
-            expires_at: now() + Duration::minutes(15),
+            expires_at: now() + crate::time::minutes(15),
             mandate: None,
         }
     }
@@ -549,7 +550,7 @@ mod tests {
         let policy = policy(100, 100, 150, 1_000, 10);
         let mut ledger = Ledger::new();
         // Monday of the same week.
-        let monday = now() - Duration::days(2);
+        let monday = now() - crate::time::days(2);
         ledger
             .authorize(&policy, &request("mon", 100), monday)
             .unwrap();
@@ -564,7 +565,7 @@ mod tests {
             })
         );
         // The Monday after, the week is new and the month still counts both.
-        let next_monday = monday + Duration::days(7);
+        let next_monday = monday + crate::time::days(7);
         assert_eq!(
             ledger.authorize(&policy, &request("next", 100), next_monday),
             Ok(Authorized::Placed)
@@ -615,7 +616,7 @@ mod tests {
         ledger
             .authorize(&policy, &request("unsent", 60), now())
             .unwrap();
-        let later = now() + Duration::minutes(16);
+        let later = now() + crate::time::minutes(16);
         // The lapsed hold is released by the next authorisation, which then
         // fits.
         assert_eq!(
@@ -628,7 +629,7 @@ mod tests {
         );
 
         ledger.mark_submitted(&reference("sent")).unwrap();
-        let much_later = later + Duration::hours(6);
+        let much_later = later + crate::time::hours(6);
         assert_eq!(ledger.release_lapsed(much_later), 0);
         assert_eq!(
             ledger.authorize(&policy, &request("third", 60), much_later),

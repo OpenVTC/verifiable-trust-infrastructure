@@ -19,7 +19,6 @@
 
 use std::path::PathBuf;
 
-use chrono::{Duration, Utc};
 use clap::Subcommand;
 use serde_json::{Value, json};
 use vta_cli_common::render::{
@@ -390,8 +389,11 @@ async fn run_command(command: PaymentsCommands, vtc: &Connected, keyring_key: &s
                 if !(1..=366).contains(&days) {
                     return Err("--days is 1 to 366".into());
                 }
-                let not_after = (Utc::now() + Duration::days(days))
-                    .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                // `days` is 1 to 366 (checked above), so the cast cannot wrap.
+                let span = std::time::Duration::from_secs(days.unsigned_abs() * 86_400);
+                let not_after =
+                    affinidi_time::format_rfc3339_secs(std::time::SystemTime::now() + span)
+                        .map_err(|e| e.to_string())?;
                 let sellers = if sellers.is_empty() {
                     json!({ "kind": "anyVerified" })
                 } else {

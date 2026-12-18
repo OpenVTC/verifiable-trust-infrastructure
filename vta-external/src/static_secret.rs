@@ -16,8 +16,8 @@
 //!   authorization server.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use std::time::SystemTime;
 
 use crate::driver::{DriverError, ExternalAuthDriver, IssueRequest, Issued, SettingsError};
 use crate::model::{AccountRecord, rfc3339};
@@ -155,7 +155,7 @@ impl ExternalAuthDriver for StaticSecret {
         account: &AccountRecord,
         secret: Option<&str>,
         _http: &reqwest::Client,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Value {
         let fault = match (driver_of(&account.settings), secret) {
             (_, None) => Some("the account's secret has not been set"),

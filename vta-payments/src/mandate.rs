@@ -9,8 +9,8 @@
 //! not the seller's to know, so there is no seller view of an open mandate:
 //! [`Mandate::seller_view`] answers only for a closed one.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 use crate::limits::Policy;
 use crate::model::{PaymentReference, RailId};
@@ -48,7 +48,8 @@ pub enum MandateTerms {
         /// The sellers it covers.
         sellers: SellerRule,
         /// When it ends.
-        not_after: DateTime<Utc>,
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        not_after: SystemTime,
     },
     /// One payment the owner approved.
     Closed {
@@ -59,7 +60,8 @@ pub enum MandateTerms {
         /// The amount.
         amount: Money,
         /// When the approval lapses.
-        not_after: DateTime<Utc>,
+        #[serde(with = "affinidi_time::serde_rfc3339")]
+        not_after: SystemTime,
     },
 }
 
@@ -76,12 +78,17 @@ pub struct Mandate {
     /// The agent it authorises.
     pub agent: String,
     /// When it was signed.
-    pub issued_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub issued_at: SystemTime,
     /// When the mandate was carried to the agent's present identifier by a
     /// key rotation. A mandate binds an agent's entry that existed when it
     /// was issued or carried, never one made afterwards.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bound_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        with = "affinidi_time::serde_rfc3339_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bound_at: Option<SystemTime>,
     /// What it authorises.
     pub terms: MandateTerms,
 }
@@ -99,7 +106,8 @@ pub struct SellerView {
     /// The amount.
     pub amount: Money,
     /// When the approval lapses.
-    pub not_after: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub not_after: SystemTime,
 }
 
 impl Mandate {
@@ -107,7 +115,7 @@ impl Mandate {
     /// list was made at `entry_made`. An entry made after the mandate was
     /// issued (or carried) is another grant of access: the owner gave this
     /// mandate to the entry that was there then.
-    pub fn binds_entry_made(&self, entry_made: DateTime<Utc>) -> bool {
+    pub fn binds_entry_made(&self, entry_made: SystemTime) -> bool {
         entry_made <= self.bound_at.unwrap_or(self.issued_at)
     }
 
@@ -122,7 +130,7 @@ impl Mandate {
         seller: &str,
         seller_verified: bool,
         amount: &Money,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> bool {
         match &self.terms {
             MandateTerms::Open {
@@ -230,8 +238,8 @@ mod tests {
         Money::new(amount, Currency::new("USD").unwrap())
     }
 
-    fn at(text: &str) -> DateTime<Utc> {
-        text.parse().unwrap()
+    fn at(text: &str) -> SystemTime {
+        crate::time::parse(text).unwrap()
     }
 
     fn reference(text: &str) -> PaymentReference {

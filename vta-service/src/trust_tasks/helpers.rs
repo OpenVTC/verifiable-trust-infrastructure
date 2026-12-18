@@ -310,7 +310,7 @@ pub(super) async fn acl_entry_of(state: &AppState, did: &str) -> Option<vti_comm
 /// entry, an expired one or an unreadable store is "no".
 #[cfg_attr(not(feature = "payments"), allow(dead_code))]
 pub(super) async fn did_holds_capability(state: &AppState, did: &str, cap: Capability) -> bool {
-    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let now = crate::clock::now_secs_u64();
     match vti_common::acl::get_acl_entry(&state.acl_ks, did).await {
         Ok(Some(entry)) => {
             !entry.is_expired(now) && vti_common::acl::entry_has_capability(&entry, cap)
@@ -328,7 +328,7 @@ pub(super) async fn did_holds_capability(state: &AppState, did: &str, cap: Capab
 /// store is "none".
 #[cfg_attr(not(feature = "payments"), allow(dead_code))]
 pub(super) async fn device_uv_key(state: &AppState, did: &str) -> Option<vti_common::acl::UvKey> {
-    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let now = crate::clock::now_secs_u64();
     let entry = vti_common::acl::get_acl_entry(&state.acl_ks, did)
         .await
         .ok()
@@ -358,7 +358,7 @@ pub(super) async fn check_device_pin(
         key,
         message,
         proof,
-        chrono::Utc::now().timestamp(),
+        crate::clock::now_secs(),
     )
     .await;
     if let Err(refusal) = &checked {

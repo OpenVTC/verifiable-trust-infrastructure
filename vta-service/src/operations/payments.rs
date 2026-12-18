@@ -138,7 +138,7 @@ impl PaymentsState {
                      Development only."
             );
             let rail = Arc::new(SimulatedRail::new());
-            let seller = Arc::new(SimulatedSeller::new(rail.clone(), chrono::Utc::now()));
+            let seller = Arc::new(SimulatedSeller::new(rail.clone(), crate::clock::now()));
             simulated_seller = Some(seller.clone());
             // A seller's DID still goes over the seller Trust Tasks.
             let checkout = ByTarget::new(
@@ -182,7 +182,11 @@ impl PaymentsState {
             // A seller's DID: the seller Trust Tasks; anything else: MPP.
             let checkout = ByTarget::new(
                 Arc::new(TrustTaskCheckout::new(ChannelMessenger { asks })),
-                Arc::new(MppCheckout::new(ForeignFetch, chrono::Utc::now, !test_mode)),
+                Arc::new(MppCheckout::new(
+                    ForeignFetch,
+                    crate::clock::now,
+                    !test_mode,
+                )),
             );
             (rails, Arc::new(checkout) as Arc<dyn CheckoutProtocol>)
         };
@@ -219,27 +223,25 @@ impl vta_payments::service::Directory for VtaDirectory {
     async fn context_created_at(
         &self,
         path: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, vta_payments::service::DirectoryError> {
+    ) -> Result<Option<std::time::SystemTime>, vta_payments::service::DirectoryError> {
         let context = vta_support::contexts::get_context(&self.contexts, path)
             .await
             .map_err(|_| vta_payments::service::DirectoryError)?;
-        Ok(context.map(|context| context.created_at.into()))
+        Ok(context.map(|context| context.created_at))
     }
 
     async fn entry_made_at(
         &self,
         did: &str,
-    ) -> Result<Option<chrono::DateTime<chrono::Utc>>, vta_payments::service::DirectoryError> {
+    ) -> Result<Option<std::time::SystemTime>, vta_payments::service::DirectoryError> {
         // An entry that is live: one that has expired holds nothing.
         let entry = vti_common::acl::get_acl_entry(&self.acl, did)
             .await
             .map_err(|_| vta_payments::service::DirectoryError)?;
-        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+        let now = crate::clock::now_secs_u64();
         Ok(entry
             .filter(|entry| !entry.is_expired(now))
-            .and_then(|entry| {
-                chrono::DateTime::from_timestamp(i64::try_from(entry.created_at).ok()?, 0)
-            }))
+            .and_then(|entry| crate::clock::from_unix_secs(i64::try_from(entry.created_at).ok()?)))
     }
 
     async fn administrators_of(
@@ -249,7 +251,7 @@ impl vta_payments::service::Directory for VtaDirectory {
         let entries = vti_common::acl::list_acl_entries(&self.acl)
             .await
             .map_err(|_| vta_payments::service::DirectoryError)?;
-        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+        let now = crate::clock::now_secs_u64();
         Ok(entries
             .into_iter()
             .filter(|entry| entry.role == vti_common::acl::Role::Admin && !entry.is_expired(now))
@@ -448,7 +450,7 @@ impl Rail for StripeAccountRail {
 /// How long an owner has to finish a Link authorization. Link wants the code
 /// exchanged within ten minutes of its issue; the owner also needs time to
 /// sign in.
-const LINK_AUTHORIZATION_TTL: chrono::Duration = chrono::Duration::minutes(30);
+const LINK_AUTHORIZATION_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// An authorization started and not yet finished (`state:<state>`). Its
 /// PKCE verifier is a secret, so the row derives nothing: it is written and
@@ -457,7 +459,7 @@ struct LinkStateRow {
     enrolment: String,
     owner: String,
     verifier: zeroize::Zeroizing<String>,
-    started_at: chrono::DateTime<chrono::Utc>,
+    started_at: std::time::SystemTime,
 }
 
 /// A finished link (`grant:<enrolment>`). Its refresh token is a secret, so
@@ -487,7 +489,7 @@ impl LinkStateRow {
             "enrolment": self.enrolment,
             "owner": self.owner,
             "verifier": self.verifier.as_str(),
-            "startedAt": self.started_at,
+            "startedAt": crate::clock::rfc3339(self.started_at),
         }))
     }
 
@@ -497,7 +499,8 @@ impl LinkStateRow {
             enrolment: member(&row, "enrolment")?,
             owner: member(&row, "owner")?,
             verifier: zeroize::Zeroizing::new(member(&row, "verifier")?),
-            started_at: member(&row, "startedAt")?.parse().map_err(unavailable)?,
+            started_at: crate::clock::parse(&member(&row, "startedAt")?)
+                .ok_or_else(|| unavailable("a Link authorization's start is not an instant"))?,
         })
     }
 
@@ -549,7 +552,9 @@ impl KeyspaceLinkGrants {
             .map(zeroize::Zeroizing::new);
         let row = raw.map(|raw| LinkStateRow::from_bytes(&raw)).transpose()?;
         // A lapsed authorization is no authorization.
-        Ok(row.filter(|row| chrono::Utc::now() - row.started_at < LINK_AUTHORIZATION_TTL))
+        Ok(row.filter(|row| {
+            crate::clock::since(crate::clock::now(), row.started_at) < LINK_AUTHORIZATION_TTL
+        }))
     }
 }
 
@@ -572,7 +577,7 @@ impl LinkGrants for KeyspaceLinkGrants {
             enrolment: pending.enrolment.clone(),
             owner: pending.owner,
             verifier: pending.verifier,
-            started_at: chrono::Utc::now(),
+            started_at: crate::clock::now(),
         };
         self.ks
             .insert_raw(
@@ -621,7 +626,7 @@ impl LinkGrants for KeyspaceLinkGrants {
             .remove(format!("enrol:{}", row.enrolment))
             .await
             .map_err(unavailable)?;
-        if chrono::Utc::now() - row.started_at >= LINK_AUTHORIZATION_TTL {
+        if crate::clock::since(crate::clock::now(), row.started_at) >= LINK_AUTHORIZATION_TTL {
             return Ok(None);
         }
         Ok(Some(row.into_pending()))
@@ -907,7 +912,7 @@ pub async fn carry_identity(state: &crate::server::AppState, from: &str, to: &st
     match state
         .payments
         .service
-        .carry_identity(from, to, chrono::Utc::now())
+        .carry_identity(from, to, crate::clock::now())
         .await
     {
         Ok(0) => {}
@@ -966,7 +971,7 @@ async fn ask_seller(
         "type": type_uri,
         "issuer": vta_did,
         "recipient": seller,
-        "issuedAt": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        "issuedAt": crate::clock::rfc3339_secs(crate::clock::now()),
         // Its own thread: a seller that echoes `threadId` and one that
         // threads to the request's `id` answer on the same value.
         "threadId": id,
@@ -1083,7 +1088,7 @@ pub async fn sweep_loop(state: crate::server::AppState) {
         match state
             .payments
             .service
-            .sweep_retention(chrono::Utc::now())
+            .sweep_retention(crate::clock::now())
             .await
         {
             Ok(0) => {}
@@ -1225,7 +1230,7 @@ mod tests {
             record.secret = Some(SecretInfo {
                 // Stands for the real fingerprint: it changes with the secret.
                 fingerprint: format!("test:{}", secret.len()),
-                set_at: chrono::Utc::now(),
+                set_at: crate::clock::now(),
                 seed_id,
             });
         }
@@ -1284,7 +1289,7 @@ mod tests {
             enrolment: "i2".into(),
             owner: "did:key:o".into(),
             verifier: zeroize::Zeroizing::new("v".repeat(43)),
-            started_at: chrono::Utc::now() - LINK_AUTHORIZATION_TTL,
+            started_at: crate::clock::sub(crate::clock::now(), LINK_AUTHORIZATION_TTL),
         };
         grants
             .ks
@@ -1366,7 +1371,7 @@ mod tests {
                     .unwrap();
                     record.secret = Some(SecretInfo {
                         fingerprint: format!("test:{}", secret.len()),
-                        set_at: chrono::Utc::now(),
+                        set_at: crate::clock::now(),
                         seed_id,
                     });
                 }
@@ -1515,7 +1520,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "contacts Stripe's test mode"]
     async fn the_stripe_rail_issues_finds_and_revokes_a_token_in_test_mode() {
-        use chrono::{Duration, SubsecRound, Utc};
         use vta_payments::model::PaymentReference;
         use vta_payments::money::Money;
         use vta_payments::rail::{MintOutcome, MintRequest, ProviderState, RevokeOutcome};
@@ -1538,13 +1542,13 @@ mod tests {
             )
             .unwrap()
         };
-        let now = Utc::now().trunc_subsecs(0);
+        let now = crate::clock::from_unix_secs(crate::clock::now_secs()).unwrap();
         let request = || MintRequest {
-            key: PaymentReference::new(&format!("live-{}", now.timestamp())).unwrap(),
+            key: PaymentReference::new(&format!("live-{}", crate::clock::unix_secs(now))).unwrap(),
             provider_reference: var("STRIPE_TEST_PAYMENT_METHOD"),
             amount: Money::new(1250, Currency::new("USD").unwrap()),
             seller: var("STRIPE_TEST_SELLER_PROFILE"),
-            expires_at: now + Duration::minutes(10),
+            expires_at: now + std::time::Duration::from_secs(600),
         };
 
         let first = rail();
@@ -1579,7 +1583,8 @@ mod tests {
 
         // A payment method Stripe does not know is refused, not unknown.
         let mut unknown = request();
-        unknown.key = PaymentReference::new(&format!("live-x-{}", now.timestamp())).unwrap();
+        unknown.key =
+            PaymentReference::new(&format!("live-x-{}", crate::clock::unix_secs(now))).unwrap();
         unknown.provider_reference = "pm_doesnotexist".to_owned();
         assert!(first.mint(unknown).await.is_err());
     }

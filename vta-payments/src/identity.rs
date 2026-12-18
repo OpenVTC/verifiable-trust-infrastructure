@@ -7,8 +7,8 @@
 //! is the VTA's, and signing goes through its audited signing door: the same
 //! prepare and finish shape as `vta-signing`.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 use crate::model::RailId;
 
@@ -34,7 +34,7 @@ pub struct OutboundRequest {
     /// The `Content-Digest` of the body, when there is one.
     pub content_digest: Option<String>,
     /// When the signature is made.
-    pub created: DateTime<Utc>,
+    pub created: SystemTime,
     /// The identifier of the signing key, as the seller resolves it.
     pub key_id: String,
 }

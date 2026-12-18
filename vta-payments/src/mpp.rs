@@ -19,9 +19,9 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::time::SystemTime;
 
 use crate::checkout::{Quote, Seller, SellerIdentity};
 use crate::guard;
@@ -34,7 +34,7 @@ const SCHEME: &str = "Payment";
 /// credential.
 pub const PAYMENT_AUTHORIZATION: &str = "Payment-Authorization";
 /// How long a challenge with no `expires` is taken to live.
-const DEFAULT_LIFETIME_MINUTES: i64 = 5;
+const DEFAULT_LIFETIME_MINUTES: u64 = 5;
 /// The longest header value read. A challenge is a few hundred bytes.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 
@@ -150,12 +150,10 @@ impl Challenge {
 
     /// When the challenge lapses. One with no `expires` is given five minutes
     /// from `received`.
-    pub fn expires_at(&self, received: DateTime<Utc>) -> Result<DateTime<Utc>, MppError> {
+    pub fn expires_at(&self, received: SystemTime) -> Result<SystemTime, MppError> {
         match &self.expires {
-            Some(expires) => DateTime::parse_from_rfc3339(expires)
-                .map(|at| at.with_timezone(&Utc))
-                .map_err(|_| MppError::Invalid("expires")),
-            None => Ok(received + Duration::minutes(DEFAULT_LIFETIME_MINUTES)),
+            Some(expires) => crate::time::parse(expires).ok_or(MppError::Invalid("expires")),
+            None => Ok(received + crate::time::minutes(DEFAULT_LIFETIME_MINUTES)),
         }
     }
 
@@ -338,7 +336,7 @@ impl StripeCharge {
     /// profile can pay nobody else. Its identity is unverified, because plain
     /// MPP signs nothing a payer can check. The challenge travels in the
     /// quote's state, to be echoed on completion.
-    pub fn quote(&self, challenge: &Challenge, received: DateTime<Utc>) -> Result<Quote, MppError> {
+    pub fn quote(&self, challenge: &Challenge, received: SystemTime) -> Result<Quote, MppError> {
         let description = self
             .description
             .clone()
@@ -410,7 +408,7 @@ pub struct MppReceipt {
     /// The Stripe PaymentIntent that charged.
     pub reference: String,
     /// When the seller confirmed it.
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: SystemTime,
     /// The payment's reference, echoed.
     pub external_id: Option<String>,
 }
@@ -435,8 +433,7 @@ impl MppReceipt {
             .ok_or(MppError::Missing("receipt reference"))?;
         guard::check_text(reference).map_err(|_| MppError::Invalid("receipt reference"))?;
         let timestamp = text("timestamp")
-            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
-            .map(|at| at.with_timezone(&Utc))
+            .and_then(crate::time::parse)
             .ok_or(MppError::Invalid("receipt timestamp"))?;
         Ok(Self {
             reference: reference.to_owned(),
@@ -520,8 +517,8 @@ mod tests {
         )
     }
 
-    fn at(text: &str) -> DateTime<Utc> {
-        text.parse().unwrap()
+    fn at(text: &str) -> SystemTime {
+        crate::time::parse(text).unwrap()
     }
 
     #[test]

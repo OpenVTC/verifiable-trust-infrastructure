@@ -253,7 +253,7 @@ mod tests {
             provider_reference: "sim_pm_1".to_owned(),
             amount: Money::new(1_250, Currency::new("USD").unwrap()),
             seller: "seller-1".to_owned(),
-            expires_at: "2026-12-16T12:05:00Z".parse().unwrap(),
+            expires_at: crate::time::parse("2026-12-16T12:05:00Z").unwrap(),
         }
     }
 

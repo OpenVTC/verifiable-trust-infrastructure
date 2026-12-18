@@ -405,7 +405,7 @@ fn request(reference: &str, key: &str) -> MintRequest {
         provider_reference: reference.to_owned(),
         amount: Money::new(1_250, Currency::new("USD").unwrap()),
         seller: "profile_61".to_owned(),
-        expires_at: "2026-12-18T10:10:00Z".parse().unwrap(),
+        expires_at: crate::time::parse("2026-12-18T10:10:00Z").unwrap(),
     }
 }
 
@@ -437,7 +437,7 @@ async fn the_link_rail_passes_the_rail_conformance_suite() {
         provider_reference: reference,
         seller: "profile_61".to_owned(),
         amount: Money::new(1_250, Currency::new("USD").unwrap()),
-        expires_at: "2026-12-18T10:10:00Z".parse().unwrap(),
+        expires_at: crate::time::parse("2026-12-18T10:10:00Z").unwrap(),
         reference_prefix: "conf".to_owned(),
     };
     conformance::run(&rail, &&link, &fixture).await.unwrap();

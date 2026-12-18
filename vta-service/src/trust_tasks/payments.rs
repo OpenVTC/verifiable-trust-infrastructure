@@ -202,7 +202,7 @@ handler!(
     handle_instruments_enrol,
     instruments::enrol,
     enrol,
-    chrono::Utc::now()
+    crate::clock::now()
 );
 handler!(handle_instruments_list, instruments::list, list_instruments);
 handler!(handle_instruments_get, instruments::get, get_instrument);
@@ -219,10 +219,10 @@ handler!(
     handle_mandates_create,
     mandates::create,
     create_mandate,
-    chrono::Utc::now()
+    crate::clock::now()
 );
 handler!(handle_mandates_list, mandates::list, list_mandates);
-handler!(handle_scope_set, scope::set, set_scope, chrono::Utc::now());
+handler!(handle_scope_set, scope::set, set_scope, crate::clock::now());
 handler!(handle_governance_set, governance::set, set_governance);
 handler!(handle_receipts_get, receipts::get, receipt);
 
@@ -246,7 +246,7 @@ pub(super) async fn handle_freeze(
         channel: TRANSPORT_TRUST_TASK,
         co_approvals: 0,
     };
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     match state.payments.service.freeze(&caller, &payload, now).await {
         Ok(response) => {
             let answer = serde_json::to_value(&response).unwrap_or(Value::Null);
@@ -322,7 +322,7 @@ handler!(
     handle_credentials_revoke,
     credentials::revoke,
     revoke_credential,
-    chrono::Utc::now()
+    crate::clock::now()
 );
 handler!(handle_providers_status, providers::status, provider_status);
 handler!(
@@ -351,7 +351,7 @@ pub(super) async fn handle_pay(
         channel: TRANSPORT_TRUST_TASK,
         co_approvals: 0,
     };
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     match state.payments.service.pay(&caller, &payload, now).await {
         Ok(response) => {
             let answer = serde_json::to_value(&response).unwrap_or(Value::Null);
@@ -370,12 +370,12 @@ pub(super) async fn handle_pay(
 pub(crate) mod approval;
 
 handler!(handle_status, status, status);
-handler!(handle_cancel, cancel, cancel, chrono::Utc::now());
+handler!(handle_cancel, cancel, cancel, crate::clock::now());
 handler!(
     handle_budget_usage,
     budget::usage,
     usage,
-    chrono::Utc::now()
+    crate::clock::now()
 );
 handler!(handle_transactions_list, transactions::list, list_payments);
 

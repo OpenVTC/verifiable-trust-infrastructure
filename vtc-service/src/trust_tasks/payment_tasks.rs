@@ -19,7 +19,6 @@
 //! no part of, or (for a member) one not open to a group of theirs now — is the same
 //! `payments:instrumentNotFound`.
 
-use chrono::{Duration, Utc};
 use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 use vti_common::error::AppError;
@@ -471,7 +470,7 @@ async fn handle_freeze(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
     let _guard = payments.lock().await;
     let mut record = gate!(reread(state, &doc, &card_id).await);
     if record.frozen.is_none() {
-        let mut mark = json!({ "by": actor.did, "at": stamp(Utc::now()) });
+        let mut mark = json!({ "by": actor.did, "at": stamp(crate::clock::now()) });
         if let Some(reason) = doc.payload.get("reason") {
             mark["reason"] = reason.clone();
         }
@@ -588,9 +587,9 @@ async fn handle_group_open(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
         }
         Err(e) => return app_error_to_reject(&doc, &e),
     }
-    let not_after = match chrono::DateTime::parse_from_rfc3339(str_of(&p, "notAfter")) {
-        Ok(t) => t.with_timezone(&Utc),
-        Err(_) => {
+    let not_after = match crate::clock::parse(str_of(&p, "notAfter")) {
+        Some(t) => t,
+        None => {
             return app_error_to_reject(
                 &doc,
                 &AppError::Validation("notAfter is not an instant".into()),
@@ -639,7 +638,7 @@ async fn handle_group_open(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> Tru
             policy: p["policy"].clone(),
             sellers: p["sellers"].clone(),
             not_after,
-            opened_at: Utc::now(),
+            opened_at: crate::clock::now(),
         },
     ) {
         record.owed_revocations.push(old.mandate_id);
@@ -750,7 +749,7 @@ async fn handle_decide(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
                             "reference": reference,
                             "seller": payment["seller"]["id"],
                             "amount": payment["amount"],
-                            "notAfter": stamp(Utc::now() + Duration::hours(1)),
+                            "notAfter": stamp(crate::clock::add(crate::clock::now(), std::time::Duration::from_secs(3_600))),
                         },
                     }),
                 )
@@ -1009,7 +1008,7 @@ async fn handle_mine(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
     gate!(parse_spec_payload::<mine::Payload>(&doc));
     gate!(wallet_context(state, &doc).await);
     let groups = tri!(&doc, active_groups(state, &member_did).await);
-    let now = Utc::now();
+    let now = crate::clock::now();
     let mut cards = Vec::new();
     for record in tri!(&doc, state.community_payments.cards().await) {
         if record.removed {
@@ -1058,7 +1057,7 @@ async fn member_opening(
     let groups = active_groups(state, member)
         .await
         .map_err(|e| app_error_to_reject(doc, &e))?;
-    if !groups.iter().any(|g| g == group_id) || opening.not_after <= Utc::now() {
+    if !groups.iter().any(|g| g == group_id) || opening.not_after <= crate::clock::now() {
         return Err(not_found(doc));
     }
     Ok((record, opening))
@@ -1140,7 +1139,7 @@ async fn handle_pay(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskO
                         member: member_did.clone(),
                         member_reference: member_reference.clone(),
                         target: target.clone(),
-                        requested_at: Utc::now(),
+                        requested_at: crate::clock::now(),
                         max_amount: max_amount.clone(),
                     })
                     .await

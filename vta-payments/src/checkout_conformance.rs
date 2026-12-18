@@ -6,7 +6,7 @@
 //! sends nothing, and no result carries a card number. An adapter runs it
 //! against the seller's sandbox.
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 
 use crate::checkout::{CheckoutError, CheckoutOutcome, CheckoutProtocol, Quote, SellerStatus};
 use crate::conformance::Failure;
@@ -30,7 +30,7 @@ pub struct CheckoutFixture {
     /// An enrolled payment method at the rail's provider.
     pub provider_reference: String,
     /// An expiry in the future, for the credentials.
-    pub credential_expires_at: DateTime<Utc>,
+    pub credential_expires_at: SystemTime,
     /// A prefix that makes this run's references its own.
     pub reference_prefix: String,
 }
@@ -274,15 +274,15 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::Arc;
 
-    fn now() -> DateTime<Utc> {
-        "2026-12-16T12:00:00Z".parse().unwrap()
+    fn now() -> SystemTime {
+        crate::time::parse("2026-12-16T12:00:00Z").unwrap()
     }
 
     fn fixture() -> CheckoutFixture {
         CheckoutFixture {
             target: "https://seller.example/forecast".to_owned(),
             provider_reference: "sim_pm_1".to_owned(),
-            credential_expires_at: "2026-12-16T12:10:00Z".parse().unwrap(),
+            credential_expires_at: crate::time::parse("2026-12-16T12:10:00Z").unwrap(),
             reference_prefix: "conf".to_owned(),
         }
     }

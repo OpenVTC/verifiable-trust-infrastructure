@@ -17,8 +17,8 @@
 //! - pay again while an outcome is unknown: it asks the seller, then the
 //!   rail.
 
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, SystemTime};
 
 use crate::checkout::{
     CheckoutError, CheckoutOutcome, CheckoutProtocol, Quote, Receipt, SellerIdentity, SellerStatus,
@@ -52,8 +52,8 @@ impl Default for EngineConfig {
     /// Fifteen minutes to hold, ten for a credential, verified sellers only.
     fn default() -> Self {
         Self {
-            hold_ttl: Duration::minutes(15),
-            credential_ttl: Duration::minutes(10),
+            hold_ttl: crate::time::minutes(15),
+            credential_ttl: crate::time::minutes(10),
             allow_unverified_sellers: false,
         }
     }
@@ -134,7 +134,8 @@ pub struct PaymentRecord {
     /// Where the payment stands.
     pub state: PaymentState,
     /// Every state it has been in, and when.
-    pub history: Vec<(DateTime<Utc>, PaymentState)>,
+    #[serde(with = "crate::time::serde_stamped")]
+    pub history: Vec<(SystemTime, PaymentState)>,
     /// What the seller asks for, as the VTA fetched and checked it.
     pub quote: Option<Quote>,
     /// The mandate that authorised it.
@@ -145,7 +146,8 @@ pub struct PaymentRecord {
     pub route: Option<Route>,
     /// When the credential lapses. Fixed with the rail, so a repeat asks for
     /// the same credential.
-    pub credential_expires_at: Option<DateTime<Utc>>,
+    #[serde(default, with = "affinidi_time::serde_rfc3339_option")]
+    pub credential_expires_at: Option<SystemTime>,
     /// The provider's name for the credential.
     pub credential: Option<CredentialRef>,
     /// The seller's receipt.
@@ -155,8 +157,12 @@ pub struct PaymentRecord {
     pub denial: Option<Denial>,
     /// When the receipt's document was removed under the instrument's
     /// retention. The receipt's charge reference and verification stay.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub receipt_removed_at: Option<DateTime<Utc>>,
+    #[serde(
+        default,
+        with = "affinidi_time::serde_rfc3339_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub receipt_removed_at: Option<SystemTime>,
     /// The open mandate the agent asked to pay under (`pay`'s `mandateId`):
     /// no other open mandate covers it. Fixed when asked, part of what the
     /// reference names.
@@ -177,7 +183,7 @@ impl PaymentRecord {
         context: &str,
         agent: &str,
         target: &str,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Self {
         Self {
             reference,
@@ -201,7 +207,7 @@ impl PaymentRecord {
         }
     }
 
-    fn become_state(&mut self, next: PaymentState, now: DateTime<Utc>) {
+    fn become_state(&mut self, next: PaymentState, now: SystemTime) {
         debug_assert!(
             self.state.can_become(next),
             "{:?} cannot become {next:?}",
@@ -211,7 +217,7 @@ impl PaymentRecord {
         self.history.push((now, next));
     }
 
-    fn end(&mut self, state: PaymentState, denial: Denial, now: DateTime<Utc>) -> Step {
+    fn end(&mut self, state: PaymentState, denial: Denial, now: SystemTime) -> Step {
         self.denial = Some(denial);
         self.become_state(state, now);
         Step::Ended
@@ -220,7 +226,7 @@ impl PaymentRecord {
     /// Records why the payment is expected to fail and hands it to the
     /// unknown-outcome path, which ends it only once no credential can still
     /// be charged.
-    fn doubt(&mut self, denial: Denial, now: DateTime<Utc>) -> Step {
+    fn doubt(&mut self, denial: Denial, now: SystemTime) -> Step {
         self.denial.get_or_insert(denial);
         self.become_state(PaymentState::Unknown, now);
         Step::Continue
@@ -308,7 +314,7 @@ fn carries_card_data<T: Serialize>(value: &T) -> bool {
 }
 
 /// The owner said no to a payment that was waiting for them.
-pub fn owner_denied(record: &mut PaymentRecord, now: DateTime<Utc>) -> Step {
+pub fn owner_denied(record: &mut PaymentRecord, now: SystemTime) -> Step {
     if record.state == PaymentState::AwaitingApproval {
         record.end(PaymentState::Denied, Denial::OwnerDenied, now)
     } else {
@@ -317,7 +323,7 @@ pub fn owner_denied(record: &mut PaymentRecord, now: DateTime<Utc>) -> Step {
 }
 
 /// The owner did not answer in time.
-pub fn approval_expired(record: &mut PaymentRecord, now: DateTime<Utc>) -> Step {
+pub fn approval_expired(record: &mut PaymentRecord, now: SystemTime) -> Step {
     if record.state == PaymentState::AwaitingApproval {
         record.end(PaymentState::Expired, Denial::ApprovalExpired, now)
     } else {
@@ -327,7 +333,7 @@ pub fn approval_expired(record: &mut PaymentRecord, now: DateTime<Utc>) -> Step 
 
 /// Withdraws a payment, if nothing has been sent yet. Answers whether it was
 /// withdrawn: once a credential may exist, a payment can only run its course.
-pub fn cancel(record: &mut PaymentRecord, ledger: &mut Ledger, now: DateTime<Utc>) -> bool {
+pub fn cancel(record: &mut PaymentRecord, ledger: &mut Ledger, now: SystemTime) -> bool {
     match record.state {
         PaymentState::Requested | PaymentState::AwaitingApproval => {
             record.end(PaymentState::Denied, Denial::Cancelled, now);
@@ -349,7 +355,7 @@ pub async fn advance(
     ledger: &mut Ledger,
     authority: &Authority<'_>,
     env: &Env<'_>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Step {
     match record.state {
         PaymentState::Requested | PaymentState::AwaitingApproval => {
@@ -387,7 +393,7 @@ async fn decide(
     ledger: &mut Ledger,
     authority: &Authority<'_>,
     env: &Env<'_>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Step {
     if authority.instrument.id != record.instrument
         || !authority.instrument.usable_in(&record.context)
@@ -506,7 +512,7 @@ async fn choose_rail(
     ledger: &mut Ledger,
     authority: &Authority<'_>,
     env: &Env<'_>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Step {
     let mut let_go = |record: &mut PaymentRecord, denial: Denial| {
         // Nothing has been minted, so the hold can simply go.
@@ -568,7 +574,7 @@ async fn pay(
     record: &mut PaymentRecord,
     ledger: &mut Ledger,
     env: &Env<'_>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Step {
     let (Some(chosen), Some(expires_at), Some(mut quote)) = (
         record.route.clone(),
@@ -663,7 +669,7 @@ fn captured(
     record: &mut PaymentRecord,
     ledger: &mut Ledger,
     receipt: Receipt,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Step {
     let receipt = if carries_card_data(&receipt) {
         // Paid all the same; the document is not kept.
@@ -689,7 +695,7 @@ async fn resolve(
     record: &mut PaymentRecord,
     ledger: &mut Ledger,
     env: &Env<'_>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Step {
     let seller_answers = env.checkout.describe().has_status_lookup;
     if seller_answers {
@@ -805,7 +811,7 @@ pub async fn revoke_credential(
     record: &mut PaymentRecord,
     ledger: &mut Ledger,
     env: &Env<'_>,
-    now: DateTime<Utc>,
+    now: SystemTime,
 ) -> Step {
     if !matches!(
         record.state,
@@ -878,7 +884,7 @@ pub async fn revoke_credential(
 
 /// Ends an unknown payment as failed. Called only once no credential can
 /// still be charged.
-fn fail(record: &mut PaymentRecord, ledger: &mut Ledger, now: DateTime<Utc>) -> Step {
+fn fail(record: &mut PaymentRecord, ledger: &mut Ledger, now: SystemTime) -> Step {
     let _ = ledger.release(&record.reference);
     let denial = record.denial.take().unwrap_or(Denial::NeverCharged);
     record.end(PaymentState::Failed, denial, now)

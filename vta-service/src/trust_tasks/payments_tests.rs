@@ -978,7 +978,7 @@ async fn a_receipt_document_is_removed_once_past_the_owners_retention() {
         doc(uris::TRANSACTIONS_FLAG, payload)
     };
     let service = &state.payments.service;
-    let later = chrono::Utc::now() + chrono::Duration::days(3);
+    let later = crate::clock::now() + std::time::Duration::from_secs(3 * 86_400);
 
     // Nothing set: everything is kept, whatever its age.
     assert_eq!(
@@ -999,7 +999,7 @@ async fn a_receipt_document_is_removed_once_past_the_owners_retention() {
 
     // Not yet past it; and a flagged payment keeps its receipt however old.
     assert_eq!(
-        service.sweep_retention(chrono::Utc::now()).await.unwrap(),
+        service.sweep_retention(crate::clock::now()).await.unwrap(),
         0
     );
     ok(&handle_transactions_flag(&state, &owner, flag("notReceived")).await);

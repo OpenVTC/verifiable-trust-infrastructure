@@ -28,7 +28,6 @@
 //! Storage: `payenr:<enrollmentId>` in `step_up_approvers` beside the bindings,
 //! which are [`ApproverRecord`]s with `payments_only`.
 
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::{info, warn};
@@ -96,12 +95,12 @@ fn too_many() -> Refusal {
 
 /// The member's view of a payment approver (`PaymentApprover`).
 pub fn to_wire(r: &ApproverRecord) -> Value {
-    let mut v = json!({ "approverDid": r.approver_did, "enrolledAt": r.enrolled_at });
+    let mut v = json!({ "approverDid": r.approver_did, "enrolledAt": crate::clock::rfc3339(r.enrolled_at) });
     if let Some(label) = &r.label {
         v["label"] = json!(label);
     }
     if let Some(at) = r.last_used_at {
-        v["lastUsedAt"] = json!(at);
+        v["lastUsedAt"] = json!(crate::clock::rfc3339(at));
     }
     v
 }
@@ -133,7 +132,7 @@ pub async fn start(state: &AppState, member: &str) -> Result<Value, Refusal> {
         "enrollmentId": id,
         "challenge": challenge,
         "audience": vtc_did(state).await?,
-        "expiresAt": epoch_to_utc(expires_at),
+        "expiresAt": crate::clock::rfc3339(epoch_to_utc(expires_at)),
     }))
 }
 
@@ -201,7 +200,7 @@ pub async fn finish(
         approver_did: approver_did.to_string(),
         subject: member.to_string(),
         label,
-        enrolled_at: Utc::now(),
+        enrolled_at: crate::clock::now(),
         // Not read for a payment approver (`payments_only` decides); the anchor
         // and the audit say what it rested on.
         enrolled_via: EnrolledVia::SelfService,

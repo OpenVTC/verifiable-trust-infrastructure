@@ -6,7 +6,7 @@
 //! card number. A provider adapter runs it against the provider's sandbox,
 //! with a [`FaultInjection`] that produces the faults there.
 
-use chrono::{DateTime, Utc};
+use std::time::SystemTime;
 
 use crate::guard;
 use crate::model::PaymentReference;
@@ -33,7 +33,7 @@ pub struct Fixture {
     /// An amount the provider accepts.
     pub amount: Money,
     /// An expiry in the future.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
     /// A prefix that makes this run's keys its own.
     pub reference_prefix: String,
 }
@@ -346,7 +346,7 @@ mod tests {
             provider_reference: "sim_pm_1".to_owned(),
             seller: "seller-1".to_owned(),
             amount: Money::new(1_250, Currency::new("USD").unwrap()),
-            expires_at: "2026-12-16T12:05:00Z".parse().unwrap(),
+            expires_at: crate::time::parse("2026-12-16T12:05:00Z").unwrap(),
             reference_prefix: "conf".to_owned(),
         }
     }

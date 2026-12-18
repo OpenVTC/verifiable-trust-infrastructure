@@ -8,8 +8,8 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use zeroize::Zeroizing;
 
 use crate::model::{DeploymentMode, LastFour, PaymentReference, RailId};
@@ -187,7 +187,7 @@ pub struct MintRequest {
     /// The seller it is for, in the provider's own terms.
     pub seller: String,
     /// When it stops working.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
 }
 
 /// A provider's name for a credential. Safe to store and log.
@@ -236,7 +236,8 @@ pub struct Credential {
     /// The part that pays.
     pub secret: CredentialSecret,
     /// When it stops working.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
 }
 
 /// What minting came to.
@@ -442,7 +443,7 @@ mod tests {
             reference: CredentialRef("cred_1".to_owned()),
             kind: CredentialKind::SharedPaymentToken,
             secret: CredentialSecret::new("tok_very_secret".to_owned()),
-            expires_at: "2026-12-16T12:00:00Z".parse().unwrap(),
+            expires_at: crate::time::parse("2026-12-16T12:00:00Z").unwrap(),
         };
         let debug = format!("{credential:?}");
         let json = serde_json::to_string(&MintOutcome::Minted(credential)).unwrap();

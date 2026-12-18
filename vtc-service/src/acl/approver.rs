@@ -856,7 +856,7 @@ mod tests {
             approver_did: approver.into(),
             subject: subject.into(),
             label: None,
-            enrolled_at: Utc::now(),
+            enrolled_at: SystemTime::now(),
             enrolled_via: EnrolledVia::Invite,
             anchor: "test".into(),
             last_used_at: None,

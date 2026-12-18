@@ -29,10 +29,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
@@ -91,8 +91,10 @@ pub struct GroupOpening {
     pub mandate_id: String,
     pub policy: Value,
     pub sellers: Value,
-    pub not_after: DateTime<Utc>,
-    pub opened_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub not_after: SystemTime,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub opened_at: SystemTime,
 }
 
 /// What this community records about one of its cards. The VTA's record is the
@@ -141,7 +143,8 @@ pub struct PaymentRecord {
     pub member: String,
     pub member_reference: String,
     pub target: String,
-    pub requested_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub requested_at: SystemTime,
     /// The member's `maxAmount`, as sent: part of what their reference names.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_amount: Option<serde_json::Value>,
@@ -388,8 +391,8 @@ pub fn approval_for(policy: &Value) -> Value {
     json!({ "lines": lines })
 }
 
-pub fn stamp(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+pub fn stamp(t: SystemTime) -> String {
+    crate::clock::secs(t)
 }
 
 /// Whether any string in `value` reads as a card number: 12 to 19 digits, spaces

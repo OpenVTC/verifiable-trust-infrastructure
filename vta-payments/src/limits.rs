@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Datelike, Days, NaiveTime, TimeZone, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 use crate::money::Currency;
 
@@ -25,14 +25,18 @@ impl Window {
     pub const ALL: [Window; 3] = [Window::Day, Window::Week, Window::Month];
 
     /// When the window containing `at` began.
-    pub fn start(self, at: DateTime<Utc>) -> DateTime<Utc> {
-        let date = at.date_naive();
+    pub fn start(self, at: SystemTime) -> SystemTime {
+        let date = crate::time::utc_day(at);
         let first = match self {
             Window::Day => date,
-            Window::Week => date - Days::new(u64::from(date.weekday().num_days_from_monday())),
-            Window::Month => date.with_day(1).unwrap_or(date),
+            Window::Week => date
+                .checked_sub(
+                    jiff::Span::new().days(i64::from(date.weekday().to_monday_zero_offset())),
+                )
+                .unwrap_or(date),
+            Window::Month => date.first_of_month(),
         };
-        Utc.from_utc_datetime(&first.and_time(NaiveTime::MIN))
+        crate::time::start_of_day(first)
     }
 }
 
@@ -199,8 +203,8 @@ mod tests {
         assert!(!rules.needs_proof(&eur(u64::MAX)));
     }
 
-    fn at(text: &str) -> DateTime<Utc> {
-        text.parse().unwrap()
+    fn at(text: &str) -> SystemTime {
+        crate::time::parse(text).unwrap()
     }
 
     fn limits(per_payment: u64, day: u64, week: u64, month: u64) -> Limits {

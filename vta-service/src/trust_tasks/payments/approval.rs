@@ -45,8 +45,8 @@ fn digest(waiting: &Waiting) -> Option<String> {
     consent::payload_digest(uris::PAY, &bound(waiting)).ok()
 }
 
-fn rfc3339(time: chrono::DateTime<chrono::Utc>) -> String {
-    time.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+fn rfc3339(time: std::time::SystemTime) -> String {
+    crate::clock::rfc3339_secs(time)
 }
 
 /// What the owner's device shows. The seller's name is the seller's own
@@ -131,8 +131,8 @@ async fn raise(
     waiting: &Waiting,
     thread: Option<&str>,
 ) -> Result<(), crate::error::AppError> {
-    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
-    let expires_at = u64::try_from(waiting.expires_at.timestamp()).unwrap_or(0);
+    let now = crate::clock::now_secs_u64();
+    let expires_at = u64::try_from(crate::clock::unix_secs(waiting.expires_at)).unwrap_or(0);
     if expires_at <= now {
         return Ok(());
     }
@@ -226,7 +226,7 @@ async fn raise_to_administrators(
     challenge: String,
     thread: Option<&str>,
 ) -> Result<(), crate::error::AppError> {
-    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let now = crate::clock::now_secs_u64();
     let digest = consent::payload_digest(uris::PAY, &task_payload)?;
     if governed.governors.is_empty()
         || consent::get_pending(&state.task_consent_ks, &digest, now)
@@ -253,7 +253,7 @@ async fn raise_to_administrators(
         requester_authorized: true,
         bound_approver: None,
         created_at: now,
-        expires_at: u64::try_from(waiting.expires_at.timestamp()).unwrap_or(0),
+        expires_at: u64::try_from(crate::clock::unix_secs(waiting.expires_at)).unwrap_or(0),
     };
     consent::store_pending(&state.task_consent_ks, &pending).await?;
     let class = super::super::class_for(uris::PAY)
@@ -352,7 +352,7 @@ impl Quorum {
         let Ok(digest) = consent::payload_digest(type_uri, payload) else {
             return none;
         };
-        let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+        let now = crate::clock::now_secs_u64();
         let Ok(Some(grant)) =
             consent::consume_grant(&state.task_consent_ks, requester, type_uri, &digest, now).await
         else {
@@ -416,7 +416,7 @@ pub(super) async fn ask_administrators(
     }
     let type_uri = doc.type_uri.for_routing().to_string();
     let digest = consent::payload_digest(&type_uri, &doc.payload)?;
-    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let now = crate::clock::now_secs_u64();
     if consent::get_pending(&state.task_consent_ks, &digest, now)
         .await?
         .is_some()
@@ -501,7 +501,7 @@ pub(super) async fn notify_frozen(
     state: &AppState,
     instrument: &str,
     by: &str,
-    at: chrono::DateTime<chrono::Utc>,
+    at: std::time::SystemTime,
     revoked: u64,
 ) {
     let standing = match state.payments.service.standing_freeze(instrument).await {
@@ -541,7 +541,7 @@ pub(super) async fn notify_frozen(
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
             "type": uris::INSTRUMENTS_FROZEN,
             "recipient": recipient,
-            "issuedAt": rfc3339(chrono::Utc::now()),
+            "issuedAt": rfc3339(crate::clock::now()),
             "payload": payload,
         });
         if let Some(did) = &vta_did {
@@ -623,7 +623,7 @@ async fn raise_unfreeze(
     asked_by: &str,
     thread: Option<&str>,
 ) -> Result<(), crate::error::AppError> {
-    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap_or(0);
+    let now = crate::clock::now_secs_u64();
     let expires_at = now + UNFREEZE_WINDOW_SECS;
     let task_payload = bound_unfreeze(standing);
     let challenge = format!(
@@ -734,14 +734,14 @@ async fn unfreeze_decided(
     if !approved {
         return;
     }
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     // Spent here, whatever comes of it: one decision, one use.
     let spent = consent::consume_grant(
         &state.task_consent_ks,
         &pending.requester_did,
         uris::UNFREEZE,
         &pending.digest,
-        u64::try_from(now.timestamp()).unwrap_or(0),
+        u64::try_from(crate::clock::unix_secs(now)).unwrap_or(0),
     )
     .await;
     if !matches!(spent, Ok(Some(_))) {
@@ -1041,12 +1041,12 @@ async fn nested_decision(
     if vta_did.is_none() || nested["recipient"].as_str() != vta_did.as_deref() {
         return Err(bad("the device key's decision is not addressed here"));
     }
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     let fresh = nested["issuedAt"]
         .as_str()
-        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .and_then(crate::clock::parse)
         .is_some_and(|at| {
-            (now - at.with_timezone(&chrono::Utc)).num_seconds().abs() <= NESTED_SKEW_SECS
+            crate::clock::secs_between(now, at).unsigned_abs() <= NESTED_SKEW_SECS.unsigned_abs()
         });
     if !fresh {
         return Err(bad("the device key's decision is stale"));
@@ -1054,7 +1054,7 @@ async fn nested_decision(
     if let Some(expires) = nested.get("expiresAt") {
         let live = expires
             .as_str()
-            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+            .and_then(crate::clock::parse)
             .is_some_and(|at| at > now);
         if !live {
             return Err(bad("the device key's decision has expired"));
@@ -1118,7 +1118,7 @@ pub(crate) async fn consent_decided(
     }
     let mut others = 0;
     let service = &state.payments.service;
-    let now = chrono::Utc::now();
+    let now = crate::clock::now();
     // The approval is spent here, whatever comes of it: one decision, one use.
     if approved {
         let spent = consent::consume_grant(
@@ -1126,7 +1126,7 @@ pub(crate) async fn consent_decided(
             &pending.requester_did,
             uris::PAY,
             &pending.digest,
-            u64::try_from(now.timestamp()).unwrap_or(0),
+            u64::try_from(crate::clock::unix_secs(now)).unwrap_or(0),
         )
         .await;
         let Ok(Some(grant)) = spent else {

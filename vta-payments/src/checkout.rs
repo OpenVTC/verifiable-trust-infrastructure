@@ -10,8 +10,8 @@
 //! never from text an agent supplied.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 
 use crate::model::PaymentReference;
 use crate::money::Money;
@@ -76,7 +76,8 @@ pub struct Quote {
     /// The kinds of credential the seller takes.
     pub accepted: Vec<CredentialKind>,
     /// When the request lapses.
-    pub expires_at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub expires_at: SystemTime,
     /// The protocol's own state, echoed back unchanged on completion.
     pub state: String,
 }
@@ -95,7 +96,7 @@ impl Quote {
     }
 
     /// Whether the request has lapsed at `now`.
-    pub fn is_expired(&self, now: DateTime<Utc>) -> bool {
+    pub fn is_expired(&self, now: SystemTime) -> bool {
         self.expires_at <= now
     }
 }
@@ -257,7 +258,7 @@ mod tests {
             amount: Money::new(100, Currency::new("USD").unwrap()),
             description: "one forecast".to_owned(),
             accepted: vec![CredentialKind::SharedPaymentToken],
-            expires_at: "2026-12-16T12:05:00Z".parse().unwrap(),
+            expires_at: crate::time::parse("2026-12-16T12:05:00Z").unwrap(),
             state: "challenge-1".to_owned(),
         }
     }
@@ -266,7 +267,7 @@ mod tests {
     fn a_fresh_quote_with_a_new_expiry_and_state_has_the_same_terms() {
         let first = quote();
         let mut fresh = quote();
-        fresh.expires_at = "2026-12-16T12:20:00Z".parse().unwrap();
+        fresh.expires_at = crate::time::parse("2026-12-16T12:20:00Z").unwrap();
         fresh.state = "challenge-2".to_owned();
         fresh.description = "one forecast (updated)".to_owned();
         assert!(first.same_terms(&fresh));
@@ -302,7 +303,7 @@ mod tests {
     #[test]
     fn a_quote_is_expired_from_its_expiry_onward() {
         let quote = quote();
-        assert!(!quote.is_expired("2026-12-16T12:04:59Z".parse().unwrap()));
-        assert!(quote.is_expired("2026-12-16T12:05:00Z".parse().unwrap()));
+        assert!(!quote.is_expired(crate::time::parse("2026-12-16T12:04:59Z").unwrap()));
+        assert!(quote.is_expired(crate::time::parse("2026-12-16T12:05:00Z").unwrap()));
     }
 }

@@ -23,10 +23,10 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vta_audit::SharedAuditSink;
 use vti_specs_payments::affinidi::payments as wire;
 
@@ -122,7 +122,7 @@ pub struct Waiting {
     /// `paymentApprovals`.
     pub approvals: u32,
     /// When the seller's request lapses.
-    pub expires_at: DateTime<Utc>,
+    pub expires_at: SystemTime,
     /// Whether the instrument's rules, as they stand, ask for a proof that
     /// the owner was verified on their device before this is approved.
     pub needs_proof: bool,
@@ -135,12 +135,11 @@ pub struct Waiting {
 #[async_trait::async_trait]
 pub trait Directory: Send + Sync {
     /// When the context at `path` was created; `None` when there is none.
-    async fn context_created_at(&self, path: &str)
-    -> Result<Option<DateTime<Utc>>, DirectoryError>;
+    async fn context_created_at(&self, path: &str) -> Result<Option<SystemTime>, DirectoryError>;
     /// When `did`'s live entry on the host's access list was made; `None`
     /// when it holds none. An entry deleted and made again answers the later
     /// time.
-    async fn entry_made_at(&self, did: &str) -> Result<Option<DateTime<Utc>>, DirectoryError>;
+    async fn entry_made_at(&self, did: &str) -> Result<Option<SystemTime>, DirectoryError>;
     /// Whether `did` still holds an entry on the host's access list.
     async fn holds_entry(&self, did: &str) -> Result<bool, DirectoryError> {
         Ok(self.entry_made_at(did).await?.is_some())
@@ -201,7 +200,7 @@ pub struct Standing {
     /// Who froze it.
     pub frozen_by: String,
     /// When. A decision is bound to this freeze and no later one.
-    pub frozen_at: DateTime<Utc>,
+    pub frozen_at: SystemTime,
     /// The reason given.
     pub reason: Option<String>,
 }
@@ -626,7 +625,7 @@ fn terms_to_wire(terms: &MandateTerms) -> Value {
             not_after,
         } => json!({
             "kind": "open",
-            "notAfter": not_after,
+            "notAfter": crate::time::rfc3339(*not_after),
             "policy": policy_to_wire(policy),
             "sellers": sellers,
         }),
@@ -637,7 +636,7 @@ fn terms_to_wire(terms: &MandateTerms) -> Value {
             not_after,
         } => json!({
             "kind": "closed",
-            "notAfter": not_after,
+            "notAfter": crate::time::rfc3339(*not_after),
             "reference": reference,
             "seller": seller,
             "amount": amount,
@@ -680,7 +679,7 @@ fn mandate_to_wire(mandate: &Mandate) -> Value {
         "instrumentId": mandate.instrument,
         "owner": mandate.owner,
         "agent": mandate.agent,
-        "issuedAt": mandate.issued_at,
+        "issuedAt": crate::time::rfc3339(mandate.issued_at),
         "terms": terms_to_wire(&mandate.terms),
     })
 }
@@ -737,7 +736,7 @@ fn mark_to_wire(reference: &PaymentReference, mark: &OwnerMark) -> Value {
 
 /// A receipt as kept. The engine removed what read as card data before it
 /// was stored; the document is bounded to what the schema carries.
-fn receipt_to_wire(receipt: &crate::checkout::Receipt, removed: Option<DateTime<Utc>>) -> Value {
+fn receipt_to_wire(receipt: &crate::checkout::Receipt, removed: Option<SystemTime>) -> Value {
     let mut wire = json!({
         "verified": receipt.verified,
         "document": bounded(&receipt.document, 65_536),
@@ -746,13 +745,14 @@ fn receipt_to_wire(receipt: &crate::checkout::Receipt, removed: Option<DateTime<
         wire["charge"] = json!(bounded(&receipt.charge, 256));
     }
     if let Some(removed) = removed {
-        wire["removedAt"] = json!(removed);
+        wire["removedAt"] = json!(crate::time::rfc3339(removed));
     }
     wire
 }
 
 fn payment_to_wire(record: &PaymentRecord) -> Value {
-    let at = |index: Option<&(DateTime<Utc>, PaymentState)>| index.map(|(at, _)| *at);
+    let at =
+        |index: Option<&(SystemTime, PaymentState)>| index.map(|(at, _)| crate::time::rfc3339(*at));
     let mut wire = json!({
         "reference": record.reference,
         "instrumentId": record.instrument,
@@ -1213,7 +1213,7 @@ impl Payments {
         &self,
         caller: &Caller<'_>,
         payload: &wire::instruments::enrol::v0_1::Payload,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<wire::instruments::enrol::v0_1::Response, ServiceError> {
         if !caller.capabilities.instrument_manage {
             return Err(self.refused(caller, actions::INSTRUMENT_ENROL, "-").await);
@@ -1437,7 +1437,7 @@ impl Payments {
         &self,
         caller: &Caller<'_>,
         payload: &wire::freeze::v0_1::Payload,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<wire::freeze::v0_1::Response, ServiceError> {
         let payload = from_wire(payload)?;
         if guard::check_json(&payload).is_err() {
@@ -1713,7 +1713,7 @@ impl Payments {
         &self,
         caller: &Caller<'_>,
         payload: &wire::scope::set::v0_1::Payload,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<wire::scope::set::v0_1::Response, ServiceError> {
         let payload = from_wire(payload)?;
         let id = text(&payload, "instrumentId")?;
@@ -1839,7 +1839,7 @@ impl Payments {
         &self,
         caller: &Caller<'_>,
         payload: &wire::mandates::create::v0_1::Payload,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<wire::mandates::create::v0_1::Response, ServiceError> {
         let payload = from_wire(payload)?;
         let id = text(&payload, "instrumentId")?;
@@ -1962,7 +1962,7 @@ impl Payments {
         &self,
         caller: &Caller<'_>,
         payload: &wire::pay::v0_1::Payload,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<wire::pay::v0_1::Response, ServiceError> {
         let payload = from_wire(payload)?;
         let (id, context, target) = (
@@ -2252,7 +2252,7 @@ impl Payments {
         &self,
         from: &str,
         to: &str,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<usize, ServiceError> {
         if from == to {
             return Ok(0);
@@ -2338,7 +2338,7 @@ impl Payments {
                     "rail": route.rail.as_str(),
                 });
                 if let Some(at) = payment.credential_expires_at {
-                    wire["expiresAt"] = json!(at);
+                    wire["expiresAt"] = json!(crate::time::rfc3339(at));
                 }
                 if let Some(quote) = &payment.quote {
                     wire["amount"] = json!(quote.amount);
@@ -2357,7 +2357,7 @@ impl Payments {
         &self,
         caller: &Caller<'_>,
         payload: &wire::credentials::revoke::v0_1::Payload,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<wire::credentials::revoke::v0_1::Response, ServiceError> {
         let payload = from_wire(payload)?;
         let id = text(&payload, "instrumentId")?;
@@ -2396,7 +2396,7 @@ impl Payments {
         caller: &Caller<'_>,
         id: &str,
         reference: &PaymentReference,
-        now: DateTime<Utc>,
+        now: SystemTime,
         cause: Option<&str>,
     ) -> Result<Revoked, ServiceError> {
         let action = actions::CREDENTIAL_REVOKE;
@@ -2473,7 +2473,7 @@ impl Payments {
     /// Revokes what can still be revoked under a frozen instrument. Answers
     /// how many payments ended. Best effort: a rail that cannot be reached
     /// leaves its payments for another freeze or the owner's own revocation.
-    async fn revoke_under_freeze(&self, caller: &Caller<'_>, id: &str, now: DateTime<Utc>) -> u64 {
+    async fn revoke_under_freeze(&self, caller: &Caller<'_>, id: &str, now: SystemTime) -> u64 {
         let payments = match self.stores.payments(id).await {
             Ok(payments) => payments,
             Err(error) => {
@@ -2561,7 +2561,7 @@ impl Payments {
     /// change, and never from one its owner has flagged. The audit row for an
     /// instrument is written before its first removal; with no row, nothing
     /// of that instrument's is removed.
-    pub async fn sweep_retention(&self, now: DateTime<Utc>) -> Result<usize, ServiceError> {
+    pub async fn sweep_retention(&self, now: SystemTime) -> Result<usize, ServiceError> {
         let no_context = |_: &str| false;
         let sweeper = Caller {
             did: "system:sweeper",
@@ -2576,7 +2576,7 @@ impl Payments {
                 continue;
             };
             let id = &record.instrument.id;
-            let cutoff = now - chrono::Duration::days(i64::from(days));
+            let cutoff = now - crate::time::days(u64::from(days));
             let mut due = Vec::new();
             for payment in self.stores.payments(id).await? {
                 let kept = payment
@@ -2704,12 +2704,12 @@ impl Payments {
         if !may {
             return Err(self.refused(caller, action, id).await);
         }
-        let instant = |name: &str| -> Result<Option<DateTime<Utc>>, ServiceError> {
+        let instant = |name: &str| -> Result<Option<SystemTime>, ServiceError> {
             match payload.get(name).and_then(Value::as_str) {
                 None => Ok(None),
-                Some(text) => DateTime::parse_from_rfc3339(text)
-                    .map(|at| Some(at.with_timezone(&Utc)))
-                    .map_err(|_| ServiceError::Malformed("not an instant")),
+                Some(text) => crate::time::parse(text)
+                    .map(Some)
+                    .ok_or(ServiceError::Malformed("not an instant")),
             }
         };
         let (from, to) = (instant("from")?, instant("to")?);
@@ -2725,8 +2725,8 @@ impl Payments {
         // A cursor is the period it was issued for and the last reference.
         let period = format!(
             "{}~{}",
-            from.map(|at| at.timestamp()).unwrap_or(i64::MIN),
-            to.map(|at| at.timestamp()).unwrap_or(i64::MAX)
+            from.map(crate::time::unix_secs).unwrap_or(i64::MIN),
+            to.map(crate::time::unix_secs).unwrap_or(i64::MAX)
         );
         let after = match payload.get("cursor").and_then(Value::as_str) {
             None => None,
@@ -2771,7 +2771,7 @@ impl Payments {
                     .rev()
                     .take(64)
                     .rev()
-                    .map(|(at, state)| json!({"at": at, "state": state_to_wire(*state)}))
+                    .map(|(at, state)| json!({"at": crate::time::rfc3339(*at), "state": state_to_wire(*state)}))
                     .collect();
                 let mut entry = json!({"payment": payment_to_wire(payment), "history": history});
                 if let Some(receipt) = &payment.receipt {
@@ -2799,7 +2799,7 @@ impl Payments {
         &self,
         caller: &Caller<'_>,
         payload: &wire::cancel::v0_1::Payload,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<wire::cancel::v0_1::Response, ServiceError> {
         let payload = from_wire(payload)?;
         let id = text(&payload, "instrumentId")?;
@@ -2849,7 +2849,7 @@ impl Payments {
         &self,
         caller: &Caller<'_>,
         payload: &wire::budget::usage::v0_1::Payload,
-        now: DateTime<Utc>,
+        now: SystemTime,
     ) -> Result<wire::budget::usage::v0_1::Response, ServiceError> {
         if !caller.capabilities.instrument_read {
             return Err(ServiceError::PermissionDenied);
@@ -2929,7 +2929,7 @@ impl Payments {
 }
 
 /// Whether a record was created by this request and not read from the store.
-fn read_is_new(record: &PaymentRecord, now: DateTime<Utc>) -> bool {
+fn read_is_new(record: &PaymentRecord, now: SystemTime) -> bool {
     record.state == PaymentState::Requested
         && record.history.first().is_some_and(|(at, _)| *at == now)
 }

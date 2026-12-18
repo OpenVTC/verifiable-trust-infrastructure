@@ -15,8 +15,8 @@
 //! Nothing here can hold a card number: the stored types have no field for
 //! one, and every record is run through [`guard`] before it is written.
 
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::time::SystemTime;
 use vti_common::error::AppError;
 use vti_common::store::{Batch, KeyspaceHandle, Store};
 
@@ -75,7 +75,8 @@ pub struct InstrumentRecord {
     pub pending_rail: Option<RailId>,
     /// When the instrument was given its scope. A scope names a context as
     /// it existed then: one created later at the same path is not it.
-    pub scope_since: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub scope_since: SystemTime,
 }
 
 /// How a community instrument is governed: by the administrators of the
@@ -105,7 +106,8 @@ pub struct FreezeMark {
     /// The party that froze it.
     pub by: String,
     /// When.
-    pub at: DateTime<Utc>,
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    pub at: SystemTime,
     /// The reason given, already bounded and checked for card data.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -348,11 +350,11 @@ mod tests {
     use crate::mandate::{MandateTerms, SellerRule};
     use crate::model::{InstrumentKind, InstrumentStatus, PaymentState, Scope};
     use crate::money::{Currency, Money};
-    use chrono::{DateTime, Duration, Utc};
     use std::collections::BTreeMap;
+    use std::time::SystemTime;
 
-    fn now() -> DateTime<Utc> {
-        "2026-12-16T12:00:00Z".parse().unwrap()
+    fn now() -> SystemTime {
+        crate::time::parse("2026-12-16T12:00:00Z").unwrap()
     }
 
     fn usd(amount: u64) -> Money {
@@ -411,7 +413,7 @@ mod tests {
             terms: MandateTerms::Open {
                 policy: policy(),
                 sellers: SellerRule::AnyVerified,
-                not_after: now() + Duration::days(1),
+                not_after: now() + crate::time::days(1),
             },
         }
     }
@@ -432,7 +434,7 @@ mod tests {
             reference: PaymentReference::new(reference).unwrap(),
             amount: usd(amount),
             seller: "seller".to_owned(),
-            expires_at: now() + Duration::minutes(15),
+            expires_at: now() + crate::time::minutes(15),
             mandate: None,
         };
         ledger.authorize(&policy(), &request, now()).unwrap();

@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
-use chrono::{DateTime, Duration, Utc};
+use std::time::SystemTime;
 
 use crate::checkout::{
     CheckoutDescriptor, CheckoutError, CheckoutOutcome, CheckoutProtocol, Quote, Receipt, Seller,
@@ -35,9 +35,9 @@ enum Fault {
 
 #[derive(Debug)]
 struct State {
-    now: DateTime<Utc>,
+    now: SystemTime,
     prices: BTreeMap<String, (Money, String)>,
-    quotes: BTreeMap<String, DateTime<Utc>>,
+    quotes: BTreeMap<String, SystemTime>,
     paid: BTreeMap<PaymentReference, Receipt>,
     failed: BTreeMap<PaymentReference, String>,
     held: BTreeSet<PaymentReference>,
@@ -55,7 +55,7 @@ pub struct SimulatedSeller {
 
 impl SimulatedSeller {
     /// A seller with an empty price list, whose clock reads `now`.
-    pub fn new(rail: Arc<SimulatedRail>, now: DateTime<Utc>) -> Self {
+    pub fn new(rail: Arc<SimulatedRail>, now: SystemTime) -> Self {
         Self {
             rail,
             state: Mutex::new(State {
@@ -80,7 +80,7 @@ impl SimulatedSeller {
     }
 
     /// Moves the seller's clock.
-    pub fn set_now(&self, now: DateTime<Utc>) {
+    pub fn set_now(&self, now: SystemTime) {
         self.state().now = now;
     }
 
@@ -156,7 +156,7 @@ impl CheckoutProtocol for SimulatedSeller {
             .ok_or_else(|| CheckoutError::Malformed("nothing is sold there".to_owned()))?;
         state.serial += 1;
         let quote_state = format!("sim-quote-{}", state.serial);
-        let expires_at = state.now + Duration::minutes(5);
+        let expires_at = state.now + crate::time::minutes(5);
         state.quotes.insert(quote_state.clone(), expires_at);
         let identity = if state.signs {
             SellerIdentity::Verified {

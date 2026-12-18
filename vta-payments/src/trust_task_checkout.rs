@@ -12,10 +12,10 @@
 //! `did:…?surface=<surfaceId>&point=<pointId>[&request=<requestId>]`.
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::time::SystemTime;
 use vti_specs_payments::affinidi::payments::seller as wire;
 
 use crate::checkout::{
@@ -238,11 +238,10 @@ impl<M: SellerMessenger> CheckoutProtocol for TrustTaskCheckout<M> {
             .await
             .map_err(before_paying("quote"))
             .and_then(|r| serde_json::to_value(r).map_err(|_| CheckoutError::Unavailable))?;
-        let expires_at: DateTime<Utc> =
-            quoted["expiresAt"]
-                .as_str()
-                .and_then(|t| t.parse().ok())
-                .ok_or_else(|| CheckoutError::Malformed("a quote with no expiry".to_owned()))?;
+        let expires_at: SystemTime = quoted["expiresAt"]
+            .as_str()
+            .and_then(crate::time::parse)
+            .ok_or_else(|| CheckoutError::Malformed("a quote with no expiry".to_owned()))?;
         let text = |value: &Value| value.as_str().map(reason).unwrap_or_default();
         Ok(Quote {
             seller: Seller {
