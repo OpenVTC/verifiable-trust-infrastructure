@@ -8,6 +8,7 @@
 //! | `member.join.review` | a join request is referred for review (`admission: review`) | `vtc/join-requests/decide` `approved` | `… rejected` |
 //! | `vetting.withdrawal.review` | a withdrawn vetting statement leaves a current membership resting on it (`needsReview`) | keep the member | `vtc/members/admin-remove` |
 //! | `events.report.review` | a member reports a community event (`vtc/events/report`, VTI-EVT-081), one item per event while open | cancel the event | dismiss the reports |
+//! | `rooms.didRetirement.review` | a removed community room's DID is still held by the community's VTA, which refused to delete it or could not be asked for more than a day (#3179), one item per room DID | ask the VTA again (`vta/webvh/dids/delete/1.0`); stays open on a refusal | dismiss (never raised again for that DID) |
 //!
 //! No wire task changes. Each item's `typeUri` names a **record type** — never
 //! sent, never dispatched, like a grants review's — and its payload is that
@@ -71,9 +72,9 @@ use crate::server::AppState;
 /// signed request's `expiresAt`; the wire never shows it.
 const QUEUE_HORIZON_SECS: u64 = 10 * 365 * 24 * 3600;
 
-/// `queue-done:<key>` — a vetting review decided in the action list, so the
-/// sweeper never raises the same withdrawal for the same member again once
-/// the item has left the 30-day history.
+/// `queue-done:<key>` — a vetting review decided in the action list, or a room
+/// DID retirement review dismissed there, so the sweeper never raises the same
+/// record again once the item has left the 30-day history.
 const DONE_PREFIX: &str = "queue-done:";
 
 /// The record type an act's items are raised under.
@@ -83,6 +84,7 @@ pub(crate) fn type_uri(act: Act) -> &'static str {
         Act::JoinReview => summary::JOIN_REVIEW_URI,
         Act::VettingReview => summary::VETTING_REVIEW_URI,
         Act::EventReportReview => summary::EVENT_REPORT_REVIEW_URI,
+        Act::RoomDidRetirementReview => summary::ROOM_DID_RETIREMENT_REVIEW_URI,
         _ => "",
     }
 }
@@ -101,6 +103,10 @@ fn vetting_key(issuer: &str, statement_id: &str, member: &str) -> String {
 
 fn event_report_key(event_id: &str) -> String {
     format!("eventReport:{event_id}")
+}
+
+fn room_did_key(did: &str) -> String {
+    format!("roomDid:{did}")
 }
 
 fn done_key(key: &str) -> String {
@@ -337,6 +343,15 @@ async fn resolution(state: &AppState, rec: &ActionRecord) -> Result<Resolution, 
                 Some(_) => Resolution::Pending,
             }
         }
+        Act::RoomDidRetirementReview => match state.community_rooms.room(&s("roomId")).await? {
+            None => Resolution::Gone("the room's record no longer exists".into()),
+            Some(r) if r.status.did_retirement_pending.is_some() => Resolution::Pending,
+            // Nothing left to retire: the community's own retry succeeded.
+            Some(_) => Resolution::Decided {
+                approved: true,
+                by: None,
+            },
+        },
         _ => Resolution::Pending,
     })
 }
@@ -433,11 +448,12 @@ pub(super) async fn decide(
                     latest.closed_message = reason.filter(|r| !r.trim().is_empty());
                 }
                 latest.result = Some(result);
-                if latest.act == Act::VettingReview
+                if (latest.act == Act::VettingReview
+                    || (latest.act == Act::RoomDidRetirementReview && !approve))
                     && let Some(key) = latest.queue_key.as_deref()
                 {
                     // Decided here: never raised again for this withdrawal and
-                    // this member.
+                    // this member, or for this room DID once dismissed.
                     state
                         .admin_actions_ks
                         .insert_raw(done_key(key), latest.id.as_bytes().to_vec())
@@ -613,6 +629,30 @@ async fn execute(
             };
             outcome.map_err(|e| e.to_string())
         }
+        Act::RoomDidRetirementReview => {
+            use crate::rooms::community_lifecycle::{self as lifecycle, Retirement};
+            let id = p["roomId"].as_str().unwrap_or_default().to_string();
+            if !approve {
+                // The community keeps asking by itself; nobody is asked again.
+                return Ok(json!({ "roomId": id, "dismissed": true }));
+            }
+            match lifecycle::retry_retirement(state, &id, vti_rooms::clock::now()).await {
+                Ok(Some(Retirement::Retired(note))) => {
+                    Ok(json!({ "roomId": id, "retired": true, "note": note }))
+                }
+                // Nothing pending: retired already.
+                Ok(None) => Ok(json!({ "roomId": id, "retired": true })),
+                Ok(Some(Retirement::Refused { code, message })) => Err(format!(
+                    "the community's VTA still refuses to delete {id}: {code} {message}. {}",
+                    lifecycle::retirement_fix(&id)
+                )),
+                Ok(Some(Retirement::Unavailable(m))) => Err(format!(
+                    "the community's VTA could not be asked to delete {id}: {m}. Try again once \
+                     it is reachable; the community also keeps asking by itself"
+                )),
+                Err(e) => Err(e.to_string()),
+            }
+        }
         _ => Err("not a queue item".into()),
     }
 }
@@ -649,6 +689,66 @@ pub(crate) async fn raise_event_report(
         },
     )
     .await
+}
+
+// ─── a removed room's DID ────────────────────────────────────────────────
+
+fn room_did_spec(
+    room: &crate::rooms::community::OwnedRoom,
+    pending: &crate::rooms::community_lifecycle::PendingRetirement,
+) -> QueueSpec {
+    use crate::rooms::community_lifecycle as lifecycle;
+    let act = Act::RoomDidRetirementReview;
+    let mut payload = json!({
+        "roomId": pending.did,
+        "label": room.label,
+        "since": pending.since,
+        "command": lifecycle::retirement_command(&pending.did),
+        "instructions": lifecycle::retirement_fix(&pending.did),
+    });
+    match &pending.refusal {
+        Some(r) => {
+            payload["outcome"] = json!(format!("it refused, {}", r.code));
+            payload["code"] = json!(r.code);
+            payload["message"] = json!(r.message);
+        }
+        None => {
+            payload["outcome"] = json!(format!(
+                "nothing — it could not be reached for more than a day ({})",
+                pending
+                    .progress
+                    .last_error
+                    .as_deref()
+                    .unwrap_or("no answer")
+            ));
+        }
+    }
+    QueueSpec {
+        act,
+        key: room_did_key(&pending.did),
+        requester: String::new(),
+        subject: pending.did.clone(),
+        stake: act.default_stake(),
+        payload,
+        summary: format!("Retire the DID of the removed room {}", room.label),
+    }
+}
+
+/// Raise the review of a removed room's DID the community's VTA has not deleted, unless one
+/// is open for it already or one was dismissed: one item per room DID (#3179).
+pub(crate) async fn raise_room_did_retirement(
+    state: &AppState,
+    room: &crate::rooms::community::OwnedRoom,
+    pending: &crate::rooms::community_lifecycle::PendingRetirement,
+) -> Result<Option<String>, AppError> {
+    let mut spec = room_did_spec(room, pending);
+    spec.requester = community_did(state).await;
+    raise(state, spec).await
+}
+
+/// The community's own retry deleted the room's DID: close its review, if one is open.
+pub(crate) async fn room_did_retired(state: &AppState, did: &str) {
+    settle_key(state, &room_did_key(did)).await;
 }
 
 // ─── closing by another route ────────────────────────────────────────────
@@ -932,6 +1032,19 @@ pub(crate) async fn reconcile(state: &AppState) -> Result<(), AppError> {
         .is_empty()
     {
         try_raise_vetting_reviews(state, Some(&open)).await?;
+    }
+    let now = vti_rooms::clock::now();
+    for room in state.community_rooms.rooms().await? {
+        if let Some(pending) = crate::rooms::community_lifecycle::needs_review(&room, now)
+            && !open.contains(&room_did_key(&pending.did))
+        {
+            // One room's failure leaves the others' items still raised; the next
+            // reconcile tries it again.
+            if let Err(e) = raise_room_did_retirement(state, &room, pending).await {
+                tracing::warn!(room = %room.room_id, error = %e,
+                    "could not raise the review of a removed room's DID");
+            }
+        }
     }
     Ok(())
 }

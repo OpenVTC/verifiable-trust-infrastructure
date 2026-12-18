@@ -1074,7 +1074,8 @@ pub struct CommunityRoomChangedData {
     /// `memberRemoved`, `offerWithdrawn`, `authorityRenewed`,
     /// `authorityRenewalFailed`, or — a room's owner lifecycle — `archived`,
     /// `unarchived`, `removalScheduled`, `removedNow`, `removalCancelled`,
-    /// `purgeStarted`, `removed` or `memberRestored`.
+    /// `purgeStarted`, `removed`, `memberRestored` or `didRetired` (the room's DID
+    /// deleted at the VTA by a retry after the purge).
     pub event: String,
     /// The room: its DID.
     pub room_id: String,

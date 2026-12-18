@@ -37,6 +37,7 @@ import {
   KIND_JOIN_REVIEW,
   KIND_VETTING_REVIEW,
   KIND_EVENT_REPORT_REVIEW,
+  KIND_ROOM_DID_RETIREMENT_REVIEW,
   wireDigest,
 } from "./action-summary";
 import type { ActionSummaryWire } from "./action-summary";
@@ -624,6 +625,13 @@ export function decisionLabels(action: Pick<Action, "kind">): DecisionLabels {
       return {
         approve: "Cancel the event",
         decline: "Dismiss report",
+        declineReason: "Why dismiss it? (optional; kept in the audit record)",
+        declineReasonRequired: false,
+      };
+    case KIND_ROOM_DID_RETIREMENT_REVIEW:
+      return {
+        approve: "Ask the VTA again",
+        decline: "Dismiss",
         declineReason: "Why dismiss it? (optional; kept in the audit record)",
         declineReasonRequired: false,
       };

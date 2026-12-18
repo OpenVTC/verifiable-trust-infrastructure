@@ -495,6 +495,23 @@ impl KeyHolder {
         payload: Value,
         timeout: Duration,
     ) -> Result<Value, HolderError> {
+        match self.ask_answered(type_uri, payload, timeout).await? {
+            Ok(response) => Ok(response),
+            Err(error) => Err(HolderError::Refused {
+                code: error["code"].as_str().unwrap_or("unknown").to_string(),
+                message: error["message"].as_str().unwrap_or("").to_string(),
+            }),
+        }
+    }
+
+    /// [`Self::ask`], with a refusal's whole `trust-task-error` payload — `details`
+    /// included — for a caller that must read more than its code.
+    pub async fn ask_answered(
+        &self,
+        type_uri: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Result<Value, Value>, HolderError> {
         let reply = self
             .0
             .exchange(type_uri, &payload, timeout)
@@ -508,13 +525,7 @@ impl KeyHolder {
                 )),
             })?;
         if reply.type_uri.slug() == "trust-task-error" {
-            return Err(HolderError::Refused {
-                code: reply.payload["code"]
-                    .as_str()
-                    .unwrap_or("unknown")
-                    .to_string(),
-                message: reply.payload["message"].as_str().unwrap_or("").to_string(),
-            });
+            return Ok(Err(reply.payload));
         }
         if reply.type_uri.to_string() != format!("{type_uri}#response") {
             return Err(HolderError::Unavailable(format!(
@@ -522,7 +533,7 @@ impl KeyHolder {
                 reply.type_uri
             )));
         }
-        Ok(reply.payload)
+        Ok(Ok(reply.payload))
     }
 }
 
