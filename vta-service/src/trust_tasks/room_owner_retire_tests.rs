@@ -1,0 +1,1147 @@
+// `rooms/owner/retire/0.1` (VTI-VTA-021, VTI-KEY-064) against the stub room host: a room
+// whose identifier is a serverless `did:webvh` this VTA minted and holds the keys of, owned
+// by a persona holding the room's `admin` grant.
+
+use super::*;
+use crate::operations::room_retirement;
+
+/// An owner's VTA holding a `did:webvh` room.
+struct Retiring {
+    state: AppState,
+    _dir: tempfile::TempDir,
+    member: String,
+    room: String,
+    room_key: String,
+    host: StubHost,
+}
+
+/// A room minted as a serverless `did:webvh` in context `rooms` with `pre_rotation` keys
+/// committed, and — when `admin` — the owner persona's `admin` grant and membership in the
+/// vault.
+async fn retiring(pre_rotation: u32, admin: bool) -> Retiring {
+    let (mut state, dir) = crate::test_support::build_signing_test_app_state().await;
+    let member = crate::test_support::seed_holder_key(&state, OWNER_KEY_PATH, None).await;
+    crate::contexts::create_context(&state.contexts_ks, "rooms", "Rooms")
+        .await
+        .expect("create context");
+
+    let vta_did = state.config.read().await.vta_did.clone().unwrap();
+    let (host, host_doc) = start_host(vta_did).await;
+    let mut resolver = affinidi_did_resolver_cache_sdk::DIDCacheClient::new(
+        affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
+    )
+    .await
+    .unwrap();
+    resolver
+        .add_did_document(&host.did, serde_json::from_value(host_doc).unwrap())
+        .await;
+
+    let created = {
+        let config = state.config.read().await.clone();
+        let deps =
+            crate::operations::did_webvh::CreateDidWebvhDeps::from_app_state(&state, &config, &resolver);
+        crate::operations::did_webvh::create_did_webvh(
+            &deps,
+            &crate::test_support::super_admin_claims(),
+            crate::operations::did_webvh::CreateDidWebvhParams {
+                context_id: "rooms".into(),
+                server_id: None,
+                url: Some("https://example.com/rooms/northwind/did.jsonl".into()),
+                path_mode: vta_sdk::protocols::did_management::create::WebvhPathMode::default(),
+                domain: None,
+                label: Some("room".into()),
+                portable: false,
+                add_mediator_service: false,
+                add_tsp_service: Some(false),
+                additional_services: None,
+                pre_rotation_count: pre_rotation,
+                did_document: None,
+                did_log: None,
+                set_primary: false,
+                pre_derived: None,
+                signing_key_id: None,
+                ka_key_id: None,
+                template: None,
+                template_context: None,
+                template_vars: Default::default(),
+                is_vta_identity: false,
+                did_method: None,
+                scid_also_known_as: None,
+            },
+            "test",
+        )
+        .await
+        .expect("mint the room's did:webvh")
+    };
+    state.did_resolver = Some(resolver);
+    let room = created.did.clone();
+
+    if admin {
+        let issuer = vti_rooms_dtg::test_support::Party::new();
+        let now = crate::clock::now();
+        let mut vac = DTGCredential::new_vac(
+            room.clone(),
+            dtg_credentials::IssuerScope::Public,
+            member.clone(),
+            room.clone(),
+            vec!["read".into(), "write".into(), "admin".into()],
+            now - std::time::Duration::from_mins(1),
+            now + crate::clock::days(30),
+        )
+        .unwrap()
+        .with_id("urn:uuid:vac-owner");
+        vac.sign(&issuer.secret, None).await.unwrap();
+        let mut vmc = DTGCredential::new_vmc(
+            room.clone(),
+            dtg_credentials::IssuerScope::Public,
+            member.clone(),
+            now - std::time::Duration::from_mins(1),
+            Some(now + crate::clock::days(30)),
+            false,
+        );
+        vmc.sign(&issuer.secret, None).await.unwrap();
+        vault(&state, AUTHORITY_TYPE, &room, &vac).await;
+        vault(&state, MEMBERSHIP_TYPE, &room, &vmc).await;
+    }
+
+    Retiring {
+        state,
+        _dir: dir,
+        member,
+        room,
+        room_key: created.signing_key_id,
+        host,
+    }
+}
+
+async fn retire_with(r: &Retiring, key: &str) -> Value {
+    body(
+        crate::trust_tasks::room_owner_retire::handle_retire(
+            &r.state,
+            &crate::test_support::super_admin_claims(),
+            request(
+                vta_sdk::trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1,
+                serde_json::json!({
+                    "roomId": r.room, "signingKeyId": key, "hosts": [r.host.did],
+                    "reason": "the deal closed",
+                }),
+            ),
+        )
+        .await,
+    )
+}
+
+async fn retire(r: &Retiring) -> Value {
+    retire_with(r, &r.room_key).await
+}
+
+/// The last line of the room's log as this VTA keeps it.
+async fn log_head(r: &Retiring) -> Value {
+    let log = crate::webvh_store::get_did_log(&r.state.webvh_ks, &r.room)
+        .await
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(log.lines().rfind(|l| !l.trim().is_empty()).unwrap()).unwrap()
+}
+
+async fn record(r: &Retiring) -> Option<room_retirement::Retirement> {
+    room_retirement::get(&r.state.room_groups_ks, &r.room)
+        .await
+        .unwrap()
+}
+
+/// VTI-VTA-021, VTI-KEY-064, `rooms/owner/retire/0.1` items 3 – 9: the final list withdraws
+/// the room and is in force at the host, the log ends in a deactivation, the group state is
+/// forgotten, and the room's keys are gone for good.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_retires_the_room_end_to_end() {
+    let r = retiring(0, true).await;
+    // Group state the retirement must forget.
+    let created = body(
+        handle_create(
+            &r.state,
+            &crate::test_support::super_admin_claims(),
+            request(
+                vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_CREATE_0_1,
+                serde_json::json!({
+                    "roomId": r.room, "signingKeyId": r.room_key, "member": r.member,
+                }),
+            ),
+        )
+        .await,
+    );
+    assert!(created["type"].as_str().unwrap().ends_with("#response"), "{created}");
+    assert!(
+        !crate::operations::room_groups::holders(&r.state.room_groups_ks, &r.room)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let scid_record = crate::webvh_store::get_did(&r.state.webvh_ks, &r.room)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    let p = &out["payload"];
+    assert_eq!(p["roomId"], r.room);
+    // Item 4: one `room` withdrawal on the final list.
+    let entries = p["list"]["entries"].as_array().unwrap();
+    assert!(
+        entries.iter().any(|e| e["kind"] == "room" && e.get("until").is_none()),
+        "{p}"
+    );
+    // Item 5: delivered and in force at the host.
+    assert_eq!(p["deliveries"][0]["host"], r.host.did);
+    assert_eq!(p["deliveries"][0]["outcome"], "accepted", "{p}");
+    assert_eq!(p["deliveries"][0]["head"], p["head"]);
+    let at_host = r.host.state.lock().unwrap().lists.last().cloned().unwrap();
+    assert_eq!(at_host, p["list"]);
+    // Item 6: the log is deactivated, with pre-rotation ended before it.
+    let head = log_head(&r).await;
+    assert_eq!(head["parameters"]["deactivated"], true, "{head}");
+    assert_eq!(p["deactivation"]["method"], "webvh");
+    let entry: Value =
+        serde_json::from_str(p["deactivation"]["logEntry"].as_str().unwrap()).unwrap();
+    assert_eq!(entry, head);
+    // One entry: the deactivation after the genesis entry.
+    assert!(head["versionId"].as_str().unwrap().starts_with("2-"), "{head}");
+    // The identifier's record and log stay: withdrawing them is an administrator's act.
+    assert!(
+        crate::webvh_store::get_did(&r.state.webvh_ks, &r.room)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // Item 7: the group state is forgotten.
+    assert!(
+        crate::operations::room_groups::holders(&r.state.room_groups_ks, &r.room)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Item 8: the room key's record is gone, no handle of the log is live, and the key's
+    // derivation path is refused.
+    assert!(
+        r.state
+            .keys_ks
+            .get_raw(crate::keys::store_key(&r.room_key))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let live = r
+        .state
+        .keys_ks
+        .prefix_keys(format!("webvh:{}:", scid_record.scid).into_bytes())
+        .await
+        .unwrap();
+    assert!(live.is_empty(), "a handle of the retired log is still live");
+    let handles =
+        crate::operations::did_webvh::webvh_keys::all_handles(&r.state.keys_ks, &scid_record.scid)
+            .await
+            .unwrap();
+    assert!(!handles.is_empty());
+    for h in &handles {
+        let refused = crate::operations::key_custody::refuse_retired_path(
+            &r.state.keys_ks,
+            &crate::test_support::super_admin_claims(),
+            &h.derivation_path,
+            None,
+            &r.state.audit_sink,
+            "test",
+        )
+        .await;
+        assert!(refused.is_err(), "the path of `{}` is not retired", h.label);
+    }
+    let rec = record(&r).await.unwrap();
+    assert!(rec.complete());
+}
+
+/// *Repeats*: the same `retiredAt`, list, head and deactivation; nothing signed again; the
+/// kept list delivered to the request's hosts once more.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_a_repeat_answers_from_the_record() {
+    let r = retiring(0, true).await;
+    let first = retire(&r).await;
+    assert!(first["type"].as_str().unwrap().ends_with("#response"), "{first}");
+    let log_before = crate::webvh_store::get_did_log(&r.state.webvh_ks, &r.room)
+        .await
+        .unwrap();
+    let delivered_before = r.host.state.lock().unwrap().lists.len();
+
+    let again = retire(&r).await;
+    assert!(again["type"].as_str().unwrap().ends_with("#response"), "{again}");
+    for field in ["roomId", "retiredAt", "list", "head", "deactivation"] {
+        assert_eq!(first["payload"][field], again["payload"][field], "{field}");
+    }
+    assert_eq!(
+        crate::webvh_store::get_did_log(&r.state.webvh_ks, &r.room)
+            .await
+            .unwrap(),
+        log_before,
+        "a repeat appended to the log"
+    );
+    assert_eq!(again["payload"]["deliveries"][0]["outcome"], "accepted");
+    assert_eq!(
+        r.host.state.lock().unwrap().lists.len(),
+        delivered_before + 1,
+        "the kept list was not delivered again"
+    );
+}
+
+/// Item 6, serverless: the deactivating entry is returned to publish, unpublished.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_key_064_a_serverless_room_returns_its_entry() {
+    let r = retiring(0, true).await;
+    let out = retire(&r).await;
+    let d = &out["payload"]["deactivation"];
+    assert_eq!(d["serverless"], true, "{out}");
+    assert_eq!(d["published"], false);
+    let entry: Value = serde_json::from_str(d["logEntry"].as_str().unwrap()).unwrap();
+    assert_eq!(entry["parameters"]["deactivated"], true, "{entry}");
+    assert_eq!(entry["state"]["id"], r.room);
+    // Nothing for the retry owner to publish.
+    assert!(
+        room_retirement::unpublished(&r.state.room_groups_ks)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Item 2: `noSigningKey` before anything is signed or recorded.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_refuses_a_key_it_will_not_name() {
+    let r = retiring(0, true).await;
+    let out = retire_with(&r, "no-such-key").await;
+    assert_eq!(
+        out["payload"]["code"], "rooms/owner/retire:noSigningKey",
+        "{out}"
+    );
+    assert!(record(&r).await.is_none());
+    assert_ne!(log_head(&r).await["parameters"]["deactivated"], true);
+    assert!(r.host.state.lock().unwrap().lists.is_empty());
+}
+
+/// Item 2, VTI-VTA-021: a caller for whom this VTA holds no `admin` grant of the room is not
+/// its owner, whatever authority it holds over identifiers — `noAuthority`, nothing signed.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_refuses_a_caller_who_is_not_the_owner() {
+    let r = retiring(0, false).await;
+    let out = retire(&r).await;
+    assert_eq!(
+        out["payload"]["code"], "rooms/owner/retire:noAuthority",
+        "{out}"
+    );
+    assert!(record(&r).await.is_none());
+    assert_ne!(log_head(&r).await["parameters"]["deactivated"], true);
+    assert!(
+        r.state
+            .keys_ks
+            .get_raw(crate::keys::store_key(&r.room_key))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// Item 3: from the retirement on, every other owner act for the room is refused as a request
+/// naming a key this VTA does not hold.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_refuses_every_other_owner_act_afterwards() {
+    let r = retiring(0, true).await;
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+
+    let revoked = body(
+        crate::trust_tasks::room_owner_revoke::handle_revoke(
+            &r.state,
+            &crate::test_support::super_admin_claims(),
+            request(
+                vta_sdk::trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2,
+                serde_json::json!({
+                    "roomId": r.room, "signingKeyId": r.room_key, "hosts": [r.host.did],
+                }),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(
+        revoked["payload"]["code"], "rooms/owner/revoke:noSigningKey",
+        "{revoked}"
+    );
+    let created = body(
+        handle_create(
+            &r.state,
+            &crate::test_support::super_admin_claims(),
+            request(
+                vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_CREATE_0_1,
+                serde_json::json!({
+                    "roomId": r.room, "signingKeyId": r.room_key, "member": r.member,
+                }),
+            ),
+        )
+        .await,
+    );
+    assert!(
+        !created["type"].as_str().unwrap().ends_with("#response"),
+        "group/create ran for a retired room: {created}"
+    );
+}
+
+/// Item 3 holds from the moment the retirement is recorded, before anything is signed: a
+/// retirement cut off there still refuses every other act, and a repeat resumes it.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_a_recorded_retirement_refuses_and_resumes() {
+    let r = retiring(0, true).await;
+    let key = crate::operations::keys::require_key_nameable(
+        &r.state.keys_ks,
+        &r.state.acl_ks,
+        &crate::test_support::super_admin_claims(),
+        &r.room_key,
+    )
+    .await
+    .unwrap();
+    let document = held_document(&r).await;
+    // A record as kept before the record named its verification method: resuming it
+    // re-derives the method from the key and the held document while the key exists.
+    room_retirement::keep(
+        &r.state.room_groups_ks,
+        &room_retirement::Retirement {
+            room_id: r.room.clone(),
+            retired_at: vta_sdk::tt_time::now_rfc3339_secs(),
+            signing_key_id: r.room_key.clone(),
+            signing_key_record: key.key_id.clone(),
+            key_context: key.context_id.clone(),
+            persona: r.member.clone(),
+            verification_method: None,
+            list: None,
+            deactivation: None,
+            keys_retired: false,
+        },
+    )
+    .await
+    .unwrap();
+    let revoked = body(
+        crate::trust_tasks::room_owner_revoke::handle_revoke(
+            &r.state,
+            &crate::test_support::super_admin_claims(),
+            request(
+                vta_sdk::trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2,
+                serde_json::json!({
+                    "roomId": r.room, "signingKeyId": r.room_key, "hosts": [r.host.did],
+                }),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(revoked["payload"]["code"], "rooms/owner/revoke:noSigningKey");
+
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    let rec = record(&r).await.unwrap();
+    assert!(rec.complete());
+    assert_eq!(
+        rec.verification_method.as_deref(),
+        Some(assertion_method_of(&r, &document).as_str())
+    );
+    assert_eq!(log_head(&r).await["parameters"]["deactivated"], true);
+    assert_list_verifies(&r, &document, &out["payload"]["list"]).await;
+}
+
+/// The room's document as this VTA holds it, before anything is retired.
+async fn held_document(r: &Retiring) -> Value {
+    crate::operations::persona::own_document(
+        crate::operations::persona::PersonaStores::from_state(&r.state),
+        &r.room,
+    )
+    .await
+    .unwrap()
+    .expect("the room's document is held")
+}
+
+/// The id of the method `document` lists the room's signing key under `assertionMethod`.
+fn assertion_method_of(r: &Retiring, document: &Value) -> String {
+    let methods = vta_signing::did_methods::signer_methods(&r.room, document);
+    methods
+        .iter()
+        .find(|m| m.purposes.contains(&"assertionMethod"))
+        .map(|m| m.id.clone())
+        .expect("the room's document lists an assertionMethod key")
+}
+
+/// The keys of the room's document as held before the retirement — what a host resolves the
+/// room's DID to when it verifies a list.
+struct HeldDocumentKeys(String, Value);
+
+#[async_trait::async_trait]
+impl vti_rooms_dtg::VerificationKeys for HeldDocumentKeys {
+    async fn public_key(
+        &self,
+        vm: &str,
+        purpose: vti_common::auth::ProofPurpose,
+    ) -> Result<Vec<u8>, vti_common::error::AppError> {
+        let methods = vta_signing::did_methods::signer_methods(&self.0, &self.1);
+        match methods
+            .into_iter()
+            .find(|m| m.id == vm && m.purposes.contains(&purpose.as_str()))
+            .map(|m| m.key)
+        {
+            Some(vta_signing::PublicKey::Ed25519(k)) => Ok(k.to_vec()),
+            _ => Err(vti_common::error::AppError::NotFound(format!(
+                "`{vm}` is not listed for {}",
+                purpose.as_str()
+            ))),
+        }
+    }
+}
+
+/// `list` verifies as the room's — the host's own check (`verify_room_signed`) against the
+/// room's document.
+async fn assert_list_verifies(r: &Retiring, document: &Value, list: &Value) {
+    vti_rooms_dtg::verify_room_signed(
+        list,
+        &r.room,
+        &HeldDocumentKeys(r.room.clone(), document.clone()),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the final list does not verify against the room's document: {e}: {list}"));
+}
+
+/// #3406 third review, S1: the final list's proof names the method the room's own document
+/// lists the signing key under — here `#key-0`, not the `room` template's `#key-1` — so a host
+/// verifying it against that document accepts it, and the record keeps that method.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_the_final_list_names_the_rooms_own_method() {
+    let r = retiring(0, true).await;
+    let document = held_document(&r).await;
+    let method = assertion_method_of(&r, &document);
+    assert!(
+        !method.ends_with("#key-1"),
+        "the fixture must name its assertionMethod key other than #key-1: {method}"
+    );
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    let list = &out["payload"]["list"];
+    assert_eq!(list["proof"]["verificationMethod"], method, "{list}");
+    assert_list_verifies(&r, &document, list).await;
+    let at_host = r.host.state.lock().unwrap().lists.last().cloned().unwrap();
+    assert_list_verifies(&r, &document, &at_host).await;
+    assert_eq!(
+        record(&r).await.unwrap().verification_method.as_deref(),
+        Some(method.as_str())
+    );
+}
+
+/// #3406 final review: `rooms/owner/revoke` names the method the room's held document lists
+/// the signing key under (`revocation::list_method`) — here not `#key-1` — so the list a host
+/// verifies against that document is accepted.
+#[tokio::test]
+async fn rooms_owner_revoke_0_2_names_the_rooms_own_method() {
+    let r = retiring(0, true).await;
+    let document = held_document(&r).await;
+    let method = assertion_method_of(&r, &document);
+    assert!(!method.ends_with("#key-1"), "{method}");
+    let out = body(
+        crate::trust_tasks::room_owner_revoke::handle_revoke(
+            &r.state,
+            &crate::test_support::super_admin_claims(),
+            request(
+                vta_sdk::trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2,
+                serde_json::json!({
+                    "roomId": r.room, "signingKeyId": r.room_key, "hosts": [r.host.did],
+                    "withdraw": [{ "kind": "subject",
+                        "subject": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK" }],
+                }),
+            ),
+        )
+        .await,
+    );
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    let list = &out["payload"]["list"];
+    assert_eq!(list["proof"]["verificationMethod"], method, "{list}");
+    assert_list_verifies(&r, &document, list).await;
+}
+
+/// Item 2, VTI-KEY-064: a room whose identifier this VTA cannot deactivate — here a `did:key`
+/// whose one key it holds, which has no log — is `notDeactivatable`, refused before anything
+/// is signed or recorded.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_key_064_refuses_a_room_it_cannot_deactivate() {
+    let o = owner().await;
+    // The room is the did:key of the key this VTA holds, owned by the persona.
+    let room = o.room_key.split('#').next().unwrap().to_string();
+    let issuer = vti_rooms_dtg::test_support::Party::new();
+    let now = crate::clock::now();
+    let mut vac = DTGCredential::new_vac(
+        room.clone(),
+        dtg_credentials::IssuerScope::Public,
+        o.member.clone(),
+        room.clone(),
+        vec!["read".into(), "write".into(), "admin".into()],
+        now - std::time::Duration::from_mins(1),
+        now + crate::clock::days(30),
+    )
+    .unwrap()
+    .with_id("urn:uuid:vac-did-key-room");
+    vac.sign(&issuer.secret, None).await.unwrap();
+    let mut vmc = DTGCredential::new_vmc(
+        room.clone(),
+        dtg_credentials::IssuerScope::Public,
+        o.member.clone(),
+        now - std::time::Duration::from_mins(1),
+        Some(now + crate::clock::days(30)),
+        false,
+    );
+    vmc.sign(&issuer.secret, None).await.unwrap();
+    vault(&o.state, AUTHORITY_TYPE, &room, &vac).await;
+    vault(&o.state, MEMBERSHIP_TYPE, &room, &vmc).await;
+
+    let out = body(
+        crate::trust_tasks::room_owner_retire::handle_retire(
+            &o.state,
+            &crate::test_support::super_admin_claims(),
+            request(
+                vta_sdk::trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1,
+                serde_json::json!({
+                    "roomId": room, "signingKeyId": o.room_key, "hosts": [o.host.did],
+                }),
+            ),
+        )
+        .await,
+    );
+    assert_eq!(
+        out["payload"]["code"], "rooms/owner/retire:notDeactivatable",
+        "{out}"
+    );
+    assert!(
+        room_retirement::get(&o.state.room_groups_ks, &room)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(o.host.state.lock().unwrap().lists.is_empty());
+}
+
+/// #3406 re-review, M1 (VTI-VTA-021, VTI-KEY-125): a key the caller may name that is not one
+/// of the room's own — here the owner persona's key, and a key whose name looks like the
+/// room's — is `noSigningKey`, with nothing marked, recorded, signed or destroyed: the key
+/// still signs afterwards.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_refuses_a_key_that_is_not_the_rooms() {
+    let r = retiring(0, true).await;
+    let persona_key = format!(
+        "{}#{}",
+        r.member,
+        r.member.strip_prefix("did:key:").unwrap()
+    );
+    assert!(
+        crate::operations::keys::require_key_nameable(
+            &r.state.keys_ks,
+            &r.state.acl_ks,
+            &crate::test_support::super_admin_claims(),
+            &persona_key,
+        )
+        .await
+        .is_ok(),
+        "the caller may name the persona's key"
+    );
+    let out = retire_with(&r, &persona_key).await;
+    assert_eq!(
+        out["payload"]["code"], "rooms/owner/retire:noSigningKey",
+        "{out}"
+    );
+    assert!(record(&r).await.is_none());
+    assert!(
+        r.state
+            .keys_ks
+            .prefix_keys(room_retirement::MARK_PREFIX.as_bytes().to_vec())
+            .await
+            .unwrap()
+            .is_empty(),
+        "a retiring mark was written for a refused key"
+    );
+    assert!(
+        crate::operations::key_custody::key_out_of_force(&r.state.keys_ks, &persona_key)
+            .await
+            .is_none()
+    );
+    assert!(
+        r.state
+            .keys_ks
+            .get_raw(crate::keys::store_key(&persona_key))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_ne!(log_head(&r).await["parameters"]["deactivated"], true);
+    assert!(r.host.state.lock().unwrap().lists.is_empty());
+    // The room's own key still signs: nothing of the room was marked either.
+    assert!(sign_as_the_room(&r).await.is_ok());
+}
+
+/// #3406 re-review, M1: a retiring mark another room's retirement holds is never taken over —
+/// the whole batch is refused, nothing written, answered `noSigningKey`.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_never_takes_over_another_rooms_mark() {
+    let r = retiring(0, true).await;
+    let mark = format!("{}key:{}", room_retirement::MARK_PREFIX, r.room_key);
+    r.state
+        .keys_ks
+        .insert(
+            mark.clone(),
+            &serde_json::json!({ "roomId": "did:example:another-room" }),
+        )
+        .await
+        .unwrap();
+    let out = retire(&r).await;
+    assert_eq!(
+        out["payload"]["code"], "rooms/owner/retire:noSigningKey",
+        "{out}"
+    );
+    assert!(record(&r).await.is_none());
+    let held: Value = r.state.keys_ks.get(mark).await.unwrap().unwrap();
+    assert_eq!(held["roomId"], "did:example:another-room");
+    assert!(
+        r.state
+            .keys_ks
+            .get_raw(format!("{}did:{}", room_retirement::MARK_PREFIX, r.room))
+            .await
+            .unwrap()
+            .is_none(),
+        "the room was marked despite the refusal"
+    );
+}
+
+/// #3406 re-review, L1: a legacy key record stored under a bare id, whose `owner_handle` is the
+/// room DID's owner namespace, is refused once the room is retiring.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_key_125_refuses_a_legacy_record_in_the_room_namespace() {
+    let r = retiring(0, true).await;
+    let handle = vta_keys::owner::ensure_handle(&r.state.keys_ks, &r.room, None)
+        .await
+        .unwrap();
+    let mut record: crate::keys::KeyRecord = r
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&r.room_key))
+        .await
+        .unwrap()
+        .unwrap();
+    record.key_id = "legacy-room-key".into();
+    record.owner_handle = Some(handle);
+    r.state
+        .keys_ks
+        .insert(crate::keys::store_key("legacy-room-key"), &record)
+        .await
+        .unwrap();
+    assert!(
+        crate::operations::key_custody::key_out_of_force(&r.state.keys_ks, "legacy-room-key")
+            .await
+            .is_none()
+    );
+    let _pass = begin_retirement(&r).await;
+    let refused =
+        crate::operations::key_custody::key_out_of_force(&r.state.keys_ks, "legacy-room-key")
+            .await;
+    assert!(
+        refused.as_deref().is_some_and(|w| w.contains("being retired")),
+        "{refused:?}"
+    );
+}
+
+/// #3406 re-review, S1: the collection session held for the room's identifier is closed as
+/// soon as the room's keys are marked — before anything is signed — so a retirement that
+/// fails at its final list leaves no session decrypting for the room.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_closes_collection_even_when_the_retirement_fails() {
+    let r = retiring(0, true).await;
+    let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    r.state
+        .collection
+        .insert(
+            &r.room,
+            std::sync::Arc::new(ClosedFlag {
+                closed: closed.clone(),
+            }),
+        )
+        .unwrap();
+    // A held list that does not read: the final list cannot be made.
+    r.state
+        .room_groups_ks
+        .insert(
+            format!("room-revocations/{}", r.room),
+            &serde_json::json!({ "list": "not a list" }),
+        )
+        .await
+        .unwrap();
+    let out = retire(&r).await;
+    assert!(
+        !out["type"].as_str().unwrap().ends_with("#response"),
+        "the retirement succeeded: {out}"
+    );
+    assert!(record(&r).await.is_some(), "the retirement was not recorded");
+    assert!(closed.load(std::sync::atomic::Ordering::SeqCst), "the session was not closed");
+    assert!(!r.state.collection.is_collecting(&r.room));
+    assert!(
+        !crate::operations::collection::candidates(&r.state, None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.log_did == r.room),
+        "a room being retired is still a candidate for collection"
+    );
+}
+
+/// Item 2, VTI-KEY-064: a serverless room whose log uses pre-rotation would take two entries
+/// to deactivate, and the answer carries one `logEntry` — the party serving the log could not
+/// append a valid chain from it. `notDeactivatable`, before anything is signed or recorded.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_key_064_refuses_a_serverless_room_under_pre_rotation() {
+    let r = retiring(1, true).await;
+    let out = retire(&r).await;
+    assert_eq!(
+        out["payload"]["code"], "rooms/owner/retire:notDeactivatable",
+        "{out}"
+    );
+    assert!(
+        out["payload"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("pre-rotation"),
+        "{out}"
+    );
+    assert!(record(&r).await.is_none());
+    assert_ne!(log_head(&r).await["parameters"]["deactivated"], true);
+    assert!(r.host.state.lock().unwrap().lists.is_empty());
+    // Nothing marked: the room's key still signs.
+    assert!(
+        crate::operations::key_custody::key_out_of_force(&r.state.keys_ks, &r.room_key)
+            .await
+            .is_none()
+    );
+}
+
+/// A credential as the room, signed through the gated oracle — what every `rooms/owner/*`
+/// issuing task does once past its gate.
+async fn sign_as_the_room(r: &Retiring) -> Result<(String, String), vti_common::error::AppError> {
+    let auth = crate::test_support::super_admin_claims();
+    let mut vic = DTGCredential::new_vic(
+        r.room.clone(),
+        dtg_credentials::IssuerScope::Public,
+        r.member.clone(),
+        std::time::SystemTime::now(),
+        None,
+    );
+    crate::operations::room_issuance::sign_as_room(
+        crate::operations::room_issuance::SigningContext::of(&r.state, &auth),
+        &r.room_key,
+        &r.room,
+        &mut vic,
+    )
+    .await
+}
+
+async fn begin_retirement(r: &Retiring) -> room_retirement::RetirementPass {
+    let key = crate::operations::keys::require_key_nameable(
+        &r.state.keys_ks,
+        &r.state.acl_ks,
+        &crate::test_support::super_admin_claims(),
+        &r.room_key,
+    )
+    .await
+    .unwrap();
+    room_retirement::begin(
+        &r.state.room_groups_ks,
+        crate::operations::persona::PersonaStores::from_state(&r.state),
+        &r.state.collection,
+        &mut room_retirement::Retirement {
+            room_id: r.room.clone(),
+            retired_at: vta_sdk::tt_time::now_rfc3339_secs(),
+            signing_key_id: r.room_key.clone(),
+            signing_key_record: key.key_id.clone(),
+            key_context: key.context_id.clone(),
+            persona: r.member.clone(),
+            verification_method: None,
+            list: None,
+            deactivation: None,
+            keys_retired: false,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// VTI-VTA-021, VTI-KEY-125: from the retirement's first write the room's keys are refused
+/// at every door — a signature as the room, the generic oracle, an export, any key under the
+/// room's DID (one made after the marks included) — and only the retirement's own pass
+/// signs with them.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_the_room_keys_refuse_every_door_while_retiring() {
+    let r = retiring(0, true).await;
+    assert!(sign_as_the_room(&r).await.is_ok());
+    let pass = begin_retirement(&r).await;
+    let auth = crate::test_support::super_admin_claims();
+
+    // A credential as the room: refused.
+    let refused = sign_as_the_room(&r).await;
+    assert!(refused.is_err(), "the room signed a credential while retiring");
+    // The generic oracle.
+    let oracle = crate::operations::keys::sign_payload(
+        &r.state.keys_ks,
+        &r.state.imported_ks,
+        &r.state.internal_ks,
+        &r.state.contexts_ks,
+        &r.state.acl_ks,
+        &r.state.key_engine,
+        &r.state.audit_sink,
+        &auth,
+        &r.room_key,
+        b"anything",
+        &vta_sdk::protocols::key_management::sign::SignAlgorithm::EdDSA,
+        vta_sdk::protocols::key_management::sign::SigningDomain::Opaque,
+        "test",
+    )
+    .await;
+    let e = oracle.expect_err("keys/sign signed with a retiring room key");
+    assert!(e.to_string().contains("being retired"), "{e}");
+    // An export.
+    let export = crate::operations::keys::get_key_secret(
+        &r.state.keys_ks,
+        &r.state.imported_ks,
+        &r.state.contexts_ks,
+        &r.state.acl_ks,
+        &r.state.key_engine,
+        &r.state.audit_sink,
+        &auth,
+        &r.room_key,
+        crate::operations::keys::ExportChannel::Local("test"),
+    )
+    .await;
+    let e = export.expect_err("a retiring room key was exported");
+    assert!(e.to_string().contains("being retired"), "{e}");
+    // Every key under the room's DID, whatever its name — and the derivation every door
+    // passes refuses it.
+    for id in [format!("{}#key-0", r.room), format!("{}#later-key", r.room)] {
+        assert!(
+            crate::operations::key_custody::key_out_of_force(&r.state.keys_ks, &id)
+                .await
+                .is_some(),
+            "{id} is not refused"
+        );
+    }
+    let record: crate::keys::KeyRecord = r
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&r.room_key))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        crate::operations::key_custody::derive_record_key(
+            &r.state.contexts_ks,
+            &r.state.keys_ks,
+            &r.state.key_engine,
+            &r.state.audit_sink,
+            &auth.did,
+            &record,
+            "test",
+        )
+        .await
+        .is_err()
+    );
+
+    // The retirement's own pass signs; outside it, nothing does.
+    assert!(pass.run(sign_as_the_room(&r)).await.is_ok());
+    assert!(sign_as_the_room(&r).await.is_err());
+}
+
+/// MUST-FIX race (VTI-VTA-021, `rooms/owner/retire/0.1` item 3): an owner task that passed
+/// the room's gate before the retirement began cannot sign as the room after it — the
+/// chokepoint refuses the marked key, so no credential postdates the final list.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_an_owner_task_past_the_gate_signs_nothing_after() {
+    let r = retiring(0, true).await;
+    let doc = request(
+        vta_sdk::trust_tasks::TASK_ROOMS_OWNER_INVITE_0_1,
+        serde_json::json!({ "roomId": r.room, "signingKeyId": r.room_key, "subject": r.member }),
+    );
+    // The gate, as the task runs it before signing: passed.
+    assert!(
+        crate::trust_tasks::room_owner::refuse_retired_room(&r.state, &doc, &r.room)
+            .await
+            .is_ok()
+    );
+    // The retirement begins between the gate and the signature.
+    let _pass = begin_retirement(&r).await;
+    assert!(
+        sign_as_the_room(&r).await.is_err(),
+        "an owner task signed as the room after its retirement began"
+    );
+    // And a task arriving now is refused at the gate.
+    assert!(
+        crate::trust_tasks::room_owner::refuse_retired_room(&r.state, &doc, &r.room)
+            .await
+            .is_err()
+    );
+}
+
+/// Item 8 (#3406 review, S4): every key record under the room's DID is destroyed, whatever
+/// its name or number — not only `#key-N` / `#pre-rotation-N` / `#mlkem1024-N` below a cap.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_key_125_destroys_every_key_under_the_room_did() {
+    let r = retiring(0, true).await;
+    let mut record: crate::keys::KeyRecord = r
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&r.room_key))
+        .await
+        .unwrap()
+        .unwrap();
+    let extra = [format!("{}#key-2000", r.room), format!("{}#odd-name", r.room)];
+    for id in &extra {
+        record.key_id = id.clone();
+        r.state
+            .keys_ks
+            .insert(crate::keys::store_key(id), &record)
+            .await
+            .unwrap();
+    }
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    for id in &extra {
+        assert!(
+            r.state
+                .keys_ks
+                .get_raw(crate::keys::store_key(id))
+                .await
+                .unwrap()
+                .is_none(),
+            "{id} survived the retirement"
+        );
+    }
+    let left: Vec<String> = r
+        .state
+        .keys_ks
+        .prefix_iter_raw("key:")
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(k, _)| String::from_utf8(k).ok())
+        .filter(|k| k.starts_with(&format!("key:{}#", r.room)))
+        .collect();
+    assert!(left.is_empty(), "keys of the room survived: {left:?}");
+}
+
+/// A held collection session that records whether it was closed.
+struct ClosedFlag {
+    closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl crate::operations::collection::CollectingSession for ClosedFlag {
+    fn close(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {})
+    }
+    fn fingerprint(&self) -> &str {
+        "test"
+    }
+}
+
+/// Item 7: the VTA stops acting for the room — the collection session it held for the room's
+/// identifier is closed and the identifier is no candidate for another, every watch on the
+/// room is forgotten, and every member's read marker goes with the group state.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_stops_collection_watches_and_read_markers() {
+    let r = retiring(0, true).await;
+    let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    r.state
+        .collection
+        .insert(
+            &r.room,
+            std::sync::Arc::new(ClosedFlag {
+                closed: closed.clone(),
+            }),
+        )
+        .unwrap();
+    // Group state, and a read marker in it.
+    let created = body(
+        handle_create(
+            &r.state,
+            &crate::test_support::super_admin_claims(),
+            request(
+                vta_sdk::trust_tasks::TASK_ROOMS_OWNER_GROUP_CREATE_0_1,
+                serde_json::json!({
+                    "roomId": r.room, "signingKeyId": r.room_key, "member": r.member,
+                }),
+            ),
+        )
+        .await,
+    );
+    assert!(created["type"].as_str().unwrap().ends_with("#response"), "{created}");
+    let members = crate::operations::room_groups::holders(&r.state.room_groups_ks, &r.room)
+        .await
+        .unwrap();
+    let member = members.first().expect("the group is held").clone();
+    crate::operations::room_groups::set_read_marker(
+        &r.state.room_groups_ks,
+        &member,
+        &crate::operations::room_groups::ReadMarker::new(3, None).unwrap(),
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        crate::operations::room_groups::read_marker(&r.state.room_groups_ks, &member)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // A watch armed on the room, and one on another room.
+    let watch = crate::operations::room_key_watch::RoomKeyWatches::new_record(
+        "did:key:zClient",
+        &r.member,
+        &r.room,
+        &r.host.did,
+        "did:example:mediator",
+        affinidi_time::unix_seconds(crate::clock::now()) + 3600,
+    )
+    .unwrap();
+    r.state.room_key_watches.put(&watch).await.unwrap();
+    let other = crate::operations::room_key_watch::RoomKeyWatches::new_record(
+        "did:key:zClient",
+        &r.member,
+        "did:example:another-room",
+        &r.host.did,
+        "did:example:mediator",
+        affinidi_time::unix_seconds(crate::clock::now()) + 3600,
+    )
+    .unwrap();
+    r.state.room_key_watches.put(&other).await.unwrap();
+
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+
+    assert!(!r.state.collection.is_collecting(&r.room));
+    assert!(closed.load(std::sync::atomic::Ordering::SeqCst), "the session was not closed");
+    assert!(
+        !crate::operations::collection::candidates(&r.state, None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|c| c.log_did == r.room),
+        "the retired room is still a candidate for collection"
+    );
+    let watches = r.state.room_key_watches.all().await.unwrap();
+    assert!(!watches.iter().any(|w| w.room_id == r.room), "a watch on the room survived");
+    assert!(watches.iter().any(|w| w.room_id == "did:example:another-room"));
+    assert!(
+        crate::operations::room_groups::read_marker(&r.state.room_groups_ks, &member)
+            .await
+            .unwrap()
+            .is_none(),
+        "the read marker survived"
+    );
+}

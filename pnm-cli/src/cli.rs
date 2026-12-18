@@ -820,6 +820,33 @@ pub(crate) enum GrantRole {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub(crate) enum RoomCommands {
+    /// Retire a room you own, for good (`rooms/owner/retire`, VTI-VTA-021).
+    /// IRREVERSIBLE.
+    ///
+    /// Your VTA, which holds the room's keys, signs the room's final revocation
+    /// list — everything it issued, withdrawn — and delivers it to every host you
+    /// name, deactivates the room's DID, stops acting for the room, and destroys
+    /// its keys. Every member loses access at every host that takes the list; the
+    /// room can never issue, sign or be updated again. Asks first; without a
+    /// terminal it refuses unless `--yes` is given. Running it again is safe: it
+    /// answers from your VTA's record and delivers the final list once more.
+    Retire {
+        /// The room's DID.
+        room_id: String,
+        /// The room's signing key id, as printed when its DID was minted.
+        #[arg(long = "signing-key")]
+        signing_key_id: String,
+        /// Every host serving the room. Repeatable; one to eight.
+        #[arg(long = "host", required = true)]
+        hosts: Vec<String>,
+        /// Why, for your own record. Never kept, signed or published.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Retire without asking. Required when there is no terminal to ask.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
     /// Remember a room's host, host DID and signing key, and make it the room
     /// every `pnm rooms …` command means when it names none (#2590).
     ///

@@ -334,6 +334,17 @@ pub(super) async fn sign_payload_bytes(
         }
     };
 
+    // The key's force read again now that the signature exists: a key that
+    // went out of force while it was being made — a room retirement's marks
+    // (VTI-VTA-021: a credential signed after the room's final list would
+    // escape it), a revocation, a retirement being published — signs nothing.
+    // The gates above read the key before the signature; this read closes the
+    // window between them and its release. Audited and alerted like the first.
+    crate::operations::key_custody::require_key_in_force(
+        keys_ks, audit, &auth.did, key_id, channel,
+    )
+    .await?;
+
     info!(channel, key_id = %key_id, "payload signed");
 
     // A signature is the most consequential thing this agent does with a key,

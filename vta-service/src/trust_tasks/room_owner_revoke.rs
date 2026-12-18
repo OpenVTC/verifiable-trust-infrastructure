@@ -87,7 +87,7 @@ pub(super) async fn handle_revoke(
         );
     }
     // Item 1: `noSigningKey`.
-    if let Err(e) = crate::operations::keys::require_key_nameable(
+    let signing_key = match crate::operations::keys::require_key_nameable(
         &state.keys_ks,
         &state.acl_ks,
         auth,
@@ -95,15 +95,18 @@ pub(super) async fn handle_revoke(
     )
     .await
     {
-        return reject_with_code(
-            &doc,
-            declared(codes::NO_SIGNING_KEY),
-            format!(
-                "this agent will not sign as room `{room_id}` with key `{signing_key_id}`: {e}"
-            ),
-            None,
-        );
-    }
+        Ok(k) => k,
+        Err(e) => {
+            return reject_with_code(
+                &doc,
+                declared(codes::NO_SIGNING_KEY),
+                format!(
+                    "this agent will not sign as room `{room_id}` with key `{signing_key_id}`: {e}"
+                ),
+                None,
+            );
+        }
+    };
     // Item 1: `noAuthority` — the owner persona's `admin`, which every delivery presents.
     let (_, resolver) = match outbound_identity(state, &doc).await {
         Ok(v) => v,
@@ -210,9 +213,22 @@ pub(super) async fn handle_revoke(
                 Ok(a) => a,
                 Err(e) => return app_error_to_reject(&doc, e),
             };
-            let signed = match revocation::sign_next(
+            // The method the room's document lists the key under, so a host verifying the
+            // list against that document finds it.
+            let method = match revocation::list_method(
+                crate::operations::persona::PersonaStores::from_state(state),
+                &room_id,
+                &signing_key,
+            )
+            .await
+            {
+                Ok(m) => m,
+                Err(e) => return app_error_to_reject(&doc, e),
+            };
+            let signed = match revocation::sign_next_as(
                 signing_context(state, auth),
                 &signing_key_id,
+                &method,
                 &room_id,
                 held.as_ref(),
                 &added,

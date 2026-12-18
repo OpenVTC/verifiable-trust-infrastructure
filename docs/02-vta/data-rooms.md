@@ -2613,6 +2613,84 @@ pnm rooms owner register --room <room-did> --host-did <host-did> --owner <person
   (`vtc/rooms/community/create/0.5`, `update/0.4`; `cnm rooms create|update
   --signal-delay`) — see `docs/03-vtc/community-rooms.md`.
 
+### 10.7 Retiring a room
+
+A room you own ends for good with `rooms/owner/retire/0.1` (VTI-VTA-021). Your VTA,
+which holds the room's keys, does it as you — the room's current owner, as its
+authority chain says (the room's `admin` grant on a persona you act as) — never
+because you may update or delete identifiers in the room's trust context, which
+retiring does not need. Nothing the room issued keeps working, at any host you
+name, and the room can never issue, sign or be updated again.
+
+```bash
+pnm rooms retire <room-did> --signing-key <room's key> \
+    --host <host-did> [--host <mirror-did>]... [--reason "the deal closed"]
+```
+
+It asks first; without a terminal it refuses unless `--yes` is given. In order:
+
+1. **Refusals before anything is signed**: `noSigningKey` (you may not name the
+   key, or it is not one of the room's own signing keys — its public key must be
+   that of a method under the room's DID which the room's own document, as your VTA
+   holds it, lists under `assertionMethod`; a persona's key or another room's is
+   refused, whatever it is called), `noAuthority` (your VTA holds no `admin` grant of the room for a persona
+   you act as), `notDeactivatable` (the room's identifier is not a single-key
+   `did:webvh` your VTA holds the update key of — a `did:key` room, one it does not
+   hold, one with key roles, or a serverless room whose log uses pre-rotation: its
+   deactivation takes two entries and the answer can carry only one, so the log you
+   serve could not be brought to a valid end from it).
+2. **The room's keys are retiring, and the retirement is recorded.** The first write
+   marks every key of the room as retiring — its signing key, every key under its
+   DID (whatever its name, one made later included), its owner namespace, and its
+   log's update keys. From that write on, every door of your VTA refuses those keys:
+   `keys/sign`, `keys/sign-document` and `keys/sign-jws` as the room, an export, key
+   agreement, every derivation, and a signature that was being made as the write
+   landed (the signing chokepoint reads the key again before releasing one). Only
+   the retirement's own two signatures — the final list and the deactivating entry —
+   are let through. Every other `rooms/owner/*` act for the room is refused, as if
+   your VTA did not hold its key (each task's own `noSigningKey`, `permissionDenied`
+   where it declares none) — no credential can postdate the final list. A mark is
+   never moved from one room to another: if any of them is already held for another
+   room's retirement, nothing is written and the answer is `noSigningKey`. Collection
+   for the room's identifier stops the moment the marks are written, before the
+   retirement is recorded or anything signed, so a retirement that fails part way
+   leaves no session open for it, and the collector opens none for a room being
+   retired (an identifier whose mark cannot be read is skipped, never collected for).
+   A session already open stops answering within a second of the marks in any case:
+   its keys read as out of force from them.
+3. **The final list**: everything live on the room's list plus one `room`
+   withdrawal, stamped when it is signed, kept before it goes anywhere, and
+   delivered to every host you name. Its proof names the verification method the
+   room's own document lists the signing key under (`#key-0`, say — whatever it is
+   called), found when the retirement began and kept with it, so a host verifying the
+   list against the room's document accepts it. `rooms/owner/revoke` and
+   `group/remove` name the same method where your VTA holds the room's document. A host that does not answer gets it again
+   from your VTA's redelivery sweep, as any list does (§6).
+4. **The deactivation** (VTI-KEY-064): a last log entry with `deactivated: true`,
+   pre-rotation ended first where a hosted log uses it. A room published by a hosting
+   service is published there, and your VTA keeps publishing it until the service
+   accepts (`published` in the answer). A serverless room's answer carries the
+   entry (`deactivation.logEntry`, `serverless: true`): append it to the room's
+   `did.jsonl` wherever you serve it — never retire a room by ceasing to publish
+   its log, which reads as an outage.
+5. **Your VTA stops acting for it**: collection for the identifier, watches on the
+   room, and every persona's group state for it (with read markers and labels).
+6. **Its keys are destroyed** — the room's signing key and every key record under
+   its identifier or in its owner namespace, found by reading them all rather than
+   by name — only once the list and the deactivation are kept, and their
+   derivation paths are refused from then on, so no key of the room is derived
+   again. The identifier's record and log stay on your VTA: withdrawing them is an
+   administrator's act.
+
+The answer is success whatever the deliveries did; each host is reported
+`accepted`, `refused` or `unreachable`. Running the same command again is safe:
+it answers from your VTA's record — the same `retiredAt`, list and deactivation,
+nothing signed again — and delivers the final list once more to the hosts you
+name, which is how a host the first run missed is brought up to date. A retirement
+cut off part way resumes from where it stopped; one that could not sign its final
+list says so (`taskFailed`, the retirement recorded) rather than answer as if
+nothing happened. `reason` is yours alone: it is never kept, signed or published.
+
 ---
 
 ## 11. When something is refused

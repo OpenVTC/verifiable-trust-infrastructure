@@ -1700,6 +1700,40 @@ pub async fn delete_key_record(keys_ks: &KeyspaceHandle, key_id: &str) -> Result
     )))
 }
 
+/// Refuse `path` for good without a key record to delete: the tombstone
+/// [`delete_key_record`] leaves, written for a derived key that only an index
+/// names — a `did:webvh` log's update and pre-rotation keys, held as handles
+/// rather than records. Written when the identifier is retired
+/// (`rooms/owner/retire/0.1` item 8, VTI-VTA-021: a key a seed derives is
+/// destroyed by refusing ever to derive it again, VTI-KEY-125). An existing
+/// tombstone is kept: the first names the key actually retired there. `key_type`
+/// is the key's type as its public key names it (`None`, recorded `null`, when
+/// it names none this VTA mints).
+pub async fn retire_derivation_path(
+    keys_ks: &KeyspaceHandle,
+    path: &str,
+    key_id: &str,
+    public_key: &str,
+    key_type: Option<&vta_sdk::keys::KeyType>,
+) -> Result<(), AppError> {
+    custody::parse_path(path)
+        .map_err(|e| AppError::Internal(format!("retire derivation path `{path}`: {e}")))?;
+    let key = retired_path_key(path);
+    if keys_ks.get_raw(key.clone()).await?.is_some() {
+        return Ok(());
+    }
+    keys_ks
+        .insert(
+            key,
+            &serde_json::json!({
+                "keyId": key_id,
+                "publicKey": public_key,
+                "keyType": key_type,
+            }),
+        )
+        .await
+}
+
 /// The key material a public key names (multicodec bytes), and, for an
 /// Ed25519 key, the X25519 key converted from it: a secret imported as either
 /// is the same secret.
@@ -2015,6 +2049,12 @@ pub async fn key_out_of_force(keys_ks: &KeyspaceHandle, key_id: &str) -> Option<
                 "the record of key `{key_id}` cannot be read; the key is not used while it stands"
             ));
         }
+    }
+    // The key belongs to a room being retired: out of force from the
+    // retirement's first write, for every use but the retirement's own
+    // (`room_retirement`, VTI-VTA-021).
+    if let Some(reason) = crate::operations::room_retirement::key_refusal(keys_ks, key_id).await {
+        return Some(reason);
     }
     // A signed entry removing the key is being published: out of force from
     // before its publication, so no crash leaves it usable (R2.1).

@@ -1146,6 +1146,88 @@ When adding a flow, add it here and a line to the root index.
   `vtc-service/src/rooms/departures.rs` (`remove_member`).
 - **Docs**: `docs/02-vta/data-rooms.md` (§6), `docs/03-vtc/community-rooms.md`.
 
+### Room retirement (`rooms/owner/retire/0.1`, VTI-VTA-021, VTI-KEY-064)
+- **What**: the room's owner ends the room for good through the VTA holding its keys:
+  the final revocation list (every live entry plus one `room` withdrawal) delivered to
+  every host named, the room's `did:webvh` deactivated, collection / watches / group
+  state ended, every room key destroyed. `pnm rooms retire <room> [--yes]`.
+- **Invariants to preserve**: authority is the room's own chain — `credentialWrite`, the
+  room scope, a key the caller may name and the owner persona's `admin` grant
+  (`HostCall::as_owner`), exactly as `revoke` — **never** delete-identifier or
+  context-admin authority over the room's DID (VTI-VTA-021), and nothing in
+  `did_webvh::deactivation` checks who asks, so no other caller may reach it without
+  deciding that itself. Order is the spec's: `noSigningKey`, `noAuthority`,
+  `notDeactivatable` before anything is signed (a serverless log under pre-rotation is
+  `notDeactivatable`: its deactivation is two entries and `logEntry` carries one). The
+  named key must be the room's own (`room_retirement::key_belongs_to_room`: its public
+  key that of a method under the room's DID that the room's held document — the log this
+  VTA keeps, a `did:key` from the identifier — lists under `assertionMethod`, compared by
+  key material, never id or name), else `noSigningKey`, checked again in `begin` before
+  the first write — never mark, sign with or destroy a key on "the caller may name it"
+  alone. `key_belongs_to_room` returns the matched method id; `begin` keeps it in the
+  record (`verification_method`) and the final list's proof names exactly it
+  (`revocation::sign_next_as` takes the method; `RoomKeySigner::with_method`; the released `sign_next` keeps its signature and names `#key-1`) — never the
+  template's `#key-1` by assumption, or every host refuses the list while the room is
+  deactivated and its keys destroyed. A record without it (kept before) is re-derived by
+  `resume` while the key exists and kept; failing that the final list is refused, never
+  signed under another method. `revoke` and `group/remove` name the matched method too
+  (`revocation::list_method`), `#key-1` only for a room whose document is not held. The
+  room's keys marked **retiring** as the first write (`room_retirement::begin`: one
+  `keys` batch of `room_retiring:{did,key,ns,scid}:` marks — the room DID, so every
+  `<room DID>#…` record whatever its name, the signing record, the DID's owner
+  namespace, the log's SCID — never removed; a mark already held for another room refuses
+  the whole batch, nothing written, answered `noSigningKey`, never overwritten), then the
+  retirement record
+  (`room_groups` ▸ `room-retired/<roomId>`, backed up, never removed), all **before**
+  signing. A marked key is out of force at every door: `key_custody::key_out_of_force`
+  (signing of every kind, export, key agreement, derivation; `sign_payload_bytes`
+  reads it again after the signature is made and drops one a mark overtook) and
+  `did_webvh::update::keys::derive_secret_for_handle` for the log (`key_refusal` reads
+  the owner namespace from the storage id and from the record's `owner_handle`; it and
+  `log_key_refusal` first ask `any_mark`, one bounded `scan_raw` of `room_retiring:`, so a
+  key load pays the per-key mark reads only while some mark exists — a failed scan reads
+  as yes). Inside
+  `begin` and `resume`, the moment the marks are written (`mark_and_stop`, also after a
+  failed batch whose room mark reads as held), collection for the room DID stops
+  (`room_retirement::stop_collection`: identifier lock, `stop`, `kick`), before the record
+  is kept or anything signed; the collector's `may_open` and `candidates` skip a DID
+  marked retiring (`did_marked_retiring`, `keys` alone; in `candidates` an unreadable mark
+  skips that DID with a `security_alert`, never failing the pass). A session already open
+  holds the room's secrets in its own TDK resolver, which the marks do not gate; its
+  `watch_key_force` sees them through `key_out_of_force` in the session fingerprint and
+  cancels it within `KEY_FORCE_POLL` (1 s) even without the stop. Only a `RetirementPass` — private field, made only by the crate-private
+  `room_retirement::{begin,resume}` (`begin` refuses an existing record; `resume` reads
+  the kept record itself, never a caller-built one; the module is `pub(crate)`) —
+  admits the room's keys, only for the future its `run` scopes (a task-local, never a
+  spawned task): the final list and the deactivation. Never add a constructor, never
+  run anything else under it, never clear the marks; then the final list signed under
+  `room_revocation::signing_lock` and kept in the record before delivery; each delivery
+  retained before it is attempted; the deactivating entry signed and kept before it is
+  published; keys retired last. From the record's existence every other `rooms/owner/*`
+  act is refused in `room_owner::require_owner_room_scope` (`refuse_retired_room`: the
+  task's declared `noSigningKey`, else `permissionDenied`; a store error refuses) —
+  never let a new owner task skip that gate. A repeat answers from the record (same
+  `retiredAt`, list, head, deactivation; nothing signed) after re-checking the caller
+  against the record's key name and trust context, and redelivers the kept list; a
+  part-finished retirement resumes from the record and never signs a second final list
+  or entry (`RetrySafe`). `room_list_delivery` is the one retry owner for both the
+  list's deliveries and a hosted deactivation's publish (`republish_due`). A final
+  list that fails to sign after the record is `taskFailed` saying the retirement is
+  recorded, never `noSigningKey`; every `noSigningKey` is one message, never saying
+  a retirement exists. Keys: the signing key's record and every record under the
+  room DID or in its owner namespace (`room_retirement::room_key_records`, the whole
+  of `key:` read, no name pattern or cap) through `key_custody::delete_key_record`, every log handle's derivation path
+  tombstoned (`key_custody::retire_derivation_path`) and superseded — the webvh record
+  and log are kept (withdrawing them is an administrator's act). `reason` is never
+  stored, logged or audited.
+- **Code**: `vta-service/src/trust_tasks/room_owner_retire.rs` (+ `room_owner_retire_tests.rs`),
+  `vta-service/src/operations/room_retirement.rs`,
+  `vta-service/src/operations/did_webvh/update/deactivate.rs`,
+  `vta-service/src/trust_tasks/{room_owner,room_list_delivery}.rs`,
+  `vta_sdk::client::VtaClient::room_owner_retire`,
+  `vta-cli-common/src/commands/rooms/owner.rs` (`cmd_rooms_owner_retire`).
+- **Docs**: `docs/02-vta/data-rooms.md` (§10.7).
+
 ### Hidden-vetting PCS engine (`vta/pcs/*`)
 - **What**: The VTA holds its principal's PCS keys and runs every member-side
   hidden-vetting operation — an applicant's application, attestation receipt
