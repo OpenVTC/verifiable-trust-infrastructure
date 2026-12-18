@@ -24,6 +24,7 @@ import {
   cardNumber,
   listMyApprovers,
   listMyCards,
+  walletPayments,
   newReference,
   outcomeWords,
   payWithCard,
@@ -174,9 +175,24 @@ export function PayForm({ card, groupName }: { card: MemberCard; groupName: stri
   );
 }
 
+/** Why the wallet did not enrol itself, by the code it gave (never its words). */
+function enrolRefusal(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === "declined") return "Nothing was added: you did not approve it in your wallet.";
+  if (code === "approverAlreadyBound")
+    return "Your wallet's approver is already set up here: it approves your payments already, or belongs to another identity you use here.";
+  if (code === "tooManyApprovers") return "You have five approval devices already. Remove one first.";
+  return error instanceof Error ? error.message : "Your wallet did not add itself.";
+}
+
 /** The member's approval devices: listed and removed here, enrolled from their wallet. */
-export function ApprovalDevices() {
+export function ApprovalDevices({ hostDid, member }: { hostDid?: string; member?: string }) {
   const client = useQueryClient();
+  const wallet = walletPayments();
+  const enrol = useMutation({
+    mutationFn: () => wallet!.enrolApprover({ hostDid: hostDid!, ...(member ? { member } : {}), label: "Browser wallet" }),
+    onSuccess: () => client.invalidateQueries({ queryKey: ["payments", "approvers"] }),
+  });
   const devices = useQuery({ queryKey: ["payments", "approvers"], queryFn: listMyApprovers, retry: false });
   const remove = useMutation({
     mutationFn: removeApprover,
@@ -216,11 +232,19 @@ export function ApprovalDevices() {
         ))}
       </ul>
       {remove.isError && <p className="muted">{refusal(remove.error)}</p>}
+      {wallet && hostDid && (
+        <p>
+          <button type="button" className="btn btn-sm" disabled={enrol.isPending} onClick={() => enrol.mutate()}>
+            {enrol.isPending ? "Approve in your wallet…" : "Add this browser's wallet"}
+          </button>
+        </p>
+      )}
+      {enrol.isError && <p className="muted">{enrolRefusal(enrol.error)}</p>}
     </section>
   );
 }
 
-export function PaymentsHome() {
+export function PaymentsHome({ hostDid, member }: { hostDid?: string; member?: string } = {}) {
   const cards = useQuery({ queryKey: ["payments", "mine"], queryFn: listMyCards, retry: false });
   const groups = useQuery({ queryKey: ["groups", "list"], queryFn: listGroups, retry: false });
   const [paying, setPaying] = useState<string | null>(null);
@@ -262,7 +286,7 @@ export function PaymentsHome() {
           })}
         </ul>
       </section>
-      {list.length > 0 && <ApprovalDevices />}
+      {list.length > 0 && <ApprovalDevices hostDid={hostDid} member={member} />}
       {list.length > 0 && (
         <section className="bw-section" aria-labelledby="how-to-pay">
           <h2 id="how-to-pay">How paying works</h2>

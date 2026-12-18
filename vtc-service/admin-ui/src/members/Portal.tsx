@@ -267,7 +267,8 @@ function SignedIn({ me, route }: { me: MemberMe; route: Route }) {
   if (route.page === "book") return <BookPage />;
   if (route.page === "booking-page") return <BookingPageView pageId={route.pageId} />;
   if (route.page === "resources") return <ResourcesHome />;
-  if (route.page === "payments") return <PaymentsHome />;
+  // Reads without the wallet; only enrolling this browser needs the community's DID.
+  if (route.page === "payments") return <PaymentsHome hostDid={host.data} member={me.did} />;
   if (route.page === "resource") return <ResourceView resourceId={route.resourceId} />;
   // A board reads without the wallet; only its vote buttons need the community's DID.
   if (route.page === "board") return <BoardPage boardId={route.boardId} hostDid={host.data} member={me.did} />;

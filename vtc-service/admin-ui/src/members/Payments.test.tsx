@@ -149,6 +149,45 @@ describe("payment cards in the portal", () => {
     expect(send.mock.calls.map((c) => c[0]).some((t) => String(t).includes("approvers/enrol"))).toBe(false);
   });
 
+  it("offers to add this browser's wallet only where the wallet can, and lists it after", async () => {
+    type W = { vtaWallet?: unknown };
+    const enrolApprover = vi.fn(async () => {
+      const added = { approverDid: DEVICE, label: "Browser wallet", enrolledAt: "2026-12-18T12:01:00Z" };
+      devices = [added];
+      return added;
+    });
+    answer([card]);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(
+      <QueryClientProvider client={qc}>
+        <PaymentsHome hostDid="did:web:community.example" member="did:key:z6MkMember" />
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByText(/You have none yet/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Add this browser's wallet" })).toBeNull();
+    view.unmount();
+
+    (window as unknown as W).vtaWallet = { payments: { enrolApprover } };
+    try {
+      render(
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <PaymentsHome hostDid="did:web:community.example" member="did:key:z6MkMember" />
+        </QueryClientProvider>,
+      );
+      fireEvent.click(await screen.findByRole("button", { name: "Add this browser's wallet" }));
+      expect(await screen.findByText("Browser wallet")).toBeTruthy();
+      expect(enrolApprover).toHaveBeenCalledWith({
+        hostDid: "did:web:community.example",
+        member: "did:key:z6MkMember",
+        label: "Browser wallet",
+      });
+      // The page never signs an enrolment itself.
+      expect(send.mock.calls.map((c) => c[0]).some((t) => String(t).includes("approvers/enrol"))).toBe(false);
+    } finally {
+      delete (window as unknown as W).vtaWallet;
+    }
+  });
+
   it("says so when no card is open to the member, with no instructions", async () => {
     answer([]);
     renderPage();

@@ -1650,7 +1650,9 @@ When adding a flow, add it here and a line to the root index.
   never VTI-APV-016 step-up approvers: `approver::live_approvers` and everything built on it
   (`factors_of`, the dedicated-factor rule, `enroll/0.1`, `list`, decisions) must keep
   leaving them out, and only `bound_step_up::payment_factors_of` /
-  `redeem_or_request_member_payment` (the member's own pay) may offer them.
+  `redeem_or_request_member_payment` (the member's own pay) may offer them. The one
+  rebinding `check_bindable_kind` allows is such a key enrolled again as the **same**
+  member's step-up approver (a wallet holds one approver key per community); never widen it.
 - **Clients**: `vtc_client::payments`, `cnm payments …` (`cnm-cli/src/payments.rs`), and
   `vtc-mcp`'s `vtc_call` (every pinned URI; the guard classes them in
   `vti-mcp-common/src/guard.rs`) with the guide `vtc://guide/payments`.

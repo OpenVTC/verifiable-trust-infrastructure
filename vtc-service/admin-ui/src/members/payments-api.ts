@@ -32,6 +32,19 @@ export interface PaymentApprover {
 export const listMyApprovers = () =>
   send<{ approvers: PaymentApprover[] }>(PAYMENTS_APPROVERS_LIST_TASK, {}).then((r) => r.approvers);
 
+/** `window.vtaWallet.payments`, where the member's wallet offers it: the wallet
+ *  enrols its own approver for this community, signed as the member after they
+ *  approve with its gesture. The page never names the key. */
+export interface WalletPayments {
+  enrolApprover(p: { hostDid: string; member?: string; label?: string }): Promise<PaymentApprover>;
+}
+
+export function walletPayments(): WalletPayments | null {
+  const w = (window as { vtaWallet?: { payments?: Partial<WalletPayments> } }).vtaWallet;
+  const p = w?.payments;
+  return p && typeof p.enrolApprover === "function" ? (p as WalletPayments) : null;
+}
+
 /** Remove one: a stop, so this page may do it. */
 export const removeApprover = (approverDid: string) =>
   send<{ approver: PaymentApprover }>(PAYMENTS_APPROVERS_REVOKE_TASK, { approverDid });

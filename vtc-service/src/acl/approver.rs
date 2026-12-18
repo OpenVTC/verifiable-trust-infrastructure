@@ -441,8 +441,19 @@ pub async fn check_bindable_kind(
     replaces: Option<&str>,
     payments_only: bool,
 ) -> Result<(), BindError> {
-    if get(ks, approver_did).await?.is_some() {
-        return Err(BindError::AlreadyBound);
+    if let Some(existing) = get(ks, approver_did).await? {
+        // The one rebinding: a live payment approver of this same subject
+        // enrolled again as a step-up approver, behind that enrolment's own
+        // anchor and proof of possession. It widens what the key answers for
+        // the same subject; nothing else may be bound twice, and a tombstone
+        // never again.
+        let upgrade = !payments_only
+            && existing.payments_only
+            && existing.is_live()
+            && existing.subject == subject;
+        if !upgrade {
+            return Err(BindError::AlreadyBound);
+        }
     }
     let live = if payments_only {
         stored_live_payment(ks, subject).await?
@@ -845,6 +856,77 @@ pub(crate) async fn sweep_spent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn record(approver: &str, subject: &str, payments_only: bool) -> ApproverRecord {
+        ApproverRecord {
+            approver_did: approver.into(),
+            subject: subject.into(),
+            label: None,
+            enrolled_at: Utc::now(),
+            enrolled_via: EnrolledVia::Invite,
+            anchor: "test".into(),
+            last_used_at: None,
+            revoked_at: None,
+            revoked_by: None,
+            payments_only,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_members_payment_approver_may_become_their_step_up_approver_and_nothing_else() {
+        let vtc = crate::test_support::TestVtc::builder().build().await;
+        let ks = &vtc.state.step_up_approvers_ks;
+        let _guard = lock().await;
+        write_binding(
+            ks,
+            &record("did:key:z6MkPay", "did:example:m", true),
+            None,
+            "did:example:m",
+        )
+        .await
+        .unwrap();
+        // Never to another subject, never back down to payments, never twice.
+        for (approver, subject, payments_only) in [
+            ("did:key:z6MkPay", "did:example:other", false),
+            ("did:key:z6MkPay", "did:example:m", true),
+        ] {
+            assert!(matches!(
+                write_binding(ks, &record(approver, subject, payments_only), None, subject).await,
+                Err(BindError::AlreadyBound)
+            ));
+        }
+        write_binding(
+            ks,
+            &record("did:key:z6MkPay", "did:example:m", false),
+            None,
+            "did:example:m",
+        )
+        .await
+        .unwrap();
+        assert_eq!(stored_live(ks, "did:example:m").await.unwrap().len(), 1);
+        assert!(
+            stored_live_payment(ks, "did:example:m")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let dids: Vec<String> = ks.get(subject_key("did:example:m")).await.unwrap().unwrap();
+        assert_eq!(dids, ["did:key:z6MkPay"]);
+        // A tombstone is never bound again, whatever its kind was.
+        tombstone(ks, "did:example:m", "did:key:z6MkPay", "did:example:m")
+            .await
+            .unwrap();
+        assert!(matches!(
+            write_binding(
+                ks,
+                &record("did:key:z6MkPay", "did:example:m", false),
+                None,
+                "did:example:m"
+            )
+            .await,
+            Err(BindError::AlreadyBound)
+        ));
+    }
 
     #[test]
     fn only_an_ed25519_did_key_is_an_approver() {

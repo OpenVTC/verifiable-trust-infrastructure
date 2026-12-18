@@ -24,7 +24,7 @@ official Trust Tasks registry, while the family is specific to agent payments.
    stays held and it is never paid again.
 8. **No schema names a provider.** A rail is named by an adapter identifier.
 9. **A sign-in key never spends alone.** Where a Community accepts a browser key a member's sign-in armed, it reads with it; a payment it signs names a `maxAmount` and waits for the member's operation-bound step-up from one of the member's own factors.
-10. **A member's payment approver answers their payments and nothing else.** A member enrols and removes their own payment approvers (`payments/community/approvers/*`), signing with their own DID. Anchored on that DID, a payment approver answers only the member's own `payments/community/pay` step-ups: it never answers an administrative act, never counts as a factor the member holds elsewhere, and never stands in for an administrator's passkey.
+10. **A member's payment approver answers their payments and nothing else.** A member enrols and removes their own payment approvers (`payments/community/approvers/*`), signing with their own DID. Anchored on that DID, a payment approver answers only the member's own `payments/community/pay` step-ups: it never answers an administrative act, never counts as a factor the member holds elsewhere, and never stands in for an administrator's passkey. The same key may later be enrolled as the member's step-up approver, through that enrolment's own anchor and proof of possession; it then answers what a step-up approver answers. It is never bound to anyone else, and once removed is never bound again.
 
 ## 2. Family error codes
 
