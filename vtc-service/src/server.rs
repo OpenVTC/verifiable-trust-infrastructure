@@ -2941,7 +2941,19 @@ pub(crate) async fn storage_key_from(
         .await
         .map_err(|e| AppError::Config(format!("the secret store failed to load: {e}")))?
         .ok_or_else(|| AppError::Config("the secret store holds no key bundle".into()))?;
-    let own = crate::setup::bundle::own_key_material(vtc_did, &stored).map_err(AppError::Config)?;
+    storage_key_for_bundle(vtc_did, &stored)
+}
+
+/// The at-rest storage key for `vtc_did` from its key bundle's bytes, exactly
+/// as the daemon derives it: HKDF over the bundle's derivation root. The one
+/// derivation offline commands ([`storage_key_from`]) and setup (which holds
+/// the bundle before the secret store does) share, so the two cannot drift.
+pub(crate) fn storage_key_for_bundle(
+    vtc_did: &str,
+    bundle_bytes: &[u8],
+) -> Result<[u8; 32], AppError> {
+    let own =
+        crate::setup::bundle::own_key_material(vtc_did, bundle_bytes).map_err(AppError::Config)?;
     derive_storage_key(&*own.derivation_root)
         .ok_or_else(|| AppError::Internal("storage-key derivation failed".into()))
 }

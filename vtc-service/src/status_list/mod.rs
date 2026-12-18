@@ -50,7 +50,7 @@ pub use allocator::{add_initial_decoys, allocate, flip, occupancy};
 pub use credential::{BITSTRING_STATUS_LIST_VC_TYPE, build_status_list_credential};
 pub use storage::{
     STATUS_LIST_PREFIX, StatusListState, ensure_initial, get_state, list_states, lock, release,
-    reserve, store_state, with_locked,
+    reserve, settle_unissued, store_state, with_locked,
 };
 
 pub use affinidi_status_list::{
@@ -75,14 +75,23 @@ pub const INITIAL_DECOY_FRACTION: f64 = 0.05;
 /// Hand-rolled helper so the allocator + flip paths use the
 /// exact same event shape; downstream telemetry pipelines key on
 /// the event name.
+///
+/// The event reports members and kept slots apart (L1): `assigned` counts
+/// every slot ever handed out, `kept_slots` those burnt by an issuance the VTA
+/// may have signed for ([`storage::settle_unissued`]), and `members` the rest
+/// (current members, and departed ones whose slots stay revoked).
 pub fn maybe_emit_occupancy_warning(state: &storage::StatusListState) {
     let frac = allocator::occupancy(state);
     if frac >= OCCUPANCY_WARNING_THRESHOLD {
+        let assigned = state.count_assigned();
         tracing::warn!(
             event = "status_list_occupancy_warning",
             purpose = %state.purpose,
             occupancy = frac,
             capacity = state.capacity,
+            assigned,
+            members = assigned.saturating_sub(state.kept_slots),
+            kept_slots = state.kept_slots,
             "status list occupancy crossed warning threshold"
         );
     }

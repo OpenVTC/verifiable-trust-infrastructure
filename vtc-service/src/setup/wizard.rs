@@ -44,6 +44,7 @@ use vta_sdk::did_templates::{
     DIDCOMM_SERVICE_VAR, TRUST_REGISTRY_SERVICE_VAR, TSP_SERVICE_VAR, didcomm_service,
     referral_service, tsp_service,
 };
+use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::provision_client::{
     EphemeralSetupKey, OperatorMessages, Protocol, ProvisionAsk, ProvisionResultV2, ResolvedVta,
     VtaEvent, VtaIntent, VtaReply, resolve_vta, run_connection_test, run_provision_flight,
@@ -348,6 +349,19 @@ pub(crate) async fn persist_provisioned(
     // 8. Materialise the keyspaces so a `vtc` start doesn't have
     //    to pay the partition-create cost.
     open_keyspaces(&app_config)?;
+
+    // 8a. Seed the key assurance floor from what the bundle declares (L-D):
+    //     a community provisioned at level 2 is then never assumed to be at
+    //     level 1 when nothing can read its document — not even on its first
+    //     boot, before any document has been read.
+    let level = crate::credentials::issuer::provisioned_level(
+        provision.integration_role_keys().map(|k| k.assurance_level),
+        &provision.payload.config.did_document,
+        provision.webvh_log(),
+    );
+    if let Some(level) = level.filter(|l| *l >= KeyAssuranceLevel::RoleSeparated) {
+        seed_key_assurance_floor(&app_config, &integration_did, &bundle_bytes, level).await?;
+    }
 
     // 8b. Hand the long-term admin key over as an owner-only file in the data
     // directory — never on a terminal (#2703). The integration key doesn't
@@ -2361,6 +2375,40 @@ fn open_keyspaces(config: &AppConfig) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Record `level` as the community DID's key assurance floor (L-D), in the
+/// `community` keyspace opened under the storage key the daemon derives from
+/// the bundle just stored (SEC-4254), so what this writes the daemon reads.
+/// The key is derived from `bundle_bytes` in hand, not read back through the
+/// secret store: the inline `config` backend is read-only at runtime.
+async fn seed_key_assurance_floor(
+    config: &AppConfig,
+    did: &str,
+    bundle_bytes: &[u8],
+    level: KeyAssuranceLevel,
+) -> Result<(), AppError> {
+    let store = at_rest_store(config, did, bundle_bytes).await?;
+    let community = store.keyspace(keyspaces::COMMUNITY)?;
+    crate::credentials::issuer::seed_floor(&community, did, level)
+        .await
+        .map_err(AppError::Internal)?;
+    store.persist().await
+}
+
+/// The store under the storage key the daemon derives from `bundle_bytes`.
+async fn at_rest_store(
+    config: &AppConfig,
+    did: &str,
+    bundle_bytes: &[u8],
+) -> Result<crate::store::at_rest::AtRestStore, AppError> {
+    let key = crate::server::storage_key_for_bundle(did, bundle_bytes)?;
+    let store = Store::open(&StoreConfig {
+        data_dir: config.store.data_dir.clone(),
+    })?;
+    Ok(crate::store::at_rest::AtRestStore::open(store, Some(key))
+        .await?
+        .0)
+}
+
 /// Mint the first install token: a **passkey** invitation. Its token names no
 /// DID; the founder is the `did:key` of the passkey that claims it
 /// (`vtc/install/claim/passkey/finish/0.1` item 5), written by
@@ -2960,6 +3008,43 @@ mod tests {
         assert_eq!(
             ids.key_agreement.as_deref(),
             Some(&*format!("{did}#z6LSMsg"))
+        );
+
+        // L-D: the floor is seeded from the bundle's declared level, under the
+        // storage key the daemon derives, so its first boot reads level 2 even
+        // with no readable document.
+        let store = at_rest_store(&config, &did, &stored).await.unwrap();
+        let floor = store
+            .keyspace(keyspaces::COMMUNITY)
+            .unwrap()
+            .get_raw(format!("key_assurance_floor:{did}"))
+            .await
+            .unwrap()
+            .expect("the floor is seeded at setup");
+        assert_eq!(serde_json::from_slice::<u64>(&floor).unwrap(), 2);
+    }
+
+    /// L-D: a level-1 bundle seeds nothing; the level a bundle declares is the
+    /// highest of its role keys, its document and its log.
+    #[test]
+    fn the_provisioned_level_is_the_highest_the_bundle_declares() {
+        use crate::credentials::issuer::provisioned_level;
+        let doc = serde_json::json!({ "id": "did:webvh:Qm:x" });
+        assert_eq!(
+            provisioned_level(None, &doc, None),
+            Some(KeyAssuranceLevel::SingleKey)
+        );
+        assert_eq!(
+            provisioned_level(Some(2), &doc, None),
+            Some(KeyAssuranceLevel::RoleSeparated)
+        );
+        let log = format!(
+            "{}\n",
+            serde_json::json!({ "state": { "id": "did:webvh:Qm:x", "keyAssurance": { "level": 2 } } })
+        );
+        assert_eq!(
+            provisioned_level(None, &doc, Some(&log)),
+            Some(KeyAssuranceLevel::RoleSeparated)
         );
     }
 

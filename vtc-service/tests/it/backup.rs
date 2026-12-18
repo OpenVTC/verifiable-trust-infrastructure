@@ -135,6 +135,57 @@ async fn full_state_roundtrip_restores_rows_and_bundle() {
     );
 }
 
+/// **A restore never lowers a key assurance floor** (L-E): each restored
+/// `key_assurance_floor:` row is merged with the one already recorded, the
+/// higher winning; a floor the backup does not carry is kept; one only the
+/// backup carries is restored.
+#[tokio::test]
+async fn a_restore_keeps_the_higher_key_assurance_floor() {
+    use vtc_service::credentials::issuer::recorded_floor;
+    const RAISED: &str = "did:webvh:QmRaised:vtc.example";
+    const LATER: &str = "did:webvh:QmLater:vtc.example";
+    const ONLY_IN_BACKUP: &str = "did:webvh:QmBackup:vtc.example";
+    let floor = |did: &str| format!("key_assurance_floor:{did}").into_bytes();
+
+    let a = TestVtc::builder().vtc_did(VTC_DID).build().await;
+    set_config_path(&a.state, a.data_dir().join("config.toml")).await;
+    let a_store = PlaintextSecretStore::new(a.data_dir());
+    a_store.set(b"signing-bundle-A").await.unwrap();
+    for (did, level) in [(RAISED, b"1"), (ONLY_IN_BACKUP, b"2")] {
+        a.state
+            .community_ks
+            .insert_raw(floor(did), level.to_vec())
+            .await
+            .unwrap();
+    }
+    let envelope = export_backup(&a.state, &a_store, PW, false).await.unwrap();
+
+    let b = TestVtc::builder().vtc_did(VTC_DID).build().await;
+    set_config_path(&b.state, b.data_dir().join("config.toml")).await;
+    let b_store = PlaintextSecretStore::new(b.data_dir());
+    for did in [RAISED, LATER] {
+        b.state
+            .community_ks
+            .insert_raw(floor(did), b"2".to_vec())
+            .await
+            .unwrap();
+    }
+    import_backup(&b.state, &b_store, &envelope, PW, true)
+        .await
+        .unwrap();
+
+    for did in [RAISED, LATER, ONLY_IN_BACKUP] {
+        assert_eq!(
+            recorded_floor(&b.state, did)
+                .await
+                .unwrap()
+                .map(|l| l.number()),
+            Some(2),
+            "{did}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn preview_does_not_mutate() {
     let a = TestVtc::builder().vtc_did(VTC_DID).build().await;

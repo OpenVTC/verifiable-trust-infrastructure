@@ -34,6 +34,8 @@
 
 use std::path::{Path, PathBuf};
 
+// The shared lexer lives in another crate; its module docs name this file as
+// a dependent, so whoever moves it there knows to update this path.
 #[path = "../../../vta-service/tests/it/source_scan.rs"]
 #[allow(dead_code)]
 mod source_scan;

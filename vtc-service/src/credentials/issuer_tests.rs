@@ -139,6 +139,8 @@ pub(crate) enum Answer {
     WrongKey,
     /// Not until [`FakeVta::unstall`], then unreachable: a VTA that hangs.
     Stall,
+    /// With a `trust-task-error`: a definitive refusal.
+    Refuse,
 }
 
 /// The community's VTA, scripted.
@@ -212,6 +214,12 @@ impl VtaChannel for FakeVta {
         }
         if answer == Answer::Down {
             return Err(PeerError::Transient("no answer within the timeout".into()));
+        }
+        if answer == Answer::Refuse {
+            return Ok(reply(
+                "https://trusttasks.org/spec/trust-task-error/0.6",
+                json!({ "code": "permissionDenied", "message": "no sign-attestation grant" }),
+            ));
         }
         if type_uri.contains("keys/sign-document") {
             // A level-1 VTA signing with the identity's one key.
@@ -966,11 +974,92 @@ async fn a_revocation_is_not_held_up_by_an_admission_being_signed() {
         .unwrap()
         .expect_err("the VTA did not answer");
     assert!(err.to_string().contains("could not be reached"), "{err}");
+    // The VTA timed out after the request left: it may have signed a VMC
+    // naming the slot, so the slot is kept, never handed to another (L-A).
     assert_eq!(
         assigned().await,
-        before,
-        "the failed admission's slot is released"
+        before + 1,
+        "an ambiguous failure keeps the slot"
     );
+}
+
+/// **Only a definitive failure gives the slot back** (L-A): a VTA that
+/// refuses signed nothing, so the admission's slot is released and the next
+/// admission may take it; one that times out, or answers with an attestation
+/// that does not verify, may have signed a VMC naming the slot, which stays
+/// reserved and is never reused.
+#[tokio::test]
+async fn an_ambiguous_attest_failure_keeps_the_status_list_slot() {
+    use crate::status_list::{StatusPurpose, ensure_initial, get_state};
+
+    let l2 = Level2::new();
+    let vta = FakeVta::new(&l2, Answer::Refuse);
+    let tv = crate::test_support::TestVtc::builder()
+        .vtc_did(L2_DID)
+        .with_credential_signer(l2.signer())
+        .with_community_key_holder(vta.clone() as Arc<dyn VtaChannel>)
+        .with_issuance(IssuanceContext::fixed_with_resolver(
+            KeyAssuranceLevel::RoleSeparated,
+            l2.resolver(),
+        ))
+        .build()
+        .await;
+    let ks = tv.state.status_lists_ks.clone();
+    ensure_initial(
+        &ks,
+        StatusPurpose::Revocation,
+        "https://vtc.example/v1/status-lists/revocation".into(),
+    )
+    .await
+    .unwrap();
+    let assigned = || async {
+        get_state(&ks, StatusPurpose::Revocation)
+            .await
+            .unwrap()
+            .unwrap()
+            .count_assigned()
+    };
+    let admit = || async {
+        crate::ceremony::execute::issue_member_credentials(
+            &tv.state,
+            "did:key:z6MkAdmitted",
+            crate::acl::VtcRole::Member,
+        )
+        .await
+    };
+    // (bits set, slots kept): a kept slot is revoked and counted (L1).
+    let kept = || async {
+        let row = get_state(&ks, StatusPurpose::Revocation)
+            .await
+            .unwrap()
+            .unwrap();
+        (row.count_set(), row.kept_slots)
+    };
+    let before = assigned().await;
+    let (set_before, _) = kept().await;
+
+    let err = admit().await.expect_err("refused");
+    assert!(err.to_string().contains("refused"), "{err}");
+    assert_eq!(assigned().await, before, "a refusal releases the slot");
+    assert_eq!(kept().await, (set_before, 0), "and revokes nothing");
+
+    vta.set(Answer::Down);
+    admit().await.expect_err("unreachable");
+    assert_eq!(assigned().await, before + 1, "a timeout keeps the slot");
+    assert_eq!(
+        kept().await,
+        (set_before + 1, 1),
+        "a kept slot has its bit set and is counted"
+    );
+
+    vta.set(Answer::WrongKey);
+    admit().await.expect_err("does not verify");
+    assert_eq!(
+        assigned().await,
+        before + 2,
+        "an answer that does not verify keeps the slot"
+    );
+    assert_eq!(kept().await, (set_before + 2, 2));
 }
 
 // ---------------------------------------------------------------------------
@@ -1048,4 +1137,111 @@ async fn an_unusable_document_is_not_assumed_level_1() {
     ))
     .await;
     assert!(Issuer::of(&tv.state).await.is_err());
+}
+
+// ---------------------------------------------------------------------------
+// L-D, L-E, L-F: where a floor comes from
+// ---------------------------------------------------------------------------
+
+/// **No floor for an unauthenticated method** (L-F, VTI-KEY-197): a `did:web`
+/// identity's host serving a level-2 document records nothing, and once it
+/// serves a level-1 one the identity is read at level 1 again — never pinned.
+/// A `did:webvh` identity that is not the community's own is still recorded:
+/// its resolution verifies its history.
+#[tokio::test]
+async fn floors_are_recorded_only_for_authenticated_methods() {
+    const WEB_DID: &str = "did:web:groups.example";
+    let resolver = Scripted::new(Some(document_at(2)));
+    let tv = level_2_community(IssuanceContext::detect_from(
+        resolver.clone(),
+        Duration::ZERO,
+    ))
+    .await;
+    let issuance = &tv.state.issuance;
+
+    assert_eq!(
+        issuance.level_of(&tv.state, WEB_DID).await.unwrap(),
+        KeyAssuranceLevel::RoleSeparated
+    );
+    assert_eq!(recorded_floor(&tv.state, WEB_DID).await.unwrap(), None);
+    resolver.set(Some(document_at(1)));
+    assert_eq!(
+        issuance.level_of(&tv.state, WEB_DID).await.unwrap(),
+        KeyAssuranceLevel::SingleKey,
+        "a did:web identity is never pinned at a level its host once declared"
+    );
+
+    // A row from before this rule is not honoured either.
+    tv.state
+        .community_ks
+        .insert(format!("{FLOOR_PREFIX}{WEB_DID}"), &2u64)
+        .await
+        .unwrap();
+    assert_eq!(
+        issuance.level_of(&tv.state, WEB_DID).await.unwrap(),
+        KeyAssuranceLevel::SingleKey
+    );
+
+    const HELD_DID: &str = "did:webvh:QmGroupScid:vtc.example:groups:g1";
+    resolver.set(Some(document_at(2)));
+    issuance.level_of(&tv.state, HELD_DID).await.unwrap();
+    assert_eq!(
+        recorded_floor(&tv.state, HELD_DID).await.unwrap(),
+        Some(KeyAssuranceLevel::RoleSeparated)
+    );
+    resolver.set(Some(document_at(1)));
+    assert_eq!(
+        issuance.level_of(&tv.state, HELD_DID).await.unwrap(),
+        KeyAssuranceLevel::RoleSeparated,
+        "a verified-history identity keeps its floor"
+    );
+
+    assert!(history_verified("did:webs:host.example:Eabc"));
+    assert!(history_verified("did:scid:vh:1:Qm"));
+    assert!(!history_verified("did:web:host.example"));
+    assert!(!history_verified("did:key:z6Mk"));
+}
+
+/// **Setup seeds the floor, a restore never lowers it** (L-D, L-E): a seeded
+/// level is the floor; a lower restored row keeps it, an unreadable one
+/// changes nothing, a higher one raises it.
+#[tokio::test]
+async fn seeded_and_restored_floors_only_go_up() {
+    let tv = level_2_community(IssuanceContext::fixed(KeyAssuranceLevel::SingleKey)).await;
+    let ks = &tv.state.community_ks;
+    assert_eq!(
+        seed_floor(ks, L2_DID, KeyAssuranceLevel::RoleSeparated)
+            .await
+            .unwrap(),
+        KeyAssuranceLevel::RoleSeparated
+    );
+    assert_eq!(
+        seed_floor(ks, L2_DID, KeyAssuranceLevel::SingleKey)
+            .await
+            .unwrap(),
+        KeyAssuranceLevel::RoleSeparated,
+        "never lowered"
+    );
+
+    let key = format!("{FLOOR_PREFIX}{L2_DID}").into_bytes();
+    merge_restored_floor(ks, &key, b"1").await.unwrap();
+    assert_eq!(
+        recorded_floor(&tv.state, L2_DID).await.unwrap(),
+        Some(KeyAssuranceLevel::RoleSeparated)
+    );
+    merge_restored_floor(ks, &key, b"not a level")
+        .await
+        .unwrap();
+    assert_eq!(
+        recorded_floor(&tv.state, L2_DID).await.unwrap(),
+        Some(KeyAssuranceLevel::RoleSeparated)
+    );
+    merge_restored_floor(ks, &key, b"3").await.unwrap();
+    assert_eq!(
+        recorded_floor(&tv.state, L2_DID)
+            .await
+            .unwrap()
+            .map(|l| l.number()),
+        Some(3)
+    );
 }

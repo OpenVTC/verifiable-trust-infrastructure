@@ -48,9 +48,10 @@ pub async fn issue_invitation(
     // nothing), so no concurrent writer can hand it out, and a revocation
     // never waits on this credential's signature. A failed build or schema
     // check gives the slot back, so it is not burned.
+    let signed_before = issuer.vta_signatures();
     let (slot, list_id) = status_list::reserve(status_lists_ks, StatusPurpose::Revocation).await?;
     let issued = async {
-        let status_ref = CredentialStatusRef::revocation(list_id, slot);
+        let status_ref = CredentialStatusRef::revocation(list_id.clone(), slot);
         let id = format!("urn:uuid:{}", Uuid::new_v4());
 
         // An optional role grant rides in `credentialSubject.scopes` as
@@ -76,7 +77,17 @@ pub async fn issue_invitation(
     }
     .await;
     if issued.is_err() {
-        status_list::release(status_lists_ks, StatusPurpose::Revocation, slot).await;
+        // An invitation is signed by the service's own key at every level
+        // (VTI-KEY-081), so nothing naming the slot ever leaves the process on a
+        // failure; the issuer's count says so, and the slot is released (L-A).
+        status_list::settle_unissued(
+            status_lists_ks,
+            StatusPurpose::Revocation,
+            slot,
+            &list_id,
+            issuer.vta_signatures() > signed_before,
+        )
+        .await;
     }
     issued
 }

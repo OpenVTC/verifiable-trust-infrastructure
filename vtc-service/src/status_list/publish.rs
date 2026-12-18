@@ -47,7 +47,18 @@
 //!   *Validate Algorithm* step 4, §3.5 *Processing Errors*): the credential's
 //!   status is unknown, never "not revoked".
 //!   Nothing is added to the credential: no field this specification does not
-//!   define.
+//!   define. **The bound survives a restart** (L-B): when the list first fell
+//!   behind its copy is stored beside it (`status_list_unpublished:<purpose>`),
+//!   written by the change itself ([`super::store_state`]) or by the first look
+//!   that finds it behind (a restore), and removed only once a copy of the list
+//!   as it stands is stored — so a process restarting more often than the bound
+//!   still answers `503` once it has passed.
+//! - **A `GET` is cheap and cacheable** (L-C). The copy's check against its
+//!   digest decodes and hashes the whole list, so its verdict is kept per
+//!   purpose, keyed by the copy's digest and the hash of the bytes stored with
+//!   it, and repeated only when the stored copy changes. The response carries a
+//!   strong `ETag` over the credential's bytes, and `If-None-Match` answers
+//!   `304`, as the VTA's `did.jsonl` route does.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -79,8 +90,9 @@ pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How long a list whose bits changed may go unpublished before the route stops
 /// serving the last signed copy and answers `503` (L2): three attempts at the
-/// backoff cap. Counted from when this process first saw the copy behind, so a
-/// restart starts the count again.
+/// backoff cap. Counted from when the list first fell behind its copy, as
+/// stored (`status_list_unpublished:<purpose>`), so a restart does not start
+/// the count again (L-B).
 pub const UNPUBLISHED_BOUND: Duration = Duration::from_secs(15 * 60);
 
 /// Woken on every list write.
@@ -116,6 +128,133 @@ pub struct SignedCopy {
 
 fn copy_key(purpose: &StatusPurpose) -> String {
     format!("status_list_signed:{purpose}")
+}
+
+fn unpublished_key(purpose: &StatusPurpose) -> String {
+    format!("status_list_unpublished:{purpose}")
+}
+
+/// Since when a list's bits have been ahead of its signed copy (L-B).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Unpublished {
+    #[serde(with = "affinidi_time::serde_rfc3339")]
+    since: SystemTime,
+}
+
+/// When `purpose`'s list first fell behind its copy, as stored.
+async fn unpublished_since(
+    ks: &KeyspaceHandle,
+    purpose: &StatusPurpose,
+) -> Result<Option<SystemTime>, AppError> {
+    match ks.get_raw(unpublished_key(purpose)).await? {
+        Some(bytes) => Ok(Some(
+            serde_json::from_slice::<Unpublished>(&bytes)
+                .map_err(|e| AppError::Internal(format!("status-list unpublished decode: {e}")))?
+                .since,
+        )),
+        None => Ok(None),
+    }
+}
+
+/// When `purpose`'s list first fell behind its copy: the stored time, or now,
+/// stored, when none is. Inserted only if absent, so a time already recorded is
+/// never moved later (which would stretch the bound). The caller has seen the
+/// list behind its copy under the status-list lock: [`note_written`], from
+/// [`super::store_state`], or [`note_behind_checked`].
+async fn note_behind(ks: &KeyspaceHandle, purpose: &StatusPurpose) -> Result<SystemTime, AppError> {
+    if let Some(since) = unpublished_since(ks, purpose).await? {
+        return Ok(since);
+    }
+    let since = SystemTime::now();
+    if ks
+        .insert_if_absent(unpublished_key(purpose), &Unpublished { since })
+        .await?
+    {
+        return Ok(since);
+    }
+    // Recorded meanwhile: that time stands.
+    Ok(unpublished_since(ks, purpose).await?.unwrap_or(since))
+}
+
+/// When `purpose`'s list first fell behind its copy, for a reader that saw it
+/// behind without the status-list lock: an anonymous `GET` ([`serve_copy`]) or
+/// the publisher's first look ([`publish_if_stale`]) (L3). A stored time is
+/// answered at once. With none stored, the list and its copy are read again
+/// under the lock (local reads and one write, never held across a remote call,
+/// S3) and the time is recorded only if the list is still behind: a copy
+/// stored, and its time removed, after the reader's first look must not leave a
+/// spurious time behind. `None` when the list is no longer behind.
+async fn note_behind_checked(
+    ks: &KeyspaceHandle,
+    purpose: &StatusPurpose,
+) -> Result<Option<SystemTime>, AppError> {
+    if let Some(since) = unpublished_since(ks, purpose).await? {
+        return Ok(Some(since));
+    }
+    let _guard = super::storage::lock().await;
+    let Some(row) = get_state(ks, purpose.clone()).await? else {
+        return Ok(None);
+    };
+    let behind = stored_copy(ks, purpose)
+        .await?
+        .is_none_or(|c| c.list_digest != list_digest(&row));
+    if !behind {
+        return Ok(None);
+    }
+    Ok(Some(note_behind(ks, purpose).await?))
+}
+
+/// Record, for a list row just written, that its bits are ahead of the signed
+/// copy, if they are and nothing says so yet: the change itself is when the
+/// bound starts (L-B), so a crash before the publisher looks loses nothing. An
+/// allocation alone ([`list_digest`] unchanged) records nothing. Called by
+/// [`super::store_state`], under the status-list lock.
+pub(crate) async fn note_written(
+    ks: &KeyspaceHandle,
+    row: &StatusListState,
+) -> Result<(), AppError> {
+    let behind = stored_copy(ks, &row.purpose)
+        .await?
+        .is_none_or(|c| c.list_digest != list_digest(row));
+    if behind {
+        note_behind(ks, &row.purpose).await?;
+    }
+    Ok(())
+}
+
+/// Remove `purpose`'s unpublished time if its copy describes the list as it
+/// stands — a change reverted before it was signed, or a row stored after a
+/// crash between the copy and the removal. Re-checked under the status-list
+/// lock (held over local reads and one write only), so a change that lands
+/// meanwhile keeps its time.
+async fn clear_if_published(ks: &KeyspaceHandle, purpose: &StatusPurpose) -> Result<(), AppError> {
+    if ks.get_raw(unpublished_key(purpose)).await?.is_none() {
+        return Ok(());
+    }
+    let _guard = super::storage::lock().await;
+    let Some(row) = get_state(ks, purpose.clone()).await? else {
+        return Ok(());
+    };
+    let published = stored_copy(ks, purpose)
+        .await?
+        .is_some_and(|c| c.list_digest == list_digest(&row));
+    if published {
+        ks.remove(unpublished_key(purpose)).await?;
+    }
+    Ok(())
+}
+
+/// Backdate when `purpose` was first seen unpublished. For tests.
+#[cfg(test)]
+pub(crate) async fn backdate_unpublished(
+    ks: &KeyspaceHandle,
+    purpose: &StatusPurpose,
+    since: SystemTime,
+) {
+    ks.insert(unpublished_key(purpose), &Unpublished { since })
+        .await
+        .unwrap();
 }
 
 /// What a published list says: its purpose, its URL, its size and its bits.
@@ -185,6 +324,19 @@ pub struct Publication {
 struct PubInner {
     by_purpose: Mutex<HashMap<String, PurposeState>>,
     in_flight: Mutex<HashSet<String>>,
+    /// The stored copy each purpose's last [`check_copy`] passed, so a `GET`
+    /// repeats the check only when the copy changes (L-C).
+    checked: Mutex<HashMap<String, CheckedCopy>>,
+}
+
+/// A stored copy [`check_copy`] passed: its digest, the hash of the row's
+/// bytes as stored (digest, list digest, binding and credential together), and
+/// the list capacity it was checked at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CheckedCopy {
+    digest: String,
+    stored: [u8; 32],
+    capacity: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -192,8 +344,6 @@ struct PurposeState {
     /// Whether the stored copy's digest equalled the digest of the list and
     /// binding at the last look. `false` until a look has found so (L3).
     current: bool,
-    /// Since when this process has seen the copy's bits behind the list's.
-    unpublished_since: Option<SystemTime>,
     consecutive_failures: u32,
     next_attempt: Option<Instant>,
     failing_since: Option<SystemTime>,
@@ -269,23 +419,22 @@ impl Publication {
         self.with(purpose, |s| s.current = current);
     }
 
-    /// Note whether the copy's bits are behind the list's, and answer since
-    /// when they have been (the first time this process saw it).
-    fn note_unpublished(&self, purpose: &str, behind: bool) -> Option<SystemTime> {
-        self.with(purpose, |s| {
-            if behind {
-                Some(*s.unpublished_since.get_or_insert_with(SystemTime::now))
-            } else {
-                s.unpublished_since = None;
-                None
-            }
-        })
+    /// Whether `copy` is the one `purpose`'s last check passed.
+    fn already_checked(&self, purpose: &str, copy: &CheckedCopy) -> bool {
+        self.inner
+            .checked
+            .lock()
+            .expect("checked-copy lock")
+            .get(purpose)
+            == Some(copy)
     }
 
-    /// Backdate when `purpose` was first seen unpublished. For tests.
-    #[cfg(test)]
-    pub(crate) fn unpublished_since(&self, purpose: &str, at: SystemTime) {
-        self.with(purpose, |s| s.unpublished_since = Some(at));
+    fn remember_checked(&self, purpose: &str, copy: CheckedCopy) {
+        self.inner
+            .checked
+            .lock()
+            .expect("checked-copy lock")
+            .insert(purpose.to_string(), copy);
     }
 
     fn may_attempt(&self, purpose: &str, now: Instant) -> bool {
@@ -416,12 +565,15 @@ pub async fn publish_if_stale(
     let publication = &state.status_list_publication;
     let Some(row) = get_state(&state.status_lists_ks, purpose.clone()).await? else {
         publication.set_current(&key, true);
-        publication.note_unpublished(&key, false);
         return Ok(Outcome::NoList);
     };
     let list = list_digest(&row);
     let copy = stored_copy(&state.status_lists_ks, &purpose).await?;
-    publication.note_unpublished(&key, copy.as_ref().is_none_or(|c| c.list_digest != list));
+    if copy.as_ref().is_none_or(|c| c.list_digest != list) {
+        note_behind_checked(&state.status_lists_ks, &purpose).await?;
+    } else {
+        clear_if_published(&state.status_lists_ks, &purpose).await?;
+    }
 
     if !publication.may_attempt(&key, Instant::now()) {
         publication.set_current(&key, false);
@@ -476,6 +628,12 @@ pub async fn publish_if_stale(
                     },
                 )
                 .await?;
+            // The list as it stands is signed: nothing is unpublished. Under
+            // the same lock, so no change lands between the two.
+            state
+                .status_lists_ks
+                .remove(unpublished_key(&purpose))
+                .await?;
             true
         } else {
             false
@@ -483,9 +641,6 @@ pub async fn publish_if_stale(
     };
     publication.record_success(&key, stored);
     publication.set_current(&key, stored);
-    if stored {
-        publication.note_unpublished(&key, false);
-    }
     Ok(if stored {
         Outcome::Signed
     } else {
@@ -508,6 +663,27 @@ fn failed(publication: &Publication, purpose: &StatusPurpose, error: &str) -> Ou
     Outcome::Failed
 }
 
+/// A stored copy ready to serve: the credential's bytes and their entity tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Served {
+    /// The signed credential's JSON text, byte for byte as stored.
+    pub credential: String,
+    /// A strong entity tag over those bytes, `"sha256-<hex>"`: any change to
+    /// the credential changes it (L-C).
+    pub etag: String,
+}
+
+#[cfg(test)]
+impl Served {
+    pub(crate) fn for_test(credential: &str, etag: &str) -> Self {
+        Self {
+            credential: credential.into(),
+            etag: etag.into(),
+        }
+    }
+}
+
 /// The copy to serve for `purpose`, at once: the last signed one, checked
 /// against the digest stored with it. Never signs and never waits (L4); the
 /// publisher signs.
@@ -516,43 +692,76 @@ fn failed(publication: &Publication, purpose: &StatusPurpose, error: &str) -> Ou
 /// does not match its digest (L5), or when the list's bits changed and have
 /// stayed unpublished for longer than [`UNPUBLISHED_BOUND`] (L2).
 pub async fn serve(state: &AppState, purpose: StatusPurpose) -> Result<Option<String>, AppError> {
-    let Some(copy) = stored_copy(&state.status_lists_ks, &purpose).await? else {
+    Ok(serve_copy(state, purpose).await?.map(|s| s.credential))
+}
+
+/// [`serve`], with the credential's entity tag for the route's `ETag` (L-C).
+///
+/// The check against the digest ([`check_copy`]: a decode of the whole list and
+/// a hash) runs once per stored copy, not per request: its verdict is kept,
+/// keyed by the copy's digest and the hash of the row's bytes as stored, so a
+/// copy rewritten in any part — digest, list digest, binding or credential — is
+/// checked again before it is served.
+pub async fn serve_copy(
+    state: &AppState,
+    purpose: StatusPurpose,
+) -> Result<Option<Served>, AppError> {
+    let ks = &state.status_lists_ks;
+    let Some(raw) = ks.get_raw(copy_key(&purpose)).await? else {
         // Nothing signed yet: make sure the publisher looks (it signs, the
         // request does not; its backoff bounds what a request can cause).
         changed();
         return Ok(None);
     };
-    let Some(row) = get_state(&state.status_lists_ks, purpose.clone()).await? else {
+    let copy: SignedCopy = serde_json::from_slice(&raw)
+        .map_err(|e| AppError::Internal(format!("signed status-list copy decode: {e}")))?;
+    let Some(row) = get_state(ks, purpose.clone()).await? else {
         return Ok(None);
     };
-    check_copy(&copy, &purpose, row.capacity)?;
-    let behind = copy.list_digest != list_digest(&row);
-    if behind {
-        changed();
-    }
-    let since = state
+    let key = purpose.to_string();
+    let checked = CheckedCopy {
+        digest: copy.digest.clone(),
+        stored: Sha256::digest(&raw).into(),
+        capacity: row.capacity,
+    };
+    if !state
         .status_list_publication
-        .note_unpublished(&purpose.to_string(), behind);
-    if let Some(since) = since
-        && since.elapsed().unwrap_or_default() > UNPUBLISHED_BOUND
+        .already_checked(&key, &checked)
     {
-        tracing::warn!(
-            security_alert = true,
-            event = "status_list_withheld",
-            purpose = %purpose,
-            "the status list changed and has not been published within the bound: \
-             answering 503 rather than a copy that may hide a revocation"
-        );
-        return Err(AppError::ServiceError {
-            status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
-            message: format!(
-                "the status list for {purpose} has changed and has not been signed for over \
-                 {} minutes",
-                UNPUBLISHED_BOUND.as_secs() / 60
-            ),
-        });
+        check_copy(&copy, &purpose, row.capacity)?;
+        state
+            .status_list_publication
+            .remember_checked(&key, checked);
     }
-    Ok(Some(copy.credential))
+    if copy.list_digest != list_digest(&row) {
+        changed();
+        let since = note_behind_checked(ks, &purpose).await?;
+        if since.is_some_and(|t| t.elapsed().unwrap_or_default() > UNPUBLISHED_BOUND) {
+            tracing::warn!(
+                security_alert = true,
+                event = "status_list_withheld",
+                purpose = %purpose,
+                "the status list changed and has not been published within the bound: \
+                 answering 503 rather than a copy that may hide a revocation"
+            );
+            return Err(AppError::ServiceError {
+                status: axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                message: format!(
+                    "the status list for {purpose} has changed and has not been signed for \
+                     over {} minutes",
+                    UNPUBLISHED_BOUND.as_secs() / 60
+                ),
+            });
+        }
+    }
+    let etag = format!(
+        "\"sha256-{}\"",
+        hex::encode(Sha256::digest(copy.credential.as_bytes()))
+    );
+    Ok(Some(Served {
+        credential: copy.credential,
+        etag,
+    }))
 }
 
 /// Check that the stored credential is the list its copy says it signed: its
