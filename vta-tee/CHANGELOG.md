@@ -2,6 +2,36 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.67.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.67.0...vta-tee-v0.67.1) — 2026-12-18
+
+
+### Fixed
+
+- **vta-service**: Provisioning and TEE first-boot review follow-ups ([#3393](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3393))
+
+Review follow-ups to #3388 and #3385.
+
+  - The key-role creation lock is keyed by holder and context (the scope a
+    creation plan supersedes within), not process-wide, so a slow hosting
+    service stalls only that holder's provisionings into that context.
+  - A hosted slot reads as absent only when did/info names no head and both
+    the host's log URL and the DID's own resolution URL (didwebvh-rs's
+    derivation, webvh_host::did_log_url) answer 404.
+  - A hand-off rollover whose marker or granter bound has expired is
+    terminal: one security_alert naming the fix, one acl.handoff failure
+    audit row, row dropped. The rollover: row is bound to the marker it was
+    checked against, so it never exercises a later re-grant of the same
+    holder DID.
+  - SlotEvidence, CreationVerdict, SlotReading and ServedLog are
+    #[non_exhaustive] (none released yet).
+  - vta_tee::did_autogen maps the context DID through log_did_for before
+    reading the own-raise marker, so an interrupted level-2 first boot
+    presented as did:scid is not re-minted at level 1; an unmapped did:scid
+    is refused. A level-1 re-mint revokes the interrupted attempt's key
+    records once the new identity is recorded.
+
+
+
 ## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-tee-v0.66.0...vta-tee-v0.67.0) — 2026-12-17
 
 

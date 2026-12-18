@@ -2,6 +2,26 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.90.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.90.0...vti-common-v0.90.1) — 2026-12-18
+
+
+### Added
+
+- **vta**: Turn on [crypto] posture = "pq" now that proof sets verify ([#3404](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3404))
+
+* feat(vta): turn on [crypto] posture = "pq" now that proof sets verify
+
+  PQ_POSTURE_AVAILABLE is on. The compile-time assertion that held the
+  blanket pqRequired refusal to the switch is replaced by the real check:
+  under posture = "pq", posture/set and dids/create 1.5 require the
+  request to carry a proof set with an ML-DSA member that verifies — every
+  member verified, all or nothing (trust_tasks::received::pq_protected).
+  A request with only an Ed25519 proof is refused pqRequired.
+
+  VTA replies stay a single Ed25519 proof.
+
+
+
 ## [0.90.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.89.0...vti-common-v0.90.0) — 2026-12-17
 
 

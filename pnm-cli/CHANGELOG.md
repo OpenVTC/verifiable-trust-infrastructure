@@ -2,6 +2,57 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.87.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.86.0...pnm-cli-v0.87.0) — 2026-12-18
+
+
+### Added
+
+- **vta-sdk**: Post-quantum client did:peer, hybrid holder proofs and pq sessions ([#3399](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3399))
+
+* feat(vta-sdk): post-quantum client did:peer and hybrid holder proofs
+
+  A pq VTA requires a request that changes a posture or creates an
+  identity to carry a verifying ML-DSA proof from the issuer's own DID
+  (vta/dids/_shared/0.5 §21.5, pqRequired). A did:key holds one key, so a
+  client on one cannot sign that request.
+
+  - HolderKey::with_ml_dsa_65: the holder also signs with an ML-DSA-65
+    key of the same DID (VTI-KEY-103), and every proof it makes becomes a
+    proof set of its classical proof and an mldsa65-jcs-2024 one
+    (framework SPEC §4.7.4). signs_post_quantum says which.
+  - did_peer::mint_pq_client_peer: a did:peer:2 with an Ed25519
+    verification key (#key-1), an X25519 key-agreement key (#key-2) and an
+    ML-DSA-65 verification key (#key-3), no service; about 2,700
+    characters, inside auth/authenticate/0.4's 4,096.
+    pq_client_holder_key builds its hybrid holder key.
+
+  The set verifies all or nothing through the resolver that resolves
+  did:peer with no I/O. Sessions and pnm move onto it in follow-ups.
+
+
+
+### Build & CI
+
+- **deps**: Move to the mediator 0.67 crates and drop the transition skips ([#3392](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3392))
+
+The mediator 0.67 release (affinidi-messaging-mediator #435) is on
+  affinidi-messaging-sdk 0.57, trust-tasks-rs 0.47 and jiff 1, so the
+  test mediator (0.66 -> 0.67) and pnm's mediator admin and console
+  (0.65 -> 0.67) no longer pull the previous generation.
+
+  - deny.toml: remove the eleven "Mediator / trust-tasks 0.47 transition"
+    duplicate skips; the jiff 0.2 skip now names google-cloud-auth, its
+    only remaining source.
+  - vta-service: affinidi-tdk-common floor 0.10 -> 0.11, the version the
+    messaging SDK and the mediator now share.
+  - jsonschema 0.64 -> 0.66, the version trust-tasks-rs 0.47 validates
+    with, so the graph keeps one.
+
+  The mediator 0.67 release carries requirePq accounts, Trust Task proof
+  sets and the hybrid TSP key from the VTA.
+
+
+
 ## [0.86.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.85.0...pnm-cli-v0.86.0) — 2026-12-17
 
 
