@@ -712,6 +712,31 @@ impl SessionStore {
         self.load_session(key).map(|s| s.keys().holder_key())
     }
 
+    /// A [`TrustPingSession`] as this session's identity, did:key or
+    /// post-quantum did:peer alike, through `mediator_did`.
+    pub async fn trust_ping_session(
+        &self,
+        key: &str,
+        mediator_did: &str,
+    ) -> Result<TrustPingSession, Box<dyn std::error::Error>> {
+        let session = self.load_session(key).ok_or("no stored session")?;
+        let secrets = session.keys().messaging_secrets()?;
+        TrustPingSession::new_with_secrets(&session.client_did, secrets, mediator_did).await
+    }
+
+    /// A [`TspPingSession`] as this session's identity, did:key or
+    /// post-quantum did:peer alike, through `mediator_did`.
+    #[cfg(feature = "tsp")]
+    pub async fn tsp_ping_session(
+        &self,
+        key: &str,
+        mediator_did: &str,
+    ) -> Result<TspPingSession, Box<dyn std::error::Error>> {
+        let session = self.load_session(key).ok_or("no stored session")?;
+        let secrets = session.keys().messaging_secrets()?;
+        TspPingSession::new_with_secrets(&session.client_did, secrets, mediator_did).await
+    }
+
     /// The signing and key-agreement secrets of the session stored under
     /// `key`, as its mediator session holds them: both from a `did:key`'s one
     /// seed, or a post-quantum `did:peer:2`'s independent `#key-1` and
@@ -871,6 +896,7 @@ impl SessionStore {
                 // touches the mediator, so an unreachable one must not block the
                 // rotation itself.
                 MediatorProbe::best_effort(mediator_did.as_deref()),
+                RotationTarget::SameKind,
             )
             .await?;
 
@@ -898,6 +924,66 @@ impl SessionStore {
         debug!("new token cached");
 
         Ok(token)
+    }
+
+    /// Move a did:key session onto a fresh post-quantum did:peer client
+    /// identity ([`crate::did_peer::mint_pq_client_peer`]), keeping its ACL
+    /// entry: the same `acl/swap-key/0.1` path the pending rotation takes
+    /// (`rotate_key_over_client`), so the entry's expiry, scope and
+    /// `createdBy` move unchanged (VTI-CLT-029) and nothing is committed until
+    /// the swap's answer. The new identity then authenticates — which confirms
+    /// the swap landed — and only then is the session replaced, dropping the
+    /// old key. Every Trust Task the session sends afterwards carries an
+    /// Ed25519 + ML-DSA-65 proof set.
+    ///
+    /// Refused for a session that is already post-quantum, and for one still
+    /// pending its first rotation (finish setup first). `base_url` is the
+    /// session's VTA, as for [`Self::ensure_authenticated`].
+    pub async fn upgrade_to_post_quantum(
+        &self,
+        base_url: &str,
+        key: &str,
+    ) -> Result<PostQuantumUpgrade, Box<dyn std::error::Error>> {
+        let session = self.load_session(key).ok_or(
+            "Not authenticated.\n\nRun `pnm setup` (or the equivalent) to provision an admin identity.",
+        )?;
+        check_upgradable(&session)?;
+        let session_vta_did = require_vta_did(&session)?.to_string();
+
+        let current =
+            challenge_response_with_keys(base_url, &session.keys(), &session_vta_did).await?;
+        let client = crate::client::VtaClient::authenticated(
+            base_url,
+            session.keys().identity(&session_vta_did),
+            current.access_token,
+        )
+        .await;
+        let mediator_did = resolve_mediator_did(&session_vta_did).await.ok().flatten();
+        let mut upgraded = rotate_key_over_client(
+            &client,
+            &session,
+            &session_vta_did,
+            MediatorProbe::best_effort(mediator_did.as_deref()),
+            RotationTarget::PostQuantum,
+        )
+        .await?;
+
+        let confirmed = challenge_response_with_keys(base_url, &upgraded.keys(), &session_vta_did)
+            .await
+            .map_err(|e| {
+                format!(
+                    "the ACL entry moved to {}, but it failed to sign in: {e}",
+                    upgraded.client_did
+                )
+            })?;
+        upgraded.access_token = Some(confirmed.access_token);
+        upgraded.access_expires_at = Some(confirmed.access_expires_at);
+        upgraded.token_origin = url_origin(base_url);
+        self.save_session(key, &upgraded)?;
+        Ok(PostQuantumUpgrade {
+            previous_did: session.client_did.clone(),
+            client_did: upgraded.client_did.clone(),
+        })
     }
 
     /// Authenticate to a VTA over DIDComm and return a connected
@@ -1037,7 +1123,8 @@ impl SessionStore {
                 didcomm_mediator_did,
             },
         };
-        let rotated = rotate_key_over_client(&temp, session, vta_did, probe).await;
+        let rotated =
+            rotate_key_over_client(&temp, session, vta_did, probe, RotationTarget::SameKind).await;
 
         // Tear the temp client down on *every* path, success or not. There is
         // no `Drop` impl, and an abandoned session keeps auto-reconnecting while
@@ -1742,6 +1829,47 @@ enum RotationTransport {
     Tsp,
 }
 
+/// The outcome of [`SessionStore::upgrade_to_post_quantum`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostQuantumUpgrade {
+    /// The did:key the session held, no longer in the VTA's ACL.
+    pub previous_did: String,
+    /// The post-quantum did:peer the session holds now.
+    pub client_did: String,
+}
+
+/// Whether `session` may move onto a post-quantum identity: not one already
+/// post-quantum, and not one still pending its first rotation.
+fn check_upgradable(session: &Session) -> Result<(), Box<dyn std::error::Error>> {
+    if session.pq.is_some() {
+        return Err(format!(
+            "this session is already post-quantum ({}): its Trust Tasks are signed with an \
+             Ed25519 + ML-DSA-65 proof set. Nothing to do.",
+            session.client_did
+        )
+        .into());
+    }
+    if session.needs_rotation {
+        return Err(
+            "this session is still pending its first rotation: run any authenticated \
+                    command (for example `pnm health`) to finish setup, then run this again"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// What a rotation mints. A post-quantum session always rotates to a
+/// post-quantum identity; [`RotationTarget::PostQuantum`] also moves a
+/// did:key session onto one ([`SessionStore::upgrade_to_post_quantum`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RotationTarget {
+    /// The same kind as the session holds now.
+    SameKind,
+    /// A fresh post-quantum did:peer ([`crate::did_peer::mint_pq_client_peer`]).
+    PostQuantum,
+}
+
 /// Swap a `needs_rotation=true` session's temp did:key for a fresh one —
 /// **one implementation for every transport**.
 ///
@@ -1777,13 +1905,14 @@ async fn rotate_key_over_client(
     session: &Session,
     session_vta_did: &str,
     probe: MediatorProbe<'_>,
+    target: RotationTarget,
 ) -> Result<Session, Box<dyn std::error::Error>> {
     use crate::protocols::acl_management::swap::build_swap_presentation_as;
 
     // 1. Mint the DID that replaces the temp one — of the same kind: a
     //    post-quantum session rotates to a fresh post-quantum did:peer, never
     //    down to a did:key whose single key cannot sign a proof set.
-    let (new_keys, new_pq) = if session.pq.is_some() {
+    let (new_keys, new_pq) = if session.pq.is_some() || target == RotationTarget::PostQuantum {
         let bundle = crate::did_peer::mint_pq_client_peer()
             .map_err(|e| format!("minting the rotated did:peer: {e}"))?;
         let (_, pq) = PqClientKeys::from_bundle(&bundle)?;
@@ -4825,6 +4954,44 @@ mod tests {
                 .is_err()
         );
         assert!(!store.has_session("pq"));
+    }
+
+    /// A did:key session's holder key and messaging secrets are exactly what
+    /// the CLIs built from `private_key_multibase` before they moved onto
+    /// `holder_key` / `messaging_secrets`: one Ed25519 proof under the
+    /// did:key's own method, and its derived signing and key-agreement pair.
+    #[tokio::test]
+    async fn a_did_key_sessions_holder_key_and_secrets_are_unchanged() {
+        let store = test_store();
+        let (did, private_key, _) = crate::did_key::generate_did_key().unwrap();
+        store
+            .store_direct("dk", &did, &private_key, "did:key:zVTA")
+            .unwrap();
+
+        let key = store.holder_key("dk").unwrap().unwrap();
+        let before = crate::trust_task_sign::HolderKey::from_did_key(&did, &private_key).unwrap();
+        assert!(!key.signs_post_quantum());
+        assert_eq!(key.holder_did(), did);
+        assert_eq!(key.verification_method(), before.verification_method());
+
+        let body = crate::trust_task_sign::build_signed_with(
+            "https://trusttasks.org/spec/acl/list/0.4",
+            serde_json::json!({}),
+            &key,
+            "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
+        )
+        .await
+        .unwrap();
+        let signed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(signed["proof"].is_object(), "one proof, not a set");
+        assert_eq!(signed["proof"]["cryptosuite"], "eddsa-jcs-2022");
+
+        let secrets = store.messaging_secrets("dk").unwrap().unwrap();
+        let derived = did_key_messaging_secrets(&did, &private_key).unwrap();
+        let ids = |v: &[affinidi_tdk::secrets_resolver::secrets::Secret]| {
+            v.iter().map(|s| s.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&secrets), ids(&derived));
     }
 
     /// The stored session's holder key signs a proof set — Ed25519 and

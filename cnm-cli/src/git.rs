@@ -475,7 +475,9 @@ pub(crate) fn signing_key(keyring_key: &str) -> CliResult<(String, HolderKey)> {
             bin_name()
         )
     })?;
-    let key = HolderKey::from_did_key(&session.client_did, &session.private_key_multibase)
+    let key = auth::store()
+        .holder_key(keyring_key)
+        .ok_or("no stored identity for this community profile")?
         .map_err(|e| format!("this profile's key cannot sign: {e}"))?;
     Ok((session.client_did, key))
 }
