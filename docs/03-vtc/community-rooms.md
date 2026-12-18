@@ -445,17 +445,35 @@ is refused only the ciphertext.
   grace period is `--grace-days` (0–365), else `[rooms.community] removal_grace_days`
   (default 30). `--now` is a grace period of zero: the purge begins at once and cannot be
   undone; the CLI and console both make you type the room's label to confirm it.
-- **The purge** deletes the room's records, epoch links, commits and revocation list, every
-  file in every storage config (and old copies a migration left), its usage and limits, its
-  storage assignment, the group room bindings naming it and, for a serverless identity, the
-  DID log this community served. It asks the VTA to delete the room's DID
-  (`webvh/dids/delete/1.0`, which needs the admin role on `[rooms.community] context`); a
-  refusal there does not hold the purge and is reported under
-  `ext["org.openvtc"].lifecycle.didRetirement`. Every other step is retried until it
-  succeeds, and the room is `removed` only then. The owner's record — label, description,
-  tags, who created it, the host record as it last stood — and the members' records
-  (states and dates, no credentials) stay as the room's history; `rooms list --state
-  removed` shows them.
+- **The purge** first asks the community's VTA to delete the room's DID and its keys
+  (`vta/webvh/dids/delete/1.0`), while this community still serves the DID's log, then
+  deletes the room's records, epoch links, commits and revocation list, every file in every
+  storage config (and old copies a migration left), its usage and limits, its storage
+  assignment, the group room bindings naming it and, for a serverless identity, the DID log
+  this community served. Every one of those steps is retried until it succeeds, and the
+  room is `removed` only then. The owner's record — label, description, tags, who created
+  it, the host record as it last stood — and the members' records (states and dates, no
+  credentials) stay as the room's history; `rooms list --state removed` shows them.
+- **The room's DID never holds the purge.** Today the VTA deletes a DID only for an
+  administrator of its context, and the community's entry there is `initiator` (above), so
+  expect a refusal until the specification gives the room's owner a way to retire the room's
+  identity (under discussion; it would deactivate the DID rather than delete it). A VTA that
+  answers `notFound` (or, before it declared that code, `taskFailed` with `details.reason` `not_found`) holds nothing left to delete, which counts as done. The specification's `notFound` also covers a DID in a context the asker cannot reach; the community's entry minted the DID in that context, so for it the answer means the DID is gone. Otherwise the
+  outcome is recorded under `ext["org.openvtc"].lifecycle` (`didRetirement`, and
+  `didRetirementPending` with the attempts, the next attempt and the VTA's refusal) and the
+  lifecycle worker asks again by itself: from five minutes, doubling with jitter to a day,
+  while the VTA cannot be reached; once a day after a refusal. Until then the VTA still holds
+  the DID and its keys and keeps collecting messages for it.
+- **The administrator's item.** A refusal, or a day without an answer, raises one
+  action-list item per room DID (kind `rooms.didRetirement.review`) for holders of
+  `vtc.rooms.manage`. It names the room, its DID, the VTA's code and message, and the fix: a
+  VTA administrator of `[rooms.community] context` runs
+  `pnm did-mgmt dids delete <room DID> --yes`, or gives the community's entry what the delete
+  needs. **Approve** asks the VTA again at once (the item stays open if it refuses again);
+  **decline** dismisses the item for good — the community keeps retrying in the background
+  but never raises it for that DID again. The item closes itself when a retry succeeds
+  (audited `didRetired`). The worker warns on every refused or failed attempt, naming the
+  room, the DID and the command.
 
 ```bash
 cnm rooms archive <room DID> --access read-only --reason "the 2026 cycle closed"
@@ -468,7 +486,7 @@ cnm rooms list --state archived --state removal-scheduled
 
 Each takes a passkey gesture bound to the one request and is audited
 (`CommunityRoomChanged`: `archived`, `unarchived`, `removalScheduled`, `removedNow`,
-`removalCancelled`, `purgeStarted`, `removed`, `memberRestored`). Tasks:
+`removalCancelled`, `purgeStarted`, `removed`, `memberRestored`, `didRetired`). Tasks:
 `vtc/rooms/community/{archive,unarchive,remove}/0.1`,
 `vtc/rooms/community/removal/cancel/0.1`; the state is read with
 `vtc/rooms/community/{get,list}/0.4` (`status`), and a member sees it in

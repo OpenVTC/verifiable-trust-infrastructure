@@ -1676,6 +1676,12 @@ When adding a flow, add it here and a line to the root index.
   stop, `conflict:` record, `collection.conflict` audit, cleared by a claim. Rollover / swap-key
   carry claims (`carry_claims`); context deletion purges them and the context's setting; sweeps
   drop claims on DIDs no longer collectable. Keyspace `collection` is backed up (settings included).
+  An identifier is resolved before its keys are loaded (each load is a `key.internal_use` row); one
+  that does not resolve loads nothing, and after `UNRESOLVED_PARK_AFTER` failures in a row is
+  parked (`PARKED_RETRY_DELAY`, one warning with the delete command); a held session is closed
+  after `HELD_CLOSE_AFTER` failures in a row (#3179). A pass where nothing resolved is
+  `Failure::Outage`: backed off, counted apart towards `OUTAGE_PARK_AFTER`, never resetting the plain count. Never delete an identifier for not
+  resolving.
 - **Code**: `vta-service/src/operations/collection.rs` (+ `_tests.rs`),
   `vta-service/src/messaging/collector.rs`, `vta-service/src/trust_tasks/collection.rs`
   (+ `_tests.rs`), `vta_sdk::client` (`collection_*`), `vta-cli-common/src/commands/collection.rs`.
