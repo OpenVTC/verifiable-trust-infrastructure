@@ -33,6 +33,12 @@ pub const DEFAULT_INVITATION_VALIDITY: Duration = Duration::from_secs(604800);
 /// VIC via the catalog, and stores the updated status-list state. Returns the
 /// signed VIC as JSON.
 ///
+/// The slot stays reserved after a success: the caller MUST store the
+/// invitation's record and then call [`crate::status_list::confirm_issued`]
+/// for it (or [`crate::status_list::settle_unissued`] if storing fails).
+/// A slot left unsettled is kept, revoked, by the next boot's sweep unless an
+/// invitation record names it.
+///
 /// Errors: [`AppError::Internal`] if the revocation list is not provisioned or
 /// is exhausted.
 pub async fn issue_invitation(

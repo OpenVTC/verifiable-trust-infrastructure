@@ -363,32 +363,58 @@ async fn create_membership(
 
     let (vmc, role_vac, reservation) = issue_member_credentials(state, subject_did, role).await?;
     let status_list_index = reservation.slot();
-    // The slot's owner is recorded before its reservation is settled, so the
-    // boot sweep never takes an issued slot for an abandoned one (L-B). The
-    // credentials are signed by now; if recording them fails they reach
-    // nobody, and the slot is kept (bit set), never reused.
-    let recorded = async {
-        // Keep the bodies, not just the ids: the member's acknowledgement
-        // carries a digest of the grant, and an id cannot be digested. See
-        // [`crate::members::Member::current_vmc`].
-        let vmc_value = serde_json::to_value(&vmc)
-            .map_err(|e| AppError::Internal(format!("serialise VMC: {e}")))?;
-        let role_vac_value = serde_json::to_value(&role_vac)
-            .map_err(|e| AppError::Internal(format!("serialise role VAC: {e}")))?;
-        crate::members::storage::edit_member(&state.members_ks, subject_did, |m| {
-            m.status_list_index = Some(status_list_index);
-            m.record_issued_credentials(vmc_value, role_vac_value);
-            true
-        })
-        .await?
-        .ok_or_else(|| AppError::Conflict("the member left while this was in progress".into()))
-    }
-    .await;
+    let list_id = reservation.list_credential_id().to_string();
+    // Keep the bodies, not just the ids: the member's acknowledgement carries a
+    // digest of the grant, and an id cannot be digested. See
+    // [`crate::members::Member::current_vmc`].
+    let bodies = serde_json::to_value(&vmc)
+        .map_err(|e| AppError::Internal(format!("serialise VMC: {e}")))
+        .and_then(|vmc_value| {
+            serde_json::to_value(&role_vac)
+                .map(|role_vac_value| (vmc_value, role_vac_value))
+                .map_err(|e| AppError::Internal(format!("serialise role VAC: {e}")))
+        });
+    let (vmc_value, role_vac_value) = match bodies {
+        Ok(bodies) => bodies,
+        Err(e) => {
+            reservation.settle(true).await;
+            return Err(e);
+        }
+    };
+    // From here the guard steps back (rev3398c must-fix 1): the member write
+    // completes even if this request is cancelled while awaiting it, so a
+    // cancel must not keep (revoke) the slot of a member it may have recorded.
+    // The reservation stays pending and is settled below, or at boot by the
+    // sweep, which finds the owner if the write landed.
+    reservation.hand_over();
+    let recorded = crate::members::storage::edit_member(&state.members_ks, subject_did, |m| {
+        m.status_list_index = Some(status_list_index);
+        m.record_issued_credentials(vmc_value, role_vac_value);
+        true
+    })
+    .await
+    .and_then(|edited| {
+        edited
+            .ok_or_else(|| AppError::Conflict("the member left while this was in progress".into()))
+    });
     if let Err(e) = recorded {
-        reservation.settle(true).await;
+        // The credentials are signed and reached nobody: kept, never reused.
+        status_list::settle_unissued(
+            &state.status_lists_ks,
+            StatusPurpose::Revocation,
+            status_list_index,
+            &list_id,
+            true,
+        )
+        .await;
         return Err(e);
     }
-    reservation.confirm().await;
+    status_list::confirm_issued(
+        &state.status_lists_ks,
+        StatusPurpose::Revocation,
+        status_list_index,
+    )
+    .await;
 
     // A new member row exists; keep the cached count in step (still under
     // LAST_ADMIN_LOCK, so it's serialised with the duplicate-admit guard).

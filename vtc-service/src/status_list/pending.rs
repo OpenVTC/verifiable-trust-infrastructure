@@ -54,12 +54,16 @@ pub async fn confirm_issued(ks: &KeyspaceHandle, purpose: StatusPurpose, slot: u
 
 /// A reservation an issuance holds until it settles it (rev3398 should-fix 1).
 ///
-/// Settled with [`Self::confirm`] (the owner is stored) or [`Self::settle`] (a
-/// failure). Dropped unsettled — the request was cancelled by a timeout or a
-/// client disconnect while the credential was being signed or recorded — it
-/// keeps the slot at once, on a spawned task, exactly as an ambiguous failure
-/// does: a signed credential may already name it. Without this, a cancelled
-/// issuance left the slot's bit clear until the next boot.
+/// Settled with [`Self::settle`] (a failure), or handed over
+/// ([`Self::hand_over`]) **before** the write that stores the slot's owner:
+/// that write completes even if the request is cancelled while awaiting it, so
+/// a cancel from then on must leave the slot pending for [`confirm_issued`] or
+/// the boot sweep, which finds the owner, never keep it. Dropped unsettled
+/// before that — the request was cancelled by a timeout or a client disconnect
+/// while the credential was being signed — it keeps the slot at once, on a
+/// spawned task, exactly as an ambiguous failure does: a signed credential may
+/// already name it. Without this, a cancelled issuance left the slot's bit
+/// clear until the next boot.
 pub(crate) struct Reservation {
     ks: KeyspaceHandle,
     purpose: StatusPurpose,
@@ -90,12 +94,6 @@ impl Reservation {
 
     pub(crate) fn list_credential_id(&self) -> &str {
         &self.list_credential_id
-    }
-
-    /// The owner is stored: [`confirm_issued`].
-    pub(crate) async fn confirm(mut self) {
-        self.armed = false;
-        confirm_issued(&self.ks, self.purpose.clone(), self.slot).await;
     }
 
     /// Leave the reservation pending without settling it: the caller that
@@ -445,7 +443,8 @@ mod tests {
             .await
             .unwrap();
         let confirmed_slot = confirmed.slot();
-        confirmed.confirm().await;
+        confirmed.hand_over();
+        confirm_issued(&f.lists, StatusPurpose::Revocation, confirmed_slot).await;
         let handed = Reservation::take(&f.lists, StatusPurpose::Revocation)
             .await
             .unwrap();
