@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/community/approvers/list/0.1",
+  "title": "Payments — Community — My payment approvers — payload",
+  "description": "The request payload of payments/community/approvers/list. The outer document members are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {},
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Community — My payment approvers — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "approvers"
+      ],
+      "properties": {
+        "approvers": {
+          "type": "array",
+          "maxItems": 5,
+          "items": {
+            "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/PaymentApprover"
+          }
+        }
+      }
+    }
+  }
+}

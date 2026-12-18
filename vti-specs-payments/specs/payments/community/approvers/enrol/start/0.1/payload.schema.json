@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/community/approvers/enrol/start/0.1",
+  "title": "Payments — Community — Start enrolling a payment approver — payload",
+  "description": "The request payload of payments/community/approvers/enrol/start. The outer document members are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {},
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Community — Start enrolling a payment approver — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "enrollmentId",
+        "challenge",
+        "audience",
+        "expiresAt"
+      ],
+      "properties": {
+        "enrollmentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "The enrolment, echoed in finish and bound as the statement's `boundTo`."
+        },
+        "challenge": {
+          "type": "string",
+          "minLength": 43,
+          "maxLength": 256,
+          "description": "What the approver signs, as the `challenge` of its enrolment statement."
+        },
+        "audience": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 4096,
+          "pattern": "^did:",
+          "description": "The Community's DID: the statement's `audience`."
+        },
+        "expiresAt": {
+          "$ref": "../../../../../_shared/0.1/common.schema.json#/$defs/Instant",
+          "description": "When the enrolment lapses."
+        }
+      }
+    }
+  }
+}

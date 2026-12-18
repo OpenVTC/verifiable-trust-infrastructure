@@ -440,8 +440,14 @@ Design: payments.md §10, *Community cards in a VTC* (decided 2026-12-17).
   with the portal key scoped to `payments/community/{mine,status,pay}`; a portal payment
   names `maxAmount` and waits for the member's own step-up on their device (hand-off link
   for Keyring / the browser plugin). `payments/pay` gained `maxAmount` (`overMaxAmount`).
-  Open: Keyring's screen for a payment step-up, and members enrolling an approver
-  without an administrator's invitation.
+  Open: Keyring's screen for a payment step-up, and its (and the browser plugin's)
+  enrolment of a member's approval device.
+  - Done (2026-12-18, decided by the user: "that is for them to manage"): members
+    enrol and remove their own approval devices, `payments/community/approvers/
+    {enrol/start,enrol/finish,list,revoke}/0.1` (50 pins). Payments-only: kept out
+    of every step-up approver read (`live_approvers`), offered only by the member's
+    payment step-up. Portal: *Your approval devices* (list, remove). Verify:
+    `community_payments::a_member_enrols_their_own_payment_approver_and_it_answers_only_their_payments`.
 - [x] **V6 — End to end**: a VTC and its VTA with a simulated seller.
   `vtc-service/tests/it/community_payments.rs` `end_to_end`: the community signs to a real
   VTA (`MockVta`, payments on) as its own DID; enrol, open a group, a payment captured at the

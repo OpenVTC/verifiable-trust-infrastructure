@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/community/approvers/enrol/finish/0.1",
+  "title": "Payments — Community — Finish enrolling a payment approver — payload",
+  "description": "The request payload of payments/community/approvers/enrol/finish. The outer document members are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "enrollmentId",
+    "approverDid",
+    "statement"
+  ],
+  "properties": {
+    "enrollmentId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "description": "The enrollmentId from enrol/start, echoed verbatim."
+    },
+    "approverDid": {
+      "$ref": "../../../../../_shared/0.1/common.schema.json#/$defs/PaymentApproverDid"
+    },
+    "label": {
+      "$ref": "../../../../../_shared/0.1/common.schema.json#/$defs/PaymentApproverLabel"
+    },
+    "statement": {
+      "type": "object",
+      "description": "The approver's complete, signed auth/step-up/approver/attest/0.2 document with `purpose: enrol` over this enrolment. Verified as received."
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Community — Finish enrolling a payment approver — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "approver"
+      ],
+      "properties": {
+        "approver": {
+          "$ref": "../../../../../_shared/0.1/common.schema.json#/$defs/PaymentApprover"
+        }
+      }
+    }
+  }
+}

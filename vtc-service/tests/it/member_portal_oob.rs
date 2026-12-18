@@ -58,6 +58,8 @@ fn portal_scope() -> Value {
         json!("payments/community/mine"),
         json!("payments/community/status"),
         json!("payments/community/pay"),
+        json!("payments/community/approvers/list"),
+        json!("payments/community/approvers/revoke"),
     ]);
     scope
 }

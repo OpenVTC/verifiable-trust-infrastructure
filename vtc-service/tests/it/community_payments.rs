@@ -795,7 +795,7 @@ async fn the_portal_key_pays_only_with_a_ceiling_and_the_members_own_step_up() {
     let (_, doc) = fix.send(&k_b, "pay", order(Some(max.clone()))).await;
     assert_eq!(doc["payload"]["code"], "permissionDenied", "{doc}");
     assert!(
-        doc.to_string().contains("approver device"),
+        doc.to_string().contains("enrol one from your wallet"),
         "the member is told what to do: {doc}"
     );
     assert!(fix.vta.calls_of("pay").is_empty());
@@ -1173,4 +1173,221 @@ mod end_to_end {
         );
         vta.shutdown().await;
     }
+}
+
+// ─── a member's own payment approvers ───────────────────────────────────
+
+const ATTEST: &str = "https://trusttasks.org/spec/auth/step-up/approver/attest/0.2";
+const APPROVE_RESPONSE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";
+const ENROLL_STEP_UP_APPROVER: &str =
+    "https://trusttasks.org/spec/auth/step-up/approver/enroll/0.2";
+
+fn approvers(name: &str) -> String {
+    format!("{SPEC}/community/approvers/{name}/0.1")
+}
+
+/// `device`'s `attest/0.2` statement, to the community.
+async fn statement(device: &Party, payload: Value) -> Value {
+    crate::common::signed::signed_to(device, TEST_VTC_DID, ATTEST, payload).await
+}
+
+/// The member enrols `device` from their own wallet: start, then finish with the
+/// device's enrolment statement over the start's challenge.
+async fn enrol_payment_approver(fix: &Fixture, device: &Party) -> (StatusCode, Value) {
+    let (status, started) = post(
+        &fix.vtc,
+        &signed(&fix.member, &approvers("enrol/start"), json!({})).await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let s = &started["payload"];
+    let st = statement(
+        device,
+        json!({
+            "purpose": "enrol", "subject": fix.member.did, "audience": s["audience"],
+            "challenge": s["challenge"], "boundTo": s["enrollmentId"],
+        }),
+    )
+    .await;
+    post(
+        &fix.vtc,
+        &signed(
+            &fix.member,
+            &approvers("enrol/finish"),
+            json!({
+                "enrollmentId": s["enrollmentId"], "approverDid": device.did,
+                "label": "Keyring — phone", "statement": st,
+            }),
+        )
+        .await,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_member_enrols_their_own_payment_approver_and_it_answers_only_their_payments() {
+    let fix = fixture().await;
+    let mut fix = fix;
+    let card = fix.enrol().await;
+    fix.group_with_member().await;
+    fix.open(&card).await;
+    let k_b = Party::new();
+    arm_portal_key(
+        &fix,
+        &k_b,
+        &[
+            "payments/community/pay",
+            "payments/community/approvers/list",
+            "payments/community/approvers/revoke",
+        ],
+    )
+    .await;
+
+    // The portal's key never enrols one: it is what an approver guards against.
+    let (_, doc) = post(
+        &fix.vtc,
+        &signed(&k_b, &approvers("enrol/start"), json!({})).await,
+    )
+    .await;
+    assert_eq!(tt_error_code(&doc), "permissionDenied", "{doc}");
+
+    // A statement over another challenge proves nothing.
+    let device = Party::new();
+    let (_, started) = post(
+        &fix.vtc,
+        &signed(&fix.member, &approvers("enrol/start"), json!({})).await,
+    )
+    .await;
+    let s = &started["payload"];
+    let wrong = statement(
+        &device,
+        json!({
+            "purpose": "enrol", "subject": fix.member.did, "audience": s["audience"],
+            "challenge": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "boundTo": s["enrollmentId"],
+        }),
+    )
+    .await;
+    let (_, doc) = post(
+        &fix.vtc,
+        &signed(
+            &fix.member,
+            &approvers("enrol/finish"),
+            json!({ "enrollmentId": s["enrollmentId"], "approverDid": device.did, "statement": wrong }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(tt_error_code(&doc), "payments:statementInvalid", "{doc}");
+
+    // Enrolled by the member alone: no administrator, no invitation.
+    let (status, done) = enrol_payment_approver(&fix, &device).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(
+        done["payload"]["approver"]["approverDid"],
+        json!(device.did)
+    );
+    let (_, listed) = fix.send(&k_b, "approvers/list", json!({})).await;
+    assert_eq!(
+        listed["payload"]["approvers"][0]["approverDid"],
+        json!(device.did),
+        "{listed}"
+    );
+
+    // It is no step-up approver: nothing that counts factors sees it, so it
+    // cannot be used to enrol one.
+    assert!(
+        vtc_service::acl::approver::live_approvers(&fix.vtc.state, &fix.member.did)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (_, doc) = post(
+        &fix.vtc,
+        &signed(
+            &fix.member,
+            ENROLL_STEP_UP_APPROVER,
+            json!({ "approverDid": Party::new().did }),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&doc),
+        "auth/step-up/approver/enroll:noFactorHeld",
+        "{doc}"
+    );
+
+    // A portal payment: the step-up names the device and hands off to it; the
+    // device's statement, carried by the member's own DID, lets it pay once.
+    let order = |reference: &str| {
+        json!({
+            "cardId": card, "groupId": GROUP, "reference": reference,
+            "target": "https://shop.example.com/item",
+            "maxAmount": { "amount": 2_500, "currency": "USD" },
+        })
+    };
+    let request = signed(&k_b, &task("pay"), order("portal-a")).await;
+    let (_, first) = post(&fix.vtc, &request).await;
+    let asked = crate::common::second_party::step_up_request(&first)
+        .unwrap_or_else(|| panic!("a step-up request: {first}"))
+        .clone();
+    assert!(
+        first["payload"]["details"]["stepUpHandoff"].is_object(),
+        "the member's device is handed the request: {first}"
+    );
+    let st = statement(
+        &device,
+        json!({
+            "purpose": "stepUp", "subject": fix.member.did, "audience": TEST_VTC_DID,
+            "challenge": asked["challenge"], "boundTo": asked["boundTo"],
+        }),
+    )
+    .await;
+    let answer = |st: Value| {
+        json!({
+            "subject": fix.member.did, "challenge": asked["challenge"], "decision": "approved",
+            "evidence": { "kind": "approverSigned", "statement": st },
+        })
+    };
+    // Never from the portal's key.
+    let (_, refused) = post(
+        &fix.vtc,
+        &signed(&k_b, APPROVE_RESPONSE, answer(st.clone())).await,
+    )
+    .await;
+    assert!(!tt_error_code(&refused).is_empty(), "{refused}");
+    let (status, ack) = post(
+        &fix.vtc,
+        &signed(&fix.member, APPROVE_RESPONSE, answer(st)).await,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    assert_eq!(ack["payload"]["status"], "recorded", "{ack}");
+    let (status, paid) = post(&fix.vtc, &request).await;
+    assert_eq!(status, StatusCode::OK, "{paid}");
+    assert_eq!(fix.vta.calls_of("pay").len(), 1);
+
+    // Removed from the portal (a stop): the next portal payment has no device.
+    let (status, gone) = fix
+        .send(
+            &k_b,
+            "approvers/revoke",
+            json!({ "approverDid": device.did }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{gone}");
+    let (_, doc) = fix.send(&k_b, "pay", order("portal-b")).await;
+    assert_eq!(tt_error_code(&doc), "permissionDenied", "{doc}");
+    assert!(
+        doc.to_string().contains("enrol one from your wallet"),
+        "{doc}"
+    );
+
+    // A removed device is never bound again.
+    let (_, again) = enrol_payment_approver(&fix, &device).await;
+    assert_eq!(
+        tt_error_code(&again),
+        "payments:approverAlreadyBound",
+        "{again}"
+    );
 }

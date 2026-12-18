@@ -132,10 +132,22 @@ lets you pay with one. The browser's sign-in key never spends on its own:
 3. *I approved it — continue* sends the same request again, and the community
    pays once.
 
-Approving needs a step-up factor of yours at the community: an approver device
-or a step-up passkey, which an administrator invites you to enrol (*Members →
-the member → Invite to enrol an approver*). Without one the page says so, and
-you can still pay from your own agent.
+Approving needs an **approval device** of yours at the community. You manage
+them yourself, with no administrator involved:
+
+- **Add one** from your wallet app or the browser plugin (*Payments → Approval
+  devices*). Your wallet signs as you (never the portal's sign-in key) and the
+  device proves it holds its key (`payments/community/approvers/enrol/start`
+  and `/finish`).
+- **See and remove them** on the *Payment cards* page (*Your approval devices*),
+  or with `payments/community/approvers/list` and `/revoke`. Remove a device
+  you lose; its key is never accepted again. Up to five.
+
+An approval device approves **only your own payments with community cards**.
+It is not a step-up approver: it never approves an administrator's act, and it
+does not count as a factor anywhere else. (A step-up approver or passkey an
+administrator invited you to enrol approves your payments too.) Without any,
+the page says so, and you can still pay from your own agent.
 
 A member's agent (or `vtc-mcp`'s `vtc_call`) sends:
 

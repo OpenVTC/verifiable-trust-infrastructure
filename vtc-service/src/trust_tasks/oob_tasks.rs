@@ -92,6 +92,12 @@ pub(crate) const PORTAL_SIGNING_SCOPE: &[&str] = &[
     "payments/community/status",
     #[cfg(feature = "payments")]
     "payments/community/pay",
+    // The member's payment approvers: read and removed (a stop) with this key,
+    // never enrolled — enrolling is signed with the member's own DID.
+    #[cfg(feature = "payments")]
+    "payments/community/approvers/list",
+    #[cfg(feature = "payments")]
+    "payments/community/approvers/revoke",
 ];
 
 /// The message an identity that is not an administrator gets, on the

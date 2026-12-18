@@ -28,6 +28,34 @@ digest = "sha256:1ba7d006c8d4a5b953c25251a62efb51d79b1b56fdcfa5317c2c2f812af9b04
 
 [[task]]
 source = "affinidi"
+slug = "payments/community/approvers/enrol/finish"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/approvers/enrol/finish/0.1"
+digest = "sha256:910fb5ff12ca7d227ac2076723a51f9cc9d427d90f270be82a1eec31d94234a9"
+
+[[task]]
+source = "affinidi"
+slug = "payments/community/approvers/enrol/start"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/approvers/enrol/start/0.1"
+digest = "sha256:7b7ee9647f673efbcffa3b01498586b80e3beab29228da5c820d0b1d2db55ee5"
+
+[[task]]
+source = "affinidi"
+slug = "payments/community/approvers/list"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/approvers/list/0.1"
+digest = "sha256:bd1a4794fc6c8089d4b0f70c0db2b7f98e3f15659510be4e06a86a9a011887fe"
+
+[[task]]
+source = "affinidi"
+slug = "payments/community/approvers/revoke"
+version = "0.1"
+type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/approvers/revoke/0.1"
+digest = "sha256:8134fc8fd5734a36fb58bfc8822199a4f36c861935d51e556c0d71302c9092f6"
+
+[[task]]
+source = "affinidi"
 slug = "payments/community/cards/delete"
 version = "0.1"
 type_uri = "https://trust-tasks.affinidi.com/spec/payments/community/cards/delete/0.1"

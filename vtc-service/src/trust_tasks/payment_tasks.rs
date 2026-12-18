@@ -24,7 +24,9 @@ use serde_json::{Value, json};
 use trust_tasks_rs::TrustTask;
 use vti_common::error::AppError;
 use vti_specs::affinidi::payments::community::{
-    approvals::decide::v0_1 as decide, cards::delete::v0_1 as card_delete,
+    approvals::decide::v0_1 as decide, approvers::enrol::finish::v0_1 as approver_finish,
+    approvers::enrol::start::v0_1 as approver_start, approvers::list::v0_1 as approver_list,
+    approvers::revoke::v0_1 as approver_revoke, cards::delete::v0_1 as card_delete,
     cards::enrol::v0_1 as enrol, cards::freeze::v0_1 as freeze, cards::limits::v0_1 as limits,
     cards::list::v0_1 as cards_list, cards::unfreeze::v0_1 as unfreeze,
     groups::close::v0_1 as group_close, groups::open::v0_1 as group_open, mine::v0_1 as mine,
@@ -74,7 +76,11 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, decide::Payload => |state, ctx, doc| handle_decide(state, ctx, doc));
     let routes = on!(routes, mine::Payload => |state, ctx, doc| handle_mine(state, ctx, doc));
     let routes = on!(routes, pay::Payload => |state, ctx, doc| handle_pay(state, ctx, doc));
-    on!(routes, status::Payload => |state, ctx, doc| handle_status(state, ctx, doc))
+    let routes = on!(routes, status::Payload => |state, ctx, doc| handle_status(state, ctx, doc));
+    let routes = on!(routes, approver_start::Payload => |state, ctx, doc| handle_approver_start(state, ctx, doc));
+    let routes = on!(routes, approver_finish::Payload => |state, ctx, doc| handle_approver_finish(state, ctx, doc));
+    let routes = on!(routes, approver_list::Payload => |state, ctx, doc| handle_approver_list(state, ctx, doc));
+    on!(routes, approver_revoke::Payload => |state, ctx, doc| handle_approver_revoke(state, ctx, doc))
 }
 
 // ─── shared ──────────────────────────────────────────────────────────────
@@ -864,7 +870,7 @@ async fn member_payment_step_up(
     target: &str,
     max: &Value,
 ) -> Result<(), TrustTaskOutcome> {
-    let factors = crate::acl::bound_step_up::factors_of(state, member)
+    let factors = crate::acl::bound_step_up::payment_factors_of(state, member)
         .await
         .map_err(|e| app_error_to_reject(doc, &e))?;
     if factors.is_empty() {
@@ -872,8 +878,8 @@ async fn member_payment_step_up(
             doc,
             &AppError::Forbidden(
                 "paying from this page needs your approval on a device of yours, and you have \
-                 none enrolled at this community: pay from your own agent, or ask an \
-                 administrator to invite you to enrol an approver device"
+                 none enrolled at this community: enrol one from your wallet app (Payments → \
+                 Approval devices), or pay from your own agent"
                     .into(),
             ),
         ));
@@ -890,7 +896,112 @@ async fn member_payment_step_up(
         "Pay up to {} at {target} with {card} for {group}",
         money_words(max)
     );
-    bound_gesture(state, member, doc, &reason).await
+    use crate::acl::bound_step_up::{self, Gate};
+    // The one door that offers the member's payment approvers as well.
+    match bound_step_up::redeem_or_request_member_payment(
+        state,
+        member,
+        &doc.type_uri.to_string(),
+        &doc.payload,
+        &reason,
+    )
+    .await
+    {
+        Ok(Gate::Satisfied) => Ok(()),
+        Ok(Gate::Required(request)) => Err(super::helpers::task_error_to_reject(
+            doc,
+            &crate::error::TaskError::step_up(request),
+        )),
+        Err(e) => Err(app_error_to_reject(doc, &e)),
+    }
+}
+
+// ─── a member's payment approvers ──────────────────────────────────────
+
+/// The member, signing with a key of their own DID: never the portal's key or
+/// a console key (enrolment's Authorization: such a key is what a payment
+/// approver guards against).
+async fn own_did_member(
+    state: &AppState,
+    ctx: &JoinAuthCtx,
+    doc: &Doc,
+) -> Result<String, TrustTaskOutcome> {
+    let (member, delegated) = member_reader(state, ctx, doc).await?;
+    let console_key = match ctx.verified_signer.as_deref() {
+        Some(signer) => crate::step_up_approver::is_delegated_key(state, signer)
+            .await
+            .map_err(|e| app_error_to_reject(doc, &e))?,
+        None => false,
+    };
+    if delegated || console_key || ctx.verified_signer.as_deref() != Some(member.as_str()) {
+        return Err(app_error_to_reject(
+            doc,
+            &AppError::Forbidden(
+                "a payment approver is enrolled from your own wallet, signed as you; a sign-in \
+                 key cannot enrol one"
+                    .into(),
+            ),
+        ));
+    }
+    Ok(member)
+}
+
+fn approver_outcome<R: serde::de::DeserializeOwned + serde::Serialize>(
+    doc: &Doc,
+    result: Result<Value, crate::payment_approvers::Refusal>,
+) -> TrustTaskOutcome {
+    match result {
+        Ok(payload) => answer::<R>(doc, payload),
+        Err(crate::payment_approvers::Refusal::Code(code, message)) => {
+            refuse(doc, code, message, None)
+        }
+        Err(crate::payment_approvers::Refusal::Internal(e)) => app_error_to_reject(doc, &e),
+    }
+}
+
+async fn handle_approver_start(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
+    let member = gate!(own_did_member(state, ctx, &doc).await);
+    gate!(parse_spec_payload::<approver_start::Payload>(&doc));
+    approver_outcome::<approver_start::Response>(
+        &doc,
+        crate::payment_approvers::start(state, &member).await,
+    )
+}
+
+async fn handle_approver_finish(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
+    let member = gate!(own_did_member(state, ctx, &doc).await);
+    let payload = gate!(parse_spec_payload::<approver_finish::Payload>(&doc));
+    let statement = doc.payload.get("statement").cloned().unwrap_or(Value::Null);
+    approver_outcome::<approver_finish::Response>(
+        &doc,
+        crate::payment_approvers::finish(
+            state,
+            &member,
+            payload.enrollment_id.as_str(),
+            payload.approver_did.as_str(),
+            payload.label.as_ref().map(|l| l.to_string()),
+            &statement,
+        )
+        .await,
+    )
+}
+
+async fn handle_approver_list(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
+    let (member, _) = gate!(member_reader(state, ctx, &doc).await);
+    gate!(parse_spec_payload::<approver_list::Payload>(&doc));
+    approver_outcome::<approver_list::Response>(
+        &doc,
+        crate::payment_approvers::list(state, &member).await,
+    )
+}
+
+async fn handle_approver_revoke(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {
+    let (member, _) = gate!(member_reader(state, ctx, &doc).await);
+    let payload = gate!(parse_spec_payload::<approver_revoke::Payload>(&doc));
+    approver_outcome::<approver_revoke::Response>(
+        &doc,
+        crate::payment_approvers::revoke(state, &member, payload.approver_did.as_str()).await,
+    )
 }
 
 async fn handle_mine(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTaskOutcome {

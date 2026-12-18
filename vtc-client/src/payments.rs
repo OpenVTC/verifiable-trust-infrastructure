@@ -12,7 +12,9 @@
 //!   (enrol, limits, open, unfreeze, delete) is parked for the other approvers
 //!   ([`VtcError::Parked`]) and runs on the last approval. A stop (freeze, close) runs at once.
 //!   Deciding a payment takes the decider's step-up, bound to that one request.
-//! - **Members**: `mine`, `pay` and `status`.
+//! - **Members**: `mine`, `pay` and `status`, and their own approval devices:
+//!   `approvers/{list,revoke}`. Enrolling one (`approvers/enrol/{start,finish}`) is the
+//!   wallet's: it needs the device's own enrolment statement, signed as the member.
 //!
 //! No request or answer here has a member for a card number, and the community refuses any
 //! request that carries what reads as one. A card is shown by brand and last four digits.
@@ -30,6 +32,7 @@ use crate::{HolderKey, VtcClient, VtcError};
 /// on `vti-specs` itself.
 pub use vti_specs::affinidi::payments::community::{
     approvals::decide::v0_1 as decide,
+    approvers::{list::v0_1 as approvers_list, revoke::v0_1 as approvers_revoke},
     cards::{
         delete::v0_1 as cards_delete, enrol::v0_1 as cards_enrol, freeze::v0_1 as cards_freeze,
         limits::v0_1 as cards_limits, list::v0_1 as cards_list, unfreeze::v0_1 as cards_unfreeze,
@@ -58,6 +61,8 @@ pub mod task {
     pub const MINE: &str = <super::mine::Payload as Payload>::TYPE_URI;
     pub const PAY: &str = <super::pay::Payload as Payload>::TYPE_URI;
     pub const STATUS: &str = <super::status::Payload as Payload>::TYPE_URI;
+    pub const APPROVERS_LIST: &str = <super::approvers_list::Payload as Payload>::TYPE_URI;
+    pub const APPROVERS_REVOKE: &str = <super::approvers_revoke::Payload as Payload>::TYPE_URI;
 }
 
 /// `payload` for `type_uri`, once it validates against that task's published schema.
@@ -387,6 +392,36 @@ impl VtcClient {
         )
         .await
     }
+
+    /// `payments/community/approvers/list/0.1` — the member's own approval devices.
+    ///
+    /// # Errors
+    /// The VTC's refusal.
+    pub async fn payments_approvers_list(
+        &self,
+        key: &HolderKey,
+    ) -> Result<approvers_list::Response, VtcError> {
+        self.payments_task(task::APPROVERS_LIST, json!({}), key)
+            .await
+    }
+
+    /// `payments/community/approvers/revoke/0.1` — remove one of the member's approval
+    /// devices. Its key is never accepted again.
+    ///
+    /// # Errors
+    /// The VTC's refusal (`approverNotFound`).
+    pub async fn payments_approvers_revoke(
+        &self,
+        approver_did: &str,
+        key: &HolderKey,
+    ) -> Result<approvers_revoke::Response, VtcError> {
+        self.payments_task(
+            task::APPROVERS_REVOKE,
+            json!({ "approverDid": approver_did }),
+            key,
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
@@ -419,6 +454,8 @@ mod tests {
             task::MINE,
             task::PAY,
             task::STATUS,
+            task::APPROVERS_LIST,
+            task::APPROVERS_REVOKE,
         ] {
             assert!(uri.contains("/spec/payments/community/"), "{uri}");
             assert!(vti_specs::schema_index::is_pinned(uri), "{uri}");

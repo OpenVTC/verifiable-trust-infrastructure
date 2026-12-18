@@ -149,6 +149,14 @@ pub struct ApproverRecord {
     pub revoked_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked_by: Option<String>,
+    /// A **member's payment approver** (`payments/community/approvers/*`):
+    /// enrolled by the member, anchored on their own DID rather than on
+    /// evidence independent of it, so it answers only the member's own
+    /// community-card payment step-ups. Never a step-up approver under
+    /// VTI-APV-016: [`live_approvers`] leaves it out, so no administrative
+    /// step-up, factor count or self-service enrolment ever sees it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub payments_only: bool,
 }
 
 impl ApproverRecord {
@@ -192,8 +200,29 @@ pub async fn get(
     ks.get(approver_key(approver_did)).await
 }
 
-/// `subject`'s live bindings, as stored — whatever the subject's standing.
+/// `subject`'s live step-up approvers, as stored — whatever the subject's
+/// standing. Payment approvers are [`stored_live_payment`]'s.
 pub async fn stored_live(
+    ks: &KeyspaceHandle,
+    subject: &str,
+) -> Result<Vec<ApproverRecord>, AppError> {
+    let mut all = stored_live_any(ks, subject).await?;
+    all.retain(|r| !r.payments_only);
+    Ok(all)
+}
+
+/// `subject`'s live payment approvers, as stored.
+pub async fn stored_live_payment(
+    ks: &KeyspaceHandle,
+    subject: &str,
+) -> Result<Vec<ApproverRecord>, AppError> {
+    let mut all = stored_live_any(ks, subject).await?;
+    all.retain(|r| r.payments_only);
+    Ok(all)
+}
+
+/// Every live binding of `subject`, of either kind.
+async fn stored_live_any(
     ks: &KeyspaceHandle,
     subject: &str,
 ) -> Result<Vec<ApproverRecord>, AppError> {
@@ -223,11 +252,41 @@ pub async fn live_approvers(
     state: &AppState,
     subject: &str,
 ) -> Result<Vec<ApproverRecord>, AppError> {
+    counting(
+        state,
+        subject,
+        stored_live(&state.step_up_approvers_ks, subject).await?,
+    )
+    .await
+}
+
+/// The **payment approvers** that count for `subject` right now, under the
+/// same standing and distinctness checks as [`live_approvers`]. Read only by
+/// the member's own community-card payment step-up.
+pub async fn live_payment_approvers(
+    state: &AppState,
+    subject: &str,
+) -> Result<Vec<ApproverRecord>, AppError> {
+    counting(
+        state,
+        subject,
+        stored_live_payment(&state.step_up_approvers_ks, subject).await?,
+    )
+    .await
+}
+
+/// Of `stored`, the bindings that count: a current member's, each still
+/// distinct from the subject's keys.
+async fn counting(
+    state: &AppState,
+    subject: &str,
+    stored: Vec<ApproverRecord>,
+) -> Result<Vec<ApproverRecord>, AppError> {
     if !crate::git_ns::ops::standing(state, subject).await?.member {
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for r in stored_live(&state.step_up_approvers_ks, subject).await? {
+    for r in stored {
         match check_distinct(state, subject, &r.approver_did).await? {
             Ok(()) => out.push(r),
             Err(why) => warn!(
@@ -369,10 +428,27 @@ pub async fn check_bindable(
     subject: &str,
     replaces: Option<&str>,
 ) -> Result<(), BindError> {
+    check_bindable_kind(ks, approver_did, subject, replaces, false).await
+}
+
+/// [`check_bindable`] for a binding of one kind: the cap counts the subject's
+/// live bindings of that kind (`payments_only` or not), and an approver DID is
+/// bound once, ever, whatever its kind.
+pub async fn check_bindable_kind(
+    ks: &KeyspaceHandle,
+    approver_did: &str,
+    subject: &str,
+    replaces: Option<&str>,
+    payments_only: bool,
+) -> Result<(), BindError> {
     if get(ks, approver_did).await?.is_some() {
         return Err(BindError::AlreadyBound);
     }
-    let live = stored_live(ks, subject).await?;
+    let live = if payments_only {
+        stored_live_payment(ks, subject).await?
+    } else {
+        stored_live(ks, subject).await?
+    };
     if let Some(r) = replaces
         && !live.iter().any(|a| a.approver_did == r)
     {
@@ -395,7 +471,14 @@ pub(crate) async fn write_binding(
     replaces: Option<&str>,
     replaced_by: &str,
 ) -> Result<(), BindError> {
-    check_bindable(ks, &record.approver_did, &record.subject, replaces).await?;
+    check_bindable_kind(
+        ks,
+        &record.approver_did,
+        &record.subject,
+        replaces,
+        record.payments_only,
+    )
+    .await?;
     if let Some(old) = replaces {
         tombstone(ks, &record.subject, old, replaced_by).await?;
     }
@@ -660,7 +743,12 @@ pub async fn verify_statement(
             if !offered.iter().any(|d| d == &issuer) {
                 return Err(StatementError::NotBound);
             }
-            let bound = live_approvers(state, expected.subject).await?;
+            // The offered set was fixed when the step-up was asked for, and it
+            // names payment approvers only for the member's own payment step-up
+            // (`bound_step_up::payment_factors_of`): so either kind is checked
+            // live here, and the offer decides which may answer.
+            let mut bound = live_approvers(state, expected.subject).await?;
+            bound.extend(live_payment_approvers(state, expected.subject).await?);
             if !bound.iter().any(|r| r.approver_did == issuer) {
                 warn!(
                     subject = %expected.subject,
@@ -728,6 +816,7 @@ pub async fn bind_for_test(
             last_used_at: None,
             revoked_at: None,
             revoked_by: None,
+            payments_only: false,
         },
         None,
         subject,
@@ -847,6 +936,7 @@ mod tests {
             last_used_at: None,
             revoked_at: None,
             revoked_by: None,
+            payments_only: false,
         };
         let v = r.to_wire();
         assert_eq!(v["enrolledVia"], "selfService");

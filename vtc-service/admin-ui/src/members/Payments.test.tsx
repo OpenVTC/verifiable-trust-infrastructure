@@ -19,7 +19,12 @@ vi.mock("./directory-api", async (orig) => ({
 import { GROUPS_LIST_TASK } from "./groups-api";
 import { PaymentsHome } from "./Payments";
 import { DirectoryError } from "./directory-api";
-import { PAYMENTS_MINE_TASK, PAYMENTS_PAY_TASK } from "./payments-api";
+import {
+  PAYMENTS_APPROVERS_LIST_TASK,
+  PAYMENTS_APPROVERS_REVOKE_TASK,
+  PAYMENTS_MINE_TASK,
+  PAYMENTS_PAY_TASK,
+} from "./payments-api";
 import { routeOf } from "./Portal";
 
 const GROUP = "grp_W5k2N8xRb3Qz7TpLAAAAAA";
@@ -33,9 +38,18 @@ const card = {
   notAfter: "2099-03-01T00:00:00Z",
 };
 
+const DEVICE = "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH";
+let devices: unknown[] = [];
+
 function answer(cards: unknown[]) {
-  send.mockImplementation(async (type: string) => {
+  send.mockImplementation(async (type: string, payload: { approverDid?: string }) => {
     if (type === PAYMENTS_MINE_TASK) return { cards };
+    if (type === PAYMENTS_APPROVERS_LIST_TASK) return { approvers: devices };
+    if (type === PAYMENTS_APPROVERS_REVOKE_TASK) {
+      const gone = devices.find((d) => (d as { approverDid: string }).approverDid === payload.approverDid);
+      devices = devices.filter((d) => d !== gone);
+      return { approver: gone };
+    }
     if (type === GROUPS_LIST_TASK) return { items: [{ group: { groupId: GROUP, name: "Team" }, myMembership: "member" }] };
     throw new Error(`unexpected ${type}`);
   });
@@ -50,7 +64,10 @@ function renderPage() {
   );
 }
 
-afterEach(() => send.mockReset());
+afterEach(() => {
+  send.mockReset();
+  devices = [];
+});
 
 describe("payment cards in the portal", () => {
   it("routes #/payments", () => {
@@ -64,7 +81,9 @@ describe("payment cards in the portal", () => {
     expect(screen.getByText(/visa ···· 4242 · for Team/)).toBeTruthy();
     expect(screen.getByText(/legal review is pending/)).toBeTruthy();
     expect(screen.getByRole("heading", { name: "How paying works" })).toBeTruthy();
-    expect(new Set(send.mock.calls.map((c) => c[0]))).toEqual(new Set([PAYMENTS_MINE_TASK, GROUPS_LIST_TASK]));
+    expect(new Set(send.mock.calls.map((c) => c[0]))).toEqual(
+      new Set([PAYMENTS_MINE_TASK, GROUPS_LIST_TASK, PAYMENTS_APPROVERS_LIST_TASK]),
+    );
   });
 
   it("pays with a ceiling, shows the wallet's code, and sends the identical request again", async () => {
@@ -116,6 +135,18 @@ describe("payment cards in the portal", () => {
     fireEvent.click(screen.getByRole("button", { name: "Pay" }));
     await waitFor(() => expect(screen.getByText(/seller's https:\/\/ address/)).toBeTruthy());
     expect(send.mock.calls.map((c) => c[0])).not.toContain(PAYMENTS_PAY_TASK);
+  });
+
+  it("lists the member's approval devices, removes one, and never enrols one here", async () => {
+    devices = [{ approverDid: DEVICE, label: "Keyring — phone", enrolledAt: "2026-12-18T12:01:00Z" }];
+    answer([card]);
+    renderPage();
+    expect(await screen.findByText("Keyring — phone")).toBeTruthy();
+    expect(screen.getByText(/add one from your\s+wallet app/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(screen.getByText(/You have none yet/)).toBeTruthy());
+    expect(send.mock.calls.find((c) => c[0] === PAYMENTS_APPROVERS_REVOKE_TASK)?.[1]).toEqual({ approverDid: DEVICE });
+    expect(send.mock.calls.map((c) => c[0]).some((t) => String(t).includes("approvers/enrol"))).toBe(false);
   });
 
   it("says so when no card is open to the member, with no instructions", async () => {

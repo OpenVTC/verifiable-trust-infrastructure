@@ -1,0 +1,26 @@
+[
+  {
+    "note": "Unknown member.",
+    "payload": {
+      "enrollmentId": "enr_6c1f0a9e2b7d4c3a8e5f1b0d9c2a7e4f",
+      "approverDid": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+      "label": "Keyring \u2014 phone",
+      "statement": {
+        "type": "https://trusttasks.org/spec/auth/step-up/approver/attest/0.2#request",
+        "issuer": "did:key:z6MkpTHR8VNsBxYAAWHut2Geadd9jSwuBV8xRoAnwWsdvktH",
+        "payload": {
+          "purpose": "enrol",
+          "subject": "did:web:alice.example",
+          "audience": "did:web:community.example",
+          "challenge": "q0w9e8r7t6y5u4i3o2p1a0s9d8f7g6h5j4k3l2z1x0c",
+          "boundTo": "enr_6c1f0a9e2b7d4c3a8e5f1b0d9c2a7e4f"
+        },
+        "proof": {
+          "type": "DataIntegrityProof",
+          "cryptosuite": "eddsa-jcs-2022"
+        }
+      },
+      "unknownMember": true
+    }
+  }
+]

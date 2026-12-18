@@ -13,7 +13,28 @@ export const PAYMENTS_MINE_TASK = "https://trust-tasks.affinidi.com/spec/payment
 export const PAYMENTS_PAY_TASK = "https://trust-tasks.affinidi.com/spec/payments/community/pay/0.1";
 export const PAYMENTS_STATUS_TASK = "https://trust-tasks.affinidi.com/spec/payments/community/status/0.1";
 
+export const PAYMENTS_APPROVERS_LIST_TASK =
+  "https://trust-tasks.affinidi.com/spec/payments/community/approvers/list/0.1";
+export const PAYMENTS_APPROVERS_REVOKE_TASK =
+  "https://trust-tasks.affinidi.com/spec/payments/community/approvers/revoke/0.1";
+
 export const paymentsHref = "#/payments";
+
+/** `PaymentApprover`: a device of the member's that approves their payments here. */
+export interface PaymentApprover {
+  approverDid: string;
+  label?: string;
+  enrolledAt: string;
+  lastUsedAt?: string;
+}
+
+/** The member's payment approvers. Enrolling one is the wallet's (signed as the member), never this page's. */
+export const listMyApprovers = () =>
+  send<{ approvers: PaymentApprover[] }>(PAYMENTS_APPROVERS_LIST_TASK, {}).then((r) => r.approvers);
+
+/** Remove one: a stop, so this page may do it. */
+export const removeApprover = (approverDid: string) =>
+  send<{ approver: PaymentApprover }>(PAYMENTS_APPROVERS_REVOKE_TASK, { approverDid });
 
 /** `MemberCard`: a card as a member of one of its groups sees it. */
 export interface MemberCard {

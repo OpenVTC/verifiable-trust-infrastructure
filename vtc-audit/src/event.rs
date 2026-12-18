@@ -2059,7 +2059,8 @@ pub struct StepUpApproverData {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approver_did: Option<String>,
     /// For an enrolment: `install`, `invite`, `selfService` or `offline` — the
-    /// anchor the binding rested on (VTI-APV-016).
+    /// anchor the binding rested on (VTI-APV-016) — or `memberPayments` for a
+    /// member's own payment approver, anchored on their DID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enrolled_via: Option<String>,
     /// What that anchor was: the inviting administrator's DID, the install

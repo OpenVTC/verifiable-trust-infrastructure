@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://trust-tasks.affinidi.com/spec/payments/community/approvers/revoke/0.1",
+  "title": "Payments — Community — Remove a payment approver — payload",
+  "description": "The request payload of payments/community/approvers/revoke. The outer document members are owned by the framework. No member carries a card number, an expiry date or a security code.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "approverDid"
+  ],
+  "properties": {
+    "approverDid": {
+      "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/PaymentApproverDid"
+    }
+  },
+  "$defs": {
+    "Response": {
+      "$anchor": "response",
+      "title": "Payments — Community — Remove a payment approver — response payload",
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The success response. Failures use trust-task-error, not this shape.",
+      "required": [
+        "approver"
+      ],
+      "properties": {
+        "approver": {
+          "$ref": "../../../../_shared/0.1/common.schema.json#/$defs/PaymentApprover",
+          "description": "The approver as it stood before removal."
+        }
+      }
+    }
+  }
+}

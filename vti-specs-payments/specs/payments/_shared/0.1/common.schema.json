@@ -972,6 +972,44 @@
           "description": "The member's own reference for it."
         }
       }
+    },
+    "PaymentApproverDid": {
+      "type": "string",
+      "minLength": 16,
+      "maxLength": 128,
+      "pattern": "^did:key:z6Mk[1-9A-HJ-NP-Za-km-z]+$",
+      "description": "A member's payment approver: an Ed25519 did:key held on a device of the member's, distinct from the member's DID and every key the member signs with. It answers the member's own payment step-ups at one Community and nothing else."
+    },
+    "PaymentApproverLabel": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "The member's name for where the approver lives, e.g. \"Keyring — phone\". Untrusted text, shown as the member's."
+    },
+    "PaymentApprover": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "approverDid",
+        "enrolledAt"
+      ],
+      "description": "One of a member's payment approvers, as the member sees it.",
+      "properties": {
+        "approverDid": {
+          "$ref": "#/$defs/PaymentApproverDid"
+        },
+        "label": {
+          "$ref": "#/$defs/PaymentApproverLabel"
+        },
+        "enrolledAt": {
+          "$ref": "#/$defs/Instant",
+          "description": "When it was enrolled."
+        },
+        "lastUsedAt": {
+          "$ref": "#/$defs/Instant",
+          "description": "When it last answered a payment step-up. Absent when it never has."
+        }
+      }
     }
   }
 }

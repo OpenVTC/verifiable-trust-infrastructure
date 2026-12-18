@@ -7,8 +7,8 @@
 // member has approved — the same reference is the same payment, so it never pays twice.
 
 import { useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { CreditCard } from "lucide-react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { CreditCard, Smartphone } from "lucide-react";
 
 import { StepUpHandoffMessage } from "@/components/StepUpHandoff";
 import { formatDate } from "@/lib/format";
@@ -22,10 +22,12 @@ import { Crumbs } from "./member-card";
 import {
   PAYMENTS_PAY_TASK,
   cardNumber,
+  listMyApprovers,
   listMyCards,
   newReference,
   outcomeWords,
   payWithCard,
+  removeApprover,
   targetProblem,
   type MemberCard,
   type PayRequest,
@@ -172,6 +174,52 @@ export function PayForm({ card, groupName }: { card: MemberCard; groupName: stri
   );
 }
 
+/** The member's approval devices: listed and removed here, enrolled from their wallet. */
+export function ApprovalDevices() {
+  const client = useQueryClient();
+  const devices = useQuery({ queryKey: ["payments", "approvers"], queryFn: listMyApprovers, retry: false });
+  const remove = useMutation({
+    mutationFn: removeApprover,
+    onSuccess: () => client.invalidateQueries({ queryKey: ["payments", "approvers"] }),
+  });
+  const list = devices.data ?? [];
+  return (
+    <section className="bw-section" aria-labelledby="approval-devices">
+      <h2 id="approval-devices">Your approval devices</h2>
+      <p className="muted">
+        A payment from this page waits for your approval on one of these. They are yours to manage: add one from your
+        wallet app (Payments → Approval devices) or the browser plugin, signed as you; remove one here if you lose it.
+        They approve only your own payments with community cards.
+      </p>
+      {devices.isPending && <p className="muted">Loading…</p>}
+      {devices.isError && <p className="muted">{refusal(devices.error)}</p>}
+      {devices.isSuccess && list.length === 0 && (
+        <p className="muted">You have none yet, so this page cannot pay until you add one.</p>
+      )}
+      <ul className="ev-list">
+        {list.map((d) => (
+          <li key={d.approverDid}>
+            <Smartphone size={14} aria-hidden="true" /> <strong>{d.label ?? "Unnamed device"}</strong>{" "}
+            <span className="muted">
+              · added {formatDate(d.enrolledAt)}
+              {d.lastUsedAt ? ` · last used ${formatDate(d.lastUsedAt)}` : " · never used"}
+            </span>{" "}
+            <button
+              type="button"
+              className="btn btn-ghost btn-sm"
+              disabled={remove.isPending}
+              onClick={() => remove.mutate(d.approverDid)}
+            >
+              Remove
+            </button>
+          </li>
+        ))}
+      </ul>
+      {remove.isError && <p className="muted">{refusal(remove.error)}</p>}
+    </section>
+  );
+}
+
 export function PaymentsHome() {
   const cards = useQuery({ queryKey: ["payments", "mine"], queryFn: listMyCards, retry: false });
   const groups = useQuery({ queryKey: ["groups", "list"], queryFn: listGroups, retry: false });
@@ -214,13 +262,14 @@ export function PaymentsHome() {
           })}
         </ul>
       </section>
+      {list.length > 0 && <ApprovalDevices />}
       {list.length > 0 && (
         <section className="bw-section" aria-labelledby="how-to-pay">
           <h2 id="how-to-pay">How paying works</h2>
           <ul>
             <li>
               This browser never pays on its own. You say the most you agree to pay; the community then asks for your
-              approval on your own device (your wallet app shows a code to scan), and pays only after it.
+              approval on one of your approval devices (your wallet app shows a code to scan), and pays only after it.
             </li>
             <li>
               The community's wallet reads the price from the seller and pays the seller directly; nobody here sees a card

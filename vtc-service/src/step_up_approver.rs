@@ -241,18 +241,18 @@ fn pending_key(jti: &str) -> String {
     format!("pending:{jti}")
 }
 
-fn epoch_to_utc(t: u64) -> DateTime<Utc> {
+pub(crate) fn epoch_to_utc(t: u64) -> DateTime<Utc> {
     DateTime::<Utc>::from_timestamp(t as i64, 0).unwrap_or_default()
 }
 
 /// 256 bits from the CSPRNG, base64url (VTI-SES-001).
-fn random_b64(bytes: usize) -> String {
+pub(crate) fn random_b64(bytes: usize) -> String {
     let mut raw = vec![0u8; bytes];
     rand::rng().fill_bytes(&mut raw);
     B64.encode(raw)
 }
 
-fn random_hex(bytes: usize) -> String {
+pub(crate) fn random_hex(bytes: usize) -> String {
     let mut raw = vec![0u8; bytes];
     rand::rng().fill_bytes(&mut raw);
     hex::encode(raw)
@@ -266,7 +266,7 @@ fn normalise_code(code: &str) -> String {
         .collect()
 }
 
-async fn vtc_did(state: &AppState) -> Result<String, AppError> {
+pub(crate) async fn vtc_did(state: &AppState) -> Result<String, AppError> {
     state
         .config
         .read()
@@ -276,7 +276,11 @@ async fn vtc_did(state: &AppState) -> Result<String, AppError> {
         .ok_or_else(|| AppError::Config("this VTC has no DID configured yet".into()))
 }
 
-async fn audit(state: &AppState, actor: &str, data: StepUpApproverData) -> Result<(), AppError> {
+pub(crate) async fn audit(
+    state: &AppState,
+    actor: &str,
+    data: StepUpApproverData,
+) -> Result<(), AppError> {
     if let Some(writer) = state.audit_writer.as_ref() {
         writer
             .write(
@@ -289,7 +293,7 @@ async fn audit(state: &AppState, actor: &str, data: StepUpApproverData) -> Resul
     Ok(())
 }
 
-fn stage(stage: &str, subject: &str) -> StepUpApproverData {
+pub(crate) fn stage(stage: &str, subject: &str) -> StepUpApproverData {
     StepUpApproverData {
         stage: stage.into(),
         subject: subject.into(),
@@ -305,7 +309,7 @@ fn stage(stage: &str, subject: &str) -> StepUpApproverData {
 /// Whether `signer` is a console signing key's delegation — a key some
 /// administrator signs operations with, which is never the subject's own DID
 /// (enroll/0.1 item 1, redeem/start/0.1 item 1).
-async fn is_delegated_key(state: &AppState, signer: &str) -> Result<bool, AppError> {
+pub(crate) async fn is_delegated_key(state: &AppState, signer: &str) -> Result<bool, AppError> {
     Ok(
         crate::acl::console_key::get_delegation(&state.console_keys_ks, signer)
             .await?
@@ -874,6 +878,7 @@ pub async fn redeem_finish(
         last_used_at: None,
         revoked_at: None,
         revoked_by: None,
+        payments_only: false,
     };
     // Items 5 and 6.
     approver::write_binding(ks, &record, None, &c.subject)
@@ -1079,6 +1084,7 @@ pub async fn enroll(
         last_used_at: None,
         revoked_at: None,
         revoked_by: None,
+        payments_only: false,
     };
     approver::write_binding(ks, &record, replaces.as_deref(), subject)
         .await
@@ -1561,6 +1567,7 @@ fn installed_record(install_jti: &str, pending: &PendingInstallBinding) -> Appro
         last_used_at: None,
         revoked_at: None,
         revoked_by: None,
+        payments_only: false,
     }
 }
 

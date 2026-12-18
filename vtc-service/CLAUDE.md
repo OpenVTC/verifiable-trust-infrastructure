@@ -1644,6 +1644,13 @@ When adding a flow, add it here and a line to the root index.
   hand-off code (`lib/step-up-link.ts`, pure so the portal imports no console client) and
   sends the identical request again. Never let a delegated pay skip the step-up, and never
   accept its answer from the portal key — it is signed by the member's own DID.
+  **A member's approval devices** (`payment_approvers`, `payments/community/approvers/*`)
+  are the member's to enrol (own DID, never the portal key) and remove (portal key too: a
+  stop). They are `ApproverRecord`s with `payments_only`, anchored on the member's DID, so
+  never VTI-APV-016 step-up approvers: `approver::live_approvers` and everything built on it
+  (`factors_of`, the dedicated-factor rule, `enroll/0.1`, `list`, decisions) must keep
+  leaving them out, and only `bound_step_up::payment_factors_of` /
+  `redeem_or_request_member_payment` (the member's own pay) may offer them.
 - **Clients**: `vtc_client::payments`, `cnm payments …` (`cnm-cli/src/payments.rs`), and
   `vtc-mcp`'s `vtc_call` (every pinned URI; the guard classes them in
   `vti-mcp-common/src/guard.rs`) with the guide `vtc://guide/payments`.

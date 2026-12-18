@@ -453,6 +453,55 @@ pub async fn redeem_or_request(
     )
 }
 
+/// [`redeem_or_request`] for a member's own community-card payment
+/// (`payments/community/pay` rule 5): the step-up may also be answered by one
+/// of the member's **payment approvers** ([`payment_factors_of`]). The only
+/// caller is that payment; never use it for anything an administrator does.
+#[cfg(feature = "payments")]
+pub async fn redeem_or_request_member_payment(
+    state: &AppState,
+    member: &str,
+    type_uri: &str,
+    payload: &Value,
+    reason: &str,
+) -> Result<Gate, AppError> {
+    if let Some(gate) = spend_recorded(state, member, type_uri, payload).await? {
+        return Ok(match gate {
+            EvidencedGate::Satisfied(_) => Gate::Satisfied,
+            EvidencedGate::Required(r) => Gate::Required(r),
+        });
+    }
+    let factors = payment_factors_of(state, member).await?;
+    let request = request_step_up_with(state, member, type_uri, payload, reason, factors).await?;
+    Ok(Gate::Required(Box::new(request)))
+}
+
+/// Spend the recorded gesture for `(subject, this operation)`, if one stands.
+async fn spend_recorded(
+    state: &AppState,
+    admin_did: &str,
+    type_uri: &str,
+    payload: &Value,
+) -> Result<Option<EvidencedGate>, AppError> {
+    let ks = &state.step_up_marks_ks;
+    let digest = operation_digest(type_uri, payload)?;
+    let key = mark_key(admin_did, &digest);
+    // Removed before it is honoured, so two concurrent re-sends of the same
+    // document cannot both find it. An expired mark is removed the same way and
+    // then treated as absent.
+    if let Some(mark) = take::<RedeemableMark>(ks, key).await?
+        && now_epoch() < mark.expires_at
+    {
+        info!(admin = %admin_did, task = %type_uri, "operation-bound step-up spent");
+        return Ok(Some(EvidencedGate::Satisfied(StepUpEvidence {
+            kind: mark.kind.unwrap_or_else(|| EVIDENCE_WEBAUTHN.into()),
+            credential_id: mark.credential_id.unwrap_or_default(),
+            bound_to: mark.bound_to.unwrap_or_default(),
+        })));
+    }
+    Ok(None)
+}
+
 /// [`redeem_or_request`], returning the spent gesture's evidence — for an act
 /// whose audit record must carry it.
 pub async fn redeem_or_request_with_evidence(
@@ -462,24 +511,9 @@ pub async fn redeem_or_request_with_evidence(
     payload: &Value,
     reason: &str,
 ) -> Result<EvidencedGate, AppError> {
-    let ks = &state.step_up_marks_ks;
-    let digest = operation_digest(type_uri, payload)?;
-    let key = mark_key(admin_did, &digest);
-
-    // Removed before it is honoured, so two concurrent re-sends of the same
-    // document cannot both find it. An expired mark is removed the same way and
-    // then treated as absent.
-    if let Some(mark) = take::<RedeemableMark>(ks, key).await?
-        && now_epoch() < mark.expires_at
-    {
-        info!(admin = %admin_did, task = %type_uri, "operation-bound step-up spent");
-        return Ok(EvidencedGate::Satisfied(StepUpEvidence {
-            kind: mark.kind.unwrap_or_else(|| EVIDENCE_WEBAUTHN.into()),
-            credential_id: mark.credential_id.unwrap_or_default(),
-            bound_to: mark.bound_to.unwrap_or_default(),
-        }));
+    if let Some(spent) = spend_recorded(state, admin_did, type_uri, payload).await? {
+        return Ok(spent);
     }
-
     let request = request_step_up(state, admin_did, type_uri, payload, reason).await?;
     Ok(EvidencedGate::Required(Box::new(request)))
 }
@@ -532,6 +566,25 @@ pub(crate) async fn factors_of(state: &AppState, admin_did: &str) -> Result<Fact
     })
 }
 
+/// The factors a member's own community-card payment step-up may be answered
+/// with: their step-up factors ([`factors_of`]) and their **payment
+/// approvers** (`payments/community/approvers/*`). A payment approver is
+/// offered here and nowhere else, and since an answer is matched against the
+/// offer, it can answer nothing else.
+#[cfg(feature = "payments")]
+pub(crate) async fn payment_factors_of(
+    state: &AppState,
+    member: &str,
+) -> Result<Factors, AppError> {
+    let mut factors = factors_of(state, member).await?;
+    for r in super::approver::live_payment_approvers(state, member).await? {
+        if !factors.approvers.contains(&r.approver_did) {
+            factors.approvers.push(r.approver_did);
+        }
+    }
+    Ok(factors)
+}
+
 /// Whether `admin_did` holds a dedicated step-up factor (approver or step-up
 /// passkey), in which case their session passkeys no longer count.
 async fn holds_dedicated_factor(state: &AppState, admin_did: &str) -> Result<bool, AppError> {
@@ -575,6 +628,19 @@ pub(crate) async fn request_step_up(
     // (`trust_tasks::handle_step_up_approve_response`): the factor is beside
     // the proof, never instead of it.
     let factors = factors_of(state, admin_did).await?;
+    request_step_up_with(state, admin_did, type_uri, payload, reason, factors).await
+}
+
+/// [`request_step_up`] offering exactly `factors`: the offer is recorded on
+/// the pending step-up, and only an approver it names may answer.
+async fn request_step_up_with(
+    state: &AppState,
+    admin_did: &str,
+    type_uri: &str,
+    payload: &Value,
+    reason: &str,
+    factors: Factors,
+) -> Result<ApproveRequest, AppError> {
     let webauthn = state
         .webauthn
         .as_ref()

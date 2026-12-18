@@ -24,6 +24,7 @@ official Trust Tasks registry, while the family is specific to agent payments.
    stays held and it is never paid again.
 8. **No schema names a provider.** A rail is named by an adapter identifier.
 9. **A sign-in key never spends alone.** Where a Community accepts a browser key a member's sign-in armed, it reads with it; a payment it signs names a `maxAmount` and waits for the member's operation-bound step-up from one of the member's own factors.
+10. **A member's payment approver answers their payments and nothing else.** A member enrols and removes their own payment approvers (`payments/community/approvers/*`), signing with their own DID. Anchored on that DID, a payment approver answers only the member's own `payments/community/pay` step-ups: it never answers an administrative act, never counts as a factor the member holds elsewhere, and never stands in for an administrator's passkey.
 
 ## 2. Family error codes
 
@@ -42,6 +43,12 @@ official Trust Tasks registry, while the family is specific to agent payments.
 | `payments:busy` | Another request changed the instrument's ledger at the same moment. Nothing was changed; the same request may be sent again. | yes |
 | `payments:groupNotFound` | No group of the Community has this identifier (community tasks). | no |
 | `payments:walletUnavailable` | The Community's Wallet did not answer. Nothing was recorded; the same request may be sent again (community tasks). | yes |
+| `payments:enrollmentNotFound` | No payment-approver enrolment with this identifier is open for the caller, or it lapsed (community tasks). | no |
+| `payments:statementInvalid` | The approver's statement is not a valid enrolment statement for this enrolment (community tasks). | no |
+| `payments:approverNotDistinct` | The approver is a key the member already signs with, or a party with standing of its own (community tasks). | no |
+| `payments:approverAlreadyBound` | The approver is bound already, or was bound and removed (community tasks). | no |
+| `payments:approverNotFound` | The member holds no live payment approver with this DID (community tasks). | no |
+| `payments:tooManyApprovers` | The member already holds five payment approvers (community tasks). | no |
 | `payments:walletRefused` | The Community's Wallet refused the step; its own code is in `details.code`. Nothing was recorded (community tasks). | no |
 
 ## 3. Capabilities
