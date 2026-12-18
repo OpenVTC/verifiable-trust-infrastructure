@@ -505,6 +505,7 @@ mod findtime;
 mod hcp;
 #[cfg(feature = "specs-hcp")]
 pub use hcp::HoldPolicy;
+pub mod detached;
 #[cfg(feature = "specs-hcp")]
 mod hcp_transfer;
 #[cfg(feature = "test-loopback")]
