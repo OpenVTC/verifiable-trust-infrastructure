@@ -926,29 +926,48 @@ impl CommunityRooms {
         self.ks.remove(did_log_key(id)).await
     }
 
-    /// Append `entry` — one `did.jsonl` line whose `versionId` is `version_id` — to the log
-    /// served under `id`, unless it is already the log's last line: a repeat of
-    /// `rooms/owner/retire` after a lost answer carries the same entry, which is appended
-    /// once. `Ok(false)` when no log is kept under `id` (nothing to append to).
+    /// Append `entry` — the deactivating `did.jsonl` line the community's VTA answered
+    /// `rooms/owner/retire` with — to the log served under `id`, only once it is verified
+    /// as that log's next entry: the whole extended chain is checked (every proof, the
+    /// chain of `versionId`s, the DID, the served log a byte prefix:
+    /// [`crate::did_log_install::check`]), exactly one entry is added, and that entry
+    /// deactivates the DID. Anything else is [`AppendOutcome::Refused`] and nothing is
+    /// written: this community serves a room's log only as the room signed it.
+    ///
+    /// A repeat after a lost answer carries the same entry: when it is already the log's
+    /// last line, byte for byte, it was appended before ([`AppendOutcome::Appended`]). A
+    /// different line under the same `versionId` is refused.
     pub async fn append_did_log(
         &self,
         id: &str,
         entry: &str,
         version_id: &str,
-    ) -> Result<bool, AppError> {
+    ) -> Result<AppendOutcome, AppError> {
         let Some(mut stored) = self.ks.get::<DidLog>(did_log_key(id)).await? else {
-            return Ok(false);
+            return Ok(AppendOutcome::NoLog);
         };
+        let entry = entry.trim_end_matches(['\n', '\r']);
+        if last_line(&stored.log) == Some(entry) {
+            return Ok(AppendOutcome::Appended);
+        }
         if last_version_id(&stored.log).as_deref() == Some(version_id) {
-            return Ok(true);
+            return Ok(AppendOutcome::Refused(format!(
+                "the served log already ends with an entry {version_id} that differs from the \
+                 one answered"
+            )));
         }
-        if !stored.log.is_empty() && !stored.log.ends_with('\n') {
-            stored.log.push('\n');
+        let mut extended = stored.log.clone();
+        if !extended.is_empty() && !extended.ends_with('\n') {
+            extended.push('\n');
         }
-        stored.log.push_str(entry);
-        stored.log.push('\n');
+        extended.push_str(entry);
+        extended.push('\n');
+        if let Err(reason) = verify_deactivating_append(&stored.did, &stored.log, &extended) {
+            return Ok(AppendOutcome::Refused(reason));
+        }
+        stored.log = extended;
         self.ks.insert(did_log_key(id), &stored).await?;
-        Ok(true)
+        Ok(AppendOutcome::Appended)
     }
 
     async fn did_log(&self, id: &str) -> Result<Option<String>, AppError> {
@@ -956,9 +975,47 @@ impl CommunityRooms {
     }
 }
 
+/// What [`CommunityRooms::append_did_log`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppendOutcome {
+    /// The entry is the served log's last line: appended now, or by an earlier attempt.
+    Appended,
+    /// No log is kept under the id: nothing to append to, and nothing is served.
+    NoLog,
+    /// The entry is not a verified deactivating extension of the served log; nothing was
+    /// written. Why, for the administrator.
+    Refused(String),
+}
+
+/// Whether `extended` is `served` plus exactly one entry, verified as the log of `did`
+/// ([`crate::did_log_install::check`]), whose entry deactivates the DID.
+fn verify_deactivating_append(did: &str, served: &str, extended: &str) -> Result<(), String> {
+    let accepted = crate::did_log_install::check(did, served, extended).map_err(|e| {
+        format!("the deactivating entry does not verify against the served log: {e}")
+    })?;
+    if accepted.entries_added != 1 {
+        return Err(format!(
+            "the answer adds {} entries to the served log, not one",
+            accepted.entries_added
+        ));
+    }
+    let deactivated = last_line(extended)
+        .and_then(|l| serde_json::from_str::<Value>(l).ok())
+        .is_some_and(|v| v["parameters"]["deactivated"] == Value::Bool(true));
+    if !deactivated {
+        return Err("the entry verifies but does not deactivate the DID".into());
+    }
+    Ok(())
+}
+
+/// The last non-blank line of a `did.jsonl` log.
+fn last_line(log: &str) -> Option<&str> {
+    log.lines().rev().find(|l| !l.trim().is_empty())
+}
+
 /// The `versionId` of a `did.jsonl` log's last entry, if it has one.
 fn last_version_id(log: &str) -> Option<String> {
-    let line = log.lines().rev().find(|l| !l.trim().is_empty())?;
+    let line = last_line(log)?;
     serde_json::from_str::<Value>(line).ok()?["versionId"]
         .as_str()
         .map(str::to_string)

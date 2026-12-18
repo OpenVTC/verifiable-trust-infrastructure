@@ -751,7 +751,57 @@ pub(crate) async fn raise_room_did_retirement(
     let community = community_did(state).await;
     let mut spec = room_did_spec(room, pending, &community);
     spec.requester = community;
+    if refresh_room_did_item(state, &spec).await? {
+        return Ok(None);
+    }
     raise(state, spec).await
+}
+
+/// Bring an open room-DID review up to date with what is pending now: its instructions,
+/// command and refusal code are taken from `spec` when they differ — an item raised before
+/// an upgrade, or before the VTA's answer changed, keeps telling the administrator to do
+/// what no longer applies otherwise (an item stored before #3179's retirement said to delete
+/// the DID). The digest and every slot are made again over the new payload, and the
+/// deciders are asked again. `true` when an open item exists (refreshed or already current).
+async fn refresh_room_did_item(state: &AppState, spec: &QueueSpec) -> Result<bool, AppError> {
+    let refreshed = {
+        let _guard = ACTION_LOCK.lock().await;
+        let Some(mut rec) = all(state).await?.into_iter().find(|r| {
+            r.status == Status::Open && r.queue_key.as_deref() == Some(spec.key.as_str())
+        }) else {
+            return Ok(false);
+        };
+        let current = ["instructions", "command", "code"]
+            .iter()
+            .all(|k| rec.payload[*k] == spec.payload[*k]);
+        if current {
+            return Ok(true);
+        }
+        for slot in &rec.approvers {
+            state
+                .admin_actions_ks
+                .remove(wire_key(&slot.wire_digest))
+                .await?;
+        }
+        rec.payload = spec.payload.clone();
+        rec.digest = task_consent::payload_digest(&rec.type_uri, &rec.payload)?;
+        rec.summary_text = spec.summary.clone();
+        let mut slots = Vec::with_capacity(rec.approvers.len());
+        for old in &rec.approvers {
+            let slot = slot_for(rec.act, &rec.payload, &old.did)?;
+            state
+                .admin_actions_ks
+                .insert_raw(wire_key(&slot.wire_digest), rec.id.as_bytes().to_vec())
+                .await?;
+            slots.push(slot);
+        }
+        rec.approvers = slots;
+        save(state, &rec).await?;
+        rec
+    };
+    info!(action = %refreshed.id, "a room-DID review was brought up to date with what is pending");
+    push_requests(state, &refreshed).await;
+    Ok(true)
 }
 
 /// The community's own retry retired the room: close its review, if one is open.
@@ -1043,9 +1093,8 @@ pub(crate) async fn reconcile(state: &AppState) -> Result<(), AppError> {
     }
     let now = vti_rooms::clock::now();
     for room in state.community_rooms.rooms().await? {
-        if let Some(pending) = crate::rooms::community_lifecycle::needs_review(&room, now)
-            && !open.contains(&room_did_key(&pending.did))
-        {
+        // An open item is refreshed when what it tells the administrator is stale.
+        if let Some(pending) = crate::rooms::community_lifecycle::needs_review(&room, now) {
             // One room's failure leaves the others' items still raised; the next
             // reconcile tries it again.
             if let Err(e) = raise_room_did_retirement(state, &room, pending).await {

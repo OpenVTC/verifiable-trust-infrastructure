@@ -72,7 +72,7 @@ use trust_tasks_rs::Payload;
 use vtc_audit::{AuditEvent, CommunityRoomChangedData};
 use vti_common::error::AppError;
 
-use super::community::{CommunityRooms, HolderError, MemberRecord, OwnedRoom};
+use super::community::{AppendOutcome, CommunityRooms, HolderError, MemberRecord, OwnedRoom};
 use crate::server::AppState;
 use vti_specs::rooms::owner::retire::v0_1 as owner_retire;
 
@@ -1233,12 +1233,12 @@ async fn retire_room(state: &AppState, room: &OwnedRoom) -> (Retirement, Option<
             );
         };
         retired.deactivation_version_id = Some(version.clone());
-        let kept = match &room.did_path {
+        let outcome = match &room.did_path {
             Some(path) => {
                 let cr = &*state.community_rooms;
                 let _guard = cr.lock().await;
                 match cr.append_did_log(path, entry, &version).await {
-                    Ok(kept) => kept,
+                    Ok(outcome) => outcome,
                     // Asked again: the VTA answers the same entry from its record.
                     Err(e) => {
                         return unavailable(format!(
@@ -1248,22 +1248,39 @@ async fn retire_room(state: &AppState, room: &OwnedRoom) -> (Retirement, Option<
                     }
                 }
             }
-            None => false,
+            None => AppendOutcome::NoLog,
         };
-        if kept {
-            format!(
+        // `published`, for a serverless room, is this community serving the deactivation:
+        // true only once the verified entry is the served log's last line.
+        retired.published = outcome == AppendOutcome::Appended;
+        match outcome {
+            AppendOutcome::Appended => format!(
                 "retired: the VTA deactivated the room's DID ({version}) and destroyed its keys; \
                  this community serves its deactivated log"
-            )
-        } else {
-            tracing::warn!(room = %room.room_id, %version,
-                "a removed community room was retired, but this community no longer keeps its \
-                 log, so its deactivated log is not served");
-            format!(
-                "retired: the VTA deactivated the room's DID ({version}) and destroyed its keys; \
-                 this community no longer kept the room's log, so the deactivated log is not \
-                 served here"
-            )
+            ),
+            AppendOutcome::NoLog => {
+                tracing::warn!(room = %room.room_id, %version,
+                    "a removed community room was retired, but this community keeps no log \
+                     for it, so no deactivated log is served");
+                format!(
+                    "retired: the VTA deactivated the room's DID ({version}) and destroyed its \
+                     keys; this community keeps no log for the room, so it serves nothing for \
+                     the DID (no deactivated log)"
+                )
+            }
+            AppendOutcome::Refused(reason) => {
+                tracing::warn!(room = %room.room_id, %version, %reason,
+                    security_alert = true,
+                    "the community's VTA answered a deactivating entry that does not verify \
+                     against the room's served log; nothing was appended");
+                return (
+                    Retirement::Refused {
+                        code: DEACTIVATION_UNVERIFIED.into(),
+                        message: bounded(&reason, 400),
+                    },
+                    None,
+                );
+            }
         }
     } else if d.published {
         "retired: the VTA deactivated the room's DID at its hosting service and destroyed its \
@@ -1295,6 +1312,10 @@ fn deactivating_version(entry: &str) -> Option<String> {
 
 // ─── the room's retirement at the VTA (#3179) ───────────────────────────
 
+/// Not a code the VTA answers: this community's own refusal of a deactivating entry that
+/// does not verify as the next entry of the room's served log (proofs, chain, DID, prefix,
+/// `deactivated: true`). Nothing is appended; the retirement stays pending.
+pub const DEACTIVATION_UNVERIFIED: &str = "deactivationUnverified";
 /// Codes the community's VTA answers when it does not serve `rooms/owner/retire/0.1`.
 const UNSUPPORTED: [&str; 2] = ["unsupportedType", "unsupportedVersion"];
 /// The first retry after the VTA could not be asked; doubling from here.
@@ -1419,6 +1440,14 @@ pub fn retirement_fix(code: Option<&str>, command: &str) -> String {
             "The community's VTA does not serve `rooms/owner/retire/0.1`: upgrade it. The \
              community does not fall back to deleting the room's DID; the room's log stays \
              served until the room is retired."
+        }
+        Some(DEACTIVATION_UNVERIFIED) => {
+            "The community's VTA answered a deactivating entry for the room's log that does not \
+             verify as the next entry of the log this community serves (its proof, its place in \
+             the chain, the DID or `deactivated: true`), so nothing was appended and the room's \
+             log is served as it was. Check the room's identity at the VTA \
+             (`pnm did-mgmt dids get <room DID>`): the VTA's copy of the log and the one served \
+             here must be the same chain."
         }
         Some(_) => "The community's VTA refused to retire the room.",
         None => "The community's VTA could not be asked to retire the room.",

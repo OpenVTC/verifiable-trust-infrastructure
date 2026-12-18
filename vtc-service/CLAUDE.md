@@ -358,10 +358,16 @@ When adding a flow, add it here and a line to the root index.
   host (#3179) — then deletes host rows, every blob (incl. moved copies), assignment and
   bindings, and keeps a tombstone (`hosted_snapshot`, members' records without
   credentials). **The served log is never deleted** (VTI-KEY-064): a serverless answer's
-  `deactivation.logEntry` is appended to it (`CommunityRooms::append_did_log`, skipped when
-  its `versionId` is already the last line — a repeat after a lost answer is answered from
-  the VTA's record with the same entry), and it stays served deactivated; a hosted one
-  records `published` only (the VTA republishes by itself). `retiredAt`, the final head
+  `deactivation.logEntry` is appended to it (`CommunityRooms::append_did_log`) **only once
+  verified** — `did_log_install::check` over the served log plus the entry (proofs, chain,
+  DID, byte prefix), exactly one entry added, `deactivated: true` — else nothing is written
+  and the retirement stays pending as the community's own refusal `deactivationUnverified`
+  (never append an unverified line); the entry already the last line, byte for byte, is
+  appended (a repeat after a lost answer is answered from the VTA's record with the same
+  entry), and it stays served deactivated. A serverless room's `published` is true only once
+  the entry is the served log's last line; a room with no log kept is retired serving
+  nothing (`published: false`). A hosted one records `published` only (the VTA republishes
+  by itself). The community is a room's only host (no mirrors), so `hosts` names it alone. `retiredAt`, the final head
   and the versionId go on `OwnerStatus::room_retired`. `remove/0.1` items 7–8 (stop
   serving, delete the DID) are superseded by VTI-KEY-064 and trust-tasks-tf #1639. The
   retirement never holds the purge: a refusal or no answer is
@@ -373,7 +379,9 @@ When adding a flow, add it here and a line to the root index.
   serde name stored — never rename; `vtc.rooms.manage`) whose fix is chosen by the code
   (`retirement_fix`: `noAuthority` = the community's authority over the room lapsed,
   renewal must be live; `noSigningKey`; `notDeactivatable`; unsupported) plus the owner's
-  manual `pnm rooms retire` (`retirement_command`); approve retries now, decline writes the
+  manual `pnm rooms retire` (`retirement_command`), refreshed on the open item whenever the
+  instructions, command or code change (`queues::refresh_room_did_item`: digest and slots
+  made again, deciders asked again); approve retries now, decline writes the
   done marker (never re-raised), a background success closes it (audited `roomRetired`,
   the note naming the versionId, never the `reason`; older chains carry `didRetired`), and
   `queues::reconcile` raises a missing one. Rooms removed earlier with a `not retired`

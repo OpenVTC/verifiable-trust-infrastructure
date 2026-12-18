@@ -462,7 +462,16 @@ is refused only the ciphertext.
   identity the VTA answers the entry that deactivates it, and this community appends it to
   the log at `/room-dids/<id>/did.jsonl` — once, even when the VTA is asked again after a
   lost answer, which it answers from its own record with the same entry — and goes on
-  serving that log, so a resolver sees the DID deactivated rather than missing. For a
+  serving that log, so a resolver sees the DID deactivated rather than missing. The entry is
+  appended only once it verifies as the served log's next entry: the whole extended chain is
+  checked (every proof, the chain of versions, the DID, the served log unchanged as its
+  prefix), it adds exactly one entry, and that entry sets `deactivated: true`. One that does
+  not is never appended; the retirement stays pending with the community's own refusal
+  `deactivationUnverified` and the administrator's item says why. `published` on a
+  serverless room means this community serves the deactivation — true only once the entry
+  is the served log's last line. A serverless room whose log this community no longer kept
+  (removed before retirement existed) is retired serving nothing: `published: false`, and
+  the note says no deactivated log is served. For a
   hosted identity the VTA publishes the deactivation to the DID's hosting service itself,
   and keeps trying until it is accepted. The outcome is under `ext["org.openvtc"].lifecycle`:
   `didRetirement` (a note) and `roomRetired` (`retiredAt`, the final list's `head`, whether
@@ -490,6 +499,11 @@ is refused only the ciphertext.
   | `rooms/owner/retire:noSigningKey` | the VTA holds no key by the room's signing-key name the community may name, or it is not the room's own |
   | `rooms/owner/retire:notDeactivatable` | the VTA cannot deactivate the DID (no update key held, no deactivation in its method, or a serverless log under pre-rotation) |
   | `unsupportedType`, `unsupportedVersion` | the community's VTA is too old to retire rooms: upgrade it |
+  | `deactivationUnverified` (the community's own) | the VTA's deactivating entry does not verify as the next entry of the log served here; nothing was appended |
+
+  An open item is brought up to date when its instructions no longer apply — the VTA
+  answered differently, or the item was raised by an earlier release (whose items said to
+  delete the DID): the same item, its instructions and code those of the latest answer.
 
   The manual path, for a room the community cannot retire itself (one removed before
   rooms were retired, whose log is no longer served, may answer `notDeactivatable` or

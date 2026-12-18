@@ -131,6 +131,13 @@ struct VtaState {
     retired: HashMap<String, Value>,
     /// A hosted room's deactivation not yet accepted by its hosting service.
     retire_unpublished: bool,
+    /// The real `did:webvh` log a test has this community serve for a room, and the key
+    /// that may update it: a serverless room's deactivation is then signed over it as the
+    /// VTA's `deactivate` signs it. Without one, the stand-in answers [`DEACTIVATING_ENTRY`],
+    /// which verifies against no log.
+    room_logs: HashMap<String, (Vec<String>, didwebvh_rs::prelude::Secret)>,
+    /// Answer a deactivating entry from another identity's log: signed, but not this log's.
+    forge_deactivation: bool,
 }
 
 #[derive(Clone, Default)]
@@ -500,6 +507,18 @@ impl FakeVta {
                 if let Some(kept) = self.0.lock().unwrap().retired.get(&room).cloned() {
                     return Ok(kept);
                 }
+                let (real, forge) = {
+                    let st = self.0.lock().unwrap();
+                    (st.room_logs.get(&room).cloned(), st.forge_deactivation)
+                };
+                let entry = match real {
+                    Some(_) if forge => {
+                        let (_, key, other) = real_room_log().await;
+                        deactivating_entry(&other, &key).await
+                    }
+                    Some((lines, key)) => deactivating_entry(&lines, &key).await,
+                    None => DEACTIVATING_ENTRY.to_string(),
+                };
                 let now = vti_rooms::clock::now();
                 let (list, head, _) = self
                     .withdraw_entries(
@@ -519,7 +538,7 @@ impl FakeVta {
                     "published": !serverless && !st.retire_unpublished,
                 });
                 if serverless {
-                    deactivation["logEntry"] = json!(DEACTIVATING_ENTRY);
+                    deactivation["logEntry"] = json!(entry);
                 }
                 let answer = json!({
                     "roomId": room,
@@ -4575,9 +4594,92 @@ const ACTIONS_LIST: &str = "https://trusttasks.org/spec/vtc/admin/actions/list/0
 const KIND_DID_RETIREMENT: &str = "rooms.didRetirement.review";
 const RETIRE_NO_AUTHORITY: &str = "rooms/owner/retire:noAuthority";
 const RETIRE_NOT_DEACTIVATABLE: &str = "rooms/owner/retire:notDeactivatable";
-/// The entry the stand-in answers as a serverless room's deactivation.
+/// The entry the stand-in answers as a serverless room's deactivation when a test serves no
+/// real log for the room: one deactivating line, signed by nobody, chained to nothing.
 const DEACTIVATING_ENTRY: &str =
     r#"{"versionId":"2-QmDeact","parameters":{"deactivated":true,"updateKeys":[]}}"#;
+
+/// A real signed `did:webvh` log — genesis plus one service update — and its update key,
+/// as a VTA mints a room identity.
+async fn real_room_log() -> (String, didwebvh_rs::prelude::Secret, Vec<String>) {
+    use didwebvh_rs::prelude::*;
+    let (_, key) = didwebvh_rs::did_key::generate_did_key(KeyType::Ed25519).unwrap();
+    let pk = key.get_public_keymultibase().unwrap();
+    let document = json!({
+        "id": "{DID}",
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "verificationMethod": [{
+            "id": "{DID}#key-1", "type": "Multikey", "controller": "{DID}",
+            "publicKeyMultibase": pk,
+        }],
+        "assertionMethod": ["{DID}#key-1"],
+    });
+    let parameters = Parameters {
+        update_keys: Some(Arc::new(vec![Multibase::new(pk)])),
+        ..Default::default()
+    };
+    // Backdated, so the entries after it stay strictly later at second granularity.
+    let config = CreateDIDConfig::builder()
+        .address("https://vtc.example.com/room-dids/abc/")
+        .authorization_key(key.clone())
+        .did_document(document)
+        .parameters(parameters)
+        .version_time(SystemTime::now() - Duration::from_secs(600))
+        .build()
+        .unwrap();
+    let created = create_did(config).await.unwrap();
+    let did = created.did().to_string();
+    let lines = vec![serde_json::to_string(created.log_entry()).unwrap()];
+    (did, key, lines)
+}
+
+/// The deactivating entry of the log `lines`, signed with `key` as the VTA's `deactivate`
+/// signs it (`didwebvh-rs` `update_did` with `deactivate(true)`).
+async fn deactivating_entry(lines: &[String], key: &didwebvh_rs::prelude::Secret) -> String {
+    use didwebvh_rs::log_entry::LogEntry;
+    use didwebvh_rs::prelude::*;
+    let mut entries = Vec::new();
+    let mut version = None;
+    for line in lines {
+        let entry = LogEntry::deserialize_string(line, version).unwrap();
+        version = Some(entry.get_webvh_version());
+        entries.push(entry);
+    }
+    let mut state = DIDWebVHState::from_log_entries(entries);
+    state.validate().unwrap().assert_complete().unwrap();
+    let cfg = UpdateDIDConfig::<Secret, Secret>::builder_generic()
+        .state(state)
+        .signing_key(key.clone())
+        .deactivate(true)
+        .build()
+        .unwrap();
+    let result = update_did(cfg).await.unwrap();
+    serde_json::to_string(result.log_entry()).unwrap()
+}
+
+/// Have this community serve a real signed log under the room identity's `path`, and the
+/// stand-in deactivate that log when asked to retire `room`. The served log, as text.
+async fn serve_real_log(fix: &Fixture, room: &str, path: &str) -> String {
+    let (did, key, lines) = real_room_log().await;
+    let id = path
+        .strip_prefix("/room-dids/")
+        .and_then(|p| p.strip_suffix("/did.jsonl"))
+        .expect("a room identity path");
+    let log = format!("{}\n", lines.join("\n"));
+    fix.vtc
+        .state
+        .community_rooms
+        .put_did_log(id, &did, &log)
+        .await
+        .unwrap();
+    fix.vta
+        .0
+        .lock()
+        .unwrap()
+        .room_logs
+        .insert(room.to_string(), (lines, key));
+    log
+}
 const A_DAY_AND_MORE: Duration = Duration::from_secs(25 * 3600);
 
 /// Archive `room` with no access and remove it now: `purging`, for the worker.
@@ -4654,6 +4756,7 @@ async fn a_room_is_retired_while_its_log_is_still_served_and_the_log_stays() {
     let room = create_room(&mut fix, "open").await;
     let url = fix.vta.calls()[0].1["url"].as_str().unwrap().to_string();
     let path = url.strip_prefix(RP_ORIGIN).unwrap().to_string();
+    let served = serve_real_log(&fix, &room, &path).await;
     fix.vta.0.lock().unwrap().log_probe = Some((fix.vtc.router.clone(), path.clone()));
     remove_now(&mut fix, &room).await;
     fix.vta.clear_calls();
@@ -4692,22 +4795,25 @@ async fn a_room_is_retired_while_its_log_is_still_served_and_the_log_stays() {
     assert_eq!(status_of(&fix, &room).await["state"], "removed");
     let lc = lifecycle_of(&fix, &room).await;
     assert!(retired(&lc), "{lc}");
-    assert_eq!(
-        lc["roomRetired"]["deactivationVersionId"], "2-QmDeact",
-        "{lc}"
-    );
+    let version = lc["roomRetired"]["deactivationVersionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{lc}"))
+        .to_string();
+    assert!(version.starts_with("2-"), "{lc}");
     assert_eq!(lc["roomRetired"]["serverless"], true);
+    assert_eq!(lc["roomRetired"]["published"], true, "served here: {lc}");
     assert!(lc["roomRetired"]["head"]["sequence"].is_u64(), "{lc}");
-    assert_eq!(
-        served_log(&fix, &path).await,
-        Some(format!(
-            "{{\"versionId\":\"1-Qm\"}}\n{DEACTIVATING_ENTRY}\n"
-        )),
-        "the deactivated log goes on being served"
-    );
+    let now_served = served_log(&fix, &path).await.expect("still served");
+    let appended = now_served
+        .strip_prefix(&served)
+        .unwrap_or_else(|| panic!("the served log is extended, never rewritten: {now_served}"));
+    let entry: Value = serde_json::from_str(appended.trim_end()).unwrap();
+    assert_eq!(entry["versionId"], version.as_str());
+    assert_eq!(entry["parameters"]["deactivated"], true);
+    assert!(appended.ends_with('\n') && appended.matches('\n').count() == 1);
     assert!(retirement_items(&fix, "waitingForMe").await.is_empty());
     let audit = audit_rows(&fix).await;
-    assert!(audit.contains("roomRetired") && audit.contains("2-QmDeact"));
+    assert!(audit.contains("roomRetired") && audit.contains(&version));
     assert!(
         !audit.contains("the community removed the room"),
         "the reason is never audited"
@@ -4724,6 +4830,7 @@ async fn a_repeat_after_a_lost_answer_appends_the_entry_once() {
     let room = create_room(&mut fix, "open").await;
     let url = fix.vta.calls()[0].1["url"].as_str().unwrap().to_string();
     let path = url.strip_prefix(RP_ORIGIN).unwrap().to_string();
+    let served = serve_real_log(&fix, &room, &path).await;
     remove_now(&mut fix, &room).await;
     fix.vta.script(OWNER_RETIRE, Script::ServeThenSilent);
     worker(&fix, Duration::ZERO).await;
@@ -4732,15 +4839,20 @@ async fn a_repeat_after_a_lost_answer_appends_the_entry_once() {
     assert!(lc["didRetirementPending"].is_object(), "{lc}");
     assert_eq!(
         served_log(&fix, &path).await.as_deref(),
-        Some("{\"versionId\":\"1-Qm\"}"),
+        Some(served.as_str()),
         "the live log stays served while the outcome is unknown"
     );
 
     // Asked again: answered from the VTA's record, appended once.
     worker(&fix, A_DAY_AND_MORE).await;
-    assert!(retired(&lifecycle_of(&fix, &room).await));
+    let lc = lifecycle_of(&fix, &room).await;
+    assert!(retired(&lc), "{lc}");
+    let version = lc["roomRetired"]["deactivationVersionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let log = served_log(&fix, &path).await.unwrap();
-    assert_eq!(log.matches("2-QmDeact").count(), 1, "{log}");
+    assert_eq!(log.matches(&version).count(), 1, "{log}");
     // And once more, as a repeat whose answer was lost after the append.
     let cr = &fix.vtc.state.community_rooms;
     let mut stored = cr.room(&room).await.unwrap().unwrap();
@@ -4748,9 +4860,95 @@ async fn a_repeat_after_a_lost_answer_appends_the_entry_once() {
     stored.status.did_retirement_pending = None;
     cr.put_room(&stored).await.unwrap();
     worker(&fix, Duration::ZERO).await;
-    assert!(retired(&lifecycle_of(&fix, &room).await));
+    let lc = lifecycle_of(&fix, &room).await;
+    assert!(retired(&lc), "{lc}");
+    assert_eq!(
+        lc["roomRetired"]["published"], true,
+        "already the last line: {lc}"
+    );
     let log = served_log(&fix, &path).await.unwrap();
-    assert_eq!(log.matches("2-QmDeact").count(), 1, "{log}");
+    assert_eq!(log.matches(&version).count(), 1, "{log}");
+}
+
+/// A deactivating entry that does not verify as the next entry of the served log — signed,
+/// but over another identity's chain, or signed by nobody — is never appended: the log stays
+/// served as it was, the retirement stays pending, and the item says why (review finding,
+/// VTI-KEY-064: the community serves the room's log only as the room signed it).
+#[tokio::test]
+async fn a_deactivating_entry_that_does_not_verify_is_never_appended() {
+    for forged in [true, false] {
+        let mut c = config();
+        c.webvh_server = None;
+        let mut fix = fixture_with(Some(c), true, Some("{\"versionId\":\"1-Qm\"}")).await;
+        let room = create_room(&mut fix, "open").await;
+        let url = fix.vta.calls()[0].1["url"].as_str().unwrap().to_string();
+        let path = url.strip_prefix(RP_ORIGIN).unwrap().to_string();
+        let served = serve_real_log(&fix, &room, &path).await;
+        if forged {
+            // Another identity's real deactivation: signed, not chained to this log.
+            fix.vta.0.lock().unwrap().forge_deactivation = true;
+        } else {
+            // The unsigned, unchained line.
+            fix.vta.0.lock().unwrap().room_logs.remove(&room);
+        }
+        remove_now(&mut fix, &room).await;
+        worker(&fix, Duration::ZERO).await;
+
+        assert_eq!(status_of(&fix, &room).await["state"], "removed");
+        assert_eq!(
+            served_log(&fix, &path).await.as_deref(),
+            Some(served.as_str()),
+            "nothing appended (forged: {forged})"
+        );
+        let lc = lifecycle_of(&fix, &room).await;
+        assert!(!retired(&lc), "{lc}");
+        assert_eq!(
+            lc["didRetirementPending"]["refusal"]["code"], "deactivationUnverified",
+            "{lc}"
+        );
+        assert!(lc.get("roomRetired").is_none(), "{lc}");
+        let items = retirement_items(&fix, "waitingForMe").await;
+        assert_eq!(items.len(), 1, "{items:?}");
+        let how = items[0]["payload"]["instructions"].as_str().unwrap();
+        assert!(how.contains("does not verify"), "{how}");
+    }
+}
+
+/// A serverless room whose log this community no longer keeps is retired serving nothing:
+/// recorded `published: false`, and the note says no deactivated log is served.
+#[tokio::test]
+async fn a_room_with_no_log_left_is_retired_serving_nothing() {
+    let mut c = config();
+    c.webvh_server = None;
+    let mut fix = fixture_with(Some(c), true, Some("{\"versionId\":\"1-Qm\"}")).await;
+    let room = create_room(&mut fix, "open").await;
+    let url = fix.vta.calls()[0].1["url"].as_str().unwrap().to_string();
+    let path = url.strip_prefix(RP_ORIGIN).unwrap().to_string();
+    let id = path
+        .strip_prefix("/room-dids/")
+        .and_then(|p| p.strip_suffix("/did.jsonl"))
+        .unwrap()
+        .to_string();
+    fix.vtc
+        .state
+        .community_rooms
+        .remove_did_log(&id)
+        .await
+        .unwrap();
+    remove_now(&mut fix, &room).await;
+    worker(&fix, Duration::ZERO).await;
+    let lc = lifecycle_of(&fix, &room).await;
+    assert!(retired(&lc), "{lc}");
+    assert_eq!(lc["roomRetired"]["serverless"], true, "{lc}");
+    assert_eq!(lc["roomRetired"]["published"], false, "{lc}");
+    assert!(
+        lc["didRetirement"]
+            .as_str()
+            .unwrap()
+            .contains("no deactivated log"),
+        "{lc}"
+    );
+    assert_eq!(served_log(&fix, &path).await, None);
 }
 
 /// A hosted room's deactivation is the VTA's to publish: the community records whether it
@@ -5384,4 +5582,51 @@ async fn vtc_rooms_community_record_members_are_set_at_create_read_and_changed()
     )
     .await;
     assert_eq!(tt_error_code(&r), Some("malformedRequest"), "{r}");
+}
+
+/// An open item is brought up to date when what it tells the administrator no longer
+/// applies — a new refusal, or an item stored before an upgrade changed the instructions
+/// (review finding: items raised before #3179's retirement said to delete the DID). One
+/// item still, its instructions and code those of the latest answer, and approvable.
+#[tokio::test]
+async fn an_open_retirement_item_is_refreshed_when_its_instructions_go_stale() {
+    let mut fix = fixture().await;
+    let room = create_room(&mut fix, "open").await;
+    remove_now(&mut fix, &room).await;
+    fix.vta
+        .script(OWNER_RETIRE, Script::Refuse(RETIRE_NO_AUTHORITY));
+    worker(&fix, Duration::ZERO).await;
+    let items = retirement_items(&fix, "waitingForMe").await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    let id = items[0]["actionId"].as_str().unwrap().to_string();
+    assert_eq!(items[0]["payload"]["code"], RETIRE_NO_AUTHORITY);
+
+    // A day on, the VTA refuses for another reason: the same item now says so.
+    fix.vta
+        .script(OWNER_RETIRE, Script::Refuse(RETIRE_NOT_DEACTIVATABLE));
+    worker(&fix, A_DAY_AND_MORE).await;
+    vtc_service::admin_actions::sweep_once(&fix.vtc.state)
+        .await
+        .unwrap();
+    let items = retirement_items(&fix, "waitingForMe").await;
+    assert_eq!(items.len(), 1, "still one item: {items:?}");
+    assert_eq!(
+        items[0]["actionId"],
+        id.as_str(),
+        "the same item, refreshed"
+    );
+    let p = &items[0]["payload"];
+    assert_eq!(p["code"], RETIRE_NOT_DEACTIVATABLE, "{p}");
+    let how = p["instructions"].as_str().unwrap();
+    assert!(
+        how.contains("cannot deactivate") && !how.contains("lapsed"),
+        "{how}"
+    );
+
+    // Still approvable after the refresh: the VTA now retires it.
+    let (status, ack) =
+        crate::common::second_party::decide(&fix.vtc, &fix.admin, &id, "approve").await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    assert_eq!(ack["payload"]["status"], "granted", "{ack}");
+    assert!(retired(&lifecycle_of(&fix, &room).await));
 }
