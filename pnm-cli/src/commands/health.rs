@@ -402,11 +402,7 @@ pub(crate) async fn run(
                 // Set up a single DIDComm session and reuse for both pings
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(15),
-                    vta_sdk::session::TrustPingSession::new(
-                        &info.client_did,
-                        &info.private_key_multibase,
-                        &mediator_did,
-                    ),
+                    auth::store().trust_ping_session(keyring_key, &mediator_did),
                 )
                 .await
                 {
@@ -526,8 +522,10 @@ pub(crate) async fn run(
             );
             hprintln!("  {CYAN}{:<13}{RESET} {fresh_did}", "Probe DID");
             tsp_probe(
-                &fresh_did,
-                &fresh_key,
+                ProbeIdentity::Fresh {
+                    did: &fresh_did,
+                    private_key_multibase: &fresh_key,
+                },
                 tsp_mediator,
                 vta_did,
                 true,
@@ -536,8 +534,7 @@ pub(crate) async fn run(
             .await;
         } else {
             tsp_probe(
-                &info.client_did,
-                &info.private_key_multibase,
+                ProbeIdentity::Session { keyring_key },
                 tsp_mediator,
                 vta_did,
                 false,
@@ -605,19 +602,30 @@ async fn steady_ping(
 /// routed send). Compiled only with the `tsp` feature.
 #[cfg(feature = "tsp")]
 async fn tsp_probe(
-    client_did: &str,
-    private_key_multibase: &str,
+    identity: ProbeIdentity<'_>,
     mediator_did: &str,
     vta_did: &str,
     cold: bool,
     report: &mut Report,
 ) {
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        vta_sdk::session::TspPingSession::new(client_did, private_key_multibase, mediator_did),
-    )
-    .await
-    {
+    let open = async {
+        match identity {
+            ProbeIdentity::Fresh {
+                did,
+                private_key_multibase,
+            } => {
+                vta_sdk::session::TspPingSession::new(did, private_key_multibase, mediator_did)
+                    .await
+            }
+            // The session's own identity, did:key or post-quantum did:peer.
+            ProbeIdentity::Session { keyring_key } => {
+                auth::store()
+                    .tsp_ping_session(keyring_key, mediator_did)
+                    .await
+            }
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(15), open).await {
         Ok(Ok(mut session)) => {
             if cold {
                 // The cold routed SEND is the whole §3 test here — no reply wait,
@@ -694,13 +702,24 @@ async fn tsp_probe(
     }
 }
 
+/// Whose identity a TSP probe speaks as: a throwaway `did:key` (`--fresh`),
+/// or the stored session's own, which may be a post-quantum did:peer.
+enum ProbeIdentity<'a> {
+    Fresh {
+        did: &'a str,
+        private_key_multibase: &'a str,
+    },
+    Session {
+        keyring_key: &'a str,
+    },
+}
+
 /// Without the `tsp` feature the probe machinery isn't compiled in; note that
 /// TSP is advertised but not exercised so the operator isn't misled into
 /// thinking the transport was tested.
 #[cfg(not(feature = "tsp"))]
 async fn tsp_probe(
-    _client_did: &str,
-    _private_key_multibase: &str,
+    _identity: ProbeIdentity<'_>,
     _mediator_did: &str,
     _vta_did: &str,
     _cold: bool,
