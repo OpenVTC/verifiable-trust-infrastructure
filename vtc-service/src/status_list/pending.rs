@@ -52,10 +52,113 @@ pub async fn confirm_issued(ks: &KeyspaceHandle, purpose: StatusPurpose, slot: u
     }
 }
 
+/// A reservation an issuance holds until it settles it (rev3398 should-fix 1).
+///
+/// Settled with [`Self::confirm`] (the owner is stored) or [`Self::settle`] (a
+/// failure). Dropped unsettled — the request was cancelled by a timeout or a
+/// client disconnect while the credential was being signed or recorded — it
+/// keeps the slot at once, on a spawned task, exactly as an ambiguous failure
+/// does: a signed credential may already name it. Without this, a cancelled
+/// issuance left the slot's bit clear until the next boot.
+pub(crate) struct Reservation {
+    ks: KeyspaceHandle,
+    purpose: StatusPurpose,
+    slot: u32,
+    list_credential_id: String,
+    armed: bool,
+}
+
+impl Reservation {
+    /// Reserve a slot ([`super::reserve`]) and hold it.
+    pub(crate) async fn take(
+        ks: &KeyspaceHandle,
+        purpose: StatusPurpose,
+    ) -> Result<Self, AppError> {
+        let (slot, list_credential_id) = super::reserve(ks, purpose.clone()).await?;
+        Ok(Self {
+            ks: ks.clone(),
+            purpose,
+            slot,
+            list_credential_id,
+            armed: true,
+        })
+    }
+
+    pub(crate) fn slot(&self) -> u32 {
+        self.slot
+    }
+
+    pub(crate) fn list_credential_id(&self) -> &str {
+        &self.list_credential_id
+    }
+
+    /// The owner is stored: [`confirm_issued`].
+    pub(crate) async fn confirm(mut self) {
+        self.armed = false;
+        confirm_issued(&self.ks, self.purpose.clone(), self.slot).await;
+    }
+
+    /// Leave the reservation pending without settling it: the caller that
+    /// stores the owner settles it by slot ([`confirm_issued`] or
+    /// [`super::settle_unissued`]); if that caller never does, the boot sweep
+    /// does.
+    pub(crate) fn hand_over(mut self) {
+        self.armed = false;
+    }
+
+    /// The issuance failed: [`super::settle_unissued`].
+    pub(crate) async fn settle(mut self, may_have_been_signed: bool) {
+        self.armed = false;
+        super::settle_unissued(
+            &self.ks,
+            self.purpose.clone(),
+            self.slot,
+            &self.list_credential_id,
+            may_have_been_signed,
+        )
+        .await;
+    }
+}
+
+impl std::fmt::Debug for Reservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reservation")
+            .field("purpose", &self.purpose)
+            .field("slot", &self.slot)
+            .field("armed", &self.armed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            // No runtime to settle on: the boot sweep keeps it.
+            return;
+        };
+        let ks = self.ks.clone();
+        let purpose = self.purpose.clone();
+        let slot = self.slot;
+        let list = std::mem::take(&mut self.list_credential_id);
+        tracing::warn!(
+            purpose = %purpose,
+            slot,
+            "an issuance holding a status-list slot was cancelled before it settled; the \
+             slot is kept"
+        );
+        runtime.spawn(async move {
+            super::settle_unissued(&ks, purpose, slot, &list, true).await;
+        });
+    }
+}
+
 /// What the boot sweep did.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct SweepOutcome {
+pub(crate) struct SweepOutcome {
     /// Reservations whose slot an owner names, or that needed nothing.
     pub settled: usize,
     /// Slots kept: bit set, counted, alerted.
@@ -70,7 +173,7 @@ pub struct SweepOutcome {
 ///
 /// An error is returned, not swallowed: a boot that cannot settle these must
 /// not issue more (the caller refuses to start).
-pub async fn sweep(
+pub(crate) async fn sweep(
     ks: &KeyspaceHandle,
     members_ks: &KeyspaceHandle,
     invitations_ks: &KeyspaceHandle,
@@ -310,6 +413,54 @@ mod tests {
             !row(&f.lists).await.is_set(slot as usize),
             "its holder stays valid"
         );
+    }
+
+    /// rev3398 should-fix 1: an issuance cancelled while holding its
+    /// reservation (a request timeout, a client gone) keeps the slot at once —
+    /// bit set, counted, nothing left pending — rather than leaving it clear
+    /// until the next boot. One settled or handed over is not touched.
+    #[tokio::test]
+    async fn a_cancelled_issuance_keeps_its_slot_at_once() {
+        let f = fixture().await;
+        let cancelled = Reservation::take(&f.lists, StatusPurpose::Revocation)
+            .await
+            .unwrap();
+        let slot = cancelled.slot();
+        drop(cancelled);
+        let kept = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let r = row(&f.lists).await;
+                if r.is_set(slot as usize) {
+                    return r;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the dropped reservation is kept");
+        assert_eq!(kept.kept_slots, 1);
+        assert!(kept.pending.is_empty());
+
+        let confirmed = Reservation::take(&f.lists, StatusPurpose::Revocation)
+            .await
+            .unwrap();
+        let confirmed_slot = confirmed.slot();
+        confirmed.confirm().await;
+        let handed = Reservation::take(&f.lists, StatusPurpose::Revocation)
+            .await
+            .unwrap();
+        let handed_slot = handed.slot();
+        handed.hand_over();
+        tokio::task::yield_now().await;
+        let after = row(&f.lists).await;
+        assert!(!after.is_set(confirmed_slot as usize));
+        assert!(!after.is_set(handed_slot as usize));
+        assert_eq!(
+            after.pending,
+            vec![handed_slot],
+            "handed over stays pending"
+        );
+        assert_eq!(after.kept_slots, 1);
     }
 
     /// rev3398 should-fix 3: a `public_url` change re-points the same row, so a

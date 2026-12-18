@@ -253,8 +253,13 @@ it left before serving anything, whether or not `public_url` is set, and
 refuses to start if it cannot. A slot a member or invitation records was
 issued and is left alone. Any other is kept exactly as an ambiguous failure
 is (bit set, counted, `status_list_slot_kept`), because whether the VTA signed
-a credential naming it cannot be known. A backup import settles the restored
-list's reservations the same way.
+a credential naming it cannot be known. A request cancelled while it holds a
+reservation (a timeout, a client gone) keeps the slot at once, the same way.
+A backup import does not settle the restored list's reservations, because
+issuance is live during an import. It logs a `security_alert` when there are
+any, and they are settled at the next start, so restart after restoring.
+Rolling back to a binary older than this drops the record on its next write
+to the list, so roll back only with no admission in flight.
 
 Only admissions and invitations reserve this way. Badges, event tickets,
 endorsements, group authority and vetter grants still allocate their slot

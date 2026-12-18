@@ -215,10 +215,11 @@ pub(crate) async fn issue(
     let (id, slot) = match recorded {
         Ok(recorded) => recorded,
         Err(e) => {
-            // The VIC was signed by this service's own key (VTI-KEY-081) and
-            // reached nobody, so the slot is released at once rather than left
-            // to the boot sweep. A VIC whose slot cannot be read leaves the
-            // reservation to the sweep, which keeps it.
+            // The VIC is signed and reached nobody, but the store may have
+            // written the record before failing to say so (a lost reply), so
+            // the slot is kept, never handed out again: one slot, against two
+            // holders sharing it. A VIC whose slot cannot be read leaves the
+            // reservation to the boot sweep, which keeps it.
             let list_id = vic
                 .pointer("/credentialStatus/statusListCredential")
                 .and_then(JsonValue::as_str);
@@ -228,7 +229,7 @@ pub(crate) async fn issue(
                     affinidi_status_list::StatusPurpose::Revocation,
                     slot,
                     list_id,
-                    false,
+                    true,
                 )
                 .await;
             }

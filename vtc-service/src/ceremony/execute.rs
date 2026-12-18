@@ -361,8 +361,8 @@ async fn create_membership(
         new_row
     };
 
-    let (vmc, role_vac, status_list_index, list_id) =
-        issue_member_credentials(state, subject_did, role).await?;
+    let (vmc, role_vac, reservation) = issue_member_credentials(state, subject_did, role).await?;
+    let status_list_index = reservation.slot();
     // The slot's owner is recorded before its reservation is settled, so the
     // boot sweep never takes an issued slot for an abandoned one (L-B). The
     // credentials are signed by now; if recording them fails they reach
@@ -385,22 +385,10 @@ async fn create_membership(
     }
     .await;
     if let Err(e) = recorded {
-        status_list::settle_unissued(
-            &state.status_lists_ks,
-            StatusPurpose::Revocation,
-            status_list_index,
-            &list_id,
-            true,
-        )
-        .await;
+        reservation.settle(true).await;
         return Err(e);
     }
-    status_list::confirm_issued(
-        &state.status_lists_ks,
-        StatusPurpose::Revocation,
-        status_list_index,
-    )
-    .await;
+    reservation.confirm().await;
 
     // A new member row exists; keep the cached count in step (still under
     // LAST_ADMIN_LOCK, so it's serialised with the duplicate-admit guard).
@@ -427,7 +415,14 @@ pub(crate) async fn issue_member_credentials(
     state: &AppState,
     subject_did: &str,
     role: VtcRole,
-) -> Result<(VerifiableCredential, VerifiableCredential, u32, String), AppError> {
+) -> Result<
+    (
+        VerifiableCredential,
+        VerifiableCredential,
+        status_list::pending::Reservation,
+    ),
+    AppError,
+> {
     state.credential_signer.as_ref().ok_or_else(|| {
         AppError::Internal(
             "credential signer not initialised — cannot mint VMC (run setup first)".into(),
@@ -444,10 +439,16 @@ pub(crate) async fn issue_member_credentials(
     // with `confirm_issued` once the slot's owner is recorded; if the process
     // dies first, the boot sweep keeps the slot (L-B).
     let signed_before = issuer.vta_signatures();
-    let (slot, list_id) =
-        status_list::reserve(&state.status_lists_ks, StatusPurpose::Revocation).await?;
+    // Held until settled: a request cancelled while signing keeps the slot
+    // rather than leaving its bit clear until the next boot.
+    let reservation =
+        status_list::pending::Reservation::take(&state.status_lists_ks, StatusPurpose::Revocation)
+            .await?;
     let issued = async {
-        let status_ref = CredentialStatusRef::revocation(list_id.clone(), slot);
+        let status_ref = CredentialStatusRef::revocation(
+            reservation.list_credential_id().to_string(),
+            reservation.slot(),
+        );
 
         let vmc_id = format!("urn:uuid:{}", Uuid::new_v4());
         let vmc = build_vmc(
@@ -481,18 +482,13 @@ pub(crate) async fn issue_member_credentials(
     }
     .await;
     match issued {
-        Ok((vmc, role_vac)) => Ok((vmc, role_vac, slot, list_id)),
+        Ok((vmc, role_vac)) => Ok((vmc, role_vac, reservation)),
         Err(e) => {
             // Released only if the VTA cannot have signed anything naming the
             // slot (L-A); kept, never reused, otherwise.
-            status_list::settle_unissued(
-                &state.status_lists_ks,
-                StatusPurpose::Revocation,
-                slot,
-                &list_id,
-                issuer.vta_signatures() > signed_before,
-            )
-            .await;
+            reservation
+                .settle(issuer.vta_signatures() > signed_before)
+                .await;
             Err(e)
         }
     }

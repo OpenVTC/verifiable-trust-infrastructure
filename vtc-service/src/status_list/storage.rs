@@ -377,6 +377,9 @@ pub async fn settle_unissued(
 ) {
     match get_state(ks, purpose.clone()).await {
         Ok(Some(row)) if row.list_credential_id != list_credential_id => {
+            // Left pending on purpose, even when nothing was signed: the boot
+            // sweep keeps the slot. One slot spent, rather than settling a
+            // reservation against a list whose URL changed under it.
             tracing::warn!(
                 security_alert = true,
                 event = "status_list_slot_list_changed",

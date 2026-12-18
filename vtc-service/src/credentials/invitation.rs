@@ -49,9 +49,15 @@ pub async fn issue_invitation(
     // never waits on this credential's signature. A failed build or schema
     // check gives the slot back, so it is not burned.
     let signed_before = issuer.vta_signatures();
-    let (slot, list_id) = status_list::reserve(status_lists_ks, StatusPurpose::Revocation).await?;
+    // Held while signing: a request cancelled meanwhile keeps the slot rather
+    // than leaving its bit clear until the next boot.
+    let reservation =
+        status_list::pending::Reservation::take(status_lists_ks, StatusPurpose::Revocation).await?;
     let issued = async {
-        let status_ref = CredentialStatusRef::revocation(list_id.clone(), slot);
+        let status_ref = CredentialStatusRef::revocation(
+            reservation.list_credential_id().to_string(),
+            reservation.slot(),
+        );
         let id = format!("urn:uuid:{}", Uuid::new_v4());
 
         // An optional role grant rides in `credentialSubject.scopes` as
@@ -80,14 +86,13 @@ pub async fn issue_invitation(
         // An invitation is signed by the service's own key at every level
         // (VTI-KEY-081), so nothing naming the slot ever leaves the process on a
         // failure; the issuer's count says so, and the slot is released (L-A).
-        status_list::settle_unissued(
-            status_lists_ks,
-            StatusPurpose::Revocation,
-            slot,
-            &list_id,
-            issuer.vta_signatures() > signed_before,
-        )
-        .await;
+        reservation
+            .settle(issuer.vta_signatures() > signed_before)
+            .await;
+    } else {
+        // The caller stores the invitation and then settles the slot
+        // (`confirm_issued`); until then it stays pending (L-B).
+        reservation.hand_over();
     }
     issued
 }
