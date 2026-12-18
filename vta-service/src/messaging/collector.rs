@@ -322,6 +322,11 @@ async fn reconcile(
                 "a held identifier did not resolve, nor did any other: kept open");
             continue;
         }
+        // Counted at most once per retry interval, so a burst of kicked passes
+        // cannot close a session within seconds.
+        if retry.get(&key).is_some_and(|(at, _)| Instant::now() < *at) {
+            continue;
+        }
         let mut backoff = retry.get(&key).map(|(_, b)| *b).unwrap_or_default();
         let (delay, _) = backoff.fail(Failure::Unresolved);
         retry.insert(key.clone(), (Instant::now() + delay, backoff));

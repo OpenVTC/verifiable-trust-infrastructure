@@ -1107,7 +1107,7 @@ async fn retire_did(state: &AppState, did: &str) -> Retirement {
 
 /// Whether a VTA's refusal of `webvh/dids/delete/1.0` says it holds no such DID: the
 /// declared `notFound`, or — from a VTA before it answered that — `taskFailed` with
-/// `details.reason` `notFound`. Either is "nothing left to delete".
+/// `details.reason` `not_found` (`trust_task_reject_reasons::NOT_FOUND`). Either is "nothing left to delete".
 ///
 /// The specification's `notFound` also covers a DID held in a context the caller cannot
 /// reach. The community's entry reaches the room's context — it minted the DID there — so
@@ -1116,7 +1116,10 @@ async fn retire_did(state: &AppState, did: &str) -> Retirement {
 pub fn is_did_not_held(error: &serde_json::Value) -> bool {
     match error["code"].as_str() {
         Some(DID_DELETE_NOT_FOUND) => true,
-        Some("taskFailed") => error["details"]["reason"].as_str() == Some("notFound"),
+        Some("taskFailed") => {
+            error["details"]["reason"].as_str()
+                == Some(vta_sdk::protocols::trust_task_reject_reasons::NOT_FOUND)
+        }
         _ => false,
     }
 }
@@ -1698,17 +1701,21 @@ mod tests {
     }
 
     /// Both shapes of "the VTA holds no such DID" count as retired: the declared code, and
-    /// an older VTA's `taskFailed` with `details.reason: notFound` (#3179). Any other
+    /// an older VTA's `taskFailed` with `details.reason: not_found` (#3179). Any other
     /// refusal does not.
     #[test]
     fn a_did_not_held_is_recognised_in_both_shapes() {
         use serde_json::json;
         assert!(is_did_not_held(&json!({ "code": DID_DELETE_NOT_FOUND })));
         assert!(is_did_not_held(
-            &json!({ "code": "taskFailed", "details": { "reason": "notFound" } })
+            &json!({ "code": "taskFailed", "details": { "reason": "not_found" } })
         ));
         assert!(!is_did_not_held(
             &json!({ "code": "taskFailed", "details": { "reason": "conflict" } })
+        ));
+        // The camel-cased spelling is not what any VTA sends.
+        assert!(!is_did_not_held(
+            &json!({ "code": "taskFailed", "details": { "reason": "notFound" } })
         ));
         assert!(!is_did_not_held(&json!({ "code": "taskFailed" })));
         assert!(!is_did_not_held(&json!({ "code": "permissionDenied" })));
