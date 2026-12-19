@@ -22,7 +22,7 @@ openapi = ["dep:utoipa"]
 [dependencies]
 # The envelope, the hash chain, the HMAC actor hashing, the key store and the
 # writer — generic over the event vocabulary this crate supplies.
-vti-common = { path = "../vti-common", version = "0.91" }
+vti-common = { path = "../vti-common", version = "0.92" }
 # RFC 3339 serde for the events' instants, in the form chrono wrote them, so
 # stored and hash-chained rows keep their bytes.
 affinidi-time = { workspace = true }
