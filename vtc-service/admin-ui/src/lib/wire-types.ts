@@ -292,19 +292,24 @@ export type SealedStorageCredential = Schemas["VtcStorageCredentialsSetV0_3Seale
 // The published `vtc/rooms/community/*` shapes (`lib/community-rooms-api.ts`),
 // answered from `vtc.rooms.manage` — the owner's authority, not the host's.
 // Signed documents only; no REST route.
-// The console reads at `list`/`get` 0.4 — `CommunityRoomV3`, each room's details
-// and its `status` in its owner's lifecycle; `get` at 0.6 for the room's signal delay and
-// record members — creates at `create/0.6`, changes details, the signal delay and the record
-// members with `update/0.5`, admits and lists members at 0.2 (the `suspended`
-// state), and archives and removes rooms with `archive`, `unarchive`, `remove`
-// and `removal/cancel` 0.1.
-export type CommunityRoom = Schemas["VtcRoomsCommunityListV0_4CommunityRoomV3"];
-export type CommunityRoomStatus = Schemas["VtcRoomsCommunityListV0_4RoomStatus"];
-export type CommunityRoomState = Schemas["VtcRoomsCommunityListV0_4RoomState"];
-export type CommunityRoomArchiveAccess = Schemas["VtcRoomsCommunityListV0_4ArchiveAccess"];
-export type CommunityRoomsListPayload = Schemas["VtcRoomsCommunityListV0_4Payload"];
-export type CommunityRoomsListResponse = Schemas["VtcRoomsCommunityListV0_4Response"];
-export type CommunityRoomGetResponse = Schemas["VtcRoomsCommunityGetV0_6Response"];
+// The console reads at `list` 0.5 and `get` 0.7 — `CommunityRoomV4`, each room's details
+// and its `status` in its owner's lifecycle (`RoomStatusV2`: with the removal it is under and
+// its retirement); `get` also the room's signal delay and record members — creates at
+// `create/0.6`, changes details, the signal delay and the record members with `update/0.5`,
+// admits and lists members at 0.2 (the `suspended` state), archives with `archive` and
+// `unarchive` 0.1, removes with `remove/0.2` and `removal/cancel/0.2` (VTI-APV-025), and
+// reads and changes the community's removal settings with `removal/settings/{show,update}/0.1`.
+export type CommunityRoom = Schemas["VtcRoomsCommunityListV0_5CommunityRoomV4"];
+export type CommunityRoomStatus = Schemas["VtcRoomsCommunityListV0_5RoomStatusV2"];
+export type CommunityRoomState = Schemas["VtcRoomsCommunityListV0_5RoomState"];
+export type CommunityRoomArchiveAccess = Schemas["VtcRoomsCommunityListV0_5ArchiveAccess"];
+/** The removal a room is under (`vtc/_shared/0.9` `RemovalSchedule`). */
+export type CommunityRoomRemoval = Schemas["VtcRoomsCommunityListV0_5RemovalSchedule"];
+/** A removed room's retirement at the community's VTA (`vtc/_shared/0.9` `RoomRetirement`). */
+export type CommunityRoomRetirement = Schemas["VtcRoomsCommunityListV0_5RoomRetirement"];
+export type CommunityRoomsListPayload = Schemas["VtcRoomsCommunityListV0_5Payload"];
+export type CommunityRoomsListResponse = Schemas["VtcRoomsCommunityListV0_5Response"];
+export type CommunityRoomGetResponse = Schemas["VtcRoomsCommunityGetV0_7Response"];
 export type CommunityRoomCreatePayload = Schemas["VtcRoomsCommunityCreateV0_6Payload"];
 export type CommunityRoomCreateResponse = Schemas["VtcRoomsCommunityCreateV0_6Response"];
 export type CommunityRoomUpdatePayload = Schemas["VtcRoomsCommunityUpdateV0_5Payload"];
@@ -326,10 +331,17 @@ export type CommunityRoomArchivePayload = Schemas["VtcRoomsCommunityArchiveV0_1P
 export type CommunityRoomArchiveResponse = Schemas["VtcRoomsCommunityArchiveV0_1Response"];
 export type CommunityRoomUnarchivePayload = Schemas["VtcRoomsCommunityUnarchiveV0_1Payload"];
 export type CommunityRoomUnarchiveResponse = Schemas["VtcRoomsCommunityUnarchiveV0_1Response"];
-export type CommunityRoomRemovePayload = Schemas["VtcRoomsCommunityRemoveV0_1Payload"];
-export type CommunityRoomRemoveResponse = Schemas["VtcRoomsCommunityRemoveV0_1Response"];
-export type CommunityRoomRemovalCancelPayload = Schemas["VtcRoomsCommunityRemovalCancelV0_1Payload"];
-export type CommunityRoomRemovalCancelResponse = Schemas["VtcRoomsCommunityRemovalCancelV0_1Response"];
+export type CommunityRoomRemovePayload = Schemas["VtcRoomsCommunityRemoveV0_2Payload"];
+export type CommunityRoomRemoveResponse = Schemas["VtcRoomsCommunityRemoveV0_2Response"];
+export type CommunityRoomRemovalCancelPayload = Schemas["VtcRoomsCommunityRemovalCancelV0_2Payload"];
+export type CommunityRoomRemovalCancelResponse = Schemas["VtcRoomsCommunityRemovalCancelV0_2Response"];
+/** The community's room-removal settings (`vtc/_shared/0.9` `RemovalSettings`). */
+export type CommunityRoomRemovalSettings = Schemas["VtcRoomsCommunityRemovalSettingsShowV0_1RemovalSettings"];
+export type CommunityRoomRemovalSettingsShowResponse = Schemas["VtcRoomsCommunityRemovalSettingsShowV0_1Response"];
+export type CommunityRoomRemovalSettingsUpdatePayload =
+  Schemas["VtcRoomsCommunityRemovalSettingsUpdateV0_1Payload"];
+export type CommunityRoomRemovalSettingsUpdateResponse =
+  Schemas["VtcRoomsCommunityRemovalSettingsUpdateV0_1Response"];
 
 // ── Member directory (`vtc/directory/*`) ─────────────────────────────────
 export type DirectoryFieldDefinition = Schemas["VtcDirectoryFieldsListV0_1FieldDefinition"];

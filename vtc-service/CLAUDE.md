@@ -339,8 +339,8 @@ When adding a flow, add it here and a line to the root index.
   only the written set, never a pending request's; a request arriving while a write is in
   flight keeps the room pending. Never refuse an unknown value. The console's box starts
   ticked on create and sends the set on edit only when it changed.
-- **Archive and remove** (`vtc/rooms/community/{archive,unarchive,remove}/0.1`,
-  `removal/cancel/0.1`; `rooms::community_lifecycle`): the **owner's** lifecycle, stored on
+- **Archive and remove** (`vtc/rooms/community/{archive,unarchive}/0.1`, `remove/0.2` and
+  `removal/cancel/0.2` (0.1 still served); `rooms::community_lifecycle`): the **owner's** lifecycle, stored on
   `OwnedRoom.status` — `active → archived(readOnly|noAccess) → removalScheduled → purging →
   removed` — beside the host's, which stays computed and never set. `readOnly` freezes the
   host record (`vti_rooms::Room::frozen_at`: every task but a read refused, the owner's
@@ -351,20 +351,83 @@ When adding a flow, add it here and a line to the root index.
   `Pending` change **before** it is asked for and finished by the lifecycle worker (the
   one retry owner, also for purges and for restoring suspended members by renewal);
   never reset twice once the host accepted one. Removal only from archived; the purge
-  first asks the VTA to delete the room's DID — **before** the served DID log goes, so the
-  VTA can still resolve it (#3179) — then deletes host rows, every blob (incl. moved
-  copies), assignment, bindings and the served log, and keeps a tombstone
-  (`hosted_snapshot`, members' records without credentials). The DID never holds the purge:
-  a refusal or no answer is `OwnerStatus::did_retirement_pending`, retried by the lifecycle
-  worker (its one retry owner: 5 min doubling with jitter to 24 h, 24 h after a refusal);
-  `vta/webvh/dids/delete:notFound` is success. A refusal, or a day unanswered, raises one
-  `rooms.didRetirement.review` queue item per DID (`Act::RoomDidRetirementReview`,
-  `vtc.rooms.manage`) with the `pnm did-mgmt dids delete` fix; approve retries now, decline
-  writes the done marker (never re-raised), a background success closes it (`didRetired`),
-  and `queues::reconcile` raises a missing one. Rooms removed earlier with a `not retired`
+  first has the VTA **retire** the room as its owner (`rooms/owner/retire/0.1`,
+  VTI-VTA-021, through `vta_link` like `revoke_at_host` — never `vta/webvh/dids/delete`,
+  never `VtaClient`) — **before** host rows go and while the served DID log is still
+  served, so the VTA resolves the room and this community takes the final list as its
+  host (#3179) — then deletes host rows, every blob (incl. moved copies), assignment and
+  bindings, and keeps a tombstone (`hosted_snapshot`, members' records without
+  credentials). **The served log is never deleted** (VTI-KEY-064): a serverless answer's
+  `deactivation.logEntry` is appended to it (`CommunityRooms::append_did_log`) **only once
+  verified** — `did_log_install::check` over the served log plus the entry (proofs, chain,
+  DID, byte prefix), exactly one entry added, `deactivated: true` — else nothing is written
+  and the retirement stays pending as the community's own refusal `deactivationUnverified`
+  (never append an unverified line); the entry already the last line, byte for byte, is
+  appended (a repeat after a lost answer is answered from the VTA's record with the same
+  entry), and it stays served deactivated. A serverless room's `published` is true only once
+  the entry is the served log's last line; a room with no log kept is retired serving
+  nothing (`published: false`). A hosted one records `published` only (the VTA republishes
+  by itself). The community is a room's only host (no mirrors), so `hosts` names it alone. `retiredAt`, the final head
+  and the versionId go on `OwnerStatus::room_retired`. `remove/0.1` items 7–8 (stop
+  serving, delete the DID) are superseded by VTI-KEY-064 and trust-tasks-tf #1639. The
+  retirement never holds the purge: a refusal or no answer is
+  `OwnerStatus::did_retirement_pending`, retried by the lifecycle worker (its one retry
+  owner: 5 min doubling with jitter to 24 h, 24 h after a refusal). **No fallback**: a VTA
+  answering `unsupportedType` / `unsupportedVersion` is a refusal like any other (the item
+  says to upgrade the VTA) — never delete the DID instead. A refusal, or a day unanswered,
+  raises one `rooms.didRetirement.review` queue item per room (`Act::RoomDidRetirementReview`,
+  serde name stored — never rename; `vtc.rooms.manage`) whose fix is chosen by the code
+  (`retirement_fix`: `noAuthority` = the community's authority over the room lapsed,
+  renewal must be live; `noSigningKey`; `notDeactivatable`; unsupported) plus the owner's
+  manual `pnm rooms retire` (`retirement_command`), refreshed on the open item whenever the
+  instructions, command or code change (`queues::refresh_room_did_item`: digest and slots
+  made again, deciders asked again); approve retries now, decline writes the
+  done marker (never re-raised), a background success closes it (audited `roomRetired`,
+  the note naming the versionId, never the `reason`; older chains carry `didRetired`), and
+  `queues::reconcile` raises a missing one. Rooms removed earlier with a `not retired`
   note are backfilled by the worker. The
   0.3 / 0.1 reads stay served: purged rooms hidden, `suspended` read as `admitted`.
-- **Code**: `vtc-service/src/rooms/{community,community_profile,community_lifecycle}.rs`,
+  **Renewal keeps the community's authority in force through the purge** until the room is
+  retired, whatever the VTA refused with — the worker retries every refusal, and each retry
+  needs the authority (`retirement_needs_authority`): `forget_room_state` never deletes
+  `authority-renewal:<room>`, the sweeper forgets it.
+- **The stated minimum** (`remove/0.2`, VTI-APV-025; `rooms::community_removal`): every
+  removal carries a `RemovalRecord` (`Pending`/`OwnerStatus.removal`, wire
+  `RemovalSchedule`) fixed at its **first** request — a reschedule keeps it, never restarts
+  the minimum. The settings (`removal-settings` in `community_rooms`, backed up; seeded from
+  `[rooms.community] removal_minimum_grace_days` (default 7, 0 allowed) and
+  `removal_grace_days`) are data, not runtime config: `removal/settings/update/0.1` raises
+  at once on a bound step-up; a lowering is `Act::LowerRoomRemovalMinimum` (threshold one),
+  waived only in single-administrator mode, else `pendingMinimum` after the old minimum when
+  nobody else holds `vtc.rooms.manage`; applied on `load`. Below the minimum is
+  `Act::ExpediteRoomRemoval` through `gesture_then_one_agreement`: approvers are other
+  **holders** of `vtc.rooms.manage` (`threshold_one`, not approve scope); park → scheduled
+  at the minimum, `expediteActionId` + `requestedPurgeAt` recorded, the approved re-run
+  `bring_forward`s (audited `removalExpedited`); single-administrator mode waives it on the
+  bound step-up (`Critical`, whether or not other entries exist — the existing
+  `gesture_then_consent_for` semantics); nobody to agree → `graceBelowMinimum`. `remove/0.1`
+  is held to the minimum and refuses an expedite (`permissionDenied`, naming 0.2). Every
+  removal scheduled, moved or cancelled raises an acknowledge item
+  (`Act::RoomRemovalNotice`, kind `rooms.community.removal`, `admin_actions::removal_notices`)
+  for the other holders — **holders**, like the threshold-one acts (`may_decide`), never
+  approve scope — an expedite held at the minimum included; a revision invalidates the last,
+  and `settle_purging` closes the notice and any open expedite when the purge begins; a
+  cancel closes them. An expedited purge begun at once raises an unrecorded notice saying so.
+  Any holder of `vtc.rooms.manage` cancels. Never move a scheduled removal from a settings
+  change. Judged outside the locks, so: the worker begins a purge only if, under the room
+  lock, it is still the removal it read and still due (`purge_due`); a removal whose room
+  moved is `Refusal::Moved`, re-judged once, then `taskFailed`/`conflict` — never
+  `wrongState`, whose details cannot name a removable state; `community_removal::write`
+  refuses (`Conflict`) a minimum that moved since it was judged. A grant (waiver or
+  agreement) is spent inside `schedule` / `bring_forward` / `write`, under the lock after
+  the re-check and before the write — never before the call. An expedite is credited to
+  its own requester (the approved action's, or the signer), never `removal.requested_by`,
+  which a reschedule keeps as the first requester: audit actor, notice exclusion and text.
+  An approved expedite runs only while the removal's `expediteActionId` is that action
+  (`bring_forward` re-checks under the lock) — the state pin alone cannot tell two
+  expedites of one removal apart; a superseded action is closed only after the write that
+  supersedes it lands.
+- **Code**: `vtc-service/src/rooms/{community,community_profile,community_lifecycle,community_removal}.rs`,
   `vtc-service/src/trust_tasks/community_room_tasks.rs`,
   `cnm-cli/src/rooms.rs` (`cnm rooms …`).
 - **Docs**: `docs/03-vtc/community-rooms.md`.

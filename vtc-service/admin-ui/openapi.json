@@ -64366,6 +64366,507 @@
           "private"
         ]
       },
+      "VtcRoomsCommunityGetV0_7ActionId": {
+        "type": "string",
+        "description": "Opaque, community-minted identifier of one action. A consumer MUST NOT parse or order it; it is compared for equality only. Long enough to be unguessable, because a show of an id the caller may not see is answered `notFound` and an enumerable id would turn that answer into an oracle.",
+        "maxLength": 128,
+        "minLength": 16,
+        "pattern": "^[A-Za-z0-9._~:-]+$"
+      },
+      "VtcRoomsCommunityGetV0_7ArchiveAccess": {
+        "type": "string",
+        "description": "What an archived room's members may still do. `readOnly`: their credentials stand and they keep reading what the room holds; the room's host refuses every write, upload and curation from a member. `noAccess`: every credential the room issued before the archival is withdrawn at its host — a room reset — so the host refuses every member's every task; the content is kept intact, and each withdrawn admission is `suspended`, restored when the room is unarchived or made `readOnly`. Neither recalls what a member already read or saved, and on a sealed tier neither removes anyone from the room's group.",
+        "enum": [
+          "readOnly",
+          "noAccess"
+        ]
+      },
+      "VtcRoomsCommunityGetV0_7CommunityRoomV4": {
+        "type": "object",
+        "description": "What vtc/rooms/community/{get/0.7,list/0.5,remove/0.2,removal/cancel/0.2} return: `CommunityRoomV3` with `RoomStatusV2` as its `status`. A separate definition, not a change to `CommunityRoomV3`, so that the versions returning that keep the exact shape they published. For a room in state `purging` or `removed`, `room` is the host record as it last stood before the purge began.",
+        "required": [
+          "room",
+          "label",
+          "admitted",
+          "offered",
+          "status"
+        ],
+        "properties": {
+          "admitted": {
+            "type": "integer",
+            "description": "Members in state `admitted`.",
+            "minimum": 0
+          },
+          "createdBy": {
+            "type": "string",
+            "description": "The administrator who created it.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "description": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7RoomDescription"
+          },
+          "detailsUpdatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When `label`, `description` or `tags` last changed. Absent until the first change after creation. Distinct from `room.updatedAt`, which is the host record's and moves with the room's epoch and lifecycle."
+          },
+          "detailsUpdatedBy": {
+            "type": "string",
+            "description": "The administrator who made that change. Present exactly when `detailsUpdatedAt` is. The earlier values and who set them are in the community's audit trail, not here.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "label": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7RoomLabel"
+          },
+          "offered": {
+            "type": "integer",
+            "description": "Offers not yet accepted or withdrawn.",
+            "minimum": 0
+          },
+          "ownerAuthorityValidUntil": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the community's own `admin` authority over the room expires. A room whose owner's authority lapses can no longer advance its epoch, admit or remove; a community SHOULD renew it well before."
+          },
+          "room": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7HostedRoom"
+          },
+          "status": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7RoomStatusV2"
+          },
+          "storageConfig": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7StorageConfigId"
+          },
+          "suspended": {
+            "type": "integer",
+            "description": "Admissions in state `suspended`: withdrawn while the room was archived with `noAccess`, and restored when it leaves that state. Absent when zero.",
+            "minimum": 0
+          },
+          "tags": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7RoomTags"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityGetV0_7Ext": {
+        "type": "object",
+        "description": "Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework.",
+        "additionalProperties": true,
+        "minProperties": 1
+      },
+      "VtcRoomsCommunityGetV0_7HostedRoom": {
+        "type": "object",
+        "description": "One room, as its host holds it — member for member the `HostedRoom` of vtc/rooms/list/0.2, which defines it inside its own payload schema. Nothing derived from the room's contents, and no member list: the host has none.",
+        "required": [
+          "roomId",
+          "ownerDid",
+          "visibility",
+          "retentionPolicy",
+          "epoch",
+          "lifecycle",
+          "retentionDays",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "epoch": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "epochExpiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lifecycle": {
+            "type": "string",
+            "enum": [
+              "live",
+              "lapsed",
+              "dormant",
+              "reclaimable"
+            ]
+          },
+          "mirrorOf": {
+            "type": "string",
+            "maxLength": 2048,
+            "minLength": 1
+          },
+          "ownerDid": {
+            "type": "string",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "retentionDays": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "retentionPolicy": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7RetentionPolicy"
+          },
+          "roomId": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7Visibility"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityGetV0_7PendingChange": {
+        "type": "object",
+        "description": "A change of state the community began and has not finished, because a step at its VTA did not complete — most often a room reset the host accepted, after which the community's own credentials must be re-issued before it can act on the room again. `RoomStatus.state` stays what it was until the change finishes, but what the room's host enforces may already be the new state's: a pending move to `noAccess` means members' credentials may already be refused. The community finishes it by itself, retrying with backoff, and repeating the request that began it finishes it too; nothing else changes the room until it is finished.",
+        "required": [
+          "state",
+          "beganAt"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7ArchiveAccess"
+          },
+          "beganAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastError": {
+            "type": "string",
+            "description": "What stopped the last attempt, for an administrator. Plain text; it names no member and carries no credential.",
+            "maxLength": 500,
+            "minLength": 1
+          },
+          "state": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7RoomState"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityGetV0_7PurgeProgress": {
+        "type": "object",
+        "description": "How a purge is going. A purge deletes at the room's host and at each storage config holding its files, and some of those are remote; a step that fails is retried with backoff until it succeeds, and nothing is reported removed until every step has.",
+        "required": [
+          "attempts"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "description": "Passes made so far; 0 until the first.",
+            "minimum": 0
+          },
+          "lastAttemptAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastError": {
+            "type": "string",
+            "description": "What stopped the last pass, for an administrator. Present only after a pass failed. Plain text, written by the community; it names no member and carries no credential.",
+            "maxLength": 500,
+            "minLength": 1
+          },
+          "nextAttemptAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the next pass is due. Absent while one runs."
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityGetV0_7RemovalSchedule": {
+        "type": "object",
+        "description": "A removal as vtc/rooms/community/remove/0.2 schedules it: when it was asked for, by whom, and the earliest its purge may begin without a party other than the requester agreeing. Fixed when the room first leaves `archived` for `removalScheduled`, and kept through every reschedule; a cancellation ends it, and a later removal starts a new one.",
+        "required": [
+          "requestedAt",
+          "requestedBy",
+          "minimumGraceDays",
+          "minimumPurgeAt"
+        ],
+        "properties": {
+          "expediteActionId": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7ActionId"
+          },
+          "expedited": {
+            "type": "boolean",
+            "description": "True once an expedited removal took effect: `purgeAt` was brought before `minimumPurgeAt` on the agreement of a party other than its requester or, in single-administrator mode, on the requester's re-authentication bound to the request (VTI-APV-025 item 4); `expeditedUnder` says which. Absent or false otherwise."
+          },
+          "expeditedUnder": {
+            "type": "string",
+            "description": "How an expedited removal took effect: `agreement` — another party eligible to request the removal agreed; `singleAdministratorMode` — the community runs in single-administrator mode (VTI-APV-022) and the requester's re-authentication bound to the request stood in for that agreement. Present exactly when `expedited` is true.",
+            "enum": [
+              "agreement",
+              "singleAdministratorMode"
+            ]
+          },
+          "minimumGraceDays": {
+            "type": "integer",
+            "description": "The community's minimum grace period as it stood at `requestedAt`. A later change to the settings does not move it.",
+            "maximum": 365,
+            "minimum": 0
+          },
+          "minimumPurgeAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "`requestedAt` plus `minimumGraceDays`: the earliest the purge may begin unless an expedited removal was agreed. A reschedule to a `purgeAt` before it is an expedited removal."
+          },
+          "noticeActionId": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7ActionId"
+          },
+          "requestedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the removal was first requested: the instant the minimum runs from."
+          },
+          "requestedBy": {
+            "type": "string",
+            "description": "The administrator who first requested it.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "requestedPurgeAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The `purgeAt` that the open expedited request asks for, measured from when it was requested. Present exactly when `expediteActionId` is."
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityGetV0_7Response": {
+        "type": "object",
+        "description": "Success response to vtc/rooms/community/get. Type https://trusttasks.org/spec/vtc/rooms/community/get/0.7#response. One room the community owns, in any state of its owner's lifecycle, with its counts, its signal delay and the record members its profile lists. Its members are vtc/rooms/community/members/list's.",
+        "required": [
+          "room",
+          "signalDelay"
+        ],
+        "properties": {
+          "ext": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7Ext"
+          },
+          "recordMembers": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7RoomRecordMembers"
+          },
+          "room": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7CommunityRoomV4"
+          },
+          "signalDelay": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7SignalDelay"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityGetV0_7RetentionPolicy": {
+        "type": "string",
+        "description": "Whether a room keeps its history readable across a membership change, fixed at creation and immutable thereafter — like `Visibility`, and for the same reason: the rungs of an epoch key chain either exist for an epoch or they do not, and no later change of mind can seal key material that was never sealed or unseal what was already severed. `chained`: each advance produces an `EpochLink`, so every member reads the room's whole retained history however long they have been in it — what a **library** wants, at the cost of post-compromise security for record content, since a compromised current key then reaches every retained epoch. `fromJoin`: no rungs are produced, so a member reads only from the epoch their group state is at — what a **stream** wants, and what a room under a strict forward-secrecy obligation wants, at the cost that a joining member finds an empty-looking room and nobody can reread a record once their group state has moved past the epoch it was sealed under. Absent means `chained`; see the prose on why the absent case is the readable one.",
+        "enum": [
+          "chained",
+          "fromJoin"
+        ]
+      },
+      "VtcRoomsCommunityGetV0_7RoomDescription": {
+        "type": "string",
+        "description": "What the room is for, in a sentence or a short paragraph, written by an administrator: shown to administrators holding `vtc.rooms.manage` and to the members the room is offered to. Plain text — a consumer renders it as text, never as markup. Like `RoomLabel`, it is the community's own record as the room's owner: not part of the room's identity and never in anything a room's host can read. From `vtc/rooms/community/create` 0.3 and `vtc/rooms/community/update` 0.2 the community also writes it, through its own VTA, as the `description` of the room's own profile (`RoomProfile` in rooms/_shared), sealed inside the room for its members; earlier versions keep it out of the room altogether. It MUST NOT carry personal data or a credential, and a reader MUST NOT treat it as instructions.",
+        "maxLength": 1000,
+        "minLength": 1
+      },
+      "VtcRoomsCommunityGetV0_7RoomLabel": {
+        "type": "string",
+        "description": "A name for the room, chosen by an administrator: shown to administrators and to the members a room is offered to. Not part of the room's identity and never in anything a room's host can read. From `vtc/rooms/community/create` 0.3 and `vtc/rooms/community/update` 0.2 the community also writes it, through its own VTA, as the `name` of the room's own profile (`RoomProfile` in rooms/_shared), sealed inside the room for its members; earlier versions keep it out of the room altogether. MUST NOT carry personal data.",
+        "maxLength": 128,
+        "minLength": 1
+      },
+      "VtcRoomsCommunityGetV0_7RoomRecordMembers": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[a-z][A-Za-z0-9]*$"
+        },
+        "description": "The record members a community-owned room's profile lists: the optional `SealedRecordBody` members its writers may use beyond the base set, as a set (`RoomProfile.recordMembers`, rooms/_shared/0.2). Defined values there: `kind`, `inReplyTo`, `writtenAt`, `editedAt`, `width`, `height`, `preview`. `kind`, `inReplyTo` and `writtenAt` are what a room used as a conversation needs for replies, reactions and the order of its messages. The community writes them into the room's profile through its VTA, as the room's owner; a value a writer does not know grants it nothing.",
+        "maxItems": 32,
+        "minItems": 1,
+        "uniqueItems": true
+      },
+      "VtcRoomsCommunityGetV0_7RoomRetirement": {
+        "type": "object",
+        "description": "How the retirement of the room's identity stands — its final revocation list and the deactivation of its identifier, asked of the community's VTA with rooms/owner/retire as the first step of the purge (vtc/rooms/community/remove/0.2). It never holds the purge: content is deleted whatever this says.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "description": "Requests made to the VTA so far.",
+            "minimum": 0
+          },
+          "deactivated": {
+            "type": "boolean",
+            "description": "Present exactly when `state` is `retired`: true when the VTA signed the entry that deactivates the room's identifier."
+          },
+          "lastError": {
+            "type": "string",
+            "description": "What the last request met, for an administrator. Plain text, written by the community; it names no member and carries no credential.",
+            "maxLength": 500,
+            "minLength": 1
+          },
+          "nextAttemptAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the next request is due. Present only when `state` is `pending`."
+          },
+          "published": {
+            "type": "boolean",
+            "description": "Present exactly when `state` is `retired`: true when the deactivated log is served — for an identifier whose log the community serves itself, once it appended the entry; otherwise once the VTA reports that the identifier's hosting service accepted it."
+          },
+          "refusal": {
+            "type": "object",
+            "description": "Present exactly when `state` is `refused`: the VTA's own code and message.",
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 500
+              }
+            },
+            "additionalProperties": false
+          },
+          "retiredAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present exactly when `state` is `retired`: the VTA's `retiredAt`."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending`: asked for and not yet answered — the VTA did not answer, and the community asks again with backoff. `retired`: the VTA answered with the retirement; the room's identifier is deactivated and its keys destroyed. `refused`: the VTA refused it with a code that will not change by asking again (`refusal`); the room's keys are still held, and an operator has to retire the identity at the VTA. The log is served as it stands in every state.",
+            "enum": [
+              "pending",
+              "retired",
+              "refused"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityGetV0_7RoomState": {
+        "type": "string",
+        "description": "Where a room the community owns stands in its owner's lifecycle — distinct from `HostedRoom.lifecycle`, which is the host's clock (`live`, `lapsed`, `dormant`, `reclaimable`) and is computed from the room's epoch, never set. `active`: open to change. `archived`: closed to change by an administrator — no admissions, and the room's host accepts no writes from its members; what members may still do is `ArchiveAccess`. Reversible with vtc/rooms/community/unarchive. `removalScheduled`: an administrator removed the room with a grace period; it admits nobody and its content is kept until `purgeAt`, and vtc/rooms/community/removal/cancel returns it to `archived`. `purging`: the grace period ended (or there was none) and the community is deleting the room's content from its host and storage; not reversible. `removed`: the content is gone; the community keeps only this record of the room, for its history.",
+        "enum": [
+          "active",
+          "archived",
+          "removalScheduled",
+          "purging",
+          "removed"
+        ]
+      },
+      "VtcRoomsCommunityGetV0_7RoomStatusV2": {
+        "type": "object",
+        "description": "`RoomStatus` plus the removal's schedule and the retirement of the room's identity, so that every administrator who may stop a removal can see what it will destroy, when, and on whose request. A separate definition, not a change to `RoomStatus`, so that the versions returning that keep the exact shape they published.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7ArchiveAccess"
+          },
+          "changedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the room entered `state`. Absent for a room that has been `active` since it was created."
+          },
+          "changedBy": {
+            "type": "string",
+            "description": "The administrator whose act put the room in `state`. Present exactly when `changedAt` is, except for `purging` and `removed` reached when a grace period ended, which no one did at that moment: then the administrator who scheduled the removal. The reason each gave is in the community's audit trail, not here.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "pendingChange": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7PendingChange"
+          },
+          "purge": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7PurgeProgress"
+          },
+          "purgeAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present when `state` is `removalScheduled`: when the grace period ends and the purge begins. Kept when `state` is `purging` or `removed`, as when it became due."
+          },
+          "removal": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7RemovalSchedule"
+          },
+          "removedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present exactly when `state` is `removed`: when the last of the room's content was deleted."
+          },
+          "restoring": {
+            "type": "integer",
+            "description": "Admissions still `suspended` that the community is restoring, after the room left `noAccess` — the room re-issues each member's credentials and the member collects them as a renewal. Absent when there are none.",
+            "minimum": 1
+          },
+          "retirement": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7RoomRetirement"
+          },
+          "state": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7RoomState"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityGetV0_7RoomTag": {
+        "type": "string",
+        "description": "A short identifier an administrator files a community-owned room under — `board`, `working-group`, `finance` — so the room list can be filtered. Lower-case letters, digits and hyphens, starting with a letter or digit. Owner-side tracking metadata for holders of `vtc.rooms.manage` only: never shown to members, never sent on the room's host path, and it confers nothing.",
+        "maxLength": 32,
+        "minLength": 1,
+        "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+      },
+      "VtcRoomsCommunityGetV0_7RoomTags": {
+        "type": "array",
+        "items": {
+          "$ref": "#/components/schemas/VtcRoomsCommunityGetV0_7RoomTag"
+        },
+        "description": "The room's tags, at most eight, as a set: order carries no meaning. An empty list means the room has none — a tag grants nothing, so empty has no more dangerous reading.",
+        "maxItems": 8,
+        "uniqueItems": true
+      },
+      "VtcRoomsCommunityGetV0_7SignalDelay": {
+        "type": "string",
+        "description": "Whether a room's host waits a randomised interval before sending a `rooms/changed` signal: the room's **signal delay**.\n\n`randomised` is the default and what a room without one has: the host waits a few seconds after the change that fires a watch, so that the signal's time does not mark one write exactly (`rooms/changed`, producer item 4). `none` is for a room where members expect to see a write as soon as it is made, such as a conversation: the host sends the signal as soon as the change that fires it is stored, with no wait of its own.\n\n**A room's setting, not a member's.** The delay protects the room's writers as much as its watchers. A watcher whose signal is sent at once marks, to anyone who sees both the writer's request reach the host and the signal leave it, the moment of the write and that the two parties share the room. So one watcher cannot opt out for itself without giving away something about everyone who writes, and the setting is the room's: changed by a holder of `admin` (`rooms/signal-delay/set`) and served to every member (`rooms/info`).\n\n**What `none` gives up.** Little in a busy room, where writes are frequent enough that their rhythm is visible anyway; most in a quiet one, where a single write and a single signal line up. A surface that offers the setting SHOULD say so.\n\nAbsent means `randomised`.",
+        "enum": [
+          "randomised",
+          "none"
+        ]
+      },
+      "VtcRoomsCommunityGetV0_7StorageConfigId": {
+        "type": "string",
+        "description": "A storage config's identifier, chosen by the administrator who creates it and immutable thereafter: lowercase letters, digits and inner hyphens, at most 64 characters (`eu-s3-primary`, `walrus-main`). Unique within the community. Never reused after a config is retired, because blobs name their config by this value.",
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+      },
+      "VtcRoomsCommunityGetV0_7Visibility": {
+        "type": "string",
+        "description": "How much of a room its host can see, fixed at creation and immutable thereafter. `open`: records are cleartext, searchable and fully audited. `attributed`: record content is sealed, and the host still learns which member acted. `private`: content is sealed and membership is presented in zero knowledge, so the host verifies that a member acted without learning which. Immutable because a downgrade cannot un-see cleartext and an upgrade would protect only what came after while presenting as though it protected everything.",
+        "enum": [
+          "open",
+          "attributed",
+          "private"
+        ]
+      },
       "VtcRoomsCommunityListV0_4ArchiveAccess": {
         "type": "string",
         "description": "What an archived room's members may still do. `readOnly`: their credentials stand and they keep reading what the room holds; the room's host refuses every write, upload and curation from a member. `noAccess`: every credential the room issued before the archival is withdrawn at its host — a room reset — so the host refuses every member's every task; the content is kept intact, and each withdrawn admission is `suspended`, restored when the room is unarchived or made `readOnly`. Neither recalls what a member already read or saved, and on a sealed tier neither removes anyone from the room's group.",
@@ -64737,6 +65238,523 @@
         "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
       },
       "VtcRoomsCommunityListV0_4Visibility": {
+        "type": "string",
+        "description": "How much of a room its host can see, fixed at creation and immutable thereafter. `open`: records are cleartext, searchable and fully audited. `attributed`: record content is sealed, and the host still learns which member acted. `private`: content is sealed and membership is presented in zero knowledge, so the host verifies that a member acted without learning which. Immutable because a downgrade cannot un-see cleartext and an upgrade would protect only what came after while presenting as though it protected everything.",
+        "enum": [
+          "open",
+          "attributed",
+          "private"
+        ]
+      },
+      "VtcRoomsCommunityListV0_5ActionId": {
+        "type": "string",
+        "description": "Opaque, community-minted identifier of one action. A consumer MUST NOT parse or order it; it is compared for equality only. Long enough to be unguessable, because a show of an id the caller may not see is answered `notFound` and an enumerable id would turn that answer into an oracle.",
+        "maxLength": 128,
+        "minLength": 16,
+        "pattern": "^[A-Za-z0-9._~:-]+$"
+      },
+      "VtcRoomsCommunityListV0_5ArchiveAccess": {
+        "type": "string",
+        "description": "What an archived room's members may still do. `readOnly`: their credentials stand and they keep reading what the room holds; the room's host refuses every write, upload and curation from a member. `noAccess`: every credential the room issued before the archival is withdrawn at its host — a room reset — so the host refuses every member's every task; the content is kept intact, and each withdrawn admission is `suspended`, restored when the room is unarchived or made `readOnly`. Neither recalls what a member already read or saved, and on a sealed tier neither removes anyone from the room's group.",
+        "enum": [
+          "readOnly",
+          "noAccess"
+        ]
+      },
+      "VtcRoomsCommunityListV0_5CommunityRoomV4": {
+        "type": "object",
+        "description": "What vtc/rooms/community/{get/0.7,list/0.5,remove/0.2,removal/cancel/0.2} return: `CommunityRoomV3` with `RoomStatusV2` as its `status`. A separate definition, not a change to `CommunityRoomV3`, so that the versions returning that keep the exact shape they published. For a room in state `purging` or `removed`, `room` is the host record as it last stood before the purge began.",
+        "required": [
+          "room",
+          "label",
+          "admitted",
+          "offered",
+          "status"
+        ],
+        "properties": {
+          "admitted": {
+            "type": "integer",
+            "description": "Members in state `admitted`.",
+            "minimum": 0
+          },
+          "createdBy": {
+            "type": "string",
+            "description": "The administrator who created it.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "description": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5RoomDescription"
+          },
+          "detailsUpdatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When `label`, `description` or `tags` last changed. Absent until the first change after creation. Distinct from `room.updatedAt`, which is the host record's and moves with the room's epoch and lifecycle."
+          },
+          "detailsUpdatedBy": {
+            "type": "string",
+            "description": "The administrator who made that change. Present exactly when `detailsUpdatedAt` is. The earlier values and who set them are in the community's audit trail, not here.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "label": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5RoomLabel"
+          },
+          "offered": {
+            "type": "integer",
+            "description": "Offers not yet accepted or withdrawn.",
+            "minimum": 0
+          },
+          "ownerAuthorityValidUntil": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the community's own `admin` authority over the room expires. A room whose owner's authority lapses can no longer advance its epoch, admit or remove; a community SHOULD renew it well before."
+          },
+          "room": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5HostedRoom"
+          },
+          "status": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5RoomStatusV2"
+          },
+          "storageConfig": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5StorageConfigId"
+          },
+          "suspended": {
+            "type": "integer",
+            "description": "Admissions in state `suspended`: withdrawn while the room was archived with `noAccess`, and restored when it leaves that state. Absent when zero.",
+            "minimum": 0
+          },
+          "tags": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5RoomTags"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityListV0_5Ext": {
+        "type": "object",
+        "description": "Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework.",
+        "additionalProperties": true,
+        "minProperties": 1
+      },
+      "VtcRoomsCommunityListV0_5HostedRoom": {
+        "type": "object",
+        "description": "One room, as its host holds it — member for member the `HostedRoom` of vtc/rooms/list/0.2, which defines it inside its own payload schema. Nothing derived from the room's contents, and no member list: the host has none.",
+        "required": [
+          "roomId",
+          "ownerDid",
+          "visibility",
+          "retentionPolicy",
+          "epoch",
+          "lifecycle",
+          "retentionDays",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "epoch": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "epochExpiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lifecycle": {
+            "type": "string",
+            "enum": [
+              "live",
+              "lapsed",
+              "dormant",
+              "reclaimable"
+            ]
+          },
+          "mirrorOf": {
+            "type": "string",
+            "maxLength": 2048,
+            "minLength": 1
+          },
+          "ownerDid": {
+            "type": "string",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "retentionDays": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "retentionPolicy": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5RetentionPolicy"
+          },
+          "roomId": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5Visibility"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityListV0_5Payload": {
+        "type": "object",
+        "properties": {
+          "cursor": {
+            "type": "string",
+            "description": "Opaque continuation token from a previous page's `nextCursor`.",
+            "maxLength": 1024,
+            "minLength": 1
+          },
+          "ext": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5Ext"
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Page size. The community chooses when absent (50 in the reference implementation).",
+            "maximum": 100,
+            "minimum": 1
+          },
+          "states": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5RoomState"
+            },
+            "description": "Only rooms in one of these states of their owner's lifecycle. Absent: every state but `removed`, so that a removed room — a record that it existed, and nothing in it — leaves the list unless asked for.",
+            "maxItems": 5,
+            "minItems": 1,
+            "uniqueItems": true
+          },
+          "tag": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5RoomTag"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityListV0_5PendingChange": {
+        "type": "object",
+        "description": "A change of state the community began and has not finished, because a step at its VTA did not complete — most often a room reset the host accepted, after which the community's own credentials must be re-issued before it can act on the room again. `RoomStatus.state` stays what it was until the change finishes, but what the room's host enforces may already be the new state's: a pending move to `noAccess` means members' credentials may already be refused. The community finishes it by itself, retrying with backoff, and repeating the request that began it finishes it too; nothing else changes the room until it is finished.",
+        "required": [
+          "state",
+          "beganAt"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5ArchiveAccess"
+          },
+          "beganAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastError": {
+            "type": "string",
+            "description": "What stopped the last attempt, for an administrator. Plain text; it names no member and carries no credential.",
+            "maxLength": 500,
+            "minLength": 1
+          },
+          "state": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5RoomState"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityListV0_5PurgeProgress": {
+        "type": "object",
+        "description": "How a purge is going. A purge deletes at the room's host and at each storage config holding its files, and some of those are remote; a step that fails is retried with backoff until it succeeds, and nothing is reported removed until every step has.",
+        "required": [
+          "attempts"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "description": "Passes made so far; 0 until the first.",
+            "minimum": 0
+          },
+          "lastAttemptAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastError": {
+            "type": "string",
+            "description": "What stopped the last pass, for an administrator. Present only after a pass failed. Plain text, written by the community; it names no member and carries no credential.",
+            "maxLength": 500,
+            "minLength": 1
+          },
+          "nextAttemptAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the next pass is due. Absent while one runs."
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityListV0_5RemovalSchedule": {
+        "type": "object",
+        "description": "A removal as vtc/rooms/community/remove/0.2 schedules it: when it was asked for, by whom, and the earliest its purge may begin without a party other than the requester agreeing. Fixed when the room first leaves `archived` for `removalScheduled`, and kept through every reschedule; a cancellation ends it, and a later removal starts a new one.",
+        "required": [
+          "requestedAt",
+          "requestedBy",
+          "minimumGraceDays",
+          "minimumPurgeAt"
+        ],
+        "properties": {
+          "expediteActionId": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5ActionId"
+          },
+          "expedited": {
+            "type": "boolean",
+            "description": "True once an expedited removal took effect: `purgeAt` was brought before `minimumPurgeAt` on the agreement of a party other than its requester or, in single-administrator mode, on the requester's re-authentication bound to the request (VTI-APV-025 item 4); `expeditedUnder` says which. Absent or false otherwise."
+          },
+          "expeditedUnder": {
+            "type": "string",
+            "description": "How an expedited removal took effect: `agreement` — another party eligible to request the removal agreed; `singleAdministratorMode` — the community runs in single-administrator mode (VTI-APV-022) and the requester's re-authentication bound to the request stood in for that agreement. Present exactly when `expedited` is true.",
+            "enum": [
+              "agreement",
+              "singleAdministratorMode"
+            ]
+          },
+          "minimumGraceDays": {
+            "type": "integer",
+            "description": "The community's minimum grace period as it stood at `requestedAt`. A later change to the settings does not move it.",
+            "maximum": 365,
+            "minimum": 0
+          },
+          "minimumPurgeAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "`requestedAt` plus `minimumGraceDays`: the earliest the purge may begin unless an expedited removal was agreed. A reschedule to a `purgeAt` before it is an expedited removal."
+          },
+          "noticeActionId": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5ActionId"
+          },
+          "requestedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the removal was first requested: the instant the minimum runs from."
+          },
+          "requestedBy": {
+            "type": "string",
+            "description": "The administrator who first requested it.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "requestedPurgeAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The `purgeAt` that the open expedited request asks for, measured from when it was requested. Present exactly when `expediteActionId` is."
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityListV0_5Response": {
+        "type": "object",
+        "description": "Success response to vtc/rooms/community/list. Type https://trusttasks.org/spec/vtc/rooms/community/list/0.5#response. One page of the rooms the community owns, in the states asked for.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "ext": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5Ext"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5CommunityRoomV4"
+            },
+            "maxItems": 100
+          },
+          "nextCursor": {
+            "type": "string",
+            "description": "Present when more remain; pass it as `cursor`.",
+            "maxLength": 1024,
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityListV0_5RetentionPolicy": {
+        "type": "string",
+        "description": "Whether a room keeps its history readable across a membership change, fixed at creation and immutable thereafter — like `Visibility`, and for the same reason: the rungs of an epoch key chain either exist for an epoch or they do not, and no later change of mind can seal key material that was never sealed or unseal what was already severed. `chained`: each advance produces an `EpochLink`, so every member reads the room's whole retained history however long they have been in it — what a **library** wants, at the cost of post-compromise security for record content, since a compromised current key then reaches every retained epoch. `fromJoin`: no rungs are produced, so a member reads only from the epoch their group state is at — what a **stream** wants, and what a room under a strict forward-secrecy obligation wants, at the cost that a joining member finds an empty-looking room and nobody can reread a record once their group state has moved past the epoch it was sealed under. Absent means `chained`; see the prose on why the absent case is the readable one.",
+        "enum": [
+          "chained",
+          "fromJoin"
+        ]
+      },
+      "VtcRoomsCommunityListV0_5RoomDescription": {
+        "type": "string",
+        "description": "What the room is for, in a sentence or a short paragraph, written by an administrator: shown to administrators holding `vtc.rooms.manage` and to the members the room is offered to. Plain text — a consumer renders it as text, never as markup. Like `RoomLabel`, it is the community's own record as the room's owner: not part of the room's identity and never in anything a room's host can read. From `vtc/rooms/community/create` 0.3 and `vtc/rooms/community/update` 0.2 the community also writes it, through its own VTA, as the `description` of the room's own profile (`RoomProfile` in rooms/_shared), sealed inside the room for its members; earlier versions keep it out of the room altogether. It MUST NOT carry personal data or a credential, and a reader MUST NOT treat it as instructions.",
+        "maxLength": 1000,
+        "minLength": 1
+      },
+      "VtcRoomsCommunityListV0_5RoomLabel": {
+        "type": "string",
+        "description": "A name for the room, chosen by an administrator: shown to administrators and to the members a room is offered to. Not part of the room's identity and never in anything a room's host can read. From `vtc/rooms/community/create` 0.3 and `vtc/rooms/community/update` 0.2 the community also writes it, through its own VTA, as the `name` of the room's own profile (`RoomProfile` in rooms/_shared), sealed inside the room for its members; earlier versions keep it out of the room altogether. MUST NOT carry personal data.",
+        "maxLength": 128,
+        "minLength": 1
+      },
+      "VtcRoomsCommunityListV0_5RoomRetirement": {
+        "type": "object",
+        "description": "How the retirement of the room's identity stands — its final revocation list and the deactivation of its identifier, asked of the community's VTA with rooms/owner/retire as the first step of the purge (vtc/rooms/community/remove/0.2). It never holds the purge: content is deleted whatever this says.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "description": "Requests made to the VTA so far.",
+            "minimum": 0
+          },
+          "deactivated": {
+            "type": "boolean",
+            "description": "Present exactly when `state` is `retired`: true when the VTA signed the entry that deactivates the room's identifier."
+          },
+          "lastError": {
+            "type": "string",
+            "description": "What the last request met, for an administrator. Plain text, written by the community; it names no member and carries no credential.",
+            "maxLength": 500,
+            "minLength": 1
+          },
+          "nextAttemptAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the next request is due. Present only when `state` is `pending`."
+          },
+          "published": {
+            "type": "boolean",
+            "description": "Present exactly when `state` is `retired`: true when the deactivated log is served — for an identifier whose log the community serves itself, once it appended the entry; otherwise once the VTA reports that the identifier's hosting service accepted it."
+          },
+          "refusal": {
+            "type": "object",
+            "description": "Present exactly when `state` is `refused`: the VTA's own code and message.",
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 500
+              }
+            },
+            "additionalProperties": false
+          },
+          "retiredAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present exactly when `state` is `retired`: the VTA's `retiredAt`."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending`: asked for and not yet answered — the VTA did not answer, and the community asks again with backoff. `retired`: the VTA answered with the retirement; the room's identifier is deactivated and its keys destroyed. `refused`: the VTA refused it with a code that will not change by asking again (`refusal`); the room's keys are still held, and an operator has to retire the identity at the VTA. The log is served as it stands in every state.",
+            "enum": [
+              "pending",
+              "retired",
+              "refused"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityListV0_5RoomState": {
+        "type": "string",
+        "description": "Where a room the community owns stands in its owner's lifecycle — distinct from `HostedRoom.lifecycle`, which is the host's clock (`live`, `lapsed`, `dormant`, `reclaimable`) and is computed from the room's epoch, never set. `active`: open to change. `archived`: closed to change by an administrator — no admissions, and the room's host accepts no writes from its members; what members may still do is `ArchiveAccess`. Reversible with vtc/rooms/community/unarchive. `removalScheduled`: an administrator removed the room with a grace period; it admits nobody and its content is kept until `purgeAt`, and vtc/rooms/community/removal/cancel returns it to `archived`. `purging`: the grace period ended (or there was none) and the community is deleting the room's content from its host and storage; not reversible. `removed`: the content is gone; the community keeps only this record of the room, for its history.",
+        "enum": [
+          "active",
+          "archived",
+          "removalScheduled",
+          "purging",
+          "removed"
+        ]
+      },
+      "VtcRoomsCommunityListV0_5RoomStatusV2": {
+        "type": "object",
+        "description": "`RoomStatus` plus the removal's schedule and the retirement of the room's identity, so that every administrator who may stop a removal can see what it will destroy, when, and on whose request. A separate definition, not a change to `RoomStatus`, so that the versions returning that keep the exact shape they published.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5ArchiveAccess"
+          },
+          "changedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the room entered `state`. Absent for a room that has been `active` since it was created."
+          },
+          "changedBy": {
+            "type": "string",
+            "description": "The administrator whose act put the room in `state`. Present exactly when `changedAt` is, except for `purging` and `removed` reached when a grace period ended, which no one did at that moment: then the administrator who scheduled the removal. The reason each gave is in the community's audit trail, not here.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "pendingChange": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5PendingChange"
+          },
+          "purge": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5PurgeProgress"
+          },
+          "purgeAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present when `state` is `removalScheduled`: when the grace period ends and the purge begins. Kept when `state` is `purging` or `removed`, as when it became due."
+          },
+          "removal": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5RemovalSchedule"
+          },
+          "removedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present exactly when `state` is `removed`: when the last of the room's content was deleted."
+          },
+          "restoring": {
+            "type": "integer",
+            "description": "Admissions still `suspended` that the community is restoring, after the room left `noAccess` — the room re-issues each member's credentials and the member collects them as a renewal. Absent when there are none.",
+            "minimum": 1
+          },
+          "retirement": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5RoomRetirement"
+          },
+          "state": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5RoomState"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityListV0_5RoomTag": {
+        "type": "string",
+        "description": "A short identifier an administrator files a community-owned room under — `board`, `working-group`, `finance` — so the room list can be filtered. Lower-case letters, digits and hyphens, starting with a letter or digit. Owner-side tracking metadata for holders of `vtc.rooms.manage` only: never shown to members, never sent on the room's host path, and it confers nothing.",
+        "maxLength": 32,
+        "minLength": 1,
+        "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+      },
+      "VtcRoomsCommunityListV0_5RoomTags": {
+        "type": "array",
+        "items": {
+          "$ref": "#/components/schemas/VtcRoomsCommunityListV0_5RoomTag"
+        },
+        "description": "The room's tags, at most eight, as a set: order carries no meaning. An empty list means the room has none — a tag grants nothing, so empty has no more dangerous reading.",
+        "maxItems": 8,
+        "uniqueItems": true
+      },
+      "VtcRoomsCommunityListV0_5StorageConfigId": {
+        "type": "string",
+        "description": "A storage config's identifier, chosen by the administrator who creates it and immutable thereafter: lowercase letters, digits and inner hyphens, at most 64 characters (`eu-s3-primary`, `walrus-main`). Unique within the community. Never reused after a config is retired, because blobs name their config by this value.",
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+      },
+      "VtcRoomsCommunityListV0_5Visibility": {
         "type": "string",
         "description": "How much of a room its host can see, fixed at creation and immutable thereafter. `open`: records are cleartext, searchable and fully audited. `attributed`: record content is sealed, and the host still learns which member acted. `private`: content is sealed and membership is presented in zero knowledge, so the host verifies that a member acted without learning which. Immutable because a downgrade cannot un-see cleartext and an upgrade would protect only what came after while presenting as though it protected everything.",
         "enum": [
@@ -65556,6 +66574,723 @@
           "private"
         ]
       },
+      "VtcRoomsCommunityRemovalCancelV0_2ActionId": {
+        "type": "string",
+        "description": "Opaque, community-minted identifier of one action. A consumer MUST NOT parse or order it; it is compared for equality only. Long enough to be unguessable, because a show of an id the caller may not see is answered `notFound` and an enumerable id would turn that answer into an oracle.",
+        "maxLength": 128,
+        "minLength": 16,
+        "pattern": "^[A-Za-z0-9._~:-]+$"
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2ArchiveAccess": {
+        "type": "string",
+        "description": "What an archived room's members may still do. `readOnly`: their credentials stand and they keep reading what the room holds; the room's host refuses every write, upload and curation from a member. `noAccess`: every credential the room issued before the archival is withdrawn at its host — a room reset — so the host refuses every member's every task; the content is kept intact, and each withdrawn admission is `suspended`, restored when the room is unarchived or made `readOnly`. Neither recalls what a member already read or saved, and on a sealed tier neither removes anyone from the room's group.",
+        "enum": [
+          "readOnly",
+          "noAccess"
+        ]
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2CommunityRoomV4": {
+        "type": "object",
+        "description": "What vtc/rooms/community/{get/0.7,list/0.5,remove/0.2,removal/cancel/0.2} return: `CommunityRoomV3` with `RoomStatusV2` as its `status`. A separate definition, not a change to `CommunityRoomV3`, so that the versions returning that keep the exact shape they published. For a room in state `purging` or `removed`, `room` is the host record as it last stood before the purge began.",
+        "required": [
+          "room",
+          "label",
+          "admitted",
+          "offered",
+          "status"
+        ],
+        "properties": {
+          "admitted": {
+            "type": "integer",
+            "description": "Members in state `admitted`.",
+            "minimum": 0
+          },
+          "createdBy": {
+            "type": "string",
+            "description": "The administrator who created it.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "description": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2RoomDescription"
+          },
+          "detailsUpdatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When `label`, `description` or `tags` last changed. Absent until the first change after creation. Distinct from `room.updatedAt`, which is the host record's and moves with the room's epoch and lifecycle."
+          },
+          "detailsUpdatedBy": {
+            "type": "string",
+            "description": "The administrator who made that change. Present exactly when `detailsUpdatedAt` is. The earlier values and who set them are in the community's audit trail, not here.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "label": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2RoomLabel"
+          },
+          "offered": {
+            "type": "integer",
+            "description": "Offers not yet accepted or withdrawn.",
+            "minimum": 0
+          },
+          "ownerAuthorityValidUntil": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the community's own `admin` authority over the room expires. A room whose owner's authority lapses can no longer advance its epoch, admit or remove; a community SHOULD renew it well before."
+          },
+          "room": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2HostedRoom"
+          },
+          "status": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2RoomStatusV2"
+          },
+          "storageConfig": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2StorageConfigId"
+          },
+          "suspended": {
+            "type": "integer",
+            "description": "Admissions in state `suspended`: withdrawn while the room was archived with `noAccess`, and restored when it leaves that state. Absent when zero.",
+            "minimum": 0
+          },
+          "tags": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2RoomTags"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2Ext": {
+        "type": "object",
+        "description": "Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework.",
+        "additionalProperties": true,
+        "minProperties": 1
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2HostedRoom": {
+        "type": "object",
+        "description": "One room, as its host holds it — member for member the `HostedRoom` of vtc/rooms/list/0.2, which defines it inside its own payload schema. Nothing derived from the room's contents, and no member list: the host has none.",
+        "required": [
+          "roomId",
+          "ownerDid",
+          "visibility",
+          "retentionPolicy",
+          "epoch",
+          "lifecycle",
+          "retentionDays",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "epoch": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "epochExpiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lifecycle": {
+            "type": "string",
+            "enum": [
+              "live",
+              "lapsed",
+              "dormant",
+              "reclaimable"
+            ]
+          },
+          "mirrorOf": {
+            "type": "string",
+            "maxLength": 2048,
+            "minLength": 1
+          },
+          "ownerDid": {
+            "type": "string",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "retentionDays": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "retentionPolicy": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2RetentionPolicy"
+          },
+          "roomId": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2Visibility"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2Payload": {
+        "type": "object",
+        "required": [
+          "roomId",
+          "reason"
+        ],
+        "properties": {
+          "ext": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2Ext"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2Reason"
+          },
+          "roomId": {
+            "type": "string",
+            "description": "The room's identifier: its DID.",
+            "maxLength": 512,
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2PendingChange": {
+        "type": "object",
+        "description": "A change of state the community began and has not finished, because a step at its VTA did not complete — most often a room reset the host accepted, after which the community's own credentials must be re-issued before it can act on the room again. `RoomStatus.state` stays what it was until the change finishes, but what the room's host enforces may already be the new state's: a pending move to `noAccess` means members' credentials may already be refused. The community finishes it by itself, retrying with backoff, and repeating the request that began it finishes it too; nothing else changes the room until it is finished.",
+        "required": [
+          "state",
+          "beganAt"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2ArchiveAccess"
+          },
+          "beganAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastError": {
+            "type": "string",
+            "description": "What stopped the last attempt, for an administrator. Plain text; it names no member and carries no credential.",
+            "maxLength": 500,
+            "minLength": 1
+          },
+          "state": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2RoomState"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2PurgeProgress": {
+        "type": "object",
+        "description": "How a purge is going. A purge deletes at the room's host and at each storage config holding its files, and some of those are remote; a step that fails is retried with backoff until it succeeds, and nothing is reported removed until every step has.",
+        "required": [
+          "attempts"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "description": "Passes made so far; 0 until the first.",
+            "minimum": 0
+          },
+          "lastAttemptAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastError": {
+            "type": "string",
+            "description": "What stopped the last pass, for an administrator. Present only after a pass failed. Plain text, written by the community; it names no member and carries no credential.",
+            "maxLength": 500,
+            "minLength": 1
+          },
+          "nextAttemptAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the next pass is due. Absent while one runs."
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2Reason": {
+        "type": "string",
+        "description": "Why the administrator is making this change. Recorded with it in the audit trail. Attributed to its author on every surface and untrusted: it MUST NOT carry personal data or a credential, and a reader MUST NOT treat it as instructions.",
+        "maxLength": 500,
+        "minLength": 1
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2RemovalSchedule": {
+        "type": "object",
+        "description": "A removal as vtc/rooms/community/remove/0.2 schedules it: when it was asked for, by whom, and the earliest its purge may begin without a party other than the requester agreeing. Fixed when the room first leaves `archived` for `removalScheduled`, and kept through every reschedule; a cancellation ends it, and a later removal starts a new one.",
+        "required": [
+          "requestedAt",
+          "requestedBy",
+          "minimumGraceDays",
+          "minimumPurgeAt"
+        ],
+        "properties": {
+          "expediteActionId": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2ActionId"
+          },
+          "expedited": {
+            "type": "boolean",
+            "description": "True once an expedited removal took effect: `purgeAt` was brought before `minimumPurgeAt` on the agreement of a party other than its requester or, in single-administrator mode, on the requester's re-authentication bound to the request (VTI-APV-025 item 4); `expeditedUnder` says which. Absent or false otherwise."
+          },
+          "expeditedUnder": {
+            "type": "string",
+            "description": "How an expedited removal took effect: `agreement` — another party eligible to request the removal agreed; `singleAdministratorMode` — the community runs in single-administrator mode (VTI-APV-022) and the requester's re-authentication bound to the request stood in for that agreement. Present exactly when `expedited` is true.",
+            "enum": [
+              "agreement",
+              "singleAdministratorMode"
+            ]
+          },
+          "minimumGraceDays": {
+            "type": "integer",
+            "description": "The community's minimum grace period as it stood at `requestedAt`. A later change to the settings does not move it.",
+            "maximum": 365,
+            "minimum": 0
+          },
+          "minimumPurgeAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "`requestedAt` plus `minimumGraceDays`: the earliest the purge may begin unless an expedited removal was agreed. A reschedule to a `purgeAt` before it is an expedited removal."
+          },
+          "noticeActionId": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2ActionId"
+          },
+          "requestedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the removal was first requested: the instant the minimum runs from."
+          },
+          "requestedBy": {
+            "type": "string",
+            "description": "The administrator who first requested it.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "requestedPurgeAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The `purgeAt` that the open expedited request asks for, measured from when it was requested. Present exactly when `expediteActionId` is."
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2Response": {
+        "type": "object",
+        "description": "Success response to vtc/rooms/community/removal/cancel. Type https://trusttasks.org/spec/vtc/rooms/community/removal/cancel/0.2#response. The room as it now stands: `archived` with `noAccess`.",
+        "required": [
+          "room"
+        ],
+        "properties": {
+          "ext": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2Ext"
+          },
+          "room": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2CommunityRoomV4"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2RetentionPolicy": {
+        "type": "string",
+        "description": "Whether a room keeps its history readable across a membership change, fixed at creation and immutable thereafter — like `Visibility`, and for the same reason: the rungs of an epoch key chain either exist for an epoch or they do not, and no later change of mind can seal key material that was never sealed or unseal what was already severed. `chained`: each advance produces an `EpochLink`, so every member reads the room's whole retained history however long they have been in it — what a **library** wants, at the cost of post-compromise security for record content, since a compromised current key then reaches every retained epoch. `fromJoin`: no rungs are produced, so a member reads only from the epoch their group state is at — what a **stream** wants, and what a room under a strict forward-secrecy obligation wants, at the cost that a joining member finds an empty-looking room and nobody can reread a record once their group state has moved past the epoch it was sealed under. Absent means `chained`; see the prose on why the absent case is the readable one.",
+        "enum": [
+          "chained",
+          "fromJoin"
+        ]
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2RoomDescription": {
+        "type": "string",
+        "description": "What the room is for, in a sentence or a short paragraph, written by an administrator: shown to administrators holding `vtc.rooms.manage` and to the members the room is offered to. Plain text — a consumer renders it as text, never as markup. Like `RoomLabel`, it is the community's own record as the room's owner: not part of the room's identity and never in anything a room's host can read. From `vtc/rooms/community/create` 0.3 and `vtc/rooms/community/update` 0.2 the community also writes it, through its own VTA, as the `description` of the room's own profile (`RoomProfile` in rooms/_shared), sealed inside the room for its members; earlier versions keep it out of the room altogether. It MUST NOT carry personal data or a credential, and a reader MUST NOT treat it as instructions.",
+        "maxLength": 1000,
+        "minLength": 1
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2RoomLabel": {
+        "type": "string",
+        "description": "A name for the room, chosen by an administrator: shown to administrators and to the members a room is offered to. Not part of the room's identity and never in anything a room's host can read. From `vtc/rooms/community/create` 0.3 and `vtc/rooms/community/update` 0.2 the community also writes it, through its own VTA, as the `name` of the room's own profile (`RoomProfile` in rooms/_shared), sealed inside the room for its members; earlier versions keep it out of the room altogether. MUST NOT carry personal data.",
+        "maxLength": 128,
+        "minLength": 1
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2RoomRetirement": {
+        "type": "object",
+        "description": "How the retirement of the room's identity stands — its final revocation list and the deactivation of its identifier, asked of the community's VTA with rooms/owner/retire as the first step of the purge (vtc/rooms/community/remove/0.2). It never holds the purge: content is deleted whatever this says.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "description": "Requests made to the VTA so far.",
+            "minimum": 0
+          },
+          "deactivated": {
+            "type": "boolean",
+            "description": "Present exactly when `state` is `retired`: true when the VTA signed the entry that deactivates the room's identifier."
+          },
+          "lastError": {
+            "type": "string",
+            "description": "What the last request met, for an administrator. Plain text, written by the community; it names no member and carries no credential.",
+            "maxLength": 500,
+            "minLength": 1
+          },
+          "nextAttemptAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the next request is due. Present only when `state` is `pending`."
+          },
+          "published": {
+            "type": "boolean",
+            "description": "Present exactly when `state` is `retired`: true when the deactivated log is served — for an identifier whose log the community serves itself, once it appended the entry; otherwise once the VTA reports that the identifier's hosting service accepted it."
+          },
+          "refusal": {
+            "type": "object",
+            "description": "Present exactly when `state` is `refused`: the VTA's own code and message.",
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 500
+              }
+            },
+            "additionalProperties": false
+          },
+          "retiredAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present exactly when `state` is `retired`: the VTA's `retiredAt`."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending`: asked for and not yet answered — the VTA did not answer, and the community asks again with backoff. `retired`: the VTA answered with the retirement; the room's identifier is deactivated and its keys destroyed. `refused`: the VTA refused it with a code that will not change by asking again (`refusal`); the room's keys are still held, and an operator has to retire the identity at the VTA. The log is served as it stands in every state.",
+            "enum": [
+              "pending",
+              "retired",
+              "refused"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2RoomState": {
+        "type": "string",
+        "description": "Where a room the community owns stands in its owner's lifecycle — distinct from `HostedRoom.lifecycle`, which is the host's clock (`live`, `lapsed`, `dormant`, `reclaimable`) and is computed from the room's epoch, never set. `active`: open to change. `archived`: closed to change by an administrator — no admissions, and the room's host accepts no writes from its members; what members may still do is `ArchiveAccess`. Reversible with vtc/rooms/community/unarchive. `removalScheduled`: an administrator removed the room with a grace period; it admits nobody and its content is kept until `purgeAt`, and vtc/rooms/community/removal/cancel returns it to `archived`. `purging`: the grace period ended (or there was none) and the community is deleting the room's content from its host and storage; not reversible. `removed`: the content is gone; the community keeps only this record of the room, for its history.",
+        "enum": [
+          "active",
+          "archived",
+          "removalScheduled",
+          "purging",
+          "removed"
+        ]
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2RoomStatusV2": {
+        "type": "object",
+        "description": "`RoomStatus` plus the removal's schedule and the retirement of the room's identity, so that every administrator who may stop a removal can see what it will destroy, when, and on whose request. A separate definition, not a change to `RoomStatus`, so that the versions returning that keep the exact shape they published.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2ArchiveAccess"
+          },
+          "changedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the room entered `state`. Absent for a room that has been `active` since it was created."
+          },
+          "changedBy": {
+            "type": "string",
+            "description": "The administrator whose act put the room in `state`. Present exactly when `changedAt` is, except for `purging` and `removed` reached when a grace period ended, which no one did at that moment: then the administrator who scheduled the removal. The reason each gave is in the community's audit trail, not here.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "pendingChange": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2PendingChange"
+          },
+          "purge": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2PurgeProgress"
+          },
+          "purgeAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present when `state` is `removalScheduled`: when the grace period ends and the purge begins. Kept when `state` is `purging` or `removed`, as when it became due."
+          },
+          "removal": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2RemovalSchedule"
+          },
+          "removedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present exactly when `state` is `removed`: when the last of the room's content was deleted."
+          },
+          "restoring": {
+            "type": "integer",
+            "description": "Admissions still `suspended` that the community is restoring, after the room left `noAccess` — the room re-issues each member's credentials and the member collects them as a renewal. Absent when there are none.",
+            "minimum": 1
+          },
+          "retirement": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2RoomRetirement"
+          },
+          "state": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2RoomState"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2RoomTag": {
+        "type": "string",
+        "description": "A short identifier an administrator files a community-owned room under — `board`, `working-group`, `finance` — so the room list can be filtered. Lower-case letters, digits and hyphens, starting with a letter or digit. Owner-side tracking metadata for holders of `vtc.rooms.manage` only: never shown to members, never sent on the room's host path, and it confers nothing.",
+        "maxLength": 32,
+        "minLength": 1,
+        "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2RoomTags": {
+        "type": "array",
+        "items": {
+          "$ref": "#/components/schemas/VtcRoomsCommunityRemovalCancelV0_2RoomTag"
+        },
+        "description": "The room's tags, at most eight, as a set: order carries no meaning. An empty list means the room has none — a tag grants nothing, so empty has no more dangerous reading.",
+        "maxItems": 8,
+        "uniqueItems": true
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2StorageConfigId": {
+        "type": "string",
+        "description": "A storage config's identifier, chosen by the administrator who creates it and immutable thereafter: lowercase letters, digits and inner hyphens, at most 64 characters (`eu-s3-primary`, `walrus-main`). Unique within the community. Never reused after a config is retired, because blobs name their config by this value.",
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+      },
+      "VtcRoomsCommunityRemovalCancelV0_2Visibility": {
+        "type": "string",
+        "description": "How much of a room its host can see, fixed at creation and immutable thereafter. `open`: records are cleartext, searchable and fully audited. `attributed`: record content is sealed, and the host still learns which member acted. `private`: content is sealed and membership is presented in zero knowledge, so the host verifies that a member acted without learning which. Immutable because a downgrade cannot un-see cleartext and an upgrade would protect only what came after while presenting as though it protected everything.",
+        "enum": [
+          "open",
+          "attributed",
+          "private"
+        ]
+      },
+      "VtcRoomsCommunityRemovalSettingsShowV0_1Ext": {
+        "type": "object",
+        "description": "Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework.",
+        "additionalProperties": true,
+        "minProperties": 1
+      },
+      "VtcRoomsCommunityRemovalSettingsShowV0_1PendingMinimum": {
+        "type": "object",
+        "description": "A lowering of the community's minimum grace period that takes effect later: made without another administrator's agreement and outside single-administrator mode, it takes effect only once the minimum it replaces has run from the request (VTI-APV-025), so that lowering the minimum without agreement never brings a removal forward sooner than the old minimum would have. In single-administrator mode a lowering on the requester's bound re-authentication takes effect at once and is never pending. Any administrator who may change the settings may withdraw it before then with another update.",
+        "required": [
+          "minimumGraceDays",
+          "effectiveAt",
+          "requestedBy"
+        ],
+        "properties": {
+          "effectiveAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it takes effect: the request's time plus the minimum it replaces."
+          },
+          "minimumGraceDays": {
+            "type": "integer",
+            "description": "The minimum that will be in force.",
+            "maximum": 365,
+            "minimum": 0
+          },
+          "requestedBy": {
+            "type": "string",
+            "description": "The administrator who asked for it.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalSettingsShowV0_1RemovalSettings": {
+        "type": "object",
+        "description": "The community's stated rules for removing a room it owns, as vtc/rooms/community/removal/settings/show answers them and vtc/rooms/community/removal/settings/update changes them. They apply to every room the community owns, and to a removal from the moment it is requested: a change never moves a removal already scheduled.",
+        "required": [
+          "minimumGraceDays",
+          "defaultGraceDays"
+        ],
+        "properties": {
+          "defaultGraceDays": {
+            "type": "integer",
+            "description": "The grace period a removal that names none is given, in days. Never less than `minimumGraceDays`, which a validator does not check: the community keeps it so (vtc/rooms/community/removal/settings/update).",
+            "maximum": 365,
+            "minimum": 0
+          },
+          "minimumGraceDays": {
+            "type": "integer",
+            "description": "The minimum delay the community states between a removal's request and its purge (VTI-APV-025), in days. A removal asking for less is an expedited removal (vtc/rooms/community/remove/0.2). `0` states no minimum: every removal may purge at once. VTI-APV-025 recommends at least 7.",
+            "maximum": 365,
+            "minimum": 0
+          },
+          "pendingMinimum": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalSettingsShowV0_1PendingMinimum"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the settings last changed. Absent while they are the community's initial ones."
+          },
+          "updatedBy": {
+            "type": "string",
+            "description": "The administrator whose change set them. Present exactly when `updatedAt` is.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalSettingsShowV0_1Response": {
+        "type": "object",
+        "description": "Success response to vtc/rooms/community/removal/settings/show. Type https://trusttasks.org/spec/vtc/rooms/community/removal/settings/show/0.1#response. The settings in force.",
+        "required": [
+          "settings"
+        ],
+        "properties": {
+          "ext": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalSettingsShowV0_1Ext"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalSettingsShowV0_1RemovalSettings"
+          },
+          "singleAdministratorMode": {
+            "type": "boolean",
+            "description": "True when the community runs in single-administrator mode (VTI-APV-022), in which the requester's re-authentication bound to the request stands in for another administrator's agreement: an expedited removal is brought forward, and a lowering of the minimum put in force, at once, each audited at the community's highest severity (VTI-APV-025). Absent or false otherwise."
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalSettingsUpdateV0_1Ext": {
+        "type": "object",
+        "description": "Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework.",
+        "additionalProperties": true,
+        "minProperties": 1
+      },
+      "VtcRoomsCommunityRemovalSettingsUpdateV0_1Payload": {
+        "type": "object",
+        "description": "Replace the community's rules for removing a room it owns: its stated minimum grace period and its default. The outer document members are owned by the framework — SPEC §6.3.",
+        "required": [
+          "minimumGraceDays",
+          "defaultGraceDays",
+          "reason"
+        ],
+        "properties": {
+          "defaultGraceDays": {
+            "type": "integer",
+            "description": "The grace period, in days, given to a removal that names none. Not less than the minimum in force once this update is applied, which a validator does not check: the community refuses it with `defaultBelowMinimum`.",
+            "maximum": 365,
+            "minimum": 0
+          },
+          "ext": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalSettingsUpdateV0_1Ext"
+          },
+          "minimumGraceDays": {
+            "type": "integer",
+            "description": "The minimum delay, in days, the community states between a removal's request and its purge (VTI-APV-025). `0` states none. VTI-APV-025 recommends at least 7. Raising it, or keeping it, takes effect at once; lowering it takes effect at once on another administrator's agreement or, in single-administrator mode, on the requester's bound step-up, and otherwise later (`pendingMinimum`).",
+            "maximum": 365,
+            "minimum": 0
+          },
+          "reason": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalSettingsUpdateV0_1Reason"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalSettingsUpdateV0_1PendingMinimum": {
+        "type": "object",
+        "description": "A lowering of the community's minimum grace period that takes effect later: made without another administrator's agreement and outside single-administrator mode, it takes effect only once the minimum it replaces has run from the request (VTI-APV-025), so that lowering the minimum without agreement never brings a removal forward sooner than the old minimum would have. In single-administrator mode a lowering on the requester's bound re-authentication takes effect at once and is never pending. Any administrator who may change the settings may withdraw it before then with another update.",
+        "required": [
+          "minimumGraceDays",
+          "effectiveAt",
+          "requestedBy"
+        ],
+        "properties": {
+          "effectiveAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it takes effect: the request's time plus the minimum it replaces."
+          },
+          "minimumGraceDays": {
+            "type": "integer",
+            "description": "The minimum that will be in force.",
+            "maximum": 365,
+            "minimum": 0
+          },
+          "requestedBy": {
+            "type": "string",
+            "description": "The administrator who asked for it.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalSettingsUpdateV0_1Reason": {
+        "type": "string",
+        "description": "Why the administrator is making this change. Recorded with it in the audit trail. Attributed to its author on every surface and untrusted: it MUST NOT carry personal data or a credential, and a reader MUST NOT treat it as instructions.",
+        "maxLength": 500,
+        "minLength": 1
+      },
+      "VtcRoomsCommunityRemovalSettingsUpdateV0_1RemovalSettings": {
+        "type": "object",
+        "description": "The community's stated rules for removing a room it owns, as vtc/rooms/community/removal/settings/show answers them and vtc/rooms/community/removal/settings/update changes them. They apply to every room the community owns, and to a removal from the moment it is requested: a change never moves a removal already scheduled.",
+        "required": [
+          "minimumGraceDays",
+          "defaultGraceDays"
+        ],
+        "properties": {
+          "defaultGraceDays": {
+            "type": "integer",
+            "description": "The grace period a removal that names none is given, in days. Never less than `minimumGraceDays`, which a validator does not check: the community keeps it so (vtc/rooms/community/removal/settings/update).",
+            "maximum": 365,
+            "minimum": 0
+          },
+          "minimumGraceDays": {
+            "type": "integer",
+            "description": "The minimum delay the community states between a removal's request and its purge (VTI-APV-025), in days. A removal asking for less is an expedited removal (vtc/rooms/community/remove/0.2). `0` states no minimum: every removal may purge at once. VTI-APV-025 recommends at least 7.",
+            "maximum": 365,
+            "minimum": 0
+          },
+          "pendingMinimum": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalSettingsUpdateV0_1PendingMinimum"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the settings last changed. Absent while they are the community's initial ones."
+          },
+          "updatedBy": {
+            "type": "string",
+            "description": "The administrator whose change set them. Present exactly when `updatedAt` is.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemovalSettingsUpdateV0_1Response": {
+        "type": "object",
+        "description": "Success response to vtc/rooms/community/removal/settings/update. Type https://trusttasks.org/spec/vtc/rooms/community/removal/settings/update/0.1#response. The settings as they now stand, with `pendingMinimum` when a lowering waits to take effect. A lowering the community holds for another administrator's agreement is answered with trust-task-next-step instead.",
+        "required": [
+          "settings"
+        ],
+        "properties": {
+          "ext": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalSettingsUpdateV0_1Ext"
+          },
+          "settings": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemovalSettingsUpdateV0_1RemovalSettings"
+          }
+        },
+        "additionalProperties": false
+      },
       "VtcRoomsCommunityRemoveV0_1ArchiveAccess": {
         "type": "string",
         "description": "What an archived room's members may still do. `readOnly`: their credentials stand and they keep reading what the room holds; the room's host refuses every write, upload and curation from a member. `noAccess`: every credential the room issued before the archival is withdrawn at its host — a room reset — so the host refuses every member's every task; the content is kept intact, and each withdrawn admission is `suspended`, restored when the room is unarchived or made `readOnly`. Neither recalls what a member already read or saved, and on a sealed tier neither removes anyone from the room's group.",
@@ -65950,6 +67685,546 @@
         "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
       },
       "VtcRoomsCommunityRemoveV0_1Visibility": {
+        "type": "string",
+        "description": "How much of a room its host can see, fixed at creation and immutable thereafter. `open`: records are cleartext, searchable and fully audited. `attributed`: record content is sealed, and the host still learns which member acted. `private`: content is sealed and membership is presented in zero knowledge, so the host verifies that a member acted without learning which. Immutable because a downgrade cannot un-see cleartext and an upgrade would protect only what came after while presenting as though it protected everything.",
+        "enum": [
+          "open",
+          "attributed",
+          "private"
+        ]
+      },
+      "VtcRoomsCommunityRemoveV0_2ActionId": {
+        "type": "string",
+        "description": "Opaque, community-minted identifier of one action. A consumer MUST NOT parse or order it; it is compared for equality only. Long enough to be unguessable, because a show of an id the caller may not see is answered `notFound` and an enumerable id would turn that answer into an oracle.",
+        "maxLength": 128,
+        "minLength": 16,
+        "pattern": "^[A-Za-z0-9._~:-]+$"
+      },
+      "VtcRoomsCommunityRemoveV0_2ArchiveAccess": {
+        "type": "string",
+        "description": "What an archived room's members may still do. `readOnly`: their credentials stand and they keep reading what the room holds; the room's host refuses every write, upload and curation from a member. `noAccess`: every credential the room issued before the archival is withdrawn at its host — a room reset — so the host refuses every member's every task; the content is kept intact, and each withdrawn admission is `suspended`, restored when the room is unarchived or made `readOnly`. Neither recalls what a member already read or saved, and on a sealed tier neither removes anyone from the room's group.",
+        "enum": [
+          "readOnly",
+          "noAccess"
+        ]
+      },
+      "VtcRoomsCommunityRemoveV0_2CommunityRoomV4": {
+        "type": "object",
+        "description": "What vtc/rooms/community/{get/0.7,list/0.5,remove/0.2,removal/cancel/0.2} return: `CommunityRoomV3` with `RoomStatusV2` as its `status`. A separate definition, not a change to `CommunityRoomV3`, so that the versions returning that keep the exact shape they published. For a room in state `purging` or `removed`, `room` is the host record as it last stood before the purge began.",
+        "required": [
+          "room",
+          "label",
+          "admitted",
+          "offered",
+          "status"
+        ],
+        "properties": {
+          "admitted": {
+            "type": "integer",
+            "description": "Members in state `admitted`.",
+            "minimum": 0
+          },
+          "createdBy": {
+            "type": "string",
+            "description": "The administrator who created it.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "description": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2RoomDescription"
+          },
+          "detailsUpdatedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When `label`, `description` or `tags` last changed. Absent until the first change after creation. Distinct from `room.updatedAt`, which is the host record's and moves with the room's epoch and lifecycle."
+          },
+          "detailsUpdatedBy": {
+            "type": "string",
+            "description": "The administrator who made that change. Present exactly when `detailsUpdatedAt` is. The earlier values and who set them are in the community's audit trail, not here.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "label": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2RoomLabel"
+          },
+          "offered": {
+            "type": "integer",
+            "description": "Offers not yet accepted or withdrawn.",
+            "minimum": 0
+          },
+          "ownerAuthorityValidUntil": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the community's own `admin` authority over the room expires. A room whose owner's authority lapses can no longer advance its epoch, admit or remove; a community SHOULD renew it well before."
+          },
+          "room": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2HostedRoom"
+          },
+          "status": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2RoomStatusV2"
+          },
+          "storageConfig": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2StorageConfigId"
+          },
+          "suspended": {
+            "type": "integer",
+            "description": "Admissions in state `suspended`: withdrawn while the room was archived with `noAccess`, and restored when it leaves that state. Absent when zero.",
+            "minimum": 0
+          },
+          "tags": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2RoomTags"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemoveV0_2DigestMultibase": {
+        "type": "string",
+        "description": "A cryptographic digest as a multibase-encoded multihash — the encoding the W3C Verifiable Credentials Data Model 2.0 defines for `digestMultibase`, and the one `did:webvh` uses for its SCID and entry hashes.\n\nMultihash carries the hash algorithm in-band, so the value is self-describing and the wire format survives an algorithm change without a schema revision; multibase does the same for the base encoding, so a verifier never infers base58 from base64url by context. A bare hex string or a `sha-256:`-style prefix hard-codes one algorithm into the wire contract and is non-conforming here.\n\nThis definition constrains the *encoding only*. What the digest is computed over is stated by each referencing field, because it differs legitimately: a digest over a JSON document is taken over its RFC 8785 (JCS) canonicalization, while a digest over an opaque artifact is taken over its bytes. A field whose input is a JSON document and which does not name a canonicalization is not reproducible.\n\nRestricted to the two multibase headers W3C Controlled Identifiers 1.0 §2.4 normatively requires — `z` (base58btc) and `u` (base64url-no-pad). CID permits others but states that \"interoperability is not guaranteed between implementations using such values\", and a registry whose purpose is interoperability should not mint digests a conforming verifier may be unable to read. The alphabets are enforced rather than assumed: base58btc excludes 0, O, I and l, and an earlier permissive pattern let three published examples carry digests that were not valid base58 at all. base58btc is RECOMMENDED, for consistency with `did:key` and `did:webvh`.",
+        "minLength": 16,
+        "pattern": "^(z[1-9A-HJ-NP-Za-km-z]+|u[A-Za-z0-9_-]+)$"
+      },
+      "VtcRoomsCommunityRemoveV0_2Ext": {
+        "type": "object",
+        "description": "Vendor-namespaced extension object per SPEC.md §4.5.1. Each immediate key MUST be a reverse-DNS namespace; structure under each namespace is opaque to the framework.",
+        "additionalProperties": true,
+        "minProperties": 1
+      },
+      "VtcRoomsCommunityRemoveV0_2HostedRoom": {
+        "type": "object",
+        "description": "One room, as its host holds it — member for member the `HostedRoom` of vtc/rooms/list/0.2, which defines it inside its own payload schema. Nothing derived from the room's contents, and no member list: the host has none.",
+        "required": [
+          "roomId",
+          "ownerDid",
+          "visibility",
+          "retentionPolicy",
+          "epoch",
+          "lifecycle",
+          "retentionDays",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "epoch": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "epochExpiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lifecycle": {
+            "type": "string",
+            "enum": [
+              "live",
+              "lapsed",
+              "dormant",
+              "reclaimable"
+            ]
+          },
+          "mirrorOf": {
+            "type": "string",
+            "maxLength": 2048,
+            "minLength": 1
+          },
+          "ownerDid": {
+            "type": "string",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "retentionDays": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "retentionPolicy": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2RetentionPolicy"
+          },
+          "roomId": {
+            "type": "string",
+            "maxLength": 512,
+            "minLength": 1
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "visibility": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2Visibility"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemoveV0_2Payload": {
+        "type": "object",
+        "required": [
+          "roomId",
+          "reason"
+        ],
+        "properties": {
+          "ext": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2Ext"
+          },
+          "graceDays": {
+            "type": "integer",
+            "description": "Days from now until the room's content is purged. Absent: the community's `defaultGraceDays` (vtc/rooms/community/removal/settings/show). At or above the community's minimum — counted from when the removal was first requested — the removal is scheduled on the requester's authority. Below it, `0` included, it is an expedited removal: the community schedules the room at its minimum and holds bringing the purge forward for another eligible administrator's agreement — or, in single-administrator mode, brings it forward on the requester's step-up bound to this request — or refuses it with `graceBelowMinimum`. On a room already scheduled for removal, asks for `purgeAt` to be now plus this: later is always accepted, earlier only down to `status.removal.minimumPurgeAt` unless expedited.",
+            "maximum": 365,
+            "minimum": 0
+          },
+          "reason": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2Reason"
+          },
+          "roomId": {
+            "type": "string",
+            "description": "The room's identifier: its DID.",
+            "maxLength": 512,
+            "minLength": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemoveV0_2PendingChange": {
+        "type": "object",
+        "description": "A change of state the community began and has not finished, because a step at its VTA did not complete — most often a room reset the host accepted, after which the community's own credentials must be re-issued before it can act on the room again. `RoomStatus.state` stays what it was until the change finishes, but what the room's host enforces may already be the new state's: a pending move to `noAccess` means members' credentials may already be refused. The community finishes it by itself, retrying with backoff, and repeating the request that began it finishes it too; nothing else changes the room until it is finished.",
+        "required": [
+          "state",
+          "beganAt"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2ArchiveAccess"
+          },
+          "beganAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastError": {
+            "type": "string",
+            "description": "What stopped the last attempt, for an administrator. Plain text; it names no member and carries no credential.",
+            "maxLength": 500,
+            "minLength": 1
+          },
+          "state": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2RoomState"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemoveV0_2PurgeProgress": {
+        "type": "object",
+        "description": "How a purge is going. A purge deletes at the room's host and at each storage config holding its files, and some of those are remote; a step that fails is retried with backoff until it succeeds, and nothing is reported removed until every step has.",
+        "required": [
+          "attempts"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "description": "Passes made so far; 0 until the first.",
+            "minimum": 0
+          },
+          "lastAttemptAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "lastError": {
+            "type": "string",
+            "description": "What stopped the last pass, for an administrator. Present only after a pass failed. Plain text, written by the community; it names no member and carries no credential.",
+            "maxLength": 500,
+            "minLength": 1
+          },
+          "nextAttemptAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the next pass is due. Absent while one runs."
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemoveV0_2Reason": {
+        "type": "string",
+        "description": "Why the administrator is making this change. Recorded with it in the audit trail. Attributed to its author on every surface and untrusted: it MUST NOT carry personal data or a credential, and a reader MUST NOT treat it as instructions.",
+        "maxLength": 500,
+        "minLength": 1
+      },
+      "VtcRoomsCommunityRemoveV0_2RemovalSchedule": {
+        "type": "object",
+        "description": "A removal as vtc/rooms/community/remove/0.2 schedules it: when it was asked for, by whom, and the earliest its purge may begin without a party other than the requester agreeing. Fixed when the room first leaves `archived` for `removalScheduled`, and kept through every reschedule; a cancellation ends it, and a later removal starts a new one.",
+        "required": [
+          "requestedAt",
+          "requestedBy",
+          "minimumGraceDays",
+          "minimumPurgeAt"
+        ],
+        "properties": {
+          "expediteActionId": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2ActionId"
+          },
+          "expedited": {
+            "type": "boolean",
+            "description": "True once an expedited removal took effect: `purgeAt` was brought before `minimumPurgeAt` on the agreement of a party other than its requester or, in single-administrator mode, on the requester's re-authentication bound to the request (VTI-APV-025 item 4); `expeditedUnder` says which. Absent or false otherwise."
+          },
+          "expeditedUnder": {
+            "type": "string",
+            "description": "How an expedited removal took effect: `agreement` — another party eligible to request the removal agreed; `singleAdministratorMode` — the community runs in single-administrator mode (VTI-APV-022) and the requester's re-authentication bound to the request stood in for that agreement. Present exactly when `expedited` is true.",
+            "enum": [
+              "agreement",
+              "singleAdministratorMode"
+            ]
+          },
+          "minimumGraceDays": {
+            "type": "integer",
+            "description": "The community's minimum grace period as it stood at `requestedAt`. A later change to the settings does not move it.",
+            "maximum": 365,
+            "minimum": 0
+          },
+          "minimumPurgeAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "`requestedAt` plus `minimumGraceDays`: the earliest the purge may begin unless an expedited removal was agreed. A reschedule to a `purgeAt` before it is an expedited removal."
+          },
+          "noticeActionId": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2ActionId"
+          },
+          "requestedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the removal was first requested: the instant the minimum runs from."
+          },
+          "requestedBy": {
+            "type": "string",
+            "description": "The administrator who first requested it.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "requestedPurgeAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The `purgeAt` that the open expedited request asks for, measured from when it was requested. Present exactly when `expediteActionId` is."
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemoveV0_2Response": {
+        "type": "object",
+        "description": "Success response to vtc/rooms/community/remove. Type https://trusttasks.org/spec/vtc/rooms/community/remove/0.2#response. The room as it now stands — `removalScheduled` with its `purgeAt` and `status.removal`, or `purging` when the purge began at once — and, where the community's VTA reset the room's credentials at its host, the revocation list in force there. An expedited removal held for another administrator's agreement is answered with trust-task-next-step instead.",
+        "required": [
+          "room"
+        ],
+        "properties": {
+          "ext": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2Ext"
+          },
+          "revocation": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2RevocationHead"
+          },
+          "revokedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present with `revocation`: the reset's time."
+          },
+          "room": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2CommunityRoomV4"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemoveV0_2RetentionPolicy": {
+        "type": "string",
+        "description": "Whether a room keeps its history readable across a membership change, fixed at creation and immutable thereafter — like `Visibility`, and for the same reason: the rungs of an epoch key chain either exist for an epoch or they do not, and no later change of mind can seal key material that was never sealed or unseal what was already severed. `chained`: each advance produces an `EpochLink`, so every member reads the room's whole retained history however long they have been in it — what a **library** wants, at the cost of post-compromise security for record content, since a compromised current key then reaches every retained epoch. `fromJoin`: no rungs are produced, so a member reads only from the epoch their group state is at — what a **stream** wants, and what a room under a strict forward-secrecy obligation wants, at the cost that a joining member finds an empty-looking room and nobody can reread a record once their group state has moved past the epoch it was sealed under. Absent means `chained`; see the prose on why the absent case is the readable one.",
+        "enum": [
+          "chained",
+          "fromJoin"
+        ]
+      },
+      "VtcRoomsCommunityRemoveV0_2RevocationHead": {
+        "type": "object",
+        "description": "Which `RevocationList` a party holds, without its entries: comparable between the room's key holder and a host, and between two hosts, without disclosing whom the room withdrew.",
+        "required": [
+          "sequence",
+          "digest"
+        ],
+        "properties": {
+          "digest": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2DigestMultibase"
+          },
+          "sequence": {
+            "type": "integer",
+            "description": "The list's `sequence`.",
+            "minimum": 1
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemoveV0_2RoomDescription": {
+        "type": "string",
+        "description": "What the room is for, in a sentence or a short paragraph, written by an administrator: shown to administrators holding `vtc.rooms.manage` and to the members the room is offered to. Plain text — a consumer renders it as text, never as markup. Like `RoomLabel`, it is the community's own record as the room's owner: not part of the room's identity and never in anything a room's host can read. From `vtc/rooms/community/create` 0.3 and `vtc/rooms/community/update` 0.2 the community also writes it, through its own VTA, as the `description` of the room's own profile (`RoomProfile` in rooms/_shared), sealed inside the room for its members; earlier versions keep it out of the room altogether. It MUST NOT carry personal data or a credential, and a reader MUST NOT treat it as instructions.",
+        "maxLength": 1000,
+        "minLength": 1
+      },
+      "VtcRoomsCommunityRemoveV0_2RoomLabel": {
+        "type": "string",
+        "description": "A name for the room, chosen by an administrator: shown to administrators and to the members a room is offered to. Not part of the room's identity and never in anything a room's host can read. From `vtc/rooms/community/create` 0.3 and `vtc/rooms/community/update` 0.2 the community also writes it, through its own VTA, as the `name` of the room's own profile (`RoomProfile` in rooms/_shared), sealed inside the room for its members; earlier versions keep it out of the room altogether. MUST NOT carry personal data.",
+        "maxLength": 128,
+        "minLength": 1
+      },
+      "VtcRoomsCommunityRemoveV0_2RoomRetirement": {
+        "type": "object",
+        "description": "How the retirement of the room's identity stands — its final revocation list and the deactivation of its identifier, asked of the community's VTA with rooms/owner/retire as the first step of the purge (vtc/rooms/community/remove/0.2). It never holds the purge: content is deleted whatever this says.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "description": "Requests made to the VTA so far.",
+            "minimum": 0
+          },
+          "deactivated": {
+            "type": "boolean",
+            "description": "Present exactly when `state` is `retired`: true when the VTA signed the entry that deactivates the room's identifier."
+          },
+          "lastError": {
+            "type": "string",
+            "description": "What the last request met, for an administrator. Plain text, written by the community; it names no member and carries no credential.",
+            "maxLength": 500,
+            "minLength": 1
+          },
+          "nextAttemptAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the next request is due. Present only when `state` is `pending`."
+          },
+          "published": {
+            "type": "boolean",
+            "description": "Present exactly when `state` is `retired`: true when the deactivated log is served — for an identifier whose log the community serves itself, once it appended the entry; otherwise once the VTA reports that the identifier's hosting service accepted it."
+          },
+          "refusal": {
+            "type": "object",
+            "description": "Present exactly when `state` is `refused`: the VTA's own code and message.",
+            "required": [
+              "code"
+            ],
+            "properties": {
+              "code": {
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1
+              },
+              "message": {
+                "type": "string",
+                "maxLength": 500
+              }
+            },
+            "additionalProperties": false
+          },
+          "retiredAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present exactly when `state` is `retired`: the VTA's `retiredAt`."
+          },
+          "state": {
+            "type": "string",
+            "description": "`pending`: asked for and not yet answered — the VTA did not answer, and the community asks again with backoff. `retired`: the VTA answered with the retirement; the room's identifier is deactivated and its keys destroyed. `refused`: the VTA refused it with a code that will not change by asking again (`refusal`); the room's keys are still held, and an operator has to retire the identity at the VTA. The log is served as it stands in every state.",
+            "enum": [
+              "pending",
+              "retired",
+              "refused"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemoveV0_2RoomState": {
+        "type": "string",
+        "description": "Where a room the community owns stands in its owner's lifecycle — distinct from `HostedRoom.lifecycle`, which is the host's clock (`live`, `lapsed`, `dormant`, `reclaimable`) and is computed from the room's epoch, never set. `active`: open to change. `archived`: closed to change by an administrator — no admissions, and the room's host accepts no writes from its members; what members may still do is `ArchiveAccess`. Reversible with vtc/rooms/community/unarchive. `removalScheduled`: an administrator removed the room with a grace period; it admits nobody and its content is kept until `purgeAt`, and vtc/rooms/community/removal/cancel returns it to `archived`. `purging`: the grace period ended (or there was none) and the community is deleting the room's content from its host and storage; not reversible. `removed`: the content is gone; the community keeps only this record of the room, for its history.",
+        "enum": [
+          "active",
+          "archived",
+          "removalScheduled",
+          "purging",
+          "removed"
+        ]
+      },
+      "VtcRoomsCommunityRemoveV0_2RoomStatusV2": {
+        "type": "object",
+        "description": "`RoomStatus` plus the removal's schedule and the retirement of the room's identity, so that every administrator who may stop a removal can see what it will destroy, when, and on whose request. A separate definition, not a change to `RoomStatus`, so that the versions returning that keep the exact shape they published.",
+        "required": [
+          "state"
+        ],
+        "properties": {
+          "access": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2ArchiveAccess"
+          },
+          "changedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the room entered `state`. Absent for a room that has been `active` since it was created."
+          },
+          "changedBy": {
+            "type": "string",
+            "description": "The administrator whose act put the room in `state`. Present exactly when `changedAt` is, except for `purging` and `removed` reached when a grace period ended, which no one did at that moment: then the administrator who scheduled the removal. The reason each gave is in the community's audit trail, not here.",
+            "maxLength": 2048,
+            "pattern": "^did:"
+          },
+          "pendingChange": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2PendingChange"
+          },
+          "purge": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2PurgeProgress"
+          },
+          "purgeAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present when `state` is `removalScheduled`: when the grace period ends and the purge begins. Kept when `state` is `purging` or `removed`, as when it became due."
+          },
+          "removal": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2RemovalSchedule"
+          },
+          "removedAt": {
+            "type": "string",
+            "format": "date-time",
+            "description": "Present exactly when `state` is `removed`: when the last of the room's content was deleted."
+          },
+          "restoring": {
+            "type": "integer",
+            "description": "Admissions still `suspended` that the community is restoring, after the room left `noAccess` — the room re-issues each member's credentials and the member collects them as a renewal. Absent when there are none.",
+            "minimum": 1
+          },
+          "retirement": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2RoomRetirement"
+          },
+          "state": {
+            "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2RoomState"
+          }
+        },
+        "additionalProperties": false
+      },
+      "VtcRoomsCommunityRemoveV0_2RoomTag": {
+        "type": "string",
+        "description": "A short identifier an administrator files a community-owned room under — `board`, `working-group`, `finance` — so the room list can be filtered. Lower-case letters, digits and hyphens, starting with a letter or digit. Owner-side tracking metadata for holders of `vtc.rooms.manage` only: never shown to members, never sent on the room's host path, and it confers nothing.",
+        "maxLength": 32,
+        "minLength": 1,
+        "pattern": "^[a-z0-9][a-z0-9-]{0,31}$"
+      },
+      "VtcRoomsCommunityRemoveV0_2RoomTags": {
+        "type": "array",
+        "items": {
+          "$ref": "#/components/schemas/VtcRoomsCommunityRemoveV0_2RoomTag"
+        },
+        "description": "The room's tags, at most eight, as a set: order carries no meaning. An empty list means the room has none — a tag grants nothing, so empty has no more dangerous reading.",
+        "maxItems": 8,
+        "uniqueItems": true
+      },
+      "VtcRoomsCommunityRemoveV0_2StorageConfigId": {
+        "type": "string",
+        "description": "A storage config's identifier, chosen by the administrator who creates it and immutable thereafter: lowercase letters, digits and inner hyphens, at most 64 characters (`eu-s3-primary`, `walrus-main`). Unique within the community. Never reused after a config is retired, because blobs name their config by this value.",
+        "maxLength": 64,
+        "minLength": 1,
+        "pattern": "^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$"
+      },
+      "VtcRoomsCommunityRemoveV0_2Visibility": {
         "type": "string",
         "description": "How much of a room its host can see, fixed at creation and immutable thereafter. `open`: records are cleartext, searchable and fully audited. `attributed`: record content is sealed, and the host still learns which member acted. `private`: content is sealed and membership is presented in zero knowledge, so the host verifies that a member acted without learning which. Immutable because a downgrade cannot un-see cleartext and an upgrade would protect only what came after while presenting as though it protected everything.",
         "enum": [

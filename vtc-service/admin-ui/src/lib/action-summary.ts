@@ -75,6 +75,15 @@ export const EVENT_REPORT_REVIEW_URI = "urn:openvtc:vtc:events:report-review";
 export const KIND_ROOM_DID_RETIREMENT_REVIEW = "rooms.didRetirement.review";
 export const ROOM_DID_RETIREMENT_REVIEW_URI =
   "urn:openvtc:vtc:rooms:did-retirement-review";
+/** An expedited removal of a community room, held for another holder of
+ *  `vtc.rooms.manage` to agree (`vtc/rooms/community/remove/0.2`, VTI-APV-025). */
+export const KIND_ROOM_REMOVAL_EXPEDITE = "rooms.community.removal.expedite";
+/** A community room's removal scheduled, moved or cancelled, told to every other
+ *  holder of `vtc.rooms.manage` (an acknowledge item). */
+export const KIND_ROOM_REMOVAL_NOTICE = "rooms.community.removal";
+/** The community's room-removal settings: a lowered minimum held for agreement,
+ *  or a change told to the other holders. */
+export const KIND_ROOM_REMOVAL_SETTINGS = "rooms.community.removal.settings";
 
 /** A direct admission the community's `admission` policy referred for
  *  approval: adding a member without a join request. */
@@ -202,7 +211,21 @@ export const PINNED_TEMPLATE_DIGESTS: Readonly<Record<string, string>> = Object.
     "zQmVyH2yStmxBktDuF8xcNy6hLhZXBuHAYF39fivkCqryRh",
   // A removed community room's DID the VTA has not deleted (#3179).
   [pinKey(KIND_ROOM_DID_RETIREMENT_REVIEW, ROOM_DID_RETIREMENT_REVIEW_URI)]:
-    "zQmdDJ4isetqF8rEw9mFbvQyZooprv4pZEWoPhmqj92y3Tk",
+    "zQmaKFiQhCTp8yvGqWQgkMSL22LsA28Ra1mXWA5Z1x6xSvH",
+  // A community room's removal: an expedited request, its notices, the settings
+  // (VTI-APV-025).
+  [pinKey(KIND_ROOM_REMOVAL_EXPEDITE, `${SPEC}/vtc/rooms/community/remove/0.2`)]:
+    "zQmcVndL8yfwgiJNRkAsnXzY1ZEzb4H8MLHPdmWBZDKGztA",
+  [pinKey(KIND_ROOM_REMOVAL_NOTICE, `${SPEC}/vtc/rooms/community/remove/0.2`)]:
+    "zQmSgMguyVnKnTs8aGA4r2yjmNVRQfh1qVkkdQjCvjnqAWb",
+  [pinKey(KIND_ROOM_REMOVAL_NOTICE, `${SPEC}/vtc/rooms/community/remove/0.1`)]:
+    "zQmYG9Vx7rRLUcb3wvBMXR8BnNaWBfoj6TtvkjJjncRv4Vr",
+  [pinKey(KIND_ROOM_REMOVAL_NOTICE, `${SPEC}/vtc/rooms/community/removal/cancel/0.2`)]:
+    "zQmZcC6xYqjDqhgm3iS7aHV4z9u89UAPZ9u4BZYynDrZ7jf",
+  [pinKey(KIND_ROOM_REMOVAL_NOTICE, `${SPEC}/vtc/rooms/community/removal/cancel/0.1`)]:
+    "zQmXLHtNTSm3KMuZMdKQLPpBXr7MG1pKrVyumFz3LQSSFug",
+  [pinKey(KIND_ROOM_REMOVAL_SETTINGS, `${SPEC}/vtc/rooms/community/removal/settings/update/0.1`)]:
+    "zQmVVMotzniykuxjJ1stSpzxrSk8kvMDK3egeHtu9JprGoX",
   // Direct admission, when the `admission` policy refers it for approval.
   [pinKey(KIND_MEMBER_ADMIT, MEMBERS_ADMIT_URI)]:
     "zQmbYVQV8iyGc9pCgXB3mD1s7dYXRYEBmHNyHcQnEkeaH6C",

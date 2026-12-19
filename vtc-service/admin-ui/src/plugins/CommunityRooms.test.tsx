@@ -9,6 +9,7 @@ import {
   COMMUNITY_ROOMS_REMOVE_TASK,
   COMMUNITY_ROOMS_UNARCHIVE_TASK,
   archivePreview,
+  isExpedited,
   lifecycleOutcome,
   roomStateLabel,
   COMMUNITY_ROOMS_GET_TASK,
@@ -1113,6 +1114,29 @@ describe("a room's owner lifecycle", () => {
     for (const name of [/Edit details/, /Add a member/, /^Remove$/, /Archive/, /Unarchive/, /Cancel removal/]) {
       expect(screen.queryByRole("button", { name })).toBeNull();
     }
+  });
+
+  it("tells an expedited removal from one at or after the community's minimum (VTI-APV-025)", () => {
+    const settings = { minimumGraceDays: 7, defaultGraceDays: 30 };
+    expect(isExpedited(null, settings)).toBe(false);
+    expect(isExpedited(7, settings)).toBe(false);
+    expect(isExpedited(0, settings)).toBe(true);
+    expect(isExpedited(0, { minimumGraceDays: 0, defaultGraceDays: 0 })).toBe(false);
+    // A scheduled removal keeps the minimum from its first request.
+    const now = Date.parse("2026-12-10T00:00:00Z");
+    const removal = { minimumPurgeAt: "2026-12-12T00:00:00Z" };
+    expect(isExpedited(1, settings, removal, now)).toBe(true);
+    expect(isExpedited(2, settings, removal, now)).toBe(false);
+    expect(isExpedited(1, undefined)).toBe(false);
+    // While a lowering is pending the stored default may sit below the minimum in force:
+    // a removal naming none is given the minimum, never an expedited removal.
+    expect(isExpedited(null, { minimumGraceDays: 7, defaultGraceDays: 2 })).toBe(false);
+    expect(
+      refusalFix({
+        code: "vtc/rooms/community/remove:graceBelowMinimum",
+        details: { minimumGraceDays: 7, minimumPurgeAt: "2026-12-17T00:00:00Z" },
+      }),
+    ).toMatch(/minimum delay before a purge is 7 day\(s\), so not before 2026-12-17/);
   });
 
   it("names the fix for a change the room's state does not allow", () => {

@@ -98,6 +98,16 @@ pub const KIND_VETTING_REVIEW: &str = "vetting.withdrawal.review";
 pub const KIND_EVENT_REPORT_REVIEW: &str = "events.report.review";
 /// A removed community room whose DID the community's VTA has not deleted (#3179).
 pub const KIND_ROOM_DID_RETIREMENT_REVIEW: &str = "rooms.didRetirement.review";
+/// An expedited removal of a community room, held for another holder of
+/// `vtc.rooms.manage` to agree (`vtc/rooms/community/remove/0.2` item 6, VTI-APV-025).
+pub const KIND_ROOM_REMOVAL_EXPEDITE: &str = "rooms.community.removal.expedite";
+/// A community room scheduled, rescheduled or no longer scheduled for removal, told to
+/// every other holder of `vtc.rooms.manage` (`remove/0.2` item 8, `removal/cancel/0.2`).
+pub const KIND_ROOM_REMOVAL_NOTICE: &str = "rooms.community.removal";
+/// The community's room-removal settings: a lowering of the minimum held for another
+/// holder's agreement, or a change told to them
+/// (`vtc/rooms/community/removal/settings/update/0.1`, VTI-APV-025).
+pub const KIND_ROOM_REMOVAL_SETTINGS: &str = "rooms.community.removal.settings";
 
 /// A direct admission the `admission` policy referred for approval: adding a
 /// member without a join request (`vtc/members/admit/0.1`).
@@ -197,6 +207,23 @@ const ROLES_DEFINE: &str = "https://trusttasks.org/spec/vtc/roles/define/0.1";
 const ROLES_DELETE: &str = "https://trusttasks.org/spec/vtc/roles/delete/0.1";
 const BACKUP_FINALIZE_IMPORT: &str = "https://trusttasks.org/spec/backup/finalize-import/0.1";
 const MEMBERS_ADMIT: &str = crate::trust_tasks::admission_tasks::ADMIT_TYPE;
+/// `vtc/rooms/community/remove/0.1`, still served.
+#[allow(deprecated)]
+pub(crate) const ROOM_REMOVE_V0_1: &str =
+    <vti_specs::vtc::rooms::community::remove::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// `vtc/rooms/community/remove/0.2`.
+pub(crate) const ROOM_REMOVE: &str =
+    <vti_specs::vtc::rooms::community::remove::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// `vtc/rooms/community/removal/cancel/0.1`, still served.
+#[allow(deprecated)]
+pub(crate) const ROOM_REMOVAL_CANCEL_V0_1: &str =
+    <vti_specs::vtc::rooms::community::removal::cancel::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// `vtc/rooms/community/removal/cancel/0.2`.
+pub(crate) const ROOM_REMOVAL_CANCEL: &str =
+    <vti_specs::vtc::rooms::community::removal::cancel::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+/// `vtc/rooms/community/removal/settings/update/0.1`.
+pub const ROOM_REMOVAL_SETTINGS_UPDATE: &str =
+    <vti_specs::vtc::rooms::community::removal::settings::update::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 const MEMBERS_MAKE_MEMBERSHIP: &str = crate::trust_tasks::admission_tasks::MAKE_MEMBERSHIP_TYPE;
 // The storage operations this build parks, at the versions it serves.
 const STORAGE_CREATE: &str = crate::trust_tasks::storage_tasks::CREATE_TYPE;
@@ -407,10 +434,32 @@ const EVENT_REPORT_REVIEW_EFFECT: &str = "A member reported the event {title} ({
                                          cancelled; dismissing it leaves the event as it is. \
                                          Who reported it is not shown here.";
 
-const ROOM_DID_RETIREMENT_REVIEW_EFFECT: &str = "The community room {label} was removed and its content purged, but its DID {roomId} and \
-     its keys are still held by the community's VTA, which keeps collecting messages for it. \
-     The VTA answered: {outcome}. {instructions} Approving asks the VTA again now; declining \
-     dismisses this item, and the community keeps asking by itself every day.";
+const ROOM_REMOVAL_EXPEDITE_EFFECT: &str = "An administrator asked to purge the community room {roomId} \
+     sooner than the community's stated minimum: a grace period of {graceDays} day(s) from now \
+     (absent: the community's default). It is scheduled at the minimum until you agree. \
+     Agreeing brings the purge forward — at once, if that grace period has already run — and \
+     the room's content is then destroyed and its identity retired; it cannot be undone once \
+     the purge begins. Declining leaves the removal scheduled at the minimum, which any \
+     administrator may still cancel. The reason given: {reason}";
+
+const ROOM_REMOVAL_NOTICE_EFFECT: &str = "The removal of the community room {roomId} was \
+     scheduled, moved or cancelled by the request shown here (grace period {graceDays} day(s); \
+     absent: the community's default, or a cancellation). When it purges, the room's content \
+     is destroyed and its identity retired. Read the room for its purge time and the \
+     community's minimum; until the purge begins any administrator holding vtc.rooms.manage \
+     may cancel it (vtc/rooms/community/removal/cancel). The reason given: {reason}";
+
+const ROOM_REMOVAL_SETTINGS_EFFECT: &str = "The community's rules for removing its rooms change \
+     to a minimum grace period of {minimumGraceDays} day(s) and a default of \
+     {defaultGraceDays} day(s). A lower minimum lets a removal requested from then on purge \
+     sooner; a removal already scheduled keeps the minimum it was requested under. The \
+     reason given: {reason}";
+
+const ROOM_DID_RETIREMENT_REVIEW_EFFECT: &str = "The community room {label} was removed and its content purged, but the community's VTA \
+     has not retired it (`rooms/owner/retire`): its DID {roomId} is not deactivated, and the \
+     VTA still holds its keys and keeps collecting messages for it. The VTA answered: \
+     {outcome}. {instructions} Approving asks the VTA again now; declining dismisses this \
+     item, and the community keeps asking by itself every day.";
 
 /// Every template this build renders.
 pub const TEMPLATES: &[Template] = &[
@@ -1098,9 +1147,75 @@ pub const TEMPLATES: &[Template] = &[
         ],
     },
     Template {
+        kind: KIND_ROOM_REMOVAL_EXPEDITE,
+        type_uri: ROOM_REMOVE,
+        title: "Bring forward the removal of the community room {roomId}",
+        effect: ROOM_REMOVAL_EXPEDITE_EFFECT,
+        fields: &[
+            f("roomId", "/roomId", "text"),
+            f("graceDays", "/graceDays", "text"),
+            f("reason", "/reason", "text"),
+        ],
+    },
+    Template {
+        kind: KIND_ROOM_REMOVAL_NOTICE,
+        type_uri: ROOM_REMOVE,
+        title: "The community room {roomId} is scheduled for removal",
+        effect: ROOM_REMOVAL_NOTICE_EFFECT,
+        fields: &[
+            f("roomId", "/roomId", "text"),
+            f("graceDays", "/graceDays", "text"),
+            f("reason", "/reason", "text"),
+        ],
+    },
+    Template {
+        kind: KIND_ROOM_REMOVAL_NOTICE,
+        type_uri: ROOM_REMOVE_V0_1,
+        title: "The community room {roomId} is scheduled for removal",
+        effect: ROOM_REMOVAL_NOTICE_EFFECT,
+        fields: &[
+            f("roomId", "/roomId", "text"),
+            f("graceDays", "/graceDays", "text"),
+            f("reason", "/reason", "text"),
+        ],
+    },
+    Template {
+        kind: KIND_ROOM_REMOVAL_NOTICE,
+        type_uri: ROOM_REMOVAL_CANCEL,
+        title: "The removal of the community room {roomId} was cancelled",
+        effect: ROOM_REMOVAL_NOTICE_EFFECT,
+        fields: &[
+            f("roomId", "/roomId", "text"),
+            f("graceDays", "/graceDays", "text"),
+            f("reason", "/reason", "text"),
+        ],
+    },
+    Template {
+        kind: KIND_ROOM_REMOVAL_NOTICE,
+        type_uri: ROOM_REMOVAL_CANCEL_V0_1,
+        title: "The removal of the community room {roomId} was cancelled",
+        effect: ROOM_REMOVAL_NOTICE_EFFECT,
+        fields: &[
+            f("roomId", "/roomId", "text"),
+            f("graceDays", "/graceDays", "text"),
+            f("reason", "/reason", "text"),
+        ],
+    },
+    Template {
+        kind: KIND_ROOM_REMOVAL_SETTINGS,
+        type_uri: ROOM_REMOVAL_SETTINGS_UPDATE,
+        title: "Set the community's room-removal minimum to {minimumGraceDays} day(s)",
+        effect: ROOM_REMOVAL_SETTINGS_EFFECT,
+        fields: &[
+            f("minimumGraceDays", "/minimumGraceDays", "text"),
+            f("defaultGraceDays", "/defaultGraceDays", "text"),
+            f("reason", "/reason", "text"),
+        ],
+    },
+    Template {
         kind: KIND_ROOM_DID_RETIREMENT_REVIEW,
         type_uri: ROOM_DID_RETIREMENT_REVIEW_URI,
-        title: "Retire the DID of the removed room {label}",
+        title: "Retire the removed room {label}",
         effect: ROOM_DID_RETIREMENT_REVIEW_EFFECT,
         fields: &[
             f("roomId", "/roomId", "did"),
@@ -1369,9 +1484,39 @@ pub const PINNED: &[(&str, &str, &str)] = &[
         "zQmVyH2yStmxBktDuF8xcNy6hLhZXBuHAYF39fivkCqryRh",
     ),
     (
+        KIND_ROOM_REMOVAL_EXPEDITE,
+        ROOM_REMOVE,
+        "zQmcVndL8yfwgiJNRkAsnXzY1ZEzb4H8MLHPdmWBZDKGztA",
+    ),
+    (
+        KIND_ROOM_REMOVAL_NOTICE,
+        ROOM_REMOVE,
+        "zQmSgMguyVnKnTs8aGA4r2yjmNVRQfh1qVkkdQjCvjnqAWb",
+    ),
+    (
+        KIND_ROOM_REMOVAL_NOTICE,
+        ROOM_REMOVE_V0_1,
+        "zQmYG9Vx7rRLUcb3wvBMXR8BnNaWBfoj6TtvkjJjncRv4Vr",
+    ),
+    (
+        KIND_ROOM_REMOVAL_NOTICE,
+        ROOM_REMOVAL_CANCEL,
+        "zQmZcC6xYqjDqhgm3iS7aHV4z9u89UAPZ9u4BZYynDrZ7jf",
+    ),
+    (
+        KIND_ROOM_REMOVAL_NOTICE,
+        ROOM_REMOVAL_CANCEL_V0_1,
+        "zQmXLHtNTSm3KMuZMdKQLPpBXr7MG1pKrVyumFz3LQSSFug",
+    ),
+    (
+        KIND_ROOM_REMOVAL_SETTINGS,
+        ROOM_REMOVAL_SETTINGS_UPDATE,
+        "zQmVVMotzniykuxjJ1stSpzxrSk8kvMDK3egeHtu9JprGoX",
+    ),
+    (
         KIND_ROOM_DID_RETIREMENT_REVIEW,
         ROOM_DID_RETIREMENT_REVIEW_URI,
-        "zQmdDJ4isetqF8rEw9mFbvQyZooprv4pZEWoPhmqj92y3Tk",
+        "zQmaKFiQhCTp8yvGqWQgkMSL22LsA28Ra1mXWA5Z1x6xSvH",
     ),
     (
         KIND_MEMBER_ADMIT,
