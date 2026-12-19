@@ -789,6 +789,33 @@ impl ReadyGrant {
         }
     }
 
+    /// A consent waived in single-administrator mode, for tests of where it is spent:
+    /// spending it writes the `consentWaived` row.
+    #[cfg(test)]
+    pub(crate) fn waived_for_test(act: Act, requester: &str, subject: &str) -> Self {
+        let payload = serde_json::json!({ "test": true });
+        let waiver = crate::admin_actions::Waiver::new(
+            act,
+            act.default_stake(),
+            requester,
+            subject,
+            Operation {
+                type_uri: "https://trusttasks.org/spec/vtc/rooms/community/removal/settings/update/0.1",
+                payload: &payload,
+            },
+            "a test",
+            crate::acl::bound_step_up::StepUpEvidence {
+                kind: "webauthn".into(),
+                credential_id: "00".into(),
+                bound_to: "00".into(),
+            },
+        )
+        .expect("a waiver");
+        Self {
+            ready: Ready::Waived(Box::new(waiver)),
+        }
+    }
+
     /// Whether this is single-administrator mode's waiver rather than other
     /// administrators' consent.
     pub fn is_waived(&self) -> bool {

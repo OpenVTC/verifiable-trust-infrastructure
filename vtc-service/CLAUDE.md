@@ -423,6 +423,10 @@ When adding a flow, add it here and a line to the root index.
   the re-check and before the write — never before the call. An expedite is credited to
   its own requester (the approved action's, or the signer), never `removal.requested_by`,
   which a reschedule keeps as the first requester: audit actor, notice exclusion and text.
+  An approved expedite runs only while the removal's `expediteActionId` is that action
+  (`bring_forward` re-checks under the lock) — the state pin alone cannot tell two
+  expedites of one removal apart; a superseded action is closed only after the write that
+  supersedes it lands.
 - **Code**: `vtc-service/src/rooms/{community,community_profile,community_lifecycle,community_removal}.rs`,
   `vtc-service/src/trust_tasks/community_room_tasks.rs`,
   `cnm-cli/src/rooms.rs` (`cnm rooms …`).

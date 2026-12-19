@@ -461,7 +461,8 @@ is refused only the ciphertext.
   | single-administrator mode | the requester's passkey bound to the request brings it forward at once (`expedited`, under `singleAdministratorMode`), audited at `Critical` and as `removalExpedited` |
   | nobody else could agree | refused `graceBelowMinimum`, naming the minimum and the earliest purge |
 
-  A later expedited request replaces one still waiting. `remove/0.1` stays served and is
+  A later expedited request replaces one still waiting; an approval of the one it
+  replaced, or of one whose removal was cancelled, never runs. `remove/0.1` stays served and is
   held to the same minimum; an expedited removal needs `remove/0.2`. With a minimum of 0 —
   for content the community must not keep a day longer — `--now` purges at once.
 - **The other administrators are told.** Each removal scheduled (an expedited one held at

@@ -3322,9 +3322,15 @@ async fn remove_room_judged(
             // Item 7: another administrator agreed, and the approved action runs this
             // document again.
             Some(action_id) => {
-                // The removal agreed to is gone: answered as a move, never re-judged — the
-                // approval was for that removal.
-                let Some(r) = room.status.removal.clone() else {
+                // The approval was for the expedite this removal holds: a removal that holds
+                // another (superseded, or cancelled and requested again) is answered as a
+                // move, never re-judged. `bring_forward` checks it again under the lock.
+                let Some(r) = room
+                    .status
+                    .removal
+                    .clone()
+                    .filter(|r| r.expedite_action_id.as_deref() == Some(action_id.as_str()))
+                else {
                     return lifecycle_refusal(
                         state,
                         &doc,
@@ -3355,7 +3361,7 @@ async fn remove_room_judged(
                 let out = match lc::bring_forward(
                     state,
                     &room_id,
-                    &r.requested_at,
+                    &action_id,
                     purge_at,
                     "agreement",
                     &expediter,
@@ -3374,14 +3380,8 @@ async fn remove_room_judged(
             // agreement (VTI-APV-022, VTI-APV-025 item 4); spending it audits at `Critical`.
             None => {
                 let mut removal = removal;
-                if let Some(id) = removal.expedite_action_id.take() {
-                    let _ = crate::admin_actions::removal_notices::close(
-                        state,
-                        &id,
-                        "replaced: the removal was brought forward in single-administrator mode",
-                    )
-                    .await;
-                }
+                // Closed only once the schedule lands: a room that moved changes nothing.
+                let superseded = removal.expedite_action_id.take();
                 removal.requested_purge_at = None;
                 removal.expedited = true;
                 removal.expedited_under = Some("singleAdministratorMode".into());
@@ -3407,6 +3407,14 @@ async fn remove_room_judged(
                     }
                 };
                 crate::admin_actions::record_effect(state).await;
+                if let Some(id) = superseded {
+                    let _ = crate::admin_actions::removal_notices::close(
+                        state,
+                        &id,
+                        "replaced: the removal was brought forward in single-administrator mode",
+                    )
+                    .await;
+                }
                 if let Some(room) = &out.room {
                     lc::audit_expedited_alone(state, room, &actor.did).await;
                 }

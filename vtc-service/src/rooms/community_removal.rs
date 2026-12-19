@@ -485,3 +485,65 @@ pub fn expedited_purge_summary(
         removal.requested_by,
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::acl::admin_consent::ReadyGrant;
+    use crate::rooms::community_lifecycle::tests::{audited_vtc, waivers_audited};
+
+    /// A settings change refused as a conflict leaves the agreement (here a waiver)
+    /// unspent: no `consentWaived` row; the same grant on a current judgement is spent
+    /// with the write (VTI-APV-025, VTI-APV-022).
+    #[tokio::test]
+    async fn a_settings_conflict_leaves_the_grant_unspent() {
+        let vtc = audited_vtc().await;
+        let state = &vtc.state;
+        let waived =
+            || ReadyGrant::waived_for_test(Act::LowerRoomRemovalMinimum, "did:key:z6MkA", SUBJECT);
+        write(
+            state,
+            "did:key:z6MkA",
+            7,
+            14,
+            30,
+            Takes::Now,
+            "r",
+            "raise".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        let stale = write(
+            state,
+            "did:key:z6MkA",
+            7,
+            3,
+            30,
+            Takes::Now,
+            "r",
+            "lower".into(),
+            Some(waived()),
+        )
+        .await;
+        assert!(matches!(stale, Err(AppError::Conflict(_))), "{stale:?}");
+        assert_eq!(waivers_audited(state).await, 0);
+        assert_eq!(load(state).await.unwrap().minimum_grace_days, 14);
+
+        let (_, after) = write(
+            state,
+            "did:key:z6MkA",
+            14,
+            3,
+            30,
+            Takes::Now,
+            "r",
+            "lower".into(),
+            Some(waived()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(after.minimum_grace_days, 3);
+        assert_eq!(waivers_audited(state).await, 1);
+    }
+}

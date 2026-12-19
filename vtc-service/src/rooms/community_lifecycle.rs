@@ -832,11 +832,19 @@ pub async fn update_removal(
 /// `removalExpedited` as `expediter` — who asked for the expedite, not necessarily who
 /// first requested the removal — naming `approver`. `grant` (the approved action's) is
 /// spent under the room lock once the removal is confirmed, before the write.
+///
+/// `action_id` is the approved action: brought forward only while the room's removal
+/// still holds that action as its expedite (`expediteActionId`). An expedite superseded by
+/// a later one, or one whose removal was cancelled (and perhaps requested again), is
+/// `Moved` even if closing it failed and it was approved after all — never applied to a
+/// removal it was not held for. (The action's state pin also ties it to the removal's
+/// `requestedAt` as it was held; this is the check that tells two expedites of one
+/// removal apart.)
 #[allow(clippy::too_many_arguments)]
 pub async fn bring_forward(
     state: &AppState,
     room_id: &str,
-    requested_at: &str,
+    action_id: &str,
     purge_at: SystemTime,
     under: &str,
     expediter: &str,
@@ -858,14 +866,16 @@ pub async fn bring_forward(
             .status
             .removal
             .as_mut()
-            .filter(|r| r.requested_at == requested_at)
+            .filter(|r| r.expedite_action_id.as_deref() == Some(action_id))
         else {
-            // Cancelled and requested again: another removal, not the one agreed to.
+            // Not the expedite this removal holds: superseded, or its removal cancelled
+            // (and perhaps requested again) — never the one agreed to.
             return Err(Refusal::Moved(room.status.state));
         };
         if let Some(grant) = grant {
             grant.spend(state).await?;
         }
+        let requested_at = removal.requested_at.clone();
         removal.expedited = true;
         removal.expedited_under = Some(under.to_string());
         removal.expedite_action_id = None;
@@ -885,10 +895,11 @@ pub async fn bring_forward(
             ),
         });
         audit(state, expediter, row).await;
-        room
+        (room, requested_at)
     };
+    let (room, requested_at) = room;
     if purge_at <= now {
-        begin_purge(state, room_id, now, Some(requested_at)).await?;
+        begin_purge(state, room_id, now, Some(&requested_at)).await?;
     }
     hint();
     Ok(Outcome {
@@ -2252,7 +2263,7 @@ fn bounded(s: &str, max: usize) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2449,6 +2460,172 @@ mod tests {
             now,
         );
         assert!(!room.status.retirement_needs_authority());
+    }
+
+    /// A community whose rooms are on, with an audit writer, and the number of
+    /// `consentWaived` rows its audit log holds.
+    pub(crate) async fn audited_vtc() -> crate::test_support::TestVtc {
+        crate::test_support::TestVtc::builder()
+            .with_audit(true)
+            .with_community_rooms(crate::config::CommunityRoomsConfig {
+                context: "vtc".into(),
+                webvh_server: Some("hosting".into()),
+                mediator_did: Some("did:example:mediator".into()),
+                authority_valid_days: None,
+                authority_renew_within_days: None,
+                removal_grace_days: None,
+                removal_minimum_grace_days: Some(7),
+            })
+            .build()
+            .await
+    }
+
+    pub(crate) async fn waivers_audited(state: &AppState) -> usize {
+        state
+            .audit_ks
+            .prefix_iter_raw(Vec::new())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(_, raw)| String::from_utf8_lossy(raw).contains("consentWaived"))
+            .count()
+    }
+
+    fn stored_room(state: RoomState) -> OwnedRoom {
+        let mut room: OwnedRoom = serde_json::from_value(json!({
+            "roomId": "did:webvh:Qm:example.com:room", "label": "r", "visibility": "open",
+            "signingKeyId": "k", "createdBy": "a", "createdAt": "2026-01-01T00:00:00Z",
+            "ownerAuthorityValidUntil": "2027-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        room.status.state = state;
+        room.status.access = Some(Access::NoAccess);
+        room
+    }
+
+    /// A schedule whose room moved since it was judged spends nothing: no `consentWaived`
+    /// row for a waiver that authorized nothing (VTI-APV-022, VTI-APV-025).
+    #[tokio::test]
+    async fn a_schedule_whose_room_moved_leaves_its_waiver_unspent() {
+        let vtc = audited_vtc().await;
+        let state = &vtc.state;
+        let room = stored_room(RoomState::Archived);
+        put_room(state, &room).await.unwrap();
+        let judged = Judged {
+            state: RoomState::RemovalScheduled,
+            requested_at: Some("2026-01-01T00:00:00Z".into()),
+        };
+        let grant = crate::acl::admin_consent::ReadyGrant::waived_for_test(
+            crate::acl::admin_consent::Act::ExpediteRoomRemoval,
+            "did:key:z6MkA",
+            &room.room_id,
+        );
+        let out = schedule(
+            state,
+            &room.room_id,
+            &judged,
+            vti_rooms::clock::now(),
+            RemovalRecord::new(vti_rooms::clock::now(), "did:key:z6MkA", 7),
+            "did:key:z6MkA",
+            "r",
+            Some(grant),
+        )
+        .await;
+        assert!(
+            matches!(out, Err(Refusal::Moved(RoomState::Archived))),
+            "{out:?}"
+        );
+        assert_eq!(waivers_audited(state).await, 0);
+        let kept = state
+            .community_rooms
+            .room(&room.room_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.status.state, RoomState::Archived);
+    }
+
+    /// An approved expedite is brought forward only while the room's removal holds that
+    /// very action: one superseded by a later expedite, or whose removal was cancelled, is
+    /// `Moved` and spends nothing (remove/0.2 item 7).
+    #[tokio::test]
+    async fn bring_forward_applies_only_the_expedite_the_removal_holds() {
+        let vtc = audited_vtc().await;
+        let state = &vtc.state;
+        let now = vti_rooms::clock::now();
+        let mut room = stored_room(RoomState::RemovalScheduled);
+        let mut removal = RemovalRecord::new(now, "did:key:z6MkA", 7);
+        removal.expedite_action_id = Some("act-later".into());
+        let minimum_at = removal.minimum_purge_at.clone();
+        room.status.purge_at = Some(minimum_at.clone());
+        room.status.removal = Some(removal);
+        put_room(state, &room).await.unwrap();
+        let waived = || {
+            crate::acl::admin_consent::ReadyGrant::waived_for_test(
+                crate::acl::admin_consent::Act::ExpediteRoomRemoval,
+                "did:key:z6MkB",
+                "did:webvh:Qm:example.com:room",
+            )
+        };
+        // Superseded: the removal holds a later expedite.
+        let out = bring_forward(
+            state,
+            &room.room_id,
+            "act-earlier",
+            now,
+            "agreement",
+            "did:key:z6MkB",
+            Some("did:key:z6MkC"),
+            Some(waived()),
+        )
+        .await;
+        assert!(matches!(out, Err(Refusal::Moved(_))), "{out:?}");
+        // Cancelled: the room is archived again.
+        let mut cancelled = room.clone();
+        cancelled.status = OwnerStatus {
+            state: RoomState::Archived,
+            access: Some(Access::NoAccess),
+            ..Default::default()
+        };
+        put_room(state, &cancelled).await.unwrap();
+        let out = bring_forward(
+            state,
+            &room.room_id,
+            "act-later",
+            now,
+            "agreement",
+            "did:key:z6MkB",
+            Some("did:key:z6MkC"),
+            Some(waived()),
+        )
+        .await;
+        assert!(
+            matches!(out, Err(Refusal::Moved(RoomState::Archived))),
+            "{out:?}"
+        );
+        assert_eq!(waivers_audited(state).await, 0);
+        // Nothing moved the room.
+        put_room(state, &room).await.unwrap();
+        let out = bring_forward(
+            state,
+            &room.room_id,
+            "act-earlier",
+            now,
+            "agreement",
+            "did:key:z6MkB",
+            None,
+            None,
+        )
+        .await;
+        assert!(out.is_err());
+        let kept = state
+            .community_rooms
+            .room(&room.room_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.status.purge_at.as_deref(), Some(minimum_at.as_str()));
+        assert!(!kept.status.removal.unwrap().expedited);
     }
 
     #[test]

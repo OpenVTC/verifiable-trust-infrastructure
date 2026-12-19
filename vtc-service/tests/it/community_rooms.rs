@@ -6031,6 +6031,124 @@ async fn an_expedite_alone_is_credited_to_its_own_requester() {
     assert_eq!(rows[0]["actor_did_plain"], b.did, "{}", rows[0]);
 }
 
+/// Put the closed action `id` back open, as if closing it had failed (the community closes
+/// a superseded or cancelled expedite best-effort).
+async fn reopen_action(fix: &Fixture, id: &str) {
+    let ks = &fix.vtc.state.admin_actions_ks;
+    let key = format!("action:{id}");
+    let mut rec: Value = ks.get(key.clone()).await.unwrap().expect("the action");
+    rec["status"] = json!("open");
+    for k in ["closedAt", "closedReason", "closedMessage", "closedBy"] {
+        rec.as_object_mut().unwrap().remove(k);
+    }
+    ks.insert(key, &rec).await.unwrap();
+}
+
+/// B's expedite is held as X; A cancels the removal and closing X fails; A later schedules a
+/// new removal. C approving the stale X must not purge the new removal, and X does not
+/// complete (remove/0.2 item 7, VTI-APV-025).
+#[tokio::test]
+async fn a_stale_expedite_approved_after_a_cancel_never_purges_a_later_removal() {
+    let mut fix = fixture_with_minimum(7).await;
+    let b = crate::common::signed::admin(&fix.vtc).await;
+    let c = crate::common::signed::admin(&fix.vtc).await;
+    fix.gesturer.enrol(&fix.vtc, &b.did).await;
+    let room = archived(&mut fix).await;
+    let reply = through_step_up(
+        &mut fix,
+        &b,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 0, "reason": "now" }),
+    )
+    .await;
+    let x = crate::common::second_party::parked_action(&reply).expect("held for agreement");
+    let cancelled = call_as(
+        &fix,
+        &fix.admin,
+        CANCEL_V2,
+        json!({ "roomId": room, "reason": "keep it" }),
+    )
+    .await;
+    assert_eq!(
+        cancelled["payload"]["room"]["status"]["state"], "archived",
+        "{cancelled}"
+    );
+    reopen_action(&fix, &x).await;
+    let (_, r) = admin_call(
+        &mut fix,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 30, "reason": "later" }),
+    )
+    .await;
+    assert_eq!(
+        r["payload"]["room"]["status"]["state"], "removalScheduled",
+        "{r}"
+    );
+
+    // The action's state pin (the removal's `requestedAt` when X was held) already closes
+    // X once anyone reads it; approve it if it is still offered.
+    if action_of(&fix, &c, &x).await["challenge"].is_string() {
+        let _ = crate::common::second_party::decide(&fix.vtc, &c, &x, "approve").await;
+    }
+    let st = status_v2(&fix, &room).await;
+    assert_eq!(st["state"], "removalScheduled", "{st}");
+    assert_ne!(st["removal"]["expedited"], true, "{st}");
+    let purge_at = affinidi_time::parse_rfc3339(st["purgeAt"].as_str().unwrap()).unwrap();
+    assert!(
+        purge_at > SystemTime::now() + vtc_service::clock::days(29),
+        "{st}"
+    );
+    let action = action_of(&fix, &c, &x).await;
+    assert!(
+        !matches!(action["status"].as_str(), Some("open" | "completed")),
+        "{action}"
+    );
+}
+
+/// An expedite superseded by a later one of the same removal — closing it having failed —
+/// and approved afterwards does not run: the removal holds the later one (remove/0.2
+/// item 7).
+#[tokio::test]
+async fn a_superseded_expedite_approved_afterwards_does_not_run() {
+    let mut fix = fixture_with_minimum(7).await;
+    let b = crate::common::signed::admin(&fix.vtc).await;
+    let c = crate::common::signed::admin(&fix.vtc).await;
+    fix.gesturer.enrol(&fix.vtc, &b.did).await;
+    let room = archived(&mut fix).await;
+    let reply = through_step_up(
+        &mut fix,
+        &b,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 0, "reason": "now" }),
+    )
+    .await;
+    let first = crate::common::second_party::parked_action(&reply).expect("held for agreement");
+    let reply = through_step_up(
+        &mut fix,
+        &b,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 1, "reason": "tomorrow" }),
+    )
+    .await;
+    let later = crate::common::second_party::parked_action(&reply).expect("held for agreement");
+    assert_ne!(first, later);
+    reopen_action(&fix, &first).await;
+    let st = status_v2(&fix, &room).await;
+    assert_eq!(st["removal"]["expediteActionId"], later.as_str(), "{st}");
+    let minimum = st["removal"]["minimumPurgeAt"].clone();
+
+    let _ = crate::common::second_party::decide(&fix.vtc, &c, &first, "approve").await;
+    let st = status_v2(&fix, &room).await;
+    assert_eq!(st["state"], "removalScheduled", "{st}");
+    assert_eq!(st["purgeAt"], minimum, "{st}");
+    assert_eq!(st["removal"]["expediteActionId"], later.as_str(), "{st}");
+    let action = action_of(&fix, &c, &first).await;
+    assert!(
+        !matches!(action["status"].as_str(), Some("open" | "completed")),
+        "{action}"
+    );
+}
+
 /// Every live, unsuspended holder of `vtc.rooms.manage` is told of a removal — any of them
 /// may cancel it — including one holding no approve authority (VTI-APV-025, remove/0.2
 /// item 8).
