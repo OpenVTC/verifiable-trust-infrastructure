@@ -479,20 +479,23 @@ impl OwnerStatus {
     }
 
     /// Whether the community must go on renewing its own authority over this room for its
-    /// retirement (`remove/0.2` item 14): until the VTA retired it, or refused it with a
-    /// code renewing cannot change. A refusal for lapsed authority (`noAuthority`) is the
-    /// one renewing fixes, so it keeps renewing through that one.
+    /// retirement (`remove/0.2` item 14): until the room is retired. Whatever the VTA
+    /// refused with, the lifecycle worker keeps asking — an upgraded VTA, the manual
+    /// retirement, a verified entry or a transient refusal can each let the next attempt
+    /// succeed — and every attempt needs the authority in force, so no refusal stops the
+    /// renewal. A room retired before `room_retired` was recorded is settled by its note.
     pub fn retirement_needs_authority(&self) -> bool {
         if self.room_retired.is_some() {
             return false;
         }
-        match self
-            .did_retirement_pending
-            .as_ref()
-            .and_then(|p| p.refusal.as_ref())
-        {
-            Some(r) => r.code == "noAuthority",
-            None => true,
+        match (&self.did_retirement, &self.did_retirement_pending) {
+            // Still being asked for, whatever the last refusal was.
+            (_, Some(_)) => true,
+            // Not asked for yet.
+            (None, None) => true,
+            // Settled before retries were recorded: retired, unless the worker is about
+            // to backfill it as not retired.
+            (Some(note), None) => note.starts_with("not retired"),
         }
     }
 
@@ -525,6 +528,11 @@ impl OwnerStatus {
 pub enum Refusal {
     /// The room is not in a state this transition starts from.
     WrongState(RoomState),
+    /// The room is still in a state the transition starts from, but not the one the
+    /// request was judged against (another request moved it meanwhile): nothing was
+    /// written. A removal re-judges once; never answered as `wrongState`, whose details
+    /// cannot name a removable state (`remove/0.2`).
+    Moved(RoomState),
     /// The community's VTA, or the host behind it, did not do what was asked. With a
     /// [`Pending`] recorded, the worker finishes the change.
     Holder(HolderError),
@@ -746,7 +754,7 @@ pub async fn schedule(
         other => return Err(Refusal::WrongState(other)),
     }
     if Judged::of(&room) != *judged {
-        return Err(Refusal::WrongState(from.state));
+        return Err(Refusal::Moved(from.state));
     }
     let now = vti_rooms::clock::now();
     let target = if purge_at <= now {
@@ -825,8 +833,11 @@ pub async fn bring_forward(
     let room = {
         let _guard = cr.lock().await;
         let mut room = finish_pending_locked(state, room_id).await?;
-        if room.status.state != RoomState::RemovalScheduled {
-            return Err(Refusal::WrongState(room.status.state));
+        match room.status.state {
+            RoomState::RemovalScheduled => {}
+            // Cancelled meanwhile: the removal agreed to is gone.
+            RoomState::Archived => return Err(Refusal::Moved(room.status.state)),
+            other => return Err(Refusal::WrongState(other)),
         }
         let Some(removal) = room
             .status
@@ -834,7 +845,8 @@ pub async fn bring_forward(
             .as_mut()
             .filter(|r| r.requested_at == requested_at)
         else {
-            return Err(Refusal::WrongState(room.status.state));
+            // Cancelled and requested again: another removal, not the one agreed to.
+            return Err(Refusal::Moved(room.status.state));
         };
         removal.expedited = true;
         removal.expedited_under = Some(under.to_string());
@@ -850,9 +862,8 @@ pub async fn bring_forward(
                 rfc3339(purge_at.max(now))
             ),
             None => format!(
-                "the purge brought forward to {} in single-administrator mode: the requester's \
-                 bound step-up stood in for another administrator's agreement (VTI-APV-022, \
-                 VTI-APV-025)",
+                "the purge brought forward to {} on another administrator's agreement, whose \
+                 approver the action did not record (VTI-APV-025)",
                 rfc3339(purge_at.max(now))
             ),
         });
@@ -860,7 +871,7 @@ pub async fn bring_forward(
         room
     };
     if purge_at <= now {
-        begin_purge(state, room_id, now).await?;
+        begin_purge(state, room_id, now, Some(requested_at)).await?;
     }
     hint();
     Ok(Outcome {
@@ -1234,7 +1245,16 @@ pub async fn run_once(state: &AppState, now: SystemTime) -> Result<Report, AppEr
                     .and_then(parse_time)
                     .is_some_and(|at| at <= now) =>
             {
-                begin_purge(state, &id, now).await?;
+                // Judged on the pass's snapshot: begun only if, under the lock, the room is
+                // still under that removal and its purge still due.
+                let requested_at = room
+                    .status
+                    .removal
+                    .as_ref()
+                    .map(|r| r.requested_at.as_str());
+                if !begin_purge(state, &id, now, requested_at).await? {
+                    continue;
+                }
                 super::community_removal::settle_purging(state, &id).await?;
                 report.purges_started.push(id.clone());
                 // Purged in the same pass, below.
@@ -1263,14 +1283,24 @@ pub async fn run_once(state: &AppState, now: SystemTime) -> Result<Report, AppEr
     Ok(report)
 }
 
-async fn begin_purge(state: &AppState, room_id: &str, now: SystemTime) -> Result<(), AppError> {
+/// Begin the purge of `room_id` (`removalScheduled → purging`) at `now`, judged on a read
+/// taken before the room lock: begun only if, re-read under the lock, the room is still
+/// scheduled under the removal requested at `requested_at`, with no change pending and its
+/// `purgeAt` come. A removal cancelled and requested again, or rescheduled later, meanwhile
+/// is left to its own minimum (VTI-APV-025). `Ok(true)` when begun.
+async fn begin_purge(
+    state: &AppState,
+    room_id: &str,
+    now: SystemTime,
+    requested_at: Option<&str>,
+) -> Result<bool, AppError> {
     let cr = &*state.community_rooms;
     let _guard = cr.lock().await;
     let Some(mut room) = cr.room(room_id).await? else {
-        return Ok(());
+        return Ok(false);
     };
-    if room.status.state != RoomState::RemovalScheduled {
-        return Ok(());
+    if !purge_due(&room, now, requested_at) {
+        return Ok(false);
     }
     room.hosted_snapshot = snapshot(state, room_id).await?;
     room.status.state = RoomState::Purging;
@@ -1279,7 +1309,38 @@ async fn begin_purge(state: &AppState, room_id: &str, now: SystemTime) -> Result
     let mut row = crate::trust_tasks::community_room_tasks::change("purgeStarted", &room);
     row.note = Some(format!("grace period ended at {}", rfc3339(now)));
     audit(state, ACTOR, row).await;
-    Ok(())
+    Ok(true)
+}
+
+/// Whether `room` is due to begin its purge at `now` under the removal requested at
+/// `requested_at` ([`begin_purge`]).
+fn purge_due(room: &OwnedRoom, now: SystemTime, requested_at: Option<&str>) -> bool {
+    room.status.state == RoomState::RemovalScheduled
+        && room.status.pending.is_none()
+        && room
+            .status
+            .removal
+            .as_ref()
+            .map(|r| r.requested_at.as_str())
+            == requested_at
+        && room
+            .status
+            .purge_at
+            .as_deref()
+            .and_then(parse_time)
+            .is_some_and(|at| at <= now)
+}
+
+/// Audit a removal brought forward in single-administrator mode at `removalExpedited`
+/// (VTI-APV-022, VTI-APV-025 item 4), as [`bring_forward`] audits one agreed to.
+pub async fn audit_expedited_alone(state: &AppState, room: &OwnedRoom, requester: &str) {
+    let mut row = crate::trust_tasks::community_room_tasks::change("removalExpedited", room);
+    row.note = Some(format!(
+        "the purge brought forward to {} in single-administrator mode: the requester's bound \
+         step-up stood in for another administrator's agreement (VTI-APV-022, VTI-APV-025)",
+        room.status.purge_at.as_deref().unwrap_or("now")
+    ));
+    audit(state, requester, row).await;
 }
 
 /// One purge pass over `room_id`. `Ok(true)` once the room is `removed`.
@@ -1728,9 +1789,10 @@ pub fn retirement_fix(code: Option<&str>, command: &str) -> String {
     let why = match code {
         Some(c) if c == owner_retire::error_codes::NO_AUTHORITY.code => {
             "The community's VTA holds no `admin` authority over the room for this community: \
-             the community's own authority credential for the room has lapsed. It is renewed \
-             only while the room is live, so it must be renewed — at the VTA, before it lapses \
-             — for the community to retire the room itself."
+             the community's own authority credential for the room has lapsed. The community \
+             keeps renewing it until the room is retired, so it lapsed because renewal failed \
+             (see the room's `authorityRenewal`): once it is renewed at the VTA, the community \
+             can retire the room itself."
         }
         Some(c) if c == owner_retire::error_codes::NO_SIGNING_KEY.code => {
             "The community's VTA holds no key by the room's signing-key name that this \
@@ -2271,6 +2333,105 @@ mod tests {
         );
         assert!(room.status.did_retirement_pending.is_none());
         assert!(needs_review(&room, now).is_none());
+    }
+
+    /// The worker judges a purge due on a read taken before the room lock; it is begun only
+    /// if, under the lock, the room is still under that removal with its purge come — a
+    /// removal cancelled and requested again, or rescheduled later, meanwhile waits for its
+    /// own minimum (VTI-APV-025).
+    #[test]
+    fn a_purge_is_begun_only_under_the_removal_it_was_judged_on() {
+        let mut room: OwnedRoom = serde_json::from_value(json!({
+            "roomId": "did:webvh:Qm:example.com:room", "label": "r", "visibility": "open",
+            "signingKeyId": "k", "createdBy": "a", "createdAt": "2026-01-01T00:00:00Z",
+            "ownerAuthorityValidUntil": "2027-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let day = Duration::from_secs(86_400);
+        let first = RemovalRecord::new(now - day * 10, "did:key:a", 7);
+        room.status.state = RoomState::RemovalScheduled;
+        room.status.purge_at = Some(rfc3339(now - day));
+        room.status.removal = Some(first.clone());
+        let judged = Some(first.requested_at.as_str());
+        assert!(purge_due(&room, now, judged));
+
+        // Rescheduled later under the same removal: not yet.
+        room.status.purge_at = Some(rfc3339(now + day));
+        assert!(!purge_due(&room, now, judged));
+
+        // Cancelled and requested again, due on paper: another removal, not judged.
+        room.status.purge_at = Some(rfc3339(now - day));
+        room.status.removal = Some(RemovalRecord::new(now - day * 2, "did:key:b", 0));
+        assert!(!purge_due(&room, now, judged));
+
+        // Cancelled outright, or a change still pending.
+        room.status.removal = Some(first.clone());
+        room.status.state = RoomState::Archived;
+        assert!(!purge_due(&room, now, judged));
+        room.status.state = RoomState::RemovalScheduled;
+        room.status.pending = Some(Pending {
+            state: RoomState::RemovalScheduled,
+            access: Some(Access::NoAccess),
+            began_at: rfc3339(now),
+            requested_by: "did:key:a".into(),
+            reason: "r".into(),
+            purge_at: None,
+            revoked_at: None,
+            revocation: None,
+            progress: Progress::default(),
+            removal: None,
+        });
+        assert!(!purge_due(&room, now, judged));
+    }
+
+    /// The community keeps renewing its authority over a purged room until the room is
+    /// retired, whatever the VTA refused with: every refusal may be fixed, and every retry
+    /// needs the authority in force (remove/0.2 item 14).
+    #[test]
+    fn authority_is_renewed_until_the_room_is_retired() {
+        let mut room: OwnedRoom = serde_json::from_value(json!({
+            "roomId": "did:webvh:Qm:example.com:room", "label": "r", "visibility": "open",
+            "signingKeyId": "k", "createdBy": "a", "createdAt": "2026-01-01T00:00:00Z",
+            "ownerAuthorityValidUntil": "2027-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        room.status.state = RoomState::Purging;
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert!(room.status.retirement_needs_authority(), "not asked yet");
+        for code in [
+            "rooms/owner/retire:noAuthority",
+            "unsupportedType",
+            "unsupportedVersion",
+            DEACTIVATION_UNVERIFIED,
+            "rooms/owner/retire:notDeactivatable",
+            "permissionDenied",
+        ] {
+            record_retirement(
+                &mut room,
+                &Retirement::Refused {
+                    code: code.into(),
+                    message: String::new(),
+                },
+                None,
+                now,
+            );
+            assert!(room.status.retirement_needs_authority(), "{code}");
+        }
+        record_retirement(
+            &mut room,
+            &Retirement::Unavailable("down".into()),
+            None,
+            now,
+        );
+        assert!(room.status.retirement_needs_authority());
+        record_retirement(
+            &mut room,
+            &Retirement::Retired("retired: gone".into()),
+            None,
+            now,
+        );
+        assert!(!room.status.retirement_needs_authority());
     }
 
     #[test]

@@ -159,9 +159,17 @@ pub enum Takes {
 
 /// Change the settings to `minimum` / `default` as `actor` asked, `how` it takes effect.
 /// Answers the settings before and after. Never moves a removal already scheduled.
+///
+/// `judged_minimum` is the minimum in force when the request was judged — whether it
+/// lowers the minimum, and so what agreement it needed — outside [`LOCK`]. A minimum that
+/// moved since (a raise, or a lowering that took effect) is refused as a conflict with
+/// nothing written: otherwise a request judged a raise or no change, stale after a
+/// concurrent raise, would lower the minimum with nobody's agreement (VTI-APV-025).
+#[allow(clippy::too_many_arguments)]
 pub async fn write(
     state: &AppState,
     actor: &str,
+    judged_minimum: u32,
     minimum: u32,
     default: u32,
     how: Takes,
@@ -170,6 +178,14 @@ pub async fn write(
 ) -> Result<(Settings, Settings), AppError> {
     let _guard = LOCK.lock().await;
     let before = load_locked(state).await?;
+    if before.minimum_grace_days != judged_minimum {
+        return Err(AppError::Conflict(format!(
+            "the community's room-removal minimum changed from {judged_minimum} to {} day(s) \
+             while this request was judged; nothing was changed — send it again to have it \
+             judged against the minimum in force (VTI-APV-025)",
+            before.minimum_grace_days
+        )));
+    }
     let now = vti_rooms::clock::now();
     let at = vti_rooms::clock::rfc3339_secs(now);
     let mut after = before.clone();
@@ -418,12 +434,38 @@ pub fn removal_summary(room_label: &str, room_id: &str, status: &lc::OwnerStatus
                 r.requested_by,
                 r.minimum_grace_days,
                 r.minimum_purge_at,
-                match r.expedited_under.as_deref() {
-                    Some("agreement") => ", expedited on another administrator's agreement",
-                    Some(_) => ", expedited in single-administrator mode",
-                    None => "",
+                match (
+                    r.expedited_under.as_deref(),
+                    r.requested_purge_at.as_deref()
+                ) {
+                    (Some("agreement"), _) =>
+                        ", expedited on another administrator's agreement".to_string(),
+                    (Some(_), _) => ", expedited in single-administrator mode".to_string(),
+                    (None, Some(at)) => format!(
+                        "; a purge at {at}, sooner than the minimum, awaits another \
+                         administrator's agreement"
+                    ),
+                    (None, None) => String::new(),
                 }
             ))
             .unwrap_or_default(),
+    )
+}
+
+/// The summary of the report an expedited purge begun makes to the other administrators
+/// (VTI-APV-025): there is nothing left to cancel.
+pub fn expedited_purge_summary(room_label: &str, room_id: &str, removal: &RemovalRecord) -> String {
+    format!(
+        "An expedited purge of the community room “{room_label}” ({room_id}) began at {}: \
+         requested at {} by {}, sooner than the community's minimum of {} day(s), {}. Its \
+         content is being destroyed and its identity retired; it can no longer be cancelled.",
+        vti_rooms::clock::rfc3339_secs(vti_rooms::clock::now()),
+        removal.requested_at,
+        removal.requested_by,
+        removal.minimum_grace_days,
+        match removal.expedited_under.as_deref() {
+            Some("agreement") => "on another administrator's agreement",
+            _ => "in single-administrator mode, on the requester's bound step-up",
+        }
     )
 }

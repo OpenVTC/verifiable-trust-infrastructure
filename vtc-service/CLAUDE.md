@@ -388,8 +388,9 @@ When adding a flow, add it here and a line to the root index.
   note are backfilled by the worker. The
   0.3 / 0.1 reads stay served: purged rooms hidden, `suspended` read as `admitted`.
   **Renewal keeps the community's authority in force through the purge** until the room is
-  retired, or refused with a code other than `noAuthority` (`retirement_needs_authority`):
-  `forget_room_state` never deletes `authority-renewal:<room>`, the sweeper forgets it.
+  retired, whatever the VTA refused with — the worker retries every refusal, and each retry
+  needs the authority (`retirement_needs_authority`): `forget_room_state` never deletes
+  `authority-renewal:<room>`, the sweeper forgets it.
 - **The stated minimum** (`remove/0.2`, VTI-APV-025; `rooms::community_removal`): every
   removal carries a `RemovalRecord` (`Pending`/`OwnerStatus.removal`, wire
   `RemovalSchedule`) fixed at its **first** request — a reschedule keeps it, never restarts
@@ -408,9 +409,16 @@ When adding a flow, add it here and a line to the root index.
   is held to the minimum and refuses an expedite (`permissionDenied`, naming 0.2). Every
   removal scheduled, moved or cancelled raises an acknowledge item
   (`Act::RoomRemovalNotice`, kind `rooms.community.removal`, `admin_actions::removal_notices`)
-  for the other holders; a revision invalidates the last, and `settle_purging` closes the
-  notice and any open expedite when the purge begins; a cancel closes them. Any holder of
-  `vtc.rooms.manage` cancels. Never move a scheduled removal from a settings change.
+  for the other holders — **holders**, like the threshold-one acts (`may_decide`), never
+  approve scope — an expedite held at the minimum included; a revision invalidates the last,
+  and `settle_purging` closes the notice and any open expedite when the purge begins; a
+  cancel closes them. An expedited purge begun at once raises an unrecorded notice saying so.
+  Any holder of `vtc.rooms.manage` cancels. Never move a scheduled removal from a settings
+  change. Judged outside the locks, so: the worker begins a purge only if, under the room
+  lock, it is still the removal it read and still due (`purge_due`); a removal whose room
+  moved is `Refusal::Moved`, re-judged once, then `taskFailed`/`conflict` — never
+  `wrongState`, whose details cannot name a removable state; `community_removal::write`
+  refuses (`Conflict`) a minimum that moved since it was judged.
 - **Code**: `vtc-service/src/rooms/{community,community_profile,community_lifecycle,community_removal}.rs`,
   `vtc-service/src/trust_tasks/community_room_tasks.rs`,
   `cnm-cli/src/rooms.rs` (`cnm rooms …`).

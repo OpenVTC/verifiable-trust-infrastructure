@@ -458,16 +458,23 @@ is refused only the ciphertext.
   | The community | What happens |
   |---|---|
   | another holder of `vtc.rooms.manage` exists | the room is scheduled at the minimum (a scheduled room keeps its date) and a `rooms.community.removal.expedite` action asks one of them to agree; their approval brings the purge forward to what was asked (`expedited`, under `agreement`), a decline leaves it at the minimum |
-  | single-administrator mode | the requester's passkey bound to the request brings it forward at once (`expedited`, under `singleAdministratorMode`), audited at `Critical` |
+  | single-administrator mode | the requester's passkey bound to the request brings it forward at once (`expedited`, under `singleAdministratorMode`), audited at `Critical` and as `removalExpedited` |
   | nobody else could agree | refused `graceBelowMinimum`, naming the minimum and the earliest purge |
 
   A later expedited request replaces one still waiting. `remove/0.1` stays served and is
   held to the same minimum; an expedited removal needs `remove/0.2`. With a minimum of 0 —
   for content the community must not keep a day longer — `--now` purges at once.
-- **The other administrators are told.** Each removal scheduled, moved or cancelled
-  raises an acknowledge item (`rooms.community.removal`) for every other holder of
-  `vtc.rooms.manage`; a revision replaces the previous one, and the purge beginning, or a
-  cancellation, closes it and any expedited request still waiting.
+- **The other administrators are told.** Each removal scheduled (an expedited one held at
+  the minimum included), moved or cancelled raises an acknowledge item
+  (`rooms.community.removal`) for every other live, unsuspended holder of
+  `vtc.rooms.manage` — approve authority or not; any of them may cancel it. A revision
+  replaces the previous one, and the purge beginning, or a cancellation, closes it and any
+  expedited request still waiting. An expedited purge that begins at once is reported with
+  an acknowledge item of its own, saying it began.
+- **Concurrent requests.** A removal is judged outside the room's lock; one another request
+  moved meanwhile is judged once more against the room as it then is, and a second move is
+  answered `taskFailed` (reason `conflict`) to resend. A settings change written against a
+  minimum that moved since it was judged is refused the same way, with nothing stored.
 - **The settings** (`vtc/rooms/community/removal/settings/{show,update}/0.1`,
   `cnm rooms removal-settings`, the console's *Removal settings*): the minimum and the
   default, kept in the community's records (backed up), first seeded from
@@ -528,7 +535,7 @@ is refused only the ciphertext.
 
   | VTA's answer | What it means |
   |---|---|
-  | `rooms/owner/retire:noAuthority` | the community's own `admin` authority credential for the room has lapsed — renewal keeps it in force through the purge until the room is retired (or refused for another reason), so this means renewal itself has been failing |
+  | `rooms/owner/retire:noAuthority` | the community's own `admin` authority credential for the room has lapsed — renewal keeps it in force through the purge until the room is retired, whatever the VTA refused before, so this means renewal itself has been failing |
   | `rooms/owner/retire:noSigningKey` | the VTA holds no key by the room's signing-key name the community may name, or it is not the room's own |
   | `rooms/owner/retire:notDeactivatable` | the VTA cannot deactivate the DID (no update key held, no deactivation in its method, or a serverless log under pre-rotation) |
   | `unsupportedType`, `unsupportedVersion` | the community's VTA is too old to retire rooms: upgrade it |

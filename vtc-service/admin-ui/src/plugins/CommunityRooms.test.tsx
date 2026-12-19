@@ -1128,6 +1128,9 @@ describe("a room's owner lifecycle", () => {
     expect(isExpedited(1, settings, removal, now)).toBe(true);
     expect(isExpedited(2, settings, removal, now)).toBe(false);
     expect(isExpedited(1, undefined)).toBe(false);
+    // While a lowering is pending the stored default may sit below the minimum in force:
+    // a removal naming none is given the minimum, never an expedited removal.
+    expect(isExpedited(null, { minimumGraceDays: 7, defaultGraceDays: 2 })).toBe(false);
     expect(
       refusalFix({
         code: "vtc/rooms/community/remove:graceBelowMinimum",

@@ -5793,6 +5793,16 @@ async fn an_expedited_removal_waits_for_another_administrators_agreement() {
     assert_eq!(st["purgeAt"], st["removal"]["minimumPurgeAt"], "{st}");
     assert_eq!(st["removal"]["expediteActionId"], id.as_str());
     assert!(st["removal"]["requestedPurgeAt"].is_string());
+    // Item 8: scheduled at the minimum, the removal is told to the other administrator,
+    // who may cancel it, as any removal scheduled is.
+    let notice = st["removal"]["noticeActionId"]
+        .as_str()
+        .expect("a removal notice")
+        .to_string();
+    let told = action_of(&fix, &second, &notice).await;
+    assert_eq!(told["kind"], "rooms.community.removal", "{told}");
+    assert_eq!(told["status"], "open", "{told}");
+    assert!(waiting_notices(&fix, &second).await.contains(&notice));
     let action = action_of(&fix, &second, &id).await;
     assert_eq!(
         action["kind"], "rooms.community.removal.expedite",
@@ -5814,6 +5824,10 @@ async fn an_expedited_removal_waits_for_another_administrators_agreement() {
     )
     .await;
     let id = crate::common::second_party::parked_action(&reply).expect("held for agreement");
+    let held_notice = status_v2(&fix, &room).await["removal"]["noticeActionId"]
+        .as_str()
+        .expect("a removal notice")
+        .to_string();
     let (status, ack) =
         crate::common::second_party::decide(&fix.vtc, &second, &id, "approve").await;
     assert_eq!(status, StatusCode::OK, "{ack}");
@@ -5821,6 +5835,17 @@ async fn an_expedited_removal_waits_for_another_administrators_agreement() {
     assert!(
         matches!(st["state"].as_str(), Some("purging" | "removed")),
         "{st}"
+    );
+    // The purge began at once: the schedule's notice is closed (item 9), and the other
+    // administrator is told the expedited purge began (VTI-APV-025).
+    assert_ne!(
+        action_of(&fix, &second, &held_notice).await["status"],
+        "open"
+    );
+    let waiting = waiting_notices(&fix, &second).await;
+    assert!(
+        waiting.iter().any(|n| *n != held_notice && *n != notice),
+        "{waiting:?}"
     );
     assert_eq!(st["removal"]["expedited"], true, "{st}");
     assert_eq!(st["removal"]["expeditedUnder"], "agreement");
@@ -5832,6 +5857,18 @@ async fn an_expedited_removal_waits_for_another_administrators_agreement() {
     assert_eq!(st["state"], "removed", "{st}");
     assert_eq!(st["retirement"]["state"], "retired", "{st}");
     assert!(audit_rows(&fix).await.contains("removalExpedited"));
+}
+
+/// The open removal notices (`rooms.community.removal`) waiting for `who`.
+async fn waiting_notices(fix: &Fixture, who: &Party) -> Vec<String> {
+    let r = call_as(fix, who, ACTIONS_LIST, json!({ "view": "waitingForMe" })).await;
+    r["payload"]["actions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{r}"))
+        .iter()
+        .filter(|a| a["kind"] == "rooms.community.removal")
+        .filter_map(|a| a["actionId"].as_str().map(str::to_string))
+        .collect()
 }
 
 /// In single-administrator mode the requester's step-up bound to the request stands in for
@@ -5870,6 +5907,95 @@ async fn single_admin_mode_brings_an_expedited_removal_forward_on_step_up() {
     assert_eq!(st["removal"]["expeditedUnder"], "singleAdministratorMode");
     let audit = audit_rows(&fix).await;
     assert!(audit.contains("singleAdministratorMode"), "{audit}");
+    // Audited as brought forward, as an agreed expedite is (VTI-APV-025).
+    assert!(audit.contains("removalExpedited"), "{audit}");
+}
+
+/// Every live, unsuspended holder of `vtc.rooms.manage` is told of a removal — any of them
+/// may cancel it — including one holding no approve authority (VTI-APV-025, remove/0.2
+/// item 8).
+#[tokio::test]
+async fn a_removal_tells_a_holder_without_approve_authority() {
+    let mut fix = fixture().await;
+    let holder = Party::new();
+    let mut authority = AdminAuthority::community_admin();
+    authority.approve = vtc_service::acl::VtcActScope::None;
+    authority.approve_capabilities = vtc_service::acl::CapabilityScope::None;
+    let row = vtc_service::acl::VtcAclEntry {
+        did: holder.did.clone(),
+        role: VtcRole::Admin,
+        label: None,
+        admin: authority,
+        delegated_by: None,
+        created_at: 0,
+        created_by: "did:key:vtc-install".into(),
+        updated_at: None,
+        updated_by: None,
+        expires_at: None,
+        resource_grants: Vec::new(),
+        group_grants: Vec::new(),
+        label_set_by_subject: false,
+        suspension: None,
+    };
+    vtc_service::acl::store_acl_entry(&fix.vtc.state.acl_ks, &row)
+        .await
+        .unwrap();
+    let room = archived(&mut fix).await;
+    let (_, r) = admin_call(
+        &mut fix,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 30, "reason": "done" }),
+    )
+    .await;
+    let notice = r["payload"]["room"]["status"]["removal"]["noticeActionId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a notice for the holder: {r}"))
+        .to_string();
+    assert!(waiting_notices(&fix, &holder).await.contains(&notice));
+    // And they may cancel it.
+    let cancelled = call_as(
+        &fix,
+        &holder,
+        CANCEL_V2,
+        json!({ "roomId": room, "reason": "keep it" }),
+    )
+    .await;
+    assert_eq!(
+        cancelled["payload"]["room"]["status"]["state"], "archived",
+        "{cancelled}"
+    );
+}
+
+/// A settings change is written only against the minimum it was judged on: a request
+/// judged a raise or no change, made stale by a concurrent raise, is refused as a conflict
+/// rather than lowering the minimum with nobody's agreement (VTI-APV-025).
+#[tokio::test]
+async fn a_settings_change_judged_on_a_stale_minimum_never_lowers_it() {
+    use vtc_service::rooms::community_removal::{self as rules, Takes};
+    let fix = fixture_with_minimum(7).await;
+    let state = &fix.vtc.state;
+    let admin = fix.admin.did.clone();
+    // A raise to 14, judged against 7.
+    let (_, after) = rules::write(
+        state,
+        &admin,
+        7,
+        14,
+        30,
+        Takes::Now,
+        "more care",
+        "raise".into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after.minimum_grace_days, 14);
+    // A "keep 7" judged against 7 before the raise landed: no longer a no-change.
+    let stale = rules::write(state, &admin, 7, 7, 30, Takes::Now, "keep", "keep".into()).await;
+    assert!(
+        matches!(stale, Err(vti_common::error::AppError::Conflict(_))),
+        "{stale:?}"
+    );
+    assert_eq!(rules::load(state).await.unwrap().minimum_grace_days, 14);
 }
 
 /// Every other holder of `vtc.rooms.manage` is told of a removal with an acknowledge item;

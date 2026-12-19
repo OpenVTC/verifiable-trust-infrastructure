@@ -675,7 +675,9 @@ export function updateRemovalSettings(
 
 /** Whether `graceDays` asks for a purge before the community's minimum: an expedited
  *  removal. `removal` is the room's own, when one is already scheduled — its minimum is
- *  counted from its first request, not from now. */
+ *  counted from its first request, not from now. No `graceDays` is the default the
+ *  community gives — never below the minimum in force, which a pending lowering's stored
+ *  default may be (the server's `effective_default`). */
 export function isExpedited(
   graceDays: number | null,
   settings: Pick<CommunityRoomRemovalSettings, "minimumGraceDays" | "defaultGraceDays"> | undefined,
@@ -683,7 +685,7 @@ export function isExpedited(
   now: number = Date.now(),
 ): boolean {
   if (!settings) return false;
-  const days = graceDays ?? settings.defaultGraceDays;
+  const days = graceDays ?? Math.max(settings.defaultGraceDays, settings.minimumGraceDays);
   if (removal) return now + days * 86_400_000 < Date.parse(removal.minimumPurgeAt);
   return days < settings.minimumGraceDays;
 }
@@ -717,7 +719,11 @@ export function retirementFacts(r: CommunityRoomRetirement): string {
     case "retired":
       return `Retired${r.retiredAt ? ` ${r.retiredAt.slice(0, 10)}` : ""}${
         r.deactivated ? ", its DID deactivated" : ""
-      }${r.published === false ? " (no DID log was kept to publish)" : ""}.`;
+      }${
+        // A serverless room retired with no log kept, or a hosted one whose host has not
+        // republished it: either way the deactivation is not (yet) served.
+        r.published === false ? " (its deactivation is not published)" : ""
+      }.`;
     case "refused":
       return `Refused by the community's VTA${r.refusal ? `: ${r.refusal.code}` : ""} — see the Actions list.`;
     default:

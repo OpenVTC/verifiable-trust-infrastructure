@@ -630,8 +630,9 @@ pub fn may_approve(entry: &VtcAclEntry, stake: &[CapRef], now: u64) -> bool {
 pub fn may_decide(entry: &VtcAclEntry, act: Act, stake: &[CapRef], now: u64) -> bool {
     // VTI-APV-025: the parties who may agree to an expedited removal, or to
     // lowering the minimum, are the holders of what the request needs — those
-    // eligible to make it — not a separate approve authority.
-    if act.threshold_one() {
+    // eligible to make it — not a separate approve authority; and those told of
+    // a removal, any of whom may cancel it, are every such holder too.
+    if act.threshold_one() || act == Act::RoomRemovalNotice {
         return !entry.is_expired(now)
             && !entry.is_suspended()
             && stake.iter().all(|c| entry.holds(c));

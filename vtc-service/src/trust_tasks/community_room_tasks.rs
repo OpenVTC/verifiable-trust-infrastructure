@@ -2863,6 +2863,16 @@ async fn lifecycle_refusal(
                 &AppError::Internal(format!("the community's VTA refused: {code} {message}")),
             ),
         },
+        // Never `wrongState`: its details name no state the transition starts from.
+        Refusal::Moved(s) => app_error_to_reject(
+            doc,
+            &AppError::Conflict(format!(
+                "room `{room_id}` changed while this request was judged (it is now {}); \
+                 nothing was changed — send the request again to have it judged against the \
+                 room as it is",
+                s.as_str()
+            )),
+        ),
         Refusal::Internal(AppError::NotFound(m)) => refuse(doc, codes.not_found, m, None),
         Refusal::Internal(e) => app_error_to_reject(doc, &e),
     }
@@ -3095,11 +3105,34 @@ async fn handle_unarchive(
 /// `vtc.rooms.manage` to agree, or — in single-administrator mode — brings it forward on
 /// the requester's bound step-up (item 6); `0.1`, which has no way to say any of that, is
 /// refused and pointed at `0.2`.
+///
+/// The request is judged outside the room lock (the settings, the approvers, the gesture);
+/// a room another request moved meanwhile, still removable, is judged again once against
+/// the room as it then is, and a second move answers a conflict to resend — never
+/// `wrongState`, whose details name no removable state.
 async fn handle_remove_room(
     state: &AppState,
     ctx: &JoinAuthCtx,
     doc: TrustTask<Value>,
     ver: u8,
+) -> TrustTaskOutcome {
+    let mut moved = false;
+    let first = remove_room_judged(state, ctx, doc.clone(), ver, &mut moved).await;
+    if !moved {
+        return first;
+    }
+    let mut again = false;
+    remove_room_judged(state, ctx, doc, ver, &mut again).await
+}
+
+/// One judgement of a removal ([`handle_remove_room`]). `moved` is set when the room moved
+/// between the judgement and the write, with nothing written.
+async fn remove_room_judged(
+    state: &AppState,
+    ctx: &JoinAuthCtx,
+    doc: TrustTask<Value>,
+    ver: u8,
+    moved: &mut bool,
 ) -> TrustTaskOutcome {
     use crate::acl::admin_consent::{Act, OneAgreement, Operation, gesture_then_one_agreement};
     use crate::rooms::community::codes as c;
@@ -3213,7 +3246,10 @@ async fn handle_remove_room(
         .await
         {
             Ok(o) => o,
-            Err(r) => return lifecycle_refusal(state, &doc, &room_id, &codes, r).await,
+            Err(r) => {
+                *moved = matches!(r, lc::Refusal::Moved(_));
+                return lifecycle_refusal(state, &doc, &room_id, &codes, r).await;
+            }
         };
         return removal_scheduled(state, &doc, out, &actor.did, level).await;
     }
@@ -3281,13 +3317,15 @@ async fn handle_remove_room(
             // Item 7: another administrator agreed, and the approved action runs this
             // document again.
             Some(action_id) => {
+                // The removal agreed to is gone: answered as a move, never re-judged — the
+                // approval was for that removal.
                 let Some(r) = room.status.removal.clone() else {
                     return lifecycle_refusal(
                         state,
                         &doc,
                         &room_id,
                         &codes,
-                        lc::Refusal::WrongState(room.status.state),
+                        lc::Refusal::Moved(room.status.state),
                     )
                     .await;
                 };
@@ -3352,9 +3390,15 @@ async fn handle_remove_room(
                 .await
                 {
                     Ok(o) => o,
-                    Err(r) => return lifecycle_refusal(state, &doc, &room_id, &codes, r).await,
+                    Err(r) => {
+                        *moved = matches!(r, lc::Refusal::Moved(_));
+                        return lifecycle_refusal(state, &doc, &room_id, &codes, r).await;
+                    }
                 };
                 crate::admin_actions::record_effect(state).await;
+                if let Some(room) = &out.room {
+                    lc::audit_expedited_alone(state, room, &actor.did).await;
+                }
                 removal_scheduled(state, &doc, out, &actor.did, level).await
             }
         },
@@ -3375,7 +3419,10 @@ async fn handle_remove_room(
             .await
             {
                 Ok(o) => o,
-                Err(r) => return lifecycle_refusal(state, &doc, &room_id, &codes, r).await,
+                Err(r) => {
+                    *moved = matches!(r, lc::Refusal::Moved(_));
+                    return lifecycle_refusal(state, &doc, &room_id, &codes, r).await;
+                }
             };
             if let Some(id) = previous {
                 let _ = crate::admin_actions::removal_notices::close(
@@ -3399,12 +3446,72 @@ async fn handle_remove_room(
             {
                 return app_error_to_reject(&doc, &e);
             }
-            drop(out);
+            // Item 8: a removal scheduled — here at the minimum, with the expedite held —
+            // is told to every other eligible party, who may cancel it.
+            tell_of_removal(
+                state,
+                &doc,
+                &room_id,
+                out.previous_removal.as_ref(),
+                &actor.did,
+            )
+            .await;
             app_error_to_reject(
                 &doc,
                 &crate::admin_actions::parked_error(state, &action).await,
             )
         }
+    }
+}
+
+/// Tell every other eligible party of the removal `room_id` is now scheduled under (item 8),
+/// revising its last notice — or `previous`'s, the removal it replaced — and record the new
+/// notice on the removal. Best effort: nothing to tell once the purge has begun.
+async fn tell_of_removal(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    room_id: &str,
+    previous: Option<&crate::rooms::community_lifecycle::RemovalRecord>,
+    requester: &str,
+) {
+    use crate::rooms::community_removal as removal_rules;
+    let room = match state.community_rooms.room(room_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(room = %room_id, error = %e, "could not read a room to tell of its removal");
+            return;
+        }
+    };
+    if room.status.state.purged_or_purging() {
+        return;
+    }
+    let Some(r) = room.status.removal.clone() else {
+        return;
+    };
+    let previous = r
+        .notice_action_id
+        .clone()
+        .or_else(|| previous.and_then(|p| p.notice_action_id.clone()));
+    let summary = removal_rules::removal_summary(&room.label, room_id, &room.status);
+    if let Some(id) = removal_rules::tell(
+        state,
+        &doc.type_uri.to_string(),
+        &doc.payload,
+        requester,
+        room_id,
+        summary,
+        previous.as_deref(),
+    )
+    .await
+    {
+        let _ = crate::rooms::community_lifecycle::update_removal(
+            state,
+            room_id,
+            &r.requested_at,
+            |x| x.notice_action_id = Some(id),
+        )
+        .await;
     }
 }
 
@@ -3429,32 +3536,30 @@ async fn removal_scheduled(
         if let Err(e) = removal_rules::settle_purging(state, &room_id).await {
             tracing::warn!(room = %room_id, error = %e, "could not close a purged room's removal items");
         }
-    } else if let Some(r) = room.status.removal.clone() {
-        let previous = r.notice_action_id.clone().or_else(|| {
-            out.previous_removal
-                .as_ref()
-                .and_then(|p| p.notice_action_id.clone())
-        });
-        let summary = removal_rules::removal_summary(&room.label, &room_id, &room.status);
-        if let Some(id) = removal_rules::tell(
-            state,
-            &doc.type_uri.to_string(),
-            &doc.payload,
-            requester,
-            &room_id,
-            summary,
-            previous.as_deref(),
-        )
-        .await
-        {
-            let _ = crate::rooms::community_lifecycle::update_removal(
+        // VTI-APV-025: an expedited removal is reported to every other administrator —
+        // and one whose purge began at once leaves no scheduled removal to tell of.
+        if let Some(r) = room.status.removal.as_ref().filter(|r| r.expedited) {
+            let summary = removal_rules::expedited_purge_summary(&room.label, &room_id, r);
+            removal_rules::tell(
                 state,
+                &doc.type_uri.to_string(),
+                &doc.payload,
+                &r.requested_by,
                 &room_id,
-                &r.requested_at,
-                |x| x.notice_action_id = Some(id),
+                summary,
+                None,
             )
             .await;
         }
+    } else {
+        tell_of_removal(
+            state,
+            doc,
+            &room_id,
+            out.previous_removal.as_ref(),
+            requester,
+        )
+        .await;
     }
     let room = match state.community_rooms.room(&room_id).await {
         Ok(Some(r)) => r,
@@ -3716,12 +3821,21 @@ async fn handle_settings_update(
     {
         return app_error_to_reject(&doc, &e);
     }
-    let (before, after) =
-        match removal_rules::write(state, &requester, minimum, default, takes, &reason, note).await
-        {
-            Ok(x) => x,
-            Err(e) => return app_error_to_reject(&doc, &e),
-        };
+    let (before, after) = match removal_rules::write(
+        state,
+        &requester,
+        current.minimum_grace_days,
+        minimum,
+        default,
+        takes,
+        &reason,
+        note,
+    )
+    .await
+    {
+        Ok(x) => x,
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
     crate::admin_actions::record_effect(state).await;
     if before != after {
         let single = crate::acl::admin_consent::single_admin_mode(state).await;

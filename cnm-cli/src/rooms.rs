@@ -973,8 +973,13 @@ fn expedited(
     removal: Option<&Value>,
     now: std::time::SystemTime,
 ) -> bool {
-    let Some(days) = grace.or_else(|| settings["defaultGraceDays"].as_u64().map(|d| d as u32))
-    else {
+    // No `grace`: the default the community gives, never below the minimum in force — a
+    // pending lowering's stored default may be (the server's `effective_default`).
+    let Some(days) = grace.or_else(|| {
+        let default = settings["defaultGraceDays"].as_u64()?;
+        let minimum = settings["minimumGraceDays"].as_u64().unwrap_or(0);
+        Some(default.max(minimum).min(u64::from(u32::MAX)) as u32)
+    }) else {
         return false;
     };
     if let Some(at) = removal
@@ -2148,6 +2153,9 @@ mod tests {
         let removal = json!({ "minimumPurgeAt": "2026-12-12T00:00:00Z" });
         assert!(expedited(Some(1), &settings, Some(&removal), now));
         assert!(!expedited(Some(2), &settings, Some(&removal), now));
+        // A pending lowering's stored default below the minimum in force: the minimum.
+        let pending = json!({ "minimumGraceDays": 7, "defaultGraceDays": 2 });
+        assert!(!expedited(None, &pending, None, now));
         assert!(is_parked(
             "sent for approval as action act_1: Sent for approval"
         ));
