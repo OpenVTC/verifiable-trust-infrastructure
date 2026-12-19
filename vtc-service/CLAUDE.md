@@ -425,8 +425,11 @@ When adding a flow, add it here and a line to the root index.
   which a reschedule keeps as the first requester: audit actor, notice exclusion and text.
   An approved expedite runs only while the removal's `expediteActionId` is that action
   (`bring_forward` re-checks under the lock) — the state pin alone cannot tell two
-  expedites of one removal apart; a superseded action is closed only after the write that
-  supersedes it lands.
+  expedites of one removal apart. In single-administrator mode a superseded action is
+  closed only after the write that supersedes it lands; a held expedite closes the one it
+  replaces before recording itself, which fails closed (a lost record leaves no live
+  expedite). A later reschedule that is not expedited keeps a waiting expedite standing
+  (a decision: the agreement is the consent; cancel to withdraw it).
 - **Code**: `vtc-service/src/rooms/{community,community_profile,community_lifecycle,community_removal}.rs`,
   `vtc-service/src/trust_tasks/community_room_tasks.rs`,
   `cnm-cli/src/rooms.rs` (`cnm rooms …`).

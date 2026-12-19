@@ -2604,7 +2604,8 @@ pub(crate) mod tests {
             "{out:?}"
         );
         assert_eq!(waivers_audited(state).await, 0);
-        // Nothing moved the room.
+        // The room restored as it was: the superseded action is still refused, and the
+        // removal is left as it was.
         put_room(state, &room).await.unwrap();
         let out = bring_forward(
             state,

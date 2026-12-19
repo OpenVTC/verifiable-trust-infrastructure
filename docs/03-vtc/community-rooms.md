@@ -462,7 +462,11 @@ is refused only the ciphertext.
   | nobody else could agree | refused `graceBelowMinimum`, naming the minimum and the earliest purge |
 
   A later expedited request replaces one still waiting; an approval of the one it
-  replaced, or of one whose removal was cancelled, never runs. `remove/0.1` stays served and is
+  replaced, or of one whose removal was cancelled, never runs. A reschedule that is not
+  itself expedited leaves a waiting expedited request standing: an administrator who
+  agrees to it still brings the purge forward to what the expedite asked, earlier than
+  the rescheduled date, because that agreement is the consent VTI-APV-025 asks for. To
+  withdraw the expedite, cancel the removal and request it again. `remove/0.1` stays served and is
   held to the same minimum; an expedited removal needs `remove/0.2`. With a minimum of 0 —
   for content the community must not keep a day longer — `--now` purges at once.
 - **The other administrators are told.** Each removal scheduled (an expedited one held at
