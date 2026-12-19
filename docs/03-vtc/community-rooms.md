@@ -49,6 +49,9 @@ context = "vtc"                             # the VTA context the rooms' keys ar
 # mediator_did = "<DID>"                    # the rooms' DIDComm mediator; default [messaging]
 # authority_valid_days = 365                # the community's own admin authority per room
 # authority_renew_within_days = 30          # renew it this long before it lapses
+# removal_minimum_grace_days = 7            # first value of the minimum delay before a purge
+#                                           # (0 allows removing at once); then the setting
+# removal_grace_days = 30                   # first value of the default grace period
 ```
 
 **Where a room's DID is published.** A room's DID must resolve before its credentials
@@ -257,7 +260,7 @@ in every room it owns, sets them for its administrators.
   carried over by every write. The console sends them only when a box changed, keeping
   any other member a curator listed (`editedAt`, …), and keeping `kind` while the other
   box still needs it.
-- **Reading them**: `vtc/rooms/community/get/0.6` carries `recordMembers` as the profile
+- **Reading them**: `vtc/rooms/community/get/0.6` (and 0.7) carries `recordMembers` as the profile
   listed them at the community's **last write** (`written_record_members` on
   `room-profile:<room>`). A set an update asked for that no write has carried yet is
   kept there as *requested*, written by the next attempt — the update's, or the profile
@@ -442,9 +445,39 @@ is refused only the ciphertext.
   whose expiry passed while the room was closed is recorded removed instead.
 - **Removal starts from archived.** `remove` on an active room answers `wrongState` with
   the `archive` command to run first. A read-only room is reset as it is scheduled. The
-  grace period is `--grace-days` (0–365), else `[rooms.community] removal_grace_days`
-  (default 30). `--now` is a grace period of zero: the purge begins at once and cannot be
-  undone; the CLI and console both make you type the room's label to confirm it.
+  grace period is `--grace-days` (0–365), else the community's default. `--now` is a grace
+  period of zero: the purge begins at once and cannot be undone; the CLI and console both
+  make you type the room's label to confirm it. `remove` on a room already scheduled moves
+  its purge (counted from now).
+- **The community's stated minimum** (VTI-APV-025, `remove/0.2`). Every removal is held to
+  a minimum delay before its purge, counted from the removal's **first** request — a
+  reschedule never restarts it — and recorded on the room (`status.removal`: who asked,
+  when, the minimum then in force, `minimumPurgeAt`). At or after the minimum, a removal
+  takes the requester's word and passkey alone. **Sooner is an expedited removal**:
+
+  | The community | What happens |
+  |---|---|
+  | another holder of `vtc.rooms.manage` exists | the room is scheduled at the minimum (a scheduled room keeps its date) and a `rooms.community.removal.expedite` action asks one of them to agree; their approval brings the purge forward to what was asked (`expedited`, under `agreement`), a decline leaves it at the minimum |
+  | single-administrator mode | the requester's passkey bound to the request brings it forward at once (`expedited`, under `singleAdministratorMode`), audited at `Critical` |
+  | nobody else could agree | refused `graceBelowMinimum`, naming the minimum and the earliest purge |
+
+  A later expedited request replaces one still waiting. `remove/0.1` stays served and is
+  held to the same minimum; an expedited removal needs `remove/0.2`. With a minimum of 0 —
+  for content the community must not keep a day longer — `--now` purges at once.
+- **The other administrators are told.** Each removal scheduled, moved or cancelled
+  raises an acknowledge item (`rooms.community.removal`) for every other holder of
+  `vtc.rooms.manage`; a revision replaces the previous one, and the purge beginning, or a
+  cancellation, closes it and any expedited request still waiting.
+- **The settings** (`vtc/rooms/community/removal/settings/{show,update}/0.1`,
+  `cnm rooms removal-settings`, the console's *Removal settings*): the minimum and the
+  default, kept in the community's records (backed up), first seeded from
+  `[rooms.community] removal_minimum_grace_days` (default 7) and `removal_grace_days`
+  (default 30). The default is never below the minimum (`defaultBelowMinimum`). A raise
+  takes effect at once on the requester's passkey. **Lowering the minimum** takes another
+  holder's agreement (`rooms.community.removal.settings`); in single-administrator mode, the
+  requester's passkey, at `Critical`; and with nobody else to agree it is recorded as
+  `pendingMinimum` and takes effect once the minimum it replaces has run. A change never
+  moves a removal already scheduled, and is told to the other holders.
 - **The purge** first has the community's VTA **retire** the room
   (`rooms/owner/retire/0.1`): the VTA, acting for the community as the room's owner,
   delivers the room's final revocation list to this community as its host, deactivates the
@@ -495,7 +528,7 @@ is refused only the ciphertext.
 
   | VTA's answer | What it means |
   |---|---|
-  | `rooms/owner/retire:noAuthority` | the community's own `admin` authority credential for the room has lapsed — it is renewed only while the room is live, so renewal must be live for the community to retire the room itself |
+  | `rooms/owner/retire:noAuthority` | the community's own `admin` authority credential for the room has lapsed — renewal keeps it in force through the purge until the room is retired (or refused for another reason), so this means renewal itself has been failing |
   | `rooms/owner/retire:noSigningKey` | the VTA holds no key by the room's signing-key name the community may name, or it is not the room's own |
   | `rooms/owner/retire:notDeactivatable` | the VTA cannot deactivate the DID (no update key held, no deactivation in its method, or a serverless log under pre-rotation) |
   | `unsupportedType`, `unsupportedVersion` | the community's VTA is too old to retire rooms: upgrade it |
@@ -522,15 +555,21 @@ cnm rooms archive <room DID> --access no-access --reason "kept, no longer read"
 cnm rooms unarchive <room DID> --reason "the board reopened it"
 cnm rooms remove <room DID> [--grace-days 30 | --now] --confirm "<the room's label>" --reason "…"
 cnm rooms cancel-removal <room DID> --reason "removed by mistake"
+cnm rooms removal-settings show
+cnm rooms removal-settings update --minimum-grace-days 0 --default-grace-days 7 --reason "…"
 cnm rooms list --state archived --state removal-scheduled
 ```
 
 Each takes a passkey gesture bound to the one request and is audited
 (`CommunityRoomChanged`: `archived`, `unarchived`, `removalScheduled`, `removedNow`,
-`removalCancelled`, `purgeStarted`, `removed`, `memberRestored`, `roomRetired`). Tasks:
-`vtc/rooms/community/{archive,unarchive,remove}/0.1`,
-`vtc/rooms/community/removal/cancel/0.1`; the state is read with
-`vtc/rooms/community/{get,list}/0.4` (`status`), and a member sees it in
+`removalExpedited`, `removalCancelled`, `purgeStarted`, `removed`, `memberRestored`,
+`roomRetired`; a settings change `removalSettingsChanged` / `removalSettingsRequested`
+under the room `*`). Tasks: `vtc/rooms/community/{archive,unarchive}/0.1`,
+`vtc/rooms/community/remove/0.2` (0.1 still served),
+`vtc/rooms/community/removal/cancel/0.2` (0.1 still served),
+`vtc/rooms/community/removal/settings/{show,update}/0.1`; the state is read with
+`vtc/rooms/community/get/0.7` and `list/0.5` (`status`, with `removal` and `retirement`;
+`get` 0.4 – 0.6 and `list` 0.4 still served), and a member sees it in
 `vtc/rooms/memberships/list/0.2` (`roomState`, `roomAccess`, `purgeAt`, the `suspended`
 state). The earlier versions stay served: `get`/`list` 0.3 hide a purging or removed room,
 and `members/list` 0.1 and `memberships/list` 0.1 show a suspended admission as `admitted`.

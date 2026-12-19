@@ -1749,6 +1749,90 @@ fn table() -> Vec<Conformance> {
                 "changedAt": "2026-11-03T10:00:00Z", "changedBy": "did:key:z6MkAdmin",
             })) })
         ),
+        // ─── removal under the community's stated minimum (VTI-APV-025) ───
+        checked!(
+            s::rooms::community::list::v0_5::Payload,
+            s::rooms::community::list::v0_5::Response,
+            json!({ "limit": 10, "states": ["removalScheduled"] }),
+            json!({ "items": [sample_community_room_v3(json!({
+                "state": "removalScheduled", "access": "noAccess",
+                "changedAt": "2026-11-02T10:00:02Z", "changedBy": "did:key:z6MkAdmin",
+                "purgeAt": "2026-11-09T10:00:02Z",
+                "removal": {
+                    "requestedAt": "2026-11-02T10:00:02Z", "requestedBy": "did:key:z6MkAdmin",
+                    "minimumGraceDays": 7, "minimumPurgeAt": "2026-11-09T10:00:02Z",
+                    "expediteActionId": "act-3f2a9c41d0b74e2a9c6f1b8e5d3a7c20", "requestedPurgeAt": "2026-11-02T10:00:02Z",
+                    "noticeActionId": "act-9e1b77c2a4f04d1e8b3c6a9f2d5e7b10",
+                },
+            }))] })
+        ),
+        checked!(
+            s::rooms::community::get::v0_7::Payload,
+            s::rooms::community::get::v0_7::Response,
+            json!({ "roomId": "did:key:z6MkRoom" }),
+            json!({
+                "room": sample_community_room_v3(json!({
+                    "state": "removed", "changedAt": "2026-11-02T10:00:02Z",
+                    "changedBy": "did:key:z6MkAdmin", "purgeAt": "2026-11-02T10:00:02Z",
+                    "removedAt": "2026-11-02T10:01:00Z",
+                    "removal": {
+                        "requestedAt": "2026-11-02T09:00:00Z", "requestedBy": "did:key:z6MkAdmin",
+                        "minimumGraceDays": 7, "minimumPurgeAt": "2026-11-09T09:00:00Z",
+                        "expedited": true, "expeditedUnder": "agreement",
+                    },
+                    "retirement": { "state": "refused", "attempts": 1,
+                        "nextAttemptAt": "2026-11-03T10:01:00Z",
+                        "lastError": "the community's VTA refused: noAuthority",
+                        "refusal": { "code": "noAuthority", "message": "the authority lapsed" } },
+                })),
+                "signalDelay": "randomised",
+            })
+        ),
+        checked!(
+            s::rooms::community::remove::v0_2::Payload,
+            s::rooms::community::remove::v0_2::Response,
+            json!({ "roomId": "did:key:z6MkRoom", "graceDays": 0, "reason": "unlawful content" }),
+            json!({ "room": sample_community_room_v3(json!({
+                "state": "purging", "changedAt": "2026-11-02T10:00:02Z",
+                "changedBy": "did:key:z6MkAdmin", "purgeAt": "2026-11-02T10:00:02Z",
+                "purge": { "attempts": 0 },
+                "removal": {
+                    "requestedAt": "2026-11-02T10:00:02Z", "requestedBy": "did:key:z6MkAdmin",
+                    "minimumGraceDays": 0, "minimumPurgeAt": "2026-11-02T10:00:02Z",
+                },
+                "retirement": { "state": "retired", "retiredAt": "2026-11-02T10:00:03Z",
+                    "deactivated": true, "published": true },
+            })) })
+        ),
+        checked!(
+            s::rooms::community::removal::cancel::v0_2::Payload,
+            s::rooms::community::removal::cancel::v0_2::Response,
+            json!({ "roomId": "did:key:z6MkRoom", "reason": "removed by mistake" }),
+            json!({ "room": sample_community_room_v3(json!({
+                "state": "archived", "access": "noAccess",
+                "changedAt": "2026-11-03T10:00:00Z", "changedBy": "did:key:z6MkAdmin",
+            })) })
+        ),
+        checked!(
+            s::rooms::community::removal::settings::show::v0_1::Payload,
+            s::rooms::community::removal::settings::show::v0_1::Response,
+            json!({}),
+            json!({
+                "settings": { "minimumGraceDays": 7, "defaultGraceDays": 30,
+                    "pendingMinimum": { "minimumGraceDays": 0,
+                        "effectiveAt": "2026-11-09T10:00:00Z",
+                        "requestedBy": "did:key:z6MkAdmin" },
+                    "updatedAt": "2026-11-02T10:00:00Z", "updatedBy": "did:key:z6MkAdmin" },
+                "singleAdministratorMode": true,
+            })
+        ),
+        checked!(
+            s::rooms::community::removal::settings::update::v0_1::Payload,
+            s::rooms::community::removal::settings::update::v0_1::Response,
+            json!({ "minimumGraceDays": 14, "defaultGraceDays": 30, "reason": "more care" }),
+            json!({ "settings": { "minimumGraceDays": 14, "defaultGraceDays": 30,
+                "updatedAt": "2026-11-02T10:00:00Z", "updatedBy": "did:key:z6MkAdmin" } })
+        ),
         checked!(
             s::rooms::community::members::list::v0_2::Payload,
             s::rooms::community::members::list::v0_2::Response,

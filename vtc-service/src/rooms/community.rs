@@ -120,6 +120,12 @@ pub mod codes {
         remove_room::error_codes::KEY_HOLDER_REFUSED.code;
     pub const REMOVAL_CANCEL_NOT_FOUND: &str = removal_cancel::error_codes::NOT_FOUND.code;
     pub const REMOVAL_CANCEL_WRONG_STATE: &str = removal_cancel::error_codes::WRONG_STATE.code;
+    /// `remove/0.2`: a purge before the community's minimum it will not bring forward.
+    pub const REMOVE_ROOM_GRACE_BELOW_MINIMUM: &str =
+        vti_specs::vtc::rooms::community::remove::v0_2::error_codes::GRACE_BELOW_MINIMUM.code;
+    /// `removal/settings/update/0.1`: a default below the minimum asked for.
+    pub const SETTINGS_DEFAULT_BELOW_MINIMUM: &str =
+        vti_specs::vtc::rooms::community::removal::settings::update::v0_1::error_codes::DEFAULT_BELOW_MINIMUM.code;
     pub const REMOVE_NOT_FOUND: &str = remove::error_codes::NOT_FOUND.code;
     pub const REMOVE_NOT_IN_ROOM: &str = remove::error_codes::NOT_IN_ROOM.code;
     pub const REMOVE_KEY_HOLDER_UNAVAILABLE: &str =
@@ -752,12 +758,13 @@ impl CommunityRooms {
     }
 
     /// Forget what this community keeps beside a purged room's record to act on it — the
-    /// renewal of its own authority and the profile it writes — leaving the record itself
-    /// as the room's tombstone.
+    /// profile it writes — leaving the record itself as the room's tombstone.
+    ///
+    /// The renewal record (`authority-renewal:<room>`) is not among them: the community's
+    /// authority over a removed room is renewed until its retirement is settled
+    /// (`vtc/rooms/community/remove/0.2` item 14), and the renewal sweeper forgets the
+    /// record then (`rooms::community_renewal`).
     pub async fn forget_room_state(&self, room_id: &str) -> Result<(), AppError> {
-        self.ks
-            .remove(format!("authority-renewal:{room_id}").into_bytes())
-            .await?;
         self.ks
             .remove(format!("room-profile:{room_id}").into_bytes())
             .await?;

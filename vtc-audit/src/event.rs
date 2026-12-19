@@ -1073,8 +1073,11 @@ pub struct CommunityRoomChangedData {
     /// `created`, `detailsUpdated`, `memberOffered`, `memberAdmitted`,
     /// `memberRemoved`, `offerWithdrawn`, `authorityRenewed`,
     /// `authorityRenewalFailed`, or — a room's owner lifecycle — `archived`,
-    /// `unarchived`, `removalScheduled`, `removedNow`, `removalCancelled`,
-    /// `purgeStarted`, `removed`, `memberRestored`, `roomRetired` (the room retired
+    /// `unarchived`, `removalScheduled`, `removedNow`, `removalExpedited` (a
+    /// removal brought forward before the community's minimum, VTI-APV-025),
+    /// `removalCancelled`, `purgeStarted`, `removed`, `memberRestored`, or — the
+    /// community's room-removal settings, under the room `*` —
+    /// `removalSettingsChanged` / `removalSettingsRequested`, or `roomRetired` (the room retired
     /// at the VTA through `rooms/owner/retire`, its note naming the deactivating
     /// entry's `versionId`) or — written before room retirement, still read —
     /// `didRetired` (the room's DID deleted at the VTA by a retry after the purge).

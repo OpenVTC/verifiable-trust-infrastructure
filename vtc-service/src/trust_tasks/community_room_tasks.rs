@@ -64,6 +64,11 @@ use vti_specs::vtc::rooms::community::{
     remove::v0_1 as remove_room, unarchive::v0_1 as unarchive, update::v0_3 as update,
     update::v0_4 as update_v4, update::v0_5 as update_v5,
 };
+use vti_specs::vtc::rooms::community::{
+    get::v0_7 as get_v7, list::v0_5 as list_v5, removal::cancel::v0_2 as removal_cancel_v2,
+    removal::settings::show::v0_1 as settings_show,
+    removal::settings::update::v0_1 as settings_update, remove::v0_2 as remove_room_v2,
+};
 use vti_specs::vtc::rooms::memberships::list::v0_1 as memberships_list;
 use vti_specs::vtc::rooms::memberships::list::v0_2 as memberships_list_v2;
 use vti_specs::vtc::rooms::offers::{accept::v0_1 as accept, list::v0_4 as offers_list};
@@ -96,6 +101,15 @@ pub(crate) const GET_V5_TYPE: &str = <get_v5::Payload as Payload>::TYPE_URI;
 
 #[cfg(test)]
 pub(crate) const GET_V6_TYPE: &str = <get_v6::Payload as Payload>::TYPE_URI;
+
+#[cfg(test)]
+pub(crate) const GET_V7_TYPE: &str = <get_v7::Payload as Payload>::TYPE_URI;
+
+#[cfg(test)]
+pub(crate) const LIST_V5_TYPE: &str = <list_v5::Payload as Payload>::TYPE_URI;
+
+#[cfg(test)]
+pub(crate) const SETTINGS_SHOW_TYPE: &str = <settings_show::Payload as Payload>::TYPE_URI;
 
 #[cfg(test)]
 pub(crate) const GET_TYPE: &str = <get::Payload as Payload>::TYPE_URI;
@@ -133,14 +147,14 @@ pub(super) fn register(routes: Routes) -> Routes {
         on!(routes, create_v5::Payload => |state, ctx, doc| handle_create(state, ctx, doc, 5));
     let routes =
         on!(routes, create_v6::Payload => |state, ctx, doc| handle_create(state, ctx, doc, 6));
-    let routes =
-        on!(routes, list::Payload => |state, ctx, doc| handle_list(state, ctx, doc, false));
-    let routes =
-        on!(routes, list_v4::Payload => |state, ctx, doc| handle_list(state, ctx, doc, true));
+    let routes = on!(routes, list::Payload => |state, ctx, doc| handle_list(state, ctx, doc, 3));
+    let routes = on!(routes, list_v4::Payload => |state, ctx, doc| handle_list(state, ctx, doc, 4));
+    let routes = on!(routes, list_v5::Payload => |state, ctx, doc| handle_list(state, ctx, doc, 5));
     let routes = on!(routes, get::Payload => |state, ctx, doc| handle_get(state, ctx, doc, 3));
     let routes = on!(routes, get_v4::Payload => |state, ctx, doc| handle_get(state, ctx, doc, 4));
     let routes = on!(routes, get_v5::Payload => |state, ctx, doc| handle_get(state, ctx, doc, 5));
     let routes = on!(routes, get_v6::Payload => |state, ctx, doc| handle_get(state, ctx, doc, 6));
+    let routes = on!(routes, get_v7::Payload => |state, ctx, doc| handle_get(state, ctx, doc, 7));
     let routes =
         on!(routes, update::Payload => |state, ctx, doc| handle_update(state, ctx, doc, 3));
     let routes =
@@ -161,9 +175,12 @@ pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, archive::Payload => |state, ctx, doc| handle_archive(state, ctx, doc));
     let routes =
         on!(routes, unarchive::Payload => |state, ctx, doc| handle_unarchive(state, ctx, doc));
-    let routes =
-        on!(routes, remove_room::Payload => |state, ctx, doc| handle_remove_room(state, ctx, doc));
-    on!(routes, removal_cancel::Payload => |state, ctx, doc| handle_removal_cancel(state, ctx, doc))
+    let routes = on!(routes, remove_room::Payload => |state, ctx, doc| handle_remove_room(state, ctx, doc, 1));
+    let routes = on!(routes, remove_room_v2::Payload => |state, ctx, doc| handle_remove_room(state, ctx, doc, 2));
+    let routes = on!(routes, removal_cancel::Payload => |state, ctx, doc| handle_removal_cancel(state, ctx, doc, 1));
+    let routes = on!(routes, removal_cancel_v2::Payload => |state, ctx, doc| handle_removal_cancel(state, ctx, doc, 2));
+    let routes = on!(routes, settings_show::Payload => |state, ctx, doc| handle_settings_show(state, ctx, doc));
+    on!(routes, settings_update::Payload => |state, ctx, doc| handle_settings_update(state, ctx, doc))
 }
 
 // ─── shared ──────────────────────────────────────────────────────────────
@@ -382,24 +399,21 @@ fn not_active(doc: &TrustTask<Value>, room: &OwnedRoom, code: &str) -> Option<Tr
 /// records it (instants as RFC 3339 strings), its label, description and tags, and who
 /// last changed them.
 async fn community_room(state: &AppState, room: &OwnedRoom) -> Result<Value, AppError> {
-    community_room_shaped(state, room, false).await
+    community_room_shaped(state, room, 0).await
 }
 
-/// The `CommunityRoomV3` of `vtc/_shared/0.5/community-room`: `CommunityRoomV2`, the room's
-/// `status` in its owner's lifecycle, and its `suspended` admissions counted apart. A purged
-/// room's host record is the snapshot taken as its purge began.
-pub(crate) async fn community_room_v3(
-    state: &AppState,
-    room: &OwnedRoom,
-) -> Result<Value, AppError> {
-    community_room_shaped(state, room, true).await
-}
-
+/// The room at `level`: `0` the `CommunityRoomV2` of `vtc/_shared/0.3/community-room`;
+/// `1` the `CommunityRoomV3` of `vtc/_shared/0.5/community-room` — the room's `status` in
+/// its owner's lifecycle, and its `suspended` admissions counted apart (a purged room's host
+/// record is the snapshot taken as its purge began); `2` the `CommunityRoomV4` of
+/// `vtc/_shared/0.9`, whose `status` is a `RoomStatusV2`: the removal it is under and its
+/// retirement.
 async fn community_room_shaped(
     state: &AppState,
     room: &OwnedRoom,
-    v3: bool,
+    level: u8,
 ) -> Result<Value, AppError> {
+    let v3 = level >= 1;
     let hosted = match &room.hosted_snapshot {
         Some(snapshot) if room.status.state.purged_or_purging() => snapshot.clone(),
         _ => serde_json::to_value(crate::routes::rooms::hosted_room(state, &room.room_id).await?)?,
@@ -434,7 +448,12 @@ async fn community_room_shaped(
         v["detailsUpdatedAt"] = json!(at);
         v["detailsUpdatedBy"] = json!(by);
     }
-    if v3 {
+    if level >= 2 {
+        v["status"] = room.status.wire_v2(suspended);
+        if suspended > 0 {
+            v["suspended"] = json!(suspended);
+        }
+    } else if v3 {
         v["status"] = room.status.wire(suspended);
         if suspended > 0 {
             v["suspended"] = json!(suspended);
@@ -1156,14 +1175,16 @@ async fn handle_list(
     state: &AppState,
     ctx: &JoinAuthCtx,
     doc: TrustTask<Value>,
-    v4: bool,
+    ver: u8,
 ) -> TrustTaskOutcome {
     use crate::rooms::community_lifecycle::RoomState;
     if let Err(reject) = capable_signer(state, ctx, &doc, Capability::RoomsManage, None).await {
         return reject;
     }
-    let parsed = if v4 {
-        parse_spec_payload::<list_v4::Payload>(&doc).map(|p| {
+    let v4 = ver >= 4;
+    macro_rules! with_states {
+        ($p:expr) => {{
+            let p = $p;
             let states: Option<Vec<String>> = p.states.map(|s| {
                 s.iter()
                     .map(|x| {
@@ -1180,7 +1201,12 @@ async fn handle_list(
                 p.tag.map(|t| t.to_string()),
                 states,
             )
-        })
+        }};
+    }
+    let parsed = if ver >= 5 {
+        parse_spec_payload::<list_v5::Payload>(&doc).map(|p| with_states!(p))
+    } else if v4 {
+        parse_spec_payload::<list_v4::Payload>(&doc).map(|p| with_states!(p))
     } else {
         parse_spec_payload::<list::Payload>(&doc).map(|p| {
             (
@@ -1228,7 +1254,7 @@ async fn handle_list(
     let mut items = Vec::with_capacity(rooms.len());
     let mut lifecycle = serde_json::Map::new();
     for room in &rooms {
-        match community_room_shaped(state, room, v4).await {
+        match community_room_shaped(state, room, ver.saturating_sub(3).min(2)).await {
             Ok(v) => items.push(v),
             Err(e) => return app_error_to_reject(&doc, &e),
         }
@@ -1282,10 +1308,10 @@ async fn handle_list(
     if !lifecycle.is_empty() {
         body["ext"]["org.openvtc"]["lifecycle"] = Value::Object(lifecycle);
     }
-    if v4 {
-        respond::<list_v4::Response>(&doc, body)
-    } else {
-        respond::<list::Response>(&doc, body)
+    match ver {
+        5.. => respond::<list_v5::Response>(&doc, body),
+        4 => respond::<list_v4::Response>(&doc, body),
+        _ => respond::<list::Response>(&doc, body),
     }
 }
 
@@ -1305,6 +1331,7 @@ async fn handle_get(
     // 0.4 and 0.5 share the shape of the room; 0.5 adds `signalDelay` beside it.
     let v4 = ver >= 4;
     let room_id = match ver {
+        7 => parse_spec_payload::<get_v7::Payload>(&doc).map(|p| p.room_id.to_string()),
         6 => parse_spec_payload::<get_v6::Payload>(&doc).map(|p| p.room_id.to_string()),
         5 => parse_spec_payload::<get_v5::Payload>(&doc).map(|p| p.room_id.to_string()),
         4 => parse_spec_payload::<get_v4::Payload>(&doc).map(|p| p.room_id.to_string()),
@@ -1315,7 +1342,7 @@ async fn handle_get(
         Err(reject) => return reject,
     };
     let not_found = match ver {
-        6 => c::GET_V6_NOT_FOUND,
+        6 | 7 => c::GET_V6_NOT_FOUND,
         5 => c::GET_V5_NOT_FOUND,
         4 => c::GET_V4_NOT_FOUND,
         _ => c::GET_NOT_FOUND,
@@ -1334,7 +1361,12 @@ async fn handle_get(
         Ok(r) => r,
         Err(reject) => return reject,
     };
-    let mut body = match community_room_shaped(state, &room, v4).await {
+    let level = match ver {
+        7 => 2,
+        4..=6 => 1,
+        _ => 0,
+    };
+    let mut body = match community_room_shaped(state, &room, level).await {
         Ok(room) => json!({ "room": room }),
         Err(e) => return app_error_to_reject(&doc, &e),
     };
@@ -1364,7 +1396,7 @@ async fn handle_get(
         }
     }
     match ver {
-        6 => {
+        6 | 7 => {
             // Item 6: what the profile listed at the last write, never a pending request's.
             match crate::rooms::community_profile::written_record_members(state, &room.room_id)
                 .await
@@ -1373,7 +1405,11 @@ async fn handle_get(
                 Ok(None) => {}
                 Err(e) => return app_error_to_reject(&doc, &e),
             }
-            respond::<get_v6::Response>(&doc, body)
+            if ver == 7 {
+                respond::<get_v7::Response>(&doc, body)
+            } else {
+                respond::<get_v6::Response>(&doc, body)
+            }
         }
         5 => respond::<get_v5::Response>(&doc, body),
         4 => respond::<get_v4::Response>(&doc, body),
@@ -2838,8 +2874,18 @@ async fn lifecycle_body(
     doc: &TrustTask<Value>,
     out: &crate::rooms::community_lifecycle::Outcome,
 ) -> Result<Value, TrustTaskOutcome> {
+    lifecycle_body_at(state, doc, out, 1).await
+}
+
+/// [`lifecycle_body`] with the room at `level` ([`community_room_shaped`]).
+async fn lifecycle_body_at(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    out: &crate::rooms::community_lifecycle::Outcome,
+    level: u8,
+) -> Result<Value, TrustTaskOutcome> {
     let room = out.room.as_ref().expect("a transition answers its room");
-    let room_v = community_room_v3(state, room)
+    let room_v = community_room_shaped(state, room, level)
         .await
         .map_err(|e| app_error_to_reject(doc, &e))?;
     let mut body = json!({ "room": room_v });
@@ -3042,83 +3088,384 @@ async fn handle_unarchive(
     respond::<unarchive::Response>(&doc, body)
 }
 
-/// `vtc/rooms/community/remove/0.1`.
+/// `vtc/rooms/community/remove` — `0.2` (`ver` 2), and `0.1` (`ver` 1), still served and held
+/// to the same guardrails (VTI-APV-025): a removal is scheduled no sooner than the
+/// community's stated minimum (`rooms::community_removal`) on one administrator's word.
+/// Asking for less is an **expedited removal**: `0.2` holds it for another holder of
+/// `vtc.rooms.manage` to agree, or — in single-administrator mode — brings it forward on
+/// the requester's bound step-up (item 6); `0.1`, which has no way to say any of that, is
+/// refused and pointed at `0.2`.
 async fn handle_remove_room(
     state: &AppState,
     ctx: &JoinAuthCtx,
     doc: TrustTask<Value>,
+    ver: u8,
 ) -> TrustTaskOutcome {
+    use crate::acl::admin_consent::{Act, OneAgreement, Operation, gesture_then_one_agreement};
     use crate::rooms::community::codes as c;
-    use crate::rooms::community_lifecycle::{self as lc, RoomState};
+    use crate::rooms::community_lifecycle::{self as lc, RemovalRecord, RoomState};
+    use crate::rooms::community_removal as removal_rules;
     let actor = match capable_signer(state, ctx, &doc, Capability::RoomsManage, None).await {
         Ok(a) => a,
         Err(reject) => return reject,
     };
-    let checked: remove_room::Payload = match parse_spec_payload(&doc) {
+    let parsed = if ver >= 2 {
+        parse_spec_payload::<remove_room_v2::Payload>(&doc).map(|p| {
+            (
+                p.room_id.to_string(),
+                p.reason.to_string(),
+                p.grace_days.map(|d| u32::try_from(d).unwrap_or(0)),
+            )
+        })
+    } else {
+        parse_spec_payload::<remove_room::Payload>(&doc).map(|p| {
+            (
+                p.room_id.to_string(),
+                p.reason.to_string(),
+                p.grace_days.map(|d| u32::try_from(d).unwrap_or(0)),
+            )
+        })
+    };
+    let (room_id, reason, grace_days) = match parsed {
         Ok(p) => p,
         Err(reject) => return reject,
     };
-    let room_id = checked.room_id.to_string();
-    let reason = checked.reason.to_string();
-    let default_grace = state
-        .config
-        .read()
-        .await
-        .rooms
-        .community
-        .as_ref()
-        .map(|c| c.removal_grace_days())
-        .unwrap_or(lc::DEFAULT_REMOVAL_GRACE_DAYS);
-    let grace_days = checked
-        .grace_days
-        .map(|d| u32::try_from(d).unwrap_or(0))
-        .unwrap_or(default_grace)
-        .min(lc::MAX_REMOVAL_GRACE_DAYS);
     let codes = LifecycleCodes {
         not_found: c::REMOVE_ROOM_NOT_FOUND,
         wrong_state: c::REMOVE_ROOM_WRONG_STATE,
         unavailable: Some(c::REMOVE_ROOM_KEY_HOLDER_UNAVAILABLE),
         refused: Some(c::REMOVE_ROOM_KEY_HOLDER_REFUSED),
     };
-    if let Ok(Some(r)) = state.community_rooms.room(&room_id).await
-        && !matches!(
-            r.status.state,
-            RoomState::Archived | RoomState::RemovalScheduled
-        )
-        && r.status.pending.is_none()
-    {
+    let level = if ver >= 2 { 2 } else { 1 };
+    if let Err(reject) = owned(state, &doc, &room_id, c::REMOVE_ROOM_NOT_FOUND).await {
+        return reject;
+    }
+    // Item 2: a pending change is finished first, and the request judged against the state
+    // the room reached.
+    let room = match lc::settle_pending(state, &room_id).await {
+        Ok(r) => r,
+        Err(r) => return lifecycle_refusal(state, &doc, &room_id, &codes, r).await,
+    };
+    if !matches!(
+        room.status.state,
+        RoomState::Archived | RoomState::RemovalScheduled
+    ) {
         return lifecycle_refusal(
             state,
             &doc,
             &room_id,
             &codes,
-            lc::Refusal::WrongState(r.status.state),
+            lc::Refusal::WrongState(room.status.state),
         )
         .await;
     }
-    let what = if grace_days == 0 {
-        "Remove now, and delete the content of,"
-    } else {
-        "Remove"
+    let settings = match removal_rules::load(state).await {
+        Ok(s) => s,
+        Err(e) => return app_error_to_reject(&doc, &e),
     };
-    if let Err(reject) = lifecycle_gate(
+    let judged = lc::Judged::of(&room);
+    let now = now();
+    // Item 5: a scheduled room keeps its removal — a reschedule never restarts the minimum.
+    // A room scheduled before removals were recorded is read as requested when it was
+    // scheduled, under the minimum in force now.
+    let removal = match (&room.status.state, &room.status.removal) {
+        (RoomState::RemovalScheduled, Some(r)) => r.clone(),
+        (RoomState::RemovalScheduled, None) => RemovalRecord::new(
+            room.status
+                .changed_at
+                .as_deref()
+                .and_then(vti_rooms::clock::parse_rfc3339)
+                .unwrap_or(now),
+            room.status.changed_by.as_deref().unwrap_or(&actor.did),
+            settings.minimum_grace_days,
+        ),
+        _ => RemovalRecord::new(now, &actor.did, settings.minimum_grace_days),
+    };
+    let grace = grace_days
+        .unwrap_or_else(|| settings.effective_default())
+        .min(lc::MAX_REMOVAL_GRACE_DAYS);
+    let requested = vti_rooms::clock::add(now, Duration::from_secs(u64::from(grace) * 86_400));
+    let minimum_at = removal.minimum_purge_at();
+    let executing = crate::admin_actions::executing().is_some();
+
+    if requested >= minimum_at && !executing {
+        // Item 5: at or after the minimum, on the requester's authority and gesture alone.
+        let what = if requested <= now {
+            "Remove now, and delete the content of,"
+        } else {
+            "Remove"
+        };
+        if let Err(reject) = lifecycle_gate(
+            state,
+            &doc,
+            &actor.did,
+            &room_id,
+            c::REMOVE_ROOM_NOT_FOUND,
+            what,
+        )
+        .await
+        {
+            return reject;
+        }
+        let out = match lc::schedule(
+            state, &room_id, &judged, requested, removal, &actor.did, &reason,
+        )
+        .await
+        {
+            Ok(o) => o,
+            Err(r) => return lifecycle_refusal(state, &doc, &room_id, &codes, r).await,
+        };
+        return removal_scheduled(state, &doc, out, &actor.did, level).await;
+    }
+
+    // Item 6: an expedited removal.
+    let below = || {
+        json!({
+            "minimumGraceDays": removal.minimum_grace_days,
+            "minimumPurgeAt": removal.minimum_purge_at,
+        })
+    };
+    if ver < 2 {
+        return app_error_to_reject(
+            &doc,
+            &AppError::Forbidden(format!(
+                "this community's minimum delay before a room's purge is {} day(s) (not before \
+                 {}); remove with graceDays {} or more, or ask for an expedited removal with \
+                 vtc/rooms/community/remove/0.2 (VTI-APV-025)",
+                removal.minimum_grace_days, removal.minimum_purge_at, removal.minimum_grace_days
+            )),
+        );
+    }
+    let op = Operation {
+        type_uri: &doc.type_uri.to_string(),
+        payload: &doc.payload,
+    };
+    let gate = gesture_then_one_agreement(
         state,
-        &doc,
+        Act::ExpediteRoomRemoval,
         &actor.did,
         &room_id,
-        c::REMOVE_ROOM_NOT_FOUND,
-        what,
+        op,
+        &format!(
+            "Remove the community room “{}” sooner than the community's {}-day minimum",
+            room.label, removal.minimum_grace_days
+        ),
+        &format!(
+            "Purge the community room “{}” ({room_id}) before the community's minimum ({}): \
+             {} day(s) from the request",
+            room.label, removal.minimum_purge_at, grace
+        ),
     )
-    .await
-    {
-        return reject;
-    }
-    let grace = Duration::from_secs(u64::from(grace_days) * 86_400);
-    let out = match lc::remove(state, &room_id, grace, &actor.did, &reason).await {
-        Ok(o) => o,
-        Err(r) => return lifecycle_refusal(state, &doc, &room_id, &codes, r).await,
+    .await;
+    let gate = match gate {
+        Ok(g) => g,
+        Err(e) => return app_error_to_reject(&doc, &e),
     };
-    let mut body = match lifecycle_body(state, &doc, &out).await {
+    match gate {
+        OneAgreement::StepUpRequired(request) => {
+            task_error_to_reject(&doc, &TaskError::step_up(request))
+        }
+        OneAgreement::NobodyToAgree => refuse(
+            &doc,
+            c::REMOVE_ROOM_GRACE_BELOW_MINIMUM,
+            format!(
+                "this community's minimum delay before a room's purge is {} day(s), and no other \
+                 administrator holds vtc.rooms.manage to agree to bringing it forward; remove \
+                 with graceDays {} or more (counted from the removal's first request), or not \
+                 before {} (VTI-APV-025)",
+                removal.minimum_grace_days, removal.minimum_grace_days, removal.minimum_purge_at
+            ),
+            Some(below()),
+        ),
+        OneAgreement::Ready(grant) => match grant.action_id().map(str::to_string) {
+            // Item 7: another administrator agreed, and the approved action runs this
+            // document again.
+            Some(action_id) => {
+                let Some(r) = room.status.removal.clone() else {
+                    return lifecycle_refusal(
+                        state,
+                        &doc,
+                        &room_id,
+                        &codes,
+                        lc::Refusal::WrongState(room.status.state),
+                    )
+                    .await;
+                };
+                let purge_at = r
+                    .requested_purge_at
+                    .as_deref()
+                    .and_then(vti_rooms::clock::parse_rfc3339)
+                    .unwrap_or(requested);
+                let approver =
+                    match crate::admin_actions::removal_notices::approver_of(state, &action_id)
+                        .await
+                    {
+                        Ok(a) => a,
+                        Err(e) => return app_error_to_reject(&doc, &e),
+                    };
+                if let Err(e) = grant.spend(state).await {
+                    return app_error_to_reject(&doc, &e);
+                }
+                let out = match lc::bring_forward(
+                    state,
+                    &room_id,
+                    &r.requested_at,
+                    purge_at,
+                    "agreement",
+                    approver.as_deref(),
+                )
+                .await
+                {
+                    Ok(o) => o,
+                    Err(r) => return lifecycle_refusal(state, &doc, &room_id, &codes, r).await,
+                };
+                crate::admin_actions::record_effect(state).await;
+                removal_scheduled(state, &doc, out, &r.requested_by, level).await
+            }
+            // Single-administrator mode: the requester's bound step-up stands in for the
+            // agreement (VTI-APV-022, VTI-APV-025 item 4); spending it audits at `Critical`.
+            None => {
+                let mut removal = removal;
+                if let Some(id) = removal.expedite_action_id.take() {
+                    let _ = crate::admin_actions::removal_notices::close(
+                        state,
+                        &id,
+                        "replaced: the removal was brought forward in single-administrator mode",
+                    )
+                    .await;
+                }
+                removal.requested_purge_at = None;
+                removal.expedited = true;
+                removal.expedited_under = Some("singleAdministratorMode".into());
+                if let Err(e) = grant.spend(state).await {
+                    return app_error_to_reject(&doc, &e);
+                }
+                let out = match lc::schedule(
+                    state,
+                    &room_id,
+                    &judged,
+                    requested.max(now),
+                    removal,
+                    &actor.did,
+                    &reason,
+                )
+                .await
+                {
+                    Ok(o) => o,
+                    Err(r) => return lifecycle_refusal(state, &doc, &room_id, &codes, r).await,
+                };
+                crate::admin_actions::record_effect(state).await;
+                removal_scheduled(state, &doc, out, &actor.did, level).await
+            }
+        },
+        OneAgreement::Hold(ticket) => {
+            // Scheduled at the minimum — a room already scheduled keeps its `purgeAt` —
+            // and held for one other holder's agreement.
+            let purge_at = match (&room.status.state, room.status.purge_at.as_deref()) {
+                (RoomState::RemovalScheduled, Some(at)) => {
+                    vti_rooms::clock::parse_rfc3339(at).unwrap_or(minimum_at)
+                }
+                _ => minimum_at,
+            };
+            let previous = removal.expedite_action_id.clone();
+            let requested_at = removal.requested_at.clone();
+            let out = match lc::schedule(
+                state, &room_id, &judged, purge_at, removal, &actor.did, &reason,
+            )
+            .await
+            {
+                Ok(o) => o,
+                Err(r) => return lifecycle_refusal(state, &doc, &room_id, &codes, r).await,
+            };
+            if let Some(id) = previous {
+                let _ = crate::admin_actions::removal_notices::close(
+                    state,
+                    &id,
+                    "replaced: a later expedited request for this room's removal",
+                )
+                .await;
+            }
+            let action = match ticket.park(state).await {
+                Ok(a) => a,
+                Err(e) => return app_error_to_reject(&doc, &e),
+            };
+            let requested_purge_at = rfc3339(requested.max(now));
+            let action_id = action.id.clone();
+            if let Err(e) = lc::update_removal(state, &room_id, &requested_at, |r| {
+                r.expedite_action_id = Some(action_id);
+                r.requested_purge_at = Some(requested_purge_at);
+            })
+            .await
+            {
+                return app_error_to_reject(&doc, &e);
+            }
+            drop(out);
+            app_error_to_reject(
+                &doc,
+                &crate::admin_actions::parked_error(state, &action).await,
+            )
+        }
+    }
+}
+
+/// A removal request that took effect: tell the other administrators (item 8), close what
+/// a purge begun leaves nothing to agree to (item 9), and answer the room.
+async fn removal_scheduled(
+    state: &AppState,
+    doc: &TrustTask<Value>,
+    out: crate::rooms::community_lifecycle::Outcome,
+    requester: &str,
+    level: u8,
+) -> TrustTaskOutcome {
+    use crate::rooms::community_removal as removal_rules;
+    let Some(room) = out.room.clone() else {
+        return app_error_to_reject(
+            doc,
+            &AppError::Internal("a removal answers its room".into()),
+        );
+    };
+    let room_id = room.room_id.clone();
+    if room.status.state.purged_or_purging() {
+        if let Err(e) = removal_rules::settle_purging(state, &room_id).await {
+            tracing::warn!(room = %room_id, error = %e, "could not close a purged room's removal items");
+        }
+    } else if let Some(r) = room.status.removal.clone() {
+        let previous = r.notice_action_id.clone().or_else(|| {
+            out.previous_removal
+                .as_ref()
+                .and_then(|p| p.notice_action_id.clone())
+        });
+        let summary = removal_rules::removal_summary(&room.label, &room_id, &room.status);
+        if let Some(id) = removal_rules::tell(
+            state,
+            &doc.type_uri.to_string(),
+            &doc.payload,
+            requester,
+            &room_id,
+            summary,
+            previous.as_deref(),
+        )
+        .await
+        {
+            let _ = crate::rooms::community_lifecycle::update_removal(
+                state,
+                &room_id,
+                &r.requested_at,
+                |x| x.notice_action_id = Some(id),
+            )
+            .await;
+        }
+    }
+    let room = match state.community_rooms.room(&room_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => room,
+        Err(e) => return app_error_to_reject(doc, &e),
+    };
+    let out = crate::rooms::community_lifecycle::Outcome {
+        room: Some(room),
+        ..out
+    };
+    let mut body = match lifecycle_body_at(state, doc, &out, level).await {
         Ok(b) => b,
         Err(reject) => return reject,
     };
@@ -3126,27 +3473,41 @@ async fn handle_remove_room(
         body["revocation"] = head.clone();
         body["revokedAt"] = json!(at);
     }
-    respond::<remove_room::Response>(&doc, body)
+    if level >= 2 {
+        respond::<remove_room_v2::Response>(doc, body)
+    } else {
+        respond::<remove_room::Response>(doc, body)
+    }
 }
 
-/// `vtc/rooms/community/removal/cancel/0.1`.
+/// `vtc/rooms/community/removal/cancel` — `0.2` (`ver` 2) and `0.1`: any holder of
+/// `vtc.rooms.manage` calls a scheduled removal off, and the room stays archived with
+/// `noAccess`. The removal's held expedited request and notice are closed `invalidated`,
+/// and the other administrators told.
 async fn handle_removal_cancel(
     state: &AppState,
     ctx: &JoinAuthCtx,
     doc: TrustTask<Value>,
+    ver: u8,
 ) -> TrustTaskOutcome {
     use crate::rooms::community::codes as c;
     use crate::rooms::community_lifecycle::{self as lc, RoomState};
+    use crate::rooms::community_removal as removal_rules;
     let actor = match capable_signer(state, ctx, &doc, Capability::RoomsManage, None).await {
         Ok(a) => a,
         Err(reject) => return reject,
     };
-    let checked: removal_cancel::Payload = match parse_spec_payload(&doc) {
+    let parsed = if ver >= 2 {
+        parse_spec_payload::<removal_cancel_v2::Payload>(&doc)
+            .map(|p| (p.room_id.to_string(), p.reason.to_string()))
+    } else {
+        parse_spec_payload::<removal_cancel::Payload>(&doc)
+            .map(|p| (p.room_id.to_string(), p.reason.to_string()))
+    };
+    let (room_id, reason) = match parsed {
         Ok(p) => p,
         Err(reject) => return reject,
     };
-    let room_id = checked.room_id.to_string();
-    let reason = checked.reason.to_string();
     let codes = LifecycleCodes {
         not_found: c::REMOVAL_CANCEL_NOT_FOUND,
         wrong_state: c::REMOVAL_CANCEL_WRONG_STATE,
@@ -3165,8 +3526,7 @@ async fn handle_removal_cancel(
         )
         .await;
     }
-    // No gesture: stopping a mistaken removal is never harder than making it
-    // (`removal/cancel/0.1`).
+    // No gesture: stopping a mistaken removal is never harder than making it.
     if let Err(reject) = owned(state, &doc, &room_id, c::REMOVAL_CANCEL_NOT_FOUND).await {
         return reject;
     }
@@ -3174,8 +3534,238 @@ async fn handle_removal_cancel(
         Ok(o) => o,
         Err(r) => return lifecycle_refusal(state, &doc, &room_id, &codes, r).await,
     };
-    match lifecycle_body(state, &doc, &out).await {
+    if let Some(previous) = &out.previous_removal {
+        removal_rules::close_items(
+            state,
+            previous,
+            "invalidated: the removal was cancelled, and the room stays archived",
+        )
+        .await;
+    }
+    if let Some(room) = &out.room {
+        let summary = format!(
+            "The removal of the community room “{}” ({room_id}) was cancelled by {}: it stays \
+             archived with noAccess, and nothing of it is purged.",
+            room.label, actor.did
+        );
+        removal_rules::tell(
+            state,
+            &doc.type_uri.to_string(),
+            &doc.payload,
+            &actor.did,
+            &room_id,
+            summary,
+            None,
+        )
+        .await;
+    }
+    let level = if ver >= 2 { 2 } else { 1 };
+    match lifecycle_body_at(state, &doc, &out, level).await {
+        Ok(body) if ver >= 2 => respond::<removal_cancel_v2::Response>(&doc, body),
         Ok(body) => respond::<removal_cancel::Response>(&doc, body),
         Err(reject) => reject,
     }
+}
+
+/// `vtc/rooms/community/removal/settings/show/0.1`: the community's room-removal settings,
+/// to any holder of `vtc.rooms.manage`, with a pending lowering that has come due applied
+/// first.
+async fn handle_settings_show(
+    state: &AppState,
+    ctx: &JoinAuthCtx,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    if let Err(reject) = capable_signer(state, ctx, &doc, Capability::RoomsManage, None).await {
+        return reject;
+    }
+    if let Err(reject) = parse_spec_payload::<settings_show::Payload>(&doc) {
+        return reject;
+    }
+    let settings = match crate::rooms::community_removal::load(state).await {
+        Ok(s) => s,
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    let mut body = json!({ "settings": settings.wire() });
+    if crate::acl::admin_consent::single_admin_mode(state).await {
+        body["singleAdministratorMode"] = json!(true);
+    }
+    respond::<settings_show::Response>(&doc, body)
+}
+
+/// `vtc/rooms/community/removal/settings/update/0.1`: a holder of `vtc.rooms.manage` over
+/// every room changes the community's room-removal settings (VTI-APV-025). A raise takes
+/// effect at once on the requester's bound step-up; a lowering of the minimum takes another
+/// such holder's agreement (threshold one) — or, in single-administrator mode, the bound
+/// step-up, audited at `Critical` — and, with nobody else to agree, waits out the minimum
+/// it replaces as `pendingMinimum`. Never moves a removal already scheduled.
+async fn handle_settings_update(
+    state: &AppState,
+    ctx: &JoinAuthCtx,
+    doc: TrustTask<Value>,
+) -> TrustTaskOutcome {
+    use crate::acl::admin_consent::{Act, OneAgreement, Operation, gesture_then_one_agreement};
+    use crate::rooms::community::codes as c;
+    use crate::rooms::community_removal::{self as removal_rules, SUBJECT, Takes};
+    let actor = match capable_signer(state, ctx, &doc, Capability::RoomsManage, None).await {
+        Ok(a) => a,
+        Err(reject) => return reject,
+    };
+    let checked: settings_update::Payload = match parse_spec_payload(&doc) {
+        Ok(p) => p,
+        Err(reject) => return reject,
+    };
+    let minimum = u32::try_from(checked.minimum_grace_days).unwrap_or(u32::MAX);
+    let default = u32::try_from(checked.default_grace_days).unwrap_or(u32::MAX);
+    let reason = checked.reason.to_string();
+    if default < minimum {
+        return refuse(
+            &doc,
+            c::SETTINGS_DEFAULT_BELOW_MINIMUM,
+            format!(
+                "the default grace period ({default} day(s)) is below the minimum asked for \
+                 ({minimum} day(s)); the default must be at least the minimum"
+            ),
+            Some(json!({ "minimumGraceDays": minimum })),
+        );
+    }
+    let current = match removal_rules::load(state).await {
+        Ok(s) => s,
+        Err(e) => return app_error_to_reject(&doc, &e),
+    };
+    let executing = crate::admin_actions::executing().is_some();
+    let lowering = minimum < current.minimum_grace_days;
+    let what = format!(
+        "Set the community's room-removal minimum to {minimum} day(s) and its default to \
+         {default} day(s)"
+    );
+    let how = if !lowering && !executing {
+        if let Err(reject) = bound_step_up(state, &actor.did, &doc, &what).await {
+            return reject;
+        }
+        (
+            Takes::Now,
+            "a raise, or no change to the minimum, on the requester's step-up".into(),
+            None,
+        )
+    } else {
+        let op = Operation {
+            type_uri: &doc.type_uri.to_string(),
+            payload: &doc.payload,
+        };
+        let gate = match gesture_then_one_agreement(
+            state,
+            Act::LowerRoomRemovalMinimum,
+            &actor.did,
+            SUBJECT,
+            op,
+            &what,
+            &format!(
+                "Lower the community's room-removal minimum from {} to {minimum} day(s)",
+                current.minimum_grace_days
+            ),
+        )
+        .await
+        {
+            Ok(g) => g,
+            Err(e) => return app_error_to_reject(&doc, &e),
+        };
+        match gate {
+            OneAgreement::StepUpRequired(request) => {
+                return task_error_to_reject(&doc, &TaskError::step_up(request));
+            }
+            OneAgreement::Hold(ticket) => {
+                return match ticket.park(state).await {
+                    Ok(action) => app_error_to_reject(
+                        &doc,
+                        &crate::admin_actions::parked_error(state, &action).await,
+                    ),
+                    Err(e) => app_error_to_reject(&doc, &e),
+                };
+            }
+            OneAgreement::NobodyToAgree => {
+                if let Err(reject) = bound_step_up(state, &actor.did, &doc, &what).await {
+                    return reject;
+                }
+                (
+                    Takes::Later,
+                    "a lowering nobody else could agree to: in force once the minimum it \
+                     replaces has run (VTI-APV-025)"
+                        .into(),
+                    None,
+                )
+            }
+            OneAgreement::Ready(grant) => {
+                let note = match grant.action_id() {
+                    Some(id) => format!("a lowering agreed to by another administrator ({id})"),
+                    None => "a lowering in single-administrator mode: the requester's bound \
+                             step-up stood in for another administrator's agreement \
+                             (VTI-APV-022, VTI-APV-025)"
+                        .into(),
+                };
+                (Takes::Now, note, Some(grant))
+            }
+        }
+    };
+    let (takes, note, grant) = how;
+    let requester = match crate::admin_actions::executing() {
+        Some(exec) => exec.requester,
+        None => actor.did.clone(),
+    };
+    if let Some(grant) = grant
+        && let Err(e) = grant.spend(state).await
+    {
+        return app_error_to_reject(&doc, &e);
+    }
+    let (before, after) =
+        match removal_rules::write(state, &requester, minimum, default, takes, &reason, note).await
+        {
+            Ok(x) => x,
+            Err(e) => return app_error_to_reject(&doc, &e),
+        };
+    crate::admin_actions::record_effect(state).await;
+    if before != after {
+        let single = crate::acl::admin_consent::single_admin_mode(state).await;
+        let summary = format!(
+            "The community's room-removal settings changed from a minimum of {} and a default of \
+             {} day(s) to a minimum of {} and a default of {} day(s){}{}.",
+            before.minimum_grace_days,
+            before.default_grace_days,
+            after.minimum_grace_days,
+            after.default_grace_days,
+            after
+                .pending_minimum
+                .as_ref()
+                .map(|p| format!(
+                    "; a minimum of {} day(s) takes effect at {}",
+                    p.minimum_grace_days, p.effective_at
+                ))
+                .unwrap_or_default(),
+            if single {
+                " (single-administrator mode)"
+            } else {
+                ""
+            }
+        );
+        let recipients = removal_rules::others(state, Act::RoomRemovalNotice, &requester, SUBJECT)
+            .await
+            .unwrap_or_default();
+        if let Err(e) = crate::admin_actions::removal_notices::raise(
+            state,
+            crate::admin_actions::removal_notices::Notice {
+                op: Operation {
+                    type_uri: &doc.type_uri.to_string(),
+                    payload: &doc.payload,
+                },
+                requester: &requester,
+                subject: SUBJECT,
+                summary,
+                recipients,
+            },
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "could not tell the other administrators of the room-removal settings");
+        }
+    }
+    respond::<settings_update::Response>(&doc, json!({ "settings": after.wire() }))
 }

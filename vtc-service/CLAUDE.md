@@ -339,8 +339,8 @@ When adding a flow, add it here and a line to the root index.
   only the written set, never a pending request's; a request arriving while a write is in
   flight keeps the room pending. Never refuse an unknown value. The console's box starts
   ticked on create and sends the set on edit only when it changed.
-- **Archive and remove** (`vtc/rooms/community/{archive,unarchive,remove}/0.1`,
-  `removal/cancel/0.1`; `rooms::community_lifecycle`): the **owner's** lifecycle, stored on
+- **Archive and remove** (`vtc/rooms/community/{archive,unarchive}/0.1`, `remove/0.2` and
+  `removal/cancel/0.2` (0.1 still served); `rooms::community_lifecycle`): the **owner's** lifecycle, stored on
   `OwnedRoom.status` — `active → archived(readOnly|noAccess) → removalScheduled → purging →
   removed` — beside the host's, which stays computed and never set. `readOnly` freezes the
   host record (`vti_rooms::Room::frozen_at`: every task but a read refused, the owner's
@@ -387,7 +387,31 @@ When adding a flow, add it here and a line to the root index.
   `queues::reconcile` raises a missing one. Rooms removed earlier with a `not retired`
   note are backfilled by the worker. The
   0.3 / 0.1 reads stay served: purged rooms hidden, `suspended` read as `admitted`.
-- **Code**: `vtc-service/src/rooms/{community,community_profile,community_lifecycle}.rs`,
+  **Renewal keeps the community's authority in force through the purge** until the room is
+  retired, or refused with a code other than `noAuthority` (`retirement_needs_authority`):
+  `forget_room_state` never deletes `authority-renewal:<room>`, the sweeper forgets it.
+- **The stated minimum** (`remove/0.2`, VTI-APV-025; `rooms::community_removal`): every
+  removal carries a `RemovalRecord` (`Pending`/`OwnerStatus.removal`, wire
+  `RemovalSchedule`) fixed at its **first** request — a reschedule keeps it, never restarts
+  the minimum. The settings (`removal-settings` in `community_rooms`, backed up; seeded from
+  `[rooms.community] removal_minimum_grace_days` (default 7, 0 allowed) and
+  `removal_grace_days`) are data, not runtime config: `removal/settings/update/0.1` raises
+  at once on a bound step-up; a lowering is `Act::LowerRoomRemovalMinimum` (threshold one),
+  waived only in single-administrator mode, else `pendingMinimum` after the old minimum when
+  nobody else holds `vtc.rooms.manage`; applied on `load`. Below the minimum is
+  `Act::ExpediteRoomRemoval` through `gesture_then_one_agreement`: approvers are other
+  **holders** of `vtc.rooms.manage` (`threshold_one`, not approve scope); park → scheduled
+  at the minimum, `expediteActionId` + `requestedPurgeAt` recorded, the approved re-run
+  `bring_forward`s (audited `removalExpedited`); single-administrator mode waives it on the
+  bound step-up (`Critical`, whether or not other entries exist — the existing
+  `gesture_then_consent_for` semantics); nobody to agree → `graceBelowMinimum`. `remove/0.1`
+  is held to the minimum and refuses an expedite (`permissionDenied`, naming 0.2). Every
+  removal scheduled, moved or cancelled raises an acknowledge item
+  (`Act::RoomRemovalNotice`, kind `rooms.community.removal`, `admin_actions::removal_notices`)
+  for the other holders; a revision invalidates the last, and `settle_purging` closes the
+  notice and any open expedite when the purge begins; a cancel closes them. Any holder of
+  `vtc.rooms.manage` cancels. Never move a scheduled removal from a settings change.
+- **Code**: `vtc-service/src/rooms/{community,community_profile,community_lifecycle,community_removal}.rs`,
   `vtc-service/src/trust_tasks/community_room_tasks.rs`,
   `cnm-cli/src/rooms.rs` (`cnm rooms …`).
 - **Docs**: `docs/03-vtc/community-rooms.md`.

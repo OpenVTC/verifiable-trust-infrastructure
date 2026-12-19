@@ -629,6 +629,7 @@ fn config() -> CommunityRoomsConfig {
         authority_valid_days: None,
         authority_renew_within_days: None,
         removal_grace_days: None,
+        removal_minimum_grace_days: Some(0),
     }
 }
 
@@ -5629,4 +5630,471 @@ async fn an_open_retirement_item_is_refreshed_when_its_instructions_go_stale() {
     assert_eq!(status, StatusCode::OK, "{ack}");
     assert_eq!(ack["payload"]["status"], "granted", "{ack}");
     assert!(retired(&lifecycle_of(&fix, &room).await));
+}
+
+// ─── removal under the community's stated minimum (VTI-APV-025, remove/0.2) ───
+
+const REMOVE_V2: &str = "https://trusttasks.org/spec/vtc/rooms/community/remove/0.2";
+const CANCEL_V2: &str = "https://trusttasks.org/spec/vtc/rooms/community/removal/cancel/0.2";
+const GET_V7: &str = "https://trusttasks.org/spec/vtc/rooms/community/get/0.7";
+const LIST_V5: &str = "https://trusttasks.org/spec/vtc/rooms/community/list/0.5";
+const SETTINGS_SHOW: &str =
+    "https://trusttasks.org/spec/vtc/rooms/community/removal/settings/show/0.1";
+const SETTINGS_UPDATE: &str =
+    "https://trusttasks.org/spec/vtc/rooms/community/removal/settings/update/0.1";
+
+fn copy_party(p: &Party) -> Party {
+    Party {
+        did: p.did.clone(),
+        secret_multibase: p.secret_multibase.clone(),
+        secret: p.secret.clone(),
+    }
+}
+
+/// A community whose stated minimum is `days`.
+async fn fixture_with_minimum(days: u32) -> Fixture {
+    let mut c = config();
+    c.removal_minimum_grace_days = Some(days);
+    fixture_with(Some(c), true, None).await
+}
+
+/// The room, archived with no access.
+async fn archived(fix: &mut Fixture) -> String {
+    let room = create_room(fix, "open").await;
+    let (_, r) = admin_call(
+        fix,
+        ARCHIVE,
+        json!({ "roomId": room, "access": "noAccess", "reason": "closed" }),
+    )
+    .await;
+    assert_eq!(r["payload"]["room"]["status"]["state"], "archived", "{r}");
+    room
+}
+
+/// The room's `RoomStatusV2`, as `get/0.7` answers it (and checked against its schema).
+async fn status_v2(fix: &Fixture, room: &str) -> Value {
+    let got = call_as(fix, &fix.admin, GET_V7, json!({ "roomId": room })).await;
+    got["payload"]["room"]["status"].clone()
+}
+
+/// Send `doc` as `who` through every step-up it asks for, and answer the reply that is
+/// not a step-up: an answer, a refusal, or the action it was parked as.
+async fn through_step_up(fix: &mut Fixture, who: &Party, uri: &str, payload: Value) -> Value {
+    let doc = signed(who, uri, payload).await;
+    for _ in 0..4 {
+        let (_, reply) = post(&fix.vtc, &doc).await;
+        if crate::common::second_party::step_up_request(&reply).is_some() {
+            fix.gesturer.gesture(&fix.vtc, who, &reply).await;
+            continue;
+        }
+        return reply;
+    }
+    panic!("the step-up never settled for {doc}");
+}
+
+async fn action_of(fix: &Fixture, who: &Party, id: &str) -> Value {
+    let (_, shown) = crate::common::second_party::show_action(&fix.vtc, who, id).await;
+    shown["payload"]["action"].clone()
+}
+
+/// A removal asking for less than the minimum, with nobody else holding
+/// `vtc.rooms.manage` to agree and outside single-administrator mode, is refused
+/// `graceBelowMinimum` and changes nothing; at or after the minimum it is scheduled, and a
+/// reschedule keeps its first request's minimum (remove/0.2 items 5, 6).
+#[tokio::test]
+async fn an_expedited_removal_nobody_else_could_agree_to_is_refused() {
+    let mut fix = fixture_with_minimum(7).await;
+    let room = archived(&mut fix).await;
+    let r = call_as(
+        &fix,
+        &fix.admin,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 0, "reason": "now" }),
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&r),
+        Some(REMOVE_ROOM_GRACE_BELOW_MINIMUM),
+        "{r}"
+    );
+    assert_eq!(r["payload"]["details"]["minimumGraceDays"], 7, "{r}");
+    assert!(r["payload"]["details"]["minimumPurgeAt"].is_string());
+    assert_eq!(status_v2(&fix, &room).await["state"], "archived");
+    // 0.1 holds to the same minimum, and points at 0.2.
+    let (_, r) = admin_call(
+        &mut fix,
+        REMOVE_ROOM,
+        json!({ "roomId": room, "graceDays": 0, "reason": "now" }),
+    )
+    .await;
+    assert_eq!(tt_error_code(&r), Some("permissionDenied"), "{r}");
+    assert!(r.to_string().contains("remove/0.2"), "{r}");
+
+    let (_, r) = admin_call(
+        &mut fix,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 7, "reason": "done" }),
+    )
+    .await;
+    let st = &r["payload"]["room"]["status"];
+    assert_eq!(st["state"], "removalScheduled", "{r}");
+    assert_eq!(st["removal"]["minimumGraceDays"], 7);
+    assert_eq!(st["removal"]["requestedBy"], fix.admin.did);
+    let requested_at = st["removal"]["requestedAt"].clone();
+    // Nobody else to tell: no notice.
+    assert!(st["removal"]["noticeActionId"].is_null(), "{r}");
+
+    // Earlier than the minimum: refused; later: moved, the minimum kept.
+    let r = call_as(
+        &fix,
+        &fix.admin,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 3, "reason": "sooner" }),
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&r),
+        Some(REMOVE_ROOM_GRACE_BELOW_MINIMUM),
+        "{r}"
+    );
+    let (_, r) = admin_call(
+        &mut fix,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 30, "reason": "later" }),
+    )
+    .await;
+    let st = &r["payload"]["room"]["status"];
+    assert_eq!(st["removal"]["requestedAt"], requested_at, "{r}");
+    let purge_at = affinidi_time::parse_rfc3339(st["purgeAt"].as_str().unwrap()).unwrap();
+    assert!(purge_at > SystemTime::now() + vtc_service::clock::days(29));
+}
+
+/// An expedited removal is scheduled at the minimum and held for another holder of
+/// `vtc.rooms.manage`; their approval brings the purge forward exactly once, recorded
+/// `expedited` under `agreement`. A decline leaves the schedule as it was (items 6, 7).
+#[tokio::test]
+async fn an_expedited_removal_waits_for_another_administrators_agreement() {
+    let mut fix = fixture_with_minimum(7).await;
+    let second = crate::common::signed::admin(&fix.vtc).await;
+    let admin = copy_party(&fix.admin);
+
+    // Declined: the removal stays scheduled at the minimum.
+    let kept = archived(&mut fix).await;
+    let reply = through_step_up(
+        &mut fix,
+        &admin,
+        REMOVE_V2,
+        json!({ "roomId": kept, "graceDays": 0, "reason": "now" }),
+    )
+    .await;
+    let id = crate::common::second_party::parked_action(&reply).expect("held for agreement");
+    let st = status_v2(&fix, &kept).await;
+    assert_eq!(st["state"], "removalScheduled", "{st}");
+    assert_eq!(st["purgeAt"], st["removal"]["minimumPurgeAt"], "{st}");
+    assert_eq!(st["removal"]["expediteActionId"], id.as_str());
+    assert!(st["removal"]["requestedPurgeAt"].is_string());
+    let action = action_of(&fix, &second, &id).await;
+    assert_eq!(
+        action["kind"], "rooms.community.removal.expedite",
+        "{action}"
+    );
+    let (status, _) = crate::common::second_party::decide(&fix.vtc, &second, &id, "deny").await;
+    assert_eq!(status, StatusCode::OK);
+    let st = status_v2(&fix, &kept).await;
+    assert_eq!(st["state"], "removalScheduled", "{st}");
+    assert_eq!(st["purgeAt"], st["removal"]["minimumPurgeAt"]);
+
+    // Approved: the purge is brought forward and begins.
+    let room = archived(&mut fix).await;
+    let reply = through_step_up(
+        &mut fix,
+        &admin,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 0, "reason": "unlawful content" }),
+    )
+    .await;
+    let id = crate::common::second_party::parked_action(&reply).expect("held for agreement");
+    let (status, ack) =
+        crate::common::second_party::decide(&fix.vtc, &second, &id, "approve").await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    let st = status_v2(&fix, &room).await;
+    assert!(
+        matches!(st["state"].as_str(), Some("purging" | "removed")),
+        "{st}"
+    );
+    assert_eq!(st["removal"]["expedited"], true, "{st}");
+    assert_eq!(st["removal"]["expeditedUnder"], "agreement");
+    assert!(st["removal"]["expediteActionId"].is_null(), "{st}");
+    let action = action_of(&fix, &admin, &id).await;
+    assert_eq!(action["status"], "completed", "{action}");
+    worker(&fix, Duration::from_secs(1)).await;
+    let st = status_v2(&fix, &room).await;
+    assert_eq!(st["state"], "removed", "{st}");
+    assert_eq!(st["retirement"]["state"], "retired", "{st}");
+    assert!(audit_rows(&fix).await.contains("removalExpedited"));
+}
+
+/// In single-administrator mode the requester's step-up bound to the request stands in for
+/// another administrator's agreement (VTI-APV-022, VTI-APV-025 item 4); without it nothing
+/// changes.
+#[tokio::test]
+async fn single_admin_mode_brings_an_expedited_removal_forward_on_step_up() {
+    let mut fix = fixture_with_minimum(7).await;
+    fix.vtc.state.config.write().await.acl.single_admin_mode = true;
+    let room = archived(&mut fix).await;
+    let (_, r) = post(
+        &fix.vtc,
+        &signed(
+            &fix.admin,
+            REMOVE_V2,
+            json!({ "roomId": room, "graceDays": 0, "reason": "now" }),
+        )
+        .await,
+    )
+    .await;
+    assert!(
+        crate::common::second_party::step_up_request(&r).is_some(),
+        "{r}"
+    );
+    assert_eq!(status_v2(&fix, &room).await["state"], "archived");
+
+    let (_, r) = admin_call(
+        &mut fix,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 0, "reason": "now" }),
+    )
+    .await;
+    let st = &r["payload"]["room"]["status"];
+    assert_eq!(st["state"], "purging", "{r}");
+    assert_eq!(st["removal"]["expedited"], true);
+    assert_eq!(st["removal"]["expeditedUnder"], "singleAdministratorMode");
+    let audit = audit_rows(&fix).await;
+    assert!(audit.contains("singleAdministratorMode"), "{audit}");
+}
+
+/// Every other holder of `vtc.rooms.manage` is told of a removal with an acknowledge item;
+/// a reschedule revises it, and a cancellation by any of them closes it (items 8, 9;
+/// removal/cancel/0.2).
+#[tokio::test]
+async fn a_removal_tells_the_other_administrators_and_a_cancel_closes_the_notice() {
+    let mut fix = fixture().await;
+    let second = crate::common::signed::admin(&fix.vtc).await;
+    let room = archived(&mut fix).await;
+    let (_, r) = admin_call(
+        &mut fix,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 30, "reason": "done" }),
+    )
+    .await;
+    let first = r["payload"]["room"]["status"]["removal"]["noticeActionId"]
+        .as_str()
+        .expect("a notice")
+        .to_string();
+    let notice = action_of(&fix, &second, &first).await;
+    assert_eq!(notice["kind"], "rooms.community.removal", "{notice}");
+    assert_eq!(notice["status"], "open");
+
+    let (_, r) = admin_call(
+        &mut fix,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 40, "reason": "later" }),
+    )
+    .await;
+    let revised = r["payload"]["room"]["status"]["removal"]["noticeActionId"]
+        .as_str()
+        .expect("a revised notice")
+        .to_string();
+    assert_ne!(revised, first);
+    assert_ne!(action_of(&fix, &second, &first).await["status"], "open");
+
+    let cancelled = call_as(
+        &fix,
+        &second,
+        CANCEL_V2,
+        json!({ "roomId": room, "reason": "keep it" }),
+    )
+    .await;
+    let st = &cancelled["payload"]["room"]["status"];
+    assert_eq!(st["state"], "archived", "{cancelled}");
+    assert!(st["removal"].is_null(), "{cancelled}");
+    assert_ne!(action_of(&fix, &second, &revised).await["status"], "open");
+    let again = call_as(
+        &fix,
+        &second,
+        CANCEL_V2,
+        json!({ "roomId": room, "reason": "again" }),
+    )
+    .await;
+    assert_eq!(tt_error_code(&again), Some(REMOVAL_CANCEL_WRONG_STATE));
+    assert_eq!(again["payload"]["details"]["state"], "archived");
+}
+
+/// `get/0.7` and `list/0.5` answer a removed room's removal and retirement, each checked
+/// against its schema.
+#[tokio::test]
+async fn get_and_list_answer_a_rooms_removal_and_retirement() {
+    let mut fix = fixture().await;
+    let room = create_room(&mut fix, "open").await;
+    remove_now(&mut fix, &room).await;
+    worker(&fix, Duration::from_secs(1)).await;
+    let st = status_v2(&fix, &room).await;
+    assert_eq!(st["state"], "removed", "{st}");
+    assert_eq!(st["removal"]["minimumGraceDays"], 0, "{st}");
+    assert_eq!(st["retirement"]["state"], "retired", "{st}");
+    assert_eq!(st["retirement"]["deactivated"], true);
+    let listed = call_as(&fix, &fix.admin, LIST_V5, json!({ "states": ["removed"] })).await;
+    assert_eq!(
+        listed["payload"]["items"][0]["status"]["retirement"]["state"], "retired",
+        "{listed}"
+    );
+}
+
+/// The settings are shown to a holder of `vtc.rooms.manage`, raised at once on the
+/// requester's step-up, and a default below the minimum asked for is refused
+/// (removal/settings/{show,update}/0.1).
+#[tokio::test]
+async fn removal_settings_are_shown_raised_and_a_default_below_the_minimum_refused() {
+    let mut fix = fixture().await;
+    let shown = call_as(&fix, &fix.admin, SETTINGS_SHOW, json!({})).await;
+    assert_eq!(
+        shown["payload"]["settings"]["minimumGraceDays"], 0,
+        "{shown}"
+    );
+    assert_eq!(shown["payload"]["settings"]["defaultGraceDays"], 30);
+    assert!(shown["payload"]["singleAdministratorMode"].is_null());
+
+    let r = call_as(
+        &fix,
+        &fix.admin,
+        SETTINGS_UPDATE,
+        json!({ "minimumGraceDays": 3, "defaultGraceDays": 1, "reason": "x" }),
+    )
+    .await;
+    assert_eq!(
+        tt_error_code(&r),
+        Some(SETTINGS_DEFAULT_BELOW_MINIMUM),
+        "{r}"
+    );
+    assert_eq!(r["payload"]["details"]["minimumGraceDays"], 3);
+
+    let (_, r) = admin_call(
+        &mut fix,
+        SETTINGS_UPDATE,
+        json!({ "minimumGraceDays": 14, "defaultGraceDays": 30, "reason": "more care" }),
+    )
+    .await;
+    assert_eq!(r["payload"]["settings"]["minimumGraceDays"], 14, "{r}");
+    assert_eq!(r["payload"]["settings"]["updatedBy"], fix.admin.did);
+    let shown = call_as(&fix, &fix.admin, SETTINGS_SHOW, json!({})).await;
+    assert_eq!(shown["payload"]["settings"]["minimumGraceDays"], 14);
+    // A removal requested now is held to it.
+    let room = archived(&mut fix).await;
+    let (_, r) = admin_call(
+        &mut fix,
+        REMOVE_V2,
+        json!({ "roomId": room, "reason": "default" }),
+    )
+    .await;
+    let st = &r["payload"]["room"]["status"];
+    assert_eq!(st["state"], "removalScheduled", "{r}");
+    assert_eq!(st["removal"]["minimumGraceDays"], 14, "{r}");
+}
+
+/// Lowering the minimum: alone, outside single-administrator mode, it waits out the
+/// minimum it replaces (`pendingMinimum`); with another holder it takes their agreement;
+/// in single-administrator mode the step-up brings it in at once (VTI-APV-025).
+#[tokio::test]
+async fn lowering_the_minimum_takes_agreement_or_waits_out_the_minimum() {
+    let mut fix = fixture_with_minimum(7).await;
+    let admin = copy_party(&fix.admin);
+    let r = through_step_up(
+        &mut fix,
+        &admin,
+        SETTINGS_UPDATE,
+        json!({ "minimumGraceDays": 0, "defaultGraceDays": 30, "reason": "lower" }),
+    )
+    .await;
+    let s = &r["payload"]["settings"];
+    assert_eq!(s["minimumGraceDays"], 7, "{r}");
+    assert_eq!(s["pendingMinimum"]["minimumGraceDays"], 0, "{r}");
+    let at =
+        affinidi_time::parse_rfc3339(s["pendingMinimum"]["effectiveAt"].as_str().unwrap()).unwrap();
+    assert!(at > SystemTime::now() + vtc_service::clock::days(6));
+
+    // With a second holder: held for their agreement, in force once given.
+    let second = crate::common::signed::admin(&fix.vtc).await;
+    let reply = through_step_up(
+        &mut fix,
+        &admin,
+        SETTINGS_UPDATE,
+        json!({ "minimumGraceDays": 2, "defaultGraceDays": 30, "reason": "agreed" }),
+    )
+    .await;
+    let id = crate::common::second_party::parked_action(&reply).expect("held for agreement");
+    assert_eq!(
+        action_of(&fix, &second, &id).await["kind"],
+        "rooms.community.removal.settings"
+    );
+    let (status, ack) =
+        crate::common::second_party::decide(&fix.vtc, &second, &id, "approve").await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    let shown = call_as(&fix, &admin, SETTINGS_SHOW, json!({})).await;
+    assert_eq!(
+        shown["payload"]["settings"]["minimumGraceDays"], 2,
+        "{shown}"
+    );
+    assert!(shown["payload"]["settings"]["pendingMinimum"].is_null());
+
+    // Single-administrator mode: at once, on the step-up.
+    fix.vtc.state.config.write().await.acl.single_admin_mode = true;
+    let (_, r) = admin_call(
+        &mut fix,
+        SETTINGS_UPDATE,
+        json!({ "minimumGraceDays": 0, "defaultGraceDays": 0, "reason": "liability" }),
+    )
+    .await;
+    assert_eq!(r["payload"]["settings"]["minimumGraceDays"], 0, "{r}");
+    let shown = call_as(&fix, &admin, SETTINGS_SHOW, json!({})).await;
+    assert_eq!(shown["payload"]["singleAdministratorMode"], true);
+}
+
+/// The settings a community without a stored record reads — a fresh install, or a backup
+/// taken before the settings existed and restored — come from host configuration (minimum
+/// default 7, the default clamped up to it); a stored record (backed up with the
+/// `community_rooms` keyspace) wins over it, and a pending lowering past its `effectiveAt`
+/// takes effect when next read (VTI-APV-025).
+#[tokio::test]
+async fn removal_settings_default_from_configuration_and_a_due_lowering_applies() {
+    use vtc_service::rooms::community_removal as rules;
+    let fix = fixture_with(None, false, None).await;
+    let s = rules::load(&fix.vtc.state).await.unwrap();
+    assert_eq!((s.minimum_grace_days, s.default_grace_days), (7, 30));
+
+    let mut c = config();
+    c.removal_minimum_grace_days = Some(10);
+    c.removal_grace_days = Some(3);
+    let fix = fixture_with(Some(c), true, None).await;
+    let s = rules::load(&fix.vtc.state).await.unwrap();
+    assert_eq!((s.minimum_grace_days, s.default_grace_days), (10, 10));
+
+    // A record as a restore brings it back: a lowering already due.
+    fix.vtc
+        .state
+        .community_rooms
+        .keyspace()
+        .insert(
+            "removal-settings",
+            &json!({
+                "minimumGraceDays": 10, "defaultGraceDays": 10,
+                "pendingMinimum": { "minimumGraceDays": 1,
+                    "effectiveAt": "2020-01-01T00:00:00Z", "requestedBy": "did:key:z6MkAdmin" },
+            }),
+        )
+        .await
+        .unwrap();
+    let s = rules::load(&fix.vtc.state).await.unwrap();
+    assert_eq!(s.minimum_grace_days, 1);
+    assert!(s.pending_minimum.is_none());
+    assert_eq!(s.updated_by.as_deref(), Some("did:key:z6MkAdmin"));
+    assert!(audit_rows(&fix).await.contains("removalSettingsChanged"));
 }

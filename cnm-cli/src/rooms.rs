@@ -10,12 +10,17 @@
 //! `update` — a room's label, description and tags are the community's own record and
 //! reach no key holder. Every one needs `vtc.rooms.manage` on this profile's entry.
 //!
-//! A room is closed in two deliberate steps (`vtc/rooms/community/{archive,unarchive,
-//! remove,removal/cancel}/0.1`): `archive` (read-only, or no access — reversible with
+//! A room is closed in two deliberate steps (`vtc/rooms/community/{archive,unarchive}/0.1`,
+//! `remove/0.2`, `removal/cancel/0.2`): `archive` (read-only, or no access — reversible with
 //! `unarchive`), then `remove`, which purges the content after a grace period that
-//! `cancel-removal` calls off, or at once with `--now`. `archive`, `unarchive` and `remove`
-//! take a passkey gesture; `cancel-removal` takes none, so stopping a mistaken removal is
-//! never harder than making it. `list` and `get` show each room's state (`get`/`list` 0.4).
+//! `cancel-removal` calls off, or at once with `--now`. A removal is held to the community's
+//! stated minimum delay before a purge (`removal-settings show`, VTI-APV-025): asking for
+//! less is an expedited removal, scheduled at the minimum and sent to the action list for
+//! another holder of `vtc.rooms.manage` to agree — or, in single-administrator mode, brought
+//! forward at once on the passkey. `remove` on a room already scheduled moves its purge.
+//! `archive`, `unarchive` and `remove` take a passkey gesture; `cancel-removal` takes none,
+//! so stopping a mistaken removal is never harder than making it. `list` and `get` show each
+//! room's state, the removal it is under and its retirement (`list` 0.5, `get` 0.7).
 //!
 //! Members collect and accept their offers with their own DID (`vtc/rooms/offers/*`), from
 //! the member portal or their wallet — not from an administrator's profile.
@@ -173,6 +178,10 @@ pub enum RoomsCommands {
     /// Remove an archived room: everyone's access is withdrawn and its content is purged
     /// after a grace period (the community's default unless given), or at once with
     /// `--now`. The purge cannot be undone; until it starts, `cancel-removal` calls it off.
+    /// On a room already scheduled, moves its purge (counted from now). Sooner than the
+    /// community's minimum is an expedited removal: it waits for another administrator's
+    /// agreement on the action list, or — in single-administrator mode — takes effect on
+    /// the passkey.
     Remove {
         /// The room's DID.
         room: String,
@@ -190,7 +199,7 @@ pub enum RoomsCommands {
         reason: String,
     },
     /// Call off a scheduled removal before its purge begins. The room stays archived
-    /// with no access. Takes no passkey.
+    /// with no access. Takes no passkey; any holder of `vtc.rooms.manage` may.
     CancelRemoval {
         /// The room's DID.
         room: String,
@@ -198,10 +207,39 @@ pub enum RoomsCommands {
         #[arg(long)]
         reason: String,
     },
+    /// The community's room-removal settings: the minimum delay before a purge and the
+    /// default grace period (VTI-APV-025).
+    RemovalSettings {
+        #[command(subcommand)]
+        command: RemovalSettingsCommands,
+    },
     /// Who the community has admitted to one of its rooms, or offered admission.
     Members {
         #[command(subcommand)]
         command: MembersCommands,
+    },
+}
+
+/// `cnm rooms removal-settings …`
+#[derive(Subcommand)]
+pub enum RemovalSettingsCommands {
+    /// The minimum, the default, and a lowered minimum still waiting to take effect.
+    Show,
+    /// Change them. A raise takes effect at once on a passkey gesture; lowering the minimum
+    /// takes another administrator's agreement on the action list (or, with nobody else
+    /// to agree, takes effect once the minimum it replaces has run; in single-administrator
+    /// mode, at once on the passkey). A removal already scheduled is never moved.
+    Update {
+        /// Days a room's content is kept, at least, once its removal is asked for (0–365;
+        /// 0 allows removing at once).
+        #[arg(long)]
+        minimum_grace_days: u32,
+        /// Days a removal waits when it names none (at least the minimum, at most 365).
+        #[arg(long)]
+        default_grace_days: u32,
+        /// Why — recorded in the audit trail.
+        #[arg(long)]
+        reason: String,
     },
 }
 
@@ -406,6 +444,15 @@ fn hint(code: &str) -> &'static str {
         "permissionDenied" => {
             "\nThis needs `vtc.rooms.manage` on this profile's entry: an administrator \
              holding `vtc.roles.assign` grants it (`cnm access …`)."
+        }
+        "vtc/rooms/community/remove:graceBelowMinimum" => {
+            "\nThat is sooner than the community's minimum delay before a purge, and no other \
+             administrator holds `vtc.rooms.manage` to agree to bringing it forward. Remove with \
+             `--grace-days` at or above the minimum (`cnm rooms removal-settings show`), or have \
+             `vtc.rooms.manage` granted to another administrator."
+        }
+        "vtc/rooms/community/removal/settings/update:defaultBelowMinimum" => {
+            "\nThe default grace period must be at least the minimum."
         }
         "vtc/rooms/community/create:noKeyHolder" => {
             "\nThe VTC's operator turns community rooms on: a `[rooms.community]` section \
@@ -653,6 +700,57 @@ fn status_lines(room: &Value) -> Vec<String> {
              renewal (`pnm rooms offers renew`)"
         ));
     }
+    if let Some(r) = st.get("removal").filter(|r| r.is_object()) {
+        let mut line = format!(
+            "removal asked {} by {} under a {}-day minimum (not before {})",
+            terminal_safe(r["requestedAt"].as_str().unwrap_or_default()),
+            terminal_safe(r["requestedBy"].as_str().unwrap_or_default()),
+            r["minimumGraceDays"],
+            terminal_safe(r["minimumPurgeAt"].as_str().unwrap_or_default()),
+        );
+        if r["expedited"] == true {
+            line.push_str(match r["expeditedUnder"].as_str() {
+                Some("singleAdministratorMode") => "; brought forward in single-administrator mode",
+                _ => "; brought forward with another administrator's agreement",
+            });
+        } else if let Some(id) = r["expediteActionId"].as_str() {
+            line.push_str(&format!(
+                "; an expedited removal waits for agreement (action {})",
+                terminal_safe(id)
+            ));
+        }
+        out.push(line);
+    }
+    if let Some(r) = st.get("retirement").filter(|r| r.is_object()) {
+        out.push(match r["state"].as_str() {
+            Some("retired") => format!(
+                "retired at the community's VTA {}{}",
+                terminal_safe(r["retiredAt"].as_str().unwrap_or_default()),
+                if r["deactivated"] == true {
+                    ", its DID deactivated"
+                } else {
+                    ""
+                }
+            ),
+            Some("refused") => format!(
+                "retirement refused by the community's VTA ({}): see `{} actions list`",
+                terminal_safe(
+                    r.pointer("/refusal/code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?")
+                ),
+                bin_name()
+            ),
+            _ => format!(
+                "retirement pending (attempts {}{})",
+                r["attempts"],
+                r["nextAttemptAt"]
+                    .as_str()
+                    .map(|t| format!(", next {}", terminal_safe(t)))
+                    .unwrap_or_default()
+            ),
+        });
+    }
     out
 }
 
@@ -745,8 +843,8 @@ async fn vta_fix(client: &VtcClient, key: &HolderKey, code: &str, message: &str)
     if !may_be_vta_permission(code) {
         return None;
     }
-    let type_uri = <spec::list::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
-    let payload = typed::<spec::list::v0_4::Payload>(json!({ "limit": 1 })).ok()?;
+    let type_uri = <spec::list::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+    let payload = typed::<spec::list::v0_5::Payload>(json!({ "limit": 1 })).ok()?;
     let listed = read(client, type_uri, payload, key).await.ok()?;
     let access = listed.pointer("/ext/org.openvtc/communityRooms/vtaAccess")?;
     pick_fix(access, code, message).map(render_fix)
@@ -858,6 +956,73 @@ fn print_signal_delay(v: &Value) {
         Some("none") => println!("  {DIM}signals sent at once (signal delay off){RESET}"),
         Some(_) => println!("  {DIM}signals sent after a short random wait{RESET}"),
         None => {}
+    }
+}
+
+/// Whether a refusal's text is the VTC's "sent for approval" (`VtcError::Parked`).
+fn is_parked(text: &str) -> bool {
+    text.contains("sent for approval as action")
+}
+
+/// Whether `grace` days from `now` is sooner than the community's minimum — an expedited
+/// removal (VTI-APV-025). A room already scheduled keeps the minimum of its first request
+/// (`removal.minimumPurgeAt`); otherwise it is counted from now.
+fn expedited(
+    grace: Option<u32>,
+    settings: &Value,
+    removal: Option<&Value>,
+    now: std::time::SystemTime,
+) -> bool {
+    let Some(days) = grace.or_else(|| settings["defaultGraceDays"].as_u64().map(|d| d as u32))
+    else {
+        return false;
+    };
+    if let Some(at) = removal
+        .and_then(|r| r["minimumPurgeAt"].as_str())
+        .and_then(|t| affinidi_time::parse_rfc3339(t).ok())
+    {
+        return now + std::time::Duration::from_secs(u64::from(days) * 86_400) < at;
+    }
+    settings["minimumGraceDays"]
+        .as_u64()
+        .is_some_and(|m| u64::from(days) < m)
+}
+
+/// The community's minimum and default, as a sentence said before a removal is signed.
+fn minimum_note(settings: &Value, removal: Option<&Value>) -> String {
+    let s = &settings["settings"];
+    let mut out = format!(
+        "The community's minimum delay before a purge is {} day(s); its default is {}.",
+        s["minimumGraceDays"], s["defaultGraceDays"]
+    );
+    if let Some(at) = removal.and_then(|r| r["minimumPurgeAt"].as_str()) {
+        out.push_str(&format!(
+            " This room's removal was first asked for under that rule: not before {}.",
+            terminal_safe(at)
+        ));
+    }
+    out
+}
+
+fn print_removal_settings(s: &Value) {
+    println!(
+        "{BOLD}minimum{RESET} {} day(s) before a purge · {BOLD}default{RESET} {} day(s)",
+        s["minimumGraceDays"], s["defaultGraceDays"]
+    );
+    if let Some(p) = s.get("pendingMinimum").filter(|p| p.is_object()) {
+        println!(
+            "  a minimum of {} day(s) takes effect at {} (asked for by {})",
+            p["minimumGraceDays"],
+            terminal_safe(p["effectiveAt"].as_str().unwrap_or_default()),
+            terminal_safe(p["requestedBy"].as_str().unwrap_or_default()),
+        );
+    }
+    if let (Some(at), Some(by)) = (s["updatedAt"].as_str(), s["updatedBy"].as_str()) {
+        println!(
+            "  {DIM}last changed {} by {}{RESET}",
+            terminal_safe(at),
+            terminal_safe(by)
+        );
     }
 }
 
@@ -1119,9 +1284,10 @@ async fn run_task(
             if let Some(t) = &tag {
                 payload["tag"] = json!(t);
             }
-            // 0.4: each room's state in its owner's lifecycle (`status`).
-            let payload = typed::<spec::list::v0_4::Payload>(payload)?;
-            let type_uri = <spec::list::v0_4::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+            // 0.5: each room's state in its owner's lifecycle (`status`), with the removal
+            // it is under and its retirement.
+            let payload = typed::<spec::list::v0_5::Payload>(payload)?;
+            let type_uri = <spec::list::v0_5::Payload as trust_tasks_rs::Payload>::TYPE_URI;
             let v = read(client, type_uri, payload, &key).await?;
             if is_json_output() {
                 return Ok(print_json(&v)?);
@@ -1173,8 +1339,8 @@ async fn run_task(
             Ok(())
         }
         RoomsCommands::Get { room } => {
-            let payload = typed::<spec::get::v0_6::Payload>(json!({ "roomId": room }))?;
-            let type_uri = <spec::get::v0_6::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+            let payload = typed::<spec::get::v0_7::Payload>(json!({ "roomId": room }))?;
+            let type_uri = <spec::get::v0_7::Payload as trust_tasks_rs::Payload>::TYPE_URI;
             let v = read(client, type_uri, payload, &key).await?;
             if is_json_output() {
                 return Ok(print_json(&v)?);
@@ -1265,20 +1431,37 @@ async fn run_task(
             reason,
         } => {
             // Which room, by the label administrators know it by — checked before anything
-            // is signed (`remove/0.1` producer item).
-            let get = typed::<spec::get::v0_6::Payload>(json!({ "roomId": room }))?;
-            let get_uri = <spec::get::v0_6::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+            // is signed (`remove/0.2` producer item).
+            let get = typed::<spec::get::v0_7::Payload>(json!({ "roomId": room }))?;
+            let get_uri = <spec::get::v0_7::Payload as trust_tasks_rs::Payload>::TYPE_URI;
             let current = read(client, get_uri, get, &key).await?;
             let label = current["room"]["label"].as_str().unwrap_or_default();
             confirm_label(label, &confirm, &room)?;
+            // The community's minimum, said before anything is signed (VTI-APV-025).
+            let settings = read(
+                client,
+                <spec::removal::settings::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+                typed::<spec::removal::settings::show::v0_1::Payload>(json!({}))?,
+                &key,
+            )
+            .await?;
             let mut payload = json!({ "roomId": room, "reason": reason });
-            if now {
-                payload["graceDays"] = json!(0);
-            } else if let Some(d) = grace_days {
+            let grace = if now { Some(0) } else { grace_days };
+            if let Some(d) = grace {
                 payload["graceDays"] = json!(d);
             }
-            let payload = typed::<spec::remove::v0_1::Payload>(payload)?;
+            let payload = typed::<spec::remove::v0_2::Payload>(payload)?;
+            let expedited = expedited(
+                grace,
+                &settings["settings"],
+                current.pointer("/room/status/removal"),
+                std::time::SystemTime::now(),
+            );
             if !is_json_output() {
+                eprintln!(
+                    "{}",
+                    minimum_note(&settings, current.pointer("/room/status/removal"))
+                );
                 if now {
                     eprintln!(
                         "{BOLD}Removing now:{RESET} everyone's access is withdrawn and the \
@@ -1292,10 +1475,40 @@ async fn run_task(
                          until then. It recalls nothing anyone already read or saved."
                     );
                 }
+                if expedited {
+                    eprintln!(
+                        "{BOLD}This is sooner than the community's minimum:{RESET} {}",
+                        if settings["singleAdministratorMode"] == true {
+                            "in single-administrator mode your passkey brings it forward at \
+                             once, audited as critical."
+                        } else {
+                            "an expedited removal. The room is scheduled at the minimum now and \
+                             brought forward only when another administrator holding \
+                             vtc.rooms.manage agrees on the action list."
+                        }
+                    );
+                }
             }
-            let type_uri = <spec::remove::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
-            let v =
-                change_on_room(client, &target.base, type_uri, payload, &did, &key, &room).await?;
+            let type_uri = <spec::remove::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+            let v = match change_on_room(client, &target.base, type_uri, payload, &did, &key, &room)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) if is_parked(&e.to_string()) => {
+                    println!(
+                        "{}
+The removal is scheduled at the community's minimum, and brought \
+                         forward when another administrator agrees. Follow it with `{} actions \
+                         list`; `{} rooms get {}` shows the schedule.",
+                        e,
+                        bin_name(),
+                        bin_name(),
+                        terminal_safe(&room)
+                    );
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
             if is_json_output() {
                 return Ok(print_json(&v)?);
             }
@@ -1322,12 +1535,12 @@ async fn run_task(
             Ok(())
         }
         RoomsCommands::CancelRemoval { room, reason } => {
-            let payload = typed::<spec::removal::cancel::v0_1::Payload>(json!({
+            let payload = typed::<spec::removal::cancel::v0_2::Payload>(json!({
                 "roomId": room,
                 "reason": reason,
             }))?;
             let type_uri =
-                <spec::removal::cancel::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+                <spec::removal::cancel::v0_2::Payload as trust_tasks_rs::Payload>::TYPE_URI;
             let v =
                 change_on_room(client, &target.base, type_uri, payload, &did, &key, &room).await?;
             if is_json_output() {
@@ -1388,6 +1601,57 @@ async fn run_task(
             }
             Ok(())
         }
+        RoomsCommands::RemovalSettings { command } => match command {
+            RemovalSettingsCommands::Show => {
+                let v = read(
+                    client,
+                    <spec::removal::settings::show::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+                    typed::<spec::removal::settings::show::v0_1::Payload>(json!({}))?,
+                    &key,
+                )
+                .await?;
+                if is_json_output() {
+                    return Ok(print_json(&v)?);
+                }
+                print_removal_settings(&v["settings"]);
+                if v["singleAdministratorMode"] == true {
+                    println!(
+                        "  {DIM}single-administrator mode: a removal sooner than the minimum, \
+                         or a lowered minimum, takes effect on your passkey{RESET}"
+                    );
+                }
+                Ok(())
+            }
+            RemovalSettingsCommands::Update {
+                minimum_grace_days,
+                default_grace_days,
+                reason,
+            } => {
+                let payload = typed::<spec::removal::settings::update::v0_1::Payload>(json!({
+                    "minimumGraceDays": minimum_grace_days,
+                    "defaultGraceDays": default_grace_days,
+                    "reason": reason,
+                }))?;
+                let type_uri = <spec::removal::settings::update::v0_1::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+                let v = match change(client, &target.base, type_uri, payload, &did, &key).await {
+                    Ok(v) => v,
+                    Err(e) if is_parked(&e.to_string()) => {
+                        println!(
+                            "{e}\nLowering the minimum takes another administrator's agreement; \
+                             it takes effect when they agree. Follow it with `{} actions list`.",
+                            bin_name()
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                };
+                if is_json_output() {
+                    return Ok(print_json(&v)?);
+                }
+                print_removal_settings(&v["settings"]);
+                Ok(())
+            }
+        },
         RoomsCommands::Members { command } => match command {
             MembersCommands::Add {
                 room,
@@ -1820,7 +2084,7 @@ mod tests {
         );
         assert_eq!(list_states(&[], true).unwrap().len(), 5);
         assert!(list_states(&[], true).unwrap().contains(&"removed"));
-        let p = typed::<spec::list::v0_4::Payload>(json!({
+        let p = typed::<spec::list::v0_5::Payload>(json!({
             "states": list_states(&[RoomStateArg::Purging], false),
         }));
         assert!(p.is_ok(), "{p:?}");
@@ -1870,5 +2134,25 @@ mod tests {
             Some("permissionDenied")
         );
         assert_eq!(refused_code("the step-up was not completed"), None);
+    }
+
+    /// VTI-APV-025: sooner than the minimum is an expedited removal; a room already
+    /// scheduled keeps the minimum of its first request.
+    #[test]
+    fn a_removal_sooner_than_the_minimum_is_expedited() {
+        let settings = json!({ "minimumGraceDays": 7, "defaultGraceDays": 30 });
+        let now = affinidi_time::parse_rfc3339("2026-12-10T00:00:00Z").unwrap();
+        assert!(!expedited(None, &settings, None, now));
+        assert!(!expedited(Some(7), &settings, None, now));
+        assert!(expedited(Some(0), &settings, None, now));
+        let removal = json!({ "minimumPurgeAt": "2026-12-12T00:00:00Z" });
+        assert!(expedited(Some(1), &settings, Some(&removal), now));
+        assert!(!expedited(Some(2), &settings, Some(&removal), now));
+        assert!(is_parked(
+            "sent for approval as action act_1: Sent for approval"
+        ));
+        assert!(
+            hint("vtc/rooms/community/remove:graceBelowMinimum").contains("removal-settings show")
+        );
     }
 }
