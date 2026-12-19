@@ -2,6 +2,17 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.56.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.56.0...vtc-service-v0.56.1) — 2026-12-19
+
+
+### Documentation
+
+- **vtc-service**: A non-expedited reschedule keeps a waiting expedite (VTI-APV-025) ([#3413](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3413))
+
+Records the decision that a reschedule which is not itself expedited leaves a waiting expedited removal standing: another administrator's agreement still brings the purge forward, because that agreement is the consent VTI-APV-025 asks for; cancel and request again to withdraw it. Narrows the CLAUDE.md claim about when a superseded expedite is closed to single-administrator mode, and relabels a unit-test step.
+
+
+
 ## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.55.0...vtc-service-v0.56.0) — 2026-12-19
 
 

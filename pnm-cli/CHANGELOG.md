@@ -2,6 +2,21 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.88.1](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.88.0...pnm-cli-v0.88.1) — 2026-12-19
+
+
+### Build & CI
+
+- **deps**: Mediator 0.68; drop the trust-tasks 0.48 transition skips ([#3415](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3415))
+
+The mediator crates (test-mediator, mediator-admin, mediator-tui) move to
+  0.68, which is on trust-tasks-rs 0.48 / affinidi-messaging-sdk 0.58 /
+  affinidi-tdk 0.60. That removes the second copies of messaging-sdk,
+  tdk, trust-tasks-rs, trust-tasks-proof and trust-tasks-build, so the
+  temporary deny.toml skips for them go too.
+
+
+
 ## [0.88.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/pnm-cli-v0.87.0...pnm-cli-v0.88.0) — 2026-12-18
 
 
