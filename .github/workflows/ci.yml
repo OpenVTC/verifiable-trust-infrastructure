@@ -90,9 +90,9 @@ jobs:
   # answer arrives first; the expensive jobs start once the cheap ones say the
   # tree is worth building.
   #
-  # The semver report and the release bump guard sit outside the tiers: one is
-  # opt-in by label, the other Release-PR-only and the verdict a Release PR is
-  # waiting on.
+  # The semver report, the release bump guard and the release verify sit
+  # outside the tiers: one is opt-in by label, the other two Release-PR-only
+  # and the verdicts a Release PR is waiting on.
   #
   # Tier 2's condition is `!cancelled() && !failure() && <its affects gate>`,
   # never the default. See the `affects` job for why.
@@ -924,6 +924,65 @@ jobs:
             echo "  git push"
             echo "  \`\`\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  release-verify:
+    # publish.yml's pre-publish verify build, run on the Release PR instead of
+    # only after it merges: every crate about to publish, packaged and
+    # verify-built against what crates.io resolves (scripts/release-verify.py,
+    # through the same .github/actions/release-verify). It used to run only in
+    # `Release-plz verify` after the merge, 75-108 minutes cold, so a crate that
+    # did not compile from its package (vta-sdk 0.115.1 against vti-specs 0.34.0
+    # on 2026-12-19, a sibling floor too low) failed main's release with
+    # nothing left to fix but another Release PR.
+    #
+    # And it lets publish.yml skip its own: `release-plz-verified`
+    # (scripts/release-verified-on-pr.py) skips the verify after the merge only
+    # when the merged tree is this job's head tree and this job, by this name,
+    # from this workflow, succeeded on that head. So keep the NAME stable — it
+    # is the lookup key (`CHECK_NAME` in publish.yml) — and required-able: on
+    # any other PR it is skipped, which a required check counts as passing.
+    #
+    # Any `release-plz-*` head in this repository, whoever opened it (the
+    # check costs credentials nothing and only adds coverage), never a fork.
+    # Same rules as publish.yml's job: `contents: read`, no environment, no
+    # secret (SEC-4254) — every dependency's build script runs here.
+    name: release verify (no credentials)
+    if: >-
+      github.event_name == 'pull_request'
+      && github.base_ref == 'main'
+      && startsWith(github.head_ref, 'release-plz-')
+      && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # A pull_request run checks out the PR merged with its base, and runs
+      # the workflow from that merge. publish.yml trusts this job for the PR's
+      # HEAD tree, so the two must be the same tree: then what was verified,
+      # and the job definition that verified it, are exactly the head's. A
+      # Release PR is regenerated from main on every merge, so they differ
+      # only in the minutes before release-plz rewrites it; wait for that.
+      - name: The merge with main is the head's tree
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$HEAD_SHA"
+          merge_tree=$(git rev-parse "HEAD^{tree}")
+          head_tree=$(git rev-parse "$HEAD_SHA^{tree}")
+          if [ "$merge_tree" != "$head_tree" ]; then
+            echo "::error::the Release PR's head $HEAD_SHA is behind main (merge tree $merge_tree, head tree $head_tree); release-plz rewrites it on the next run of publish.yml's Release-plz PR job, or dispatch that workflow"
+            exit 1
+          fi
+          echo "verifying tree $head_tree"
+      - name: Package and verify-build the crates to publish
+        uses: ./.github/actions/release-verify
+        with:
+          build-bundles: "true"
 
   lockfile-self-pins:
     # Sibling guard to release-guards: the version bump can be correct and the
