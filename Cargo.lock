@@ -2777,7 +2777,7 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "cnm-cli"
-version = "0.83.0"
+version = "0.83.1"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-time",
@@ -8073,7 +8073,7 @@ dependencies = [
 
 [[package]]
 name = "pnm-cli"
-version = "0.88.0"
+version = "0.88.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-resolver-cache-sdk",
@@ -12136,7 +12136,7 @@ dependencies = [
 
 [[package]]
 name = "vta-service"
-version = "0.109.0"
+version = "0.109.1"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
@@ -12361,7 +12361,7 @@ dependencies = [
 
 [[package]]
 name = "vta-test-support"
-version = "0.28.0"
+version = "0.28.1"
 dependencies = [
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-core",
@@ -12503,7 +12503,7 @@ dependencies = [
 
 [[package]]
 name = "vtc-service"
-version = "0.56.0"
+version = "0.56.1"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
