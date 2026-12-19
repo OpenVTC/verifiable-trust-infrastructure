@@ -9,15 +9,20 @@
 //! supports wallet sign-in out of the box and none signs a grant without the
 //! member's user verification.
 //!
-//! # `auth/oob/identify/0.1` — no user verification
+//! # `auth/oob/identify/0.1` and `0.2` — no user verification
 //!
 //! "I am this DID, I hold this lock, and I can see the screen." It grants no
 //! authority on its own, so the VTA signs it unattended (for `authentication`)
 //! once the document is exactly the schema's shape: the exact Type URI, the
 //! framework members only, and a payload of `requestId`, `approverKey` and
 //! `enteredNumber` with nothing else (`additionalProperties: false`, no `ext`).
+//! `identify/0.1` is the attested exchange's (carried in `prove/0.3`), and its
+//! number has two digits; `identify/0.2` is the operational exchange's
+//! (carried in `prove/0.6`, the version a community at key assurance level 2
+//! serves, VTI-KEY-087), and its number has two digits or four
+//! (`MatchNumber`; four only for `deviceEnrol`, which grants nothing here).
 //!
-//! # `auth/oob/grant/0.3` — only on the device's UV approval
+//! # `auth/oob/grant/0.3` and `0.4` — only on the device's UV approval
 //!
 //! "Let this browser key act as me at this origin until `sessionEndsAt`." Signed
 //! for `assertionMethod`, and only when the request carries, under
@@ -47,7 +52,11 @@
 //!   code the phone shows) until the phone's `task-consent/decision/0.2`
 //!   approves it; the resulting single-use grant is then consumed here.
 //!
-//! The same grant `id` is never signed twice.
+//! The same grant `id` is never signed twice. `grant/0.4` (after `prove/0.6`)
+//! is `grant/0.3` with `purpose` added, and is signed exactly as it is, for
+//! `purpose: login` only: a `deviceEnrol` grant asks this VTA to write an ACL
+//! entry for a new client (`grant/0.4` signing VTA item 4), which it does not
+//! serve, so it refuses one rather than sign it as a sign-in.
 //!
 //! # `auth/signing-key/authorize/0.1` — only on the device's UV approval
 //!
@@ -97,8 +106,8 @@
 //! fix it itself with `device/register`); a disabled or wiped one is
 //! [`OobError::DeviceDisabled`] (it cannot, and must not try).
 
-// The wallet side of the auth/oob versions VTCs serve (identify 0.1, grant 0.3); their
-// successors add device enrolment, which moves with the wallet and the VTC portal.
+// The attested exchange's identify 0.1 and grant 0.3 are superseded; a VTA keeps signing
+// them for the communities and wallets that still speak it.
 #![allow(deprecated)]
 
 use base64::Engine as _;
@@ -181,10 +190,18 @@ const KEY_AUTHORIZATION_MEMBERS: &[&str] = &[
 pub use vti_specs::auth::oob::grant::v0_3::Payload as GrantPayload;
 /// The member's answer, as the grant states it.
 pub use vti_specs::auth::oob::grant::v0_3::PayloadDecision as GrantDecision;
+/// The purpose a `grant/0.4` states.
+pub use vti_specs::auth::oob::grant::v0_4::OobPurpose as GrantPurposeV0_4;
+/// `auth/oob/grant/0.4` payload: `grant/0.3`'s with a required `purpose`;
+/// `sessionEndsAt` is `login` only, and `aclScope` `deviceEnrol` only.
+pub use vti_specs::auth::oob::grant::v0_4::Payload as GrantPayloadV0_4;
 /// `auth/oob/identify/0.1` payload, generated from the specification. Its
 /// newtypes enforce the schema's patterns (`requestId`, `approverKey`,
 /// `enteredNumber`) when the payload is parsed.
 pub use vti_specs::auth::oob::identify::v0_1::Payload as IdentifyPayload;
+/// `auth/oob/identify/0.2` payload: `identify/0.1`'s, with an `enteredNumber`
+/// of two digits or four.
+pub use vti_specs::auth::oob::identify::v0_2::Payload as IdentifyPayloadV0_2;
 
 /// Families a grant may never delegate signing for (auth/oob/grant/0.3, wallet
 /// item 5): signing in, access control and consent. A grant naming one, or a
@@ -204,8 +221,42 @@ struct GrantFields {
 }
 
 impl GrantFields {
-    fn read(payload: Value) -> Result<Self, OobError> {
+    /// Read a grant's payload as the version `minor` of `auth/oob/grant` it
+    /// says it is (3 or 4; [`classify`] admits no other).
+    fn read(payload: Value, minor: u32) -> Result<Self, OobError> {
         let bad = |e: serde_json::Error| OobError::DocumentInvalid(format!("grant payload: {e}"));
+        if minor == 4 {
+            let p: GrantPayloadV0_4 = serde_json::from_value(payload).map_err(bad)?;
+            if p.purpose != GrantPurposeV0_4::Login {
+                return Err(OobError::DocumentInvalid(format!(
+                    "a grant for purpose '{}' is not signed: this VTA signs sign-in grants \
+                     (purpose 'login') only, and does not serve device enrolment",
+                    p.purpose
+                )));
+            }
+            // A `login` grant carries `sessionEndsAt` and no `aclScope`
+            // (grant/0.4, "the schema says so").
+            if p.acl_scope.is_some() {
+                return Err(OobError::DocumentInvalid(
+                    "aclScope is for deviceEnrol only; a login grant must not carry it".into(),
+                ));
+            }
+            let ends = p.session_ends_at.ok_or_else(|| {
+                OobError::DocumentInvalid("a login grant must carry sessionEndsAt".into())
+            })?;
+            return Ok(Self {
+                request_id: p.request_id.to_string(),
+                session_key: p.session_key.to_string(),
+                approver_key: p.approver_key.to_string(),
+                origin: p.origin.to_string(),
+                context_digest: p.context_digest.to_string(),
+                not_after: u64::try_from(crate::clock::unix_secs(ends.system_time())).unwrap_or(0),
+                signing_scope: p
+                    .signing_scope
+                    .map(|s| s.iter().map(|f| f.to_string()).collect())
+                    .unwrap_or_default(),
+            });
+        }
         let p: GrantPayload = serde_json::from_value(payload).map_err(bad)?;
         Ok(Self {
             request_id: p.request_id.to_string(),
@@ -293,8 +344,9 @@ pub struct OobAuthorization {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum OobError {
-    /// An `auth/oob/*` document other than `identify/0.1` and `grant/0.3`, or
-    /// an `auth/signing-key/authorize` other than 0.1.
+    /// An `auth/oob/*` document other than `identify/0.1`, `identify/0.2`,
+    /// `grant/0.3` and `grant/0.4`, or an `auth/signing-key/authorize` other
+    /// than 0.1.
     UnsupportedType,
     /// The envelope or payload is not exactly the schema's shape.
     DocumentInvalid(String),
@@ -352,8 +404,8 @@ impl OobError {
         match self {
             OobError::UnsupportedType => (
                 "oobUnsupportedType",
-                "a persona signs only auth/oob/identify/0.1, auth/oob/grant/0.3 and \
-                 auth/signing-key/authorize/0.1 of these families"
+                "a persona signs only auth/oob/identify/0.1 and 0.2, auth/oob/grant/0.3 and \
+                 0.4, and auth/signing-key/authorize/0.1 of these families"
                     .into(),
             ),
             OobError::DocumentInvalid(why) => ("oobDocumentInvalid", why.clone()),
@@ -523,9 +575,9 @@ pub struct OobDeps<'a> {
 /// `Ok(None)` for every other document — including a `type` that is not a Type
 /// URI and a private registry's reuse of the slug, both of which the ordinary
 /// signing path handles. An `auth/oob/*` document of the registry that is not
-/// exactly `identify/0.1` or `grant/0.3` (another version, a `#response`, a
-/// `#request` spelling, `claim`, `respond`, …) is refused rather than signed
-/// unattended.
+/// exactly `identify/0.1`, `identify/0.2`, `grant/0.3` or `grant/0.4`
+/// (another version, a `#response`, a `#request` spelling, `claim`,
+/// `respond`, …) is refused rather than signed unattended.
 pub fn classify(envelope: &Value) -> Result<Option<OobDocument>, OobError> {
     let Some(type_uri) = envelope
         .get("type")
@@ -534,8 +586,8 @@ pub fn classify(envelope: &Value) -> Result<Option<OobDocument>, OobError> {
     else {
         return Ok(None);
     };
-    let identify = TypeUri::canonical(IDENTIFY_SLUG, 0, 1).ok();
-    let grant = TypeUri::canonical(GRANT_SLUG, 0, 3).ok();
+    let identify = [1, 2].map(|minor| TypeUri::canonical(IDENTIFY_SLUG, 0, minor).ok());
+    let grant = [3, 4].map(|minor| TypeUri::canonical(GRANT_SLUG, 0, minor).ok());
     let on_registry = TypeUri::canonical(type_uri.slug(), type_uri.major(), type_uri.minor())
         .is_ok_and(|c| c == type_uri.bare());
     if on_registry && type_uri.slug() == KEY_AUTHORIZE_SLUG {
@@ -549,9 +601,9 @@ pub fn classify(envelope: &Value) -> Result<Option<OobDocument>, OobError> {
     if !on_registry || !type_uri.slug().starts_with(FAMILY_PREFIX) {
         return Ok(None);
     }
-    if identify.as_ref() == Some(&type_uri) {
+    if identify.iter().any(|u| u.as_ref() == Some(&type_uri)) {
         Ok(Some(OobDocument::Identify))
-    } else if grant.as_ref() == Some(&type_uri) {
+    } else if grant.iter().any(|u| u.as_ref() == Some(&type_uri)) {
         Ok(Some(OobDocument::Grant))
     } else {
         Err(OobError::UnsupportedType)
@@ -667,15 +719,30 @@ pub async fn authorize(
     let binding = active_binding(&device_entry)?;
 
     let payload = obj.get("payload").cloned().unwrap_or(Value::Null);
+    // The version [`classify`] admitted: identify 0.1 / 0.2, grant 0.3 / 0.4.
+    let minor = envelope
+        .get("type")
+        .and_then(Value::as_str)
+        .and_then(|t| t.parse::<TypeUri>().ok())
+        .map_or(0, |t| t.minor());
     let (request_id, uv) = match document {
         OobDocument::Identify => {
-            let p: IdentifyPayload = serde_json::from_value(payload)
-                .map_err(|e| OobError::DocumentInvalid(format!("identify payload: {e}")))?;
+            let bad =
+                |e: serde_json::Error| OobError::DocumentInvalid(format!("identify payload: {e}"));
+            let p = if minor == 2 {
+                IdentifyFields::from(
+                    &serde_json::from_value::<IdentifyPayloadV0_2>(payload).map_err(bad)?,
+                )
+            } else {
+                IdentifyFields::from(
+                    &serde_json::from_value::<IdentifyPayload>(payload).map_err(bad)?,
+                )
+            };
             check_identify(&p)?;
-            (p.request_id.to_string(), None)
+            (p.request_id, None)
         }
         OobDocument::Grant => {
-            let p = GrantFields::read(payload)?;
+            let p = GrantFields::read(payload, minor)?;
             check_grant(&p, now)?;
             let grant_ctx = GrantContext {
                 replay_key: grant_replay_key(&envelope_id),
@@ -930,7 +997,39 @@ fn is_web_origin(s: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && !rest.contains(['/', '?', '#', '@', ' ']))
 }
 
-fn check_identify(p: &IdentifyPayload) -> Result<(), OobError> {
+/// What the vault checks of an `identify`, from its payload.
+struct IdentifyFields {
+    request_id: String,
+    approver_key: String,
+    entered_number: String,
+    /// The lengths `enteredNumber` may have: two for `identify/0.1`, two or
+    /// four for `identify/0.2`.
+    digits: &'static [usize],
+}
+
+impl From<&IdentifyPayload> for IdentifyFields {
+    fn from(p: &IdentifyPayload) -> Self {
+        Self {
+            request_id: p.request_id.to_string(),
+            approver_key: p.approver_key.to_string(),
+            entered_number: p.entered_number.to_string(),
+            digits: &[2],
+        }
+    }
+}
+
+impl From<&IdentifyPayloadV0_2> for IdentifyFields {
+    fn from(p: &IdentifyPayloadV0_2) -> Self {
+        Self {
+            request_id: p.request_id.to_string(),
+            approver_key: p.approver_key.to_string(),
+            entered_number: p.entered_number.to_string(),
+            digits: &[2, 4],
+        }
+    }
+}
+
+fn check_identify(p: &IdentifyFields) -> Result<(), OobError> {
     if !is_request_id(&p.request_id) {
         return Err(OobError::DocumentInvalid(
             "requestId must be 16-128 base64url characters".into(),
@@ -941,9 +1040,16 @@ fn check_identify(p: &IdentifyPayload) -> Result<(), OobError> {
             "approverKey must be an Ed25519 did:key".into(),
         ));
     }
-    if !(p.entered_number.len() == 2 && p.entered_number.bytes().all(|b| b.is_ascii_digit())) {
+    if !(p.digits.contains(&p.entered_number.len())
+        && p.entered_number.bytes().all(|b| b.is_ascii_digit()))
+    {
         return Err(OobError::DocumentInvalid(
-            "enteredNumber must be a string of two digits".into(),
+            if p.digits == [2] {
+                "enteredNumber must be a string of two digits"
+            } else {
+                "enteredNumber must be a string of two or four digits"
+            }
+            .into(),
         ));
     }
     Ok(())
@@ -1770,13 +1876,24 @@ mod tests {
             classify(&with_type(&spec("auth/oob/grant/0.3"))).unwrap(),
             Some(OobDocument::Grant)
         );
+        // The operational exchange's (prove/0.6): identify 0.2, grant 0.4.
+        assert_eq!(
+            classify(&with_type(&spec("auth/oob/identify/0.2"))).unwrap(),
+            Some(OobDocument::Identify)
+        );
+        assert_eq!(
+            classify(&with_type(&spec("auth/oob/grant/0.4"))).unwrap(),
+            Some(OobDocument::Grant)
+        );
         // Another version, a variant, or another document of the family is
         // refused, never signed unattended — the superseded grant versions
         // included.
         for t in [
             "auth/oob/grant/0.1",
             "auth/oob/grant/0.2",
-            "auth/oob/grant/0.4",
+            "auth/oob/grant/0.5",
+            "auth/oob/identify/0.3",
+            "auth/oob/grant/0.4#response",
             "auth/oob/grant/0.3#response",
             "auth/oob/identify/1.0",
             "auth/oob/claim/0.2",
@@ -1817,7 +1934,18 @@ mod tests {
             "approverKey": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK",
             "enteredNumber": "07" });
         let p: IdentifyPayload = serde_json::from_value(ok.clone()).unwrap();
-        check_identify(&p).unwrap();
+        check_identify(&(&p).into()).unwrap();
+        // identify/0.2 admits four digits too; identify/0.1 does not.
+        let mut four = ok.clone();
+        four["enteredNumber"] = json!("0712");
+        let p: IdentifyPayloadV0_2 = serde_json::from_value(four.clone()).unwrap();
+        check_identify(&(&p).into()).unwrap();
+        assert!(
+            serde_json::from_value::<IdentifyPayload>(four)
+                .map_err(|_| ())
+                .and_then(|p| check_identify(&(&p).into()).map_err(|_| ()))
+                .is_err()
+        );
 
         let mut extra = ok.clone();
         extra["ext"] = json!({ "org.example": {} });
@@ -1837,7 +1965,7 @@ mod tests {
             v[field] = bad.clone();
             let refused = serde_json::from_value::<IdentifyPayload>(v)
                 .map_err(|_| ())
-                .and_then(|p| check_identify(&p).map_err(|_| ()))
+                .and_then(|p| check_identify(&(&p).into()).map_err(|_| ()))
                 .is_err();
             assert!(refused, "{field} = {bad}");
         }

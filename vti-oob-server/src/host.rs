@@ -17,7 +17,7 @@ use vti_trust_task_server::{AcceptedIdStore, TrustTaskOutcome};
 use crate::audience::Audience;
 use crate::http::HttpContext;
 use crate::record::OobRequest;
-use crate::types::GRANT_TYPE;
+use crate::types::{GRANT_TYPE, GRANT_V0_4_TYPE, StepProof};
 
 /// Where in the flow [`OobHost::gate`] is asked about the identity that is
 /// signing in.
@@ -108,7 +108,8 @@ impl<A: Audience> Approved<'_, A> {
     /// grant with none, or an empty one.
     pub fn signing_scope(&self) -> Option<Vec<String>> {
         let grant = self.record.grant.as_ref()?;
-        if grant.get("type").and_then(Value::as_str) != Some(GRANT_TYPE) {
+        let grant_type = grant.get("type").and_then(Value::as_str);
+        if grant_type != Some(GRANT_TYPE) && grant_type != Some(GRANT_V0_4_TYPE) {
             return None;
         }
         let scope: Vec<String> = grant
@@ -210,10 +211,37 @@ pub trait OobHost: Send + Sync {
         None
     }
 
-    /// Sign a response document in place as this service's attestation
-    /// (`assertionMethod`): steps 1 and 2, and the `respond` and `cancel`
-    /// answers. `Err` is the internal-error reason.
-    async fn sign_step(&self, response: &mut Value) -> Result<(), String>;
+    /// Whether this service may answer the attested exchange — `claim/0.2`
+    /// and `prove/0.3`, whose step 1 and step 2 are signed for
+    /// `assertionMethod` ([`StepProof::Attestation`]). Asked before either
+    /// task does anything; `false` refuses it as `unsupportedVersion`, naming
+    /// the versions that are served, and leaves the request as it was.
+    ///
+    /// A service whose identity separates its keys by role — key assurance
+    /// level 2 or 3, where the `attestation` key is not the process's to
+    /// sign sign-in replies with — **MUST** answer `false`: VTI-KEY-087
+    /// forbids it to serve a version whose specification requires those
+    /// responses to verify under `assertionMethod`. `Err` is the
+    /// internal-error reason (the level could not be read): fail closed.
+    async fn serves_attested_steps(&self) -> Result<bool, String>;
+
+    /// Sign a response document in place, proved as `proof` says: steps 1
+    /// and 2 as their task version requires, and the `respond` and `cancel`
+    /// answers as the request's last step was (or for `authentication`, once
+    /// [`Self::serves_attested_steps`] is `false`).
+    ///
+    /// - [`StepProof::Attestation`]: a key this service's DID lists under
+    ///   `assertionMethod`, `proofPurpose: assertionMethod`. Asked for only
+    ///   after [`Self::serves_attested_steps`] answered `true`; a host that
+    ///   cannot make it refuses (`Err`) rather than sign with another key.
+    /// - [`StepProof::Authentication`]: a key this service's DID lists under
+    ///   `authentication` — the `operational` key at level 2 or 3, the one
+    ///   key at level 1 (VTI-KEY-087) — `proofPurpose: authentication`. The
+    ///   response's `recipient` is already the lock key, as VTI-KEY-088 has a
+    ///   wallet check.
+    ///
+    /// `Err` is the internal-error reason.
+    async fn sign_step(&self, response: &mut Value, proof: StepProof) -> Result<(), String>;
 
     /// Verify a carried document's proof **as received**, made for
     /// `authentication` by its issuer (the `identify` inside `prove`, contract
@@ -253,7 +281,7 @@ pub trait OobHost: Send + Sync {
     }
 
     /// The task families step 2 offers to let `K_b` sign for as the approver
-    /// (`auth/oob/prove/0.3` `signingScope`), fixed per audience as the
+    /// (`auth/oob/prove/0.3` and `0.6` `signingScope`), fixed per audience as the
     /// specification requires. `None` offers none. Whatever the grant then
     /// carries is held equal to it at `respond`.
     fn signing_scope(&self, audience: Self::Audience) -> Option<Vec<String>>;
