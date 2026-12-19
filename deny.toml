@@ -324,12 +324,6 @@ deny = [
 # enclave proxy's scan reads this file too and reports most entries that way,
 # since its graph is far smaller; only the root scan's report is the signal.)
 skip = [
-  # Mediator / trust-tasks 0.48 transition (temporary).
-  { crate = "affinidi-messaging-sdk:<0.58", reason = "via the mediator crates (affinidi-messaging-mediator/-admin/-tui, test-mediator) still on trust-tasks-rs 0.47 / affinidi-messaging-sdk 0.57; drops with the mediator release on vta-sdk 0.115" },
-  { crate = "affinidi-tdk:<0.60", reason = "via the mediator crates (affinidi-messaging-mediator/-admin/-tui, test-mediator) still on trust-tasks-rs 0.47 / affinidi-messaging-sdk 0.57; drops with the mediator release on vta-sdk 0.115" },
-  { crate = "trust-tasks-build:<0.5", reason = "via the mediator crates (affinidi-messaging-mediator/-admin/-tui, test-mediator) still on trust-tasks-rs 0.47 / affinidi-messaging-sdk 0.57; drops with the mediator release on vta-sdk 0.115" },
-  { crate = "trust-tasks-proof:<0.50", reason = "via the mediator crates (affinidi-messaging-mediator/-admin/-tui, test-mediator) still on trust-tasks-rs 0.47 / affinidi-messaging-sdk 0.57; drops with the mediator release on vta-sdk 0.115" },
-  { crate = "trust-tasks-rs:<0.48", reason = "via the mediator crates (affinidi-messaging-mediator/-admin/-tui, test-mediator) still on trust-tasks-rs 0.47 / affinidi-messaging-sdk 0.57; drops with the mediator release on vta-sdk 0.115" },
   # The previous RustCrypto generation (digest 0.10, cipher 0.4, aead 0.5,
   # elliptic-curve 0.13, signature 2, rand_core 0.6) beside the workspace's own
   # (digest 0.11, elliptic-curve 0.14, ed25519-dalek 3). Pulled by crates that
