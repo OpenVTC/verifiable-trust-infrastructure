@@ -472,9 +472,17 @@ is refused only the ciphertext.
   expedited request still waiting. An expedited purge that begins at once is reported with
   an acknowledge item of its own, saying it began.
 - **Concurrent requests.** A removal is judged outside the room's lock; one another request
-  moved meanwhile is judged once more against the room as it then is, and a second move is
-  answered `taskFailed` (reason `conflict`) to resend. A settings change written against a
-  minimum that moved since it was judged is refused the same way, with nothing stored.
+  moved meanwhile is judged once more against the room as it then is. Because the first
+  judgement has usually used up the requester's passkey confirmation, that second
+  judgement nearly always asks for a fresh one — confirm and send again — and a second move
+  is answered `taskFailed` (reason `conflict`) to resend. Nothing is recorded for a request
+  that moved: a single-administrator waiver is spent, and audited, only once the removal is
+  written. A settings change written against a minimum that moved since it was judged is
+  refused the same way, with nothing stored and another administrator's agreement unspent.
+- **Who is named.** An expedite is credited to whoever asked for it — not necessarily who
+  first requested the removal, which a reschedule keeps on the record: the
+  `removalExpedited` audit row names them, the notice the others get excludes them, and the
+  first requester is told.
 - **The settings** (`vtc/rooms/community/removal/settings/{show,update}/0.1`,
   `cnm rooms removal-settings`, the console's *Removal settings*): the minimum and the
   default, kept in the community's records (backed up), first seeded from

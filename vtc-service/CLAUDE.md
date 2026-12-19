@@ -418,7 +418,11 @@ When adding a flow, add it here and a line to the root index.
   lock, it is still the removal it read and still due (`purge_due`); a removal whose room
   moved is `Refusal::Moved`, re-judged once, then `taskFailed`/`conflict` — never
   `wrongState`, whose details cannot name a removable state; `community_removal::write`
-  refuses (`Conflict`) a minimum that moved since it was judged.
+  refuses (`Conflict`) a minimum that moved since it was judged. A grant (waiver or
+  agreement) is spent inside `schedule` / `bring_forward` / `write`, under the lock after
+  the re-check and before the write — never before the call. An expedite is credited to
+  its own requester (the approved action's, or the signer), never `removal.requested_by`,
+  which a reschedule keeps as the first requester: audit actor, notice exclusion and text.
 - **Code**: `vtc-service/src/rooms/{community,community_profile,community_lifecycle,community_removal}.rs`,
   `vtc-service/src/trust_tasks/community_room_tasks.rs`,
   `cnm-cli/src/rooms.rs` (`cnm rooms …`).

@@ -5911,6 +5911,126 @@ async fn single_admin_mode_brings_an_expedited_removal_forward_on_step_up() {
     assert!(audit.contains("removalExpedited"), "{audit}");
 }
 
+/// The `removalExpedited` audit rows, as stored.
+async fn expedited_rows(fix: &Fixture) -> Vec<Value> {
+    let mut out = Vec::new();
+    for (_, raw) in fix
+        .vtc
+        .state
+        .audit_ks
+        .prefix_iter_raw(Vec::new())
+        .await
+        .unwrap()
+    {
+        let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+            continue;
+        };
+        if v.to_string().contains("\"event\":\"removalExpedited\"") {
+            out.push(v);
+        }
+    }
+    out
+}
+
+/// A schedules a removal at 30 days; B brings it forward. The expedite is B's: the audit
+/// row names B, the purge-began report reaches A (and the approver), and B is not told of
+/// their own act — whatever the removal's record keeps as its first requester
+/// (VTI-APV-025; remove/0.2 items 7, 8).
+#[tokio::test]
+async fn an_expedite_on_agreement_is_credited_to_its_own_requester() {
+    let mut fix = fixture_with_minimum(7).await;
+    let a = copy_party(&fix.admin);
+    let b = crate::common::signed::admin(&fix.vtc).await;
+    let c = crate::common::signed::admin(&fix.vtc).await;
+    fix.gesturer.enrol(&fix.vtc, &b.did).await;
+    let room = archived(&mut fix).await;
+    let (_, r) = admin_call(
+        &mut fix,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 30, "reason": "done" }),
+    )
+    .await;
+    assert_eq!(
+        r["payload"]["room"]["status"]["state"], "removalScheduled",
+        "{r}"
+    );
+
+    let reply = through_step_up(
+        &mut fix,
+        &b,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 0, "reason": "unlawful content" }),
+    )
+    .await;
+    let id = crate::common::second_party::parked_action(&reply).expect("held for agreement");
+    let st = status_v2(&fix, &room).await;
+    assert_eq!(
+        st["removal"]["requestedBy"], a.did,
+        "the first requester is kept: {st}"
+    );
+    // Held: A and C are told of the expedite B asked for; B is not.
+    let held = st["removal"]["noticeActionId"]
+        .as_str()
+        .expect("a notice")
+        .to_string();
+    assert!(waiting_notices(&fix, &a).await.contains(&held));
+    assert!(!waiting_notices(&fix, &b).await.contains(&held));
+
+    let (status, ack) = crate::common::second_party::decide(&fix.vtc, &c, &id, "approve").await;
+    assert_eq!(status, StatusCode::OK, "{ack}");
+    let st = status_v2(&fix, &room).await;
+    assert!(
+        matches!(st["state"].as_str(), Some("purging" | "removed")),
+        "{st}"
+    );
+    // The purge began: A is told, B is not.
+    let for_a = waiting_notices(&fix, &a).await;
+    assert!(for_a.iter().any(|n| *n != held), "{for_a:?}");
+    assert!(waiting_notices(&fix, &b).await.is_empty());
+    let rows = expedited_rows(&fix).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["actor_did_plain"], b.did, "{}", rows[0]);
+}
+
+/// The same in single-administrator mode: B's bound step-up brings A's removal forward,
+/// and the expedite is B's (VTI-APV-022, VTI-APV-025).
+#[tokio::test]
+async fn an_expedite_alone_is_credited_to_its_own_requester() {
+    let mut fix = fixture_with_minimum(7).await;
+    fix.vtc.state.config.write().await.acl.single_admin_mode = true;
+    let a = copy_party(&fix.admin);
+    let b = crate::common::signed::admin(&fix.vtc).await;
+    fix.gesturer.enrol(&fix.vtc, &b.did).await;
+    let room = archived(&mut fix).await;
+    let (_, r) = admin_call(
+        &mut fix,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 30, "reason": "done" }),
+    )
+    .await;
+    assert_eq!(
+        r["payload"]["room"]["status"]["state"], "removalScheduled",
+        "{r}"
+    );
+
+    let r = through_step_up(
+        &mut fix,
+        &b,
+        REMOVE_V2,
+        json!({ "roomId": room, "graceDays": 0, "reason": "unlawful content" }),
+    )
+    .await;
+    let st = &r["payload"]["room"]["status"];
+    assert_eq!(st["state"], "purging", "{r}");
+    assert_eq!(st["removal"]["requestedBy"], a.did, "{r}");
+    assert_eq!(st["removal"]["expeditedUnder"], "singleAdministratorMode");
+    assert!(!waiting_notices(&fix, &a).await.is_empty());
+    assert!(waiting_notices(&fix, &b).await.is_empty());
+    let rows = expedited_rows(&fix).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["actor_did_plain"], b.did, "{}", rows[0]);
+}
+
 /// Every live, unsuspended holder of `vtc.rooms.manage` is told of a removal — any of them
 /// may cancel it — including one holding no approve authority (VTI-APV-025, remove/0.2
 /// item 8).
@@ -5985,12 +6105,24 @@ async fn a_settings_change_judged_on_a_stale_minimum_never_lowers_it() {
         Takes::Now,
         "more care",
         "raise".into(),
+        None,
     )
     .await
     .unwrap();
     assert_eq!(after.minimum_grace_days, 14);
     // A "keep 7" judged against 7 before the raise landed: no longer a no-change.
-    let stale = rules::write(state, &admin, 7, 7, 30, Takes::Now, "keep", "keep".into()).await;
+    let stale = rules::write(
+        state,
+        &admin,
+        7,
+        7,
+        30,
+        Takes::Now,
+        "keep",
+        "keep".into(),
+        None,
+    )
+    .await;
     assert!(
         matches!(stale, Err(vti_common::error::AppError::Conflict(_))),
         "{stale:?}"

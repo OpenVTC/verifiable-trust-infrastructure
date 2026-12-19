@@ -165,6 +165,11 @@ pub enum Takes {
 /// moved since (a raise, or a lowering that took effect) is refused as a conflict with
 /// nothing written: otherwise a request judged a raise or no change, stale after a
 /// concurrent raise, would lower the minimum with nobody's agreement (VTI-APV-025).
+///
+/// `grant` — another administrator's agreement, or the consent waived in
+/// single-administrator mode — is spent under [`LOCK`] only once that check passes and
+/// before anything is written, so a conflict leaves it unspent (the gate redeemed the
+/// gesture; spending is the record, not the guard against a second use).
 #[allow(clippy::too_many_arguments)]
 pub async fn write(
     state: &AppState,
@@ -175,6 +180,7 @@ pub async fn write(
     how: Takes,
     reason: &str,
     note: String,
+    grant: Option<crate::acl::admin_consent::ReadyGrant>,
 ) -> Result<(Settings, Settings), AppError> {
     let _guard = LOCK.lock().await;
     let before = load_locked(state).await?;
@@ -185,6 +191,9 @@ pub async fn write(
              judged against the minimum in force (VTI-APV-025)",
             before.minimum_grace_days
         )));
+    }
+    if let Some(grant) = grant {
+        grant.spend(state).await?;
     }
     let now = vti_rooms::clock::now();
     let at = vti_rooms::clock::rfc3339_secs(now);
@@ -453,19 +462,26 @@ pub fn removal_summary(room_label: &str, room_id: &str, status: &lc::OwnerStatus
 }
 
 /// The summary of the report an expedited purge begun makes to the other administrators
-/// (VTI-APV-025): there is nothing left to cancel.
-pub fn expedited_purge_summary(room_label: &str, room_id: &str, removal: &RemovalRecord) -> String {
+/// (VTI-APV-025): there is nothing left to cancel. `expediter` asked for the expedite; the
+/// removal itself may have been requested earlier by someone else.
+pub fn expedited_purge_summary(
+    room_label: &str,
+    room_id: &str,
+    removal: &RemovalRecord,
+    expediter: &str,
+) -> String {
     format!(
         "An expedited purge of the community room “{room_label}” ({room_id}) began at {}: \
-         requested at {} by {}, sooner than the community's minimum of {} day(s), {}. Its \
-         content is being destroyed and its identity retired; it can no longer be cancelled.",
+         {expediter} brought it forward, sooner than the community's minimum of {} day(s), \
+         {}. The removal was first requested at {} by {}. Its content is being destroyed and \
+         its identity retired; it can no longer be cancelled.",
         vti_rooms::clock::rfc3339_secs(vti_rooms::clock::now()),
-        removal.requested_at,
-        removal.requested_by,
         removal.minimum_grace_days,
         match removal.expedited_under.as_deref() {
             Some("agreement") => "on another administrator's agreement",
-            _ => "in single-administrator mode, on the requester's bound step-up",
-        }
+            _ => "in single-administrator mode, on their bound step-up",
+        },
+        removal.requested_at,
+        removal.requested_by,
     )
 }

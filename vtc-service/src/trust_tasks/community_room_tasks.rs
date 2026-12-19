@@ -3108,8 +3108,13 @@ async fn handle_unarchive(
 ///
 /// The request is judged outside the room lock (the settings, the approvers, the gesture);
 /// a room another request moved meanwhile, still removable, is judged again once against
-/// the room as it then is, and a second move answers a conflict to resend — never
-/// `wrongState`, whose details name no removable state.
+/// the room as it then is — never answered `wrongState`, whose details name no removable
+/// state. The first judgement has usually redeemed the requester's operation-bound
+/// step-up, so the second nearly always answers a fresh step-up request (the client
+/// gestures and resends, as for any step-up); only a request needing no gesture is
+/// decided again outright. A second move answers `taskFailed` (reason `conflict`) to
+/// resend. Nothing authorizing is spent for a judgement that moved: the waiver is spent
+/// under the room lock in `schedule`.
 async fn handle_remove_room(
     state: &AppState,
     ctx: &JoinAuthCtx,
@@ -3241,7 +3246,7 @@ async fn remove_room_judged(
             return reject;
         }
         let out = match lc::schedule(
-            state, &room_id, &judged, requested, removal, &actor.did, &reason,
+            state, &room_id, &judged, requested, removal, &actor.did, &reason, None,
         )
         .await
         {
@@ -3251,7 +3256,7 @@ async fn remove_room_judged(
                 return lifecycle_refusal(state, &doc, &room_id, &codes, r).await;
             }
         };
-        return removal_scheduled(state, &doc, out, &actor.did, level).await;
+        return removal_scheduled(state, &doc, out, &actor.did, None, level).await;
     }
 
     // Item 6: an expedited removal.
@@ -3341,16 +3346,21 @@ async fn remove_room_judged(
                         Ok(a) => a,
                         Err(e) => return app_error_to_reject(&doc, &e),
                     };
-                if let Err(e) = grant.spend(state).await {
-                    return app_error_to_reject(&doc, &e);
-                }
+                // Who asked for the expedite: the approved action's requester — not the
+                // removal's first requester, whom a reschedule keeps on the record.
+                let expediter = match crate::admin_actions::executing() {
+                    Some(exec) => exec.requester,
+                    None => actor.did.clone(),
+                };
                 let out = match lc::bring_forward(
                     state,
                     &room_id,
                     &r.requested_at,
                     purge_at,
                     "agreement",
+                    &expediter,
                     approver.as_deref(),
+                    Some(grant),
                 )
                 .await
                 {
@@ -3358,7 +3368,7 @@ async fn remove_room_judged(
                     Err(r) => return lifecycle_refusal(state, &doc, &room_id, &codes, r).await,
                 };
                 crate::admin_actions::record_effect(state).await;
-                removal_scheduled(state, &doc, out, &r.requested_by, level).await
+                removal_scheduled(state, &doc, out, &expediter, Some(&expediter), level).await
             }
             // Single-administrator mode: the requester's bound step-up stands in for the
             // agreement (VTI-APV-022, VTI-APV-025 item 4); spending it audits at `Critical`.
@@ -3375,9 +3385,9 @@ async fn remove_room_judged(
                 removal.requested_purge_at = None;
                 removal.expedited = true;
                 removal.expedited_under = Some("singleAdministratorMode".into());
-                if let Err(e) = grant.spend(state).await {
-                    return app_error_to_reject(&doc, &e);
-                }
+                // The waiver is spent inside `schedule`, under the room lock once the
+                // judgement holds, so a room that moved leaves no `Critical` row for an
+                // expedite that never happened.
                 let out = match lc::schedule(
                     state,
                     &room_id,
@@ -3386,6 +3396,7 @@ async fn remove_room_judged(
                     removal,
                     &actor.did,
                     &reason,
+                    Some(grant),
                 )
                 .await
                 {
@@ -3399,7 +3410,7 @@ async fn remove_room_judged(
                 if let Some(room) = &out.room {
                     lc::audit_expedited_alone(state, room, &actor.did).await;
                 }
-                removal_scheduled(state, &doc, out, &actor.did, level).await
+                removal_scheduled(state, &doc, out, &actor.did, Some(&actor.did), level).await
             }
         },
         OneAgreement::Hold(ticket) => {
@@ -3414,7 +3425,7 @@ async fn remove_room_judged(
             let previous = removal.expedite_action_id.clone();
             let requested_at = removal.requested_at.clone();
             let out = match lc::schedule(
-                state, &room_id, &judged, purge_at, removal, &actor.did, &reason,
+                state, &room_id, &judged, purge_at, removal, &actor.did, &reason, None,
             )
             .await
             {
@@ -3517,11 +3528,15 @@ async fn tell_of_removal(
 
 /// A removal request that took effect: tell the other administrators (item 8), close what
 /// a purge begun leaves nothing to agree to (item 9), and answer the room.
+///
+/// `requester` made this request; `expediter` is set when it brought the removal forward
+/// (it may not be who first requested the removal, whom a reschedule keeps on the record).
 async fn removal_scheduled(
     state: &AppState,
     doc: &TrustTask<Value>,
     out: crate::rooms::community_lifecycle::Outcome,
     requester: &str,
+    expediter: Option<&str>,
     level: u8,
 ) -> TrustTaskOutcome {
     use crate::rooms::community_removal as removal_rules;
@@ -3538,13 +3553,14 @@ async fn removal_scheduled(
         }
         // VTI-APV-025: an expedited removal is reported to every other administrator —
         // and one whose purge began at once leaves no scheduled removal to tell of.
-        if let Some(r) = room.status.removal.as_ref().filter(|r| r.expedited) {
-            let summary = removal_rules::expedited_purge_summary(&room.label, &room_id, r);
+        if let (Some(r), Some(expediter)) = (room.status.removal.as_ref(), expediter) {
+            let summary =
+                removal_rules::expedited_purge_summary(&room.label, &room_id, r, expediter);
             removal_rules::tell(
                 state,
                 &doc.type_uri.to_string(),
                 &doc.payload,
-                &r.requested_by,
+                expediter,
                 &room_id,
                 summary,
                 None,
@@ -3816,11 +3832,8 @@ async fn handle_settings_update(
         Some(exec) => exec.requester,
         None => actor.did.clone(),
     };
-    if let Some(grant) = grant
-        && let Err(e) = grant.spend(state).await
-    {
-        return app_error_to_reject(&doc, &e);
-    }
+    // The grant is spent inside `write`, under the settings lock and only once the minimum
+    // it was judged against still holds: a conflict leaves the agreement unspent.
     let (before, after) = match removal_rules::write(
         state,
         &requester,
@@ -3830,6 +3843,7 @@ async fn handle_settings_update(
         takes,
         &reason,
         note,
+        grant,
     )
     .await
     {

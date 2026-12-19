@@ -735,7 +735,14 @@ impl Judged {
 /// removal kept as the caller passes it back (a reschedule never restarts the minimum).
 ///
 /// `judged` is the state the request was judged against; a room no longer in it is
-/// refused `WrongState` with nothing written.
+/// refused `Moved` (or `WrongState`, out of the removable states) with nothing written.
+///
+/// `grant` is what authorizes this schedule beyond the requester's gesture — a consent
+/// waived in single-administrator mode — spent under the room lock once the judgement is
+/// confirmed and before anything is written: so its `Critical` row is written only for a
+/// schedule that goes ahead, and still before the write it authorizes (VTI-APV-022). The
+/// gesture itself was redeemed by the gate, so spending later opens no second use.
+#[allow(clippy::too_many_arguments)]
 pub async fn schedule(
     state: &AppState,
     room_id: &str,
@@ -744,6 +751,7 @@ pub async fn schedule(
     removal: RemovalRecord,
     actor: &str,
     reason: &str,
+    grant: Option<crate::acl::admin_consent::ReadyGrant>,
 ) -> Result<Outcome, Refusal> {
     let cr = &*state.community_rooms;
     let _guard = cr.lock().await;
@@ -755,6 +763,9 @@ pub async fn schedule(
     }
     if Judged::of(&room) != *judged {
         return Err(Refusal::Moved(from.state));
+    }
+    if let Some(grant) = grant {
+        grant.spend(state).await?;
     }
     let now = vti_rooms::clock::now();
     let target = if purge_at <= now {
@@ -818,15 +829,19 @@ pub async fn update_removal(
 /// `removalScheduled` under the removal requested at `requested_at`, is brought forward to
 /// `purge_at` (never before now), recorded `expedited` under `under`, and the held
 /// request's action cleared. Begun at once when `purge_at` has come. Audited at
-/// `removalExpedited`, naming `approver` — or the requester's bound step-up in
-/// single-administrator mode.
+/// `removalExpedited` as `expediter` — who asked for the expedite, not necessarily who
+/// first requested the removal — naming `approver`. `grant` (the approved action's) is
+/// spent under the room lock once the removal is confirmed, before the write.
+#[allow(clippy::too_many_arguments)]
 pub async fn bring_forward(
     state: &AppState,
     room_id: &str,
     requested_at: &str,
     purge_at: SystemTime,
     under: &str,
+    expediter: &str,
     approver: Option<&str>,
+    grant: Option<crate::acl::admin_consent::ReadyGrant>,
 ) -> Result<Outcome, Refusal> {
     let cr = &*state.community_rooms;
     let now = vti_rooms::clock::now();
@@ -848,11 +863,13 @@ pub async fn bring_forward(
             // Cancelled and requested again: another removal, not the one agreed to.
             return Err(Refusal::Moved(room.status.state));
         };
+        if let Some(grant) = grant {
+            grant.spend(state).await?;
+        }
         removal.expedited = true;
         removal.expedited_under = Some(under.to_string());
         removal.expedite_action_id = None;
         removal.requested_purge_at = None;
-        let requester = removal.requested_by.clone();
         room.status.purge_at = Some(rfc3339(purge_at.max(now)));
         put_room(state, &room).await?;
         let mut row = crate::trust_tasks::community_room_tasks::change("removalExpedited", &room);
@@ -867,7 +884,7 @@ pub async fn bring_forward(
                 rfc3339(purge_at.max(now))
             ),
         });
-        audit(state, &requester, row).await;
+        audit(state, expediter, row).await;
         room
     };
     if purge_at <= now {
