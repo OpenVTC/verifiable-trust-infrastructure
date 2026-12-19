@@ -8136,7 +8136,7 @@ dependencies = [
 
 [[package]]
 name = "pnm-cli"
-version = "0.87.0"
+version = "0.87.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-resolver-cache-sdk",
@@ -11881,7 +11881,7 @@ dependencies = [
 
 [[package]]
 name = "vta-cli-common"
-version = "0.88.0"
+version = "0.88.1"
 dependencies = [
  "affinidi-crypto",
  "affinidi-time",
@@ -12075,7 +12075,7 @@ dependencies = [
 
 [[package]]
 name = "vta-keyspaces"
-version = "0.65.0"
+version = "0.65.1"
 dependencies = [
  "vti-common",
 ]
@@ -12182,7 +12182,7 @@ dependencies = [
 
 [[package]]
 name = "vta-sdk"
-version = "0.115.0"
+version = "0.115.1"
 dependencies = [
  "affinidi-bbs",
  "affinidi-crypto",
@@ -12253,7 +12253,7 @@ dependencies = [
 
 [[package]]
 name = "vta-service"
-version = "0.108.0"
+version = "0.108.1"
 dependencies = [
  "aes-gcm 0.11.1",
  "affinidi-bbs",
@@ -13065,7 +13065,7 @@ dependencies = [
 
 [[package]]
 name = "vti-specs-rooms"
-version = "0.17.0"
+version = "0.17.1"
 dependencies = [
  "trust-tasks-build 0.5.0",
  "trust-tasks-rs 0.48.0",
