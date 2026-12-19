@@ -4,6 +4,8 @@
     python3 scripts/release-verify.py verify [CRATE]     `cargo package` them (or CRATE alone)
     python3 scripts/release-verify.py covered CRATES...  fail unless every crate a release
                                                          would publish is among CRATES
+    python3 scripts/release-verify.py pending            the crates a release would publish
+                                                         now (`crates=` output), building nothing
 
 Why (SEC-4254, the openvtc #651 / dtg-credentials #54 shape). `cargo publish`
 without `--no-verify` compiles the packaged crate's whole dependency tree, and
@@ -172,10 +174,25 @@ def cmd_covered(args):
     return 0
 
 
+def cmd_pending(args):
+    """What `verify` with no argument would build now, without building it.
+
+    publish.yml's `release-plz-verified` reports this as the verified set when
+    the Release PR's own verify covered the tree (scripts/release-verified-on-pr.py):
+    that verify built every crate pending then, and crates.io only gains
+    versions, so this is a subset of it.
+    """
+    if args:
+        sys.exit("pending takes no arguments")
+    output(crates=" ".join(n for n, _ in pending()))
+    return 0
+
+
 def main():
-    if len(sys.argv) < 2 or sys.argv[1] not in ("verify", "covered"):
+    cmds = {"verify": cmd_verify, "covered": cmd_covered, "pending": cmd_pending}
+    if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         sys.exit(__doc__)
-    return {"verify": cmd_verify, "covered": cmd_covered}[sys.argv[1]](sys.argv[2:])
+    return cmds[sys.argv[1]](sys.argv[2:])
 
 
 if __name__ == "__main__":
