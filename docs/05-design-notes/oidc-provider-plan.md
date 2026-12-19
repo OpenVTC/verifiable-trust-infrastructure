@@ -634,6 +634,8 @@ VTI-LNK change are accepted.
   application for a request; hosts that name none are unchanged.
 - Task 7b (PR): the provider names the app from the client's configuration, never from request parameters.
 - The wallet shows it (a separate Keyring change).
+- The breakdown is [`oidc-provider-app-naming.md`](oidc-provider-app-naming.md): tasks 7.0 (gate), 7a-1 (pin), 7a-2
+  (serve, on top of draft PR #3417), 7b, 7c (Keyring), 7d (lab run) and 7e (documents). The new version is `prove` 0.7.
 - Acceptance: step 2 carries the configured name and origin of the client that started the request and no other; a grant
   over an altered step 2 is refused; a wallet at an older version signs in as before.
 

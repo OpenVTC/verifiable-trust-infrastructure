@@ -500,7 +500,8 @@ Others:
   apps must be able to set the algorithm); with its step-by-step
   [plan](05-design-notes/oidc-provider-plan.md), the
   [assumptions made while building it](05-design-notes/oidc-provider-assumptions.md), the design for
-  [admission from VTC membership](05-design-notes/oidc-provider-vtc-admission.md), and the
+  [admission from VTC membership](05-design-notes/oidc-provider-vtc-admission.md), and the breakdown for
+  [naming the app in the wallet](05-design-notes/oidc-provider-app-naming.md), and the
   [task 1e lab run](05-design-notes/oidc-provider-lab-results.md) (what ran against a real VTA and a real `serve`, and what did not).
 
 ### Part VI — Host services
