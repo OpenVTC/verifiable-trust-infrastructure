@@ -490,6 +490,11 @@ Others:
 - **[Approvals convergence](05-design-notes/approvals-convergence.md)** —
   why a VTA answers "does this need another human?" in one place
   rather than three, and what was retired to get there.
+- **[Wallet sign-in with a second factor](05-design-notes/wallet-sign-in-second-factor.md)** —
+  proposal: the community decides, per audience, whether a wallet sign-in must
+  be followed by a passkey it verifies itself; `aal1` sessions under the rule, a
+  gate on every request, a one-time passkey allowance, console-key enrolment
+  gated by the same rule, and a wallet step-up approver for that enrolment.
 - **[Trigger links](05-design-notes/trigger-link-design.md)** —
   why a trigger link is an `https` URL with its parameters in the fragment,
   not a DIDComm out-of-band or VCALM interaction URL.
