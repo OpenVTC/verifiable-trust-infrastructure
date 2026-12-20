@@ -498,6 +498,12 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
                      instead of rollback.{RESET}"
                 );
             }
+            VtaError::UnsupportedTaskType { type_uri, .. } => {
+                eprintln!("{RED}\u{2717}{RESET} Error: {vta_err}");
+                if let Some(hint) = unsupported_task_hint(bin_name(), type_uri) {
+                    eprintln!("  {DIM}{hint}{RESET}");
+                }
+            }
             other => eprintln!("{RED}\u{2717}{RESET} Error: {other}"),
         }
         return;
@@ -508,6 +514,28 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
         eprintln!("  {DIM}caused by: {s}{RESET}");
         source = s.source();
     }
+}
+
+/// The pointer printed under a VTA's `unsupportedType` / `unsupportedVersion`
+/// refusal: the command that lists what that VTA serves for the same slug.
+/// `pnm` only — it is the CLI with `vta tasks`; `cnm`'s VTA errors get none.
+fn unsupported_task_hint(bin: &str, type_uri: &str) -> Option<String> {
+    if bin != "pnm" {
+        return None;
+    }
+    let short = type_uri
+        .split('#')
+        .next()
+        .unwrap_or(type_uri)
+        .strip_prefix(crate::commands::tasks::SPEC_PREFIX)
+        .unwrap_or(type_uri);
+    let slug = match short.rsplit_once('/') {
+        Some((slug, version)) if version.contains('.') => slug,
+        _ => short,
+    };
+    Some(format!(
+        "See which versions this VTA serves: `{bin} vta tasks --check {slug}`."
+    ))
 }
 
 /// The operator-facing text for [`VtaError::NoMatchingProtocol`]: a headline,
@@ -987,7 +1015,24 @@ mod rate_limit_render_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{extract_human_message, no_matching_protocol_message, render_widget};
+    use super::{
+        extract_human_message, no_matching_protocol_message, render_widget, unsupported_task_hint,
+    };
+
+    /// A VTA that does not serve a task points `pnm` at the command that lists
+    /// the versions it does serve, for the same slug.
+    #[test]
+    fn unsupported_task_points_pnm_at_vta_tasks() {
+        assert_eq!(
+            unsupported_task_hint("pnm", "https://trusttasks.org/spec/rooms/owner/retire/0.1")
+                .as_deref(),
+            Some("See which versions this VTA serves: `pnm vta tasks --check rooms/owner/retire`.")
+        );
+        assert_eq!(
+            unsupported_task_hint("cnm", "https://trusttasks.org/spec/a/b/0.1"),
+            None
+        );
+    }
 
     /// The live case: a persona-signed room request from a VTA that can only
     /// use REST for it, to a host advertising DIDComm alone. The operator is

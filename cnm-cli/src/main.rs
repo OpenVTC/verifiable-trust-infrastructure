@@ -643,6 +643,27 @@ enum CommunityCommands {
     },
     /// Show current community info
     Status,
+    /// List the Trust Tasks the community's VTC serves, grouped by family,
+    /// with the versions served for each — or check for specific ones.
+    ///
+    /// Asks the VTC (`trust-task-discovery`), signed as this community
+    /// profile's identity and addressed to the VTC (`--vtc-did`, else the
+    /// profile's), over the transport `--transport` picks. The VTC answers
+    /// any caller its ACL knows.
+    ///
+    ///   cnm community tasks
+    ///   cnm community tasks --check rooms/owner/retire/0.1
+    ///   cnm community tasks --check vtc/groups/create
+    ///
+    /// Exits 3 if any check is not served.
+    Tasks {
+        /// A Trust Task to check for; repeatable. With a version
+        /// (`rooms/owner/retire/0.1`) it is served or missing; a bare slug
+        /// (`rooms/owner/retire`) reports every version served. The full
+        /// Type URI (`https://trusttasks.org/spec/…`) is accepted too.
+        #[arg(long = "check", value_name = "TYPE")]
+        check: Vec<String>,
+    },
     /// Send a DIDComm trust-ping to the community VTA
     Ping,
     /// Record the community's VTC DID in the active community profile
@@ -1616,6 +1637,7 @@ async fn main() {
                 cli.community.as_deref(),
                 cli.vtc_did.as_deref(),
                 url_override.as_deref(),
+                cli.transport.into(),
             )
             .await
         }
@@ -2174,6 +2196,7 @@ async fn cmd_community(
     community_override: Option<&str>,
     vtc_did: Option<&str>,
     url: Option<&str>,
+    transport: vta_sdk::session::TransportChoice,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         CommunityCommands::List => {
@@ -2339,11 +2362,44 @@ async fn cmd_community(
             };
             setup::rotate_community(&slug, vtc_did, url).await
         }
+        CommunityCommands::Tasks { check } => {
+            cmd_community_tasks(
+                cnm_config,
+                community_override,
+                vtc_did,
+                url,
+                transport,
+                &check,
+            )
+            .await
+        }
         CommunityCommands::Ping => cmd_community_ping(cnm_config).await,
         CommunityCommands::SetVtc { did } => {
             cmd_community_set_vtc(cnm_config, community_override, did.trim()).await
         }
     }
+}
+
+/// `cnm community tasks` — what the community's VTC serves.
+async fn cmd_community_tasks(
+    cnm_config: &config::CnmConfig,
+    community_override: Option<&str>,
+    vtc_did: Option<&str>,
+    url: Option<&str>,
+    transport: vta_sdk::session::TransportChoice,
+    check: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    // A malformed check fails before anything is resolved or reached.
+    for c in check {
+        vta_cli_common::commands::tasks::parse_query(c)?;
+    }
+    let (slug, profile) = resolve_community(community_override, cnm_config)?;
+    let did = vtc_did.or(profile.vtc_did.as_deref());
+    let target = vtc::resolve_target(did, url).await?;
+    let vtc = vtc::connect_for_tasks(&community_keyring_key(&slug), &target, transport).await?;
+    let outcome = vta_cli_common::commands::tasks::cmd_vtc_tasks(&vtc.client, check).await;
+    vtc.client.shutdown().await;
+    outcome
 }
 
 /// Whether `url` has no path beyond `/`.
@@ -3064,6 +3120,39 @@ mod tests {
                 yes: false,
             }
         }));
+    }
+
+    /// `cnm community tasks` asks the VTC, not the VTA, so it needs no VTA
+    /// session; `--check` repeats.
+    #[test]
+    fn community_tasks_parses_repeated_checks_and_needs_no_vta_session() {
+        let cli = super::Cli::try_parse_from([
+            "cnm",
+            "community",
+            "tasks",
+            "--check",
+            "rooms/owner/retire/0.1",
+            "--check",
+            "vtc/groups/create",
+        ])
+        .unwrap();
+        assert!(!requires_auth(&cli.command));
+        let Commands::Community {
+            command: CommunityCommands::Tasks { check },
+        } = cli.command
+        else {
+            panic!("expected `community tasks`");
+        };
+        assert_eq!(check, ["rooms/owner/retire/0.1", "vtc/groups/create"]);
+
+        let cli = super::Cli::try_parse_from(["cnm", "community", "tasks"]).unwrap();
+        let Commands::Community {
+            command: CommunityCommands::Tasks { check },
+        } = cli.command
+        else {
+            panic!("expected `community tasks`");
+        };
+        assert!(check.is_empty());
     }
 
     /// `cnm access` administers the VTC, so it authenticates to the VTC and

@@ -2,8 +2,9 @@
 //!
 //! Most subcommands are pure config-store operations and run without
 //! VTA connectivity ([`run_offline`] returns `true` when it handled
-//! them). `Restart` needs an authenticated client and falls through
-//! to [`run_restart`] in the post-auth main-loop pass.
+//! them). `Restart` and `Tasks` need an authenticated client and fall
+//! through to the post-auth main-loop pass ([`run_restart`],
+//! `vta_cli_common::commands::tasks::cmd_vta_tasks`).
 
 use vta_sdk::client::VtaClient;
 
@@ -16,7 +17,7 @@ use crate::config::{self, PnmConfig};
 
 /// Handle the offline VTA subcommands. Returns `true` if the command
 /// was handled (caller should `return`); `false` if it needs the
-/// authenticated dispatch path (currently only `Restart`).
+/// authenticated dispatch path (`Restart`, `Tasks`).
 /// The JSON shape of a configured VTA.
 ///
 /// Shared by `vta list` and `vta info` so the same record cannot be
@@ -202,7 +203,7 @@ pub(crate) async fn run_offline(
             }
             true
         }
-        VtaCommands::Restart => false,
+        VtaCommands::Restart | VtaCommands::Tasks { .. } => false,
         VtaCommands::Mnemonic { command } => {
             if let Err(e) = crate::commands::mnemonic::run(command).await {
                 eprintln!("Error: {e}");

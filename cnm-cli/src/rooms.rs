@@ -784,8 +784,10 @@ async fn read(
     match client.git_ns_send_signed::<Value>(type_uri, &doc).await {
         Ok(v) => Ok(v),
         Err(e) if unsupported(&e) => Err(format!(
-            "{}\nThis VTC does not serve {type_uri}: upgrade it.",
-            explain(e)
+            "{}\nThis VTC does not serve {type_uri}: upgrade it. \
+             `{} community tasks` lists what it serves.",
+            explain(e),
+            bin_name()
         )
         .into()),
         Err(e) => Err(explain(e)),

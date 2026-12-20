@@ -52,6 +52,21 @@ pub fn exit_code_for(err: &(dyn std::error::Error + 'static)) -> i32 {
     if err.downcast_ref::<crate::confirm::NotConfirmed>().is_some() {
         return USAGE;
     }
+    // `pnm vta tasks --check` / `cnm community tasks --check`: a check the
+    // node does not serve is "does not exist"; a check that is not a Type URI
+    // is input that failed validation.
+    if err
+        .downcast_ref::<crate::commands::tasks::TasksMissing>()
+        .is_some()
+    {
+        return NOT_FOUND;
+    }
+    if err
+        .downcast_ref::<crate::commands::tasks::BadTaskQuery>()
+        .is_some()
+    {
+        return CONFIG;
+    }
     match err.downcast_ref::<VtaError>() {
         Some(VtaError::NotFound(_)) => NOT_FOUND,
         Some(VtaError::Validation(_)) => CONFIG,

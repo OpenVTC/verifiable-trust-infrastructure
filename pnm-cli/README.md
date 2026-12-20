@@ -353,10 +353,44 @@ Backups are encrypted with Argon2id + AES-256-GCM using a user-provided password
 | `vta info`    | Show current VTA details                              |
 | `vta qr`      | Show the VTA's DID as a QR code for a phone (Keyring) to scan. Offline; `--did <DID>` draws another DID, `--out <file.svg>` also writes an SVG |
 | `vta restart` | Trigger a soft restart (reloads config, reconnects)   |
+| `vta tasks [--check <type>]…` | List the Trust Tasks the VTA serves, grouped by family, with the versions of each; or check for specific ones (exit 3 if any is not served) |
 
 The QR code holds the bare DID and nothing else, so it is safe to show on a
 shared screen. It is always drawn dark on white, whatever the terminal's
 theme, because many phone cameras refuse an inverted code.
+
+#### What the VTA serves
+
+`pnm vta tasks` asks the VTA itself (`trust-task-discovery`), which answers
+from its own dispatch table, so the list is what is actually routed. It needs
+the authenticated connection every other command uses: the VTA answers
+discovery for any caller its ACL knows. (A VTA running its HCP provider tells a
+DID it does not know only the tasks that DID may invoke.)
+
+```sh
+pnm vta tasks                                     # everything, by family
+pnm vta tasks --check rooms/owner/retire/0.1      # served or missing
+pnm vta tasks --check vta/dids/attest             # which versions are served
+pnm vta tasks --check https://trusttasks.org/spec/acl/list/0.4 --json
+```
+
+```text
+✓ rooms/owner/retire/0.1  served
+✓ vta/dids/attest  served at 0.1
+✗ trust-task-discovery/0.1  not served (this VTA serves 0.3, 0.4)
+```
+
+A check is the short form (`rooms/owner/retire/0.1`) or the full Type URI. With
+a version it is served or missing; a bare slug lists the versions served and is
+missing only when none is. Any missing check exits `3`, so the command can gate
+a script before it relies on a task. `--json` (or a non-terminal stdout) prints
+`{"tasks": [{slug, family, versions}], "frameworkVersion"}` for the list and
+`{"checks": [{query, typeUri, version, served, servedVersions}]}` for checks.
+
+Discovery says whether the VTA knows a task at a version, not that a payload
+will decode: two ends serving the same version can still disagree about a
+field. When the VTA refuses a task as unsupported, `pnm` points at this
+command.
 
 ### HCP Management Client
 
