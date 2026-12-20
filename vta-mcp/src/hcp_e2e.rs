@@ -33,6 +33,8 @@ use vta_sdk::session_hub::SessionHub;
 use vta_sdk::trust_tasks as uris;
 use vta_test_support::MockVta;
 
+use vta_hcp_client::{HcpError, Operation};
+
 use crate::hcp::{ClientSecrets, HcpClient, HcpConfig, QueryArgs};
 
 const AGENT_SEED: u8 = 0xC1;
@@ -138,6 +140,92 @@ async fn keyring_task(
         .send_and_wait_trust_task(ENVELOPE, serde_json::to_value(&doc).unwrap(), 30)
         .await
         .expect("the VTA answers Keyring")
+}
+
+/// Ask for `access`, have Keyring approve the consent request the VTA pushes
+/// it, and resubmit: the granted handle and its grant id.
+async fn approved_grant(
+    hcp: &HcpClient,
+    session: &DIDCommSession,
+    keyring: &str,
+    vta_did: &str,
+    actions: Value,
+) -> (String, String, String) {
+    let held = hcp
+        .request_access(json!({
+            "access": [{
+                "type": "https://hcp.example/spec/authorization/context-access",
+                "actions": actions,
+                "categories": ["preferences"],
+                "purposes": [{ "code": PURPOSE, "description": "Book travel the way you like it" }],
+            }],
+        }))
+        .await
+        .expect("held");
+    let handle = held["handle"].as_str().unwrap().to_owned();
+    let consent = loop {
+        let raw = session
+            .receive_next(30)
+            .await
+            .expect("Keyring's inbox")
+            .expect("a consent request reaches Keyring");
+        let msg: Value = serde_json::from_str(&raw).unwrap();
+        if msg["body"]["type"] == CONSENT_REQUEST {
+            break msg["body"].clone();
+        }
+    };
+    let decided = keyring_task(
+        session,
+        keyring,
+        vta_did,
+        "assertionMethod",
+        uris::TASK_TASK_CONSENT_DECISION_0_2,
+        json!({
+            "challenge": consent["payload"]["challenge"],
+            "payloadDigest": consent["payload"]["payloadDigest"],
+            "decision": "approve",
+        }),
+    )
+    .await;
+    assert_eq!(decided["payload"]["status"], "granted", "{decided}");
+    hcp.ready_now(&handle).await;
+    let granted = hcp.access_status(&handle).await.expect("granted");
+    assert_eq!(granted["status"], "granted", "{granted}");
+    (
+        handle,
+        granted["grant"]["grantId"].as_str().unwrap().to_owned(),
+        granted["grant"]["subject"]["id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a subject: {granted}"))
+            .to_owned(),
+    )
+}
+
+/// A create request for `value`, about the grant's `subject`.
+fn create_request(value: &str, subject: &str) -> Value {
+    json!({
+        "schema": "https://hcp.example/spec/entry/2.0",
+        "subject": { "id": subject },
+        "content": { "profile": vta_hcp::stub::fixtures::TEXT_PROFILE, "value": value },
+        "assertion": { "declarationType": "person-declared" },
+        "classification": { "categories": ["preferences"] },
+        "record": { "provenance": { "source": "agent-observed" } },
+        "purpose": PURPOSE,
+    })
+}
+
+/// How many entries `hcp` can read whose content is exactly `value`.
+async fn matching(hcp: &HcpClient, handle: &str, value: &str) -> usize {
+    let answer = hcp
+        .query(handle, QueryArgs::new("seat", PURPOSE))
+        .await
+        .expect("the query is answered");
+    answer["entries"].as_array().map_or(0, |entries| {
+        entries
+            .iter()
+            .filter(|e| e["content"]["value"] == value)
+            .count()
+    })
 }
 
 fn code(reply: &Value) -> Option<&str> {
@@ -348,6 +436,85 @@ async fn run(over_tsp: bool) {
     for shown in [&held, &granted, &answer, &hcp.list().await] {
         assert!(!shown.to_string().contains("accessToken"), "{shown}");
     }
+
+    // 4b. Step 6, `hcp/entries/create` under a grant. The first grant holds
+    //     `read` only: a write under it is refused. A second grant holds
+    //     `write`: its entry is read back, a repeated idempotency key
+    //     creates nothing twice, and a new key does (the control, so the
+    //     dedup is shown to be what held the count at one).
+    let read_subject = granted["grant"]["subject"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a subject: {granted}"))
+        .to_owned();
+    let refused = hcp
+        .library()
+        .create_entry(
+            &handle,
+            create_request("Aisle seat on long flights", &read_subject),
+            "no-write-1",
+        )
+        .await
+        .expect_err("a read-only grant cannot write");
+    assert!(
+        matches!(&refused, HcpError::Refused { operation: Operation::CreateEntry, code, .. } if code == "permissionDenied"),
+        "{refused}"
+    );
+    assert!(!refused.to_string().contains("accessToken"));
+    assert_eq!(
+        matching(&hcp, &handle, "Aisle seat on long flights").await,
+        0,
+        "nothing was written"
+    );
+
+    let (writer, _writer_grant, subject) =
+        approved_grant(&hcp, &session, &keyring, &vta_did, json!(["read", "write"])).await;
+    let first = hcp
+        .library()
+        .create_entry(
+            &writer,
+            create_request("Aisle seat on long flights", &subject),
+            "seat-1",
+        )
+        .await
+        .expect("a write grant creates");
+    assert!(
+        !first.payload.to_string().contains("accessToken"),
+        "{}",
+        first.payload
+    );
+    assert_eq!(
+        matching(&hcp, &writer, "Aisle seat on long flights").await,
+        1,
+        "read back"
+    );
+    let again = hcp
+        .library()
+        .create_entry(
+            &writer,
+            create_request("Aisle seat on long flights", &subject),
+            "seat-1",
+        )
+        .await
+        .expect("a repeated key is answered");
+    assert_eq!(again.payload, first.payload, "the first answer, replayed");
+    assert_eq!(
+        matching(&hcp, &writer, "Aisle seat on long flights").await,
+        1,
+        "nothing twice"
+    );
+    hcp.library()
+        .create_entry(
+            &writer,
+            create_request("Aisle seat on long flights", &subject),
+            "seat-2",
+        )
+        .await
+        .expect("a new key creates");
+    assert_eq!(
+        matching(&hcp, &writer, "Aisle seat on long flights").await,
+        2,
+        "the control"
+    );
 
     // 5. The person revokes; the client's listener receives the notice,
     //    purges the grant and acknowledges it.

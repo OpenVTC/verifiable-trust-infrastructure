@@ -201,6 +201,12 @@ crate's scripted wire.
   second entry on a retry, and the client must never resend itself. The client
   refuses a blank or over-255-character key and a key inside the request. Fallback: an
   `Option` key with a generated default, which gives no cross-attempt protection.
+- **Finding, handled: a replay names the first attempt's thread.** The VTA replays a
+  recorded answer verbatim, so a retry on a fresh thread was refused by the client as
+  not answering its request (found by the e2e run). Every attempt under one key now rides
+  one thread named by the key (`urn:hcp:idempotency:<base64url key>`). **Assumption:** the
+  VTA accepts a caller-chosen `threadId` on a first request (the e2e shows it does).
+  Fallback: the VTA re-threads a replay to the retry's id (a `vta-service` change).
 - **Assumption: no client-side scope check.** The client does not test the grant's
   `write` action before sending; the VTA is authoritative and records the refusal in
   its audit log. Fallback: pre-check with `grant_covering`, which would hide the
