@@ -12113,6 +12113,7 @@ dependencies = [
 name = "vta-sdk"
 version = "0.117.0"
 dependencies = [
+ "aes-gcm 0.11.1",
  "affinidi-bbs",
  "affinidi-crypto",
  "affinidi-data-integrity",
