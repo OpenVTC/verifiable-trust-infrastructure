@@ -666,7 +666,7 @@ pub async fn cmd_did_posture(
             }
             Err(VtaError::NextStep(step))
                 if step
-                    .asks_resubmission_of(vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0) =>
+                    .holds_for_approval_of(vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0) =>
             {
                 if !announced {
                     eprintln!(
@@ -750,7 +750,7 @@ pub async fn cmd_did_upgrade(
                 return Ok(());
             }
             Err(VtaError::NextStep(step))
-                if step.asks_resubmission_of(vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3) =>
+                if step.holds_for_approval_of(vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3) =>
             {
                 if !announced {
                     eprintln!(

@@ -126,6 +126,19 @@ impl NextStep {
         self.continuation == Continuation::Resubmit
             && self.expects.iter().any(|t| bare(t) == bare(request_type))
     }
+
+    /// Whether this next step holds `request_type` for a step-up: a
+    /// `resubmit` continuation that names the request itself, or that expects
+    /// the approver's `auth/step-up/approve-response` before the caller
+    /// resubmits. Either way the caller's move is the same — wait, then
+    /// re-issue the request.
+    pub fn holds_for_approval_of(&self, request_type: &str) -> bool {
+        self.asks_resubmission_of(request_type)
+            || (self.continuation == Continuation::Resubmit
+                && self.expects.iter().any(|t| {
+                    bare(t) == bare(crate::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7)
+                }))
+    }
 }
 
 impl std::fmt::Display for NextStep {
@@ -200,6 +213,31 @@ mod tests {
         assert_eq!(step.retry_after, Some(Duration::from_secs(5)));
         assert!(step.asks_resubmission_of(REQ));
         assert!(step.to_string().contains("resubmit after 5s"));
+    }
+
+    /// A step-up hold names the approver's `approve-response`, not the request:
+    /// the caller still waits and resubmits (`pnm did-mgmt dids upgrade`
+    /// exited on this instead of waiting for the approval).
+    #[test]
+    fn a_step_up_hold_is_a_hold_for_the_request() {
+        let doc = json!({
+            "id": "urn:uuid:n",
+            "type": "https://trusttasks.org/spec/trust-task-next-step/0.1",
+            "threadId": "urn:uuid:t",
+            "payload": {
+                "continuation": "resubmit",
+                "expects": [{
+                    "typeUri": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7"
+                }],
+            },
+        });
+        let step = NextStep::from_document(&doc, REQ).unwrap();
+        assert!(!step.asks_resubmission_of(REQ));
+        assert!(step.holds_for_approval_of(REQ));
+        // A different task's hold is not one.
+        let other = held(json!({}));
+        let step = NextStep::from_document(&other, REQ).unwrap();
+        assert!(!step.holds_for_approval_of("https://trusttasks.org/spec/vta/dids/upgrade/1.3"));
     }
 
     /// The hint's definition is strict; a hint that fails it is ignored, as if
