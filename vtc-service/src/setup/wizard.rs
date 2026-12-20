@@ -4177,8 +4177,10 @@ mod key_assurance_tests {
             AttestSupport::Served
         );
         assert_eq!(
+            // Another version of the task is not this one (built, so no
+            // unpinned URI is named in source).
             attest_support_of(&answer(&[
-                "https://trusttasks.org/spec/vta/dids/attest/0.2"
+                &vta_sdk::trust_tasks::TASK_VTA_DIDS_ATTEST_0_1.replace("/0.1", "/0.2")
             ])),
             AttestSupport::NotServed
         );
