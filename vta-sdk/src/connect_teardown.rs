@@ -14,36 +14,88 @@
 //! So a connect arms a [`Teardown`] as soon as it owns something, and disarms
 //! it once it has handed the finished session to its caller (or torn it down
 //! itself on an error path). An armed `Teardown` that is dropped — the future
-//! was cancelled — spawns its teardown on the current runtime and records the
-//! task under the DID. The next connect for that DID calls [`settle`] first
-//! and waits (bounded) for any such teardown to finish, so it never opens a
-//! socket beside one still being closed, which the mediator would evict as
-//! `duplicate-channel`, and never meets a claim still held on a shared hub.
+//! was cancelled — spawns its teardown on the current runtime and records it
+//! under the DID until it ends. The next connect for that DID calls [`settle`]
+//! first and waits (bounded) for every such teardown to end.
+//!
+//! A teardown ends only once the websocket transport task has exited, not
+//! when `Stop` has been queued to it: a task part way through a dial
+//! (`/authenticate`, then the upgrade) reads its commands only after the dial
+//! finishes, and would otherwise open its socket beside the next connect's,
+//! which the mediator evicts as `duplicate-channel`. The signal is the
+//! transport's connection-state channel: its only sender lives in the task, so
+//! the channel closes exactly when the task ends (see
+//! `session_hub::wait_for_transport_exit`).
+//!
+//! A teardown releases only its own attach: the hub's claim on the DID carries
+//! a generation, and a teardown that finds another generation there touches
+//! nothing (see `SessionHub::detach`).
 //!
 //! The teardown is spawned rather than aborted because there is nothing to
 //! abort: the resources belong to the ATM and are released only by awaiting
 //! it. A finished session dropped without `shutdown()` is not this module's
 //! business: its `LeakGuard` still reports it.
+//!
+//! What remains, inside affinidi-messaging-sdk and out of reach from here: a
+//! connect cancelled within `profile_enable_websocket`, after
+//! `WebSocketTransport::start` has spawned the transport and before the ATM
+//! has stored that transport's command sender (one uncontended lock await),
+//! leaves a transport nothing can stop, `profile_remove` included; and one
+//! cancelled within `ATM::new` leaves the deletion handler it spawned.
 
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
 use tracing::{debug, warn};
 
 type TeardownFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
-/// Teardowns spawned for cancelled connects, by DID, not yet waited for.
-static PENDING: LazyLock<Mutex<HashMap<String, Vec<JoinHandle<()>>>>> =
+/// Teardowns still running for cancelled connects, by DID. Each entry is the
+/// teardown's id and a receiver whose sender the teardown task holds: it
+/// closes when the task ends, however it ends. The task removes its own entry
+/// as it ends, so the map holds only what is running.
+static PENDING: LazyLock<Mutex<HashMap<String, Vec<(u64, watch::Receiver<()>)>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-/// How long [`settle`] waits for one pending teardown. Each step of a
-/// teardown is itself bounded (`ATM::graceful_shutdown`), so this is a
-/// backstop, not an expected wait.
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(10);
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// How long [`settle`] waits, in all, for the teardowns pending for a DID.
+/// A teardown waits for the DIDComm websocket transport to exit, which is
+/// bounded by `session_hub::TRANSPORT_EXIT_BOUND`; this sits above that, so it
+/// is a backstop rather than an expected wait.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(75);
+
+fn pending_map() -> std::sync::MutexGuard<'static, HashMap<String, Vec<(u64, watch::Receiver<()>)>>>
+{
+    PENDING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Removes a teardown's entry from [`PENDING`] when the task holding it ends,
+/// then (as its fields drop) closes the channel [`settle`] waits on.
+struct Finished {
+    did: String,
+    id: u64,
+    _done: watch::Sender<()>,
+}
+
+impl Drop for Finished {
+    fn drop(&mut self) {
+        let mut map = pending_map();
+        if let Some(entries) = map.get_mut(&self.did) {
+            entries.retain(|(id, _)| *id != self.id);
+            if entries.is_empty() {
+                map.remove(&self.did);
+            }
+        }
+    }
+}
 
 /// What a connect has started and must stop if it is cancelled.
 #[must_use = "an armed teardown runs on drop; disarm it once the connect has finished"]
@@ -79,9 +131,16 @@ impl Drop for Teardown {
         let Some(task) = self.task.take() else {
             return;
         };
-        // No runtime means it is shutting down, and every task the ATM spawned
-        // goes with it.
+        // No current runtime: the connect was dropped outside any Tokio
+        // context, or while its runtime was shutting down. In the second case
+        // the ATM's tasks end with the runtime; in the first nothing here can
+        // stop them, so say so.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            warn!(
+                did = %self.did,
+                what = self.what,
+                "connect cancelled outside a Tokio runtime; what it had started cannot be torn down here"
+            );
             return;
         };
         debug!(
@@ -89,64 +148,56 @@ impl Drop for Teardown {
             what = self.what,
             "connect cancelled part way; tearing down what it had started"
         );
-        #[cfg(test)]
-        SPAWNED
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push((self.did.clone(), self.what));
-        let handle = runtime.spawn(task);
-        PENDING
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (done, waiting) = watch::channel(());
+        // Recorded before the spawn, so the task's own removal always finds it.
+        pending_map()
             .entry(self.did.clone())
             .or_default()
-            .push(handle);
+            .push((id, waiting));
+        let finished = Finished {
+            did: self.did.clone(),
+            id,
+            _done: done,
+        };
+        runtime.spawn(async move {
+            let _finished = finished;
+            task.await;
+        });
     }
 }
 
-/// Wait for every teardown a cancelled connect for `did` left running.
+/// Wait until no teardown a cancelled connect for `did` left is still running.
+///
+/// Every caller waits on the same teardowns, and an entry leaves only when its
+/// task ends, so two connects settling the same DID at once both wait. One
+/// overall bound, [`SETTLE_TIMEOUT`].
 pub(crate) async fn settle(did: &str) {
-    let handles = PENDING
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(did)
-        .unwrap_or_default();
-    for handle in handles {
-        if tokio::time::timeout(SETTLE_TIMEOUT, handle).await.is_err() {
-            warn!(
-                did,
-                "a cancelled connect's teardown did not finish within {}s; connecting anyway",
-                SETTLE_TIMEOUT.as_secs()
-            );
+    let deadline = tokio::time::Instant::now() + SETTLE_TIMEOUT;
+    loop {
+        let waiting: Vec<watch::Receiver<()>> = match pending_map().get(did) {
+            Some(entries) => entries.iter().map(|(_, rx)| rx.clone()).collect(),
+            None => return,
+        };
+        for mut rx in waiting {
+            let closed = async move { while rx.changed().await.is_ok() {} };
+            if tokio::time::timeout_at(deadline, closed).await.is_err() {
+                warn!(
+                    did,
+                    "a cancelled connect's teardown did not finish within {}s; connecting anyway",
+                    SETTLE_TIMEOUT.as_secs()
+                );
+                return;
+            }
         }
+        // A connect cancelled meanwhile may have added another: look again.
     }
 }
 
-/// Every teardown spawned, as `(did, what)` (tests).
-#[cfg(test)]
-static SPAWNED: LazyLock<Mutex<Vec<(String, &'static str)>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
-
-/// What was torn down for `did` (tests).
-#[cfg(test)]
-pub(crate) fn spawned_for(did: &str) -> Vec<&'static str> {
-    SPAWNED
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .iter()
-        .filter(|(d, _)| d == did)
-        .map(|(_, w)| *w)
-        .collect()
-}
-
-/// Whether a teardown for `did` is still recorded (tests).
+/// Whether a teardown for `did` is still running (tests).
 #[cfg(test)]
 pub(crate) fn pending(did: &str) -> bool {
-    PENDING
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(did)
-        .is_some_and(|h| h.iter().any(|h| !h.is_finished()))
+    pending_map().contains_key(did)
 }
 
 #[cfg(test)]
@@ -181,5 +232,45 @@ mod tests {
             "settle returned before the teardown finished"
         );
         assert!(!pending("did:key:zArmed"));
+    }
+
+    /// Two connects settling the same DID at once both wait for its teardown:
+    /// neither takes it away from the other.
+    #[tokio::test]
+    async fn concurrent_settles_both_wait_for_the_teardown() {
+        let ran = Arc::new(AtomicBool::new(false));
+        let r = Arc::clone(&ran);
+        drop(Teardown::arm("did:key:zShared", "test", async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            r.store(true, Ordering::SeqCst)
+        }));
+        let (a, b) = (Arc::clone(&ran), Arc::clone(&ran));
+        let first = async move {
+            settle("did:key:zShared").await;
+            a.load(Ordering::SeqCst)
+        };
+        let second = async move {
+            settle("did:key:zShared").await;
+            b.load(Ordering::SeqCst)
+        };
+        let (first, second) = tokio::join!(first, second);
+        assert!(
+            first && second,
+            "a settle returned before the teardown finished"
+        );
+    }
+
+    /// A teardown nobody settles still leaves the record once it ends, so the
+    /// record holds only what is running.
+    #[tokio::test]
+    async fn a_finished_teardown_leaves_the_record() {
+        drop(Teardown::arm("did:key:zUnsettled", "test", async {}));
+        for _ in 0..100 {
+            if !pending("did:key:zUnsettled") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the finished teardown is still recorded");
     }
 }

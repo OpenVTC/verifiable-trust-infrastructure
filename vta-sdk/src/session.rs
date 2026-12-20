@@ -3665,9 +3665,10 @@ impl TspSession {
         let hub = std::sync::Arc::clone(&self.identity.hub);
         let did = self.identity.did.clone();
         let ids = self.identity.secret_ids.clone();
+        let generation = self.identity.generation;
         let exclusive = self.ownership == crate::session_hub::HubOwnership::Exclusive;
         crate::connect_teardown::Teardown::arm(&self.identity.did, "TSP session", async move {
-            hub.detach(&did, &ids).await;
+            hub.detach(&did, &ids, generation).await;
             if exclusive {
                 hub.shutdown().await;
             }
