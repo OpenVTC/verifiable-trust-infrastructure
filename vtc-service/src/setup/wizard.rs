@@ -1628,7 +1628,7 @@ async fn connect_setup_client(
 /// and making the next connect for the same DID (the next attempt, or the
 /// provisioning) wait until that teardown has ended and the dropped connect's
 /// websocket transport has exited, so it never meets a leftover socket. That
-/// wait is bounded by the transport's own dial timeouts (up to a minute), and
+/// wait is bounded by the transport's own dial timeouts (75s at most), and
 /// a next attempt still under its own `CONNECT_TIMEOUT` may spend it there.
 async fn connect_client(
     resolved: &ResolvedVta,
