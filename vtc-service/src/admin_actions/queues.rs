@@ -8,6 +8,7 @@
 //! | `member.join.review` | a join request is referred for review (`admission: review`) | `vtc/join-requests/decide` `approved` | `… rejected` |
 //! | `vetting.withdrawal.review` | a withdrawn vetting statement leaves a current membership resting on it (`needsReview`) | keep the member | `vtc/members/admin-remove` |
 //! | `events.report.review` | a member reports a community event (`vtc/events/report`, VTI-EVT-081), one item per event while open | cancel the event | dismiss the reports |
+//! | `elections.ballotBox.review` | an election's ballot box needs an administrator: its registration unanswered for a day or refused, the box not answering for the registered election for a day, or the box no longer holding the election when the community cannot register it again by itself (`crate::elections::store::box_trouble`), one item per election and trouble | ask the ballot box again (a refused registration is delivered again); stays open while it still fails | dismiss (never raised again for that trouble) |
 //! | `rooms.didRetirement.review` | a removed community room is not yet retired by the community's VTA, which refused `rooms/owner/retire/0.1` or could not be asked for more than a day (#3179), one item per room DID | ask the VTA again (`rooms/owner/retire/0.1`); stays open on a refusal | dismiss (never raised again for that DID) |
 //!
 //! No wire task changes. Each item's `typeUri` names a **record type** — never
@@ -85,6 +86,7 @@ pub(crate) fn type_uri(act: Act) -> &'static str {
         Act::VettingReview => summary::VETTING_REVIEW_URI,
         Act::EventReportReview => summary::EVENT_REPORT_REVIEW_URI,
         Act::RoomDidRetirementReview => summary::ROOM_DID_RETIREMENT_REVIEW_URI,
+        Act::ElectionBallotBoxReview => summary::ELECTION_BALLOT_BOX_REVIEW_URI,
         _ => "",
     }
 }
@@ -107,6 +109,12 @@ fn event_report_key(event_id: &str) -> String {
 
 fn room_did_key(did: &str) -> String {
     format!("roomDid:{did}")
+}
+
+/// One item per election and trouble: a new outage, refusal or loss is a new item, and one
+/// dismissed is never raised again.
+fn election_box_key(election_id: &str, trouble: &crate::elections::store::BoxTrouble) -> String {
+    format!("electionBox:{election_id}|{}", trouble.episode())
 }
 
 fn done_key(key: &str) -> String {
@@ -343,6 +351,26 @@ async fn resolution(state: &AppState, rec: &ActionRecord) -> Result<Resolution, 
                 Some(_) => Resolution::Pending,
             }
         }
+        Act::ElectionBallotBoxReview => {
+            use crate::elections::store as es;
+            let id = s("electionId");
+            match es::get(state.elections.ks(), &id).await? {
+                None => Resolution::Gone("the election no longer exists".into()),
+                Some(e) => match es::box_trouble(&e, clock::now()) {
+                    // The ballot box answers again, or the election ended: nothing to look at.
+                    None => Resolution::Decided {
+                        approved: true,
+                        by: None,
+                    },
+                    Some(t) if rec.queue_key.as_deref() == Some(&election_box_key(&id, &t)) => {
+                        Resolution::Pending
+                    }
+                    Some(_) => Resolution::Gone(
+                        "the ballot box's trouble changed; a new item says what it is now".into(),
+                    ),
+                },
+            }
+        }
         Act::RoomDidRetirementReview => match state.community_rooms.room(&s("roomId")).await? {
             None => Resolution::Gone("the room's record no longer exists".into()),
             Some(r) if r.status.did_retirement_pending.is_some() => Resolution::Pending,
@@ -449,11 +477,15 @@ pub(super) async fn decide(
                 }
                 latest.result = Some(result);
                 if (latest.act == Act::VettingReview
-                    || (latest.act == Act::RoomDidRetirementReview && !approve))
+                    || (matches!(
+                        latest.act,
+                        Act::RoomDidRetirementReview | Act::ElectionBallotBoxReview
+                    ) && !approve))
                     && let Some(key) = latest.queue_key.as_deref()
                 {
                     // Decided here: never raised again for this withdrawal and
-                    // this member, or for this room DID once dismissed.
+                    // this member, for this room DID once dismissed, or for this
+                    // election's trouble once dismissed.
                     state
                         .admin_actions_ks
                         .insert_raw(done_key(key), latest.id.as_bytes().to_vec())
@@ -656,6 +688,24 @@ async fn execute(
                 Err(e) => Err(e.to_string()),
             }
         }
+        Act::ElectionBallotBoxReview => {
+            let id = p["electionId"].as_str().unwrap_or_default().to_string();
+            if !approve {
+                // The community keeps asking by itself; nobody is asked again for this trouble.
+                return Ok(json!({ "electionId": id, "dismissed": true }));
+            }
+            #[cfg(feature = "voting")]
+            {
+                crate::elections::ops::ask_box_again(state, &id, clock::now()).await
+            }
+            #[cfg(not(feature = "voting"))]
+            {
+                Err(format!(
+                    "this build has no voting support, so it cannot ask the ballot box of {id} \
+                     again; dismiss the item, or run a build with the `voting` feature"
+                ))
+            }
+        }
         _ => Err("not a queue item".into()),
     }
 }
@@ -692,6 +742,110 @@ pub(crate) async fn raise_event_report(
         },
     )
     .await
+}
+
+// ─── an election's ballot box ────────────────────────────────────────────
+
+fn election_box_spec(
+    rec: &crate::elections::store::ElectionRecord,
+    trouble: &crate::elections::store::BoxTrouble,
+) -> QueueSpec {
+    use crate::elections::store::BoxTrouble as T;
+    let act = Act::ElectionBallotBoxReview;
+    let at = |t: std::time::SystemTime| rfc3339(clock::unix_secs(t).max(0) as u64);
+    const RUNNING: &str = "Check that the voting service is running with the configuration its \
+         setup wrote (`vti-voting-service run --config <config.toml>`), that its log shows it \
+         connected to its mediator, and that this community's DID is in its `[communities] \
+         allowed`.";
+    let title = rec.manifest["title"].as_str().unwrap_or(&rec.election_id);
+    let mut payload = json!({
+        "electionId": rec.election_id,
+        "title": title,
+        "ballotBox": rec.ballot_box,
+    });
+    let (problem, instructions) = match trouble {
+        T::RegistrationUnanswered {
+            since,
+            attempts,
+            last_error,
+        } => {
+            payload["since"] = json!(at(*since));
+            if let Some(e) = last_error {
+                payload["lastError"] = json!(e);
+            }
+            (
+                format!(
+                    "it has not answered the election's registration ({attempts} deliveries), so \
+                     the election is not registered and no ticket can be issued."
+                ),
+                RUNNING.to_string(),
+            )
+        }
+        T::RegistrationRefused { code, message } => {
+            payload["code"] = json!(code);
+            payload["message"] = json!(message);
+            (
+                format!("it refused the election's registration ({code})."),
+                "Fix what it refused at the voting service — for a refusal of this community, \
+                 its DID in the service's `[communities] allowed` — then approve to deliver the \
+                 registration again; or cancel the election."
+                    .to_string(),
+            )
+        }
+        T::Unreachable {
+            since,
+            failures,
+            last_error,
+        } => {
+            payload["since"] = json!(at(*since));
+            if let Some(e) = last_error {
+                payload["lastError"] = json!(e);
+            }
+            (
+                format!(
+                    "it has not answered for the registered election ({failures} requests), so \
+                     the community cannot keep its board heads (VTI-VOT-051)."
+                ),
+                RUNNING.to_string(),
+            )
+        }
+        T::Unknown { since } => {
+            payload["since"] = json!(at(*since));
+            (
+                "it no longer holds the election, and the community cannot register it again by \
+                 itself: voting has opened or a board head was kept, so a new board would not be \
+                 the one voters cast on."
+                    .to_string(),
+                "If the voting service lost its journal, restore the election's directory under \
+                 its `journal/` and approve to ask again. Otherwise cancel the election and create \
+                 it again; any ballot cast on the lost board is gone with it."
+                    .to_string(),
+            )
+        }
+    };
+    payload["problem"] = json!(problem);
+    payload["instructions"] = json!(instructions);
+    QueueSpec {
+        act,
+        key: election_box_key(&rec.election_id, trouble),
+        requester: String::new(),
+        subject: rec.election_id.clone(),
+        stake: act.default_stake(),
+        payload,
+        summary: format!("Check the ballot box of the election {title}"),
+    }
+}
+
+/// Raise the review of an election whose ballot box needs an administrator, unless one is open
+/// for the same trouble already or it was dismissed.
+pub(crate) async fn raise_election_box(
+    state: &AppState,
+    rec: &crate::elections::store::ElectionRecord,
+    trouble: &crate::elections::store::BoxTrouble,
+) -> Result<Option<String>, AppError> {
+    let mut spec = election_box_spec(rec, trouble);
+    spec.requester = community_did(state).await;
+    raise(state, spec).await
 }
 
 // ─── a removed room's DID ────────────────────────────────────────────────
@@ -1100,6 +1254,18 @@ pub(crate) async fn reconcile(state: &AppState) -> Result<(), AppError> {
             if let Err(e) = raise_room_did_retirement(state, &room, pending).await {
                 tracing::warn!(room = %room.room_id, error = %e,
                     "could not raise the review of a removed room's DID");
+            }
+        }
+    }
+    let now = clock::now();
+    for rec in crate::elections::store::all(state.elections.ks()).await? {
+        if let Some(trouble) = crate::elections::store::box_trouble(&rec, now)
+            && !open.contains(&election_box_key(&rec.election_id, &trouble))
+        {
+            // One election's failure leaves the others' items still raised.
+            if let Err(e) = raise_election_box(state, &rec, &trouble).await {
+                tracing::warn!(election = %rec.election_id, error = %e,
+                    "could not raise the review of an election's ballot box");
             }
         }
     }

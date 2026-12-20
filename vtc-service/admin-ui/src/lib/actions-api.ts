@@ -38,6 +38,7 @@ import {
   KIND_VETTING_REVIEW,
   KIND_EVENT_REPORT_REVIEW,
   KIND_ROOM_DID_RETIREMENT_REVIEW,
+  KIND_ELECTION_BALLOT_BOX_REVIEW,
   KIND_ROOM_REMOVAL_EXPEDITE,
   KIND_ROOM_REMOVAL_SETTINGS,
   wireDigest,
@@ -627,6 +628,13 @@ export function decisionLabels(action: Pick<Action, "kind">): DecisionLabels {
       return {
         approve: "Cancel the event",
         decline: "Dismiss report",
+        declineReason: "Why dismiss it? (optional; kept in the audit record)",
+        declineReasonRequired: false,
+      };
+    case KIND_ELECTION_BALLOT_BOX_REVIEW:
+      return {
+        approve: "Ask the ballot box again",
+        decline: "Dismiss",
         declineReason: "Why dismiss it? (optional; kept in the audit record)",
         declineReasonRequired: false,
       };

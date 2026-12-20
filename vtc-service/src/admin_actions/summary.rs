@@ -98,6 +98,9 @@ pub const KIND_VETTING_REVIEW: &str = "vetting.withdrawal.review";
 pub const KIND_EVENT_REPORT_REVIEW: &str = "events.report.review";
 /// A removed community room whose DID the community's VTA has not deleted (#3179).
 pub const KIND_ROOM_DID_RETIREMENT_REVIEW: &str = "rooms.didRetirement.review";
+/// An election whose ballot box needs an administrator: a registration unanswered or refused, a
+/// box not answering, or a box that no longer holds the election.
+pub const KIND_ELECTION_BALLOT_BOX_REVIEW: &str = "elections.ballotBox.review";
 /// An expedited removal of a community room, held for another holder of
 /// `vtc.rooms.manage` to agree (`vtc/rooms/community/remove/0.2` item 6, VTI-APV-025).
 pub const KIND_ROOM_REMOVAL_EXPEDITE: &str = "rooms.community.removal.expedite";
@@ -141,6 +144,8 @@ pub const VETTING_REVIEW_URI: &str = "urn:openvtc:vtc:vetting:withdrawal-review"
 pub const EVENT_REPORT_REVIEW_URI: &str = "urn:openvtc:vtc:events:report-review";
 /// The record type a removed room's DID retirement review is raised under.
 pub const ROOM_DID_RETIREMENT_REVIEW_URI: &str = "urn:openvtc:vtc:rooms:did-retirement-review";
+/// The record type an election's ballot-box review is raised under.
+pub const ELECTION_BALLOT_BOX_REVIEW_URI: &str = "urn:openvtc:vtc:elections:ballot-box-review";
 
 /// `acl/change-role/0.1`, no longer served: the community role moves with
 /// `vtc/members/role/set/0.1` ([`MEMBERS_ROLE_SET`]). Its templates stay so a move
@@ -460,6 +465,10 @@ const ROOM_DID_RETIREMENT_REVIEW_EFFECT: &str = "The community room {label} was 
      VTA still holds its keys and keeps collecting messages for it. The VTA answered: \
      {outcome}. {instructions} Approving asks the VTA again now; declining dismisses this \
      item, and the community keeps asking by itself every day.";
+
+const ELECTION_BALLOT_BOX_REVIEW_EFFECT: &str = "The election {title} ({electionId}) needs its \
+     ballot box {ballotBox}: {problem} {instructions} Approving asks the ballot box again now; \
+     declining dismisses this item, and the community keeps asking by itself.";
 
 /// Every template this build renders.
 pub const TEMPLATES: &[Template] = &[
@@ -1229,6 +1238,23 @@ pub const TEMPLATES: &[Template] = &[
         ],
     },
     Template {
+        kind: KIND_ELECTION_BALLOT_BOX_REVIEW,
+        type_uri: ELECTION_BALLOT_BOX_REVIEW_URI,
+        title: "Check the ballot box of the election {title}",
+        effect: ELECTION_BALLOT_BOX_REVIEW_EFFECT,
+        fields: &[
+            f("electionId", "/electionId", "text"),
+            f("title", "/title", "text"),
+            f("ballotBox", "/ballotBox", "did"),
+            f("problem", "/problem", "text"),
+            f("since", "/since", "datetime"),
+            f("code", "/code", "text"),
+            f("message", "/message", "text"),
+            f("lastError", "/lastError", "text"),
+            f("instructions", "/instructions", "text"),
+        ],
+    },
+    Template {
         kind: KIND_MEMBER_ADMIT,
         type_uri: MEMBERS_ADMIT,
         title: "Add {subject} as a member, holding {role}",
@@ -1517,6 +1543,11 @@ pub const PINNED: &[(&str, &str, &str)] = &[
         KIND_ROOM_DID_RETIREMENT_REVIEW,
         ROOM_DID_RETIREMENT_REVIEW_URI,
         "zQmaKFiQhCTp8yvGqWQgkMSL22LsA28Ra1mXWA5Z1x6xSvH",
+    ),
+    (
+        KIND_ELECTION_BALLOT_BOX_REVIEW,
+        ELECTION_BALLOT_BOX_REVIEW_URI,
+        "zQmdTWjp5zvf6hvsfLfM8TmPag1Wdxjao3c3v2zcy8K6L59",
     ),
     (
         KIND_MEMBER_ADMIT,
