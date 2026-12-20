@@ -8076,6 +8076,7 @@ name = "pnm-cli"
 version = "0.88.0"
 dependencies = [
  "affinidi-crypto",
+ "affinidi-did-common",
  "affinidi-did-resolver-cache-sdk",
  "affinidi-messaging-mediator-admin",
  "affinidi-messaging-mediator-tui",

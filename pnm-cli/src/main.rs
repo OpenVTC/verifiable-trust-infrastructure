@@ -362,6 +362,14 @@ async fn main() {
         } => commands::vta::run_restart(&client).await,
         Commands::Vta { .. } => unreachable!("VTA non-restart handled in pre-auth dispatch"),
         Commands::Health { fresh } => {
+            // Health is read by people far more often than by pipelines, and
+            // is often piped (`| less`, an agent's shell): JSON only when
+            // `--json` asks for it, not because stdout is not a terminal.
+            if !cli.json {
+                vta_cli_common::render::set_output_format(
+                    vta_cli_common::render::OutputFormat::Human,
+                );
+            }
             commands::health::run(effective_url_override, &keyring_key, fresh).await
         }
         Commands::Auth { command } => commands::auth::run(&keyring_key, command).await,
