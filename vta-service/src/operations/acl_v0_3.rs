@@ -2198,6 +2198,143 @@ mod tests {
         );
     }
 
+    /// The grantee of `grantee_fixture`, re-stored with `grants`, each written
+    /// by a super-admin entry that is then removed, so every one is dead.
+    async fn dead_grants(state: &crate::server::AppState, grantee: &AclEntry, dids: &[&str]) {
+        let gone = AclEntry::new("did:key:z6MkGoneWriter", Role::Admin, "did:key:zSetup");
+        let mut row = stored(state, &grantee.did).await;
+        row.attestation_grants = dids
+            .iter()
+            .map(|d| AttestationGrant::written_by_entry(*d, &gone))
+            .collect();
+        crate::acl::store_acl_entry(&state.acl_ks, &row)
+            .await
+            .unwrap();
+    }
+
+    async fn write_grants(
+        state: &crate::server::AppState,
+        writer: &AttestationGrantWriter<'_>,
+        auth: &AuthClaims,
+        subject: &str,
+        dids: &[&str],
+    ) -> Result<AclEntry, AppError> {
+        let row = stored(state, subject).await;
+        let grants = dids
+            .iter()
+            .map(|d| {
+                row.attestation_grant_for(d)
+                    .cloned()
+                    .unwrap_or_else(|| AttestationGrant::new(*d, auth.did.clone()))
+            })
+            .collect();
+        v1::update_from_params(
+            &state.acl_ks,
+            &state.audit_sink,
+            &state.contexts_ks,
+            auth,
+            subject,
+            UpdateAclParams {
+                attestation_grants: Some(grants),
+                ..UpdateAclParams::unchanged()
+            },
+            Some(writer),
+            "test",
+        )
+        .await?;
+        Ok(stored(state, subject).await)
+    }
+
+    /// VTI-ACL-112: a grant that is not honoured never blocks a write that
+    /// changes the grants. Removing one while another dead one is kept lands,
+    /// and so does removing the other; re-adding the first beside a dead one
+    /// lands with the writing party as its writer; adding a new grant beside a
+    /// dead one is judged by the rewriter check alone. Only a write that
+    /// restates exactly the grants and changes nothing else is refused.
+    #[tokio::test]
+    async fn vti_acl_112_a_dead_grant_never_blocks_a_change_of_the_grants() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let (a, b, c) = (
+            "did:webvh:QmA:a.example",
+            "did:webvh:QmB:b.example",
+            "did:webvh:QmC:c.example",
+        );
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![a.into(), b.into(), c.into()],
+        };
+        let (grantee, root, scoped) = grantee_fixture(&state, a, Role::Initiator).await;
+        let root_entry = stored(&state, &root.did).await;
+
+        // Both dead: the no-op restatement is refused, naming the fix.
+        dead_grants(&state, &grantee, &[a, b]).await;
+        let err = write_grants(&state, &writer, &root, &grantee.did, &[a, b])
+            .await
+            .expect_err("a silent restatement");
+        assert!(
+            err.to_string().contains("--remove-attestation-grant"),
+            "{err}"
+        );
+
+        // Remove A while dead B is kept, then remove B.
+        let row = write_grants(&state, &writer, &root, &grantee.did, &[b])
+            .await
+            .expect("removing A beside a dead B");
+        assert_eq!(row.attestation_grants.len(), 1);
+        let row = write_grants(&state, &writer, &root, &grantee.did, &[])
+            .await
+            .expect("removing B");
+        assert!(row.attestation_grants.is_empty());
+
+        // Re-add A after its removal while dead B remains.
+        dead_grants(&state, &grantee, &[b]).await;
+        let row = write_grants(&state, &writer, &root, &grantee.did, &[a, b])
+            .await
+            .expect("re-adding A beside a dead B");
+        let a_grant = row.attestation_grant_for(a).unwrap();
+        assert_eq!(a_grant.writer_entry, root_entry.entry_id);
+        assert_eq!(a_grant.granted_by, root.did);
+
+        // C beside a dead B: the rewriter check alone. A super-admin holds
+        // both identities and writes it; a scoped administrator, who holds
+        // neither own identity, is refused by that check, not as a restatement.
+        dead_grants(&state, &grantee, &[b]).await;
+        let err = write_grants(&state, &writer, &scoped, &grantee.did, &[b, c])
+            .await
+            .expect_err("a scoped administrator does not hold C or B");
+        assert!(err.to_string().contains("by another party"), "{err}");
+        let row = write_grants(&state, &writer, &root, &grantee.did, &[b, c])
+            .await
+            .expect("adding C beside a dead B");
+        assert_eq!(
+            row.attestation_grant_for(c).unwrap().writer_entry,
+            root_entry.entry_id
+        );
+    }
+
+    /// VTI-ACL-112: a scoped administrator's removal is never refused, even of
+    /// a grant for an identity it cannot see beside a dead one.
+    #[tokio::test]
+    async fn vti_acl_112_a_scoped_administrators_removal_is_not_refused() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example";
+        let unseen = "did:webvh:QmUnseen:unseen.example";
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.into()],
+        };
+        let (grantee, _root, scoped) = grantee_fixture(&state, own, Role::Initiator).await;
+        dead_grants(&state, &grantee, &[own, unseen]).await;
+        let row = write_grants(&state, &writer, &scoped, &grantee.did, &[own])
+            .await
+            .expect("removing the unseen grant");
+        assert_eq!(row.attestation_grants.len(), 1);
+        let row = write_grants(&state, &writer, &scoped, &grantee.did, &[])
+            .await
+            .expect("removing the dead own grant");
+        assert!(row.attestation_grants.is_empty());
+    }
+
     /// VTI-ACL-112: an update's grants are reconciled against the row each
     /// attempt reads. A grant removed concurrently, between the read the
     /// request was prepared from and the write, is stated anew by the retry —

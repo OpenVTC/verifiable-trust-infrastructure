@@ -228,9 +228,18 @@ pub async fn require_rewriter_holds_every_grant(
     {
         return Ok(());
     }
-    if grants_stated && let Some(writer) = writer {
-        require_no_silent_restatement(writer, acl_ks, auth, before, after).await?;
+    // A write that states exactly the grants the entry carries and changes
+    // nothing else is the one a silent success would mislead: it is refused
+    // when a grant it restates is not honoured. Checked before the remove-only
+    // exemption below only because a no-op is also, vacuously, remove-only.
+    let no_op = same_grant_set(before, after) && same_but_grants(before, after);
+    if grants_stated
+        && no_op
+        && let Some(writer) = writer
+    {
+        require_no_silent_restatement(writer, acl_ks, auth, after).await?;
     }
+    // A removal is never refused (VTI-ACL-112), whatever the grants it keeps.
     if only_removes_grants(before, after) {
         return Ok(());
     }
@@ -253,73 +262,95 @@ pub async fn require_rewriter_holds_every_grant(
             )));
         }
     }
+    // A write that changes something and keeps a grant that is not honoured
+    // lands; the kept grant is only reported.
+    if grants_stated {
+        for grant in &after.attestation_grants {
+            if before.attestation_grants.contains(grant)
+                && grant_is_honoured(acl_ks, writer, auth, grant).await? == Some(false)
+            {
+                tracing::warn!(
+                    subject = %after.did,
+                    identity = %grant.did,
+                    "write keeps a sign-attestation grant that is not honoured (VTI-ACL-112). {}",
+                    restate_advice(&after.did, &grant.did)
+                );
+            }
+        }
+    }
     Ok(())
 }
 
-/// A write stating a grant the entry already carries keeps it unchanged
-/// (VTI-ACL-112), so restating a grant that is not honoured restores nothing.
-/// Where that write would otherwise change nothing it is refused, naming the
-/// two writes that do restore it, rather than succeeding silently. A write that
-/// also changes something else — a narrowing above all — is never refused for
-/// a grant it merely keeps; that is logged.
+/// Whether `before` and `after` carry grants for exactly the same identities,
+/// as many of them.
+fn same_grant_set(before: &AclEntry, after: &AclEntry) -> bool {
+    before.attestation_grants.len() == after.attestation_grants.len()
+        && after
+            .attestation_grants
+            .iter()
+            .all(|g| before.attestation_grant_for(&g.did).is_some())
+}
+
+/// A write that restates exactly the entry's grants and changes nothing else
+/// restores nothing: a grant the entry already carries keeps its writer
+/// (VTI-ACL-112). Where one of them is not honoured the write is refused,
+/// naming the two writes that do restore it, rather than succeeding silently.
+/// A grant whose identity the caller cannot see is not judged here.
 async fn require_no_silent_restatement(
     writer: &crate::operations::acl_v0_3::AttestationGrantWriter<'_>,
     acl_ks: &KeyspaceHandle,
     auth: &AuthClaims,
-    before: &AclEntry,
     after: &AclEntry,
 ) -> Result<(), AppError> {
     for grant in &after.attestation_grants {
-        let unchanged = before.attestation_grants.contains(grant);
-        if !unchanged || grant_is_honoured(acl_ks, writer, auth, grant).await? {
-            continue;
-        }
-        if !same_but_grants(before, after) {
-            tracing::warn!(
-                subject = %after.did,
-                identity = %grant.did,
-                "write keeps a sign-attestation grant that is not honoured (VTI-ACL-112). {}",
+        if grant_is_honoured(acl_ks, writer, auth, grant).await? == Some(false) {
+            return Err(AppError::Forbidden(format!(
+                "{} already carries a sign-attestation grant for {}, and it is not honoured: the \
+                 entry that wrote it is gone or no longer holds sign-attestation for it \
+                 (VTI-ACL-112). {}",
+                after.did,
+                grant.did,
                 restate_advice(&after.did, &grant.did)
-            );
-            continue;
+            )));
         }
-        return Err(AppError::Forbidden(format!(
-            "{} already carries a sign-attestation grant for {}, and it is not honoured: the \
-             entry that wrote it is gone or no longer holds sign-attestation for it \
-             (VTI-ACL-112). {}",
-            after.did,
-            grant.did,
-            restate_advice(&after.did, &grant.did)
-        )));
     }
     Ok(())
 }
 
 /// Whether `grant` is honoured now: its writing entry is found and holds
-/// `sign-attestation` for the identity (VTI-ACL-112), the identity's context
-/// read as `auth` reaches it. Not reached reads as not honoured.
+/// `sign-attestation` for the identity (VTI-ACL-112). `None` when the
+/// identity is not the VTA's own and `auth` cannot see it, so its context is
+/// unknown here: callers never refuse on that.
 pub async fn grant_is_honoured(
     acl_ks: &KeyspaceHandle,
     writer: &crate::operations::acl_v0_3::AttestationGrantWriter<'_>,
     auth: &AuthClaims,
     grant: &AttestationGrant,
-) -> Result<bool, AppError> {
+) -> Result<Option<bool>, AppError> {
+    let own = writer.own_dids.iter().any(|o| o == &grant.did);
+    let context = if own {
+        None
+    } else {
+        // Out of the caller's sight, however the engine says so, is unknown
+        // here, never "not honoured".
+        match crate::operations::dids::get(writer.stores, auth, &grant.did).await {
+            Ok(Some(summary)) => summary.context_id,
+            Ok(None) | Err(AppError::Forbidden(_)) | Err(AppError::NotFound(_)) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let Some(w) = writing_entry(acl_ks, grant).await? else {
-        return Ok(false);
+        return Ok(Some(false));
     };
     let now = crate::auth::session::now_epoch();
-    if writer.own_dids.iter().any(|o| o == &grant.did) {
-        return Ok(holds_sign_attestation(&w, true, None, now));
-    }
-    let Some(summary) = crate::operations::dids::get(writer.stores, auth, &grant.did).await? else {
-        return Ok(false);
-    };
-    Ok(holds_sign_attestation(
+    Ok(Some(holds_sign_attestation(
         &w,
-        false,
-        summary.context_id.as_deref(),
+        own,
+        context.as_deref(),
         now,
-    ))
+    )))
 }
 
 /// How to restore a grant that is not honoured (VTI-ACL-112): a grant for an
