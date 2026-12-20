@@ -7,14 +7,15 @@
 //! `auth/oob`. Admission is closed by default: only the DIDs on an allow list
 //! sign in.
 //!
-//! Tasks 1a, 1b and 1c of the plan: the crate, `provider.toml` ([`config`]),
-//! admission ([`admission`]), the store ([`store`]), the keyring ([`keys`])
-//! and the two-phase setup ([`setup`]); the `auth/oob` host ([`oob_host`]),
+//! Task 1a of the plan: the crate, `provider.toml` ([`config`]), admission
+//! ([`admission`]), the store ([`store`]), the keyring ([`keys`]) and the
+//! two-phase setup ([`setup`]). Task 1b: the `auth/oob` host ([`oob_host`]),
 //! the `/v1/trust-tasks` door ([`http`]), the authorization cookie and the
 //! binding of a request to the browser that started it ([`cookie`],
-//! [`binding`]); the ID-token signer and the JWKS ([`signer`]) and the
-//! pairwise subject ([`subject`]); and, task 1d, the OIDC endpoints ([`op`]).
-//! Step 6: admission from the members of a VTC ([`vtc`]).
+//! [`binding`]). Task 1c: the ID-token signer and the JWKS ([`signer`]) and
+//! the pairwise subject ([`subject`]). Task 1d: the OIDC endpoints ([`op`]).
+//! Step 5: back-channel logout ([`logout`]). Step 6: admission from the members
+//! of a VTC ([`vtc`]).
 //!
 //! The library target exists so every core is testable without a socket; the
 //! binary is the product.
@@ -27,6 +28,7 @@ pub mod cookie;
 pub mod http;
 pub mod keys;
 pub mod keys_cli;
+pub mod logout;
 pub mod metrics;
 pub mod oob_host;
 pub mod op;

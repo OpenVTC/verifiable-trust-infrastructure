@@ -40,6 +40,8 @@ pub const MAX_TOKEN_TTL_SECS: u64 = 3600;
 pub const MAX_REFRESH_SECS: u64 = 8 * 3600;
 /// The longest a provider session may last (note §3.7).
 pub const MAX_SESSION_SECS: u64 = 24 * 3600;
+/// The longest `backchannel_logout_session_secs`: 30 days.
+pub const MAX_LOGOUT_SESSION_SECS: u64 = 30 * 24 * 3600;
 
 /// The whole `provider.toml`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -238,6 +240,20 @@ pub struct ClientConfig {
     /// "synthetic"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synthetic_email_domain: Option<String>,
+    /// Where the provider `POST`s a logout token when it withdraws access
+    /// (OpenID Connect Back-Channel Logout 1.0, plan step 5): an absolute
+    /// `https` URL on a public host. Absent: the client is sent nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backchannel_logout_uri: Option<String>,
+    /// Registration parity with the specification's metadata. The provider
+    /// always puts `sid` in ID tokens and logout tokens, so either value is met.
+    #[serde(default = "default_true")]
+    pub backchannel_logout_session_required: bool,
+    /// The longest session the app keeps, in seconds (1 to
+    /// [`MAX_LOGOUT_SESSION_SECS`]). Required with a URI: the provider keeps the
+    /// record of what the app was given for this long.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backchannel_logout_session_secs: Option<u64>,
 }
 
 fn default_auth_method() -> String {
@@ -508,6 +524,7 @@ impl ProviderConfig {
                 errors.push(format!("{who}: a public client always requires PKCE"));
             }
             self.check_alg(c, &who, errors);
+            check_logout(c, &who, errors);
             let hosts = check_redirects(c, &who, errors);
             if hosts.len() > 1 && c.sector_identifier.is_none() {
                 errors.push(format!(
@@ -696,6 +713,46 @@ fn check_redirects(c: &ClientConfig, who: &str, errors: &mut Vec<String>) -> BTr
         }
     }
     hosts
+}
+
+/// A client's back-channel logout settings.
+fn check_logout(c: &ClientConfig, who: &str, errors: &mut Vec<String>) {
+    let Some(raw) = &c.backchannel_logout_uri else {
+        if c.backchannel_logout_session_secs.is_some() {
+            errors.push(format!(
+                "{who}: backchannel_logout_session_secs needs backchannel_logout_uri"
+            ));
+        }
+        return;
+    };
+    match Url::parse(raw) {
+        Err(_) => errors.push(format!(
+            "{who}: backchannel_logout_uri {raw:?} is not an absolute URL"
+        )),
+        Ok(u) if u.fragment().is_some() => errors.push(format!(
+            "{who}: backchannel_logout_uri {raw:?} must carry no fragment"
+        )),
+        // `https`, no credentials, and a host that is not private, loopback or
+        // a local name (unless the process opted in, as for every outbound call).
+        Ok(_) => {
+            if let Err(e) = vta_sdk::http::guard_foreign_url(
+                raw,
+                vta_sdk::http::EndpointPolicy::process_default(),
+            ) {
+                errors.push(format!("{who}: backchannel_logout_uri {raw:?}: {e}"));
+            }
+        }
+    }
+    match c.backchannel_logout_session_secs {
+        Some(s) if (1..=MAX_LOGOUT_SESSION_SECS).contains(&s) => {}
+        Some(s) => errors.push(format!(
+            "{who}: backchannel_logout_session_secs must be 1 to {MAX_LOGOUT_SESSION_SECS} (got {s})"
+        )),
+        None => errors.push(format!(
+            "{who}: backchannel_logout_uri needs backchannel_logout_session_secs, the longest \
+             session the app keeps"
+        )),
+    }
 }
 
 fn is_sha256_hex(s: &str) -> bool {

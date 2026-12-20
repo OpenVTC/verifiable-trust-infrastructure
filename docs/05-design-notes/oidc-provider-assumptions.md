@@ -4,9 +4,8 @@ Companion to [`oidc-provider-plan.md`](oidc-provider-plan.md) and [`oidc-provide
 says "stop and ask" or leaves a detail open, the implementer makes the most reasonable assumption and records it here,
 with where it is used, the reason, and a same-tier fallback. Each entry is open to correction in review.
 
-Last updated: 2026-12-19 (tasks 1a, 1b, 1b', 1c, 1d, their integration and the 1e lab run).
-Last updated: 2026-12-19 (tasks 1a, 1b, 1b', 1c, 1d, their integration, and step 2).
-Last updated: 2026-12-19 (tasks 1a, 1b, 1b', 1c, 1d and their integration; step 4 as the O entries).
+Last updated: 2026-12-19 (tasks 1a, 1b, 1b', 1c, 1d and their integration, step 2, step 4 as the O entries, step 6 as the V
+entries, step 5 as the R entries, step 3 and the lab fixes, the back-channel logout conformance run as the B entries).
 
 **What was investigated, and what was assumed.** Read and checked against the code: the `vti-witness` setup, keyring and
 configuration patterns; the `vtc-service` `keys request` / `refresh` pattern; the template renderer, its validator and the
@@ -129,51 +128,6 @@ that have the shapes those produce.
   vti-oidc-provider --no-fail-fast`, which runs the same tests (nextest does not run doctests; there are none in 1a).
 - **Fallback:** run the plan's nextest command in CI.
 
-## Task 1c (signer, subject)
-
-### C1. `p256` and `hmac` added to the crate
-
-- **Where:** `vti-oidc-provider/Cargo.toml`.
-- **Assumption:** both are workspace-pinned (`{ workspace = true }`) and already have rows in plan §2.3 (`p256` for the JWK
-  coordinates, `hmac` for the pairwise `sub`), so adding them is tier 1 and needs no approval. `hex`, `sha2`, `base64` were
-  already direct dependencies.
-- **Fallback:** none needed; same tier.
-
-### C2. A `TokenKeys` holder beside the `TokenSigner` trait
-
-- **Where:** `signer.rs`.
-- **Assumption:** the plan gives the trait (one signer per algorithm) and says "JWKS from the public JWKs, current and
-  retired", but not who owns the set. `TokenKeys::from_keyring` builds three signers (`ES256`, `EdDSA`, `Ed25519`; the last
-  two share the Ed25519 key and its `kid`), `signer(alg)` returns one or `None` (so `RS256`, `none` have no signer), and
-  `jwks(now)` lists the current keys (the Ed25519 key once) and the retired ones with `drop_after > now`. It is rebuilt after
-  `keys import`; the retired list is a snapshot, filtered by time at each call.
-- **Fallback:** a `Vec<Arc<dyn TokenSigner>>` plus a free `jwks` function; same behaviour.
-
-### C3. `keys::signing_secret` made `pub(crate)`
-
-- **Where:** `keys.rs` (one visibility change).
-- **Assumption:** the signer needs the `SigningSecret` of a delivered key, and `keys.rs` already holds the one multicodec
-  decoder; a second copy would be worse than widening it inside the crate.
-- **Fallback:** a `ProviderKeyring::id_token_signers()` accessor in `keys.rs`.
-
-### C4. Retired keys are rebuilt from the multibase public key
-
-- **Where:** `signer.rs`.
-- **Assumption:** a `RetiredKey` carries `public_key_multibase`; it is read with `PublicKey::from_did_key` (which accepts the
-  bare multibase), and its `kid` is the thumbprint of that key, so a token signed before a rotation names the `kid` the
-  retired JWK still carries.
-- **Fallback:** store the `kid` on `RetiredKey` (a keyring format change, version bump).
-
-### C5. The `Ed25519` name signs through `sign_jws_ed25519_named`
-
-- **Where:** `signer.rs`.
-- **Assumption:** step 0b's API is used as built; the default `verify_jws` refuses an `Ed25519` token and
-  `verify_jws_ed25519_named` refuses an `EdDSA` one, and the tests assert both.
-- **Fallback:** list and issue `EdDSA` only (note §3.8).
-
-### C6. Tools
-
-- `cargo nextest` is not installed; `cargo test -p vti-oidc-provider --no-fail-fast` ran the same tests (as A12).
 ## Task 1b
 
 Investigated: `vti-oob-server`'s `OobHost` contract, `vtc-service`'s door and host, the `Spine` in `vti-trust-task-server`,
@@ -469,74 +423,6 @@ Investigated: both branches' `lib.rs`, `serve.rs` and `/authorize`, `signin::pag
 
 - `cargo nextest` is not installed; `cargo test -p vti-oidc-provider --no-fail-fast` ran the same tests.
 
-## Task 1e (lab run)
-
-Companion to [`oidc-provider-lab-results.md`](oidc-provider-lab-results.md). The note above says a real provisioning against a VTA and a real
-`pnm keys bundle` export were not run; this run did the first (it works, with a VTA that serves `provision/integration` 0.5) and found the
-second refused over REST (F4).
-
-### L1. The VTA is a host binary built from this checkout, not the pinned image
-
-- **Where:** `vti-oidc-provider/lab/lab.sh` (`VTA_BIN`), `lab/RUNBOOK.md`.
-- **Assumption:** the lab runs `vta` 0.106.0 built from the same commit as the provider.
-- **Reason:** the image `openvti-starter` pins (0.100.0, ref `0faeda7d`) serves `provision/integration` 0.3 and this client dispatches 0.5, so `setup` fails (F2); no newer image was looked for beyond the local tags and `pins.json` (the registry was not searched), and an image build takes about 18 GB of RAM and 12 to 25 minutes; a `cargo build` of the binary reuses the provider's compiled dependencies.
-- **Fallback:** build an image from a ref that serves 0.5 with `openvti-starter` (`npm run images:build vta`) and run `lab.sh` with `VTA_BIN` unset.
-
-### L2. The wallet is a scripted did:key stand-in, and the browser is the production page script under Node
-
-- **Where:** `lab/node/oob.mjs`.
-- **Assumption:** a did:key persona that signs `claim`, `identify`, `prove`, `grant` (assertionMethod) and `respond` exercises the provider's `auth/oob` host as a wallet would; the page's own `runSignIn` is the browser.
-- **Reason:** Keyring is a phone app and no phone is on this host; the plan allows a lab without one only as "as far as it can be done".
-- **Fallback:** Keyring with the persona, same cases; or the step-3 conformance harness's in-process wallet. No real-wallet result is claimed anywhere.
-
-### L3. The OIDC client is a generic Node client
-
-- **Where:** `lab/node/oidc-client.mjs`.
-- **Assumption:** a code-flow client with PKCE S256 and `client_secret_basic` stands in for `mod_auth_openidc`.
-- **Reason:** the plan's own fallback ("any OIDC client the lab already runs"); `mod_auth_openidc` needs an image to pull or build and HTTPS to a DNS name.
-- **Fallback:** the `mod_auth_openidc` container, when the lab has HTTPS.
-
-### L4. Plain HTTP on loopback with the issuer's `Host` and `Origin`; clients behind `trusted_proxies`
-
-- **Where:** `lab/node/http.mjs`, `lab/lab.sh` (`trusted_proxies = ["127.0.0.1/32"]`).
-- **Assumption:** `public_url = https://oidc-lab.test`; the listener is plain HTTP on 127.0.0.1; the driver sends `Host: oidc-lab.test` and `Origin: https://oidc-lab.test` and a distinct `X-Forwarded-For` per browser.
-- **Reason:** no TLS terminator or DNS name here; the per-address rate limits (10 `/authorize` per burst) would otherwise stop the case run.
-- **Fallback:** a Caddy container in front (images are local) with a hosts entry.
-
-### L5. A shortened copy of the template is uploaded; the crate's template is untouched
-
-- **Where:** `lab/lab.sh` (`up`).
-- **Assumption:** the lab may upload a copy with a shorter `description` when the VTA refuses the shipped one (F1).
-- **Reason:** the lab may touch only new files under `vti-oidc-provider/lab/`; the fix belongs to the crate.
-- **Fallback:** the maintainer shortens `templates/oidc-provider.json` (and the lab uploads it as is).
-
-### L6. The secret store is the plaintext backend
-
-- **Where:** `lab/lab.sh` (`allow_plaintext = true`).
-- **Assumption:** `backend = "plaintext"` with `allow_plaintext = true` in a mode-0600 lab directory.
-- **Reason:** the host is headless; the OS keyring is not available, and the lab is disposable.
-- **Fallback:** `encrypted_file` with a passphrase file.
-
-### L7. The key hand-off runs without a rotation, on the VTA host
-
-- **Where:** `lab/rotate.sh`.
-- **Assumption:** `vta keys bundle` (after `vta unseal`) stands in for `pnm keys bundle`; the keys are not rotated.
-- **Reason:** the VTA refuses `pnm keys bundle` over REST (F4) and no CLI rotates a DID's keys (F4).
-- **Fallback:** DIDComm or TSP with a mediator for `pnm keys bundle`; the rotate-keys Trust Task sent by a small client.
-
-### L8. Step 2 (a vault entry for the provider DID) is not run
-
-- **Where:** plan 1e step 2.
-- **Assumption:** it applies only to a wallet backed by a VTA persona; the stand-in has none.
-- **Reason:** nothing to give an entry to. Note G3 stays open for a real wallet.
-- **Fallback:** run it with Keyring and its VTA.
-
-### L9. The allow file is written before `serve`, and one `decide` call refreshes it
-
-- **Where:** `lab/lab.sh` (`write_allow`), `lab/node/cases.mjs` (`poke`).
-- **Assumption:** the case run works around F3 so the other cases can run, and records F3 as its own failing case (C03b).
-- **Reason:** with the cache only refreshed by `decide`, a DID added after start cannot sign in.
-- **Fallback:** restart `serve` after each allow-file edit.
 ## Step 2: safe identity (S entries)
 
 Investigated: the claim builder (`OpState::person`, `id_token_claims`, `add_profile_claims`), the session row and
@@ -643,100 +529,126 @@ Investigated: the claim builder (`OpState::person`, `id_token_claims`, `add_prof
   are started again.
 - **Fallback:** none needed; a deployment that does restore the store loses nothing by it.
 
-## Step 3 (conformance harness and suite run)
+## Step 5 (back-channel logout, R entries)
 
-Assumptions made building and running step 3. The H prefix is this step's; steps 2, 4 and 6 use their own.
+### R1. One keyspace, one row per (session, client), and the row is also the pending delivery
 
-### H1. A live session reaches the layer as a redirect, not a confirmation page
+- **Where:** `store.rs` (`LOGOUT_SESSIONS`), `logout.rs` (`LogoutRecord`).
+- **Assumption:** plan 5a asks for "a record of which `sub` and `sid` each client was given, kept for that longest
+  session" and 5b for retry after a failure. Both are one row, keyed `<sid>:<client_id>`: live while the person is signed
+  in (`ended_at` empty), then, once a logout is decided, carrying `attempts` and `next_attempt_at` until it is delivered or
+  given up on. A row whose logout was decided is never revived by a later ID token for the same session. The store is
+  scanned whole (as the sweeper already scans `sessions` and the token keyspaces), which is fine at the scale of an
+  allow list.
+- **Reason:** one write path, restart-safe retry, no second keyspace for step 6's sibling work to collide with.
+- **Fallback:** a second keyspace for the pending deliveries, with `LogoutRecord` unchanged.
 
-- **Where:** `vti-oidc-provider/conformance/src/wallet.rs`.
-- **Assumption:** the plan says that when `/authorize` "returns the confirmation page" the layer posts "Continue". The
-  production handler does not return a page there: with a live provider session it answers `302 /authorize/resume` (and the
-  browser then loads the confirmation). The layer therefore treats a `302` to `/authorize/resume` that sets the
-  authorization cookie as the live-session case, skips the wallet, and posts "Continue" with the cookies; it does not fetch
-  the confirmation page (the form's `authz_id` is the cookie value).
-- **Reason:** read in `op/authorize.rs`; matches the plan's intent (the suite's second authorization in a two-authorization
-  test sees the session) and adds no route.
-- **Fallback:** the layer also does `GET /authorize/resume` and parses `authz_id` from the page.
+### R2. `sid` is a provider-session id of its own, and a sign-in always has one
 
-### H2. The harness runs in a container; the host firewall refuses the docker bridge
+- **Where:** `oob_host.rs` (`complete`), `store.rs` (`AuthzApproval.sid`, `SessionRecord.sid`,
+  `RefreshTokenRecord.sid`), `op/token.rs` (`issue`).
+- **Assumption:** `sid` is 128 random bits generated when the wallet's approval is recorded, written to the approval and
+  to the provider session, copied by `approve_from_session` for a later app in the same session, and carried by refresh
+  tokens so a refreshed ID token has the same `sid`. It is not the session cookie's value (a secret) nor a digest of it.
+  With `tokens.session_max_secs = 0` there is no provider session, but the approval still has a `sid`, so the app can be
+  logged out. A row written before this step has none (serde default empty): its ID tokens carry no `sid` and nothing is
+  recorded for it. The claim is in every ID token (OIDC Core allows it); the discovery flags are always `true`.
+- **Reason:** Back-Channel Logout 1.0 §2.1 asks for a `sid` an app can match; a cookie digest would let anyone holding
+  the cookie compute it.
+- **Fallback:** the digest of the session id, as the keyspace key already is.
 
-- **Where:** `conformance/scripts/run-suite.sh`.
-- **Assumption:** a harness process on this host was refused ("connection refused", the harness was listening) from
-  containers, so the runbook runs the harness binary in a container (`ubuntu:26.04`, `HARNESS_IMAGE`, same glibc as this
-  host) on the suite's network, behind a Caddy TLS terminator aliased to the issuer host. The test certificate is a
-  self-signed RSA cert made by `openssl` for the terminator only; it is the TLS certificate of a test host, not a provider
-  key, and no RSA reaches the provider (`cargo tree -i rsa` finds nothing).
-- **Reason:** investigated, not assumed: the same request from the host to `127.0.0.1:18080` succeeded.
-- **Fallback:** a host-side firewall rule for the bridge, or build the harness inside the container image.
+### R3. The longest session is a required per-client setting, 1 second to 30 days
 
-### H3. New tools
+- **Where:** `config.rs` (`backchannel_logout_session_secs`, `MAX_LOGOUT_SESSION_SECS`).
+- **Assumption:** the plan's own assumption (an app's longest session can be stated in its client entry) holds. It is
+  required whenever `backchannel_logout_uri` is set (no default: a wrong guess would drop records while the app's session
+  still runs), refused without a URI, and capped at 30 days. The record's lifetime counts from the last ID token issued
+  under that `sid` (a refresh extends it). `backchannel_logout_session_required` is accepted for registration parity
+  and defaults to `true`; it changes nothing, because `sid` is always sent.
+- **Reason:** the plan; an explicit number is what an operator can read off the app's configuration.
+- **Fallback:** the plan's: a provider-wide limit (`tokens.refresh_token_max_secs` plus the app's session), with no
+  per-client key.
 
-- **Assumption:** allowed by the run's autonomy, recorded here: `cargo-deny` 0.22.3 (prebuilt release binary from the
-  project's GitHub release, in the temp directory); a Python venv with `httpx` and `pyparsing` (the suite's own runner
-  `scripts/run-test-plan.py` needs them); the suite's published images `registry.gitlab.com/openid/conformance-suite` and
-  `.../nginx` (`latest` on 2026-12-19; digests are in `suite-images.json` of the run directory) and `mongo:6.0.13`,
-  `caddy:2.10-alpine`, `ubuntu:26.04`; a shallow clone of `gitlab.com/openid/conformance-suite` for the runner. None is a
-  dependency of the repository.
-- **Fallback:** the suite built from source with `mvn` (not tried).
+### R4. Outbound HTTP uses `vta_sdk::http`, and the URI is vetted at load and at send
 
-### H4. The harness lifts the door's per-address limits
+- **Where:** `config.rs` (`check_logout`), `logout.rs` (`HttpTransport`).
+- **Assumption:** the workspace's SSRF pattern is `vta_sdk::http`: `guard_foreign_url` before the request, then
+  `foreign_fetch_client_for` (no redirects, no proxy, a resolver that vets every answer, timeouts), under
+  `EndpointPolicy::process_default()`, so the one workspace opt-in (`VTA_ALLOW_PRIVATE_ENDPOINTS`) is the only way to reach a
+  private or loopback app. `check` and the loader refuse a URI the same guard refuses, so a mistake is found at start, not
+  at the first removal; the guard runs again at send. The body is not read, only the status; the form body is built with
+  `url::form_urlencoded` (reqwest's `form` feature is not on in the workspace). `vta-sdk`'s `http` feature was already
+  enabled through `provision-client`; no crate is new to the workspace or the lock file.
+- **Reason:** one outbound policy for the workspace; the URI is operator-supplied, but an operator mistake must not reach
+  the metadata service.
+- **Fallback:** a per-client opt-in for a private app, still through the same client.
 
-- **Where:** `conformance/src/app.rs`.
-- **Assumption:** one suite run makes hundreds of authorizations from the TLS terminator's single address, so the harness
-  builds the door with `Door::with_limits` and no per-address limit (the same constructor `tests/oidc.rs` uses). Every other
-  setting is the production default (`TokensConfig::default()`, the default session lifetime, `MAX_PENDING_REQUESTS`).
-- **Reason:** the production limits (10 `/authorize` per 3 s burst) would fail the suite for a reason that is not a defect.
-- **Fallback:** trust the terminator's address through `trusted_proxies` and send a distinct `X-Forwarded-For` per test.
+### R5. Retry: five attempts, at 30 s, 2 min, 10 min and 1 h, each a new token
 
-### H5. A third static client, `client2`
+- **Where:** `logout.rs` (`MAX_ATTEMPTS`, `BACKOFF_SECS`, `classify_status`).
+- **Assumption:** retried: no connection, a timeout, `408`, `429`, `5xx`, and a signing fault. Not retried: any other
+  status (including `400`, which Back-Channel Logout 1.0 §2.8 uses for a token the app rejects, and any redirect), and a
+  URI the address policy refuses. The schedule lasts about 72 minutes; a record also ends at its `expires_at`. Every attempt
+  signs a new token with a new `jti` and `iat`/`exp`, so a retry is never an expired or replayed token.
+- **Reason:** "bounded retry, only after a failure that may pass" (plan 5b); the numbers are ours.
+- **Fallback:** other numbers in two constants.
 
-- **Where:** `conformance/plans/basic.json.in`, `harness.toml.in`.
-- **Assumption:** the plan names two clients (basic and post). `oidcc-refresh-token` fails with "Definition for client2 not
-  present in supplied configuration" without a second client, so a third, `basic2` (same settings as `basic`), is registered.
-  Both `basic` and `basic2` have `refresh_tokens = true`; `post` has not.
-- **Fallback:** report `oidcc-refresh-token` as not run.
+### R6. The sweeper asks `standing` every 15 seconds, and `AllowList::standing` looks at the file's stamp first
 
-### H6. Two tests expect the provider's error page
+- **Where:** `logout.rs` (`LogoutSweeper`, `SWEEP_EVERY`), `admission.rs` (`AllowList::standing`), `serve.rs`.
+- **Assumption:** the plan says an allow-list removal is "checked at start and whenever the list is reloaded". Nothing
+  reloads the list unless a sign-in or `/readyz` probe happens, so a sweeper that only read the cached list would miss an
+  edit made while no one signs in. `AllowList::standing` therefore calls `refresh()` first: a `stat`, and a read only after
+  the file changed, which is what `decide` does. The VTC note §6.1 calls `standing` "local, no I/O"; for the VTC source it
+  stays so (a snapshot read), and for the allow list it is that stat. The sweeper runs once at start, then every 15 s, and
+  asks about each person a live record names once per pass. A removal is therefore seen within 15 s of a file edit and
+  within `refresh_secs` + 15 s of a VTC removal, matching the VTC note's latency line.
+- **Reason:** the acceptance (a removed DID produces a token) must hold without a sign-in in between.
+- **Fallback:** the sweeper calls `decide`, which refreshes the list (and for the VTC does a live read, so only for the
+  allow list).
 
-- **Where:** `plans/basic.json.in` (`override`).
-- **Assumption:** `oidcc-ensure-registered-redirect-uri` and `oidcc-ensure-request-object-with-redirect-uri` send an
-  unregistered redirect URI, which the provider answers with its own `400` error page and never redirects (RFC 6749
-  §4.1.2.1). The suite's browser must see that page to take the snapshot the test asks for, so those two tests carry a
-  browser override waiting for the page's text ("not registered for this application"). Their result is `REVIEW`, the
-  suite's value for "a person must look at the screenshot".
-- **Fallback:** none needed; `REVIEW` is the normal outcome of these tests for any provider.
+### R7. The logout token's shape, and `TokenSigner::sign_typed`
 
-### H7. Two tests wait for a screenshot of a login screen the harness does not show
+- **Where:** `logout.rs` (`logout_token`), `signer.rs`.
+- **Assumption:** header `typ: logout+jwt` (the plan; RFC 8725 §3.11 explicit typing), `kid` and `alg` from the key;
+  claims exactly `iss`, `aud` (the `client_id`, a string), `iat`, `exp` (`iat` + 120 s), `jti` (128 random bits), `sub`,
+  `sid`, `events` with the one member `http://schemas.openid.net/event/backchannel-logout`, never a `nonce`, `auth_time`,
+  `groups`, `email` or a DID. It is signed with the client's `id_token_signed_response_alg`. `TokenSigner` gains
+  `sign_typed(typ, claims)`; `sign` became a provided method that calls it with `JWT`, so every existing call is
+  unchanged and there is still no JWS code in the crate (only `vta_signing` calls).
+- **Reason:** Back-Channel Logout 1.0 §2.4 and §2.6; the plan.
+- **Fallback:** none needed.
 
-- **Where:** `plans/basic.json.in` (`override`), `expected-results.md`.
-- **Assumption:** `oidcc-prompt-login` and `oidcc-max-age-1` end by asking for a screenshot of the login screen; the
-  harness plays the page, so there is none. Without an override both stay `INTERRUPTED` after every functional check has
-  passed. The override lets the browser snapshot the suite's own callback page instead, so the unattended run finishes.
-  That snapshot is **not** certification evidence; the real page is covered by the lab run (task 1e).
-- **Fallback:** report both as "all checks passed, screenshot step not completed".
+### R8. What ends a session early
 
-### H8. The start-up guard checks the file the provider reads
+- **Where:** `op/authorize.rs` (`resume_post`), `logout.rs`.
+- **Assumption:** the early ends of a provider session the provider learns of are "Not me" (which deletes the session; the
+  apps given that `sid` are told) and a definite withdrawal of the person (found by the sweeper). Not acted on: a session
+  deleted by `live_session` because admission answered "no" (that answer can be `Unavailable`, which is never definite;
+  the sweeper decides from `standing` instead), a session that simply expires, and a person signing out in an app (RP-initiated
+  logout is out of scope, note §1). A session removed for a withdrawn person logs out every app given that person's
+  `sub`, whichever `sid`.
+- **Reason:** the acceptance and the VTC note's "never `Unknown`" rule.
+- **Fallback:** also log out on expiry of the provider session (it would end apps that outlive it by design).
 
-- **Where:** `conformance/src/app.rs`, `fixtures.rs`.
-- **Assumption:** the harness writes its allow list as the production file format, reads it back through the production
-  `parse_allow_list`, and refuses to start unless every `did` and `previous_dids` entry is a `did:key` that process
-  generated (a test config field, `extra_allow_dids`, exists so tests can show the refusal; the binary's own file never
-  uses it). A DID is generated at each start, so there is no supported way to name one in advance.
-- **Fallback:** an `--allow-file` option whose entries must equal the generated set.
+### R9. Pending logouts are not backed up
 
-### H9. The page's `redeem` long-poll is not reproduced
+- **Where:** README section 11.
+- **Assumption:** the provider's store is ephemeral (step 4, O5), so a restore loses the records and pending deliveries; a
+  person removed during the outage is refused at every provider step but not logged out of apps that had sessions.
+- **Reason:** adding the store to backup contradicts O5.
+- **Fallback:** document `logout_sessions` as a thing to restore.
 
-- **Where:** `conformance/src/wallet.rs`.
-- **Assumption:** the layer sends `claim` before the first `redeem`, so `redeem` answers `pending` with the match number at
-  once (state `claimed` with the number owed) instead of holding for up to 25 s, as `vti-oob-server`'s own test flow does.
-  The production code is unchanged and the 25 s hold is covered by `vti-oob-server`'s tests.
-- **Fallback:** run the first `redeem` concurrently and read the number from its reply.
+### R10. The merge of steps 4 and 6 needed three repairs
 
-### H10. Key rotation (`oidcc-server-rotate-keys`) is not in the Basic or Config plans run here
+- **Where:** `config/tests.rs`, `probes.rs`, `serve.rs` and the crate `CLAUDE.md` (the `fix:` commit); the README's section numbers, which the merge had duplicated,
+  were renumbered with step 5's section.
+- **Assumption:** step 4's `Probes` took an `AllowList` and step 6's `serve` builds any `Admission`; `Probes::new` now takes
+  an `AdmissionReadiness` (`From<Arc<AllowList>>` and `From<Arc<VtcMembers>>`, whose `ready()` step 6 had already written
+  for `/readyz`), so `allowList` in the body reports the configured source. Nothing in `tests/ops.rs` changed.
+- **Reason:** the smallest change that builds both.
+- **Fallback:** a `ready()` method on the `Admission` trait.
 
-- **Assumption:** that module is not in `oidcc-basic-certification-test-plan` or `oidcc-config-certification-test-plan` in the
-  suite version run, so no rotation is exercised by the suite; task 3d's own test covers rotation.
 ## Step 6: admission from VTC membership (V entries)
 
 Made while building tasks 6b-0 to 6f of [`oidc-provider-plan.md`](oidc-provider-plan.md) from
@@ -849,3 +761,376 @@ entry is where, the assumption, the reason and a same-tier fallback.
 
 - `cargo test` (no nextest, not installed). Heavy runs queue through `heavy-run.sh` one at a time, so each was a
   combined fmt, clippy and test script.
+## Task 1e (lab run)
+
+Companion to [`oidc-provider-lab-results.md`](oidc-provider-lab-results.md). The note above says a real provisioning against a VTA and a real
+`pnm keys bundle` export were not run; this run did the first (it works, with a VTA that serves `provision/integration` 0.5) and found the
+second refused over REST (F4).
+
+### L1. The VTA is a host binary built from this checkout, not the pinned image
+
+- **Where:** `vti-oidc-provider/lab/lab.sh` (`VTA_BIN`), `lab/RUNBOOK.md`.
+- **Assumption:** the lab runs `vta` 0.106.0 built from the same commit as the provider.
+- **Reason:** the image `openvti-starter` pins (0.100.0, ref `0faeda7d`) serves `provision/integration` 0.3 and this client dispatches 0.5, so `setup` fails (F2); no newer image was looked for beyond the local tags and `pins.json` (the registry was not searched), and an image build takes about 18 GB of RAM and 12 to 25 minutes; a `cargo build` of the binary reuses the provider's compiled dependencies.
+- **Fallback:** build an image from a ref that serves 0.5 with `openvti-starter` (`npm run images:build vta`) and run `lab.sh` with `VTA_BIN` unset.
+
+### L2. The wallet is a scripted did:key stand-in, and the browser is the production page script under Node
+
+- **Where:** `lab/node/oob.mjs`.
+- **Assumption:** a did:key persona that signs `claim`, `identify`, `prove`, `grant` (assertionMethod) and `respond` exercises the provider's `auth/oob` host as a wallet would; the page's own `runSignIn` is the browser.
+- **Reason:** Keyring is a phone app and no phone is on this host; the plan allows a lab without one only as "as far as it can be done".
+- **Fallback:** Keyring with the persona, same cases; or the step-3 conformance harness's in-process wallet. No real-wallet result is claimed anywhere.
+
+### L3. The OIDC client is a generic Node client
+
+- **Where:** `lab/node/oidc-client.mjs`.
+- **Assumption:** a code-flow client with PKCE S256 and `client_secret_basic` stands in for `mod_auth_openidc`.
+- **Reason:** the plan's own fallback ("any OIDC client the lab already runs"); `mod_auth_openidc` needs an image to pull or build and HTTPS to a DNS name.
+- **Fallback:** the `mod_auth_openidc` container, when the lab has HTTPS.
+
+### L4. Plain HTTP on loopback with the issuer's `Host` and `Origin`; clients behind `trusted_proxies`
+
+- **Where:** `lab/node/http.mjs`, `lab/lab.sh` (`trusted_proxies = ["127.0.0.1/32"]`).
+- **Assumption:** `public_url = https://oidc-lab.test`; the listener is plain HTTP on 127.0.0.1; the driver sends `Host: oidc-lab.test` and `Origin: https://oidc-lab.test` and a distinct `X-Forwarded-For` per browser.
+- **Reason:** no TLS terminator or DNS name here; the per-address rate limits (10 `/authorize` per burst) would otherwise stop the case run.
+- **Fallback:** a Caddy container in front (images are local) with a hosts entry.
+
+### L5. A shortened copy of the template is uploaded; the crate's template is untouched
+
+- **Where:** `lab/lab.sh` (`up`).
+- **Assumption:** the lab may upload a copy with a shorter `description` when the VTA refuses the shipped one (F1).
+- **Reason:** the lab may touch only new files under `vti-oidc-provider/lab/`; the fix belongs to the crate.
+- **Fallback:** the maintainer shortens `templates/oidc-provider.json` (and the lab uploads it as is).
+- **Update (X3):** the maintainer shortened the template (finding F1 fixed); the lab's fallback is now only for an older checkout.
+
+### L6. The secret store is the plaintext backend
+
+- **Where:** `lab/lab.sh` (`allow_plaintext = true`).
+- **Assumption:** `backend = "plaintext"` with `allow_plaintext = true` in a mode-0600 lab directory.
+- **Reason:** the host is headless; the OS keyring is not available, and the lab is disposable.
+- **Fallback:** `encrypted_file` with a passphrase file.
+
+### L7. The key hand-off runs without a rotation, on the VTA host
+
+- **Where:** `lab/rotate.sh`.
+- **Assumption:** `vta keys bundle` (after `vta unseal`) stands in for `pnm keys bundle`; the keys are not rotated.
+- **Reason:** the VTA refuses `pnm keys bundle` over REST (F4) and no CLI rotates a DID's keys (F4).
+- **Fallback:** DIDComm or TSP with a mediator for `pnm keys bundle`; the rotate-keys Trust Task sent by a small client.
+
+### L8. Step 2 (a vault entry for the provider DID) is not run
+
+- **Where:** plan 1e step 2.
+- **Assumption:** it applies only to a wallet backed by a VTA persona; the stand-in has none.
+- **Reason:** nothing to give an entry to. Note G3 stays open for a real wallet.
+- **Fallback:** run it with Keyring and its VTA.
+
+### L9. The allow file is written before `serve`, and one `decide` call refreshes it
+
+- **Where:** `lab/lab.sh` (`write_allow`), `lab/node/cases.mjs` (`poke`).
+- **Assumption:** the case run works around F3 so the other cases can run, and records F3 as its own failing case (C03b).
+- **Reason:** with the cache only refreshed by `decide`, a DID added after start cannot sign in.
+- **Fallback:** restart `serve` after each allow-file edit.
+## Step 3 (conformance harness and suite run)
+
+Assumptions made building and running step 3. The H prefix is this step's; steps 2, 4 and 6 use their own.
+
+### H1. A live session reaches the layer as a redirect, not a confirmation page
+
+- **Where:** `vti-oidc-provider/conformance/src/wallet.rs`.
+- **Assumption:** the plan says that when `/authorize` "returns the confirmation page" the layer posts "Continue". The
+  production handler does not return a page there: with a live provider session it answers `302 /authorize/resume` (and the
+  browser then loads the confirmation). The layer therefore treats a `302` to `/authorize/resume` that sets the
+  authorization cookie as the live-session case, skips the wallet, and posts "Continue" with the cookies; it does not fetch
+  the confirmation page (the form's `authz_id` is the cookie value).
+- **Reason:** read in `op/authorize.rs`; matches the plan's intent (the suite's second authorization in a two-authorization
+  test sees the session) and adds no route.
+- **Fallback:** the layer also does `GET /authorize/resume` and parses `authz_id` from the page.
+
+### H2. The harness runs in a container; the host firewall refuses the docker bridge
+
+- **Where:** `conformance/scripts/run-suite.sh`.
+- **Assumption:** a harness process on this host was refused ("connection refused", the harness was listening) from
+  containers, so the runbook runs the harness binary in a container (`ubuntu:26.04`, `HARNESS_IMAGE`, same glibc as this
+  host) on the suite's network, behind a Caddy TLS terminator aliased to the issuer host. The test certificate is a
+  self-signed RSA cert made by `openssl` for the terminator only; it is the TLS certificate of a test host, not a provider
+  key, and no RSA reaches the provider (`cargo tree -i rsa` finds nothing).
+- **Reason:** investigated, not assumed: the same request from the host to `127.0.0.1:18080` succeeded.
+- **Fallback:** a host-side firewall rule for the bridge, or build the harness inside the container image.
+
+### H3. New tools
+
+- **Assumption:** allowed by the run's autonomy, recorded here: `cargo-deny` 0.22.3 (prebuilt release binary from the
+  project's GitHub release, in the temp directory); a Python venv with `httpx` and `pyparsing` (the suite's own runner
+  `scripts/run-test-plan.py` needs them); the suite's published images `registry.gitlab.com/openid/conformance-suite` and
+  `.../nginx` (`latest` on 2026-12-19; digests are in `suite-images.json` of the run directory) and `mongo:6.0.13`,
+  `caddy:2.10-alpine`, `ubuntu:26.04`; a shallow clone of `gitlab.com/openid/conformance-suite` for the runner. None is a
+  dependency of the repository.
+- **Fallback:** the suite built from source with `mvn` (not tried).
+
+### H4. The harness lifts the door's per-address limits
+
+- **Where:** `conformance/src/app.rs`.
+- **Assumption:** one suite run makes hundreds of authorizations from the TLS terminator's single address, so the harness
+  builds the door with `Door::with_limits` and no per-address limit (the same constructor `tests/oidc.rs` uses). Every other
+  setting is the production default (`TokensConfig::default()`, the default session lifetime, `MAX_PENDING_REQUESTS`).
+- **Reason:** the production limits (10 `/authorize` per 3 s burst) would fail the suite for a reason that is not a defect.
+- **Fallback:** trust the terminator's address through `trusted_proxies` and send a distinct `X-Forwarded-For` per test.
+
+### H5. A third static client, `client2`
+
+- **Where:** `conformance/plans/basic.json.in`, `harness.toml.in`.
+- **Assumption:** the plan names two clients (basic and post). `oidcc-refresh-token` fails with "Definition for client2 not
+  present in supplied configuration" without a second client, so a third, `basic2` (same settings as `basic`), is registered.
+  Both `basic` and `basic2` have `refresh_tokens = true`; `post` has not.
+- **Fallback:** report `oidcc-refresh-token` as not run.
+
+### H6. Two tests expect the provider's error page
+
+- **Where:** `plans/basic.json.in` (`override`).
+- **Assumption:** `oidcc-ensure-registered-redirect-uri` and `oidcc-ensure-request-object-with-redirect-uri` send an
+  unregistered redirect URI, which the provider answers with its own `400` error page and never redirects (RFC 6749
+  §4.1.2.1). The suite's browser must see that page to take the snapshot the test asks for, so those two tests carry a
+  browser override waiting for the page's text ("not registered for this application"). Their result is `REVIEW`, the
+  suite's value for "a person must look at the screenshot".
+- **Fallback:** none needed; `REVIEW` is the normal outcome of these tests for any provider.
+
+### H7. Two tests wait for a screenshot of a login screen the harness does not show
+
+- **Where:** `plans/basic.json.in` (`override`), `expected-results.md`.
+- **Assumption:** `oidcc-prompt-login` and `oidcc-max-age-1` end by asking for a screenshot of the login screen; the
+  harness plays the page, so there is none. Without an override both stay `INTERRUPTED` after every functional check has
+  passed. The override lets the browser snapshot the suite's own callback page instead, so the unattended run finishes.
+  That snapshot is **not** certification evidence; the real page is covered by the lab run (task 1e).
+- **Fallback:** report both as "all checks passed, screenshot step not completed".
+
+### H8. The start-up guard checks the file the provider reads
+
+- **Where:** `conformance/src/app.rs`, `fixtures.rs`.
+- **Assumption:** the harness writes its allow list as the production file format, reads it back through the production
+  `parse_allow_list`, and refuses to start unless every `did` and `previous_dids` entry is a `did:key` that process
+  generated (a test config field, `extra_allow_dids`, exists so tests can show the refusal; the binary's own file never
+  uses it). A DID is generated at each start, so there is no supported way to name one in advance.
+- **Fallback:** an `--allow-file` option whose entries must equal the generated set.
+
+### H9. The page's `redeem` long-poll is not reproduced
+
+- **Where:** `conformance/src/wallet.rs`.
+- **Assumption:** the layer sends `claim` before the first `redeem`, so `redeem` answers `pending` with the match number at
+  once (state `claimed` with the number owed) instead of holding for up to 25 s, as `vti-oob-server`'s own test flow does.
+  The production code is unchanged and the 25 s hold is covered by `vti-oob-server`'s tests.
+- **Fallback:** run the first `redeem` concurrently and read the number from its reply.
+
+### H10. Key rotation (`oidcc-server-rotate-keys`) is not in the Basic or Config plans run here
+
+- **Assumption:** that module is not in `oidcc-basic-certification-test-plan` or `oidcc-config-certification-test-plan` in the
+  suite version run, so no rotation is exercised by the suite; task 3d's own test covers rotation.
+- **Update (X1):** F3 is fixed; the `poke` workaround is removed from the case run.
+
+## Lab fixes (X entries)
+
+Made while fixing the findings of the task 1e lab run ([`oidc-provider-lab-results.md`](oidc-provider-lab-results.md)); X is used because the lab's F numbers are findings, not assumptions.
+
+### X1. `known` refreshes the allow list itself
+
+- **Where:** `vti-oidc-provider/src/admission.rs` (`Admission for AllowList`, `known`), finding F3.
+- **Assumption:** a `stat` per `known` call (once per `prove`) is cheap enough to run on the request path, as `decide` already does; `known` stays synchronous.
+- **Reason:** design note 1.3 and A10: the list reloads when the file's modification time or length changes. Investigated in code: `refresh` is the same call `decide` and `/readyz` make.
+- **Fallback:** refresh on a timer in `serve` and leave `known` cache-only.
+
+### X2. The template's schema limits are those of `create/3.4`
+
+- **Where:** `vti-oidc-provider/src/setup/tests.rs` (`the_template_is_within_the_vta_schema_limits`), finding F1.
+- **Assumption:** the limits in `vti-specs-vta/trust-tasks/vta/did-templates/create/3.4.bundle.json` (description 1,024, name 64 and `^[a-z0-9-]+$`, `requiredVars` 64, `methods` 32, algorithms 16) are the ones the VTA enforces; the lab saw only the description limit, on 3.1.
+- **Reason:** read from the schema in this repo; the VTA's own built-in test checks the same 1,024.
+- **Fallback:** keep only the description check.
+
+### X3. The description drops detail, not meaning
+
+- **Where:** `vti-oidc-provider/templates/oidc-provider.json`, finding F1.
+- **Assumption:** shortening from 1,317 to 828 characters by tightening the wording (same four slots, services, constraints) is acceptable; the long form lives in design note 3.4.
+- **Reason:** `pnm did-templates create` refuses over 1,024.
+- **Fallback:** move more of the text to the note and keep a one-line description.
+
+### X4. A temporary repair of the integration branch's merge
+
+- **Where:** `vti-oidc-provider/src/config/tests.rs` (a merge of steps 4 and 6 left a test unclosed) and `src/serve.rs` (`Probes::new` takes an `Arc<AllowList>`, `build_admission` returned a trait object).
+- **Assumption:** the base branch did not compile, so a minimal repair was made to run the tests: probes get the allow list for the allow-list source, and an empty list (always ready) for the VTC source. This is a stand-in; the step 6 branch owns the real wiring and may drop this commit.
+- **Reason:** nothing could be tested otherwise.
+- **Fallback:** drop the commit when the integration branch is fixed.
+
+### X5. The offline export command line in the README is the lab's
+
+- **Where:** `vti-oidc-provider/README.md` section 4, finding F4.
+- **Assumption:** `vta keys bundle -c <config> --context <context> --recipient <file>` and the unseal steps are as `lab/rotate.sh` ran them on 2026-12-19; not re-run here.
+- **Reason:** that run's `rotate.sh` worked end to end against the real VTA.
+- **Fallback:** the DIDComm or TSP route with a mediator.
+
+### X6. F2 is recorded, not fixed
+
+- **Where:** plan section 7, lab results F2.
+- **Assumption:** the pin belongs to `openvti-starter` (its `docs/PINS.md`: never edit tags by hand elsewhere); this work does not touch it.
+- **Reason:** instruction and repo convention.
+- **Fallback:** a pin bump PR in `openvti-starter`.
+
+## Task 3d (key rotation test; K entries)
+
+### K1. The rotation test restarts the provider in process, from an imported keyring
+
+- **Where:** `vti-oidc-provider/tests/oidc.rs` (`restart_with`).
+- **Assumption:** `keys import` runs on a stopped provider and `TokenKeys` is built at start, so the test imports a second bundle
+  into a `ProviderKeyring` with `import` (the call `keys import` makes after opening the sealed bundle), builds a new `OpState`
+  from `TokenKeys::from_keyring` over the same store, allow list and subject secret, and swaps the router. The sealed hand-off
+  itself (`open_sealed`, the digest check) is covered by the unit tests in `keys/tests.rs`, not repeated.
+- **Fallback:** drive `keys_cli::run_import` against a file secret store and a sealed bundle, then rebuild from `load`.
+
+### K2. The rotated bundle replaces every slot with a new seed, keeping the key ids
+
+- **Where:** `tests/oidc.rs` (`rotated_bundle`).
+- **Assumption:** this is the shape of a VTA rotation (note §3.8; the export carrying every slot is itself an assumption of
+  the note, read not run, and the lab run 1e did not rotate). The test proves the provider's side only.
+- **Fallback:** a lab run of `rotate_did_webvh_keys` followed by `pnm keys bundle` (task 1e's open item).
+
+### K3. Time is passed in, not waited for
+
+- **Where:** `tests/oidc.rs`.
+- **Assumption:** `import` takes `now` and `TokenKeys::jwks` / `verify_own` take `now`, so "until the token expires" and "after
+  `drop_after`" are checked at `t0 + id_token_ttl_secs - 1` and `t0 + id_token_ttl_secs`, with no sleeping. The JWKS served over
+  HTTP is checked at the real time (inside the window).
+- **Fallback:** a configurable clock in `OpState`; not worth a production change.
+
+### K4. "Fail closed between the rotation and the import" is not tested here
+
+- **Assumption:** that window is the VTA publishing a DID document the provider's `auth/oob` signing key no longer matches; the
+  failure is the wallet's (it resolves the DID and rejects the step signature), not provider code, so a provider test would
+  assert nothing the provider decides. The lab run (1e) covers the wallet side when it rotates for real.
+- **Fallback:** a `check --config` resolver comparison (A8's fallback) would make the provider notice it too.
+
+## Test review (T entries)
+
+Made while measuring and reviewing the tests (`oidc-provider-test-review.md`). Branch `feat/oidc-cov`, 2026-12-19.
+
+### T1. Coverage tooling is installed into the task's temp directory, with one rustup component
+
+- **Where:** the review's coverage runs (`cargo-llvm-cov 0.9.4`).
+- **Assumption:** installing a developer tool is allowed for a review: `cargo install --locked --root <temp>/tools`, and `rustup
+  component add llvm-tools-preview` on the pinned 1.100.1 toolchain (a rustup install under the user's home, not the repository).
+  Nothing is added to the workspace, `Cargo.lock` or CI. Investigated: the install builds in about 35 s; the first instrumented
+  build of the provider takes a few minutes; `vtc-service` with `transport-harness` takes about 10 minutes.
+- **Fallback:** `RUSTFLAGS=-C instrument-coverage` with `llvm-profdata` and `llvm-cov` from the component, by hand.
+
+### T2. `cargo-mutants` is run on three small files only, in place, as a bounded sample
+
+- **Where:** `src/op/userinfo.rs`, `src/cookie.rs`, `src/binding.rs`, `cargo mutants --in-place --timeout 240`, overall limit 50 minutes.
+- **Assumption:** its automatic mutants (operators, return values) complement, and do not replace, the hand-picked rule mutations
+  of the review (section 4): each mutant needs an incremental rebuild plus the suites, so the whole crate (about 1,200
+  mutants) is not a reasonable one-session run. In place is used so the shared target directory is reused; the tree is restored
+  with `git checkout` afterwards and was clean before and after.
+- **Fallback:** a scheduled run per file (recommended test 7).
+
+### T3. The hand-picked mutations are textual and one at a time
+
+- **Assumption:** replacing one exact string of one file is a sufficient model of "the rule was broken"; the mutation script
+  refuses to run a mutation whose search text does not occur exactly once. A mutation that breaks something other than its rule
+  (M38) is reported as not meaningful, not as a pass.
+- **Fallback:** cargo-mutants on the same file.
+
+### T4. New integration tests are appended to `tests/oidc.rs`, not placed in a shared module
+
+- **Where:** `tests/oidc.rs` (a marked section at its end).
+- **Assumption:** the test helpers (`op`, `Browser`, `token`, `basic`, `q`) are copied into each integration test file today
+  (`oidc.rs`, `logout.rs`, `safe_identity.rs`), so reuse means appending to the file that has them. Moving them into
+  `tests/support` is a refactor of three files the sibling conformance work also touches.
+- **Fallback:** move the helpers to `tests/support/op.rs` in one separate change.
+
+### T5. Time travel is done by rewriting store rows, not by waiting
+
+- **Where:** the added `/token`, `/userinfo` and refresh tests.
+- **Assumption:** the store types are public, so a test can age a row (`put_access`, `put_refresh`, the `spent` marker, the
+  approval). This proves the endpoint reads the row's fields; it does not prove the provider writes those fields correctly,
+  which the existing tests of the issuing path cover.
+- **Fallback:** an injectable clock in `OpState` (as in K3, not worth a production change).
+
+### T6. A slotless member who gains a slot keeps their sub (the fix)
+
+- **Where:** `vtc/continuity.rs`, `resolve_locked`.
+- **Assumption:** the code's own comment ("a member first seen with no slot and now with one keeps the `sub` they had") states
+  the intent; the admission note (section 5) does not mention it. A slotless member whose subject key differs from their DID
+  (from the operator file, or after a rotation) was refused with `subject_conflict` at the transition because the key's row named
+  the continuity they upgraded from. The fix accepts that one row as the same member and nothing else.
+- **Fallback:** keep the refusal and document it: the operator file must then be updated, which locks the member out first.
+
+### T7. Randomised tests use a fixed seed, and do not replace a fuzzer
+
+- **Where:** the redirect URI near-miss test and the damaged-configuration test.
+- **Assumption:** no `proptest`, `quickcheck` or `arbitrary` is pinned in the workspace, so a seeded xorshift generates the cases.
+  The seed is fixed so a failure reproduces; the cases are a few dozen and a few hundred, not a search.
+- **Fallback:** add a `cargo-fuzz` target under `fuzz/` for `ProviderConfig::from_toml_str` (a nightly job, as the existing targets).
+## Back-channel logout conformance run (B entries)
+
+Assumptions made running the suite's Back-Channel Logout OP plan against the step 5 provider. Results:
+[`expected-results.md`](../../vti-oidc-provider/conformance/expected-results.md), "Back-Channel Logout OP".
+
+### B1. The plan is `oidcc-backchannel-rp-initiated-logout-certification-test-plan`, and it needs an `end_session_endpoint`
+
+- **Where:** suite release `v5.3.5`, `OIDCCBackchannelRpInitiatedLogoutTestPlan` (read, not assumed).
+- **Finding:** it is the only OP back-channel logout plan, with two modules: `oidcc-backchannel-logout-discovery-endpoint-verification`
+  (it requires `end_session_endpoint`, a discovery check the suite says is "definitely needed to complete the test") and
+  `oidcc-backchannel-rp-initiated-logout` (it sends the browser to the `end_session_endpoint`, expects the logout token and
+  the redirect to `post_logout_redirect_uri` with `state`, then a `prompt=none` request that must fail). The provider has
+  no RP-initiated logout (note §1), so against the provider as it is, both fail on that one missing endpoint and the rest
+  of the plan's checks cannot run. The provider cannot claim the Back-Channel OP profile.
+- **Assumption:** that is the right reading, not a provider gap to close here: RP-initiated logout is out of scope by the
+  maintainers' decision, and the provider's triggers are a DID withdrawal and "Not me".
+- **Fallback:** if the maintainers want the profile, an `end_session_endpoint` is its own proposal (note §1).
+
+### B2. The logout trigger is the harness's, not the provider's
+
+- **Where:** `vti-oidc-provider/conformance/src/trigger.rs`, config `[logout_trigger]`.
+- **Assumption:** to see the rest of the module's checks (the token's shape and `sid`/`sub` against the ID token, the
+  `state` on the redirect, the failing `prompt=none`), the harness, only when configured, adds `end_session_endpoint` to
+  the discovery document it serves and answers `GET /harness/end-session`: it removes the generated DID from the allow file
+  (an empty file), waits for the PRODUCTION `LogoutSweeper` to deliver every logout token for that DID, then redirects to a
+  `post_logout_redirect_uri` the configuration names, with `state`. The route is one-shot per process (the DID stays
+  withdrawn) and answers `502` when there is nothing to log out (no client with a URI was given a token) and `504` when
+  delivery does not finish, so it cannot hide a failure.
+- **Reason:** the logout itself (standing, sweeper, token, retry, delivery) is the production path; the harness only supplies
+  the browser's step. No route, flag or feature in the provider; `no_test_wallet` and the `cargo tree` check are unchanged.
+  The results of this run are therefore "the logout path, driven by a harness trigger", not "the provider passes the plan".
+- **Fallback:** a lab run with a person removing the DID from the file by hand (the suite then has to wait on its browser).
+
+### B3. Delivery to the suite uses the hardened client with a private-endpoint opt-in and one trusted root
+
+- **Where:** `harness.toml` `logout_trust_roots`, `scripts/run-suite.sh` (`bcl`, `bcl-plain`).
+- **Assumption:** the suite is `https://localhost.emobix.co.uk:8443`, reached over the docker network at a private address
+  with its own self-signed certificate (`CN=localhost`, no SAN). The production client (`vta_sdk::http`) refuses private
+  addresses and does not trust it, as it should. The harness process, only when it names a root, calls
+  `set_allow_private_endpoints(true)` and `set_private_extra_root_certificates` (the workspace's own opt-ins), and the
+  runbook gives the suite's nginx a throwaway certificate for that name (`CA:FALSE`, with a SAN: the first try with a
+  `CA:TRUE` certificate failed with `CaUsedAsEndEntity`, which is the client doing its job). Nothing in the provider
+  changes; no other client trusts that root.
+- **Fallback:** a public name and certificate for the suite (the hosted suite at `www.certification.openid.net`).
+
+### B4. Variants: static client, `response_type=code`; `server_metadata` is the plan's
+
+- **Assumption:** the suite's CI runs this plan with dynamic registration and `response_type=code id_token`; the provider
+  has neither, so the run uses `client_registration=static_client` and `response_type=code`. Passing `server_metadata` is
+  refused by the suite (the plan fixes it to `discovery`). The one static client sets `backchannel_logout_uri` to the
+  suite's `/backchannel_logout` and `backchannel_logout_session_secs = 3600`.
+- **Fallback:** none needed; the other combinations exercise the same logout code.
+
+### B5. The 15 s sweeper latency is inside the suite's patience
+
+- **Assumption:** the sweeper looks every `SWEEP_EVERY` = 15 s, so a withdrawal is delivered within 15 s plus the post.
+  The run measured about 2 s (the pass fell soon after the file changed); a pass that just missed would add up to 15 s.
+  The suite's browser step timed out at about 60 s in a run where delivery failed (B3's first try), and the trigger waits
+  up to `wait_secs` (120 s in the runbook), so a 15 s worst case fits. Not tested at the worst alignment.
+- **Fallback:** if a suite or app timed out at less than 15 s, `SWEEP_EVERY` could be shortened; no evidence it needs to be.
+
+### B6. No provider change was needed
+
+- **Finding:** every check of the logout module passed on the first run that could deliver: signature, `iss`, `aud`, `iat`,
+  `exp`, `jti`, `events`, `sub` and `sid` matching the ID token, no `nonce`, TLS 1.3, no unexpected parameters; the
+  `typ` header is not checked by this suite version. No bug was found, so no fix and no new provider test.
+- **Not covered by the suite:** the encrypted logout token check is skipped (no client JWKS; the provider never encrypts),
+  "Not me", the retry and backoff, a client that requires no `sid`, and several clients per session. The provider's own
+  `tests/logout.rs` holds the retry, backoff and unreachable-app cases.

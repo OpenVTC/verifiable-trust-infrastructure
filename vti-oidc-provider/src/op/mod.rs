@@ -27,7 +27,7 @@ use axum::routing::{get, post};
 use serde_json::{Value, json};
 use vti_common::auth::session::now_epoch;
 
-use crate::admission::{Admission, Decision, Unavailable};
+use crate::admission::{Admission, Decision, Standing, Unavailable};
 use crate::config::{ClientConfig, ProviderConfig, TokensConfig};
 use crate::http::Door;
 use crate::keys::SubjectSecret;
@@ -200,6 +200,11 @@ impl OpState {
                 None
             }
         }
+    }
+
+    /// What admission can say about `did` without I/O (back-channel logout).
+    pub fn standing(&self, did: &str) -> Standing {
+        self.admission.standing(did)
     }
 
     /// The claims a person has for `client` (note §3.5, §3.6).

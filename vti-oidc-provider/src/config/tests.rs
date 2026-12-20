@@ -465,3 +465,76 @@ fn step_4a_an_unknown_metrics_key_is_refused() {
     let raw = format!("{BASE}{CLIENT}\n[metrics]\nlisten = \"127.0.0.1:9464\"\nbogus = 1\n");
     assert!(parse(&raw).is_err());
 }
+
+// ── step 5: back-channel logout ─────────────────────────────────────────────
+
+fn with_logout(lines: &str) -> String {
+    format!("{BASE}{CLIENT}{lines}")
+}
+
+#[test]
+fn step_5_a_client_has_no_logout_uri_by_default() {
+    let config = parse(&format!("{BASE}{CLIENT}")).unwrap();
+    let client = &config.clients[0];
+    assert_eq!(client.backchannel_logout_uri, None);
+    assert!(client.backchannel_logout_session_required);
+    assert_eq!(client.backchannel_logout_session_secs, None);
+}
+
+#[test]
+fn step_5_a_logout_uri_with_the_longest_session_parses() {
+    let raw = with_logout(
+        "backchannel_logout_uri = \"https://app.example.org/logout\"\n\
+         backchannel_logout_session_secs = 3600\n",
+    );
+    let client = parse(&raw).unwrap().clients.remove(0);
+    assert_eq!(
+        client.backchannel_logout_uri.as_deref(),
+        Some("https://app.example.org/logout")
+    );
+    assert_eq!(client.backchannel_logout_session_secs, Some(3600));
+    assert!(client.backchannel_logout_session_required);
+}
+
+#[test]
+fn step_5_the_logout_uri_must_be_https_and_public() {
+    for bad in [
+        "http://app.example.org/logout",
+        "https://app.example.org/logout#frag",
+        "https://user:pw@app.example.org/logout",
+        "https://127.0.0.1/logout",
+        "https://localhost/logout",
+        "https://10.0.0.5/logout",
+        "https://169.254.169.254/latest",
+        "/logout",
+    ] {
+        let raw = with_logout(&format!(
+            "backchannel_logout_uri = \"{bad}\"\nbackchannel_logout_session_secs = 60\n"
+        ));
+        assert!(
+            err_of(&raw).contains("backchannel_logout_uri"),
+            "{bad}: {}",
+            err_of(&raw)
+        );
+    }
+}
+
+#[test]
+fn step_5_the_longest_session_is_required_and_bounded() {
+    let uri = "backchannel_logout_uri = \"https://app.example.org/logout\"\n";
+    assert!(err_of(&with_logout(uri)).contains("backchannel_logout_session_secs"));
+    for bad in ["0", "2592001"] {
+        let raw = with_logout(&format!("{uri}backchannel_logout_session_secs = {bad}\n"));
+        assert!(
+            err_of(&raw).contains("backchannel_logout_session_secs must be"),
+            "{bad}"
+        );
+    }
+    parse(&with_logout(&format!(
+        "{uri}backchannel_logout_session_secs = 2592000\n"
+    )))
+    .expect("30 days is the limit");
+    // A session length with no URI is a mistake, not a setting.
+    let orphan = with_logout("backchannel_logout_session_secs = 60\n");
+    assert!(err_of(&orphan).contains("needs backchannel_logout_uri"));
+}

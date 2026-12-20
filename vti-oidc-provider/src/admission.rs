@@ -20,6 +20,14 @@
 //! the provider refusing every sign-in ([`Unavailable`]) until a valid one is
 //! in place. A file that is absent, or holds no entry, admits nobody.
 //!
+//! *Standing* is stricter than admission. Only a file that was read and does
+//! not name the DID is a withdrawal ([`Standing::Withdrawn`]). A configured
+//! file that is absent (briefly, while it is replaced) or cannot be checked
+//! (a permission or mount error) cannot say who is on the list: its standing is
+//! [`Standing::Unknown`], which the logout sweeper never acts on, while
+//! [`Admission::known`] and [`Admission::decide`] keep refusing sign-ins. An
+//! unreadable path is an [`Unavailable`] error; an absent one is a plain refusal.
+//!
 //! # Fit with `OobHost::gate`
 //!
 //! [`Admission::known`] answers `Gate::Known`, which must come from local
@@ -173,15 +181,20 @@ pub fn parse_allow_list(raw: &str) -> Result<Vec<AllowEntry>, String> {
 
 /// What the last look at the file found.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Stamp {
-    /// `None`: the file does not exist.
-    file: Option<(SystemTime, u64)>,
+enum Stamp {
+    /// The file exists: its modification time and length.
+    Present(SystemTime, u64),
+    /// The file does not exist.
+    Absent,
 }
 
 struct Loaded {
     stamp: Option<Stamp>,
     /// By current DID.
     entries: Result<Vec<AllowEntry>, String>,
+    /// The configured file does not exist: the list is empty, but it cannot say
+    /// that anyone left it ([`Standing::Unknown`]).
+    absent: bool,
 }
 
 /// The allow list: a file, reloaded when its modification time changes, that
@@ -214,6 +227,7 @@ impl AllowList {
             state: RwLock::new(Loaded {
                 stamp: None,
                 entries: Ok(Vec::new()),
+                absent: false,
             }),
         };
         list.refresh();
@@ -228,6 +242,7 @@ impl AllowList {
             state: RwLock::new(Loaded {
                 stamp: None,
                 entries: Ok(entries),
+                absent: false,
             }),
         }
     }
@@ -258,7 +273,22 @@ impl AllowList {
     /// read of a small file; [`Admission::decide`] calls it.
     pub fn refresh(&self) {
         let Some(path) = &self.path else { return };
-        let stamp = stamp_of(path);
+        let stamp = match stamp_of(path) {
+            Ok(stamp) => stamp,
+            Err(reason) => {
+                // Not "no file": a permission or mount error says nothing about
+                // who is on the list. Refuse everyone (the list is unusable),
+                // look again at the next call, and log a given reason once.
+                let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+                if state.entries.as_ref().err() != Some(&reason) {
+                    tracing::error!(%reason, "the allow list cannot be used; every sign-in is refused");
+                }
+                state.stamp = None;
+                state.entries = Err(reason);
+                state.absent = false;
+                return;
+            }
+        };
         {
             let state = self.read_state();
             if state.stamp.as_ref() == Some(&stamp) {
@@ -269,8 +299,8 @@ impl AllowList {
         // stamp is remembered (and the error logged once). A file that could not
         // be read at all is looked at again at the next call.
         let (entries, remember) = match &stamp {
-            Stamp { file: None } => (Ok(Vec::new()), true),
-            Stamp { file: Some(_) } => match std::fs::read_to_string(path) {
+            Stamp::Absent => (Ok(Vec::new()), true),
+            Stamp::Present(..) => match std::fs::read_to_string(path) {
                 Ok(raw) => (
                     parse_allow_list(&raw).map_err(|e| format!("{}: {e}", path.display())),
                     true,
@@ -282,6 +312,7 @@ impl AllowList {
             tracing::error!(%reason, "the allow list cannot be used; every sign-in is refused");
         }
         let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        state.absent = stamp == Stamp::Absent;
         state.stamp = remember.then_some(stamp);
         state.entries = entries;
     }
@@ -295,11 +326,17 @@ impl AllowList {
     }
 }
 
-fn stamp_of(path: &Path) -> Stamp {
-    Stamp {
-        file: std::fs::metadata(path)
-            .ok()
-            .and_then(|m| m.modified().ok().map(|t| (t, m.len()))),
+/// Stat the file. A file that is not there is [`Stamp::Absent`]; any other
+/// failure (permission, a path component that is not a directory, a mount that
+/// went away) is an error, never "absent".
+fn stamp_of(path: &Path) -> Result<Stamp, String> {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta
+            .modified()
+            .map(|t| Stamp::Present(t, meta.len()))
+            .map_err(|e| format!("cannot check {}: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Stamp::Absent),
+        Err(e) => Err(format!("cannot check {}: {e}", path.display())),
     }
 }
 
@@ -310,10 +347,19 @@ impl Admission for AllowList {
     }
 
     fn standing(&self, did: &str) -> Standing {
+        // A stat, and a read only after a change (as `decide`): the sweeper asks
+        // when nobody is signing in, and must still see a reloaded list.
+        self.refresh();
+        // A configured file that is absent (maybe only while it is replaced)
+        // cannot say who left: refuse sign-ins, never log anyone out.
+        if self.read_state().absent {
+            return Standing::Unknown;
+        }
         match self.lookup(did) {
             Ok(Some(_)) => Standing::Admitted,
             Ok(None) => Standing::Withdrawn,
-            // The file does not parse: the list cannot say who is on it.
+            // The file does not parse or cannot be checked: the list cannot say
+            // who is on it.
             Err(_) => Standing::Unknown,
         }
     }

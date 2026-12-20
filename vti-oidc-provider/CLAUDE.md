@@ -9,7 +9,7 @@ accept a generic OpenID Connect provider by configuration. Design (normative): `
 Build plan: `docs/05-design-notes/oidc-provider-plan.md`. Assumptions made while building:
 `docs/05-design-notes/oidc-provider-assumptions.md`.
 
-**Built so far: tasks 1a, 1b, 1b', 1c, 1d, 2a and 2b, step 4 (4a probes and metrics, 4c operator guide) and step 6 in part
+**Built so far: tasks 1a, 1b, 1b', 1c, 1d, 2a and 2b, step 4 (4a probes and metrics, 4c operator guide), step 5 (back-channel logout) and step 6 in part
 (6b-0, 6b and 6c: `Admission::standing`, `[vtc]`, `VtcMembers`).** 1a: crate, configuration, admission, store, keyring, setup. 1b: the `auth/oob`
 host (`ProviderOobHost`) and the `/v1/trust-tasks` door, with the authorization cookie and the binding of an `auth/oob`
 request to the browser that started it. 1c: the ID-token signer (ES256, EdDSA, Ed25519), the JWKS and the pairwise
@@ -17,7 +17,8 @@ subject. 1b': the sign-in page (`web/`), the QR route and the page's assets. 1d:
 JWKS, `/authorize` and `/authorize/resume`, `/token` (`authorization_code`, `refresh_token`), `/userinfo`, the provider
 session, `clients new-secret`. 2a: the linking page `GET /link` (`src/op/link.rs`, `web/link.js`). 2b: the claim rules held
 by tests (`tests/safe_identity.rs`, with a relying-party fixture in `tests/relying_party/`) and one config rule (a
-`synthetic_email_domain` is never the app's own host or a parent of it). 4: `src/probes.rs` and `src/metrics.rs`. 6: the
+`synthetic_email_domain` is never the app's own host or a parent of it). 4: `src/probes.rs` and `src/metrics.rs`. 5: back-channel
+logout (`src/logout.rs`; `sid` in ID tokens, `backchannel_logout_*` client keys, the sweeper). 6: the
 VTC as the admission source (`src/vtc/`). `serve` merges `signin::routes`, `op::router` and `probes::router` into the door's
 router; `/authorize` serves the real page through `signin::page_response`.
 
@@ -62,6 +63,7 @@ vti-oidc-provider-conformance`, which must find nothing.
 | `src/signer.rs` | `TokenSigner`, `TokenKeys`: ES256 / EdDSA / Ed25519 signers from the keyring, signing only through `vta_signing` (`sign_jws`, `sign_jws_ed25519_named`); the JWKS (current and live retired keys; `kid` = RFC 7638 thumbprint; `alg` on the P-256 key only) |
 | `src/probes.rs` | `GET /livez` (`vti_common::health` liveness: only a poisoned store fails it) and `GET /readyz` (store, signers loaded, allow list parses); bodies name the check, never the cause |
 | `src/metrics.rs` | `Metrics`: in-house atomic counters (sign-ins started / approved / refused by reason, tokens issued) rendered as Prometheus text; `serve` runs `router` on `[metrics] listen`, a socket that is never the public one (assumptions O1-O3) |
+| `src/logout.rs` | back-channel logout: `LogoutRecord` (`logout_sessions`, `<sid>:<client>`, the `sub` and `sid` each client was given), `LogoutSweeper` (asks `Admission::standing`, delivers with bounded retry), `LogoutTransport` (`HttpTransport` over `vta_sdk::http`'s hardened client; tests give a fake app), `logout_token` |
 | `src/subject.rs` | `pairwise_sub` (HMAC-SHA256 under the subject secret, note §3.6) and `synthetic_email` |
 | `src/qr.rs`, `src/signin.rs` | the trigger link as an SVG QR (`link_for`, `qr_svg`); `GET /signin/qr/{id}`, the page's assets, `page_response` (what `/authorize` serves) and the headers every HTML page carries |
 | `web/signin.{html,js,css}`, `web/signin.test.js`, `web/jcs.vectors.json` | the sign-in page: no inline script or style, no dependencies, no build step; its Node tests and the JCS vectors both it and `tests/signin.rs` are held to |
@@ -134,13 +136,25 @@ vti-oidc-provider-conformance`, which must find nothing.
   label. `ProviderOobHost` owns the `Arc<Metrics>`; `OpState::with_metrics` shares it. Audit is the `tracing` target
   `vti_oidc_provider::audit`. Backup is the secret store and the allow file only (`tests/restore.rs`).
 
+- **Back-channel logout** (step 5): a logout token is sent **only** for `Standing::Withdrawn` (never `Unknown`: an outage
+  must not log everyone out) or after "Not me", to the client's `backchannel_logout_uri` only, through `vta_sdk::http`
+  (`https`, no redirects, no proxy, vetted addresses; never a bare `reqwest::Client`). Claims are exactly `iss aud sub sid
+  iat exp jti events`, `typ` `logout+jwt`, never a `nonce` or a DID; signed by `TokenSigner::sign_typed` like ID tokens
+  (no JWS code here). Retry only after a failure that may pass (`classify_status`), at most `MAX_ATTEMPTS`, each with a
+  new `jti`. `sid` is its own random id, never the session cookie's value. A client with no URI gets no record. The
+  tests are `tests/logout.rs` (a fake app) and `src/logout/tests.rs`.
+  `AllowList::standing` is `Withdrawn` only for a file that was read and does not name the DID: a configured file that
+  is absent (even briefly, while replaced) or cannot be checked (permission, mount) is `Unknown`, and `decide` still
+  refuses. "Not me" also revokes the refresh-token families issued under that `sid` (BCL 1.0 section 2.7), before the
+  logout is decided; a refresh that raced it takes back the logout record it wrote (`forget_live_logout_target`).
+
 ## Tests
 
 `cargo test -p vti-oidc-provider` (the plan names `cargo nextest run`; `cargo test` is the same tests where nextest is not
 installed). Test names are the behaviour; requirement ids come first where one applies. The door is tested in-process
 (`tests/door.rs`, `tests/support/`: a fake wallet that signs real documents with `did:key` identities). The sign-in page's QR
 route, headers and assets are tested in `tests/signin.rs`; its script in `web/signin.test.js`; the OIDC endpoints in
-`tests/oidc.rs`; probes and metrics in `tests/ops.rs`; restore in `tests/restore.rs`; the VTC source in `tests/vtc.rs`; step 2
+`tests/oidc.rs`; back-channel logout in `tests/logout.rs` (a fake app, a trimmed copy of the harness); probes and metrics in `tests/ops.rs`; restore in `tests/restore.rs`; the VTC source in `tests/vtc.rs`; step 2
 (`/link`, the claim table, the link-by-email relying party) in `tests/safe_identity.rs` (it carries a trimmed copy of
 `oidc.rs`'s harness so the files stay independent). The OIDC tests use a small test client (a cookie jar over `tower`
 `oneshot`) that drives the whole flow; sign-in in a real Chrome in `tests/browser.rs` with `tests/browser/drive.mjs` (the only test that sees the headers a browser sends; ignored by default, run with `-- --ignored`, needs Chrome, Node 22 and `openssl`). Stores in tests are

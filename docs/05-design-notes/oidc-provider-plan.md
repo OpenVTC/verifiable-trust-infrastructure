@@ -1,7 +1,7 @@
 # Plan: the optional OIDC provider
 
 Status: **proposal for review, not a plan.** The maintainers have agreed [`oidc-provider.md`](oidc-provider.md) as a
-design; **steps 0a (inbound cookies on `vti-oob-server`) and 0b (`Ed25519` name in `vta-signing`) and tasks 1a (crate, configuration, admission, store, keyring, setup), 1b (`auth/oob` host and door), 1b' (sign-in page and QR), 1c (signer, JWKS, pairwise subject) and 1d (OIDC endpoints; its assumptions are the D entries) are built; step 3 built (suite run: yes; Basic OP 0 failures, Config OP only the RS256 failure; task 3a done, 3c recorded in `vti-oidc-provider/conformance/expected-results.md`, 3d not yet)** (assumptions made while building are in [`oidc-provider-assumptions.md`](oidc-provider-assumptions.md)); no other step is done in this branch. Building starts after the native client libraries of the developer-kit proposal (PR #3390),
+design; **steps 0a (inbound cookies on `vti-oob-server`) and 0b (`Ed25519` name in `vta-signing`) and tasks 1a (crate, configuration, admission, store, keyring, setup), 1b (`auth/oob` host and door), 1b' (sign-in page and QR), 1c (signer, JWKS, pairwise subject) and 1d (OIDC endpoints; its assumptions are the D entries) are built; step 3 built (suite run: yes; Basic OP 0 failures, Config OP only the RS256 failure; task 3a done, 3c recorded in `vti-oidc-provider/conformance/expected-results.md`, 3d not yet)** (assumptions made while building are in [`oidc-provider-assumptions.md`](oidc-provider-assumptions.md)); no other step is done in this branch. Building starts after the native client libraries of the developer-kit proposal (PR #3390), **Step 6 (admission from VTC membership) and step 5 (back-channel logout) are built.**
 where the TypeScript library may come before the Rust client gaps. Step 0a is the exception: the developer kit's Rust
 sign-in needs it too, so it lands when that work does.
 Companion to: [`oidc-provider.md`](oidc-provider.md) (design and decisions).
@@ -491,8 +491,10 @@ separates our bugs from an app's; fallback: any OIDC client the lab already runs
    list is refused at `prove` with no token issued; remove the persona's DID from the allow file mid-sign-in (refused at
    the next step) and after sign-in (refresh and userinfo refused); a code replayed from the log is refused; a code used
    after 60 s is refused; the QR scans on a phone; the test client's files are unchanged. Then rotate the provider's
-   DID in the VTA, `keys request`, `pnm keys bundle <context> --recipient <file>`, `keys import`, and sign in again
-   (note §3.8).
+   DID in the VTA, `keys request`, the key export, `keys import`, and sign in again (note §3.8). **Lab finding F4
+   (2026-12-19):** `pnm keys bundle` is refused over REST; the working path is the offline `vta keys bundle -c <config>
+   --context <context> --recipient <file>` on the VTA host after `vta unseal` (README section 4). The lab could not test a
+   real rotation: no `pnm` or `vta` command rotates a DID's keys.
 - Acceptance: every case behaves as stated; results recorded with the versions used.
 
 ### Step 2: safe identity
@@ -701,4 +703,5 @@ Every PR of this plan opens with the same short motivation, then its own content
 | Step 0a and 0b review | VTI maintainers | tasks 1b and 1c (`Ed25519`) | 1a; `EdDSA` only |
 | Step K, wallet adds a new service on consent (VTI-LNK-101) | Keyring | use beyond the lab without a manual add | vault entry by hand (1e step 2) |
 | Step 6a design review | VTI maintainers | step 6b, community use | allow list kept by hand |
+| **Blocked on the `openvti-starter` pin (lab finding F2).** The pinned VTA image `vta:0.100.0-0faeda7d` (`sha256:516776c9...`) serves `provision/integration` 0.3; this client dispatches 0.5, so `setup --from` fails with "version skew" (seen 2026-12-19). Not edited here | `openvti-starter` maintainers (advance the VTA pin to a release that serves 0.5, `npm run pins:update`, `pins:verify`) | following the operator guide with the pinned image | a `vta` binary built from this checkout (assumption L1) |
 | G5 specification changes to name the app (note §3.14) | specification editors (`dtgwg-trust-tasks-tf`, `dtgwg-vti-spec`), then Keyring | step 7 | the confirmation page; one provider per app |

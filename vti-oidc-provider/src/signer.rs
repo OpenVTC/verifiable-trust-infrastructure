@@ -50,7 +50,12 @@ pub trait TokenSigner: Send + Sync {
     fn alg(&self) -> &'static str;
     /// The compact JWS of `claims` (a JSON object), header `{"typ": "JWT",
     /// "kid": …}` plus the `alg` the key's type fixes.
-    async fn sign(&self, claims: &Value) -> Result<String, AppError>;
+    async fn sign(&self, claims: &Value) -> Result<String, AppError> {
+        self.sign_typed("JWT", claims).await
+    }
+    /// As [`Self::sign`] with the header's `typ` set to `typ` (a logout token
+    /// is `logout+jwt`).
+    async fn sign_typed(&self, typ: &str, claims: &Value) -> Result<String, AppError>;
     /// The key's public JWK, with `kid` and `use`.
     fn public_jwk(&self) -> Value;
 }
@@ -73,14 +78,14 @@ impl TokenSigner for KeySigner {
         self.alg
     }
 
-    async fn sign(&self, claims: &Value) -> Result<String, AppError> {
+    async fn sign_typed(&self, typ: &str, claims: &Value) -> Result<String, AppError> {
         let Value::Object(claims) = claims else {
             return Err(AppError::Internal(
-                "an ID token's claims must be a JSON object".into(),
+                "a token's claims must be a JSON object".into(),
             ));
         };
         let mut header = Map::new();
-        header.insert("typ".into(), json!("JWT"));
+        header.insert("typ".into(), json!(typ));
         header.insert("kid".into(), json!(self.kid));
         let payload = JwsPayload::Json(claims);
         let signed = if self.alg == ED25519 {

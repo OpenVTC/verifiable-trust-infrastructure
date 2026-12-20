@@ -230,6 +230,7 @@ impl ProviderStore {
                 did: session.did.clone(),
                 not_after: session.ends_at,
                 auth_time: session.auth_time,
+                sid: session.sid.clone(),
             },
         )
         .await

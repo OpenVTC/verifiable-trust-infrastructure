@@ -552,11 +552,29 @@ pub async fn resume_post(State(st): State<Arc<OpState>>, request: Request) -> Re
     }
     let mut cookies = vec![clear_cookie(AUTHZ_COOKIE)];
     if action == "not_me" {
-        // Refusing the identity signs out at once.
-        if let Some(session) = single_cookie(headers, SESSION_COOKIE)
-            && let Err(e) = st.store().delete_session(&session).await
-        {
-            return internal(e);
+        // Refusing the identity signs out at once, and the apps that were given
+        // this session are told (back-channel logout, an early end).
+        if let Some(session) = single_cookie(headers, SESSION_COOKIE) {
+            match st.store().live_session(&session, now).await {
+                Ok(Some(record)) if !record.sid.is_empty() => {
+                    // The refresh-token families issued under this session go
+                    // first (BCL 1.0 section 2.7), so an app that is about to be
+                    // told to log out cannot refresh, and a refresh already in
+                    // flight finds the marker (see `token::issue`) before the
+                    // logout is decided.
+                    if let Err(e) = st.store().revoke_session_families(&record.sid, now).await {
+                        return internal(e);
+                    }
+                    if let Err(e) = st.store().end_logout_session(&record.sid, now).await {
+                        return internal(e);
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => return internal(e),
+            }
+            if let Err(e) = st.store().delete_session(&session).await {
+                return internal(e);
+            }
         }
         cookies.push(clear_cookie(SESSION_COOKIE));
         if let Err(e) = st.store().delete_authz(&resume.id).await {

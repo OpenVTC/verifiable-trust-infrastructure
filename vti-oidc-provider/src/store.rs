@@ -17,6 +17,7 @@
 //! | [`ACCESS_TOKENS`] | SHA-256 of the token | 600 s |
 //! | [`REFRESH_TOKENS`] | SHA-256 of the token | at most 8 h, at most `not_after` |
 //! | [`VTC_SUBJECTS`] | `c:<continuity id>`, `d:<did>` | **durable** (VTC admission only) |
+//! | [`LOGOUT_SESSIONS`] | `<sid>:<client id>` | the client's `backchannel_logout_session_secs` after its last ID token |
 //!
 //! **No token, code or secret is stored in clear**: a row is keyed by
 //! [`digest_key`] of the value the client holds. Everything here is ephemeral
@@ -50,6 +51,9 @@ pub const SESSIONS: &str = "sessions";
 pub const ACCESS_TOKENS: &str = "access_tokens";
 /// Refresh tokens, by digest.
 pub const REFRESH_TOKENS: &str = "refresh_tokens";
+/// What each client with a back-channel logout URI was given, per provider
+/// session (plan step 5; `crate::logout`).
+pub const LOGOUT_SESSIONS: &str = "logout_sessions";
 
 /// The continuity ledger of VTC admission (`vtc::continuity`, note §5). The
 /// only durable keyspace: lose it and members who rotated get a new `sub`.
@@ -66,6 +70,7 @@ pub const ALL: &[&str] = &[
     ACCESS_TOKENS,
     REFRESH_TOKENS,
     VTC_SUBJECTS,
+    LOGOUT_SESSIONS,
 ];
 
 /// The key of a row for a secret value the client holds: the lowercase hex of
@@ -137,6 +142,10 @@ pub struct AuthzApproval {
     pub not_after: u64,
     /// When the person authenticated, in Unix seconds.
     pub auth_time: u64,
+    /// The provider session this sign-in belongs to (`sid`, back-channel
+    /// logout). Empty on a row written before step 5: no `sid` is issued for it.
+    #[serde(default)]
+    pub sid: String,
 }
 
 /// An authorization code (`codes`). A used code is kept, not deleted, so a
@@ -167,6 +176,10 @@ pub struct SessionRecord {
     /// The end of the session, in Unix seconds: at most `auth_time` +
     /// `session_max_secs`, and at most the wallet approval's `not_after`.
     pub ends_at: u64,
+    /// The session id given to clients as `sid` (not the cookie's value, which
+    /// is a secret). Empty on a row written before step 5.
+    #[serde(default)]
+    pub sid: String,
 }
 
 /// An access token (`access_tokens`).
@@ -207,6 +220,9 @@ pub struct RefreshTokenRecord {
     pub auth_time: u64,
     /// The latest moment the grant can be used.
     pub not_after: u64,
+    /// The provider session's `sid` (kept by every refresh).
+    #[serde(default)]
+    pub sid: String,
 }
 
 /// The provider's keyspaces.
@@ -221,6 +237,7 @@ pub struct ProviderStore {
     access_tokens: KeyspaceHandle,
     refresh_tokens: KeyspaceHandle,
     vtc_subjects: KeyspaceHandle,
+    logout_sessions: KeyspaceHandle,
 }
 
 impl ProviderStore {
@@ -250,6 +267,7 @@ impl ProviderStore {
             access_tokens: ks(ACCESS_TOKENS)?,
             refresh_tokens: ks(REFRESH_TOKENS)?,
             vtc_subjects: ks(VTC_SUBJECTS)?,
+            logout_sessions: ks(LOGOUT_SESSIONS)?,
         })
     }
 
@@ -288,6 +306,10 @@ impl ProviderStore {
     /// The VTC continuity ledger.
     pub fn vtc_subjects(&self) -> &KeyspaceHandle {
         &self.vtc_subjects
+    }
+    /// What each client with a logout URI was given (plan step 5).
+    pub fn logout_sessions(&self) -> &KeyspaceHandle {
+        &self.logout_sessions
     }
 }
 

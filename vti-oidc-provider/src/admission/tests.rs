@@ -241,6 +241,78 @@ async fn the_allow_list_standing_matches() {
     assert_eq!(list.standing("did:key:z6MkNobody"), Standing::Unknown);
 }
 
+#[tokio::test]
+async fn a_configured_file_that_is_absent_or_cannot_be_checked_never_withdraws_anyone() {
+    // Review of #3449: `stamp_of` turned every metadata error into "no file",
+    // which read as a valid empty list, so `standing` said `Withdrawn` for
+    // everyone and the sweeper logged them all out.
+    let dir = tempfile::tempdir().unwrap();
+
+    // Absent from the start: sign-ins are refused, but the list cannot say that
+    // anyone left.
+    let absent = AllowList::new(Some(dir.path().join("absent.toml")));
+    assert_eq!(absent.standing(ALICE), Standing::Unknown);
+    assert!(!absent.known(ALICE));
+    assert_eq!(absent.decide(ALICE).await, Ok(Decision::Refuse));
+    // No file configured at all is still a definite "nobody".
+    assert_eq!(AllowList::new(None).standing(ALICE), Standing::Withdrawn);
+
+    // Briefly absent while the file is replaced (a rename-over is atomic, a
+    // remove-then-write is not).
+    let path = dir.path().join("allow.toml");
+    write_at(&path, LIST, 1_000);
+    let list = AllowList::new(Some(path.clone()));
+    assert_eq!(list.standing(ALICE), Standing::Admitted);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(list.standing(ALICE), Standing::Unknown);
+    assert_eq!(list.standing(BOB), Standing::Unknown);
+    assert!(!list.known(ALICE));
+    assert_eq!(list.decide(ALICE).await, Ok(Decision::Refuse));
+    write_at(&path, LIST, 2_000);
+    assert_eq!(list.standing(ALICE), Standing::Admitted);
+    assert!(matches!(
+        list.decide(ALICE).await,
+        Ok(Decision::Admit { .. })
+    ));
+    // A replacement that really removes a person is still a withdrawal.
+    write_at(&path, "", 3_000);
+    assert_eq!(list.standing(ALICE), Standing::Withdrawn);
+
+    // A mount error: a path component that is not a directory (ENOTDIR).
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, "x").unwrap();
+    let broken = AllowList::new(Some(blocker.join("allow.toml")));
+    assert_eq!(broken.standing(ALICE), Standing::Unknown);
+    assert!(!broken.known(ALICE));
+    let err = broken.decide(ALICE).await.unwrap_err();
+    assert!(err.0.contains("cannot check"), "{err}");
+    assert!(broken.load_error().is_some());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_permission_error_on_the_allow_file_never_withdraws_anyone() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let sub = dir.path().join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let path = sub.join("allow.toml");
+    write_at(&path, LIST, 1_000);
+    let list = AllowList::new(Some(path.clone()));
+    assert_eq!(list.standing(ALICE), Standing::Admitted);
+
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // Root ignores directory modes: nothing to test then.
+    if std::fs::metadata(&path).is_err() {
+        assert_eq!(list.standing(ALICE), Standing::Unknown);
+        assert_eq!(list.standing(BOB), Standing::Unknown);
+        assert!(!list.known(ALICE));
+        assert!(list.decide(ALICE).await.is_err());
+    }
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(list.standing(ALICE), Standing::Admitted);
+}
+
 #[test]
 fn an_admission_that_does_not_say_is_unknown() {
     struct Silent;

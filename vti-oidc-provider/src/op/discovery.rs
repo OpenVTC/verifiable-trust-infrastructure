@@ -5,7 +5,8 @@
 //! Discovery default would wrongly include it), `request_parameter_supported`
 //! and `request_uri_parameter_supported` false (Discovery's default for the
 //! latter is `true`), and `authorization_response_iss_parameter_supported`
-//! (RFC 9207). An empty list is omitted (Discovery §4.2).
+//! (RFC 9207). Back-channel logout is advertised (plan step 5), with the session
+//! flag: every ID token carries `sid`. An empty list is omitted (Discovery §4.2).
 
 use std::sync::Arc;
 
@@ -59,6 +60,8 @@ pub fn document(state: &OpState) -> Value {
         "request_parameter_supported": false,
         "request_uri_parameter_supported": false,
         "authorization_response_iss_parameter_supported": true,
+        "backchannel_logout_supported": true,
+        "backchannel_logout_session_supported": true,
     });
     // An empty list is omitted (Discovery §4.2).
     if let Value::Object(map) = &mut doc {

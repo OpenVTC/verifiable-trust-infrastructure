@@ -353,10 +353,12 @@ impl OobHost for ProviderOobHost {
             Err(_) => return Ok(Completion::NotAuthorized),
         }
         // Record the approval: the first and only one.
+        let sid = crate::logout::new_sid();
         let approval = AuthzApproval {
             did: approved.subject.to_string(),
             not_after: approved.not_after,
             auth_time: now,
+            sid: sid.clone(),
         };
         if !inner.store.approve_authz(&authz_id, &approval).await? {
             return Ok(Completion::NotAuthorized);
@@ -383,6 +385,7 @@ impl OobHost for ProviderOobHost {
                         confirmed_client_ids: Vec::new(),
                         auth_time: now,
                         ends_at,
+                        sid,
                     },
                 )
                 .await?;

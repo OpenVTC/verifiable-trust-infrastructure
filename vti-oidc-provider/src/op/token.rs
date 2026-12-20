@@ -20,6 +20,7 @@ use super::errors::{json_no_store, oauth_error, with_header};
 use super::rows::{REFRESH_RACE_GRACE_SECS, digest_hex};
 use super::{OpState, Params};
 use crate::config::ClientConfig;
+use crate::logout::LogoutRecord;
 use crate::metrics::TokenKind;
 use crate::store::{AccessTokenRecord, AuthzApproval, AuthzRequest, RefreshTokenRecord};
 
@@ -366,6 +367,7 @@ async fn refresh_grant(
         did: record.did.clone(),
         not_after: record.not_after,
         auth_time: record.auth_time,
+        sid: record.sid.clone(),
     };
     issue(
         st,
@@ -405,7 +407,13 @@ async fn issue(
 ) -> Result<Response, AppError> {
     let store = st.store();
     let person = st.person(client, g.groups, g.subject_key);
-    let claims = st.id_token_claims(client, &person, g.approval.auth_time, g.nonce, now);
+    let mut claims = st.id_token_claims(client, &person, g.approval.auth_time, g.nonce, now);
+    // The provider session, for back-channel logout (a row from before step 5
+    // has none, and nothing is recorded for it).
+    let sid = Some(g.approval.sid.as_str()).filter(|s| !s.is_empty());
+    if let Some(sid) = sid {
+        claims["sid"] = json!(sid);
+    }
     let Some(signer) = st.keys().signer(&client.id_token_signed_response_alg) else {
         return Err(AppError::Internal(format!(
             "no signer for {}",
@@ -413,6 +421,25 @@ async fn issue(
         )));
     };
     let id_token = signer.sign(&claims).await?;
+    // Remember what the app was given before it is given it: a token that
+    // cannot be logged out is not issued.
+    let mut wrote_target = false;
+    if let (Some(sid), Some(secs)) = (sid, client.backchannel_logout_session_secs)
+        && client.backchannel_logout_uri.is_some()
+    {
+        wrote_target = store
+            .note_logout_target(LogoutRecord {
+                did: g.approval.did.clone(),
+                client_id: client.client_id.clone(),
+                sub: person.sub.clone(),
+                sid: sid.to_string(),
+                expires_at: now + secs,
+                ended_at: None,
+                attempts: 0,
+                next_attempt_at: 0,
+            })
+            .await?;
+    }
 
     let access = B64.encode(rand::random::<[u8; 32]>());
     let access_ttl = st.tokens().access_token_ttl_secs;
@@ -449,6 +476,7 @@ async fn issue(
                     did: g.approval.did.clone(),
                     auth_time: g.approval.auth_time,
                     not_after: g.approval.not_after,
+                    sid: g.approval.sid.clone(),
                 },
             )
             .await?;
@@ -458,6 +486,14 @@ async fn issue(
     // nothing live: the marker is checked after the rows are written.
     if store.family_revoked(g.family).await? {
         store.revoke_family(g.family, now).await?;
+        // A logout record this call made for a session "Not me" has since ended
+        // (delivered and removed) would stay live: take it back. A record that
+        // was there before, or whose logout was decided, is kept.
+        if let (Some(sid), true) = (sid, wrote_target) {
+            store
+                .forget_live_logout_target(sid, &client.client_id)
+                .await?;
+        }
         return Ok(invalid_grant("the grant was revoked"));
     }
     st.metrics().token_issued(TokenKind::Id);

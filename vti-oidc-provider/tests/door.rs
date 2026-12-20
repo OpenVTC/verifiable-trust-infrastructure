@@ -420,6 +420,7 @@ async fn a_second_approval_for_one_authorization_is_refused() {
         did: "did:key:z6MkFirst".into(),
         not_after: now_epoch() + 100,
         auth_time: now_epoch(),
+        sid: String::new(),
     };
     assert!(h.store.approve_authz(&s.authz, &first).await.unwrap());
     let done = redeem(&h, &browser, &s.k_b, &s.id).await;
@@ -493,6 +494,7 @@ async fn complete_mints_a_fresh_session_id_and_deletes_the_old_row() {
                 confirmed_client_ids: vec!["app-1".into()],
                 auth_time: now_epoch(),
                 ends_at: now_epoch() + 600,
+                sid: String::new(),
             },
         )
         .await
@@ -578,6 +580,7 @@ async fn a_request_for_an_authorization_already_approved_from_a_session_is_refus
                 did: h.alice.did.clone(),
                 not_after: now_epoch() + 600,
                 auth_time: now_epoch(),
+                sid: String::new(),
             },
         )
         .await

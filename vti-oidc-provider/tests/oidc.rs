@@ -69,6 +69,9 @@ fn client(id: &str, method: &str, secret: Option<&str>, uri: &str) -> ClientConf
         groups: false,
         email: "none".into(),
         synthetic_email_domain: None,
+        backchannel_logout_uri: None,
+        backchannel_logout_session_required: true,
+        backchannel_logout_session_secs: None,
     }
 }
 
@@ -1633,6 +1636,7 @@ async fn a_session_approval_uses_the_first_and_only_compare_and_set() {
         did: "did:key:z6MkOther".into(),
         not_after: in_secs(60),
         auth_time: 1,
+        sid: String::new(),
     };
     assert!(!op.h.store.approve_authz(&id, &other).await.unwrap());
     assert_eq!(
@@ -2000,6 +2004,7 @@ async fn the_session_never_outlives_not_after() {
         did: alice.did.clone(),
         not_after: now_epoch() - 1,
         auth_time: now_epoch() - 10,
+        sid: String::new(),
     };
     op.h.store.approve_authz(&id, &old).await.unwrap();
     assert_eq!(

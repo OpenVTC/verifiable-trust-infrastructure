@@ -119,6 +119,9 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
         });
     }
     tokio::spawn(sweep_loop(host, op_state.clone()));
+    // Back-channel logout: decides from `Admission::standing`, delivers with
+    // bounded retry (plan step 5).
+    tokio::spawn(Arc::new(crate::logout::LogoutSweeper::with_http(op_state.clone())).run());
 
     let addr: SocketAddr = config.server.listen.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
