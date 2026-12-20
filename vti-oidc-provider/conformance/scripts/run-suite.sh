@@ -2,7 +2,10 @@
 # Run the OpenID conformance suite (Basic OP and Config OP plans) against the
 # production provider behind the conformance harness. See ../README.md.
 #
-#   run-suite.sh [--keep] [--plan basic|config|both]
+#   run-suite.sh [--keep] [--plan basic|config|both|bcl|bcl-plain]
+#
+# `bcl` and `bcl-plain` run the Back-Channel Logout OP plan (see ../expected-results.md): `bcl` with the
+# harness-only logout trigger, `bcl-plain` against the provider as it is. They are not part of `both`.
 #
 # Needs: docker with compose, openssl, python3 (a venv is made for the suite's
 # own runner), git, and the harness binary (cargo build -p
@@ -42,7 +45,7 @@ cd "$WORK"
 command -v docker >/dev/null || { echo "docker is required" >&2; exit 2; }
 
 rand() { head -c 24 /dev/urandom | base64 | tr -d '/+=' | head -c 32; }
-SECRET_BASIC="$(rand)"; SECRET_BASIC2="$(rand)"; SECRET_POST="$(rand)"
+SECRET_BCL="$(rand)"; SECRET_BASIC="$(rand)"; SECRET_BASIC2="$(rand)"; SECRET_POST="$(rand)"
 
 # 1. The suite's source (its runner scripts) and its published images.
 if [ ! -d suite-src ]; then
@@ -71,13 +74,30 @@ C
 
 # 3. Configuration for the harness and the two plans.
 render() { sed -e "s|@HOST@|$HOST|g" -e "s|@PORT@|$PORT|g" -e "s|@SUITE@|$SUITE_URL|g" \
-  -e "s|@SECRET_BASIC@|$SECRET_BASIC|g" -e "s|@SECRET_BASIC2@|$SECRET_BASIC2|g" -e "s|@SECRET_POST@|$SECRET_POST|g" "$1"; }
+  -e "s|@SECRET_BASIC@|$SECRET_BASIC|g" -e "s|@SECRET_BASIC2@|$SECRET_BASIC2|g" -e "s|@SECRET_POST@|$SECRET_POST|g" -e "s|@SECRET_BCL@|$SECRET_BCL|g" "$1"; }
 mkdir -p harness-bin
 cp "$HARNESS_BIN" harness-bin/vti-oidc-provider-conformance
-render "$HERE/harness.toml.in" > harness-bin/harness.toml
+case "$PLAN" in
+  bcl) render "$HERE/harness-bcl.toml.in" | sed -e 's|^#TRIGGER#||' > harness-bin/harness.toml ;;
+  bcl-plain) render "$HERE/harness-bcl.toml.in" > harness-bin/harness.toml ;;
+  *) render "$HERE/harness.toml.in" > harness-bin/harness.toml ;;
+esac
 cp harness-bin/harness.toml harness.toml
 render "$HERE/plans/basic.json.in" > basic.json
 render "$HERE/plans/config.json.in" > config.json
+render "$HERE/plans/bcl.json.in" > bcl.json
+# The back-channel logout plans: the harness posts the logout token to the suite over the docker network, with
+# its hardened client, which checks the name. The suite's own certificate is CN=localhost with no SAN, so the
+# suite's nginx is given a throwaway certificate for its public name, and the harness trusts that one only.
+SUITE_HOST="localhost.emobix.co.uk"
+case "$PLAN" in
+  bcl|bcl-plain)
+    openssl req -x509 -nodes -newkey rsa:2048 -days 7 -keyout certs/suite.key -out certs/suite.crt \
+      -subj "/CN=$SUITE_HOST" -addext "subjectAltName=DNS:$SUITE_HOST" \
+      -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=serverAuth" 2>/dev/null
+    chmod 644 certs/suite.crt certs/suite.key
+    cp certs/suite.crt harness-bin/suite-nginx.crt ;;
+esac
 
 # 4. The suite (prebuilt images) plus the TLS terminator on its network.
 cat > override.yml <<Y
@@ -103,7 +123,17 @@ services:
         aliases:
           - $HOST
 Y
-COMPOSE=(docker compose -p oidcconf -f suite-src/docker-compose-prebuilt.yml -f override.yml)
+case "$PLAN" in
+  bcl|bcl-plain) cat >> override.yml <<Y
+  nginx:
+    volumes:
+      - $WORK/certs/suite.crt:/etc/ssl/certs/nginx-selfsigned.crt:ro
+      - $WORK/certs/suite.key:/etc/ssl/private/nginx-selfsigned.key:ro
+Y
+  ;;
+esac
+# A project name of your own keeps a run from touching another run's containers (`docker compose -p`).
+COMPOSE=(docker compose -p "${PROJECT:-oidcconf}" -f suite-src/docker-compose-prebuilt.yml -f override.yml)
 
 cleanup() {
   "${COMPOSE[@]}" logs harness > harness.log 2>&1 || true
@@ -131,7 +161,7 @@ curl -ksf -o /dev/null "$SUITE_URL/api/runner/available" || { echo "the suite di
 # 5. The plans. The suite's runner prints each module's result and exits
 #    non-zero on any unexpected failure or warning.
 export CONFORMANCE_SERVER="$SUITE_URL/" CONFORMANCE_SERVER_MTLS="https://localhost.emobix.co.uk:8444/" CONFORMANCE_DEV_MODE=1
-mkdir -p results/basic results/config
+mkdir -p results/basic results/config results/bcl
 status=0
 run() {
   ./venv/bin/python suite-src/scripts/run-test-plan.py --export-dir "results/$1" --verbose "$2" "$3" 2>&1 | tee "results/$1.log" || status=1
@@ -141,6 +171,11 @@ if [ "$PLAN" = both ] || [ "$PLAN" = basic ]; then
 fi
 if [ "$PLAN" = both ] || [ "$PLAN" = config ]; then
   run config 'oidcc-config-certification-test-plan' config.json
+fi
+# The one OP back-channel logout plan: RP-initiated logout is its trigger, so `bcl` runs it with the harness-only
+# trigger and `bcl-plain` runs the provider as it is (no end_session_endpoint). Response type `code`, static client.
+if [ "$PLAN" = bcl ] || [ "$PLAN" = bcl-plain ]; then
+  run bcl 'oidcc-backchannel-rp-initiated-logout-certification-test-plan[client_registration=static_client][response_type=code]' bcl.json
 fi
 echo "results under $WORK/results; harness log $WORK/harness.log"
 exit "$status"

@@ -63,7 +63,24 @@ suite's network, and the suite; then runs `oidcc-basic-certification-test-plan[s
 `harness.log`, the suite commit and image digests in `suite-source-rev.txt` and `suite-images.json`. Remove the directory
 when done.
 
+## Run the back-channel logout plan
+
+```sh
+HARNESS_BIN=... PROJECT=oidcbcl vti-oidc-provider/conformance/scripts/run-suite.sh --plan bcl        # with the logout trigger
+HARNESS_BIN=... PROJECT=oidcbcl vti-oidc-provider/conformance/scripts/run-suite.sh --plan bcl-plain  # the provider as it is
+```
+
+Both run `oidcc-backchannel-rp-initiated-logout-certification-test-plan[client_registration=static_client][response_type=code]`
+with one static client (`bcl`, with a `backchannel_logout_uri`), rendered from `harness-bcl.toml.in` and `plans/bcl.json.in`.
+The suite's logout is RP-initiated and the provider has no `end_session_endpoint`, so `bcl-plain` fails on that alone.
+`bcl` sets `[logout_trigger]`: the harness (never the provider) then adds `end_session_endpoint` to the discovery document it
+serves and, on `GET /harness/end-session`, removes the generated DID from the allow file, waits for the production sweeper to
+deliver the logout tokens, and redirects to the registered `post_logout_redirect_uri` with `state`. The sweeper posts to the
+suite over the docker network, so the run gives the suite's nginx a throwaway certificate and the harness trusts it
+(`logout_trust_roots`, which also permits private endpoints for that process only). `PROJECT` names the compose project, so a
+run does not touch another run's containers. The trigger is one-shot per process.
+
 ## What to expect
 
 See [`expected-results.md`](expected-results.md): Basic OP passes; Config OP has exactly one failure,
-`OIDCCCheckDiscEndpointIdTokenSigningAlgValuesSupported` (RS256 is not listed: no RSA, a maintainers' decision, note §3.13).
+`OIDCCCheckDiscEndpointIdTokenSigningAlgValuesSupported` (RS256 is not listed: no RSA, a maintainers' decision, note §3.13). Back-channel logout OP: both modules fail without the trigger (no `end_session_endpoint`) and pass with it.

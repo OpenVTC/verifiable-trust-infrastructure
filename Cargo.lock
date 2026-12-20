@@ -12837,6 +12837,7 @@ version = "0.1.0"
 dependencies = [
  "affinidi-rate-limit",
  "anyhow",
+ "async-trait",
  "axum",
  "base64 0.23.1",
  "clap",
@@ -12844,6 +12845,7 @@ dependencies = [
  "http-body-util",
  "multibase",
  "rand 0.10.2",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

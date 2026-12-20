@@ -2119,3 +2119,225 @@ async fn step_4a_a_full_sign_in_is_counted_from_start_to_tokens() {
         assert!(!text.contains(secret), "{secret} leaked into the metrics");
     }
 }
+
+// ── key rotation (task 3d; note §3.8, assumptions A9, C4, K1 to K4) ─────────
+
+/// The bundle a VTA rotation exports: every slot has a new key, the ids stay.
+fn rotated_bundle() -> DidSecretsBundle {
+    let mut b = bundle();
+    for (i, s) in b.secrets.iter_mut().enumerate() {
+        let mut bytes = s.key_type.multicodec_private().to_vec();
+        bytes.extend_from_slice(&[0x40 + i as u8; 32]);
+        s.private_key_multibase = multibase::encode(multibase::Base::Base58Btc, bytes);
+    }
+    b
+}
+
+/// The provider after `keys import` and a restart: the same store, allow list
+/// and subject secret, the keys rebuilt from the imported keyring (`TokenKeys`
+/// is built at start, as its documentation says).
+fn restart_with(op: &mut Op, ring: &ProviderKeyring) {
+    let st = Arc::new(
+        OpState::new(
+            OpSettings {
+                issuer: ORIGIN.into(),
+                tokens: TokensConfig::default(),
+                clients: clients(),
+                service_did: SERVICE_DID.into(),
+                service_name: "Example sign-in".into(),
+                link_host: LINK_HOST.into(),
+            },
+            op.h.store.clone(),
+            op.h.admission.clone(),
+            TokenKeys::from_keyring(ring).unwrap(),
+            ring.subject_secret().clone(),
+            op.h.door.clone(),
+        )
+        .with_metrics(op.h.host.metrics().clone()),
+    );
+    let signin = Arc::new(SigninState::new(op.h.door.clone(), LINK_HOST.into()));
+    op.app = router(op.h.door.clone())
+        .merge(signin_routes(signin))
+        .merge(op::router(st.clone()));
+    op.st = st;
+}
+
+fn kid_of(jwt: &str) -> String {
+    let header: Value =
+        serde_json::from_slice(&B64.decode(jwt.split('.').next().unwrap()).unwrap()).unwrap();
+    header["kid"].as_str().unwrap().to_string()
+}
+
+fn kids(jwks: &Value) -> Vec<String> {
+    jwks["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["kid"].as_str().unwrap().to_string())
+        .collect()
+}
+
+async fn served_jwks(op: &Op) -> Value {
+    raw(&op.app, Method::GET, "/jwks.json", &[], None)
+        .await
+        .json()
+}
+
+#[tokio::test]
+async fn key_rotation_keeps_old_tokens_verifying_until_they_expire_and_new_tokens_use_the_new_kid()
+{
+    let mut op = op();
+    let ttl = TokensConfig::default().id_token_ttl_secs;
+    // The provider starts from a keyring this test holds, so the subject secret
+    // survives the import, as it does in the store.
+    let mut ring = ProviderKeyring::new(bundle()).unwrap();
+    restart_with(&mut op, &ring);
+
+    // Tokens signed before the rotation: one from a real sign-in (ES256), and
+    // one per EdDSA name signed with the same key.
+    let before = tokens(&op, &mut Browser::default()).await;
+    let old_es = before["id_token"].as_str().unwrap().to_string();
+    let old_claims = claims_of(&old_es);
+    let claims = json!({"iss": ORIGIN, "sub": "x", "aud": APP, "exp": now_epoch() + ttl, "iat": now_epoch()});
+    let mut old_ed = Vec::new();
+    for alg in ["EdDSA", "Ed25519"] {
+        old_ed.push(
+            op.st
+                .keys()
+                .signer(alg)
+                .unwrap()
+                .sign(&claims)
+                .await
+                .unwrap(),
+        );
+    }
+    let old_kids = kids(&served_jwks(&op).await);
+    assert_eq!(old_kids.len(), 2, "one P-256 and one Ed25519 key");
+    assert!(old_kids.contains(&kid_of(&old_es)));
+    assert!(old_kids.contains(&kid_of(&old_ed[0])));
+
+    // The operator imports the rotated bundle.
+    let t0 = now_epoch();
+    ring.import(
+        rotated_bundle(),
+        t0,
+        vti_oidc_provider::keys::RetirePolicy::KeepFor(ttl),
+    )
+    .unwrap();
+    restart_with(&mut op, &ring);
+
+    // The JWKS lists the new keys and, while they are retained, the old ones.
+    let listed = kids(&served_jwks(&op).await);
+    assert_eq!(listed.len(), 4, "{listed:?}");
+    for old in &old_kids {
+        assert!(listed.contains(old), "old kid {old} still published");
+    }
+    let new_kids: Vec<_> = listed.iter().filter(|k| !old_kids.contains(k)).collect();
+    assert_eq!(new_kids.len(), 2, "two new thumbprints");
+
+    // Old tokens still verify: against the JWKS by `kid`, and by the provider.
+    // Their `exp` is no later than the time the old keys stay published.
+    let exp = old_claims["exp"].as_u64().unwrap();
+    assert!(
+        exp <= t0 + ttl,
+        "a token signed before the import expires by drop_after"
+    );
+    for t in std::iter::once(&old_es).chain(old_ed.iter()) {
+        assert!(op.st.keys().verify_own(t, now_epoch()).is_some(), "{t}");
+        assert!(op.st.keys().verify_own(t, t0 + ttl - 1).is_some());
+        // Not one second past `drop_after`: the retired key leaves the JWKS.
+        assert!(op.st.keys().verify_own(t, t0 + ttl).is_none());
+    }
+    assert_eq!(kids(&op.st.keys().jwks(t0 + ttl - 1)).len(), 4);
+    let after_drop = kids(&op.st.keys().jwks(t0 + ttl));
+    assert_eq!(after_drop.len(), 2);
+    assert!(after_drop.iter().all(|k| new_kids.contains(&k)));
+
+    // New tokens: the new `kid`, verifying, and the same `sub` (the subject
+    // secret does not change in a rotation).
+    let new_es = tokens(&op, &mut Browser::default()).await["id_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!old_kids.contains(&kid_of(&new_es)));
+    assert!(new_kids.contains(&&kid_of(&new_es)));
+    assert!(op.st.keys().verify_own(&new_es, now_epoch()).is_some());
+    assert_eq!(claims_of(&new_es)["sub"], old_claims["sub"]);
+    for alg in ["EdDSA", "Ed25519"] {
+        let t = op
+            .st
+            .keys()
+            .signer(alg)
+            .unwrap()
+            .sign(&claims)
+            .await
+            .unwrap();
+        assert!(new_kids.contains(&&kid_of(&t)));
+        assert!(!old_kids.contains(&kid_of(&t)));
+        assert!(op.st.keys().verify_own(&t, now_epoch()).is_some());
+    }
+}
+
+#[tokio::test]
+async fn key_rotation_with_drop_old_keys_unpublishes_the_old_keys_at_once() {
+    let mut op = op();
+    let old = tokens(&op, &mut Browser::default()).await["id_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut ring = ProviderKeyring::new(bundle()).unwrap();
+    ring.import(
+        rotated_bundle(),
+        now_epoch(),
+        vti_oidc_provider::keys::RetirePolicy::DropNow,
+    )
+    .unwrap();
+    restart_with(&mut op, &ring);
+
+    let listed = kids(&served_jwks(&op).await);
+    assert_eq!(listed.len(), 2, "only the new keys: {listed:?}");
+    assert!(!listed.contains(&kid_of(&old)));
+    assert!(op.st.keys().verify_own(&old, now_epoch()).is_none());
+    // And the old token is no longer an acceptable `id_token_hint`.
+    let r = Browser::default()
+        .authorize(&op, &q(&[("id_token_hint", &old)]))
+        .await;
+    assert_eq!(r.param("error").as_deref(), Some("invalid_request"));
+}
+
+#[tokio::test]
+async fn a_second_rotation_keeps_the_first_retired_keys_until_their_own_time() {
+    let ttl = TokensConfig::default().id_token_ttl_secs;
+    let t0 = now_epoch();
+    let mut ring = ProviderKeyring::new(bundle()).unwrap();
+    let first = TokenKeys::from_keyring(&ring).unwrap();
+    ring.import(
+        rotated_bundle(),
+        t0,
+        vti_oidc_provider::keys::RetirePolicy::KeepFor(ttl),
+    )
+    .unwrap();
+    let mut third = rotated_bundle();
+    for (i, s) in third.secrets.iter_mut().enumerate() {
+        let mut bytes = s.key_type.multicodec_private().to_vec();
+        bytes.extend_from_slice(&[0x77 + i as u8; 32]);
+        s.private_key_multibase = multibase::encode(multibase::Base::Base58Btc, bytes);
+    }
+    // A second rotation half way through the retention window.
+    ring.import(
+        third,
+        t0 + ttl / 2,
+        vti_oidc_provider::keys::RetirePolicy::KeepFor(ttl),
+    )
+    .unwrap();
+    let keys = TokenKeys::from_keyring(&ring).unwrap();
+    assert_eq!(kids(&keys.jwks(t0 + ttl / 2)).len(), 6);
+    // The first set leaves at its own drop_after; the second set stays.
+    assert_eq!(kids(&keys.jwks(t0 + ttl)).len(), 4);
+    assert_eq!(kids(&keys.jwks(t0 + ttl / 2 + ttl)).len(), 2);
+    let old = first.signer("ES256").unwrap();
+    let claims = json!({"iss": ORIGIN, "sub": "x", "aud": APP, "exp": t0 + ttl, "iat": t0});
+    let t = old.sign(&claims).await.unwrap();
+    assert!(keys.verify_own(&t, t0 + ttl - 1).is_some());
+    assert!(keys.verify_own(&t, t0 + ttl).is_none());
+}

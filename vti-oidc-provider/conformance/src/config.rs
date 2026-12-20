@@ -29,6 +29,34 @@ pub struct HarnessConfig {
     /// own file never needs it and the start-up check rejects any entry.
     #[serde(default)]
     pub extra_allow_dids: Vec<String>,
+    /// Back-channel logout run (plan step 5): the harness-only stand-in for an
+    /// `end_session_endpoint`. Absent, the harness adds no route and the
+    /// provider's discovery document is served unchanged.
+    #[serde(default)]
+    pub logout_trigger: Option<LogoutTrigger>,
+    /// PEM files the sweeper trusts, besides the system roots, when it posts a
+    /// logout token (the suite's self-signed certificate). Naming any also
+    /// permits private-network endpoints for this process, as the suite is
+    /// reached over the docker network.
+    #[serde(default)]
+    pub logout_trust_roots: Vec<std::path::PathBuf>,
+}
+
+/// The harness-only logout trigger (never a provider route): a GET on
+/// `/harness/end-session` removes the generated DID from the allow file, waits
+/// for the provider's sweeper to deliver the logout tokens, then redirects.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogoutTrigger {
+    /// The `post_logout_redirect_uri` values the trigger will redirect to.
+    pub post_logout_redirect_uris: Vec<String>,
+    /// How long the trigger waits for delivery before answering `504`.
+    #[serde(default = "default_wait")]
+    pub wait_secs: u64,
+}
+
+fn default_wait() -> u64 {
+    90
 }
 
 fn default_listen() -> String {
@@ -59,6 +87,12 @@ pub struct HarnessClient {
     pub id_token_signed_response_alg: String,
     #[serde(default)]
     pub refresh_tokens: bool,
+    /// Back-channel logout (plan step 5): where the sweeper posts the token.
+    #[serde(default)]
+    pub backchannel_logout_uri: Option<String>,
+    /// The longest session the app keeps, in seconds.
+    #[serde(default)]
+    pub backchannel_logout_session_secs: Option<u64>,
 }
 
 // `Debug` is written by hand: the secret is a test value, but a derived `Debug`
@@ -83,6 +117,11 @@ impl std::fmt::Debug for HarnessClient {
                 &self.id_token_signed_response_alg,
             )
             .field("refresh_tokens", &self.refresh_tokens)
+            .field("backchannel_logout_uri", &self.backchannel_logout_uri)
+            .field(
+                "backchannel_logout_session_secs",
+                &self.backchannel_logout_session_secs,
+            )
             .finish()
     }
 }
@@ -112,9 +151,9 @@ impl HarnessClient {
             groups: false,
             email: "none".into(),
             synthetic_email_domain: None,
-            backchannel_logout_uri: None,
+            backchannel_logout_uri: self.backchannel_logout_uri.clone(),
             backchannel_logout_session_required: true,
-            backchannel_logout_session_secs: None,
+            backchannel_logout_session_secs: self.backchannel_logout_session_secs,
         }
     }
 }

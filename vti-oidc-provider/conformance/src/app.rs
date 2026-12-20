@@ -11,6 +11,7 @@ use vti_oidc_provider::admission::{AllowList, parse_allow_list};
 use vti_oidc_provider::config::TokensConfig;
 use vti_oidc_provider::http::{Door, router};
 use vti_oidc_provider::keys::ProviderKeyring;
+use vti_oidc_provider::logout::{HttpTransport, LogoutSweeper, LogoutTransport};
 use vti_oidc_provider::oob_host::{HostSettings, ProviderOobHost};
 use vti_oidc_provider::op::{self, OpSettings, OpState};
 use vti_oidc_provider::signer::TokenKeys;
@@ -19,6 +20,7 @@ use vti_oidc_provider::store::ProviderStore;
 
 use crate::config::HarnessConfig;
 use crate::fixtures::{Fixtures, random_bundle};
+use crate::trigger::{END_SESSION_PATH, Trigger, discovery, end_session};
 use crate::wallet::{Wallet, authorize};
 
 /// The running harness: the router and what keeps its files alive.
@@ -26,6 +28,8 @@ pub struct Built {
     pub router: Router,
     pub person_did: String,
     pub state: Arc<OpState>,
+    /// The production back-channel logout sweeper (run it with `run`).
+    pub sweeper: Arc<LogoutSweeper>,
     _dir: tempfile::TempDir,
 }
 
@@ -36,6 +40,19 @@ pub struct Built {
 /// A bad configuration, or an allow list naming a DID this process did not
 /// generate (the harness then refuses to start).
 pub async fn build(cfg: &HarnessConfig) -> anyhow::Result<Built> {
+    build_with(cfg, Arc::new(HttpTransport::process_default())).await
+}
+
+/// [`build`], with the transport the sweeper delivers logout tokens through
+/// (tests give a fake app).
+///
+/// # Errors
+///
+/// As [`build`].
+pub async fn build_with(
+    cfg: &HarnessConfig,
+    transport: Arc<dyn LogoutTransport>,
+) -> anyhow::Result<Built> {
     let host = cfg.host()?;
     let dir = tempfile::tempdir()?;
     let fixtures = Fixtures::generate();
@@ -67,7 +84,7 @@ pub async fn build(cfg: &HarnessConfig) -> anyhow::Result<Built> {
     .map_err(|e| anyhow::anyhow!("the service key: {e}"))?;
 
     let store = ProviderStore::open(dir.path())?;
-    let admission = Arc::new(AllowList::new(Some(allow_path)));
+    let admission = Arc::new(AllowList::new(Some(allow_path.clone())));
     let tokens = TokensConfig::default();
     let provider_host = ProviderOobHost::new(
         HostSettings {
@@ -111,6 +128,7 @@ pub async fn build(cfg: &HarnessConfig) -> anyhow::Result<Built> {
         .merge(signin_routes(signin))
         .merge(op::router(state.clone()));
 
+    let sweeper = Arc::new(LogoutSweeper::new(state.clone(), transport));
     let wallet = Arc::new(Wallet {
         inner: production.clone(),
         person: fixtures.person.clone(),
@@ -120,14 +138,33 @@ pub async fn build(cfg: &HarnessConfig) -> anyhow::Result<Built> {
         session_secs,
     });
     // `/authorize` goes through the layer; everything else is the production router.
-    let router = Router::new()
+    let mut router = Router::new()
         .route("/authorize", get(authorize).post(authorize))
-        .with_state(wallet)
-        .fallback_service(production);
+        .with_state(wallet);
+    // The harness-only logout trigger, only when the configuration asks.
+    if let Some(t) = &cfg.logout_trigger {
+        let trigger = Arc::new(Trigger {
+            inner: production.clone(),
+            state: state.clone(),
+            issuer: cfg.issuer.clone(),
+            person_did: fixtures.person.did.clone(),
+            allow_path: allow_path.clone(),
+            post_logout_redirect_uris: t.post_logout_redirect_uris.clone(),
+            wait: std::time::Duration::from_secs(t.wait_secs),
+        });
+        router = router.merge(
+            Router::new()
+                .route(END_SESSION_PATH, get(end_session))
+                .route("/.well-known/openid-configuration", get(discovery))
+                .with_state(trigger),
+        );
+    }
+    let router = router.fallback_service(production);
     Ok(Built {
         router,
         person_did: fixtures.person.did,
         state,
+        sweeper,
         _dir: dir,
     })
 }
@@ -137,6 +174,7 @@ pub async fn serve(built: Built, addr: SocketAddr) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     tracing::warn!("{}", crate::BANNER);
     tracing::info!(%addr, "serving");
+    tokio::spawn(built.sweeper.clone().run());
     let sweep = built.state.clone();
     tokio::spawn(async move {
         loop {

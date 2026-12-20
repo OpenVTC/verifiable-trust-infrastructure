@@ -23,6 +23,9 @@ axum layer on `/authorize` that plays the page and the wallet for DIDs it genera
 - **It prints a banner** (`BANNER`) at start-up and in `--help`. Do not remove it.
 - **It adds no behaviour to the production code.** The layer calls the production router in-process; a failure it cannot
   play (`502` with the reason) is a finding about the provider, not a reason to special-case the harness.
+- **The logout trigger is the harness's.** It lives in `src/trigger.rs`, behind `[logout_trigger]`, and only removes the generated DID
+  from the file; the logout itself is the production sweeper. Results with it are "the logout path", not support for RP-initiated
+  logout (assumptions B1, B2).
 - **Lifted limits** (assumption H4): the per-address limits of the door are `0` so one suite run from one address does not
   hit them. Everything else is production configuration.
 
@@ -33,10 +36,12 @@ axum layer on `/authorize` that plays the page and the wallet for DIDs it genera
 | `src/config.rs` | `harness.toml`: listen, issuer, static clients (secret in clear, hashed here) |
 | `src/fixtures.rs` | `Party` (a generated `did:key`), `Fixtures::check_allow_list`, `random_bundle` (provider DID secrets) |
 | `src/wallet.rs` | the `/authorize` layer: forwards, then plays the page (`request`, `redeem`) and the wallet (`claim`, `prove`+`identify`, `respond`+`grant`), posts "Continue" to `/authorize/resume`, and returns that redirect with every cookie |
-| `src/app.rs` | `build` (provider + layer) and `serve` |
+| `src/app.rs` | `build` / `build_with` (provider + layer; `build_with` takes the logout transport, tests give a fake app) and `serve` (also runs the production `LogoutSweeper`) |
+| `src/trigger.rs` | the harness-only logout trigger (`[logout_trigger]`): discovery gains `end_session_endpoint`, `GET /harness/end-session` withdraws the generated DID, waits for the sweeper's delivery, redirects. Absent unless configured; never a provider route |
 | `src/main.rs` | the binary |
 | `tests/harness.rs` | the start-up refusals, a full authorization, session reuse, pass-through |
-| `plans/*.in`, `harness.toml.in` | templates the runbook renders |
+| `tests/logout_trigger.rs` | the trigger is off unless configured; when on, a withdrawal makes the sweeper deliver a token matching the ID token's `sub` and `sid` |
+| `plans/*.in`, `harness.toml.in`, `harness-bcl.toml.in` | templates the runbook renders |
 | `scripts/run-suite.sh` | runs the suite from its published images against the harness |
 | `expected-results.md` | what the last suite run produced and what was expected |
 

@@ -13,6 +13,7 @@
 pub mod app;
 pub mod config;
 pub mod fixtures;
+pub mod trigger;
 pub mod wallet;
 
 /// What the binary prints at start-up, and what a log reader should look for.

@@ -44,6 +44,54 @@ unknown parameters, `login_hint`, `ui_locales`, `claims_locales`, `oidcc-respons
 
 So the provider claims neither the Basic OP nor the Config OP certification profile.
 
+## Back-Channel Logout OP (`oidcc-backchannel-rp-initiated-logout-certification-test-plan[client_registration=static_client][response_type=code]`)
+
+Run 2026-12-19 by `scripts/run-suite.sh --plan bcl` and `--plan bcl-plain` on the harness at the commit that adds the
+logout trigger, suite release `v5.3.5` (source `246b2c14b8562012b02d0ac462d667fe49e1a937`), the same image digests as the
+table above. Not a certification run (see B1 to B6 in the assumptions).
+
+The suite has one OP back-channel logout plan, with two modules. Its logout is RP-initiated (the browser goes to the
+discovery document's `end_session_endpoint`), and the provider has none: its logout starts from a DID withdrawal or "Not
+me" (note §1, plan step 5). So the plan was run twice.
+
+**Run 1, `bcl-plain`: the provider as it is, no trigger. 0 passed, 2 failed.** The expected result: the failures are the
+one missing endpoint.
+
+| Module | Result | Why |
+|---|---|---|
+| `oidcc-backchannel-logout-discovery-endpoint-verification` | FAILED (1 condition) | `CheckDiscEndSessionEndpoint`: "end_session_endpoint: URL not found". `backchannel_logout_supported`, `backchannel_logout_session_supported` and the HTTPS check passed |
+| `oidcc-backchannel-rp-initiated-logout` | FAILED (INTERRUPTED) | `BuildRedirectToEndSessionEndpoint`: "Couldn't find end_session endpoint", after the first authorization, token exchange and ID token checks (including `sid`) passed |
+
+So the provider does not claim the Back-Channel OP profile, as it does not claim Basic or Config OP.
+
+**Run 2, `bcl`: with the harness-only logout trigger. 2 passed, 0 failed, 0 warning, 0 REVIEW, 0 skipped modules.** The
+harness adds `end_session_endpoint` to the discovery document it serves and, on that URL, withdraws the generated DID
+from the allow file and waits for the production sweeper to deliver (assumption B2). What this shows is the logout path
+(standing, sweeper, token, delivery over the hardened client), not that the provider supports RP-initiated logout.
+
+| Module | Result | Checks that ran |
+|---|---|---|
+| `oidcc-backchannel-logout-discovery-endpoint-verification` | PASSED (8 SUCCESS) | all endpoints HTTPS; `backchannel_logout_supported`; `backchannel_logout_session_supported` (the provider's real values); `end_session_endpoint` (the harness's) |
+| `oidcc-backchannel-rp-initiated-logout` | PASSED (79 SUCCESS, 14 INFO) | authorization, token, ID token incl. `nonce`, userinfo; then at the logout request: TLS 1.3 (and a secure TLS 1.2 cipher check), only expected parameters, logout token signature, `iss`/`aud`/`iat`/`jti`/`events` claims, `sub` and `sid` equal the ID token's, no `nonce`, `sub` or `sid` present; the post-logout redirect carries the same `state` and no unexpected parameter; the second authorization (`prompt=none`) returns `login_required` |
+
+The INFO entries are skipped checks with nothing to check: the client has no JWKS (encrypted ID or logout token checks, the
+provider never encrypts), no refresh token (the client has none), and the web runner's waits. The suite notes "Skipping
+unknown claim: sid" while validating standard claims, which is informational. Delivery came about 2 s after the
+withdrawal; the sweeper's 15 s period would add at most 15 s (assumption B5). The suite does not check the logout token's
+`typ` header in this release; the provider's own `tests/logout.rs` holds `logout+jwt`.
+
+Not run: the suite's other logout plans (RP-initiated, front-channel, session management: the provider supports none),
+the RP-side back-channel plans (they test relying parties, not this provider), dynamic registration and
+`response_type=code id_token` (the provider has neither), a logout from "Not me", and retry or backoff against a failing
+app (the provider's `tests/logout.rs` covers them with a fake app).
+
+## Key rotation
+
+The suite's `oidcc-server-rotate-keys` module is in neither plan run here (assumption H10), so the runs above exercise no
+rotation. Rotation is covered by the provider's own tests in `tests/oidc.rs` (task 3d, assumptions K1 to K4): a second bundle
+gives new `kid`s, an old token verifies against the JWKS until its `drop_after`, the JWKS lists old and new keys while the
+old ones are retained, `--drop-old-keys` unpublishes them at once, and new tokens use the new `kid` with an unchanged `sub`.
+
 ## Reproducing
 
 Run `scripts/run-suite.sh` (README). The suite's own runner exits non-zero on any non-`PASSED` module and prints a
