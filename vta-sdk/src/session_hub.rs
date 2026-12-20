@@ -96,7 +96,19 @@ pub struct SessionHub {
     /// Each claim carries the generation of the attach that made it, so a
     /// detach releases only its own attach: a late teardown for an attach that
     /// has already been released cannot reach a newer one for the same DID.
-    attached: Mutex<HashMap<String, u64>>,
+    /// Shared with the detach and shutdown tasks, which outlive their callers.
+    attached: Arc<Mutex<HashMap<String, Claim>>>,
+    /// The hub's shutdown, once started: every caller awaits the one task.
+    shutting_down: Mutex<Option<tokio::sync::watch::Receiver<()>>>,
+}
+
+/// One attach's claim on a DID.
+struct Claim {
+    /// Which attach made it.
+    generation: u64,
+    /// Its detach, once started: every detach of this attach awaits the one
+    /// task (see [`SessionHub::detach`]).
+    detaching: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 /// Generations for [`SessionHub`] claims; unique within the process.
@@ -110,8 +122,12 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 /// 0.58 a dial is bounded by the authentication timeout (10s,
 /// `DEFAULT_AUTH_TIMEOUT`), the upgrade (30s, `WEBSOCKET_CONNECT_TIMEOUT`)
 /// and the live-delivery request it sends on connect (10s to pack, 5s to
-/// write): 55s at most. A connected transport exits at once.
-pub(crate) const TRANSPORT_EXIT_BOUND: Duration = Duration::from_secs(60);
+/// write): 55s. Seeing `Stop`, it closes its socket within 5s
+/// (`close_bounded`). That is 60s; this leaves 15s of margin over it. It does
+/// not cover the transport's `select!` picking a ready reconnect tick over a
+/// queued `Stop` and starting a second dial: that wait can exceed this, and is
+/// logged when it does. A connected transport exits at once.
+pub(crate) const TRANSPORT_EXIT_BOUND: Duration = Duration::from_secs(75);
 
 /// Wait until the DIDComm websocket transport behind `state` has exited.
 ///
@@ -221,7 +237,8 @@ impl SessionHub {
         Ok(Arc::new(Self {
             tdk,
             atm,
-            attached: Mutex::new(HashMap::new()),
+            attached: Arc::new(Mutex::new(HashMap::new())),
+            shutting_down: Mutex::new(None),
         }))
     }
 
@@ -287,7 +304,13 @@ impl SessionHub {
             if attached.contains_key(did) {
                 return Err(HubError::AlreadyAttached(did.to_string()));
             }
-            attached.insert(did.to_string(), generation);
+            attached.insert(
+                did.to_string(),
+                Claim {
+                    generation,
+                    detaching: None,
+                },
+            );
         }
         // From here the claim, the secrets and the profile are this attach's:
         // if the future is dropped before it returns, release them.
@@ -304,8 +327,8 @@ impl SessionHub {
                 // release the claim as well, or the DID is unusable until the
                 // process restarts. The claim goes last, so no other attach
                 // can start on this DID while this one is still cleaning up.
-                self.evict_secrets(&secret_ids).await;
-                self.release_claim(did, generation).await;
+                evict_secrets(&self.tdk, &secret_ids).await;
+                release_claim(&self.attached, did, generation).await;
                 teardown.disarm();
                 return Err(e);
             }
@@ -354,43 +377,43 @@ impl SessionHub {
     /// claimed by another attach, nothing is touched. The claim is released
     /// last, so no newer attach can register a profile or secrets for the DID
     /// while this one is still removing its own.
+    ///
+    /// Single owner: the first call spawns the work as a task (recorded with
+    /// `connect_teardown`, so a settle waits for it) and every call for the
+    /// same attach, the first included, awaits that task. Cancelling a caller
+    /// never cancels the detach, and a second caller never starts a second
+    /// detach that, finding the transport already stopped, would have nothing
+    /// to wait on.
     pub(crate) async fn detach(&self, did: &str, secret_ids: &[String], generation: u64) {
-        if self.attached.lock().await.get(did) != Some(&generation) {
-            return;
-        }
-
-        // Taken before the stop: once stopped, the profile no longer hands
-        // the receiver out.
-        let state = match self.atm.find_profile(did).await {
-            Some(profile) => profile.connection_state().await,
-            None => None,
+        let running = {
+            let mut attached = self.attached.lock().await;
+            let Some(claim) = attached.get_mut(did) else {
+                return;
+            };
+            if claim.generation != generation {
+                return;
+            }
+            match &claim.detaching {
+                Some(running) => running.clone(),
+                None => {
+                    let running = crate::connect_teardown::spawn_recorded(
+                        &tokio::runtime::Handle::current(),
+                        did,
+                        detach_attach(
+                            Arc::clone(&self.atm),
+                            Arc::clone(&self.tdk),
+                            Arc::clone(&self.attached),
+                            did.to_string(),
+                            secret_ids.to_vec(),
+                            generation,
+                        ),
+                    );
+                    claim.detaching = Some(running.clone());
+                    running
+                }
+            }
         };
-
-        // `profile_remove` sends `Stop` to the websocket transport task and
-        // drops it out of the ATM's map. This is the only thing that ends that
-        // task: it owns a `Sender` for its own command channel, so the channel
-        // never closes on its own.
-        match self.atm.profile_remove(did).await {
-            Ok(true) => debug!(did, "identity detached from the hub"),
-            // Registered by `attach`, so absent here means someone removed it
-            // behind our back — worth a word, since a socket may be orphaned.
-            Ok(false) => warn!(did, "identity was not registered with the ATM at detach"),
-            Err(e) => warn!(did, "could not detach identity cleanly: {e}"),
-        }
-        // `Stop` is only queued; a transport part way through a dial sees it
-        // when the dial ends, and may open its socket first.
-        wait_for_transport_exit(did, state).await;
-
-        self.evict_secrets(secret_ids).await;
-        self.release_claim(did, generation).await;
-    }
-
-    /// Release the claim on `did` if `generation` still holds it.
-    async fn release_claim(&self, did: &str, generation: u64) {
-        let mut attached = self.attached.lock().await;
-        if attached.get(did) == Some(&generation) {
-            attached.remove(did);
-        }
+        crate::connect_teardown::finished(running).await;
     }
 
     /// A [`Teardown`](crate::connect_teardown::Teardown) that detaches the
@@ -420,15 +443,6 @@ impl SessionHub {
         })
     }
 
-    /// Remove `secret_ids` from the shared resolver. A hub outlives the
-    /// identities on it, so a detached identity's keys must not stay reachable
-    /// to whatever is still running on the hub.
-    async fn evict_secrets(&self, secret_ids: &[String]) {
-        for id in secret_ids {
-            self.tdk().secrets_resolver().remove_secret(id).await;
-        }
-    }
-
     /// Shut the hub down: stop every remaining identity's websocket and stop the
     /// ATM's background tasks.
     ///
@@ -436,27 +450,120 @@ impl SessionHub {
     /// only they can drain in-flight waiters. This is the backstop for whatever
     /// is left, and it is bounded (see `ATM::graceful_shutdown`).
     ///
-    /// Returns once every transport it stopped has exited (each bounded by
-    /// [`TRANSPORT_EXIT_BOUND`]), not merely been told to stop.
+    /// Returns once every transport it stopped has exited (each wait bounded
+    /// at 75s), not merely been told to stop. Runs once: the first call spawns
+    /// it, and every call awaits that, so cancelling a caller does not cancel
+    /// it and a second call does not return early.
     pub async fn shutdown(&self) {
-        let remaining: Vec<String> = self.attached.lock().await.keys().cloned().collect();
-        if !remaining.is_empty() {
-            debug!(
-                remaining = remaining.len(),
-                "hub shutdown with identities still attached — stopping their transports"
-            );
-        }
-        let mut states = Vec::with_capacity(remaining.len());
-        for did in remaining {
-            if let Some(profile) = self.atm.find_profile(&did).await {
-                states.push((did, profile.connection_state().await));
+        let running = {
+            let mut shutting_down = self.shutting_down.lock().await;
+            match &*shutting_down {
+                Some(running) => running.clone(),
+                None => {
+                    let (done, running) = tokio::sync::watch::channel(());
+                    let atm = Arc::clone(&self.atm);
+                    let attached = Arc::clone(&self.attached);
+                    tokio::spawn(async move {
+                        let _done = done;
+                        shut_down_hub(atm, attached).await;
+                    });
+                    *shutting_down = Some(running.clone());
+                    running
+                }
             }
+        };
+        crate::connect_teardown::finished(running).await;
+    }
+}
+
+/// The body of [`SessionHub::detach`], run once per attach as its own task.
+async fn detach_attach(
+    atm: Arc<ATM>,
+    tdk: Arc<TDKSharedState>,
+    attached: Arc<Mutex<HashMap<String, Claim>>>,
+    did: String,
+    secret_ids: Vec<String>,
+    generation: u64,
+) {
+    let did = did.as_str();
+    // Taken before the stop: once stopped, the profile no longer hands the
+    // receiver out.
+    let state = match atm.find_profile(did).await {
+        Some(profile) => profile.connection_state().await,
+        None => None,
+    };
+
+    // `profile_remove` sends `Stop` to the websocket transport task and drops
+    // it out of the ATM's map. This is the only thing that ends that task: it
+    // owns a `Sender` for its own command channel, so the channel never closes
+    // on its own.
+    match atm.profile_remove(did).await {
+        Ok(true) => debug!(did, "identity detached from the hub"),
+        // Registered by `attach`, so absent here means someone removed it
+        // behind our back — worth a word, since a socket may be orphaned.
+        Ok(false) => warn!(did, "identity was not registered with the ATM at detach"),
+        Err(e) => warn!(did, "could not detach identity cleanly: {e}"),
+    }
+    // `Stop` is only queued; a transport part way through a dial sees it when
+    // the dial ends, and may open its socket first.
+    wait_for_transport_exit(did, state).await;
+
+    evict_secrets(&tdk, &secret_ids).await;
+    release_claim(&attached, did, generation).await;
+}
+
+/// The body of [`SessionHub::shutdown`], run once as its own task.
+async fn shut_down_hub(atm: Arc<ATM>, attached: Arc<Mutex<HashMap<String, Claim>>>) {
+    let (remaining, detaching): (Vec<String>, Vec<tokio::sync::watch::Receiver<()>>) = {
+        let attached = attached.lock().await;
+        (
+            attached.keys().cloned().collect(),
+            attached
+                .values()
+                .filter_map(|c| c.detaching.clone())
+                .collect(),
+        )
+    };
+    if !remaining.is_empty() {
+        debug!(
+            remaining = remaining.len(),
+            "hub shutdown with identities still attached — stopping their transports"
+        );
+    }
+    let mut states = Vec::with_capacity(remaining.len());
+    for did in remaining {
+        if let Some(profile) = atm.find_profile(&did).await {
+            states.push((did, profile.connection_state().await));
         }
-        self.atm.graceful_shutdown().await;
-        for (did, state) in states {
-            wait_for_transport_exit(&did, state).await;
-        }
-        self.attached.lock().await.clear();
+    }
+    atm.graceful_shutdown().await;
+    for (did, state) in states {
+        wait_for_transport_exit(&did, state).await;
+    }
+    // A detach already running holds the receiver of the transport it stopped.
+    for running in detaching {
+        crate::connect_teardown::finished(running).await;
+    }
+    attached.lock().await.clear();
+}
+
+/// Release the claim on `did` if `generation` still holds it.
+async fn release_claim(attached: &Mutex<HashMap<String, Claim>>, did: &str, generation: u64) {
+    let mut attached = attached.lock().await;
+    if attached
+        .get(did)
+        .is_some_and(|c| c.generation == generation)
+    {
+        attached.remove(did);
+    }
+}
+
+/// Remove `secret_ids` from the shared resolver. A hub outlives the identities
+/// on it, so a detached identity's keys must not stay reachable to whatever is
+/// still running on the hub.
+async fn evict_secrets(tdk: &TDKSharedState, secret_ids: &[String]) {
+    for id in secret_ids {
+        tdk.secrets_resolver().remove_secret(id).await;
     }
 }
 
@@ -687,7 +794,10 @@ mod tests {
     struct TestMediator {
         did: String,
         answer: Arc<std::sync::Mutex<Answer>>,
-        release: Arc<tokio::sync::Notify>,
+        /// Whether websocket upgrades are held.
+        hold: Arc<std::sync::atomic::AtomicBool>,
+        /// Closes the websocket connections open now.
+        kick: Arc<tokio::sync::Notify>,
         open: Arc<std::sync::atomic::AtomicUsize>,
         ws_dials: Arc<std::sync::atomic::AtomicUsize>,
         ws_open: Arc<std::sync::atomic::AtomicUsize>,
@@ -706,15 +816,17 @@ mod tests {
             let me = Self {
                 did: String::new(),
                 answer: Arc::new(std::sync::Mutex::new(answer)),
-                release: Arc::new(tokio::sync::Notify::new()),
+                hold: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                kick: Arc::new(tokio::sync::Notify::new()),
                 open: Arc::new(AtomicUsize::new(0)),
                 ws_dials: Arc::new(AtomicUsize::new(0)),
                 ws_open: Arc::new(AtomicUsize::new(0)),
                 ws_max_open: Arc::new(AtomicUsize::new(0)),
             };
-            let (answer, release, open, ws_dials, ws_open, ws_max_open) = (
+            let (answer, hold, kick, open, ws_dials, ws_open, ws_max_open) = (
                 Arc::clone(&me.answer),
-                Arc::clone(&me.release),
+                Arc::clone(&me.hold),
+                Arc::clone(&me.kick),
                 Arc::clone(&me.open),
                 Arc::clone(&me.ws_dials),
                 Arc::clone(&me.ws_open),
@@ -723,8 +835,9 @@ mod tests {
             tokio::spawn(async move {
                 while let Ok((socket, _)) = listener.accept().await {
                     let answer = *answer.lock().expect("answer");
-                    let (release, open, ws_dials, ws_open, ws_max_open) = (
-                        Arc::clone(&release),
+                    let (hold, kick, open, ws_dials, ws_open, ws_max_open) = (
+                        Arc::clone(&hold),
+                        Arc::clone(&kick),
                         Arc::clone(&open),
                         Arc::clone(&ws_dials),
                         Arc::clone(&ws_open),
@@ -740,7 +853,7 @@ mod tests {
                             let now = ws_open.fetch_add(1, Ordering::SeqCst) + 1;
                             ws_max_open.fetch_max(now, Ordering::SeqCst);
                         }
-                        serve(socket, answer, is_ws, &release).await;
+                        serve(socket, answer, is_ws, &hold, &kick).await;
                         if is_ws {
                             ws_open.fetch_sub(1, Ordering::SeqCst);
                         }
@@ -783,8 +896,22 @@ mod tests {
 
         /// Let a held upgrade (and every later one) through.
         fn release(&self) {
-            self.release.notify_waiters();
-            self.release.notify_one();
+            self.hold.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Let held upgrades through after `delay`.
+        fn release_after(&self, delay: std::time::Duration) {
+            let hold = Arc::clone(&self.hold);
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                hold.store(false, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+
+        /// Hold every upgrade from now on, and close the websockets open now.
+        fn hold_and_kick(&self) {
+            self.hold.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.kick.notify_waiters();
         }
 
         fn count(c: &std::sync::atomic::AtomicUsize) -> usize {
@@ -833,7 +960,8 @@ mod tests {
         mut socket: tokio::net::TcpStream,
         answer: Answer,
         is_ws: bool,
-        release: &tokio::sync::Notify,
+        hold: &std::sync::atomic::AtomicBool,
+        kick: &tokio::sync::Notify,
     ) {
         use futures_util::StreamExt as _;
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -844,18 +972,31 @@ mod tests {
             return;
         }
         if is_ws {
-            // Hold the upgrade until released, noticing if the client leaves.
+            // Hold the upgrade while held, unless the client leaves.
             let mut probe = [0u8; 1];
-            tokio::select! {
-                () = release.notified() => {}
-                _ = async { while matches!(socket.peek(&mut probe).await, Ok(n) if n > 0) {
+            while hold.load(std::sync::atomic::Ordering::SeqCst) {
+                let gone = tokio::time::timeout(
+                    std::time::Duration::from_millis(20),
+                    socket.peek(&mut probe),
+                )
+                .await;
+                if matches!(gone, Ok(Ok(0)) | Ok(Err(_))) {
+                    return;
+                }
+                if gone.is_ok() {
                     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-                } } => {}
+                }
             }
             if let Ok(mut ws) = tokio_tungstenite::accept_async(socket).await {
-                while let Some(Ok(frame)) = ws.next().await {
-                    if frame.is_close() {
-                        break;
+                let kicked = kick.notified();
+                tokio::pin!(kicked);
+                loop {
+                    tokio::select! {
+                        () = &mut kicked => break,
+                        frame = ws.next() => match frame {
+                            Some(Ok(frame)) if !frame.is_close() => {}
+                            _ => break,
+                        },
                     }
                 }
             }
@@ -964,12 +1105,7 @@ mod tests {
         )
         .await;
         // The slow mediator completes the upgrade a while after the cancel.
-        let release = Arc::clone(&mediator.release);
-        tokio::spawn(async move {
-            tokio::time::sleep(HELD).await;
-            release.notify_waiters();
-            release.notify_one();
-        });
+        mediator.release_after(HELD);
         crate::connect_teardown::settle(&did).await;
 
         mediator
@@ -1064,12 +1200,7 @@ mod tests {
             ),
         )
         .await;
-        let release = Arc::clone(&mediator.release);
-        tokio::spawn(async move {
-            tokio::time::sleep(HELD).await;
-            release.notify_waiters();
-            release.notify_one();
-        });
+        mediator.release_after(HELD);
         crate::connect_teardown::settle(&did).await;
         mediator
             .until("the socket to close", CLOSE_SEEN, |m| m.ws_open() == 0)
@@ -1078,6 +1209,120 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         assert_eq!(mediator.ws_dials(), 1, "nothing dials again");
         assert_eq!(mediator.ws_open(), 0);
+    }
+
+    /// Start `did`'s DIDComm websocket transport on `hub` and leave it
+    /// dialling into the mediator's held upgrade.
+    async fn transport_dialling(
+        hub: &Arc<SessionHub>,
+        did: &str,
+        secrets: Vec<Secret>,
+        mediator: &TestMediator,
+    ) -> (AttachedIdentity, tokio::task::JoinHandle<()>) {
+        let identity = hub
+            .attach(did, secrets, &mediator.did)
+            .await
+            .expect("attach");
+        let (atm, profile) = (Arc::clone(hub.atm()), Arc::clone(&identity.profile));
+        let enabling = tokio::spawn(async move {
+            let _ = atm.profile_enable_websocket(&profile).await;
+        });
+        mediator
+            .until(
+                "the websocket dial",
+                std::time::Duration::from_secs(20),
+                |m| m.ws_dials() == 1,
+            )
+            .await;
+        (identity, enabling)
+    }
+
+    /// The session's error path detaches; its caller's bound fires and drops
+    /// it part way (the transport already stopped, still dialling), and the
+    /// connect's armed teardown detaches again. The second detach joins the
+    /// first rather than starting one with no connection-state receiver left
+    /// to wait on, so `settle` still waits for the socket to close.
+    #[tokio::test]
+    async fn a_detach_cancelled_part_way_is_still_waited_for() {
+        let mediator = TestMediator::start(Answer::UpgradeOnRelease).await;
+        let hub = SessionHub::new().await.expect("build hub");
+        let (did, secrets) = identity(0x36);
+        let (identity, enabling) = transport_dialling(&hub, &did, secrets, &mediator).await;
+
+        mediator.release_after(HELD);
+        // The error-path detach, cut off by the outer bound.
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_millis(200), identity.detach()).await;
+        // The connect's teardown, still armed, fires.
+        drop(identity.arm_teardown());
+        crate::connect_teardown::settle(&did).await;
+
+        mediator
+            .until("the socket to close", CLOSE_SEEN, |m| m.ws_open() == 0)
+            .await;
+        assert!(hub.identities().await.is_empty(), "the claim is released");
+        assert_eq!(mediator.ws_max_open(), 1);
+        enabling.abort();
+        hub.shutdown().await;
+    }
+
+    /// Two clones of a session shut down at once while its transport is
+    /// dialling (the mediator dropped it and holds the reconnect): both
+    /// return only once the socket is closed.
+    #[tokio::test]
+    async fn concurrent_shutdowns_of_clones_both_wait_for_the_socket() {
+        let mediator = TestMediator::start(Answer::UpgradeOnRelease).await;
+        mediator.release();
+        let hub = SessionHub::new().await.expect("build hub");
+        let (did, secrets) = identity(0x37);
+        let session = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            didcomm_connect(&hub, &did, secrets, &mediator),
+        )
+        .await
+        .expect("the connect finishes")
+        .expect("the connect succeeds");
+
+        // The mediator drops the socket and holds the reconnect.
+        mediator.hold_and_kick();
+        mediator
+            .until(
+                "the reconnect dial",
+                std::time::Duration::from_secs(30),
+                |m| m.ws_dials() == 2,
+            )
+            .await;
+        mediator.release_after(HELD);
+
+        let clone = session.clone();
+        let ws_open = Arc::clone(&mediator.ws_open);
+        let open_after = |ws_open: Arc<std::sync::atomic::AtomicUsize>| async move {
+            // The client has dropped its socket; give the close a moment to
+            // reach the mediator, then read it.
+            tokio::time::sleep(CLOSE_SEEN).await;
+            ws_open.load(std::sync::atomic::Ordering::SeqCst)
+        };
+        let first = async {
+            session.shutdown().await;
+            open_after(Arc::clone(&ws_open)).await
+        };
+        let second = async {
+            clone.shutdown().await;
+            open_after(Arc::clone(&ws_open)).await
+        };
+        let started = tokio::time::Instant::now();
+        let (first, second) = tokio::join!(first, second);
+        assert!(
+            started.elapsed() >= HELD,
+            "a shutdown returned before the held dial ended"
+        );
+        assert_eq!(
+            (first, second),
+            (0, 0),
+            "the socket is closed after each shutdown"
+        );
+        assert!(hub.identities().await.is_empty());
+        hub.shutdown().await;
     }
 
     /// A TSP connect cancelled after it dialled the mediator releases the

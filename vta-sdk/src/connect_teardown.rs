@@ -31,17 +31,35 @@
 //! a generation, and a teardown that finds another generation there touches
 //! nothing (see `SessionHub::detach`).
 //!
+//! A detach itself cannot be cancelled part way, and runs once per attach. Its
+//! body is spawned (recorded here, so [`settle`] waits for it), and every
+//! caller of that attach's detach — the session's error path, an armed
+//! teardown that fires because that error path was itself cancelled, several
+//! clones calling `shutdown()` at once — awaits the one task. Otherwise a
+//! cancelled first detach that had already stopped the transport left a
+//! second with no connection-state receiver to wait on, which released the
+//! claim while the transport was still dialling.
+//!
 //! The teardown is spawned rather than aborted because there is nothing to
 //! abort: the resources belong to the ATM and are released only by awaiting
 //! it. A finished session dropped without `shutdown()` is not this module's
 //! business: its `LeakGuard` still reports it.
 //!
-//! What remains, inside affinidi-messaging-sdk and out of reach from here: a
-//! connect cancelled within `profile_enable_websocket`, after
-//! `WebSocketTransport::start` has spawned the transport and before the ATM
-//! has stored that transport's command sender (one uncontended lock await),
-//! leaves a transport nothing can stop, `profile_remove` included; and one
-//! cancelled within `ATM::new` leaves the deletion handler it spawned.
+//! What remains, inside affinidi-messaging-sdk 0.58 and out of reach from here:
+//!
+//! - a connect cancelled within `profile_enable_websocket` after
+//!   `WebSocketTransport::start` has spawned the transport and before the ATM
+//!   has stored that transport's command sender (one uncontended lock await)
+//!   leaves a transport nothing can stop, `profile_remove` included;
+//! - one cancelled after the sender is stored and before the connection-state
+//!   receiver is (`profile_enable_websocket` stores them in that order) leaves
+//!   a transport that is stopped but cannot be waited for;
+//! - when `profile_enable_websocket`'s own ready timeout fires,
+//!   `cleanup_failed_websocket` stops the transport and takes the receiver
+//!   with it, so the detach that follows stops nothing more and cannot wait
+//!   either (the DIDComm session's own 15s bound fires before that 60s one,
+//!   but a caller with a longer bound meets it);
+//! - one cancelled within `ATM::new` leaves the deletion handler it spawned.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -66,9 +84,9 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// How long [`settle`] waits, in all, for the teardowns pending for a DID.
 /// A teardown waits for the DIDComm websocket transport to exit, which is
-/// bounded by `session_hub::TRANSPORT_EXIT_BOUND`; this sits above that, so it
-/// is a backstop rather than an expected wait.
-const SETTLE_TIMEOUT: Duration = Duration::from_secs(75);
+/// bounded by `session_hub::TRANSPORT_EXIT_BOUND` (75s); this sits above that,
+/// so it is a backstop rather than an expected wait.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(90);
 
 fn pending_map() -> std::sync::MutexGuard<'static, HashMap<String, Vec<(u64, watch::Receiver<()>)>>>
 {
@@ -148,23 +166,40 @@ impl Drop for Teardown {
             what = self.what,
             "connect cancelled part way; tearing down what it had started"
         );
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let (done, waiting) = watch::channel(());
-        // Recorded before the spawn, so the task's own removal always finds it.
-        pending_map()
-            .entry(self.did.clone())
-            .or_default()
-            .push((id, waiting));
-        let finished = Finished {
-            did: self.did.clone(),
-            id,
-            _done: done,
-        };
-        runtime.spawn(async move {
-            let _finished = finished;
-            task.await;
-        });
+        let _ = spawn_recorded(&runtime, &self.did, task);
     }
+}
+
+/// Spawn `task` on `runtime`, recorded under `did` until it ends, so
+/// [`settle`] waits for it. The receiver closes when the task ends, however
+/// it ends; wait on it with [`finished`].
+pub(crate) fn spawn_recorded(
+    runtime: &tokio::runtime::Handle,
+    did: &str,
+    task: impl Future<Output = ()> + Send + 'static,
+) -> watch::Receiver<()> {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (done, waiting) = watch::channel(());
+    // Recorded before the spawn, so the task's own removal always finds it.
+    pending_map()
+        .entry(did.to_string())
+        .or_default()
+        .push((id, waiting.clone()));
+    let finished = Finished {
+        did: did.to_string(),
+        id,
+        _done: done,
+    };
+    runtime.spawn(async move {
+        let _finished = finished;
+        task.await;
+    });
+    waiting
+}
+
+/// Wait until the task behind `rx` (from [`spawn_recorded`]) has ended.
+pub(crate) async fn finished(mut rx: watch::Receiver<()>) {
+    while rx.changed().await.is_ok() {}
 }
 
 /// Wait until no teardown a cancelled connect for `did` left is still running.
@@ -179,9 +214,11 @@ pub(crate) async fn settle(did: &str) {
             Some(entries) => entries.iter().map(|(_, rx)| rx.clone()).collect(),
             None => return,
         };
-        for mut rx in waiting {
-            let closed = async move { while rx.changed().await.is_ok() {} };
-            if tokio::time::timeout_at(deadline, closed).await.is_err() {
+        for rx in waiting {
+            if tokio::time::timeout_at(deadline, finished(rx))
+                .await
+                .is_err()
+            {
                 warn!(
                     did,
                     "a cancelled connect's teardown did not finish within {}s; connecting anyway",
