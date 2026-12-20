@@ -29,8 +29,9 @@
 //! fixed at the claim: a `prove` of the other one declines the request.
 //! `claim/0.4`, `prove/0.6` and `respond/0.4` are served at every level. A
 //! request claimed with `claim/0.2` at level 1 cannot finish once the service
-//! is at level 2 or 3 — its next attested step is refused, and a step of the
-//! other exchange declines it — so it fails closed and the wallet starts
+//! answers that it is at level 2 or 3 — its next attested step is refused, a
+//! `prove/0.6` or `respond/0.4` as its next step declines it, anything else
+//! is refused, and it expires — so it fails closed and the wallet starts
 //! sign-in again (`refuse_unserved`). The `respond` and `cancel` replies,
 //! whose specifications name no proof, are signed as the request's last step
 //! was — or for `authentication` once the attested exchange is not served,
@@ -326,11 +327,15 @@ async fn signed<H: OobHost, R: Serialize>(
 ///
 /// This is asked on every attested task, not once per request, so a request
 /// claimed with `claim/0.2` while the service was at level 1 cannot finish
-/// once it is at level 2 or 3: its `prove/0.3` or `respond/0.3` is refused
-/// here and the request left to expire, and a `prove/0.6` or `respond/0.4`
-/// on it is the other exchange, refused (`notAuthorized`) and declined. It
-/// fails closed; the wallet starts sign-in again, with the operational
-/// exchange.
+/// once [`OobHost::serves_attested_steps`] answers `false` (a host may cache
+/// its level, so not necessarily at the moment it changes): its `prove/0.3`
+/// or `respond/0.3` is refused here and the request left as it was. Only the
+/// next step of the other exchange declines it — a `prove/0.6` while it is
+/// claimed, a `respond/0.4` while it is identified (`notAuthorized`); a
+/// `claim/0.4` is `alreadyClaimed`, and a `respond/0.4` on a claimed request
+/// or a `prove/0.6` on an identified one is refused (`notAuthorized`), each
+/// leaving it to expire. It fails closed, never accepted; the wallet starts
+/// sign-in again, with the operational exchange.
 async fn refuse_unserved<H: OobHost>(
     host: &H,
     doc: &TrustTask<Value>,

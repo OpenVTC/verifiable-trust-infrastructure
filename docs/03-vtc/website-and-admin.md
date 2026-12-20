@@ -1117,10 +1117,13 @@ specification requires those responses under `assertionMethod`: it answers
 naming the versions it serves (`claim/0.4`, `prove/0.6`, `respond/0.4`),
 and changes nothing. A wallet that predates the operational exchange still
 signs in to a level-1 community. A sign-in the wallet began with
-`claim/0.2` while the community was at level 1 cannot finish once it is at
-level 2: its next attested step is refused, and a step of the operational
-exchange on that request ends it. It is never accepted; the wallet starts
-sign-in again. The `respond` and `cancel`
+`claim/0.2` while the community was at level 1 cannot finish once the
+community reads its level as 2 (the level is cached for up to five minutes,
+`LEVEL_CACHE_TTL`, so for that long after the DID moves to level 2 the
+attested exchange is still served): its next attested step is refused, a
+`prove/0.6` or `respond/0.4` as its next step ends it, anything else is
+refused, and it expires. It is never accepted; the wallet starts sign-in
+again. The `respond` and `cancel`
 replies are signed as the request's steps were, or for `authentication` at
 level 2 or 3. A wallet verifies the operational exchange's replies against
 the community's `authentication` keys and takes step 2 as evidence to
