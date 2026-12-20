@@ -282,6 +282,7 @@ impl ContinuityStore {
                 return Err(ResolveError::Conflict("the DID belongs to another member"));
             }
         }
+        let upgraded_from = inherited.is_some().then(|| d_row.clone()).flatten();
         let subject_key = match (spoken, inherited) {
             (Some(s), Some(i)) if *s != i => {
                 return Err(ResolveError::Conflict(
@@ -299,7 +300,9 @@ impl ContinuityStore {
                 .await
                 .map_err(store_err)?
                 .and_then(|b| String::from_utf8(b).ok());
-            if tied.is_some_and(|t| t != cid) {
+            // The key's own row may name the continuity this member upgraded
+            // from (slotless, now with a slot): that is the same person.
+            if tied.is_some_and(|t| t != cid && Some(&t) != upgraded_from.as_ref()) {
                 return Err(ResolveError::Conflict(
                     "the subject DID belongs to another member",
                 ));

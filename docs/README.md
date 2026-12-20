@@ -502,7 +502,7 @@ Others:
   [assumptions made while building it](05-design-notes/oidc-provider-assumptions.md), the design for
   [admission from VTC membership](05-design-notes/oidc-provider-vtc-admission.md), and the breakdown for
   [naming the app in the wallet](05-design-notes/oidc-provider-app-naming.md), and the
-  [task 1e lab run](05-design-notes/oidc-provider-lab-results.md) (what ran against a real VTA and a real `serve`, and what did not).
+  [task 1e lab run](05-design-notes/oidc-provider-lab-results.md) (what ran against a real VTA and a real `serve`, and what did not). The [independent test review](05-design-notes/oidc-provider-test-review.md) holds the coverage numbers, the rule to test matrix and the mutations tried.
 
 ### Part VI — Host services
 

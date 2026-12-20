@@ -2341,3 +2341,925 @@ async fn a_second_rotation_keeps_the_first_retired_keys_until_their_own_time() {
     assert!(keys.verify_own(&t, t0 + ttl - 1).is_some());
     assert!(keys.verify_own(&t, t0 + ttl).is_none());
 }
+
+// ── coverage-review additions ───────────────────────────────────────────────
+// Each test below closes a rule that had no failing-if-broken test (see
+// docs/05-design-notes/oidc-provider-test-review.md, section 3).
+
+/// A code for `over`'s client, with no exchange yet.
+async fn code_for(op: &Op, over: &[(&str, &str)]) -> String {
+    let done = Browser::default().full(op, &q(over)).await;
+    done.param("code")
+        .unwrap_or_else(|| panic!("no code for {over:?}: {:?}", done.headers))
+}
+
+fn error_of(r: &Resp) -> String {
+    r.json()["error"].as_str().unwrap_or_default().to_string()
+}
+
+#[tokio::test]
+async fn token_client_authentication_failures_are_all_invalid_client() {
+    let op = op();
+    let grant: &[(&str, &str)] = &[("grant_type", "authorization_code"), ("code", "x")];
+    let enc = |s: &str| STANDARD.encode(s);
+    // Basic header values that cannot be credentials: 401 + the Basic challenge.
+    for bad in [
+        "Basic !!!not-base64!!!".to_string(),
+        format!("Basic {}", enc("no-colon-here")),
+        format!("Basic {}", enc(":")),
+        "Bearer abc".to_string(),
+        "Basic".to_string(),
+        format!("Basic {}", STANDARD.encode([0xff, 0xfe, b':', 0xff])),
+    ] {
+        let r = token(&op, Some(("authorization", bad.clone())), grant).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{bad}: {}", r.text());
+        assert_eq!(error_of(&r), "invalid_client", "{bad}");
+        assert!(r.header("www-authenticate").starts_with("Basic"), "{bad}");
+        assert!(r.is_no_store());
+    }
+    // An empty secret and a one-character-off secret are refused the same way.
+    for secret in ["", &SECRET[..SECRET.len() - 1], "wrong"] {
+        let r = token(&op, Some(basic(APP, secret)), grant).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{secret:?}");
+    }
+    // An unknown client is indistinguishable from a wrong secret.
+    let r = token(&op, Some(basic("ghost", SECRET)), grant).await;
+    assert_eq!(
+        (r.status, error_of(&r)),
+        (StatusCode::UNAUTHORIZED, "invalid_client".into())
+    );
+    // Two methods at once (Basic and a body secret) is a bad request, not a pass.
+    let mut both = grant.to_vec();
+    both.push(("client_secret", SECRET));
+    let r = token(&op, Some(basic(APP, SECRET)), &both).await;
+    assert_eq!(
+        (r.status, error_of(&r)),
+        (StatusCode::BAD_REQUEST, "invalid_request".into())
+    );
+    // Basic naming one client and a body naming another.
+    let mut other = grant.to_vec();
+    other.push(("client_id", POST_APP));
+    let r = token(&op, Some(basic(APP, SECRET)), &other).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    // No credentials at all.
+    let r = token(&op, None, grant).await;
+    assert_eq!(
+        (r.status, error_of(&r)),
+        (StatusCode::BAD_REQUEST, "invalid_client".into())
+    );
+    // A confidential client that registered Basic may not send its secret in the body.
+    let mut post = grant.to_vec();
+    post.extend([("client_id", APP), ("client_secret", SECRET)]);
+    assert_eq!(error_of(&token(&op, None, &post).await), "invalid_client");
+    // A public client presents no secret: one sent is refused (never "none" with a secret).
+    let mut public = grant.to_vec();
+    public.extend([("client_id", PUB), ("client_secret", SECRET)]);
+    assert_eq!(error_of(&token(&op, None, &public).await), "invalid_client");
+    // ... and a public client cannot use Basic either.
+    let r = token(&op, Some(basic(PUB, "")), grant).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn token_request_shape_is_enforced_and_every_refusal_is_uncached() {
+    let op = op();
+    let auth = || Some(basic(APP, SECRET));
+    // Not a form.
+    let r = raw(
+        &op.app,
+        Method::POST,
+        "/token",
+        &[
+            ("content-type", "application/json".into()),
+            basic(APP, SECRET),
+        ],
+        Some("{\"grant_type\":\"authorization_code\"}".into()),
+    )
+    .await;
+    assert_eq!(error_of(&r), "invalid_request");
+    // A body over 64 KiB.
+    let big = format!("grant_type=authorization_code&code={}", "a".repeat(70_000));
+    let r = raw(
+        &op.app,
+        Method::POST,
+        "/token",
+        &[FORM_HEADER(), basic(APP, SECRET)],
+        Some(big),
+    )
+    .await;
+    assert_eq!(
+        (r.status, error_of(&r)),
+        (StatusCode::BAD_REQUEST, "invalid_request".into())
+    );
+    // A repeated parameter (RFC 6749 §3.2).
+    let r = raw(
+        &op.app,
+        Method::POST,
+        "/token",
+        &[FORM_HEADER(), basic(APP, SECRET)],
+        Some("grant_type=authorization_code&grant_type=refresh_token&code=x".into()),
+    )
+    .await;
+    assert_eq!(error_of(&r), "invalid_request");
+    assert!(
+        r.json()["error_description"]
+            .as_str()
+            .unwrap()
+            .contains("repeated")
+    );
+    // GET is not allowed.
+    let r = raw(&op.app, Method::GET, "/token", &[], None).await;
+    assert_eq!(r.status, StatusCode::METHOD_NOT_ALLOWED);
+    // Grants this provider does not offer.
+    for g in ["password", "client_credentials", "implicit", ""] {
+        let r = token(&op, auth(), &[("grant_type", g)]).await;
+        assert_eq!(error_of(&r), "unsupported_grant_type", "{g:?}");
+    }
+    let r = token(&op, auth(), &[]).await;
+    assert_eq!(error_of(&r), "unsupported_grant_type");
+    // The code grant without a code, with an unknown one, with an empty one.
+    let r = token(&op, auth(), &[("grant_type", "authorization_code")]).await;
+    assert_eq!(error_of(&r), "invalid_request");
+    for (code, expect) in [("", "invalid_request"), ("no-such-code", "invalid_grant")] {
+        let r = token(
+            &op,
+            auth(),
+            &[("grant_type", "authorization_code"), ("code", code)],
+        )
+        .await;
+        assert_eq!(error_of(&r), expect, "{code:?}");
+        assert!(r.is_no_store());
+    }
+    // Credentials in the query are refused whichever name they use.
+    for query in ["client_secret=x", "client_id=app-1"] {
+        let r = raw(
+            &op.app,
+            Method::POST,
+            &format!("/token?{query}"),
+            &[FORM_HEADER(), basic(APP, SECRET)],
+            Some(form(&[("grant_type", "authorization_code"), ("code", "x")])),
+        )
+        .await;
+        assert_eq!(error_of(&r), "invalid_request", "{query}");
+    }
+}
+
+#[allow(non_snake_case)]
+fn FORM_HEADER() -> (&'static str, String) {
+    (FORM.0, FORM.1.to_string())
+}
+
+#[tokio::test]
+async fn a_redirect_uri_that_differs_at_the_token_endpoint_is_invalid_grant() {
+    let op = op();
+    for presented in [
+        None,
+        Some(format!("{APP_CB}/")),
+        Some(APP_CB.to_uppercase()),
+        Some(format!("{APP_CB}?x=1")),
+        Some("https://app.example.org/other".to_string()),
+        Some(String::new()),
+    ] {
+        let code = code_for(&op, &[]).await;
+        let mut fields = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("code_verifier", VERIFIER),
+        ];
+        if let Some(p) = presented.as_deref() {
+            fields.push(("redirect_uri", p));
+        }
+        let r = token(&op, Some(basic(APP, SECRET)), &fields).await;
+        assert_eq!(error_of(&r), "invalid_grant", "{presented:?}: {}", r.text());
+        assert!(r.json().get("id_token").is_none());
+    }
+}
+
+#[tokio::test]
+async fn the_code_verifier_must_be_present_well_formed_and_match() {
+    let op = op();
+    let s256 = |v: &str| B64.encode(Sha256::digest(v.as_bytes()));
+    let long = |n: usize| "a".repeat(n);
+    // (verifier, accepted): the challenge is always the hash of that very verifier,
+    // so only the verifier's own form (RFC 7636 §4.1) can refuse it.
+    let cases = [
+        (long(42), false),
+        (long(43), true),
+        (long(128), true),
+        (long(129), false),
+        (format!("{}!", long(60)), false),
+        (format!("{} {}", long(30), long(30)), false),
+        (format!("{}-._~", long(43)), true),
+        (format!("{}é", long(60)), false),
+    ];
+    for (verifier, accepted) in cases {
+        let code = code_for(&op, &[("code_challenge", &s256(&verifier))]).await;
+        let r = token(
+            &op,
+            Some(basic(APP, SECRET)),
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", &code),
+                ("redirect_uri", APP_CB),
+                ("code_verifier", &verifier),
+            ],
+        )
+        .await;
+        let expect = if accepted {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        assert_eq!(
+            r.status,
+            expect,
+            "len {} {:?}: {}",
+            verifier.len(),
+            &verifier[..3],
+            r.text()
+        );
+    }
+    // A challenge was recorded and no verifier is sent.
+    let code = code_for(&op, &[]).await;
+    let r = token(
+        &op,
+        Some(basic(APP, SECRET)),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", APP_CB),
+        ],
+    )
+    .await;
+    assert_eq!(error_of(&r), "invalid_grant");
+    assert!(
+        r.json()["error_description"]
+            .as_str()
+            .unwrap()
+            .contains("missing")
+    );
+    // A verifier of the right form for another challenge.
+    let r = token(
+        &op,
+        Some(basic(APP, SECRET)),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", APP_CB),
+            ("code_verifier", &long(60)),
+        ],
+    )
+    .await;
+    assert_eq!(error_of(&r), "invalid_grant");
+}
+
+#[tokio::test]
+async fn a_pkce_failure_does_not_spend_the_code_and_a_later_use_still_needs_the_verifier() {
+    // The wrong verifier is refused before the code is claimed, so the owner of
+    // the real verifier can still finish; the thief with the wrong one never can.
+    let op = op();
+    let code = code_for(&op, &[]).await;
+    let bad = token(
+        &op,
+        Some(basic(APP, SECRET)),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", APP_CB),
+            ("code_verifier", &"b".repeat(60)),
+        ],
+    )
+    .await;
+    assert_eq!(error_of(&bad), "invalid_grant");
+    assert_eq!(exchange(&op, &code).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn refresh_grant_refusals() {
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    let refresh = t["refresh_token"].as_str().unwrap().to_string();
+    let rg = |r: &str| {
+        vec![("grant_type", "refresh_token"), ("refresh_token", r)]
+            .into_iter()
+            .map(|(a, b)| (a, b.to_string()))
+            .collect::<Vec<_>>()
+    };
+    let call = |auth, r: String| {
+        let op = &op;
+        async move {
+            let fields = rg(&r);
+            let borrowed: Vec<(&str, &str)> =
+                fields.iter().map(|(a, b)| (*a, b.as_str())).collect();
+            token(op, Some(auth), &borrowed).await
+        }
+    };
+    // A client that was not configured for refresh tokens.
+    let r = call(basic(SP, SP_SECRET), refresh.clone()).await;
+    assert_eq!(error_of(&r), "unauthorized_client");
+    // Missing and unknown tokens.
+    let r = token(
+        &op,
+        Some(basic(APP, SECRET)),
+        &[("grant_type", "refresh_token")],
+    )
+    .await;
+    assert_eq!(error_of(&r), "invalid_request");
+    assert_eq!(
+        error_of(&call(basic(APP, SECRET), "nope".into()).await),
+        "invalid_grant"
+    );
+    // Presented by a different client that is also allowed refresh tokens.
+    let mut other = client(
+        "app-other",
+        "client_secret_basic",
+        Some("other-secret-0123456789"),
+        "https://other2.example.org/cb",
+    );
+    other.refresh_tokens = true;
+    let mut list = clients();
+    list.push(other);
+    let op2 = build(3600, unlimited, list, false);
+    let t2 = tokens(&op2, &mut Browser::default()).await;
+    let r = call_on(
+        &op2,
+        basic("app-other", "other-secret-0123456789"),
+        t2["refresh_token"].as_str().unwrap(),
+    )
+    .await;
+    assert_eq!(error_of(&r), "invalid_grant", "{}", r.text());
+    assert!(
+        r.json()["error_description"]
+            .as_str()
+            .unwrap()
+            .contains("another client")
+    );
+    // An expired refresh token, and one past the grant's end.
+    for (expires, not_after) in [
+        (now_epoch() - 1, now_epoch() + 600),
+        (now_epoch() + 600, now_epoch() - 1),
+    ] {
+        let t = tokens(&op, &mut Browser::default()).await;
+        let token_str = t["refresh_token"].as_str().unwrap();
+        let mut rec = op.h.store.refresh(token_str).await.unwrap().unwrap();
+        rec.expires_at = expires;
+        rec.not_after = not_after;
+        op.h.store.put_refresh(token_str, &rec).await.unwrap();
+        let r = call(basic(APP, SECRET), token_str.to_string()).await;
+        assert_eq!(error_of(&r), "invalid_grant", "{expires} {not_after}");
+    }
+    // A revoked family refuses its refresh token even if the row survives.
+    let t = tokens(&op, &mut Browser::default()).await;
+    let token_str = t["refresh_token"].as_str().unwrap();
+    let rec = op.h.store.refresh(token_str).await.unwrap().unwrap();
+    op.h.store
+        .revoke_family(&rec.family_id, now_epoch())
+        .await
+        .unwrap();
+    op.h.store.put_refresh(token_str, &rec).await.unwrap();
+    assert_eq!(
+        error_of(&call(basic(APP, SECRET), token_str.to_string()).await),
+        "invalid_grant"
+    );
+    // The untouched one still works exactly once.
+    assert_eq!(
+        call(basic(APP, SECRET), refresh.clone()).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(basic(APP, SECRET), refresh).await.status,
+        StatusCode::BAD_REQUEST
+    );
+}
+
+async fn call_on(op: &Op, auth: (&'static str, String), refresh: &str) -> Resp {
+    token(
+        op,
+        Some(auth),
+        &[("grant_type", "refresh_token"), ("refresh_token", refresh)],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_refresh_after_the_grace_window_revokes_the_whole_family() {
+    // RFC 9700 §2.2.2: a spent token presented later is theft; the newest
+    // token of the family dies with it.
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    let first = t["refresh_token"].as_str().unwrap().to_string();
+    let second = call_on(&op, basic(APP, SECRET), &first).await.json();
+    let newest = second["refresh_token"].as_str().unwrap().to_string();
+    let access = second["access_token"].as_str().unwrap().to_string();
+    // Age the spend marker so the replay is past the race grace.
+    let spent_key = format!("{}:spent", digest_hex(&first));
+    let marker = serde_json::json!({"until": now_epoch() + 3600, "at": now_epoch() - 600});
+    op.h.store
+        .refresh_tokens()
+        .insert(spent_key, &marker)
+        .await
+        .unwrap();
+    assert_eq!(
+        error_of(&call_on(&op, basic(APP, SECRET), &first).await),
+        "invalid_grant"
+    );
+    assert_eq!(
+        error_of(&call_on(&op, basic(APP, SECRET), &newest).await),
+        "invalid_grant"
+    );
+    assert_eq!(
+        userinfo(&op, &access).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn userinfo_refuses_expired_tokens_and_unusual_credentials() {
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    let access = t["access_token"].as_str().unwrap().to_string();
+    assert_eq!(userinfo(&op, &access).await.status, StatusCode::OK);
+    // POST with the token in the form body.
+    let r = raw(
+        &op.app,
+        Method::POST,
+        "/userinfo",
+        &[FORM_HEADER()],
+        Some(form(&[("access_token", &access)])),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(r.is_no_store());
+    // Header and body both: RFC 6750 §2 allows one method per request.
+    let r = raw(
+        &op.app,
+        Method::POST,
+        "/userinfo",
+        &[FORM_HEADER(), ("authorization", format!("Bearer {access}"))],
+        Some(form(&[("access_token", &access)])),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.header("www-authenticate").contains("invalid_request"));
+    // A GET never reads the body, and a non-Bearer scheme or empty token is no token.
+    for header_value in ["Basic abc", "Bearer", "Bearer  ", "Token abc"] {
+        let r = raw(
+            &op.app,
+            Method::GET,
+            "/userinfo",
+            &[("authorization", header_value.into())],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{header_value}");
+    }
+    assert!(
+        !raw(&op.app, Method::GET, "/userinfo", &[], None)
+            .await
+            .header("www-authenticate")
+            .contains("error=")
+    );
+    // Unknown token.
+    let r = userinfo(&op, "no-such-token").await;
+    assert!(r.header("www-authenticate").contains("invalid_token"));
+    // Expired at the access token's own end, and past the grant's end.
+    for (expires, not_after) in [
+        (now_epoch() - 1, now_epoch() + 600),
+        (now_epoch() + 600, now_epoch() - 1),
+    ] {
+        let mut rec = op.h.store.access(&access).await.unwrap().unwrap();
+        let saved = (rec.expires_at, rec.not_after);
+        rec.expires_at = expires;
+        rec.not_after = not_after;
+        op.h.store.put_access(&access, &rec).await.unwrap();
+        let r = userinfo(&op, &access).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{expires} {not_after}");
+        assert!(r.header("www-authenticate").contains("invalid_token"));
+        rec.expires_at = saved.0;
+        rec.not_after = saved.1;
+        op.h.store.put_access(&access, &rec).await.unwrap();
+    }
+    // A revoked family with its row still in place.
+    let rec = op.h.store.access(&access).await.unwrap().unwrap();
+    op.h.store
+        .revoke_family(&rec.family_id, now_epoch())
+        .await
+        .unwrap();
+    op.h.store.put_access(&access, &rec).await.unwrap();
+    assert_eq!(
+        userinfo(&op, &access).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn an_access_token_for_a_client_removed_from_the_configuration_is_refused() {
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    let access = t["access_token"].as_str().unwrap().to_string();
+    let mut rec = op.h.store.access(&access).await.unwrap().unwrap();
+    rec.client_id = "ghost".into();
+    op.h.store.put_access(&access, &rec).await.unwrap();
+    assert_eq!(
+        userinfo(&op, &access).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn authorize_request_shape_errors() {
+    let op = op();
+    // POST /authorize that is not a form is shown, never redirected.
+    let r = raw(
+        &op.app,
+        Method::POST,
+        "/authorize",
+        &[("content-type", "application/json".into())],
+        Some("{}".into()),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.location().is_none());
+    // A body over 64 KiB.
+    let r = raw(
+        &op.app,
+        Method::POST,
+        "/authorize",
+        &[FORM_HEADER()],
+        Some(format!("client_id={APP}&state={}", "s".repeat(70_000))),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE);
+    // Errors after the redirect URI is trusted are redirected, with state and iss.
+    for (over, error) in [
+        (("max_age", "abc"), "invalid_request"),
+        (("max_age", "-5"), "invalid_request"),
+        (("code_challenge", "short"), "invalid_request"),
+        (
+            (
+                "code_challenge",
+                "has spaces and is exactly forty-three chars!!",
+            ),
+            "invalid_request",
+        ),
+        (("code_challenge_method", "plain"), "invalid_request"),
+        (("scope", "email profile"), "invalid_scope"),
+        (("scope", "openidx"), "invalid_scope"),
+        (("response_type", "id_token"), "unsupported_response_type"),
+        (("response_type", "code token"), "unsupported_response_type"),
+    ] {
+        let r = Browser::default().authorize(&op, &q(&[over])).await;
+        assert_eq!(r.status, StatusCode::FOUND, "{over:?}");
+        assert_eq!(r.param("error").as_deref(), Some(error), "{over:?}");
+        assert_eq!(r.param("state").as_deref(), Some("st-1"));
+        assert_eq!(r.param("iss").as_deref(), Some(ORIGIN));
+        assert!(r.param("code").is_none());
+    }
+}
+
+#[tokio::test]
+async fn the_resume_form_is_checked_before_a_code_is_minted() {
+    let op = op();
+    let mut br = Browser::default();
+    let alice = op.h.alice.clone();
+    br.sign_in_as(&op, &q(&[]), &alice, now_epoch() + 3600)
+        .await;
+    let id = br.jar[AUTHZ_COOKIE].clone();
+    // Not a form.
+    let r = br
+        .send(&op, Method::POST, "/authorize/resume", Some(ORIGIN), None)
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // A foreign Origin, even with the right id.
+    let r = raw(
+        &op.app,
+        Method::POST,
+        "/authorize/resume",
+        &[
+            FORM_HEADER(),
+            ("origin", "https://evil.example.org".into()),
+            ("cookie", format!("{AUTHZ_COOKIE}={id}")),
+        ],
+        Some(form(&[("authz_id", &id), ("action", "continue")])),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(r.location().is_none());
+    // An action that is neither choice.
+    for action in ["", "approve", "CONTINUE", "continue "] {
+        let r = br.resume_post(&op, action).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{action:?}");
+        assert!(r.param("code").is_none());
+    }
+    // None of those spent the sign-in.
+    assert!(
+        br.resume_post(&op, "continue")
+            .await
+            .param("code")
+            .is_some()
+    );
+    // A second submit has no cookie left and gets no second code.
+    let again = br.resume_post(&op, "continue").await;
+    assert!(again.param("code").is_none());
+}
+
+#[tokio::test]
+async fn redirect_uri_matching_is_exact_for_randomised_near_misses() {
+    // A small seeded generator: every mutation of the registered URI that is
+    // not byte-identical must be shown on the provider's page, never redirected.
+    let op = op();
+    let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let suffixes = [
+        "/", "?", "#", "?a=b", "#f", "%2F", ".", "/..", "//", ";x", "\\", "%00", " ",
+    ];
+    let mut tried = std::collections::BTreeSet::new();
+    for _ in 0..40 {
+        let mut uri = APP_CB.to_string();
+        match next() % 4 {
+            0 => uri.push_str(suffixes[(next() as usize) % suffixes.len()]),
+            1 => {
+                let at = (next() as usize) % uri.len();
+                let c = (b'a' + (next() % 26) as u8) as char;
+                uri.replace_range(at..at + 1, &c.to_string());
+            }
+            2 => {
+                uri = uri.replacen(
+                    "https://",
+                    ["http://", "HTTPS://", "https://user@", "//"][(next() % 4) as usize],
+                    1,
+                )
+            }
+            _ => {
+                uri = uri.replacen(
+                    "app.example.org",
+                    [
+                        "app.example.org:443",
+                        "app.example.org.",
+                        "APP.example.org",
+                        "evil.example.org",
+                    ][(next() % 4) as usize],
+                    1,
+                )
+            }
+        }
+        if uri == APP_CB || !tried.insert(uri.clone()) {
+            continue;
+        }
+        let r = Browser::default()
+            .authorize(&op, &q(&[("redirect_uri", &uri)]))
+            .await;
+        assert!(
+            r.location().is_none() && r.status.is_client_error(),
+            "{uri:?} was accepted: {} {:?}",
+            r.status,
+            r.headers.get(header::LOCATION)
+        );
+    }
+    assert!(
+        tried.len() > 15,
+        "the generator produced too few cases: {}",
+        tried.len()
+    );
+    // Sanity: the unmodified URI is accepted by the same path.
+    let r = Browser::default().authorize(&op, &q(&[])).await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn id_tokens_verify_with_an_independent_implementation_of_the_published_keys() {
+    // The provider's own `verify_own` shares its code with the signer. This test
+    // checks the signature with `p256` and `ed25519-dalek` directly, from the
+    // JWKS a relying party would fetch, and checks the header and claims by hand.
+    use ed25519_dalek::{Signature as EdSig, Verifier as _, VerifyingKey as EdKey};
+    use p256::ecdsa::{Signature as PSig, VerifyingKey as PKey};
+    let op = op();
+    let jwks = raw(&op.app, Method::GET, "/jwks.json", &[], None)
+        .await
+        .json();
+    let keys = jwks["keys"].as_array().unwrap();
+    for (client_id, alg, redirect, secret, method, verifier_less) in [
+        (APP, "ES256", APP_CB, SECRET, "basic", false),
+        (POST_APP, "Ed25519", POST_CB, POST_SECRET, "post", true),
+    ] {
+        let mut over = vec![
+            ("client_id", client_id),
+            ("redirect_uri", redirect),
+            ("nonce", "n-xyz"),
+        ];
+        if verifier_less {
+            over.extend([("code_challenge", ""), ("code_challenge_method", "")]);
+        }
+        let code = code_for(&op, &over).await;
+        let mut fields = vec![
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", redirect),
+        ];
+        if !verifier_less {
+            fields.push(("code_verifier", VERIFIER));
+        }
+        let r = if method == "basic" {
+            token(&op, Some(basic(client_id, secret)), &fields).await
+        } else {
+            fields.extend([("client_id", client_id), ("client_secret", secret)]);
+            token(&op, None, &fields).await
+        };
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        let jwt = r.json()["id_token"].as_str().unwrap().to_string();
+        let parts: Vec<&str> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        let header: Value = serde_json::from_slice(&B64.decode(parts[0]).unwrap()).unwrap();
+        assert_eq!(header["alg"], alg);
+        let jwk = keys
+            .iter()
+            .find(|k| k["kid"] == header["kid"])
+            .expect("kid in the JWKS");
+        let signed = format!("{}.{}", parts[0], parts[1]);
+        let sig = B64.decode(parts[2]).unwrap();
+        assert_eq!(sig.len(), 64, "raw r||s / R||S, not DER");
+        let dec = |n: &str| B64.decode(jwk[n].as_str().unwrap()).unwrap();
+        match alg {
+            "ES256" => {
+                assert_eq!(
+                    (jwk["kty"].as_str(), jwk["crv"].as_str()),
+                    (Some("EC"), Some("P-256"))
+                );
+                let mut sec1 = vec![4u8];
+                sec1.extend(dec("x"));
+                sec1.extend(dec("y"));
+                let key = PKey::from_sec1_bytes(&sec1).unwrap();
+                key.verify(signed.as_bytes(), &PSig::from_slice(&sig).unwrap())
+                    .unwrap();
+                // A flipped byte of the payload must not verify.
+                let forged = format!("{}.{}", parts[0], B64.encode(b"{\"sub\":\"x\"}"));
+                assert!(
+                    key.verify(forged.as_bytes(), &PSig::from_slice(&sig).unwrap())
+                        .is_err()
+                );
+            }
+            _ => {
+                assert_eq!(
+                    (jwk["kty"].as_str(), jwk["crv"].as_str()),
+                    (Some("OKP"), Some("Ed25519"))
+                );
+                let key = EdKey::from_bytes(&dec("x").try_into().unwrap()).unwrap();
+                key.verify(signed.as_bytes(), &EdSig::from_slice(&sig).unwrap())
+                    .unwrap();
+                let forged = format!("{}.{}", parts[0], B64.encode(b"{\"sub\":\"x\"}"));
+                assert!(
+                    key.verify(forged.as_bytes(), &EdSig::from_slice(&sig).unwrap())
+                        .is_err()
+                );
+            }
+        }
+        let c = claims_of(&jwt);
+        assert_eq!(c["iss"], ORIGIN);
+        assert_eq!(c["aud"], client_id);
+        assert_eq!(c["nonce"], "n-xyz");
+        let (iat, exp) = (c["iat"].as_u64().unwrap(), c["exp"].as_u64().unwrap());
+        assert!(exp > iat && iat <= now_epoch() + 1 && iat + 60 >= now_epoch());
+        assert!(
+            c["sub"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty() && !s.starts_with("did:"))
+        );
+        assert!(c["auth_time"].as_u64().is_some());
+        let sid = c["sid"].as_str().expect("every ID token carries a sid");
+        assert!(sid.len() >= 22 && !sid.starts_with("did:"));
+    }
+}
+
+#[tokio::test]
+async fn a_code_is_refused_to_another_authenticated_client_that_has_every_other_detail_right() {
+    // Another registered, correctly authenticated client presents the first
+    // client's code with its redirect URI and verifier. Only the binding of the
+    // code to the client it was issued to can refuse it (RFC 6749 §4.1.3).
+    let op = op();
+    let code = code_for(&op, &[]).await;
+    let r = token(
+        &op,
+        Some(basic(SP, SP_SECRET)),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", APP_CB),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(error_of(&r), "invalid_grant", "{}", r.text());
+    assert!(
+        r.json()["error_description"]
+            .as_str()
+            .unwrap()
+            .contains("another client")
+    );
+    assert!(r.json().get("id_token").is_none());
+    // The rightful client can still use its code.
+    assert_eq!(exchange(&op, &code).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_code_whose_grant_has_ended_gets_no_tokens() {
+    // The wallet's grant (`not_after`) ended between the redirect and the
+    // exchange: no token, even though the person is still on the allow list.
+    let op = op();
+    let code = code_for(&op, &[]).await;
+    let authz =
+        op.h.store
+            .code(&code)
+            .await
+            .unwrap()
+            .unwrap()
+            .authz_request_id;
+    let mut approval = op.h.store.authz_approval(&authz).await.unwrap().unwrap();
+    approval.not_after = now_epoch() - 1;
+    op.h.store
+        .authz_requests()
+        .remove(format!("{authz}:approval"))
+        .await
+        .unwrap();
+    op.h.store.approve_authz(&authz, &approval).await.unwrap();
+    let r = exchange(&op, &code).await;
+    assert_eq!(error_of(&r), "invalid_grant", "{}", r.text());
+    assert!(r.json().get("access_token").is_none());
+}
+
+#[tokio::test]
+async fn userinfo_accepts_only_the_bearer_scheme_and_reads_a_form_only_from_a_post() {
+    // Found by cargo-mutants: the scheme check, the POST-only form rule and the
+    // 64 KiB cap each survived the first review's userinfo tests.
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    let access = t["access_token"].as_str().unwrap().to_string();
+    // A VALID token under another scheme is no token (RFC 6750 §2.1).
+    for scheme in ["Basic", "Token", "Digest", "Bearertoken"] {
+        let r = raw(
+            &op.app,
+            Method::GET,
+            "/userinfo",
+            &[("authorization", format!("{scheme} {access}"))],
+            None,
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{scheme}");
+    }
+    // The scheme name is case-insensitive.
+    let r = raw(
+        &op.app,
+        Method::GET,
+        "/userinfo",
+        &[("authorization", format!("bEaReR {access}"))],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    // An empty token after the scheme is "no token" in the challenge's shape
+    // (no `error`), not an invalid one.
+    let r = raw(
+        &op.app,
+        Method::GET,
+        "/userinfo",
+        &[("authorization", "Bearer  ".into())],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    // A GET never reads a form body, even one that names a valid token.
+    let r = raw(
+        &op.app,
+        Method::GET,
+        "/userinfo",
+        &[FORM_HEADER()],
+        Some(form(&[("access_token", &access)])),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(!r.header("www-authenticate").contains("error="));
+    // A POST form larger than a few KiB but under 64 KiB is read; over 64 KiB it is not.
+    let padded = |n: usize| form(&[("access_token", &access), ("pad", &"x".repeat(n))]);
+    let r = raw(
+        &op.app,
+        Method::POST,
+        "/userinfo",
+        &[FORM_HEADER()],
+        Some(padded(5_000)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = raw(
+        &op.app,
+        Method::POST,
+        "/userinfo",
+        &[FORM_HEADER()],
+        Some(padded(70_000)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+}

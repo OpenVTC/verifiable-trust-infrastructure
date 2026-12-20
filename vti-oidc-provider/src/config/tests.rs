@@ -538,3 +538,256 @@ fn step_5_the_longest_session_is_required_and_bounded() {
     let orphan = with_logout("backchannel_logout_session_secs = 60\n");
     assert!(err_of(&orphan).contains("needs backchannel_logout_uri"));
 }
+
+// ---- coverage review additions: every validation rule has a case that fails
+// ---- if the rule is dropped (docs/05-design-notes/oidc-provider-test-review.md).
+
+/// `BASE` plus `CLIENT`, with `from` replaced by `to` once; panics when `from`
+/// is absent so a typo cannot turn a case into a no-op.
+fn mutated(from: &str, to: &str) -> String {
+    let all = format!("{BASE}{CLIENT}");
+    assert!(all.contains(from), "the fixture has no {from:?}");
+    all.replacen(from, to, 1)
+}
+
+#[test]
+fn every_validation_rule_refuses_its_case_and_names_it() {
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "service_did = \"did:webvh:QmSCID:signin.example.org\"",
+            "service_did = \"did:key:z6Mk\"",
+            "did:webvh",
+        ),
+        (
+            "service_name = \"Example sign-in\"",
+            "service_name = \"  \"",
+            "service_name must not be empty",
+        ),
+        (
+            "data_dir = \"/var/lib/vti-oidc-provider\"",
+            "data_dir = \"\"",
+            "data_dir must not be empty",
+        ),
+        (
+            "listen = \"0.0.0.0:8443\"",
+            "listen = \"not-an-address\"",
+            "server.listen",
+        ),
+        (
+            "trusted_proxies = [\"10.0.0.0/8\"]",
+            "trusted_proxies = [\"10.0.0.0/33\"]",
+            "prefix length",
+        ),
+        (
+            "trusted_proxies = [\"10.0.0.0/8\"]",
+            "trusted_proxies = [\"10.0.0.0\"]",
+            "prefix length",
+        ),
+        (
+            "client_id = \"app-1\"",
+            "client_id = \"app:1\"",
+            "client_id must be non-empty",
+        ),
+        (
+            "client_id = \"app-1\"",
+            "client_id = \"\"",
+            "client_id must be non-empty",
+        ),
+        (
+            "client_id = \"app-1\"",
+            "client_id = \"app 1\"",
+            "client_id must be non-empty",
+        ),
+        (
+            "redirect_uris = [\"https://app.example.org/oidc/callback\"]",
+            "redirect_uris = [\"https://user:pw@app.example.org/cb\"]",
+            "no credentials",
+        ),
+        (
+            "redirect_uris = [\"https://app.example.org/oidc/callback\"]",
+            "redirect_uris = [\"http://app.example.org/oidc/callback\"]",
+            "must be https",
+        ),
+        (
+            "redirect_uris = [\"https://app.example.org/oidc/callback\"]",
+            "redirect_uris = [\"https://app.example.org/cb#frag\"]",
+            "no fragment",
+        ),
+        (
+            "redirect_uris = [\"https://app.example.org/oidc/callback\"]",
+            "redirect_uris = [\"https://app.example.org/*\"]",
+            "wildcard",
+        ),
+        (
+            "redirect_uris = [\"https://app.example.org/oidc/callback\"]",
+            "redirect_uris = [\"/relative\"]",
+            "absolute URL",
+        ),
+        (
+            "redirect_uris = [\"https://app.example.org/oidc/callback\"]",
+            "redirect_uris = []",
+            "must not be empty",
+        ),
+        (
+            "client_secret_sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"",
+            "client_secret_sha256 = \"ABCDEF\"",
+            "64 lowercase hex",
+        ),
+        (
+            "client_secret_sha256 = \"0000000000000000000000000000000000000000000000000000000000000000\"",
+            "client_secret_sha256 = \"00000000000000000000000000000000000000000000000000000000000000AB\"",
+            "64 lowercase hex",
+        ),
+    ];
+    for (from, to, expect) in cases {
+        let err = err_of(&mutated(from, to));
+        assert!(err.contains(expect), "{to}: wanted {expect:?} in {err}");
+    }
+}
+
+#[test]
+fn a_bad_auth_method_email_mode_or_session_limit_is_refused() {
+    let err = err_of(&format!(
+        "{BASE}{CLIENT}token_endpoint_auth_method = \"private_key_jwt\"\n"
+    ));
+    assert!(
+        err.contains("token_endpoint_auth_method must be one of"),
+        "{err}"
+    );
+    let err = err_of(&format!("{BASE}{CLIENT}email = \"verified\"\n"));
+    assert!(
+        err.contains("email must be \"none\" or \"synthetic\""),
+        "{err}"
+    );
+    let err = err_of(&format!(
+        "{BASE}[tokens]\nsession_max_secs = 86401\n{CLIENT}"
+    ));
+    assert!(
+        err.contains("session_max_secs must be 0 (off) to 86400"),
+        "{err}"
+    );
+    // The edges are allowed.
+    for ok in ["0", "86400"] {
+        parse(&format!(
+            "{BASE}[tokens]\nsession_max_secs = {ok}\n{CLIENT}"
+        ))
+        .unwrap_or_else(|e| panic!("session_max_secs = {ok}: {e}"));
+    }
+}
+
+#[test]
+fn token_lifetime_limits_refuse_zero_and_one_past_the_cap() {
+    for (field, cap) in [
+        ("code_ttl_secs", MAX_CODE_TTL_SECS),
+        ("id_token_ttl_secs", MAX_TOKEN_TTL_SECS),
+        ("access_token_ttl_secs", MAX_TOKEN_TTL_SECS),
+        ("refresh_token_max_secs", MAX_REFRESH_SECS),
+    ] {
+        for bad in [0, cap + 1] {
+            let err = err_of(&format!("{BASE}[tokens]\n{field} = {bad}\n{CLIENT}"));
+            assert!(
+                err.contains(&format!("tokens.{field} must be 1 to {cap}")),
+                "{err}"
+            );
+        }
+        for ok in [1, cap] {
+            parse(&format!("{BASE}[tokens]\n{field} = {ok}\n{CLIENT}"))
+                .unwrap_or_else(|e| panic!("{field} = {ok}: {e}"));
+        }
+    }
+}
+
+#[test]
+fn a_resolver_url_that_is_not_http_is_refused() {
+    let raw = BASE.replace(
+        "service_name = \"Example sign-in\"",
+        "service_name = \"Example sign-in\"\n[identity.did_resolver]\nurl = \"ftp://resolver.example.org\"",
+    );
+    let err = err_of(&format!("{raw}{CLIENT}"));
+    assert!(
+        err.contains("did_resolver.url must be an http(s) URL"),
+        "{err}"
+    );
+}
+
+#[test]
+fn load_reads_a_file_validates_it_and_names_the_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = dir.path().join("good.toml");
+    std::fs::write(&good, format!("{BASE}{CLIENT}")).unwrap();
+    assert!(ProviderConfig::load(&good).is_ok());
+    let missing = dir.path().join("absent.toml");
+    let err = ProviderConfig::load(&missing).unwrap_err().to_string();
+    assert!(err.contains("absent.toml"), "{err}");
+    let bad = dir.path().join("bad.toml");
+    std::fs::write(
+        &bad,
+        format!("{BASE}{CLIENT}").replace("https://signin", "http://signin"),
+    )
+    .unwrap();
+    let err = ProviderConfig::load(&bad).unwrap_err().to_string();
+    assert!(
+        err.contains("bad.toml") && err.contains("must be https"),
+        "{err}"
+    );
+}
+
+#[test]
+fn unknown_keys_are_refused_so_a_misspelt_security_setting_cannot_be_ignored() {
+    for extra in [
+        "requre_pkce = false\n",
+        "redirect_uri = [\"https://x.example.org/cb\"]\n",
+    ] {
+        let err = err_of(&format!("{BASE}{CLIENT}{extra}"));
+        assert!(err.to_lowercase().contains("unknown"), "{extra}: {err}");
+    }
+}
+
+#[test]
+fn a_randomly_damaged_file_never_panics_and_what_it_accepts_is_still_https_only() {
+    // No fuzzing tool is pinned in the workspace, so a seeded xorshift damages
+    // bytes of a valid file. The invariants: parsing returns (never panics),
+    // and any file that is accepted has an https issuer and https redirects.
+    let base = format!("{BASE}{CLIENT}").into_bytes();
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let alphabet = b"\"=[]{}:/.#\\\n -_0aA%@*";
+    let mut accepted = 0;
+    for _ in 0..600 {
+        let mut raw = base.clone();
+        for _ in 0..(1 + next() % 4) {
+            let at = (next() as usize) % raw.len();
+            match next() % 3 {
+                0 => raw[at] = alphabet[(next() as usize) % alphabet.len()],
+                1 => {
+                    raw.remove(at);
+                }
+                _ => raw.insert(at, alphabet[(next() as usize) % alphabet.len()]),
+            }
+        }
+        let Ok(text) = String::from_utf8(raw) else {
+            continue;
+        };
+        if let Ok(config) = parse(&text) {
+            accepted += 1;
+            assert!(config.server.public_url.starts_with("https://"), "{text}");
+            for c in &config.clients {
+                assert!(
+                    c.redirect_uris
+                        .iter()
+                        .all(|u| Url::parse(u).is_ok_and(|u| u.scheme() == "https")),
+                    "{text}"
+                );
+                assert!(!c.redirect_uris.iter().any(|u| u.contains('*')), "{text}");
+            }
+        }
+    }
+    // Most single-byte edits of whitespace or a name's text are still valid
+    // files; a run that accepted nothing would mean the generator is broken.
+    assert!(accepted > 0, "no mutated file was accepted");
+}

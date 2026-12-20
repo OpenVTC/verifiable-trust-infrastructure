@@ -282,6 +282,31 @@ async fn the_binding_is_written_at_requested_and_read_at_complete() {
 }
 
 #[tokio::test]
+async fn complete_refuses_when_the_authorization_request_records_another_request() {
+    // Found by cargo-mutants: `bound_authorization` also requires the
+    // authorization request's own record to name this request (the two writes
+    // of `bind` must agree). The cookie, the live request and the first row
+    // all match here; only the second row differs.
+    let h = harness();
+    let s = started(&h, 1, BROWSER_IP).await;
+    let conn = Conn::browser(BROWSER_IP, Some(&s.authz));
+    let a = wallet_approves(&h, &conn, &s.k_b, &s.id, &h.alice, now_epoch() + 600).await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    h.store
+        .authz_requests()
+        .insert(
+            format!("{}:bind", s.authz),
+            &serde_json::json!({ "request_id": "another-request-id" }),
+        )
+        .await
+        .unwrap();
+    let done = redeem(&h, &conn, &s.k_b, &s.id).await;
+    assert_ne!(done.status, StatusCode::OK, "{}", done.body);
+    assert!(session_cookie(&done).is_none());
+    assert!(h.store.authz_approval(&s.authz).await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn complete_requires_the_authorization_cookie() {
     // No cookie on the `redeem`.
     let h = harness();

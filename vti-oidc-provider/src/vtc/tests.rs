@@ -691,27 +691,16 @@ async fn a_long_rotation_history_keeps_the_first_did_as_the_key() {
 // overwrites the row. So both values are new, the continuity id is new, and
 // the `d:` row still names the old one.
 
-fn rejoin_ledger() -> ContinuityStore {
-    ContinuityStore::new(admission(&Fake::default()).ks.clone(), Vec::new())
-}
-
-fn joined_secs(secs: u64) -> SystemTime {
-    SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
-}
-
 #[tokio::test]
 async fn a_member_who_rejoins_with_the_same_did_is_refused_by_default() {
-    let ledger = rejoin_ledger();
+    let ledger = ledger();
     assert_eq!(
-        ledger
-            .resolve(ALICE, joined_secs(1_000), Some(7))
-            .await
-            .unwrap(),
+        ledger.resolve(ALICE, joined(1_000), Some(7)).await.unwrap(),
         ALICE
     );
     // The VTC gave the returning member a new join time and a new slot.
     let err = ledger
-        .resolve(ALICE, joined_secs(9_000), Some(12))
+        .resolve(ALICE, joined(9_000), Some(12))
         .await
         .unwrap_err();
     assert_eq!(
@@ -762,27 +751,21 @@ async fn the_operator_can_say_a_rejoining_member_is_the_same_person() {
 }
 
 #[tokio::test]
-async fn the_operator_override_keeps_the_key_of_a_member_who_rotated_then_rejoined_secs() {
+async fn the_operator_override_keeps_the_key_of_a_member_who_rotated_then_rejoined() {
     let ledger_ks = admission(&Fake::default()).ks.clone();
     let plain = ContinuityStore::new(ledger_ks.clone(), Vec::new());
     assert_eq!(
-        plain
-            .resolve(ALICE, joined_secs(1_000), Some(7))
-            .await
-            .unwrap(),
+        plain.resolve(ALICE, joined(1_000), Some(7)).await.unwrap(),
         ALICE
     );
     // Rotated to ALICE2 (same join time and slot): the key stays ALICE.
     assert_eq!(
-        plain
-            .resolve(ALICE2, joined_secs(1_000), Some(7))
-            .await
-            .unwrap(),
+        plain.resolve(ALICE2, joined(1_000), Some(7)).await.unwrap(),
         ALICE
     );
     // Leaves and rejoins under ALICE2 with a new join time and slot.
     let err = plain
-        .resolve(ALICE2, joined_secs(9_000), Some(12))
+        .resolve(ALICE2, joined(9_000), Some(12))
         .await
         .unwrap_err();
     assert_eq!(
@@ -791,15 +774,11 @@ async fn the_operator_override_keeps_the_key_of_a_member_who_rotated_then_rejoin
     );
     let said = ContinuityStore::new(ledger_ks, vec![entry(ALICE2, &[ALICE])]);
     assert_eq!(
-        said.resolve(ALICE2, joined_secs(9_000), Some(12))
-            .await
-            .unwrap(),
+        said.resolve(ALICE2, joined(9_000), Some(12)).await.unwrap(),
         ALICE
     );
     assert_eq!(
-        said.resolve(ALICE2, joined_secs(9_000), Some(12))
-            .await
-            .unwrap(),
+        said.resolve(ALICE2, joined(9_000), Some(12)).await.unwrap(),
         ALICE
     );
 }
@@ -809,24 +788,18 @@ async fn the_operator_override_cannot_move_a_did_to_another_members_key() {
     let ks = admission(&Fake::default()).ks.clone();
     let plain = ContinuityStore::new(ks.clone(), Vec::new());
     assert_eq!(
-        plain
-            .resolve(ALICE, joined_secs(1_000), Some(7))
-            .await
-            .unwrap(),
+        plain.resolve(ALICE, joined(1_000), Some(7)).await.unwrap(),
         ALICE
     );
     assert_eq!(
-        plain
-            .resolve(BOB, joined_secs(2_000), Some(8))
-            .await
-            .unwrap(),
+        plain.resolve(BOB, joined(2_000), Some(8)).await.unwrap(),
         BOB
     );
     // An entry that says ALICE's returning continuity is BOB's person does not
     // match what the ledger holds for ALICE: still refused.
     let wrong = ContinuityStore::new(ks, vec![entry(ALICE, &[BOB])]);
     let err = wrong
-        .resolve(ALICE, joined_secs(9_000), Some(12))
+        .resolve(ALICE, joined(9_000), Some(12))
         .await
         .unwrap_err();
     assert!(
