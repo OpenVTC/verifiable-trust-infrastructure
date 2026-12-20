@@ -23,6 +23,8 @@ const UPGRADE_1_3: &str = "https://trusttasks.org/spec/vta/dids/upgrade/1.3";
 const CREATE: &str = "https://trusttasks.org/spec/vta/dids/create/1.3";
 const ADD: &str = "https://trusttasks.org/spec/vta/dids/keys/add/1.3";
 const LIST: &str = "https://trusttasks.org/spec/vta/dids/keys/list/1.1";
+const DIDS_GET: &str = "https://trusttasks.org/spec/vta/dids/get/0.2";
+const DIDS_LIST: &str = "https://trusttasks.org/spec/vta/dids/list/0.1";
 const CONTEXT: &str = "vtc-example";
 const APPROVE_RESPONSE: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7";
 
@@ -344,6 +346,37 @@ impl H {
         body(&out)["payload"].clone()
     }
 
+    /// The `level` `vta/dids/get/0.2` and `vta/dids/list/0.1` report for
+    /// `did`, which must agree.
+    async fn summary_level(&self, caller: &Caller, did: &str) -> Value {
+        let get = body(
+            &super::super::dids::handle_get(
+                &self.state,
+                &caller.auth,
+                doc_with(&caller.auth.did, DIDS_GET, json!({ "did": did })),
+            )
+            .await,
+        );
+        let level = get["payload"]["did"]["level"].clone();
+        assert!(level.is_u64(), "{get:#}");
+        let list = body(
+            &super::super::dids::handle_list(
+                &self.state,
+                &caller.auth,
+                doc_with(&caller.auth.did, DIDS_LIST, json!({ "contextId": CONTEXT })),
+            )
+            .await,
+        );
+        let listed = list["payload"]["dids"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{list:#}"))
+            .iter()
+            .find(|s| s["did"] == did)
+            .unwrap_or_else(|| panic!("{did} not listed: {list:#}"));
+        assert_eq!(listed["level"], level, "get and list disagree");
+        level
+    }
+
     async fn audit_text(&self) -> String {
         self.state
             .audit_ks
@@ -383,6 +416,7 @@ async fn raises_to_level_2(pre_rotation: u32) {
     let did = h.level_one(pre_rotation).await;
     let before = h.document(&did).await;
     assert!(vta_key_roles::is_single_key_identity(&before), "{before:#}");
+    assert_eq!(h.summary_level(&sa, &did).await, 1);
 
     let payload = json!({ "did": did, "toLevel": 2, "previousKeys": "retire" });
     let mut dry = payload.clone();
@@ -444,6 +478,10 @@ async fn raises_to_level_2(pre_rotation: u32) {
     }
     let listing = h.list(&sa, &did).await;
     assert_eq!(listing["assuranceLevel"], 2, "{listing:#}");
+    // The identity's summary reports the level its published document now
+    // declares (VTI-KEY-194, VTI-KEY-197), as `keys/list` does — never the
+    // level it was created at.
+    assert_eq!(h.summary_level(&sa, &did).await, 2);
 
     // The change authority is a bound level-2 key now: the next change signs.
     h.add(
@@ -613,6 +651,76 @@ async fn keep_binds_the_single_key_as_the_operational_key() {
         .clone();
     assert_eq!(key["publicKeyMultibase"], single, "{listing:#}");
     assert!(key["custody"]["keyId"].is_string(), "{listing:#}");
+}
+
+/// A `keep` raise at `vta/dids/upgrade/1.3` (the live case): the summary
+/// reports level 2 from the published document, with the role keys as its
+/// signing and key agreement keys; and the level-1 webvh tasks, which read the
+/// same document, refuse it (CONVENTIONS §3.1) — no gate reads a level kept
+/// beside the record, so none can treat the raised identity as level 1.
+#[tokio::test]
+async fn a_raised_identity_reports_level_2_and_leaves_the_level_one_line() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one(1).await;
+    assert_eq!(h.summary_level(&sa, &did).await, 1);
+    let tasks = [
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4,
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
+    ];
+    let level_one_task = |uri: &'static str| {
+        let did = did.clone();
+        let h = &h;
+        async move {
+            let doc = doc_with(&sa_did(), uri, json!({ "did": did }));
+            let out = if uri == vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0 {
+                crate::trust_tasks::webvh::handle_dids_rotate_keys(
+                    &h.state,
+                    &Caller::super_admin().auth,
+                    doc,
+                )
+                .await
+            } else {
+                crate::trust_tasks::webvh::handle_dids_update(
+                    &h.state,
+                    &Caller::super_admin().auth,
+                    doc,
+                )
+                .await
+            };
+            code(&body(&out))
+        }
+    };
+    for uri in tasks {
+        assert_ne!(level_one_task(uri).await, "unsupportedVersion", "{uri}");
+    }
+
+    let mut payload = json!({ "did": did, "toLevel": 2, "previousKeys": "keep" });
+    let preview = h.call(&sa, UPGRADE_1_3, payload.clone()).await;
+    payload["previewId"] = preview["payload"]["expects"][0]["hint"]["preview"]["previewId"].clone();
+    let held = h.call(&sa, UPGRADE_1_3, payload.clone()).await;
+    h.approve(&sa, &held).await;
+    let applied = h.call(&sa, UPGRADE_1_3, payload).await;
+    assert_eq!(applied["payload"]["outcome"], "applied", "{applied}");
+
+    assert_eq!(h.summary_level(&sa, &did).await, 2);
+    let get = crate::operations::dids::get(
+        crate::operations::dids::DidStores::from_state(&h.state),
+        &sa.auth,
+        &did,
+    )
+    .await
+    .unwrap()
+    .expect("held");
+    assert_eq!(get.level, Ok(2));
+    assert!(get.signing_key_id.is_some(), "{get:?}");
+    for uri in tasks {
+        assert_eq!(level_one_task(uri).await, "unsupportedVersion", "{uri}");
+    }
+}
+
+fn sa_did() -> String {
+    Caller::super_admin().auth.did
 }
 
 /// `revoke`: the replaced keys stay in `verificationMethod` with `revoked`
