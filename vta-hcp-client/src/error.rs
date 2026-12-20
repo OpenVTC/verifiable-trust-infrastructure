@@ -189,6 +189,10 @@ pub enum HcpError {
     /// a stored session for another VTA.
     #[error("the HCP client's identity: {0}")]
     Identity(String),
+    /// The visitor has not confirmed what arrived, so it is not used
+    /// ([`OpenOffer::confirm`](crate::open_scan::OpenOffer::confirm)).
+    #[error("the visitor has not confirmed what arrived")]
+    NotConfirmed,
     /// Building, signing or serialising a document failed.
     #[error("{0}")]
     Internal(String),

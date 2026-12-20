@@ -394,11 +394,11 @@ impl HcpConfig {
             mediator = %mediator,
             "HCP client connected"
         );
-        Ok(Arc::new(SessionWire {
+        Ok(Arc::new(SessionWire::new(
             session,
-            vta_did: self.vta_did.clone(),
+            self.vta_did.clone(),
             leg,
-        }))
+        )))
     }
 }
 

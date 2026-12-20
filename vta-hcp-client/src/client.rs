@@ -1663,7 +1663,7 @@ impl HcpClient {
         self.handle_inbound_at(doc, now).await;
     }
 
-    async fn handle_inbound_at(self: &Arc<Self>, doc: Value, now: SystemTime) {
+    pub(crate) async fn handle_inbound_at(self: &Arc<Self>, doc: Value, now: SystemTime) {
         self.prune_offers(now).await;
         match doc.get("type").and_then(Value::as_str) {
             Some(REVOKED) => self.on_revoked(doc).await,
@@ -1812,7 +1812,7 @@ fn spawn_notice_listener(client: Weak<HcpClient>, wire: Arc<dyn HcpWire>) {
 }
 
 /// A grant request's payload, as `hcp/grants/request/0.3` defines it.
-fn check_request(payload: &Value) -> Result<(), HcpError> {
+pub(crate) fn check_request(payload: &Value) -> Result<(), HcpError> {
     if !payload.is_object() {
         return Err(HcpError::InvalidArguments(
             "the request is a JSON object with at least `access`".into(),

@@ -657,7 +657,7 @@ impl ConnectScan {
         if !proven_by(doc, vta, resolver).await {
             return Ignored("no proof, or one that does not verify as the issuer");
         }
-        if let Err(why) = self.check_vta_hosts(vta, docs).await {
+        if let Err(why) = check_vta_hosts(vta, docs).await {
             return Ignored(why);
         }
         let mut phase = self.phase.lock().await;
@@ -668,40 +668,6 @@ impl ConnectScan {
         Verdict::Accepted {
             vta_did: vta.to_string(),
         }
-    }
-
-    /// The VTA's document, its transport, and every mediator and endpoint host
-    /// it names, against the host rules. Nothing is contacted past the
-    /// resolution of documents whose DIDs have passed.
-    async fn check_vta_hosts(
-        &self,
-        vta: &str,
-        docs: &dyn DidDocuments,
-    ) -> Result<(), &'static str> {
-        let Some(document) = docs.document(vta).await else {
-            return Err("the VTA's DID does not resolve");
-        };
-        if choose_leg(vta, &document).is_err() {
-            return Err("the VTA advertises neither TSP nor DIDComm");
-        }
-        if !host_rules::endpoints_are_allowed(&document) {
-            return Err("an endpoint host in the VTA's document breaks the host rules");
-        }
-        for mediator in host_rules::endpoint_dids(&document) {
-            if !host_rules::did_is_allowed(&mediator) {
-                return Err("a mediator the VTA names breaks the host rules");
-            }
-            // A mediator's own document is read only for the hosts it names.
-            if mediator.starts_with("did:web") {
-                let Some(mdoc) = docs.document(&mediator).await else {
-                    return Err("a mediator the VTA names does not resolve");
-                };
-                if !host_rules::endpoints_are_allowed(&mdoc) {
-                    return Err("an endpoint host in a mediator's document breaks the host rules");
-                }
-            }
-        }
-        Ok(())
     }
 
     /// The client for the VTA that answered. `config` is told the VTA and uses
@@ -746,6 +712,39 @@ impl ConnectScan {
         }
         client.request_access_on(payload, self.thread_id()).await
     }
+}
+
+/// The VTA's document, its transport, and every mediator and endpoint host
+/// it names, against the host rules. Nothing is contacted past the
+/// resolution of documents whose DIDs have passed.
+pub(crate) async fn check_vta_hosts(
+    vta: &str,
+    docs: &dyn DidDocuments,
+) -> Result<crate::wire::Leg, &'static str> {
+    let Some(document) = docs.document(vta).await else {
+        return Err("the VTA's DID does not resolve");
+    };
+    let Ok((leg, _)) = choose_leg(vta, &document) else {
+        return Err("the VTA advertises neither TSP nor DIDComm");
+    };
+    if !host_rules::endpoints_are_allowed(&document) {
+        return Err("an endpoint host in the VTA's document breaks the host rules");
+    }
+    for mediator in host_rules::endpoint_dids(&document) {
+        if !host_rules::did_is_allowed(&mediator) {
+            return Err("a mediator the VTA names breaks the host rules");
+        }
+        // A mediator's own document is read only for the hosts it names.
+        if mediator.starts_with("did:web") {
+            let Some(mdoc) = docs.document(&mediator).await else {
+                return Err("a mediator the VTA names does not resolve");
+            };
+            if !host_rules::endpoints_are_allowed(&mdoc) {
+                return Err("an endpoint host in a mediator's document breaks the host rules");
+            }
+        }
+    }
+    Ok(leg)
 }
 
 /// Wait for the first answer: read documents from `inbox` until one is
