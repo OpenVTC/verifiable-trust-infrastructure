@@ -126,6 +126,14 @@ pub struct UpdateDidWebvhBody {
     /// publishes an entry and so **rotates the update key**.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pq_hybrid_didcomm: Option<bool>,
+    /// `vta/webvh/dids/update/1.5`: apply an update that drops or replaces a
+    /// key although a holder of the DID's keys outside the VTA loses a key it
+    /// uses (`acknowledgeHolderBreak`, `vta/dids/_shared/0.6` §22.5). Audited
+    /// by the VTA, and never honoured for the mediator it connects through.
+    /// The SDK sends 1.5 when this is set, and to a VTA without 1.5 the
+    /// version before with the interim `ext["org.openvtc.holder-break"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledge_holder_break: Option<bool>,
 }
 
 /// Caller-supplied parameters for a rotate-keys call.
@@ -146,6 +154,14 @@ pub struct RotateDidWebvhKeysBody {
     /// Operator-facing audit label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// `vta/webvh/dids/rotate-keys/1.1`: rotate although a holder of the
+    /// DID's keys outside the VTA loses every key it uses
+    /// (`acknowledgeHolderBreak`, `vta/dids/_shared/0.6` §22.5). Audited by
+    /// the VTA, and never honoured for the mediator it connects through. The
+    /// SDK sends 1.1 when this is set, and to a VTA without 1.1 rotate-keys
+    /// 1.0 with the interim `ext["org.openvtc.holder-break"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledge_holder_break: Option<bool>,
 }
 
 /// Result of a successful update or rotate-keys call.
@@ -252,6 +268,7 @@ mod tests {
             xwing_key_agreement: None,
             ml_kem_1024_key_agreement: None,
             pq_hybrid_didcomm: None,
+            acknowledge_holder_break: None,
         };
         let json = serde_json::to_string(&body).unwrap();
         let restored: UpdateDidWebvhBody = serde_json::from_str(&json).unwrap();
@@ -282,6 +299,7 @@ mod tests {
         let body = RotateDidWebvhKeysBody {
             pre_rotation_count: Some(3),
             label: Some("scheduled".into()),
+            acknowledge_holder_break: None,
         };
         let json = serde_json::to_string(&body).unwrap();
         let restored: RotateDidWebvhKeysBody = serde_json::from_str(&json).unwrap();

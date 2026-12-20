@@ -29,23 +29,27 @@
 //! the `vta/webvh/dids/*` ones (SPEC §8.5: an extended code's namespace is a
 //! prefix of the task's slug).
 //!
-//! **On the wire.** The pinned versions of these tasks declare none of the
-//! codes, so each refusal is the VTA's existing conflict (`taskFailed`,
-//! `details.reason: conflict`, which the SDK reads as `VtaError::Conflict`)
-//! with the code as the first word of its message ([`refusal`]), and the acknowledgement is
-//! read from the framework's extension point,
+//! **On the wire.** The versions of these tasks before `vta/dids/_shared/0.6`
+//! §22 declare none of the codes, so there each refusal is the VTA's existing
+//! conflict (`taskFailed`, `details.reason: conflict`, which the SDK reads as
+//! `VtaError::Conflict`) with the code as the first word of its message, and
+//! the acknowledgement is read from the framework's extension point,
 //! `ext["org.openvtc.holder-break"] = { "acknowledge": true }`, which every
-//! pinned version admits. The typed member (`acknowledgeHolderBreak`) and the
-//! declared codes come with the next versions of the tasks
-//! (dtgwg-trust-tasks-tf); [`acknowledged`] reads both.
+//! such version admits. The §22 versions (`vta/dids/upgrade/1.5`,
+//! `keys/retire/1.5`, `keys/revoke/1.5`, `posture/set/1.1`,
+//! `vta/webvh/dids/update/1.5`, `rotate-keys/1.1`) declare the codes and carry
+//! the typed `acknowledgeHolderBreak` member: there the refusal is the declared
+//! code with `details.holders` and `details.safeSequence` (§22.5), and only the
+//! typed member acknowledges ([`acknowledged`]). [`Refusal`] carries both
+//! forms; [`Refusal::declared`] says which one the request's version takes.
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 
 /// The `ext` namespace carrying the interim acknowledgement.
 pub const OVERRIDE_NAMESPACE: &str = "org.openvtc.holder-break";
-/// The typed member the next task versions carry.
+/// The typed member the §22 task versions carry.
 pub const OVERRIDE_MEMBER: &str = "acknowledgeHolderBreak";
 /// The audit action of an acknowledged break.
 pub const HOLDER_BREAK_ACTION: &str = "did.keys.holder_break";
@@ -141,6 +145,16 @@ pub enum Evidence {
 }
 
 impl Evidence {
+    /// The evidence's kind on the wire (`details.holders[].kind`).
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Transport => "transport",
+            Self::Provisioned => "provisioned",
+            Self::SecretsExported(_) => "secretsExported",
+            Self::AuditedExport => "auditedExport",
+        }
+    }
+
     fn describe(&self) -> String {
         match self {
             Self::Transport => "it is the mediator this VTA connects through".into(),
@@ -172,6 +186,16 @@ impl Holding {
             .map(Evidence::describe)
             .collect::<Vec<_>>()
             .join("; ")
+    }
+
+    /// `details.holders` (§22.5): the evidence of each holder.
+    fn holders(&self) -> Value {
+        Value::Array(
+            self.evidence
+                .iter()
+                .map(|e| json!({ "kind": e.kind(), "evidence": e.describe() }))
+                .collect(),
+        )
     }
 }
 
@@ -232,16 +256,55 @@ async fn audited_export(audit_ks: &KeyspaceHandle, forms: &[&str]) -> Result<boo
     )
 }
 
+/// Whether `type_uri` is a §22 version (`vta/dids/_shared/0.6`): it declares
+/// the held-key codes and, where an override exists, carries
+/// `acknowledgeHolderBreak`. Read from the pinned specification, so a version
+/// that is not pinned is not one (and its refusal stays the conflict).
+pub fn speaks_held_keys(type_uri: &str) -> bool {
+    CODES.iter().any(|c| declares(type_uri, c))
+}
+
+/// Whether `type_uri`'s specification declares `code`.
+pub fn declares(type_uri: &str, code: &str) -> bool {
+    vti_specs::schema_index::error_codes_for(type_uri)
+        .is_some_and(|codes| codes.iter().any(|d| d.code == code))
+}
+
 /// Whether the request carries the explicit acknowledgement: the typed
-/// member of the next task versions, or the interim `ext` namespace.
-pub fn acknowledged(raw: &Value) -> bool {
-    raw.get(OVERRIDE_MEMBER).and_then(Value::as_bool) == Some(true)
-        || raw
-            .get("ext")
-            .and_then(|e| e.get(OVERRIDE_NAMESPACE))
-            .and_then(|n| n.get("acknowledge"))
-            .and_then(Value::as_bool)
-            == Some(true)
+/// member on a §22 version (`typed`), the interim `ext` namespace on the
+/// versions before it. Each reads only its own form, so a request is
+/// acknowledged exactly as its version's specification says.
+pub fn acknowledged(raw: &Value, typed: bool) -> bool {
+    if typed {
+        return raw.get(OVERRIDE_MEMBER).and_then(Value::as_bool) == Some(true);
+    }
+    raw.get("ext")
+        .and_then(|e| e.get(OVERRIDE_NAMESPACE))
+        .and_then(|n| n.get("acknowledge"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// A held-key refusal, in both of its wire forms: the declared code with
+/// `details` on a §22 version ([`Self::declared`]), else the conflict whose
+/// message starts with the code (`From<Refusal> for AppError`).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct Refusal {
+    /// The code (`vta/dids:*` or `vta/webvh:*`).
+    pub code: &'static str,
+    /// What is refused and why, without the code.
+    pub message: String,
+    /// `holders` and `safeSequence` (§22.5).
+    pub details: Value,
+    /// Whether the request's version declares `code`.
+    pub declared: bool,
+}
+
+impl From<Refusal> for AppError {
+    fn from(r: Refusal) -> Self {
+        refusal(r.code, r.message)
+    }
 }
 
 /// What the change does to a held key.
@@ -278,25 +341,36 @@ const OFFLINE: &str = "There is no online path: stop the VTA and make the change
 
 /// Check `brk` against what holds `did`. `Ok` when nothing is held, when the
 /// change is a revocation leaving held keys, or when a planned change carries
-/// the acknowledgement (audited here, `security_alert`).
+/// the acknowledgement its version takes (audited here, `security_alert`).
+/// `type_uri` is the request's task version: it decides the refusal's form
+/// and which acknowledgement counts. A store error is a refusal (fail closed),
+/// as the conflict form of an internal error.
+#[allow(clippy::too_many_arguments)]
 pub async fn check(
     stores: GuardStores<'_>,
     family: Family,
     actor: &str,
     did: &str,
     log_did: &str,
+    type_uri: &str,
     raw: &Value,
     brk: Break,
-) -> Result<(), AppError> {
+) -> Result<(), CheckError> {
     let held = holding(stores, did, log_did).await?;
     if !held.is_held() {
         return Ok(());
     }
+    let typed = speaks_held_keys(type_uri);
     let evidence = held.describe();
-    let refused = |code: &str, msg: String| {
+    let refused = |code: &'static str, message: String, safe: &str| {
         tracing::warn!(security_alert = true, actor, did, code, evidence = %evidence,
             "a key change that would strand the DID's holder was refused");
-        refusal(code, msg)
+        CheckError::Refused(Refusal {
+            code,
+            message,
+            details: json!({ "holders": held.holders(), "safeSequence": safe }),
+            declared: declares(type_uri, code),
+        })
     };
     if held.is_transport() {
         let what = match &brk {
@@ -310,27 +384,49 @@ pub async fn check(
                 "{did} is the mediator this VTA connects through, and {what}; applied online it \
                  would cut the VTA off from its own transport (VTI-KEY-231). {OFFLINE}"
             ),
+            OFFLINE,
         ));
     }
     match brk {
         Break::Revocation { .. } => Ok(()),
-        Break::LastKey { what } => Err(refused(
-            LAST_KEY_OF_ROLE,
-            format!(
-                "{did}'s keys are held outside this VTA ({evidence}), and {what}: it would leave \
-                 the holder no key of that type in the role (VTI-KEY-230). Add a second key to \
-                 the role first and let the holder load it, or revoke offline. {OFFLINE}"
-            ),
-        )),
-        Break::Planned { what, safe } if !acknowledged(raw) => Err(refused(
-            family.held_elsewhere(),
-            format!(
-                "{did}'s keys are held outside this VTA ({evidence}), and {what}; the holder \
-                 cannot use the new keys until it reloads them. {safe} To proceed anyway, \
-                 re-send with `ext[\"{OVERRIDE_NAMESPACE}\"] = {{\"acknowledge\": true}}` \
-                 (VTI-KEY-233)"
-            ),
-        )),
+        Break::LastKey { what } => {
+            let safe = "Add a second key to the role first and let the holder load it, or \
+                        revoke offline.";
+            // A §22 version that does not declare `lastKeyOfRole` (a raise
+            // with `previousKeys: revoke`, `upgrade/1.5`) answers its
+            // `heldElsewhere`, with no override all the same (§22.5: never
+            // honoured where §22.4 applies).
+            let code = if typed && !declares(type_uri, LAST_KEY_OF_ROLE) {
+                family.held_elsewhere()
+            } else {
+                LAST_KEY_OF_ROLE
+            };
+            Err(refused(
+                code,
+                format!(
+                    "{did}'s keys are held outside this VTA ({evidence}), and {what}: it would \
+                     leave the holder no key of that type in the role (VTI-KEY-230). {safe} \
+                     {OFFLINE}"
+                ),
+                safe,
+            ))
+        }
+        Break::Planned { what, safe } if !acknowledged(raw, typed) => {
+            let how = if typed {
+                format!("`{OVERRIDE_MEMBER}: true`")
+            } else {
+                format!("`ext[\"{OVERRIDE_NAMESPACE}\"] = {{\"acknowledge\": true}}`")
+            };
+            Err(refused(
+                family.held_elsewhere(),
+                format!(
+                    "{did}'s keys are held outside this VTA ({evidence}), and {what}; the holder \
+                     cannot use the new keys until it reloads them. {safe} To proceed anyway, \
+                     re-send with {how} (VTI-KEY-233)"
+                ),
+                &safe,
+            ))
+        }
         Break::Planned { what, .. } => {
             tracing::warn!(security_alert = true, actor, did, evidence = %evidence,
                 "a key change that strands the DID's holder was acknowledged and allowed");
@@ -346,6 +442,30 @@ pub async fn check(
             )
             .await;
             Ok(())
+        }
+    }
+}
+
+/// Why [`check`] refused: the guard's refusal, or a store error reading
+/// what holds the DID.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum CheckError {
+    Refused(Refusal),
+    App(AppError),
+}
+
+impl From<AppError> for CheckError {
+    fn from(e: AppError) -> Self {
+        Self::App(e)
+    }
+}
+
+impl From<CheckError> for AppError {
+    fn from(e: CheckError) -> Self {
+        match e {
+            CheckError::Refused(r) => r.into(),
+            CheckError::App(e) => e,
         }
     }
 }
@@ -411,14 +531,17 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// The typed member of the next versions and the interim `ext`
-    /// namespace both acknowledge; anything else, or `false`, does not.
+    /// A §22 version takes only the typed member, an earlier one only the
+    /// interim `ext` namespace; anything else, or `false`, acknowledges
+    /// nothing.
     #[test]
-    fn the_acknowledgement_is_explicit() {
-        assert!(acknowledged(&json!({ "acknowledgeHolderBreak": true })));
-        assert!(acknowledged(
-            &json!({ "ext": { "org.openvtc.holder-break": { "acknowledge": true } } })
-        ));
+    fn the_acknowledgement_is_explicit_and_per_version() {
+        let typed = json!({ "acknowledgeHolderBreak": true });
+        let ext = json!({ "ext": { "org.openvtc.holder-break": { "acknowledge": true } } });
+        assert!(acknowledged(&typed, true));
+        assert!(!acknowledged(&typed, false));
+        assert!(acknowledged(&ext, false));
+        assert!(!acknowledged(&ext, true));
         for raw in [
             json!({}),
             json!({ "acknowledgeHolderBreak": false }),
@@ -427,7 +550,56 @@ mod tests {
             json!({ "ext": { "org.openvtc.holder-break": true } }),
             json!({ "ext": { "org.openvtc": { "acknowledge": true } } }),
         ] {
-            assert!(!acknowledged(&raw), "{raw}");
+            assert!(!acknowledged(&raw, true), "{raw}");
+            assert!(!acknowledged(&raw, false), "{raw}");
+        }
+    }
+
+    /// The §22 versions declare the codes their family can emit; the versions
+    /// before them declare none, so their refusal stays the conflict.
+    #[test]
+    fn the_section_22_versions_declare_the_held_key_codes() {
+        use vta_sdk::trust_tasks as t;
+        for (uri, codes) in [
+            (
+                t::TASK_VTA_DIDS_UPGRADE_1_5,
+                &["vta/dids:heldElsewhere", "vta/dids:wouldStrandTransport"][..],
+            ),
+            (
+                t::TASK_VTA_DIDS_KEYS_RETIRE_1_5,
+                &["vta/dids:heldElsewhere", "vta/dids:wouldStrandTransport"][..],
+            ),
+            (
+                t::TASK_VTA_DIDS_KEYS_REVOKE_1_5,
+                &[LAST_KEY_OF_ROLE, "vta/dids:wouldStrandTransport"][..],
+            ),
+            (
+                t::TASK_VTA_DIDS_POSTURE_SET_1_1,
+                &["vta/dids:heldElsewhere", "vta/dids:wouldStrandTransport"][..],
+            ),
+            (
+                t::TASK_WEBVH_DIDS_UPDATE_1_5,
+                &["vta/webvh:heldElsewhere", "vta/webvh:wouldStrandTransport"][..],
+            ),
+            (
+                t::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1,
+                &["vta/webvh:heldElsewhere", "vta/webvh:wouldStrandTransport"][..],
+            ),
+        ] {
+            assert!(speaks_held_keys(uri), "{uri}");
+            for code in codes {
+                assert!(declares(uri, code), "{uri} {code}");
+            }
+        }
+        for uri in [
+            t::TASK_VTA_DIDS_UPGRADE_1_3,
+            t::TASK_VTA_DIDS_KEYS_RETIRE_1_3,
+            t::TASK_VTA_DIDS_KEYS_REVOKE_1_3,
+            t::TASK_VTA_DIDS_POSTURE_SET_1_0,
+            t::TASK_WEBVH_DIDS_UPDATE_1_4,
+            t::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
+        ] {
+            assert!(!speaks_held_keys(uri), "{uri}");
         }
     }
 

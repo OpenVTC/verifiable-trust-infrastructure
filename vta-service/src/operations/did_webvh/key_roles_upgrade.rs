@@ -89,13 +89,13 @@ pub const DID_UPGRADE_ACTION: &str = "did.upgrade";
 const CHANNEL: &str = "trust-task";
 
 /// What a refusal to raise the VTA's own identity at an earlier version says,
-/// on the wire and in the audit row: only `vta/dids/upgrade/1.3`, the highest
-/// served, raises it — the one whose `_shared/0.4` names the ML-KEM-1024 key
-/// the raise carries into `messaging` (VTI-KEY-147).
-pub(crate) const OWN_IDENTITY_UPGRADE_REFUSAL: &str = "the VTA's own identity is raised only by vta/dids/upgrade/1.3, which names \
-     every key it holds (its ML-KEM-1024 key among them) and carries them into the \
-     raised document: send the same request as \
-     https://trusttasks.org/spec/vta/dids/upgrade/1.3 (VTI-KEY-147)";
+/// on the wire and in the audit row: only `vta/dids/upgrade/1.3` and 1.5 raise
+/// it — the ones whose `_shared` (0.4, 0.6) names the ML-KEM-1024 key the raise
+/// carries into `messaging` (VTI-KEY-147).
+pub(crate) const OWN_IDENTITY_UPGRADE_REFUSAL: &str = "the VTA's own identity is raised only by vta/dids/upgrade/1.5 or \
+     vta/dids/upgrade/1.3, which name every key it holds (its ML-KEM-1024 key among \
+     them) and carry them into the raised document: send the same request as \
+     https://trusttasks.org/spec/vta/dids/upgrade/1.5 (VTI-KEY-147)";
 
 /// What a refusal to start raising the VTA's own identity while another
 /// change of its keys is settling says (#3342 review, L2).
@@ -155,6 +155,22 @@ pub enum KeyRoleUpgradeError {
 impl From<AppError> for KeyRoleUpgradeError {
     fn from(e: AppError) -> Self {
         Self::App(e)
+    }
+}
+
+/// A held-key refusal as the request's version takes it: the declared code
+/// with its `details` on a `vta/dids/_shared/0.6` §22 version, the conflict
+/// before it (`holder_guard`).
+impl From<holder_guard::CheckError> for KeyRoleUpgradeError {
+    fn from(e: holder_guard::CheckError) -> Self {
+        match e {
+            holder_guard::CheckError::Refused(r) if r.declared => Self::Refused {
+                code: r.code,
+                message: r.message,
+                details: Some(r.details),
+            },
+            e => Self::App(e.into()),
+        }
     }
 }
 
@@ -485,7 +501,7 @@ async fn upgrade(
     // does to the running VTA — the level-1 keys refused from the publish,
     // the level-2 keys switched in once it is confirmed — is `own_raise`'s.
     let own = super::key_roles_rotate::is_own_identity(deps, did, &log_did).await?;
-    if own && request.type_uri != vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3 {
+    if own && !speaks_shared_0_4(request.type_uri) {
         return Err(KeyRoleUpgradeError::App(AppError::Conflict(
             OWN_IDENTITY_UPGRADE_REFUSAL.into(),
         )));
@@ -519,6 +535,7 @@ async fn upgrade(
             &auth.did,
             did,
             &log_did,
+            type_uri,
             raw,
             raise_break(request.previous),
         )
@@ -690,13 +707,21 @@ fn previous_keys(document: &Value, did: &str) -> Result<Vec<PreviousKey>, KeyRol
 /// no `mldsa87`, and 1.1 and 1.2 speak no `_shared` with `mlkem1024`: a
 /// response settling such a key cannot name it, so the raise is refused before
 /// anything is minted or a plan stored.
+/// Whether `type_uri` speaks `vta/dids/_shared` 0.4 or later — 1.3, or 1.5
+/// (`_shared` 0.6, with the held-key acknowledgement) — and so names an
+/// ML-KEM-1024 key.
+fn speaks_shared_0_4(type_uri: &str) -> bool {
+    type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3
+        || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5
+}
+
 fn refuse_unlisted_key_type(
     request: &Request<'_>,
     previous: &[PreviousKey],
 ) -> Result<(), KeyRoleUpgradeError> {
     #[allow(deprecated)] // 1.1 is still served
     let before_shared_0_3 = request.type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1;
-    let before_shared_0_4 = request.type_uri != vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3;
+    let before_shared_0_4 = !speaks_shared_0_4(request.type_uri);
     let unlisted = previous.iter().find(|p| {
         (before_shared_0_3 && p.key_type == KeyType::Mldsa87)
             || (before_shared_0_4 && p.key_type == KeyType::Mlkem1024)
