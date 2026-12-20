@@ -243,19 +243,20 @@ impl FetchCode {
     }
 }
 
-/// A request id as a link's `_id` (VTI-LNK-033): the schema's pattern
-/// (`^[A-Za-z0-9_-]+$`, 22–256 characters), written as canonical unpadded
-/// base64url. A length no whole number of bytes produces (1 more than a
+/// A request id as a link's `_id` (VTI-LNK-033): 16 to 32 bytes written as
+/// canonical unpadded base64url, so 22 to 43 characters of `A-Za-z0-9-_`. The
+/// Trust Task schema admits up to 256, but a code carries the id as `_id`, and
+/// a reader refuses a longer one as `bad-id`. A length no whole number of bytes produces (1 more than a
 /// multiple of 4) is refused, and so is a last character whose unused bits are
 /// not zero, so each id has one spelling.
 fn check_request_id(id: &str) -> Result<(), HcpError> {
-    let shape = (22..=256).contains(&id.len())
+    let shape = (22..=43).contains(&id.len())
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     if !shape {
         return Err(HcpError::InvalidArguments(
-            "a request id is 22 to 256 characters of base64url".into(),
+            "a request id is 22 to 43 characters of base64url".into(),
         ));
     }
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";

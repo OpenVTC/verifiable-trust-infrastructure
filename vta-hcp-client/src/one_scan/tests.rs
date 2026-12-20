@@ -156,6 +156,13 @@ fn a_request_id_must_be_canonical_base64url() {
     for n in [25, 29, 33, 37, 41] {
         assert!(code(&"A".repeat(n)).is_err(), "{n}");
     }
+    // VTI-LNK-033 caps `_id` at 32 bytes: 44 characters and more are refused,
+    // though the Trust Task schema would take them.
+    assert!(code(&"A".repeat(43)).is_ok());
+    for n in [44, 48, 64, 256] {
+        assert!(code(&"A".repeat(n)).is_err(), "{n}");
+        assert!(FetchCode::parse(&link(&"A".repeat(n))).is_err(), "{n}");
+    }
 }
 
 fn did_key() -> (String, HolderKey) {

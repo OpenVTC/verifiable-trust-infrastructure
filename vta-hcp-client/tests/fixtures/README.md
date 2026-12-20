@@ -23,6 +23,12 @@ character and `e` sets one. VTI-LNK-033 requires the unused bits to be zero. The
 generator makes its keys on each run, so every DID, message id and proof in the
 file changed with it.
 
+That change to the generator is not yet in a published commit of the plugin:
+the archived commit above still writes the old id, so running it again would
+undo this fix. Until a commit with the new id is published and named here, this
+file is the source. Copies, Keyring's included, are taken from it, not from the
+plugin.
+
 `src/one_scan/tests.rs` reads it (`the_fixture_is_read_and_checked_as_it_says`):
 the code's link is rebuilt and parsed, every proof is verified as its issuer,
 the fetch is read as this crate reads one, and the threads and grant ids that
