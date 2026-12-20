@@ -385,6 +385,33 @@ pub(crate) async fn successful_rows_on_channel(
     Ok(out)
 }
 
+/// Every successful row of `action`, on any channel, still in the audit
+/// keyspace: the held-key guard's evidence of exports made before
+/// `webvh_store::mark_secrets_exported` existed. Rows pruned by retention, or
+/// written only to an external sink, are not seen.
+pub(crate) async fn successful_rows(
+    audit_ks: &KeyspaceHandle,
+    action: &str,
+) -> Result<Vec<AuditLogEntry>, AppError> {
+    let mut out = Vec::new();
+    let mut pages = audit_ks.scan_pager(ScanOpts::new("log:", MAX_LIMIT));
+    loop {
+        let pairs = pages.next_page().await?;
+        if pairs.is_empty() {
+            break;
+        }
+        for (_, value) in &pairs {
+            if let Some(row) = read_row(value)
+                && row.action == action
+                && row.outcome == "success"
+            {
+                out.push(row);
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub async fn list_audit_logs(
     audit_ks: &KeyspaceHandle,
     auth: &AuthClaims,

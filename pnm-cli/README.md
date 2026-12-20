@@ -390,7 +390,9 @@ reached. `--json` (or a non-terminal stdout) prints
 for the list — `other` holds any served URI that is not a versioned Trust Task
 type, and is always present — and
 `{"node": "VTA", "frameworkVersion", "checks": [{query, typeUri, version, served, servedVersions}]}`
-for checks.
+for checks. `frameworkVersion` is always present: the discovery framework
+version the VTA states, or `null` when it states none (the field is optional in
+discovery, so an older or foreign node may omit it).
 
 Discovery says whether the VTA knows a task at a version, not that a payload
 will decode: two ends serving the same version can still disagree about a

@@ -89,6 +89,7 @@ use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::keys::KeyRecord;
 use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
+use super::holder_guard::{self, Break, Family};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, ChangePurpose, EntryChange,
     IdentityHead, commitment_of, committed_update_key, read_head, refuse_in_flight_for,
@@ -153,6 +154,22 @@ pub enum KeyRoleRevokeError {
 impl From<AppError> for KeyRoleRevokeError {
     fn from(e: AppError) -> Self {
         Self::App(e)
+    }
+}
+
+/// A held-key refusal as the request's version takes it: the declared code
+/// with its `details` on a `vta/dids/_shared/0.6` §22 version, the conflict
+/// before it (`holder_guard`).
+impl From<holder_guard::CheckError> for KeyRoleRevokeError {
+    fn from(e: holder_guard::CheckError) -> Self {
+        match e {
+            holder_guard::CheckError::Refused(r) if r.declared => Self::Refused {
+                code: r.code,
+                message: r.message,
+                details: Some(r.details),
+            },
+            e => Self::App(e.into()),
+        }
     }
 }
 
@@ -564,8 +581,10 @@ async fn revoke(
              vta/dids/keys/revoke/1.2",
         ));
     }
-    // 1.3 speaks `_shared` 0.4 and names an ML-KEM key; 1.1 and 1.2 do not.
-    let names_ml_kem = type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3;
+    // 1.3 and 1.5 speak `_shared` 0.4 / 0.6 and name an ML-KEM key; 1.1 and
+    // 1.2 do not.
+    let names_ml_kem = type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3
+        || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5;
     if !names_ml_kem && let Some(Some(replacement)) = request.replacement {
         refuse_mlkem1024("the replacement", replacement)?;
     }
@@ -669,6 +688,48 @@ async fn revoke(
                 ),
             ));
         }
+    }
+    // A held DID's holder signs and decrypts with the revoked key: a role
+    // left with no other key of its type in force strands it until it
+    // reloads, which online is the last-key case — refused with no override
+    // (VTI-KEY-230); offline only. One that leaves another is never blocked
+    // (VTI-KEY-182) but on the transport DID (VTI-KEY-231). A revocation of
+    // update keys (`scope: key`) touches no key the holder holds. Checked at
+    // the preview and the apply; an apply resuming its own signed entry
+    // finishes what was checked (R2.1).
+    if resuming.is_none()
+        && let Target::Key {
+            key,
+            schedule,
+            retire,
+            ..
+        } = &target
+        && holder_guard::holder_may_hold(key.role)
+    {
+        let left = remaining_of_type(deps, &head, key, schedule.as_ref(), retire.as_ref()).await?;
+        let what = format!(
+            "revoking `{}` leaves its `{}` role {} other {} key",
+            key.verification_method,
+            key.role,
+            if left == 0 { "no" } else { "an" },
+            key.key_type
+        );
+        let brk = if left == 0 {
+            Break::LastKey { what }
+        } else {
+            Break::Revocation { what }
+        };
+        holder_guard::check(
+            deps.guard_stores(),
+            Family::Dids,
+            &auth.did,
+            did,
+            &log_did,
+            type_uri,
+            raw,
+            brk,
+        )
+        .await?;
     }
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
         return apply(
@@ -880,6 +941,42 @@ async fn target_of_plan(
         retire,
         remaining: 1,
     })
+}
+
+/// How many of the revoked key's role keys of its own type stay in force
+/// after the change — the keys a holder outside this VTA could still use.
+/// The replacement is never counted: the holder does not hold it. The key's
+/// rotation counterpart that leaves with the change is not counted either,
+/// as in [`judge`].
+async fn remaining_of_type(
+    deps: &AppendDeps<'_>,
+    head: &IdentityHead,
+    key: &PublishedRoleKey,
+    schedule: Option<&KeySchedule>,
+    retire: Option<&PublishedRoleKey>,
+) -> Result<usize, AppError> {
+    let leaving = match schedule {
+        Some(s) if s.side == ScheduleSide::Successor => Some(s.counterpart.as_str()),
+        _ => retire.map(|r| r.verification_method.as_str()),
+    };
+    let mut left = 0;
+    for other in role_keys(&head.document, key.role)
+        .map_err(|e| AppError::Internal(format!("the identity's `{}` keys: {e}", key.role)))?
+    {
+        if other.verification_method == key.verification_method
+            || Some(other.verification_method.as_str()) == leaving
+            || other.key_type != key.key_type
+        {
+            continue;
+        }
+        if key_out_of_force(deps.keys_ks, &other.verification_method)
+            .await
+            .is_none()
+        {
+            left += 1;
+        }
+    }
+    Ok(left)
 }
 
 /// The `publicKeyMultibase` of each key `target` revokes: never the staged

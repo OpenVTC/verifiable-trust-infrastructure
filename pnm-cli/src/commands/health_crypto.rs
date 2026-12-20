@@ -94,6 +94,10 @@ impl PqOffer {
 pub(crate) enum Protection {
     Hybrid,
     Classical,
+    /// The sender would refuse the leg: a `pq` posture on either side with no
+    /// post-quantum key to use, or no key at all. Only the TSP leg reports it.
+    #[cfg_attr(not(feature = "tsp"), allow(dead_code))]
+    Refused,
     /// A document the decision needs did not resolve.
     Unknown,
 }
@@ -103,6 +107,7 @@ impl Protection {
         match self {
             Protection::Hybrid => "hybrid",
             Protection::Classical => "classical",
+            Protection::Refused => "refused",
             Protection::Unknown => "unknown",
         }
     }
@@ -390,28 +395,99 @@ pub(crate) fn didcomm_leg(
 
 /// The protection of the TSP leg to the VTA.
 ///
-/// The SDK does not report it, and there is no plan function to call: the
-/// TSP sender `pnm` uses (`affinidi-messaging-sdk` 0.58, `tsp().send_routed`
-/// → `pack`) resolves the VTA's VID through `affinidi_tsp`'s `resolve_did`,
-/// whose `ResolvedVid` holds a 32-byte X25519 key, and signs with the Ed25519
-/// key under the session's `authentication` — even for a post-quantum session.
-/// So this leg is classical whatever either document publishes; what the
-/// VTA's document offers only changes the reason. Revisit when the SDK's TSP
-/// send moves to `affinidi_tsp::vid::tsp_encryption_key` /
-/// `sender_signing_scheme`.
-pub(crate) fn tsp_leg(vta: Option<&PartyCrypto>) -> Leg {
-    let reason = match vta {
-        Some(v) if v.pq.tsp => {
-            "the VTA publishes MLKEM768-X25519, but pnm's TSP sender seals to X25519 and \
-             signs Ed25519 only (no hybrid TSP send in the messaging SDK yet)"
-        }
-        Some(_) => "the VTA publishes no MLKEM768-X25519 TSP key (X25519 HPKE, Ed25519)",
-        None => "X25519 HPKE, Ed25519 — pnm's TSP sender is classical-only",
-    };
-    Leg {
+/// The SDK does not report what it chose, so this recomputes it with the
+/// functions its TSP send calls (`affinidi-messaging-sdk` 0.59,
+/// `protocols/tsp.rs` `seal_keys`):
+///
+/// - **Seal**: [`affinidi_tsp::vid::vid_keys`]'s encryption key, the key the
+///   VTA's `TSPTransport` service names in `encryptionKey`, else its
+///   `MLKEM768-X25519` key ahead of X25519. Sealing to the hybrid needs nothing
+///   from the sender, so a classical `pnm` identity seals to it too: the leg
+///   is `hybrid` exactly when that key is post-quantum.
+/// - **Signature**: [`affinidi_tsp::vid::sender_signing_scheme`]. `pnm`'s
+///   messaging secrets never include an ML-DSA-65 key (its post-quantum
+///   `did:peer` signs Trust Task proofs with it, not messages:
+///   `vta_sdk::did_key::secrets_from_bundle`), so it signs Ed25519.
+/// - **No downgrade**: when either side's effective posture is `pq`, a
+///   classical seal or signature is refused by the SDK, and the leg reports
+///   `refused`.
+///
+/// `client` is `pnm`'s own document; one that did not resolve is read as
+/// classical, which every `pnm` identity is.
+#[cfg(feature = "tsp")]
+pub(crate) fn tsp_leg(vta: Option<&Document>, client: Option<&Document>) -> Leg {
+    use affinidi_tsp::message::direct::SignatureScheme;
+    use affinidi_tsp::vid::{sender_signing_scheme, vid_keys};
+
+    let leg = |protection, reason: String| Leg {
         leg: "tsp-vta",
-        protection: Protection::Classical,
-        reason: reason.to_string(),
+        protection,
+        reason,
+    };
+    let Some(doc) = vta else {
+        return leg(
+            Protection::Unknown,
+            "the VTA's DID did not resolve".to_string(),
+        );
+    };
+    let keys = match vid_keys(doc.id.as_ref(), doc) {
+        Ok(keys) => keys,
+        Err(e) => {
+            return leg(
+                Protection::Refused,
+                format!("the VTA's TSP keys could not be read: {e}"),
+            );
+        }
+    };
+    let own = client
+        .map(|d| crypto_posture(d).effective)
+        .unwrap_or(CryptoPosture::Classical);
+    let require_pq = own == CryptoPosture::Pq || keys.posture == CryptoPosture::Pq;
+    let Some(seal) = keys.encryption_key.as_ref() else {
+        return leg(
+            Protection::Refused,
+            "the VTA publishes no TSP encryption key".to_string(),
+        );
+    };
+    if require_pq && !seal.is_post_quantum() {
+        return leg(
+            Protection::Refused,
+            "post-quantum TSP is required (posture pq), but the VTA offers no \
+             MLKEM768-X25519 key to seal to"
+                .to_string(),
+        );
+    }
+    let receiver_posture = if own == CryptoPosture::Pq {
+        CryptoPosture::Pq
+    } else {
+        keys.posture
+    };
+    let signature = match sender_signing_scheme(receiver_posture, true, false) {
+        Ok(SignatureScheme::MlDsa65) => "ML-DSA-65",
+        Ok(_) => "Ed25519",
+        Err(e) => {
+            return leg(
+                Protection::Refused,
+                format!(
+                    "{e}: pnm's TSP sender signs Ed25519 only (its ML-DSA-65 key signs Trust \
+                     Task proofs, not messages)"
+                ),
+            );
+        }
+    };
+    if seal.is_post_quantum() {
+        leg(
+            Protection::Hybrid,
+            format!("sealed to the VTA's MLKEM768-X25519 key, signed {signature}"),
+        )
+    } else {
+        leg(
+            Protection::Classical,
+            format!(
+                "the VTA's TSP encryption key is X25519 (it publishes no MLKEM768-X25519 key, or \
+                 its TSP service names the X25519 one); signed {signature}"
+            ),
+        )
     }
 }
 
@@ -580,7 +656,12 @@ mod tests {
     }
 
     fn xwing_tsp() -> String {
-        prefixed(KeyType::MlKem768X25519.multicodec_public(), 1216)
+        // A real key: the TSP sender's key choice (`affinidi_tsp::vid`)
+        // decodes and checks it (`keys/_shared/0.5` §10.2).
+        let pair = affinidi_crypto::mlkem768_x25519::generate(Some(&[5u8; 32]));
+        let mut bytes = KeyType::MlKem768X25519.multicodec_public().to_vec();
+        bytes.extend_from_slice(&pair.public_key[..]);
+        multibase::encode(multibase::Base::Base58Btc, bytes)
     }
 
     fn ml_dsa_65() -> String {
@@ -813,16 +894,51 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "tsp")]
     #[test]
-    fn tsp_is_classical_even_when_the_vta_offers_the_hybrid_key() {
-        let p = summarize_party(&level2(Some("hybrid"), true), true);
-        let l = tsp_leg(Some(&p));
+    fn tsp_is_hybrid_when_the_vta_publishes_the_hybrid_key() {
+        let vta = level2(Some("hybrid"), true);
+        let l = tsp_leg(Some(&vta), Some(&level1_classical()));
+        assert_eq!(l.protection, Protection::Hybrid, "{}", l.reason);
+        assert_eq!(
+            l.reason,
+            "sealed to the VTA's MLKEM768-X25519 key, signed Ed25519"
+        );
+        // A classical pnm identity seals to it too: nothing is needed from the
+        // sender, and an unresolved client document reads as classical.
+        assert_eq!(tsp_leg(Some(&vta), None).protection, Protection::Hybrid);
+    }
+
+    #[cfg(feature = "tsp")]
+    #[test]
+    fn tsp_is_classical_when_the_vta_publishes_only_x25519() {
+        let l = tsp_leg(Some(&level2(None, false)), None);
         assert_eq!(l.protection, Protection::Classical);
         assert!(
-            l.reason.contains("publishes MLKEM768-X25519"),
+            l.reason.contains("TSP encryption key is X25519"),
             "{}",
             l.reason
         );
+    }
+
+    #[cfg(feature = "tsp")]
+    #[test]
+    fn tsp_to_a_pq_vta_is_refused_because_pnm_signs_ed25519() {
+        // §21.4: a `pq` document's DIDComm service accepts the hybrid profile
+        // only; otherwise its effective posture is capped at `hybrid`.
+        let mut v = serde_json::to_value(level2(Some("pq"), true)).unwrap();
+        v["service"][0]["serviceEndpoint"]["accept"] = json!(["didcomm/v2;env=pq-hybrid"]);
+        let vta = doc(v);
+        assert_eq!(crypto_posture(&vta).effective, CryptoPosture::Pq);
+        let l = tsp_leg(Some(&vta), None);
+        assert_eq!(l.protection, Protection::Refused, "{}", l.reason);
+        assert!(l.reason.contains("signs Ed25519 only"), "{}", l.reason);
+    }
+
+    #[cfg(feature = "tsp")]
+    #[test]
+    fn tsp_is_unknown_when_the_vta_did_not_resolve() {
+        assert_eq!(tsp_leg(None, None).protection, Protection::Unknown);
     }
 
     #[test]
@@ -842,7 +958,11 @@ mod tests {
         let s = CryptoSummary {
             vta: Some(summarize_party(&level2(Some("hybrid"), true), true)),
             mediator: Some(summarize_party(&level1_classical(), true)),
-            legs: vec![tsp_leg(None)],
+            legs: vec![Leg {
+                leg: "tsp-vta",
+                protection: Protection::Classical,
+                reason: "X25519 HPKE, Ed25519".to_string(),
+            }],
             client: Some(client_crypto("did:key:z6Mk", false)),
         };
         let v = serde_json::to_value(&s).unwrap();

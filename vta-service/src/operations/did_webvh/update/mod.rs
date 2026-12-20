@@ -1859,6 +1859,7 @@ mod pre_rotation_e2e_tests {
             RotateDidWebvhKeysOptions {
                 pre_rotation_count: None,
                 label: None,
+                acknowledge_holder_break: None,
             },
             None,
             None,
@@ -5927,6 +5928,7 @@ mod pre_rotation_e2e_tests {
             RotateDidWebvhKeysOptions {
                 pre_rotation_count: Some(0),
                 label: None,
+                acknowledge_holder_break: None,
             },
             None,
             None,

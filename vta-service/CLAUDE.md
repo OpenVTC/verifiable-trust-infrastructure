@@ -284,7 +284,7 @@ When adding a flow, add it here and a line to the root index.
   `retry_owed_switch` is the one retry owner, bounded. `switch_own_keys`
   refuses retired material, so no retry brings an old key back. Never clear
   `RETIRED_OWN_SECRETS`.
-  **Raising the VTA's own identity** (`vta/dids/upgrade/1.3` only,
+  **Raising the VTA's own identity** (`vta/dids/upgrade/1.3` or `1.5` only,
   VTI-KEY-147; `did_webvh::own_raise`): the raise marker
   (`webvh_store::mark_own_raised`) is written before anything is held and
   never removed — once set, boot refuses to start on an own document it
@@ -967,7 +967,7 @@ When adding a flow, add it here and a line to the root index.
   committed change (a revocation), stay best effort: failing those protects
   nobody.
 
-### Cryptographic posture (`vta/dids/posture/set/1.0`, `create/1.5`)
+### Cryptographic posture (`vta/dids/posture/set/1.0` + `1.1`, `create/1.5`)
 - **What**: a key-role identity's posture — `classical`, `hybrid` or `pq`
   (`vta/dids/_shared/0.5` CONVENTIONS §21) — set as one log entry: the suite's
   keys minted, retired keys retired for good, the DIDComm `accept` lists
@@ -1018,6 +1018,52 @@ When adding a flow, add it here and a line to the root index.
   `vti-common/src/config.rs` (`CryptoPolicyConfig`),
   `vta_sdk::client::VtaClient::set_did_posture`,
   `vta-cli-common/src/commands/webvh.rs` (`cmd_did_posture`).
+
+### Held-key guard (VTI-KEY-230, VTI-KEY-231, VTI-KEY-233)
+- **What**: the interim guard on every break-before-make key change of a DID
+  whose keys a holder outside this VTA uses (`did_webvh::holder_guard`;
+  design note `did-key-change-lifecycle.md`, *Interim guard*): a raise
+  (`vta/dids/upgrade`), lowering a posture, `vta/dids/keys/retire` (by
+  request), `vta/dids/keys/revoke`, `vta/webvh/dids/rotate-keys/1.0` and a
+  `vta/webvh/dids/update` that drops or replaces a key. Run at the preview and
+  again at the apply; never for the VTA's own identity, never for an
+  `attestation` or `update` key (never exported), never for an apply resuming
+  its own signed entry.
+- **Held** = the `provisioned:` marker (collection), the
+  `secrets_exported:` marker (`webvh`, written by `build_did_secrets_bundle`
+  for every release), a `key.secret_export` audit row naming one of its keys
+  (releases before the marker), or the configured mediator DID.
+- **Invariants to preserve**: `heldElsewhere` is overridable only by an
+  explicit acknowledgement — `ext["org.openvtc.holder-break"].acknowledge` on
+  the versions before `vta/dids/_shared/0.6`, the typed
+  `acknowledgeHolderBreak` on §22's (`upgrade/1.5`, `keys/retire/1.5`,
+  `posture/set/1.1`, `vta/webvh/dids/update/1.5`, `rotate-keys/1.1`; each
+  version reads only its own form, `holder_guard::acknowledged`) — audited
+  (`did.keys.holder_break`) with `security_alert`. `wouldStrandTransport` (the
+  mediator's DID) and `lastKeyOfRole` (a revocation leaving the role no other
+  key of the type in force; a raise with `previousKeys: revoke`) have **no
+  online override**; a revocation that leaves one is never blocked
+  (VTI-KEY-182). Codes are `vta/dids:*` for `vta/dids/*` and `vta/webvh:*` for
+  `vta/webvh/dids/*` (SPEC §8.5). §22's versions declare them: the refusal is
+  the declared code with `details.holders` (`[{kind, evidence}]`) and
+  `details.safeSequence` (§22.5); `upgrade/1.5`, which declares no
+  `lastKeyOfRole`, answers a `previousKeys: revoke` raise `heldElsewhere`
+  with no override. The earlier versions declare none, so there each refusal
+  is the existing conflict with the code as its message's first word.
+  `vta-cli-common::render` prints the fix for both. The SDK sends §22's
+  versions and falls back to the earlier one, carrying an acknowledgement as
+  the `ext` form (`VtaClient::dispatch_held_keys`). `notOwner` and
+  `capabilityStranded`, also declared, are not emitted yet (baselined in
+  `error_code_census`). The webvh guard runs only for a
+  caller with standing over the DID, so a refusal never tells a stranger
+  what holds it. The offline revoke/apply command the refusals name does not
+  exist yet.
+- **Code**: `vta-service/src/operations/did_webvh/holder_guard.rs`,
+  `vta-sdk/src/client/dids.rs` (`dispatch_held_keys`),
+  `key_roles_{upgrade,retire,revoke,posture}.rs`,
+  `vta-service/src/trust_tasks/webvh.rs` (`refuse_held_key_change`),
+  `vta-webvh/src/webvh_store.rs` (`mark_secrets_exported`),
+  `vta-service/src/trust_tasks/dids_held_key_guard_tests.rs`.
 
 ### Approvals + task consent (DTTE)
 - **What**: The single answer to "does this operation need an additional

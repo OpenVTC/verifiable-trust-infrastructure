@@ -183,6 +183,35 @@ pub(crate) const GATED_AS: &[(&str, &str)] = &[
         vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4,
         WEBVH_DIDS_UPDATE_1_3,
     ),
+    // `vta/dids/_shared/0.6` §22: each is the version before with only
+    // `acknowledgeHolderBreak` and the held-key codes added. Their
+    // specifications do not `extend` it, but every request of the version
+    // before means the same at the new one, and the SDK now sends the new
+    // one: a rule naming the version before keeps gating it.
+    (
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5,
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4,
+    ),
+    (
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1,
+        vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
+    ),
+    (
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3,
+    ),
+    (
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_3,
+    ),
+    (
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3,
+    ),
+    (
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1,
+        vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0,
+    ),
 ];
 
 /// `vta/webvh/dids/update/1.2` and `1.3`, no longer served: named only so a
@@ -420,6 +449,7 @@ pub(crate) fn never_waits_on_a_quorum(type_uri: &str) -> bool {
         vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1
             | vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2
             | vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3
+            | vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5
     )
 }
 
@@ -1914,6 +1944,7 @@ mod tests {
             vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1,
             vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2,
             vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3,
+            vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5,
         ] {
             let d = doc(uri);
             if let Some(o) = policy_gate(&state, &auth, uri, &d, &mut Vec::new()).await {

@@ -351,6 +351,7 @@ pub fn build_options_from_flags(flags: &EditFlags) -> Result<UpdateDidWebvhBody,
         xwing_key_agreement: None,
         ml_kem_1024_key_agreement: None,
         pq_hybrid_didcomm: None,
+        acknowledge_holder_break: None,
     })
 }
 

@@ -144,7 +144,7 @@ set-vtc`), over the transport `--transport` picks; the VTC answers any caller
 its ACL knows. Checks take the short form or the full Type URI; a bare slug
 lists the versions served. Any missing check exits `3`. A malformed check exits `4`
 before the VTC is reached. `--json` is the same shape as `pnm vta tasks`, with
-`"node": "VTC"`.
+`"node": "VTC"` (`frameworkVersion` is `null` when the VTC states none).
 
 ### Delete a community
 

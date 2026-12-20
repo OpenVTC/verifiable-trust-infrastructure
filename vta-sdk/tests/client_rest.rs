@@ -1773,6 +1773,7 @@ async fn rotate_did_webvh_keys_by_did_sends_the_canonical_task() {
     let body = vta_sdk::protocols::did_management::update::RotateDidWebvhKeysBody {
         pre_rotation_count: Some(2),
         label: Some("scheduled".into()),
+        acknowledge_holder_break: None,
     };
     let r = c
         .rotate_did_webvh_keys_by_did("did:webvh:Qabc:host:slug", body)
