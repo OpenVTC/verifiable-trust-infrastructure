@@ -638,13 +638,22 @@ The caller needs `sign-attestation` for the identity (Appendix C.2):
 
 A grant is bounded by its **writer**, the entry that wrote it (VTI-ACL-112):
 only an administrator holding `sign-attestation` for the identity writes one —
-for the VTA's own identity, an administrator with unrestricted act scope — and
+for the VTA's own identity, an administrator with unrestricted act scope. That
+is stricter than Appendix C.2, which asks only that the writer hold the
+capability: an `initiator` entry may create entries and may hold a grant, and
+this VTA does not let it pass its own seal on to an entry of its making. And
 every use checks again that the writing entry is live and still holds it. The
 writer is followed through its rotation and through a hand-off rollover to the
 successor (bounded by the authority recorded with the marker); once the
 writing entry expires or is removed, the grant is never honoured again, even
 if the same DID is enrolled anew, until an administrator holding the
-capability states it anew. Another administrator writing the grantee's entry
+capability states it anew. A write that states a grant the entry already
+carries keeps it unchanged, so restoring one takes two writes: `pnm acl update
+<did> --remove-attestation-grant <identity>`, then `pnm acl update <did>
+--attestation-grant <identity>`; an update stating a grant that is not honoured
+unchanged is refused with those commands. `pnm acl get` marks a grant with no
+writing entry `NOT HONOURED` (`ext["org.openvtc.unbound-attestation-grants"]`);
+a grant whose writer lapsed later shows only when it is used. Another administrator writing the grantee's entry
 (a relabel, a change of role) must itself hold `sign-attestation` for every
 identity its grants name, unless the write only removes grants; removing or
 revoking the entry is never refused. A grant written offline, with no stored

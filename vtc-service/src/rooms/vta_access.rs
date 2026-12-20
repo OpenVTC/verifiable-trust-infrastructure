@@ -332,6 +332,14 @@ pub fn fixes(f: &Facts) -> Vec<Fix> {
             .into(),
         command: format!("pnm acl update {did} --attestation-grant {did}"),
     };
+    // Stating a grant the entry already holds keeps it unchanged (VTI-ACL-112),
+    // so one that is no longer honoured is removed first, then stated anew.
+    let unseal = Command {
+        purpose: "if `pnm acl get` lists the grant but marks it NOT HONOURED, or the VTA refuses \
+                  it as not honoured, remove it first; then run the next command"
+            .into(),
+        command: format!("pnm acl update {did} --remove-attestation-grant {did}"),
+    };
     let caps_note = " `--capabilities` sets exactly this list: add any other capability the VTC \
          uses at its VTA (such as `sign-jws` for an OpenID4VP verifier); it keeps the entry's \
          `--attestation-grant`, which only an administrator who holds sign-attestation for the \
@@ -388,7 +396,13 @@ pub fn fixes(f: &Facts) -> Vec<Fix> {
                 "The VTC's entry at its VTA lacks a capability the community's rooms use \
                  ({caps}); the role that carries them is initiator."
             ),
-            commands: vec![get.clone(), role.clone(), caps_cmd.clone(), seal.clone()],
+            commands: vec![
+                get.clone(),
+                role.clone(),
+                caps_cmd.clone(),
+                unseal.clone(),
+                seal.clone(),
+            ],
             note: format!("{who}{caps_note}"),
             check: check.clone(),
         },
@@ -408,6 +422,7 @@ pub fn fixes(f: &Facts) -> Vec<Fix> {
                 scope,
                 role,
                 caps_cmd,
+                unseal,
                 seal,
             ],
             note: format!("{who}{keep_others}{caps_note}{unknown_ctx}"),

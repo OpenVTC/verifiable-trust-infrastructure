@@ -170,6 +170,31 @@ pub fn attestation_grants_from_flags(
     }
 }
 
+/// `--remove-attestation-grant <did>` (repeatable): the entry's grants as
+/// stored, without these, as the grants an update writes. Removing a grant the
+/// entry does not hold is refused rather than written as a no-op, so a typo
+/// cannot read as a removal that happened.
+pub async fn attestation_grants_without(
+    client: &VtaClient,
+    did: &str,
+    remove: &[String],
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let entry = client.get_acl(did).await?;
+    let held = entry.attestation_grants();
+    if let Some(missing) = remove.iter().find(|d| !held.contains(d)) {
+        return Err(format!(
+            "{did} holds no sign-attestation grant for {missing}; its grants: {}",
+            format_attestation_grants(&entry.role, held)
+        )
+        .into());
+    }
+    Ok(held
+        .iter()
+        .filter(|d| !remove.contains(d))
+        .cloned()
+        .collect())
+}
+
 /// An entry's DID-qualified `sign-attestation` grants, for display. Rendered
 /// even when there are none, so "no grant" reads as a fact about the entry.
 pub fn format_attestation_grants(role: &str, grants: &[String]) -> String {
@@ -182,14 +207,41 @@ pub fn format_attestation_grants(role: &str, grants: &[String]) -> String {
     }
 }
 
+/// An entry's grants for display, as [`format_attestation_grants`], with each
+/// grant the VTA marked as having no writing entry — never honoured
+/// (VTI-ACL-112) — named, and the two commands that restore it: stating a
+/// grant the entry already holds keeps it unchanged, so it is removed and then
+/// granted again. A grant whose writer lapsed later is not marked by the VTA;
+/// `vta/dids/attest` is what refuses it.
+pub fn format_entry_attestation_grants(entry: &AclEntryResponse) -> String {
+    let base = format_attestation_grants(&entry.role, entry.attestation_grants());
+    let unbound = entry.unbound_attestation_grants();
+    if unbound.is_empty() {
+        return base;
+    }
+    let bin = crate::render::bin_name();
+    let mut out = base;
+    for did in unbound {
+        out.push_str(&format!(
+            "\n    NOT HONOURED: the grant for {did} has no writing entry (VTI-ACL-112). An \
+             administrator holding sign-attestation for it restores it in two writes:\n      \
+             {bin} acl update {subject} --remove-attestation-grant {did}\n      \
+             {bin} acl update {subject} --attestation-grant {did}   (name every other grant \
+             the entry keeps too)",
+            subject = entry.did
+        ));
+    }
+    out
+}
+
 /// A refusal of a write that carried `sign-attestation` grants, with the
 /// command that does what the operator meant (Appendix C.2). Any other error,
 /// or a write that named no grant, is returned unchanged.
 ///
 /// - `permissionDenied`: the writer may not confer the grant. For the VTA's
 ///   own DID only a super-admin — an unrestricted administrator entry that
-///   itself holds `sign-attestation` — writes it (`may_confer_own_identity`);
-///   for any other identity, an administrator whose contexts reach it.
+///   itself holds `sign-attestation` — writes it; for any other identity, an
+///   administrator whose contexts reach it (VTI-ACL-112).
 /// - `capabilityOutsideCeiling`: only an `initiator` or `application` entry
 ///   holds such a grant (VTI-ACL-111); an administrator holds the capability by
 ///   its role.
@@ -369,10 +421,7 @@ pub async fn cmd_acl_list(
                 fields.push(("Approve", a));
             }
             if !entry.attestation_grants().is_empty() {
-                fields.push((
-                    "Attestation",
-                    format_attestation_grants(&entry.role, entry.attestation_grants()),
-                ));
+                fields.push(("Attestation", format_entry_attestation_grants(entry)));
             }
             if let Some(rooms) = format_rooms(entry) {
                 fields.push(("Rooms", rooms));
@@ -493,7 +542,7 @@ pub async fn cmd_acl_get(client: &VtaClient, did: &str) -> Result<(), Box<dyn st
     );
     println!(
         "Attestation:      {}",
-        format_attestation_grants(&entry.role, entry.attestation_grants())
+        format_entry_attestation_grants(&entry)
     );
     println!("Purposes:         {}", format_purposes(entry.purposes()));
     if let Some(scope) =
@@ -608,10 +657,7 @@ pub async fn cmd_acl_create(
     );
     println!("  Purposes:   {}", format_purposes(entry.purposes()));
     if !grants_echo.is_empty() || !entry.attestation_grants().is_empty() {
-        println!(
-            "  Attestation: {}",
-            format_attestation_grants(&entry.role, entry.attestation_grants())
-        );
+        println!("  Attestation: {}", format_entry_attestation_grants(&entry));
     }
     if let Some(scope) =
         format_approve_scope(entry.approve_all_contexts(), entry.approve_contexts())
@@ -819,10 +865,7 @@ pub async fn cmd_acl_update(
     }
     // Read back from the entry the VTA returned, like the capabilities.
     if attestation_grants.is_some() {
-        println!(
-            "  Attestation: {}",
-            format_attestation_grants(&entry.role, entry.attestation_grants())
-        );
+        println!("  Attestation: {}", format_entry_attestation_grants(&entry));
     }
     Ok(())
 }

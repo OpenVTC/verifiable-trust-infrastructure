@@ -726,13 +726,14 @@ async fn authorize(
                 _ => deny(format!(
                     "the sign-attestation grant for {did} is not honoured: the entry that wrote \
                      it (as {}) is no longer live or no longer holds sign-attestation for {did}{} \
-                     (VTI-ACL-112). Ask an administrator who holds it to state the grant anew",
+                     (VTI-ACL-112). {}",
                     grant.granted_by,
                     if own {
                         " with unrestricted act authority"
                     } else {
                         ""
-                    }
+                    },
+                    attestation_grants::restate_advice(&auth.did, did)
                 )),
             }
         }

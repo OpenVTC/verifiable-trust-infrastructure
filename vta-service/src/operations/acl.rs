@@ -100,9 +100,12 @@ pub struct UpdateAclParams {
     pub purposes: Option<PurposeScope>,
     /// `Some` replaces the entry's DID-qualified `sign-attestation` grants
     /// ([`AclEntry::attestation_grants`]) with exactly these; `None` leaves
-    /// them. Each must already have been judged against its writer
-    /// (`acl_v0_3::attestation_grants_to_write`, Appendix C.2): this layer
-    /// only holds them to an `application` entry.
+    /// them. Each new one must already have been judged against its writer
+    /// (`acl_v0_3::attestation_grants_to_write`, Appendix C.2). This layer
+    /// holds them to an `initiator` or `application` entry (VTI-ACL-111), and
+    /// reconciles them against the row each attempt reads (VTI-ACL-112): one
+    /// for an identity the entry already carries keeps its stored writer, one
+    /// for an identity it does not carry takes the writing party.
     pub attestation_grants: Option<Vec<vti_common::acl::AttestationGrant>>,
 }
 
@@ -1550,8 +1553,14 @@ async fn update_acl_as(
             validate_additive_capability_grant(auth, &capabilities)?;
             entry.capabilities = capabilities;
         }
+        let grants_stated = params.attestation_grants.is_some();
         if let Some(grants) = params.attestation_grants {
-            entry.attestation_grants = grants;
+            // Judged against the row as read in this attempt, not the read the
+            // grants were prepared from: a retry after a concurrent removal
+            // states the grant anew, with this party as its writer, rather than
+            // putting back the removed one (VTI-ACL-112).
+            entry.attestation_grants =
+                super::attestation_grants::reconcile_stated_grants(grants, &before, &me, auth);
         }
         // Against the post-patch role: a `sign-attestation` grant is held by an
         // `initiator` or `application` entry alone (Appendix C.2, VTI-ACL-031,
@@ -1696,11 +1705,13 @@ async fn update_acl_as(
         // every grant it goes on carrying (VTI-ACL-053, VTI-ACL-112).
         super::attestation_grants::require_rewriter_holds_every_grant(
             attestation,
+            acl_ks,
             auth,
             &me,
             &before,
             &entry,
             kind,
+            grants_stated,
         )
         .await?;
         // An entry renewed after it expired is a new grant of authority, not
@@ -1885,11 +1896,13 @@ async fn change_role_as(
         // party, held to every grant the entry keeps (VTI-ACL-112).
         super::attestation_grants::require_rewriter_holds_every_grant(
             attestation,
+            acl_ks,
             auth,
             &me,
             &before,
             &entry,
             super::attestation_grants::EntryWrite::Rewrite,
+            false,
         )
         .await?;
 

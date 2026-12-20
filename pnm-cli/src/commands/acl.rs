@@ -75,6 +75,7 @@ pub(crate) async fn run(
             purposes_any,
             attestation_grants,
             clear_attestation_grants,
+            remove_attestation_grants,
             reason,
         } => {
             let purposes = acl::purposes_from_flags(purposes, purposes_any)?;
@@ -83,8 +84,14 @@ pub(crate) async fn run(
             let allowed_keys =
                 acl::allowed_keys_from_flags(allowed_keys, allowed_keys_unrestricted);
             let capabilities = acl::capabilities_from_flags(capabilities, capabilities_all);
-            let attestation_grants =
-                acl::attestation_grants_from_flags(attestation_grants, clear_attestation_grants)?;
+            let attestation_grants = if remove_attestation_grants.is_empty() {
+                acl::attestation_grants_from_flags(attestation_grants, clear_attestation_grants)?
+            } else {
+                Some(
+                    acl::attestation_grants_without(client, &did, &remove_attestation_grants)
+                        .await?,
+                )
+            };
             acl::cmd_acl_update(
                 client,
                 &did,

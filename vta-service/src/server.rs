@@ -920,20 +920,37 @@ pub async fn build_app_state(
                     identity = %did,
                     "sign-attestation grant bound to its writing entry (VTI-ACL-112)"
                 );
+                let detail = format!(
+                    "legacy grant for {did} bound to the entry stored under its writer's DID \
+                     (VTI-ACL-112)"
+                );
+                vta_audit::record_with_detail_best_effort(
+                    &audit_sink,
+                    "acl.attestation_grant.bound",
+                    "vta",
+                    Some(grantee),
+                    "success",
+                    Some("boot"),
+                    None,
+                    Some(&detail),
+                )
+                .await;
             }
             for u in &report.unbound {
+                let restore =
+                    crate::operations::attestation_grants::restate_advice(&u.grantee, &u.did);
                 warn!(
                     security_alert = true,
                     grantee = %u.grantee,
                     identity = %u.did,
                     granted_by = %u.granted_by,
                     reason = u.reason,
-                    "sign-attestation grant has no writing entry and is no longer honoured; an \
-                     administrator holding sign-attestation for the identity must state it anew \
+                    restore = %restore,
+                    "sign-attestation grant has no writing entry and is no longer honoured \
                      (VTI-ACL-112)"
                 );
                 let detail = format!(
-                    "grant for {} written by {} not honoured: {} (VTI-ACL-112)",
+                    "grant for {} written by {} not honoured: {} (VTI-ACL-112). {restore}",
                     u.did, u.granted_by, u.reason
                 );
                 vta_audit::record_with_detail_best_effort(

@@ -268,6 +268,18 @@ pub(crate) fn render(e: &AclEntry) -> WireEntry {
     }
     out.ext = rooms_into_ext(out.ext.take(), stored_rooms(e).as_ref());
     out.ext = presentation_lifetime_into_ext(out.ext.take(), e.presentation_lifetime_secs);
+    // A grant with no writing entry is never honoured (VTI-ACL-112); the pinned
+    // AclEntry has no member for a grant's standing, so it is marked in `ext`.
+    let unbound: Vec<String> = e
+        .attestation_grants
+        .iter()
+        .filter(|g| g.writer_entry.is_none())
+        .map(|g| g.did.clone())
+        .collect();
+    out.ext = vta_sdk::protocols::acl_management::entry::unbound_attestation_grants_into_ext(
+        out.ext.take(),
+        &unbound,
+    );
     out
 }
 
@@ -2163,6 +2175,142 @@ mod tests {
         .unwrap();
         assert_eq!(anew[0].writer_entry, second_entry.entry_id);
         assert_eq!(anew[0].granted_by, second.did);
+    }
+
+    /// VTI-ACL-112: a grant with no writing entry is marked in `ext`, beside the
+    /// `sign-attestation@<did>` the pinned AclEntry still lists it as, so a
+    /// reader can tell it is never honoured; a grant with a writer is not.
+    #[test]
+    fn vti_acl_112_a_grant_with_no_writer_is_marked_when_rendered() {
+        let writer = AclEntry::new("did:key:zWriter", Role::Admin, "did:key:zSetup");
+        let mut e = AclEntry::new("did:key:zApp", Role::Initiator, "did:key:zSetup")
+            .with_contexts(vec!["ctx".into()]);
+        e.attestation_grants = vec![
+            AttestationGrant::written_by_entry("did:webvh:Qm:bound.example", &writer),
+            AttestationGrant::new("did:webvh:Qm:unbound.example", "did:key:zOffline"),
+        ];
+        let wire = serde_json::to_value(render(&e)).unwrap();
+        let read = vta_sdk::client::AclEntryResponse::try_from(wire).unwrap();
+        assert_eq!(read.attestation_grants().len(), 2);
+        assert_eq!(
+            read.unbound_attestation_grants(),
+            vec!["did:webvh:Qm:unbound.example".to_string()]
+        );
+    }
+
+    /// VTI-ACL-112: an update's grants are reconciled against the row each
+    /// attempt reads. A grant removed concurrently, between the read the
+    /// request was prepared from and the write, is stated anew by the retry —
+    /// with the writing party as its writer — never put back with the writer
+    /// the removed one had.
+    #[tokio::test]
+    async fn vti_acl_112_a_retry_after_a_concurrent_removal_states_the_grant_anew() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example".to_string();
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.clone()],
+        };
+        let (grantee, root, _) = grantee_fixture(&state, &own, Role::Initiator).await;
+        let root_entry = stored(&state, &root.did).await;
+        let second = AuthClaims {
+            did: "did:key:z6MkSecondRoot".into(),
+            ..crate::test_support::super_admin_claims()
+        };
+        crate::test_support::seed_acl_entry(&state.acl_ks, &second.did, Role::Admin, vec![]).await;
+        let second_entry = stored(&state, &second.did).await;
+
+        // Prepared from the row as it stands: the grant is kept, root's.
+        let kept = attestation_grants_to_write(
+            Some(&writer),
+            &state.acl_ks,
+            &second,
+            std::slice::from_ref(&own),
+            Some(&grantee),
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept[0].writer_entry, root_entry.entry_id);
+
+        // Removed by another write before this one lands.
+        let ks = state.acl_ks.clone();
+        let subject = grantee.did.clone();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook: v1::write_hook::Hook = std::sync::Arc::new(move || {
+            let run = !fired.swap(true, std::sync::atomic::Ordering::SeqCst);
+            let (ks, subject) = (ks.clone(), subject.clone());
+            Box::pin(async move {
+                if run {
+                    let mut row = get_acl_entry(&ks, &subject).await.unwrap().unwrap();
+                    row.attestation_grants.clear();
+                    crate::acl::store_acl_entry(&ks, &row).await.unwrap();
+                }
+            })
+        });
+        v1::write_hook::BEFORE_WRITE
+            .scope(
+                hook,
+                v1::update_from_params(
+                    &state.acl_ks,
+                    &state.audit_sink,
+                    &state.contexts_ks,
+                    &second,
+                    &grantee.did,
+                    UpdateAclParams {
+                        label: Some("relabelled".into()),
+                        attestation_grants: Some(kept),
+                        ..UpdateAclParams::unchanged()
+                    },
+                    Some(&writer),
+                    "test",
+                ),
+            )
+            .await
+            .expect("the retry lands");
+        let written = stored(&state, &grantee.did).await;
+        assert_eq!(written.label.as_deref(), Some("relabelled"));
+        assert_eq!(written.attestation_grants.len(), 1);
+        assert_eq!(
+            written.attestation_grants[0].writer_entry, second_entry.entry_id,
+            "stated anew, the grant takes the writing party, not the removed grant's writer"
+        );
+        assert_eq!(written.attestation_grants[0].granted_by, second.did);
+    }
+
+    /// VTI-ACL-053, VTI-ACL-073: an `initiator` entry that holds a grant of
+    /// its own may create entries, but never writes a `sign-attestation` grant
+    /// — not for the identity its own grant names, not for any other. Only an
+    /// administrator writes one, which is stricter than Appendix C.2.
+    #[tokio::test]
+    async fn vti_acl_112_an_initiator_never_passes_its_grant_on() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example".to_string();
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.clone()],
+        };
+        let (grantee, _root, _) = grantee_fixture(&state, &own, Role::Initiator).await;
+        let initiator = AuthClaims {
+            did: grantee.did.clone(),
+            role: Role::Initiator,
+            allowed_contexts: grantee.allowed_contexts.clone(),
+            ..Default::default()
+        };
+        for did in [own.clone(), "did:webvh:QmOther:other.example".to_string()] {
+            let err = attestation_grants_to_write(
+                Some(&writer),
+                &state.acl_ks,
+                &initiator,
+                std::slice::from_ref(&did),
+                None,
+            )
+            .await
+            .expect_err("an initiator writes no grant");
+            assert!(
+                matches!(err, V03Error::App(AppError::Forbidden(_))),
+                "{did}: {err:?}"
+            );
+        }
     }
 
     /// VTI-ACL-112: an entry renewed after it expired is a new writer, so the

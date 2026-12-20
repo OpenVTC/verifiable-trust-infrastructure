@@ -351,6 +351,13 @@ pub async fn run_acl_update(
             entry.capabilities = parse_capabilities(&entry.role, names)
                 .map_err(|e| vti_common::error::AppError::Validation(e.to_string()))?;
         }
+        // An offline role change is held to the same ceiling as the running
+        // service's (VTI-ACL-111): a DID-qualified sign-attestation grant stays
+        // on an initiator or application entry only.
+        crate::operations::attestation_grants::require_grants_admitted(
+            &entry.role,
+            &entry.attestation_grants,
+        )?;
         Ok(())
     })
     .await?

@@ -1272,16 +1272,74 @@ mod tests {
                 ),
                 "offline writer, own={own}"
             );
-            // Stated anew by the re-enrolled entry, it counts.
-            let mut restated = grantee.clone();
-            restated.attestation_grants =
-                vec![AttestationGrant::written_by_entry(did.clone(), &reenrolled)];
-            crate::acl::store_acl_entry(&deps.acl_ks, &restated)
+            // Restored through the write path (acl/update), by the re-enrolled
+            // administrator: restating the grant the entry carries keeps it
+            // unchanged, so that write is refused naming the two that work —
+            // remove it, then state it anew — and after those it counts.
+            let writer_auth = crate::auth::AuthClaims {
+                did: rotated_did.clone(),
+                role: Role::Admin,
+                allowed_contexts: writer_contexts.clone(),
+                ..Default::default()
+            };
+            let grant_writer = crate::operations::acl_v0_3::AttestationGrantWriter {
+                stores: crate::operations::dids::DidStores {
+                    keys_ks: &deps.keys_ks,
+                    contexts_ks: &deps.contexts_ks,
+                    webvh_ks: &deps.webvh_ks,
+                    webs_ks: &deps.webs_ks,
+                },
+                own_dids: door.own_dids.clone(),
+            };
+            let write = |grants: Vec<AttestationGrant>| {
+                crate::operations::acl::update_from_params(
+                    &deps.acl_ks,
+                    &deps.audit,
+                    &deps.contexts_ks,
+                    &writer_auth,
+                    &grantee_did,
+                    crate::operations::acl::UpdateAclParams {
+                        attestation_grants: Some(grants),
+                        ..crate::operations::acl::UpdateAclParams::unchanged()
+                    },
+                    Some(&grant_writer),
+                    "test",
+                )
+            };
+            let stated = || vec![AttestationGrant::written_by_entry(did.clone(), &reenrolled)];
+            let refused = write(stated())
                 .await
+                .expect_err("restating a grant that is not honoured restores nothing");
+            let message = refused.to_string();
+            assert!(
+                message.contains("VTI-ACL-112")
+                    && message.contains(&format!(
+                        "pnm acl update {grantee_did} --remove-attestation-grant {did}"
+                    ))
+                    && message.contains(&format!(
+                        "pnm acl update {grantee_did} --attestation-grant {did}"
+                    )),
+                "own={own}: {message}"
+            );
+            write(Vec::new()).await.expect("removed");
+            write(stated()).await.expect("stated anew");
+            let held = crate::acl::get_acl_entry(&deps.acl_ks, &grantee_did)
+                .await
+                .unwrap()
                 .unwrap();
-            attest_as(&door, &ts, &auth, &did)
-                .await
-                .expect("stated anew");
+            assert_eq!(
+                held.attestation_grants[0].writer_entry, reenrolled.entry_id,
+                "own={own}"
+            );
+            assert_eq!(
+                attest_as(&door, &ts, &auth, &did)
+                    .await
+                    .expect("stated anew"),
+                HeldBy::Grant {
+                    granted_by: rotated_did.clone()
+                },
+                "own={own}"
+            );
         }
     }
 

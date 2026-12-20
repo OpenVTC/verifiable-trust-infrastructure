@@ -212,6 +212,48 @@ pub fn rooms_into_ext(ext: Option<Value>, rooms: Option<&RoomScope>) -> Option<V
 /// whenever no room carries an end time.
 pub const PRESENTATION_LIFETIME_EXT_MEMBER: &str = "org.openvtc.presentation-lifetime-secs";
 
+/// The DIDs of an entry's `sign-attestation` grants that have **no writing
+/// entry** and so are never honoured (VTI-ACL-112): the `ext` member
+/// `org.openvtc.unbound-attestation-grants`, a list of DIDs, answered by a VTA
+/// on the entries it renders and never read from a request. A grant listed
+/// here is still listed among the entry's capabilities as
+/// `sign-attestation@<did>`, because the pinned AclEntry schema has no member
+/// for a grant's standing. Restoring one takes two writes: remove the grant,
+/// then grant it again. A grant whose writing entry has since lapsed is not
+/// listed here; only a use (`vta/dids/attest`) shows that.
+pub const UNBOUND_ATTESTATION_GRANTS_EXT_MEMBER: &str = "org.openvtc.unbound-attestation-grants";
+
+/// Put [`UNBOUND_ATTESTATION_GRANTS_EXT_MEMBER`] into an `ext` object,
+/// preserving anything else already there. An empty list says nothing.
+pub fn unbound_attestation_grants_into_ext(ext: Option<Value>, dids: &[String]) -> Option<Value> {
+    if dids.is_empty() {
+        return ext;
+    }
+    let mut base = match ext {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    base.insert(
+        UNBOUND_ATTESTATION_GRANTS_EXT_MEMBER.to_string(),
+        Value::Array(dids.iter().cloned().map(Value::String).collect()),
+    );
+    Some(Value::Object(base))
+}
+
+/// Read [`UNBOUND_ATTESTATION_GRANTS_EXT_MEMBER`] out of an `ext` object:
+/// empty when absent; anything but strings is skipped.
+pub fn unbound_attestation_grants_from_ext(ext: Option<&Value>) -> Vec<String> {
+    ext.and_then(|e| e.get(UNBOUND_ATTESTATION_GRANTS_EXT_MEMBER))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Read a presentation lifetime cap out of an `ext` object: `None` when the
 /// member is absent (leave what is stored alone), `Some(None)` when it is
 /// `null` (clear the cap), `Some(Some(secs))` to set it. Anything but `null` or

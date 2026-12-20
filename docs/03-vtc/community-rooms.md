@@ -105,8 +105,18 @@ The grant lasts only while the administrator entry that wrote it is live and sti
 `sign-attestation` for the community's identity (VTI-ACL-112): it follows that entry
 through a key rotation or a hand-off rollover, but once that entry expires or is removed
 the grant is no longer honoured — even if the same DID is enrolled again — until an
-administrator holding the capability states it again (`pnm acl update "$VTC"
---attestation-grant "$VTC"`). Another administrator changing the entry (its role, its
+administrator holding the capability states it anew. Stating a grant the entry still
+carries keeps it unchanged, so restoring one takes two writes:
+
+```bash
+pnm acl update "$VTC" --remove-attestation-grant "$VTC"
+pnm acl update "$VTC" --attestation-grant "$VTC"
+```
+
+`pnm acl get "$VTC"` marks a grant `NOT HONOURED` when it has no writing entry (one
+written offline, or carried over from before writers were recorded as entries). It
+cannot show a grant whose writer lapsed later: the VTA refuses that one when it is used,
+naming these two commands, and refuses an `acl update` that states it unchanged. Another administrator changing the entry (its role, its
 contexts, its label) must hold `sign-attestation` for the community's identity too, or
 remove the grant in the same change; removing or revoking the entry is never refused.
 

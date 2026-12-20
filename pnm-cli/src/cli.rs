@@ -5886,6 +5886,18 @@ pub(crate) enum AclCommands {
         /// Remove every `sign-attestation` grant from the entry.
         #[arg(long)]
         clear_attestation_grants: bool,
+        /// Remove the `sign-attestation` grant for this identity (a DID),
+        /// keeping the entry's others. Repeatable. To restore a grant that is
+        /// no longer honoured because the entry that wrote it is gone
+        /// (VTI-ACL-112), remove it with this, then grant it again with
+        /// `--attestation-grant`: stating a grant the entry already holds
+        /// keeps it as it is.
+        #[arg(
+            long = "remove-attestation-grant",
+            value_name = "DID",
+            conflicts_with_all = ["attestation_grants", "clear_attestation_grants"]
+        )]
+        remove_attestation_grants: Vec<String>,
         /// Optional rationale, recorded in the audit log (`acl/update/0.3`
         /// `reason`).
         #[arg(long)]

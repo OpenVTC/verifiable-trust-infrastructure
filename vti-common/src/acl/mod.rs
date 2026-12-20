@@ -529,6 +529,7 @@ impl AttestationGrant {
     /// A grant as a row written before writers were recorded as entries reads:
     /// a writer's subject and no writing entry, not yet settled by the boot
     /// migration (tests).
+    #[cfg(test)]
     pub fn legacy(did: impl Into<String>, granted_by: impl Into<String>, granted_at: u64) -> Self {
         Self {
             did: did.into(),
@@ -2033,10 +2034,15 @@ pub struct GrantWriterMigration {
 ///    grant as having **no writing entry**, and it is never honoured until a
 ///    party holding the capability states it anew.
 ///
-/// It fails closed: a subject maps to at most one stored entry, and the
-/// creation-time test refuses the one case where that entry might not be the
-/// writer, so a binding never widens authority, and the use-time check still
-/// re-reads the bound writer every time. Settling is recorded on the grant
+/// It fails closed for what a row can show: a subject maps to at most one
+/// stored entry, and the creation-time test refuses an entry enrolled under the
+/// writer's subject after the grant, and the use-time check still re-reads the
+/// bound writer every time. What a legacy row cannot show stays a residual
+/// risk, bounded by the writer's live authority at each use: an entry renewed
+/// by an update after it expired, before this migration (it keeps its
+/// `created_at`); another entry rotated onto the writer's former subject (a
+/// rotation keeps `created_at`); and clock skew between the grant's and the
+/// entry's time stamps. Settling is recorded on the grant
 /// ([`AttestationGrant::writer_unbound`]), so a later boot never binds it to an
 /// entry enrolled afterwards. Each write is conditional on the row being
 /// exactly what was read.

@@ -700,6 +700,17 @@ impl AclEntryResponse {
         &self.attestation_grants
     }
 
+    /// The DIDs among [`attestation_grants`](Self::attestation_grants) whose
+    /// grant has no writing entry and so is never honoured (VTI-ACL-112), as
+    /// the VTA marked them (`ext["org.openvtc.unbound-attestation-grants"]`).
+    /// Restoring one takes two writes: remove the grant, then grant it again.
+    /// A grant whose writing entry lapsed later is not marked.
+    pub fn unbound_attestation_grants(&self) -> Vec<String> {
+        crate::protocols::acl_management::entry::unbound_attestation_grants_from_ext(
+            self.ext.as_ref(),
+        )
+    }
+
     /// Whether the entry carries an unexercised one-time hand-off marker
     /// (VTI-ACL-054).
     pub fn handoff(&self) -> bool {
