@@ -942,10 +942,17 @@ When adding a flow, add it here and a line to the root index.
   set, record (`issued_credentials` ▸ `attest:`, never the document) and audit
   `did.attest` before answering. `sign-attestation` comes from `administrator`
   within its act scope (the VTA's own identity: unrestricted only), or from a
-  DID-qualified grant on an `application` entry (`AclEntry::attestation_grants`);
-  an own-identity grant is written only from, and counts only while, a stored
-  unrestricted admin entry that itself holds `sign-attestation` (`did_attest::may_confer_own_identity`),
-  re-checked at every use. At level 2/3, `credentials/issue` and provisioning's
+  DID-qualified grant on an `initiator` or `application` entry
+  (`AclEntry::attestation_grants`, VTI-ACL-111). Every grant names its writer
+  by **entry** (`AclEntry::entry_id`, carried by rotation and handed to a
+  rollover's successor with the marker's bound in `handoff_bounds`), never by
+  subject, and counts only while that entry is live and holds
+  `sign-attestation` for the identity (`operations::attestation_grants`,
+  VTI-ACL-112), re-checked at every use for every identity; a renewed expired
+  entry takes a new id, so its old grants stay dead. A write of the grantee's
+  entry by another party needs the capability for every grant it keeps, except
+  a removal-only write and a revocation. Legacy grants are bound once at boot
+  (`vti_common::acl::bind_attestation_grant_writers`), failing closed. At level 2/3, `credentials/issue` and provisioning's
   authorization credential go through it from their caller
   (`vta_keys::require_attestation_authority` refuses before anything is
   minted). The internal loaders refuse an `attestation` key

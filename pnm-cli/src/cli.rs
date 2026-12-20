@@ -5887,10 +5887,13 @@ pub(crate) enum AclCommands {
         /// Let the entry sign attestation artefacts as this identity (a DID),
         /// through `vta/dids/attest` only — a `sign-attestation` grant
         /// qualified by that DID (Appendix C.2). Repeatable. Only an
-        /// `application` entry holds one: a community's or a network's own
-        /// service process, granted its own seal. A grant for this VTA's own
-        /// DID is written only by a super-admin; one for another identity, by
-        /// an administrator whose contexts reach it.
+        /// `initiator` or `application` entry holds one (VTI-ACL-111): a
+        /// community's or a network's own service process, granted its own
+        /// seal — on `initiator` when it also mints its rooms' keys. A grant
+        /// for this VTA's own DID is written only by a super-admin; one for
+        /// another identity, by an administrator whose contexts reach it. The
+        /// grant lasts only while the entry that wrote it holds the capability
+        /// (VTI-ACL-112).
         #[arg(long = "attestation-grant", value_name = "DID")]
         attestation_grants: Vec<String>,
     },
@@ -6020,6 +6023,18 @@ pub(crate) enum AclCommands {
         /// Remove every `sign-attestation` grant from the entry.
         #[arg(long)]
         clear_attestation_grants: bool,
+        /// Remove the `sign-attestation` grant for this identity (a DID),
+        /// keeping the entry's others. Repeatable. To restore a grant that is
+        /// no longer honoured because the entry that wrote it is gone
+        /// (VTI-ACL-112), remove it with this, then grant it again with
+        /// `--attestation-grant`: stating a grant the entry already holds
+        /// keeps it as it is.
+        #[arg(
+            long = "remove-attestation-grant",
+            value_name = "DID",
+            conflicts_with_all = ["attestation_grants", "clear_attestation_grants"]
+        )]
+        remove_attestation_grants: Vec<String>,
         /// Optional rationale, recorded in the audit log (`acl/update/0.3`
         /// `reason`).
         #[arg(long)]

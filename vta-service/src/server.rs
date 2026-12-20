@@ -895,6 +895,85 @@ pub async fn build_app_state(
         Err(e) => warn!(error = %e, "ACL entries not rewritten with their purposes"),
     }
 
+    // Every entry carries an entry id, and every sign-attestation grant names
+    // its writer as an entry, before anything is served (VTI-ACL-112). A
+    // legacy grant whose writer cannot be shown to be a live entry is settled
+    // as unbound — never honoured until stated anew — and each one is logged
+    // and audited so the operator can re-state it. Failing here leaves legacy
+    // grants without a writing entry, which no use honours: it fails closed.
+    match vti_common::acl::bind_attestation_grant_writers(
+        &acl_ks,
+        crate::auth::session::now_epoch(),
+    )
+    .await
+    {
+        Ok(report) => {
+            if report.entry_ids_assigned > 0 {
+                info!(
+                    assigned = report.entry_ids_assigned,
+                    "ACL entries given entry ids (VTI-ACL-112)"
+                );
+            }
+            for (grantee, did) in &report.bound {
+                info!(
+                    grantee = %grantee,
+                    identity = %did,
+                    "sign-attestation grant bound to its writing entry (VTI-ACL-112)"
+                );
+                let detail = format!(
+                    "legacy grant for {did} bound to the entry stored under its writer's DID \
+                     (VTI-ACL-112)"
+                );
+                vta_audit::record_with_detail_best_effort(
+                    &audit_sink,
+                    "acl.attestation_grant.bound",
+                    "vta",
+                    Some(grantee),
+                    "success",
+                    Some("boot"),
+                    None,
+                    Some(&detail),
+                )
+                .await;
+            }
+            for u in &report.unbound {
+                let restore =
+                    crate::operations::attestation_grants::restate_advice(&u.grantee, &u.did);
+                warn!(
+                    security_alert = true,
+                    grantee = %u.grantee,
+                    identity = %u.did,
+                    granted_by = %u.granted_by,
+                    reason = u.reason,
+                    restore = %restore,
+                    "sign-attestation grant has no writing entry and is no longer honoured \
+                     (VTI-ACL-112)"
+                );
+                let detail = format!(
+                    "grant for {} written by {} not honoured: {} (VTI-ACL-112). {restore}",
+                    u.did, u.granted_by, u.reason
+                );
+                vta_audit::record_with_detail_best_effort(
+                    &audit_sink,
+                    "acl.attestation_grant.unbound",
+                    "vta",
+                    Some(&u.grantee),
+                    "denied",
+                    Some("boot"),
+                    None,
+                    Some(&detail),
+                )
+                .await;
+            }
+        }
+        Err(e) => warn!(
+            security_alert = true,
+            error = %e,
+            "sign-attestation grant writers not migrated; legacy grants are not honoured \
+             (VTI-ACL-112)"
+        ),
+    }
+
     // The did:scid identities this VTA authorises resolve by their bare DID,
     // and refuse a log older than one verified before, from the first request
     // after a restart (VTI-KEY-162).

@@ -70,7 +70,12 @@ can be checked — the VTA verifies the community's own credentials as it stores
 the context holding the VTC's own DID (the one `vtc setup` minted it in, `vta_context`)
 **and** `[rooms.community] context`, and that may mint DIDs (`key-mint`), issue a
 room's credentials (`credential-write`), keep the community's own in the vault
-(`vault-write`) and write each room's profile into the room (`room-open`).
+(`vault-write`) and write each room's profile into the room (`room-open`). The same entry
+holds the community's **seal**: a `sign-attestation` grant qualified by the VTC's own DID
+(`--attestation-grant "$VTC"`, Appendix C.2, VTI-ACL-111), through which a community at
+key assurance level 2 has its credentials and status lists signed as itself
+(`vta/dids/attest`). One entry carries both: `initiator` admits the grant as
+`application` does.
 
 Why both: the VTA acts on a community room **as the community** — it founds the room's
 group with the VTC's DID as the owner's leaf and signs the community's group changes as
@@ -84,20 +89,44 @@ is the whole list.
 
 `application`, the role the quickstart gives the VTC for storage, carries none of the
 three capabilities; `initiator` carries all of them, narrowed here to what the community
-uses. Run these with `pnm` as someone with admin at the community's VTA:
+uses. Run these with `pnm` as someone with admin at the community's VTA whose contexts
+include the one holding the VTC's DID — the grant is written only by an administrator who
+itself holds `sign-attestation` for that identity:
 
 ```bash
 pnm acl create --did "$VTC" --role initiator --contexts vtc \
     --capabilities key-mint,credential-write,vault-write,room-open,external-auth-use \
+    --attestation-grant "$VTC" \
     --label "community (rooms and storage)"
 pnm acl list --context vtc --direction any     # check
 ```
 
+The grant lasts only while the administrator entry that wrote it is live and still holds
+`sign-attestation` for the community's identity (VTI-ACL-112): it follows that entry
+through a key rotation or a hand-off rollover, but once that entry expires or is removed
+the grant is no longer honoured — even if the same DID is enrolled again — until an
+administrator holding the capability states it anew. Stating a grant the entry still
+carries keeps it unchanged, so restoring one takes two writes:
+
+```bash
+pnm acl update "$VTC" --remove-attestation-grant "$VTC"
+pnm acl update "$VTC" --attestation-grant "$VTC"
+```
+
+`pnm acl get "$VTC"` marks a grant `NOT HONOURED` when it has no writing entry (one
+written offline, or carried over from before writers were recorded as entries). It
+cannot show a grant whose writer lapsed later: the VTA refuses that one when it is used,
+naming these two commands, and refuses an `acl update` that states it unchanged. Another administrator changing the entry (its role, its
+contexts, its label) must hold `sign-attestation` for the community's identity too, or
+remove the grant in the same change; removing or revoking the entry is never refused.
+
 (`external-auth-use` is for `vta-account` storage; drop it if the community has none,
 and add the context of each `vta-account` storage config if it is not beneath `vtc`. An
-existing `application` entry for the same DID changes role in place:
+existing `application` entry for the same DID changes role in place, keeping any
+`sign-attestation` grant it holds:
 `pnm acl change-role --did "$VTC" --from application --to initiator`, then
-`pnm acl update "$VTC" --capabilities key-mint,credential-write,vault-write,room-open,external-auth-use`.
+`pnm acl update "$VTC" --capabilities key-mint,credential-write,vault-write,room-open,external-auth-use`,
+and, if it does not hold the seal yet, `pnm acl update "$VTC" --attestation-grant "$VTC"`.
 `--capabilities` sets exactly that list, so add any other capability the VTC uses at its
 VTA, such as `sign-jws` for an OpenID4VP verifier.)
 The VTC's DID is itself a persona the VTA holds in its context, minted there by
@@ -818,9 +847,9 @@ with admin at the community's VTA. With `$VTC` the VTC's DID, the VTC's DID in `
 
 | The VTA said | What is wrong | Fix |
 |---|---|---|
-| `DID not in ACL`, `ACL entry expired` (or the VTC refused `noKeyHolder` and has just been configured) | the VTC's DID has no entry | `pnm acl create --did $VTC --role initiator --contexts vtc --capabilities key-mint,credential-write,vault-write,room-open --label "community (rooms)"` (with `external-auth-use` when `vta-account` storage is configured; `pnm acl delete $VTC` first if an expired entry is still listed) |
+| `DID not in ACL`, `ACL entry expired` (or the VTC refused `noKeyHolder` and has just been configured) | the VTC's DID has no entry | `pnm acl create --did $VTC --role initiator --contexts vtc --capabilities key-mint,credential-write,vault-write,room-open --attestation-grant $VTC --label "community (rooms)"` (with `external-auth-use` when `vta-account` storage is configured; `pnm acl delete $VTC` first if an expired entry is still listed) |
 | `… is not a persona you may act as`, `no access to context: …`, `noAuthority … for a persona you act as` | the entry does not cover the context holding the VTC's DID | `pnm acl update $VTC --contexts vtc` — `--contexts` replaces the list, so keep any other context it needs (`pnm acl get $VTC`) |
-| `… does not carry the … capability` | the role or a narrowing lacks `key-mint`, `credential-write` or `vault-write` | `pnm acl get $VTC`, then `pnm acl change-role --did $VTC --from <its current role> --to initiator` (skip if it is already `initiator`), then `pnm acl update $VTC --capabilities key-mint,credential-write,vault-write,room-open` |
+| `… does not carry the … capability` | the role or a narrowing lacks `key-mint`, `credential-write` or `vault-write` | `pnm acl get $VTC`, then `pnm acl change-role --did $VTC --from <its current role> --to initiator` (skip if it is already `initiator`), then `pnm acl update $VTC --capabilities key-mint,credential-write,vault-write,room-open`, and `pnm acl update $VTC --attestation-grant $VTC` for the community's seal |
 | any other `permissionDenied` | unknown | all of the above, starting from `pnm acl get $VTC` |
 
 Then check with `pnm acl list --context vtc --direction any`, which lists the entries

@@ -273,6 +273,9 @@ async fn acl_attestation_grants_round_trip_through_the_real_client() {
     // ── show and list read it the same way ─────────────────────────────
     let shown = client.get_acl(service).await.expect("show");
     assert_eq!(shown.attestation_grants(), std::slice::from_ref(&own));
+    // Written by a stored entry, so not marked as having no writer
+    // (VTI-ACL-112).
+    assert!(shown.unbound_attestation_grants().is_empty());
     let listed = client.list_acl(None).await.expect("list");
     let row = listed
         .entries
@@ -402,7 +405,7 @@ async fn acl_attestation_grant_named_both_ways_is_refused() {
 
 /// A writer who may not confer the grant is refused `permissionDenied`, and
 /// `pnm acl update` turns the refusal into the command a super-admin runs
-/// (Appendix C.2 `may_confer_own_identity`; the operator-errors rule).
+/// (Appendix C.2, VTI-ACL-112; the operator-errors rule).
 #[cfg(feature = "cli-synthesis")]
 #[tokio::test]
 async fn acl_attestation_grant_refusal_names_the_fix() {

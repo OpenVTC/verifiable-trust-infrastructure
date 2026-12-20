@@ -945,9 +945,16 @@ mod tests {
         crate::test_support::seed_acl_entry(&deps.acl_ks, writer, crate::acl::Role::Admin, vec![])
             .await;
         let app = "did:key:z6MkIssuingApp";
+        let writer_entry = crate::acl::get_acl_entry(&deps.acl_ks, writer)
+            .await
+            .unwrap()
+            .unwrap();
         let mut entry = crate::acl::AclEntry::new(app, crate::acl::Role::Application, writer)
             .with_contexts(vec!["vta".into()]);
-        entry.attestation_grants = vec![crate::acl::AttestationGrant::new(did.clone(), writer)];
+        entry.attestation_grants = vec![crate::acl::AttestationGrant::written_by_entry(
+            did.clone(),
+            &writer_entry,
+        )];
         crate::acl::store_acl_entry(&deps.acl_ks, &entry)
             .await
             .unwrap();
@@ -998,13 +1005,12 @@ mod tests {
 
         // The writer narrowed to the VTA's own context, which it still reaches
         // but no longer holds unrestricted: the grant no longer counts.
-        crate::test_support::seed_acl_entry(
+        crate::acl::store_acl_entry(
             &deps.acl_ks,
-            writer,
-            crate::acl::Role::Admin,
-            vec!["vta".into()],
+            &writer_entry.clone().with_contexts(vec!["vta".into()]),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(matches!(
             attest(
                 &attest_deps,
@@ -1042,9 +1048,9 @@ mod tests {
         // VTI-ACL-037 at use: unrestricted again, but narrowed past
         // sign-attestation, the writer confers nothing, so its grant does not
         // count.
-        let narrowed_past =
-            crate::acl::AclEntry::new(writer, crate::acl::Role::Admin, "did:key:zRoot")
-                .with_capabilities(vec![crate::acl::Capability::Sign]);
+        let narrowed_past = writer_entry
+            .clone()
+            .with_capabilities(vec![crate::acl::Capability::Sign]);
         crate::acl::store_acl_entry(&deps.acl_ks, &narrowed_past)
             .await
             .unwrap();
@@ -1061,6 +1067,378 @@ mod tests {
             .await,
             Err(AttestRefusal::PermissionDenied(_))
         ));
+    }
+
+    /// The attestation door asked as `auth` to sign as `did`, answering how the
+    /// caller held `sign-attestation` (from the record the door wrote).
+    async fn attest_as(
+        deps: &crate::operations::did_attest::AttestDeps<'_>,
+        ts: &crate::test_support::TestStore,
+        auth: &crate::auth::AuthClaims,
+        did: &str,
+    ) -> Result<crate::operations::did_attest::HeldBy, crate::operations::did_attest::AttestRefusal>
+    {
+        let document = serde_json::json!({
+            "@context": ["https://www.w3.org/ns/credentials/v2"],
+            "type": ["VerifiableCredential"],
+            "issuer": did,
+            "credentialSubject": { "id": "did:key:z6MkHolder" },
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let attested = crate::operations::did_attest::attest(
+            deps,
+            auth,
+            did,
+            vta_sdk::specs::vta::dids::attest::v0_1::ArtefactKind::Credential,
+            document,
+            None,
+            "test",
+        )
+        .await?;
+        let raw = ts
+            .issued_credentials_ks
+            .get_raw(format!("attest:{}", attested.record_id))
+            .await
+            .unwrap()
+            .expect("the attestation record");
+        let record: crate::operations::did_attest::AttestationRecord =
+            serde_json::from_slice(&raw).unwrap();
+        Ok(record.held_by)
+    }
+
+    /// VTI-ACL-111, VTI-ACL-112 at use, for the VTA's own identity and for an
+    /// identity that is not its own (the same key-role identity, judged with no
+    /// own DIDs, as a VTC's would be): an `initiator` entry's grant is honoured
+    /// while the entry that wrote it is live and holds `sign-attestation` for
+    /// the identity; it follows the writer through a rotation; it lapses when
+    /// the writer is narrowed, expires or is removed, and stays dead when the
+    /// writer's subject is enrolled again; and a grant with no writing entry
+    /// is never honoured.
+    #[tokio::test]
+    async fn vti_acl_112_a_grant_is_judged_by_its_writing_entry_at_each_use() {
+        use crate::acl::{AclEntry, AttestationGrant, Role};
+        use crate::operations::did_attest::{AttestRefusal, HeldBy};
+        let (ts, deps, did, _) = own_key_role_webs_vta().await;
+        let summary = crate::operations::dids::get(
+            crate::operations::dids::DidStores {
+                keys_ks: &deps.keys_ks,
+                contexts_ks: &deps.contexts_ks,
+                webvh_ks: &deps.webvh_ks,
+                webs_ks: &deps.webs_ks,
+            },
+            &crate::auth::AuthClaims {
+                did: "did:key:zRoot".into(),
+                role: Role::Admin,
+                ..Default::default()
+            },
+            &did,
+        )
+        .await
+        .unwrap()
+        .expect("the identity");
+        let context = summary.context_id.clone().expect("the identity's context");
+
+        for own in [true, false] {
+            let mut door = attest_deps(&deps, &did).await;
+            if !own {
+                door.own_dids.clear();
+            }
+            // The writer: unrestricted for the own identity, an administrator
+            // of the identity's context otherwise.
+            let writer_did = format!("did:key:z6MkWriter{own}");
+            let writer_contexts = if own { vec![] } else { vec![context.clone()] };
+            let writer = AclEntry::new(&writer_did, Role::Admin, "did:key:zRoot")
+                .with_contexts(writer_contexts.clone());
+            crate::acl::store_acl_entry(&deps.acl_ks, &writer)
+                .await
+                .unwrap();
+            let grantee_did = format!("did:key:z6MkInitiator{own}");
+            let mut grantee = AclEntry::new(&grantee_did, Role::Initiator, &writer_did)
+                .with_contexts(vec![context.clone()]);
+            grantee.attestation_grants =
+                vec![AttestationGrant::written_by_entry(did.clone(), &writer)];
+            crate::acl::store_acl_entry(&deps.acl_ks, &grantee)
+                .await
+                .unwrap();
+            let auth = crate::auth::AuthClaims {
+                did: grantee_did.clone(),
+                role: Role::Initiator,
+                allowed_contexts: vec![context.clone()],
+                ..Default::default()
+            };
+
+            // VTI-ACL-111: an initiator entry's grant is honoured.
+            assert_eq!(
+                attest_as(&door, &ts, &auth, &did).await.unwrap(),
+                HeldBy::Grant {
+                    granted_by: writer_did.clone()
+                },
+                "own={own}"
+            );
+
+            // The writer rotates (VTI-ACL-052 item 1): the entry moves with its
+            // id, and the grant follows it to the new subject.
+            let rotated_did = format!("did:key:z6MkRotated{own}");
+            let mut rotated = writer.clone();
+            rotated.did = rotated_did.clone();
+            crate::acl::store_acl_entry(&deps.acl_ks, &rotated)
+                .await
+                .unwrap();
+            crate::acl::delete_acl_entry(&deps.acl_ks, &writer_did)
+                .await
+                .unwrap();
+            assert_eq!(
+                attest_as(&door, &ts, &auth, &did).await.unwrap(),
+                HeldBy::Grant {
+                    granted_by: rotated_did.clone()
+                },
+                "own={own}"
+            );
+
+            // Narrowed: for the own identity, to a context; otherwise, to a
+            // context the identity is not in. Restored, it counts again: the
+            // same entry, re-checked at each use.
+            let narrowed = rotated.clone().with_contexts(vec![if own {
+                context.clone()
+            } else {
+                "elsewhere".into()
+            }]);
+            crate::acl::store_acl_entry(&deps.acl_ks, &narrowed)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    attest_as(&door, &ts, &auth, &did).await,
+                    Err(AttestRefusal::PermissionDenied(_))
+                ),
+                "narrowed, own={own}"
+            );
+            crate::acl::store_acl_entry(&deps.acl_ks, &rotated)
+                .await
+                .unwrap();
+            attest_as(&door, &ts, &auth, &did).await.expect("restored");
+
+            // Expired.
+            crate::acl::store_acl_entry(&deps.acl_ks, &rotated.clone().with_expires_at(Some(1)))
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    attest_as(&door, &ts, &auth, &did).await,
+                    Err(AttestRefusal::PermissionDenied(_))
+                ),
+                "expired, own={own}"
+            );
+
+            // Removed, then its subject enrolled again with the same authority:
+            // a new entry, so the grant never revives (VTI-ACL-087, 088).
+            crate::acl::delete_acl_entry(&deps.acl_ks, &rotated_did)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    attest_as(&door, &ts, &auth, &did).await,
+                    Err(AttestRefusal::PermissionDenied(_))
+                ),
+                "removed, own={own}"
+            );
+            let reenrolled = AclEntry::new(&rotated_did, Role::Admin, "did:key:zRoot")
+                .with_contexts(writer_contexts.clone());
+            crate::acl::store_acl_entry(&deps.acl_ks, &reenrolled)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    attest_as(&door, &ts, &auth, &did).await,
+                    Err(AttestRefusal::PermissionDenied(_))
+                ),
+                "re-enrolled, own={own}"
+            );
+
+            // A grant with no writing entry (an offline writer) never counts,
+            // even naming a live writer that holds the capability.
+            let mut offline = grantee.clone();
+            offline.attestation_grants =
+                vec![AttestationGrant::new(did.clone(), rotated_did.clone())];
+            crate::acl::store_acl_entry(&deps.acl_ks, &offline)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    attest_as(&door, &ts, &auth, &did).await,
+                    Err(AttestRefusal::PermissionDenied(_))
+                ),
+                "offline writer, own={own}"
+            );
+            // Restored through the write path (acl/update), by the re-enrolled
+            // administrator: restating the grant the entry carries keeps it
+            // unchanged, so that write is refused naming the two that work —
+            // remove it, then state it anew — and after those it counts.
+            let writer_auth = crate::auth::AuthClaims {
+                did: rotated_did.clone(),
+                role: Role::Admin,
+                allowed_contexts: writer_contexts.clone(),
+                ..Default::default()
+            };
+            let grant_writer = crate::operations::acl_v0_3::AttestationGrantWriter {
+                stores: crate::operations::dids::DidStores {
+                    keys_ks: &deps.keys_ks,
+                    contexts_ks: &deps.contexts_ks,
+                    webvh_ks: &deps.webvh_ks,
+                    webs_ks: &deps.webs_ks,
+                },
+                own_dids: door.own_dids.clone(),
+            };
+            let write = |grants: Vec<AttestationGrant>| {
+                crate::operations::acl::update_from_params(
+                    &deps.acl_ks,
+                    &deps.audit,
+                    &deps.contexts_ks,
+                    &writer_auth,
+                    &grantee_did,
+                    crate::operations::acl::UpdateAclParams {
+                        attestation_grants: Some(grants),
+                        ..crate::operations::acl::UpdateAclParams::unchanged()
+                    },
+                    Some(&grant_writer),
+                    "test",
+                )
+            };
+            let stated = || vec![AttestationGrant::written_by_entry(did.clone(), &reenrolled)];
+            let refused = write(stated())
+                .await
+                .expect_err("restating a grant that is not honoured restores nothing");
+            let message = refused.to_string();
+            assert!(
+                message.contains("VTI-ACL-112")
+                    && message.contains(&format!(
+                        "pnm acl update {grantee_did} --remove-attestation-grant {did}"
+                    ))
+                    && message.contains(&format!(
+                        "pnm acl update {grantee_did} --attestation-grant {did}"
+                    )),
+                "own={own}: {message}"
+            );
+            write(Vec::new()).await.expect("removed");
+            write(stated()).await.expect("stated anew");
+            let held = crate::acl::get_acl_entry(&deps.acl_ks, &grantee_did)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                held.attestation_grants[0].writer_entry, reenrolled.entry_id,
+                "own={own}"
+            );
+            assert_eq!(
+                attest_as(&door, &ts, &auth, &did)
+                    .await
+                    .expect("stated anew"),
+                HeldBy::Grant {
+                    granted_by: rotated_did.clone()
+                },
+                "own={own}"
+            );
+        }
+    }
+
+    /// VTI-ACL-112, VTI-ACL-054 – 056: a grant follows its writer through a
+    /// hand-off rollover to the successor, and lapses when the successor does
+    /// not hold `sign-attestation` for the identity.
+    #[tokio::test]
+    async fn vti_acl_112_a_grant_follows_its_writer_through_a_handoff_rollover() {
+        use crate::acl::{AclEntry, AttestationGrant, HandOff, HandOffBound, Role};
+        use crate::operations::acl::{HandOffSuccessor, exercise_handoff};
+        use crate::operations::did_attest::{AttestRefusal, HeldBy};
+        let (ts, deps, did, _) = own_key_role_webs_vta().await;
+        let door = attest_deps(&deps, &did).await;
+        let far = crate::auth::session::now_epoch() + 3_600;
+
+        for (n, successor_caps) in [(1, vec![]), (2, vec![crate::acl::Capability::Sign])] {
+            let marked_did = format!("did:key:z6MkMarked{n}");
+            let marked = AclEntry::new(&marked_did, Role::Admin, "did:key:zRoot")
+                .with_expires_at(Some(far))
+                .with_handoff(Some(HandOff {
+                    granted_by: "did:key:zRoot".into(),
+                    granted_at: 0,
+                    bound: HandOffBound {
+                        role: Role::Admin,
+                        allowed_contexts: vec![],
+                        capabilities: vec![],
+                        approve_scope: Default::default(),
+                        allowed_keys: None,
+                        expires_at: Some(far),
+                    },
+                }));
+            crate::acl::store_acl_entry(&deps.acl_ks, &marked)
+                .await
+                .unwrap();
+            let grantee_did = format!("did:key:z6MkGrantee{n}");
+            let mut grantee = AclEntry::new(&grantee_did, Role::Application, &marked_did)
+                .with_contexts(vec!["vta".into()]);
+            grantee.attestation_grants =
+                vec![AttestationGrant::written_by_entry(did.clone(), &marked)];
+            crate::acl::store_acl_entry(&deps.acl_ks, &grantee)
+                .await
+                .unwrap();
+            let auth = crate::auth::AuthClaims {
+                did: grantee_did.clone(),
+                role: Role::Application,
+                allowed_contexts: vec!["vta".into()],
+                ..Default::default()
+            };
+            attest_as(&door, &ts, &auth, &did)
+                .await
+                .expect("before the rollover");
+
+            let successor_did = format!("did:key:z6MkSuccessor{n}");
+            let marked_auth = crate::auth::AuthClaims {
+                did: marked_did.clone(),
+                role: Role::Admin,
+                ..Default::default()
+            };
+            let written = exercise_handoff(
+                &deps.acl_ks,
+                &deps.audit,
+                &deps.keys_ks,
+                &deps.contexts_ks,
+                &marked_auth,
+                HandOffSuccessor {
+                    did: successor_did.clone(),
+                    role: Role::Admin,
+                    label: None,
+                    allowed_contexts: vec![],
+                    capabilities: successor_caps.clone(),
+                },
+                "test",
+                None,
+            )
+            .await
+            .expect("the rollover");
+            let successor = crate::acl::get_acl_entry(&deps.acl_ks, &written.did)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(successor.entry_id, marked.entry_id);
+            assert_eq!(successor.handoff_bounds.len(), 1);
+
+            let held = attest_as(&door, &ts, &auth, &did).await;
+            if successor_caps.is_empty() {
+                assert_eq!(
+                    held.unwrap(),
+                    HeldBy::Grant {
+                        granted_by: successor_did
+                    }
+                );
+            } else {
+                // Narrowed past sign-attestation, the successor confers nothing.
+                assert!(
+                    matches!(held, Err(AttestRefusal::PermissionDenied(_))),
+                    "{held:?}"
+                );
+            }
+        }
     }
 
     /// VTI-VTA-009 at the loaders: the internal signer refuses the VTA's own
