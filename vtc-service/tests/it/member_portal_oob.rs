@@ -2893,3 +2893,31 @@ async fn vti_key_087_a_level_2_community_refuses_claim_0_2_and_prove_0_3() {
         &cancel,
     );
 }
+
+/// A level-2 community's reply to a request no step was signed for yet —
+/// the starter cancelling an unclaimed request — is signed by its
+/// `operational` key for `authentication`: it makes no `assertionMethod`
+/// reply at all (VTI-KEY-081, VTI-KEY-087).
+#[tokio::test]
+async fn vti_key_087_a_level_2_community_signs_an_unclaimed_cancel_operationally() {
+    let (f, key) = level_2_fixture().await;
+    let b = Browser {
+        key: Party::new(),
+        ip: "198.51.100.63",
+    };
+    let id = start(&f, &b).await;
+    assert!(
+        record(&f, &id).await.step_proof.is_none(),
+        "nothing signed yet"
+    );
+    let cancel = op(&b.key, "cancel", json!({ "requestId": id }), None).await;
+    let r = post(&f.vtc, &cancel, b.ip, Some(PORTAL)).await;
+    assert_eq!(r.body["payload"]["status"], "cancelled", "{}", r.body);
+    assert_operational_reply(
+        &r.body,
+        &key,
+        &format!("{VTC_DID}#operational-0"),
+        &b.key.did,
+        &cancel,
+    );
+}

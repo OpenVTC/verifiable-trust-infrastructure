@@ -116,6 +116,7 @@ pub struct RequesterDetails {
 /// audiences are `A`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", bound = "A: Audience")]
+#[non_exhaustive]
 pub struct OobRequest<A: Audience> {
     pub request_id: String,
     pub state: OobState,

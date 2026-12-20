@@ -19,8 +19,9 @@
 //! `identify/0.1` is the attested exchange's (carried in `prove/0.3`), and its
 //! number has two digits; `identify/0.2` is the operational exchange's
 //! (carried in `prove/0.6`, the version a community at key assurance level 2
-//! serves, VTI-KEY-087), and its number has two digits or four
-//! (`MatchNumber`; four only for `deviceEnrol`, which grants nothing here).
+//! serves, VTI-KEY-087). Both are signed with a two-digit number only: the
+//! schema's four digits are `deviceEnrol`'s, which this VTA does not serve,
+//! so it never signs a step towards one.
 //!
 //! # `auth/oob/grant/0.3` and `0.4` — only on the device's UV approval
 //!
@@ -200,7 +201,7 @@ pub use vti_specs::auth::oob::grant::v0_4::Payload as GrantPayloadV0_4;
 /// `enteredNumber`) when the payload is parsed.
 pub use vti_specs::auth::oob::identify::v0_1::Payload as IdentifyPayload;
 /// `auth/oob/identify/0.2` payload: `identify/0.1`'s, with an `enteredNumber`
-/// of two digits or four.
+/// of two digits or four (four for `deviceEnrol`, which the vault refuses).
 pub use vti_specs::auth::oob::identify::v0_2::Payload as IdentifyPayloadV0_2;
 
 /// Families a grant may never delegate signing for (auth/oob/grant/0.3, wallet
@@ -1002,8 +1003,8 @@ struct IdentifyFields {
     request_id: String,
     approver_key: String,
     entered_number: String,
-    /// The lengths `enteredNumber` may have: two for `identify/0.1`, two or
-    /// four for `identify/0.2`.
+    /// The lengths `enteredNumber` may have: two, for `login`, in either
+    /// version. `identify/0.2`'s four digits are `deviceEnrol`'s, refused.
     digits: &'static [usize],
 }
 
@@ -1024,7 +1025,7 @@ impl From<&IdentifyPayloadV0_2> for IdentifyFields {
             request_id: p.request_id.to_string(),
             approver_key: p.approver_key.to_string(),
             entered_number: p.entered_number.to_string(),
-            digits: &[2, 4],
+            digits: &[2],
         }
     }
 }
@@ -1935,11 +1936,14 @@ mod tests {
             "enteredNumber": "07" });
         let p: IdentifyPayload = serde_json::from_value(ok.clone()).unwrap();
         check_identify(&(&p).into()).unwrap();
-        // identify/0.2 admits four digits too; identify/0.1 does not.
+        let p: IdentifyPayloadV0_2 = serde_json::from_value(ok.clone()).unwrap();
+        check_identify(&(&p).into()).unwrap();
+        // identify/0.2's schema admits four digits (deviceEnrol); the vault
+        // signs only login's two.
         let mut four = ok.clone();
         four["enteredNumber"] = json!("0712");
         let p: IdentifyPayloadV0_2 = serde_json::from_value(four.clone()).unwrap();
-        check_identify(&(&p).into()).unwrap();
+        assert!(check_identify(&(&p).into()).is_err());
         assert!(
             serde_json::from_value::<IdentifyPayload>(four)
                 .map_err(|_| ())

@@ -211,10 +211,10 @@ pub trait OobHost: Send + Sync {
         None
     }
 
-    /// Whether this service may answer the attested exchange — `claim/0.2`
-    /// and `prove/0.3`, whose step 1 and step 2 are signed for
-    /// `assertionMethod` ([`StepProof::Attestation`]). Asked before either
-    /// task does anything; `false` refuses it as `unsupportedVersion`, naming
+    /// Whether this service may answer the attested exchange — `claim/0.2`,
+    /// `prove/0.3` and `respond/0.3`, whose step 1 and step 2 are signed for
+    /// `assertionMethod` ([`StepProof::Attestation`]). Asked before any of
+    /// them does anything; `false` refuses it as `unsupportedVersion`, naming
     /// the versions that are served, and leaves the request as it was.
     ///
     /// A service whose identity separates its keys by role — key assurance

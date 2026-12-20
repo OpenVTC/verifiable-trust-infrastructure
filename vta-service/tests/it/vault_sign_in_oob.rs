@@ -531,19 +531,17 @@ async fn identify_must_match_the_schema_exactly() {
 
 /// The operational exchange (`prove/0.6`, which a community at key assurance
 /// level 2 serves, VTI-KEY-087) carries an `identify/0.2`: signed unattended
-/// for `authentication` like `identify/0.1`, with a number of two digits or
-/// four (`MatchNumber`).
+/// for `authentication` like `identify/0.1`, with login's two-digit number.
+/// The schema's four digits are `deviceEnrol`'s, which this VTA does not
+/// serve, so they are refused.
 #[tokio::test]
 async fn identify_0_2_is_signed_without_user_verification_for_authentication() {
     let app = app(Some(Value::Null)).await;
-    for number in ["47", "4711"] {
-        let mut doc = identify(&app);
-        doc["type"] = json!(IDENTIFY_V0_2);
-        doc["payload"]["enteredNumber"] = json!(number);
-        let (status, body) = sign(&app, &doc, None).await;
-        assert_signed(status, &body, "authentication");
-    }
-    for number in ["471", "4a"] {
+    let mut doc = identify(&app);
+    doc["type"] = json!(IDENTIFY_V0_2);
+    let (status, body) = sign(&app, &doc, None).await;
+    assert_signed(status, &body, "authentication");
+    for number in ["4711", "471", "4a"] {
         let mut doc = identify(&app);
         doc["type"] = json!(IDENTIFY_V0_2);
         doc["payload"]["enteredNumber"] = json!(number);
@@ -645,10 +643,26 @@ async fn a_grant_0_4_for_device_enrolment_or_out_of_shape_is_refused() {
         .as_object_mut()
         .unwrap()
         .remove("sessionEndsAt");
-    for g in [enrol, open_ended] {
+    // A well-formed aclScope (the specification's example) on a login grant.
+    let mut scoped = grant_v0_4(&app);
+    scoped["payload"]["aclScope"] = json!({
+        "contexts": ["personal"],
+        "role": "application",
+        "capabilities": { "scope": "listed", "grants": [{ "capability": "memory.read" }] },
+        "purposes": { "scope": "listed", "purposes": ["taskExecution"] },
+        "keys": { "scope": "none" },
+        "expiresAt": vta_sdk::tt_time::stamp_secs(affinidi_time::now() + std::time::Duration::from_hours(24)),
+        "consumerKind": { "kind": "service", "serviceKind": "aiAgent" }
+    });
+    for (g, why) in [
+        (enrol, "deviceEnrol"),
+        (open_ended, "sessionEndsAt"),
+        (scoped, "aclScope"),
+    ] {
         let d = hardware_decision(&app, &uv, &g).await;
         let (s, b) = sign(&app, &g, Some(d)).await;
         assert_refused(s, &b, "oobDocumentInvalid");
+        assert!(b.to_string().contains(why), "refused for {why}: {b}");
     }
 }
 

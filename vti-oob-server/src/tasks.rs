@@ -23,9 +23,10 @@
 //! A service whose identity separates its keys by role holds no
 //! `assertionMethod` key in the process that answers sign-in, and must serve
 //! no version whose specification requires step 1 or step 2 to verify under
-//! it (VTI-KEY-087). `claim/0.2` and `prove/0.3` therefore ask
-//! [`OobHost::serves_attested_steps`] before anything else, and refuse as
-//! `unsupportedVersion` when it is `false`, changing nothing. `claim/0.4` and
+//! it (VTI-KEY-087). `claim/0.2`, `prove/0.3` and `respond/0.3` therefore
+//! ask [`OobHost::serves_attested_steps`] before anything else, and refuse as
+//! `unsupportedVersion` when it is `false`, changing nothing. The exchange is
+//! fixed at the claim: a `prove` of the other one declines the request. `claim/0.4` and
 //! `prove/0.6` are served at every level. The `respond` and `cancel` replies,
 //! whose specifications name no proof, are signed as the request's last step
 //! was — or for `authentication` once the attested exchange is not served,
@@ -327,18 +328,24 @@ async fn refuse_unserved<H: OobHost>(
     }
     match host.serves_attested_steps().await {
         Ok(true) => None,
-        Ok(false) => Some(reject_with_code(
-            doc,
-            TrustTaskCode::Standard(StandardCode::UnsupportedVersion),
-            format!(
-                "this service signs its sign-in responses for authentication and answers only \
-                 {CLAIM_V0_4_TYPE} and {PROVE_V0_6_TYPE}; the version sent requires them signed \
-                 for assertionMethod (VTI-KEY-087)"
-            ),
-            None,
-        )),
+        Ok(false) => Some(unsupported_version(doc)),
         Err(reason) => Some(reject_with(doc, RejectReason::InternalError { reason })),
     }
+}
+
+/// The refusal of an attested-exchange task this service does not answer:
+/// `unsupportedVersion`, naming the versions it does.
+fn unsupported_version(doc: &TrustTask<Value>) -> TrustTaskOutcome {
+    reject_with_code(
+        doc,
+        TrustTaskCode::Standard(StandardCode::UnsupportedVersion),
+        format!(
+            "this service signs its sign-in responses for authentication and answers only \
+             {CLAIM_V0_4_TYPE}, {PROVE_V0_6_TYPE} and {RESPOND_V0_4_TYPE}; the version sent \
+             belongs to the exchange whose responses are signed for assertionMethod (VTI-KEY-087)"
+        ),
+        None,
+    )
 }
 
 /// How a `respond` or `cancel` reply to `rec` is signed: as its last step
@@ -879,6 +886,24 @@ async fn handle_prove<H: OobHost>(
         }
     };
 
+    // 1a. The exchange is fixed at the claim: a prove of the other exchange
+    //     (claim/0.2 then prove/0.6, or claim/0.4 then prove/0.3) is refused,
+    //     so one request never mixes step proofs. A row claimed before the
+    //     field existed was claimed with claim/0.2.
+    let claimed_with = rec.step_proof.unwrap_or(StepProof::Attestation);
+    if claimed_with != exchange.step_proof() {
+        fail(
+            None,
+            format!(
+                "prove of the {} exchange on a request claimed in the {} exchange",
+                exchange.step_proof().proof_purpose(),
+                claimed_with.proof_purpose()
+            ),
+        )
+        .await;
+        return not_authorized(&doc, "prove");
+    }
+
     // 2. The carried identify names this request and this lock.
     let identify_issuer = identify
         .get("issuer")
@@ -1068,6 +1093,11 @@ async fn handle_respond<H: OobHost>(
     approver: String,
     exchange: Exchange,
 ) -> TrustTaskOutcome {
+    // respond/0.3 belongs to the attested exchange: refused, like claim/0.2
+    // and prove/0.3, where that exchange is not served.
+    if let Some(refused) = refuse_unserved(host, &doc, exchange).await {
+        return refused;
+    }
     let grant_doc = match exchange {
         Exchange::Attested => parse_payload::<RespondPayload>(&doc).map(|p| p.grant),
         Exchange::Operational => parse_payload::<RespondPayloadV0_4>(&doc).map(|p| p.grant),
@@ -1135,6 +1165,11 @@ async fn handle_respond<H: OobHost>(
     // rules 3a, 3b): the grant this respond carries must be the version step 2
     // was offered towards — grant/0.3 after prove/0.3, grant/0.4 after
     // prove/0.6.
+    // A respond/0.3 on a request whose step 2 came from prove/0.6 is a version
+    // of the other exchange: refused as such, the request left as it was.
+    if exchange == Exchange::Attested && rec.expected_grant_type() == GRANT_V0_4_TYPE {
+        return unsupported_version(&doc);
+    }
     if grant_type != rec.expected_grant_type() {
         fail(format!(
             "respond carries {grant_type}, but step 2 was offered towards {}",
