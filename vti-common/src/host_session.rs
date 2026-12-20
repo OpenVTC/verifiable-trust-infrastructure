@@ -71,6 +71,7 @@ use affinidi_messaging_core::{
     ConnState, Inbound, InboundKind, MessageTransport, Protocol, RelationshipRequest,
 };
 use affinidi_messaging_sdk::DidCommTransport;
+use affinidi_messaging_sdk::protocols::tsp::RelationshipState;
 use affinidi_secrets_resolver::SecretsResolver as _;
 use affinidi_secrets_resolver::secrets::Secret;
 use affinidi_tdk::common::TDKSharedState;
@@ -599,9 +600,23 @@ async fn answer_relationship(
 ) {
     match request {
         RelationshipRequest::Invite => {
-            match live
-                .atm
-                .tsp()
+            let tsp = live.atm.tsp();
+            // Only an invite the transport left awaiting our answer is answered. A fresh
+            // re-invite over a live relationship (the peer lost its half) is moved back to
+            // `InviteReceived` by the transport, so it is answered too; a copy of an invite
+            // already accepted leaves the relationship `Bidirectional`, and accepting it again
+            // is refused by the state machine. Copies arrive in bulk when this identity was
+            // offline while a peer kept re-sending.
+            if let Ok(state) = tsp.relationship_state(&live.profile, sender).await
+                && state != RelationshipState::InviteReceived
+            {
+                debug!(
+                    identity = %identity.name(), %sender, ?state,
+                    "TSP relationship invite already answered — nothing to accept"
+                );
+                return;
+            }
+            match tsp
                 .accept_relationship(&live.profile, sender, thread_digest)
                 .await
             {
@@ -609,6 +624,18 @@ async fn answer_relationship(
                     identity = %identity.name(), %sender,
                     "accepted a TSP relationship request"
                 ),
+                // Two copies of one invite handled at once: the other accepted it first.
+                Err(_)
+                    if matches!(
+                        tsp.relationship_state(&live.profile, sender).await,
+                        Ok(RelationshipState::Bidirectional)
+                    ) =>
+                {
+                    debug!(
+                        identity = %identity.name(), %sender,
+                        "TSP relationship invite accepted concurrently — nothing more to send"
+                    );
+                }
                 Err(e) => warn!(
                     identity = %identity.name(), %sender, error = %e,
                     "could not send a TSP relationship accept; the relationship stays recorded"

@@ -546,11 +546,11 @@ pub(crate) async fn run(
         && let Some(vta_did) = info.vta_did.as_deref()
     {
         report.section("vta-tsp", "VTA TSP");
-        if cfg!(feature = "tsp") {
-            crypto
-                .legs
-                .push(health_crypto::tsp_leg(crypto.vta.as_ref()));
-        }
+        #[cfg(feature = "tsp")]
+        crypto.legs.push(health_crypto::tsp_leg(
+            vta_doc.as_ref(),
+            client_doc.as_ref(),
+        ));
         // `--fresh`: probe from a throwaway `did:key` minted right here. A DID
         // that did not exist until this instant can hold no pre-existing TSP
         // relationship, so a successful cold *send* is an unambiguous

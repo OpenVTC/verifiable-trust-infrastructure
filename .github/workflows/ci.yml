@@ -766,9 +766,12 @@ jobs:
     # It is also the ONLY API check a release gets: release-plz's own was
     # switched off (`semver_check = false`, release-plz.toml), because it ran
     # these same checks on every merge to main, slower, and was the one this
-    # job exists to overrule. A crate whose proposed version is already a
-    # breaking bump over crates.io is not checked (no finding can ask for
-    # more), and the output lists it; see scripts/semver-report.sh.
+    # job exists to overrule. Two kinds of crate are not checked, and the
+    # output lists both (scripts/semver-report.sh): one whose proposed version
+    # is already a breaking bump over crates.io (no finding can ask for more),
+    # and one whose proposed version is already ON crates.io (a version cannot
+    # be published twice, so no release ships it). The second is why a PR the
+    # release identity opened that moves no version passes in about a minute.
     #
     # When it runs is not left to a branch name alone (VTI-B005, VTI-B006): it
     # runs for a `release-plz-*` or `release-claim/*` head — the only heads the
@@ -792,8 +795,10 @@ jobs:
     # is the one long job left on it.
     #
     # Kept at 180 although most Release PRs now take minutes: every crate the
-    # PR raises to a breaking version is skipped, so the hours are spent only
-    # when many crates are proposed as patches — the case this job exists for.
+    # PR raises to a breaking version, and every crate it leaves at a version
+    # already on crates.io, is skipped, so the hours are spent only when many
+    # crates are proposed as patches — the case this job exists for. A PR that
+    # moves no version checks nothing.
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

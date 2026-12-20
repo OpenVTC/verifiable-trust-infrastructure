@@ -627,6 +627,15 @@ pub const WEBVH_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"own_raised:",
             segments: &[Segment::hidden_rest()],
         },
+        // `secrets_exported:<DID>`: the DID's private keys were released to
+        // a holder outside this VTA (`vta/contexts/secrets`, an offline
+        // reprovision), first over the channel stored. Evidence for the
+        // held-key guard (VTI-KEY-227, VTI-KEY-233); never removed.
+        Family {
+            name: "secrets_exported",
+            head: b"secrets_exported:",
+            segments: &[Segment::hidden_rest()],
+        },
     ],
 };
 

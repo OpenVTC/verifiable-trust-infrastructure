@@ -95,6 +95,11 @@ fn split_query(input: &str) -> Option<(String, Option<String>)> {
         None if input.contains("://") => return None,
         None => {
             let trimmed = input.trim_matches('/');
+            // `spec`, `spec/` and `/spec/` name the namespace with no task in
+            // it: malformed, not a missing task called `spec`.
+            if trimmed == "spec" {
+                return None;
+            }
             trimmed.strip_prefix("spec/").unwrap_or(trimmed)
         }
     };
@@ -302,7 +307,9 @@ pub fn render_checks(results: &[CheckResult], subject: &str) -> String {
 }
 
 /// The `--json` form of the list. `other` is always present: served URIs that
-/// are not versioned Trust Task types, usually empty.
+/// are not versioned Trust Task types, usually empty. `frameworkVersion` is
+/// always present too, `null` when the node states none (it is optional in
+/// discovery), so the shape is the same for every node.
 pub fn list_json(catalog: &Catalog, subject: &str, framework: Option<&str>) -> serde_json::Value {
     let tasks: Vec<serde_json::Value> = catalog
         .slugs
@@ -315,28 +322,26 @@ pub fn list_json(catalog: &Catalog, subject: &str, framework: Option<&str>) -> s
             })
         })
         .collect();
-    let mut body = serde_json::json!({
+    serde_json::json!({
         "node": subject,
         "tasks": tasks,
         "other": catalog.other,
-    });
-    if let Some(f) = framework {
-        body["frameworkVersion"] = serde_json::json!(f);
-    }
-    body
+        "frameworkVersion": framework,
+    })
 }
 
-/// The `--json` form of the checks.
+/// The `--json` form of the checks. `frameworkVersion` is always present,
+/// `null` when the node states none.
 pub fn checks_json(
     results: &[CheckResult],
     subject: &str,
     framework: Option<&str>,
 ) -> serde_json::Value {
-    let mut body = serde_json::json!({ "node": subject, "checks": results });
-    if let Some(f) = framework {
-        body["frameworkVersion"] = serde_json::json!(f);
-    }
-    body
+    serde_json::json!({
+        "node": subject,
+        "checks": results,
+        "frameworkVersion": framework,
+    })
 }
 
 /// A `--check` that came back missing: the command's failure, exit
@@ -511,6 +516,11 @@ mod tests {
             "trusttasks.org/spec/acl/list/0.4",
             "0.1",
             "acl//list/0.4",
+            // The namespace with no task in it: malformed, not a missing `spec`.
+            "spec",
+            "spec/",
+            "/spec/",
+            "https://trusttasks.org/spec/",
         ] {
             assert!(parse_query(bad).is_err(), "{bad:?} should be refused");
         }
@@ -664,6 +674,31 @@ mod tests {
             crate::exit::exit_code_for(err.as_ref()),
             crate::exit::NOT_FOUND
         );
+    }
+
+    #[test]
+    fn a_bare_spec_check_is_a_configuration_error_not_missing() {
+        for bad in ["spec", "spec/", "/spec/"] {
+            let err = report(&served(), None, &[bad.into()], "VTA", false).unwrap_err();
+            assert_eq!(
+                crate::exit::exit_code_for(err.as_ref()),
+                crate::exit::CONFIG,
+                "{bad:?}"
+            );
+        }
+        assert!(validate_checks(&["spec/".into()]).is_err());
+    }
+
+    #[test]
+    fn the_json_forms_carry_a_null_framework_version_when_none_is_stated() {
+        let catalog = Catalog::from_uris(&served());
+        let body = list_json(&catalog, "VTA", None);
+        assert!(body["frameworkVersion"].is_null());
+        assert!(body.as_object().unwrap().contains_key("frameworkVersion"));
+        let r = check(&catalog, &[parse_query("acl/list").unwrap()]);
+        let body = checks_json(&r, "VTA", None);
+        assert!(body["frameworkVersion"].is_null());
+        assert!(body.as_object().unwrap().contains_key("frameworkVersion"));
     }
 
     #[test]

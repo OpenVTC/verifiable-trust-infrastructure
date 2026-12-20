@@ -21,6 +21,7 @@ use affinidi_messaging_mediator_admin::{
 use affinidi_messaging_mediator_tui::{App, default_address_book_path};
 use affinidi_secrets_resolver::secrets::Secret;
 use async_trait::async_trait;
+use ratatui::DefaultTerminal;
 use vta_sdk::client::VtaClient;
 use vta_sdk::did_secrets::select_secret_kid;
 
@@ -61,7 +62,9 @@ pub(crate) async fn run(
                 did.as_deref(),
                 as_session,
                 &mut Star::none(),
+                None,
             )?;
+            eprintln!("connecting to the mediator as {} …", choice_line(&choice));
             let console = connect(&source, &choice, mediator.as_deref(), mediator_hint).await?;
             if !console.capabilities().mediator_wide {
                 return Err(format!(
@@ -106,6 +109,11 @@ pub(crate) async fn run(
                 client,
                 keyring_key: keyring_key.to_string(),
             };
+            // One full screen from the identity list to the console: the
+            // picker, the "connecting" line and the console share it, so the
+            // shell never shows through between them.
+            let mut screen = ConsoleScreen::open()?;
+            screen.status("loading the identities this VTA holds …");
             // The star is read beside the identity list, so it costs no
             // extra round trip; failing to read it only means no default.
             let (choices, mut star) = tokio::join!(source.list(), Star::read(client, keyring_key));
@@ -116,12 +124,18 @@ pub(crate) async fn run(
                 did.as_deref(),
                 as_session,
                 &mut star,
+                Some(&mut screen.terminal),
             );
             // Saved whatever the choice: a star set before Esc still counts.
+            // Logged rather than printed: the screen is the console's.
             if let Err(e) = star.save(client).await {
-                eprintln!("warning: could not save the starred identity: {e}");
+                tracing::warn!("could not save the starred identity: {e}");
             }
             let choice = chosen?;
+            screen.status(&format!(
+                "connecting to the mediator as {} …",
+                choice_line(&choice)
+            ));
             let console = connect(&source, &choice, mediator.as_deref(), mediator_hint).await?;
 
             // The console's address book, with every DID this VTA can name
@@ -135,24 +149,57 @@ pub(crate) async fn run(
             };
             seed_address_book(client, &choices, &mut book).await;
 
-            let mut terminal = ratatui::init();
-            // Bracketed paste: a pasted DID arrives whole, not as keystrokes.
-            let _ = ratatui::crossterm::execute!(
-                std::io::stdout(),
-                ratatui::crossterm::event::EnableBracketedPaste
-            );
             let result = App::new(console)
                 .with_address_book(book, book_path)
                 .with_logs(crate::LOGS.clone())
-                .run(&mut terminal)
+                .run(&mut screen.terminal)
                 .await;
-            let _ = ratatui::crossterm::execute!(
-                std::io::stdout(),
-                ratatui::crossterm::event::DisableBracketedPaste
-            );
-            ratatui::restore();
+            drop(screen);
             Ok(result?)
         }
+    }
+}
+
+/// The terminal `pnm messaging console` holds from its identity list to the
+/// console's exit: raw mode, the alternate screen, bracketed paste (a pasted
+/// DID arrives whole) and log lines kept for the console's log view rather
+/// than drawn over the screen. Dropping it gives the terminal back, however
+/// the command ends.
+struct ConsoleScreen {
+    terminal: DefaultTerminal,
+    _logs: affinidi_messaging_mediator_tui::logs::CaptureGuard,
+}
+
+impl ConsoleScreen {
+    fn open() -> Result<Self, Box<dyn std::error::Error>> {
+        use std::io::IsTerminal;
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+            return Err(crate::picker::PickError::NotATerminal.into());
+        }
+        let mut screen = Self {
+            _logs: crate::LOGS.hold(),
+            terminal: ratatui::init(),
+        };
+        let _ = ratatui::crossterm::execute!(
+            std::io::stdout(),
+            ratatui::crossterm::event::EnableBracketedPaste
+        );
+        crate::picker::clear_screen(&mut screen.terminal)?;
+        Ok(screen)
+    }
+
+    fn status(&mut self, message: &str) {
+        crate::picker::show_status(&mut self.terminal, "pnm messaging console", message);
+    }
+}
+
+impl Drop for ConsoleScreen {
+    fn drop(&mut self) {
+        let _ = ratatui::crossterm::execute!(
+            std::io::stdout(),
+            ratatui::crossterm::event::DisableBracketedPaste
+        );
+        ratatui::restore();
     }
 }
 
@@ -166,7 +213,6 @@ async fn connect(
 ) -> Result<MediatorConsole, Box<dyn std::error::Error>> {
     let mut identity = source.load(choice).await?;
     identity.mediator_did = mediator.map(str::to_string);
-    eprintln!("connecting to the mediator as {} …", identity.alias);
     match MediatorConsole::connect(identity.clone()).await {
         // No mediator given and none in the DID document: fall back to the
         // mediator this pnm is configured with.
@@ -202,6 +248,7 @@ fn choose(
     did: Option<&str>,
     as_session: bool,
     star: &mut Star,
+    terminal: Option<&mut DefaultTerminal>,
 ) -> Result<IdentityChoice, Box<dyn std::error::Error>> {
     let choices = choices.to_vec();
     if as_session {
@@ -217,8 +264,12 @@ fn choose(
         1 => Ok(candidates[0].clone()),
         // Asked about only when nothing narrowed the choice: the whole list,
         // pnm's own session included.
-        _ if context.is_none() && did.is_none() => ask(&choices, star),
-        _ => ask(&candidates.into_iter().cloned().collect::<Vec<_>>(), star),
+        _ if context.is_none() && did.is_none() => ask(&choices, star, terminal),
+        _ => ask(
+            &candidates.into_iter().cloned().collect::<Vec<_>>(),
+            star,
+            terminal,
+        ),
     }
 }
 
@@ -278,10 +329,15 @@ fn choice_line(c: &IdentityChoice) -> String {
 fn ask(
     choices: &[IdentityChoice],
     star: &mut Star,
+    terminal: Option<&mut DefaultTerminal>,
 ) -> Result<IdentityChoice, Box<dyn std::error::Error>> {
+    const PROMPT: &str = "Open the mediator console as";
     let lines: Vec<String> = choices.iter().map(choice_line).collect();
     let starred = star.position_in(choices);
-    let picked = crate::picker::pick("Open the mediator console as", &lines, 0, starred);
+    let picked = match terminal {
+        Some(terminal) => crate::picker::pick_on(terminal, PROMPT, &lines, 0, starred),
+        None => crate::picker::pick(PROMPT, &lines, 0, starred),
+    };
     star.set(picked.starred.and_then(|i| choices[i].did.clone()));
     Ok(choices[picked.choice?].clone())
 }

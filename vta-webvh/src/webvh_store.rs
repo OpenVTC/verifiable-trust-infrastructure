@@ -257,6 +257,38 @@ pub async fn own_raise_plan(ks: &KeyspaceHandle, did: &str) -> Result<Option<Str
         .map(|raw| String::from_utf8_lossy(&raw).into_owned()))
 }
 
+fn secrets_exported_key(did: &str) -> String {
+    format!("secrets_exported:{did}")
+}
+
+/// Record that the private keys of `did` were released to a party outside
+/// this VTA — a `vta/contexts/secrets` fetch, a sealed export or a
+/// reprovision — naming the channel of the first release. Written before the
+/// keys leave and never removed: the holder may keep them for the life of
+/// the identity, so from then on a change that removes or replaces one of
+/// them strands a holder (VTI-KEY-227, VTI-KEY-233). Only the first release
+/// is kept; a later one changes nothing.
+pub async fn mark_secrets_exported(
+    ks: &KeyspaceHandle,
+    did: &str,
+    channel: &str,
+) -> Result<(), AppError> {
+    let key = secrets_exported_key(did);
+    if ks.get_raw(key.clone()).await?.is_some() {
+        return Ok(());
+    }
+    ks.insert_raw(key, channel.as_bytes().to_vec()).await
+}
+
+/// The channel of the first release [`mark_secrets_exported`] recorded for
+/// `did`, if any.
+pub async fn secrets_exported(ks: &KeyspaceHandle, did: &str) -> Result<Option<String>, AppError> {
+    Ok(ks
+        .get_raw(secrets_exported_key(did))
+        .await?
+        .map(|raw| String::from_utf8_lossy(&raw).into_owned()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,6 +369,21 @@ mod tests {
     /// The reconcile marker: absent until a publish is confirmed, then it
     /// round-trips and overwrites. The update path compares it against the
     /// local head to decide whether to re-publish before building anew.
+    #[tokio::test]
+    async fn secrets_exported_marker_keeps_the_first_release() {
+        let (_dir, ks) = setup_ks().await;
+        let did = "did:webvh:abc:host.example:mediator";
+        assert_eq!(secrets_exported(&ks, did).await.unwrap(), None);
+        mark_secrets_exported(&ks, did, "trust-task").await.unwrap();
+        mark_secrets_exported(&ks, did, "offline").await.unwrap();
+        assert_eq!(
+            secrets_exported(&ks, did).await.unwrap().as_deref(),
+            Some("trust-task")
+        );
+        // Not a `did:` row, so `list_dids` never reads it.
+        assert!(list_dids(&ks).await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn published_version_marker_round_trips() {
         let (_dir, ks) = setup_ks().await;
