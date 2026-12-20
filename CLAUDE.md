@@ -115,7 +115,7 @@ Layer 6 (longest internal chain 6):
   vta-support            → vta-config, vta-keyspaces, vta-sdk, vti-common
   vtc-mcp                → vta-sdk, vtc-client, vti-mcp-common, vti-specs
   vti-oidc-provider      → vta-sdk, vta-signing, vti-common, vti-oob-server,
-                           vti-secrets
+                           vti-secrets, vti-specs-core, vti-trust-task-server
   vti-rooms-host         → vti-common, vti-rooms, vti-rooms-dtg,
                            vti-specs-rooms, vti-trust-task-server
 

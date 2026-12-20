@@ -1,0 +1,112 @@
+//! `serve`: build the door from the configuration and run it.
+//!
+//! Task 1b serves the `/v1/trust-tasks` door and `/health`. The OIDC endpoints
+//! are added to [`crate::http::router`] by task 1d.
+
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use affinidi_did_resolver_cache_sdk::DIDCacheClient;
+use ipnetwork::IpNetwork;
+use vta_sdk::trust_task_proof::TrustTaskVmResolver;
+use vta_sdk::trust_task_sign::HolderKey;
+
+use crate::admission::AllowList;
+use crate::config::ProviderConfig;
+use crate::http::{Door, router};
+use crate::keys::ProviderKeyring;
+use crate::oob_host::{HostSettings, OnlyAudience, ProviderOobHost};
+use crate::store::ProviderStore;
+
+/// How often expired rows are swept.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
+/// Check the configuration at `path`, then serve until interrupted.
+pub async fn run(path: &Path) -> anyhow::Result<()> {
+    let config = ProviderConfig::load(path)?;
+    crate::check::check_config(&config).await?;
+
+    let seeds = vti_secrets::create_seed_store(&config.secrets, &config.store.data_dir)
+        .map_err(|e| anyhow::anyhow!("open the secret store: {e}"))?;
+    let ring = ProviderKeyring::load(&*seeds)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("the secret store holds no provider keys"))?;
+    let signing = ring
+        .service_signing_key()
+        .ok_or_else(|| anyhow::anyhow!("the stored keys hold no service identity key"))?;
+    let key = HolderKey::new(
+        signing.key_id.clone(),
+        signing.private_key_multibase.clone(),
+    )
+    .map_err(|e| anyhow::anyhow!("the service identity key: {e}"))?;
+
+    let resolver = DIDCacheClient::new(vta_sdk::resolver::build_did_cache_config(
+        config
+            .identity
+            .did_resolver
+            .as_ref()
+            .map(|r| r.url.as_str()),
+    ))
+    .await
+    .map_err(|e| anyhow::anyhow!("build the DID resolver: {e}"))?;
+
+    let store = ProviderStore::open(&config.store.data_dir)?;
+    let admission = Arc::new(AllowList::new(config.admission.allow_file.clone()));
+    let host = ProviderOobHost::new(
+        HostSettings {
+            service_did: config.identity.service_did.clone(),
+            service_name: config.identity.service_name.clone(),
+            public_url: config.server.public_url.clone(),
+            session_max_secs: config.tokens.session_max_secs,
+        },
+        store,
+        admission,
+        key,
+        TrustTaskVmResolver::new(resolver),
+    );
+    let proxies = config
+        .server
+        .trusted_proxies
+        .iter()
+        .map(|p| p.parse::<IpNetwork>())
+        .collect::<Result<Vec<_>, _>>()?;
+    let door = Arc::new(
+        Door::new(host.clone(), proxies)
+            .map_err(|e| anyhow::anyhow!("server.trusted_proxies: {e}"))?,
+    );
+    tokio::spawn(sweep_loop(host));
+
+    let addr: SocketAddr = config.server.listen.parse()?;
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    tracing::info!(%addr, issuer = %config.server.public_url, "serving");
+    axum::serve(
+        listener,
+        router(door).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await?;
+    Ok(())
+}
+
+/// Remove ended `auth/oob` requests and expired accepted document ids.
+async fn sweep_loop(host: ProviderOobHost) {
+    use vti_oob_server::OobHost;
+    loop {
+        tokio::time::sleep(SWEEP_EVERY).await;
+        if let Err(e) = vti_oob_server::sweep::<OnlyAudience>(host.records()).await {
+            tracing::warn!(error = %e, "could not sweep auth/oob requests");
+        }
+        if let Err(e) = vti_trust_task_server::accepted_store::sweep_expired(
+            host.store().oob_accepted_ids(),
+            SystemTime::now(),
+        )
+        .await
+        {
+            tracing::warn!(error = %e, "could not sweep accepted document ids");
+        }
+    }
+}

@@ -4,7 +4,7 @@ Companion to [`oidc-provider-plan.md`](oidc-provider-plan.md) and [`oidc-provide
 says "stop and ask" or leaves a detail open, the implementer makes the most reasonable assumption and records it here,
 with where it is used, the reason, and a same-tier fallback. Each entry is open to correction in review.
 
-Last updated: 2026-12-19 (task 1a).
+Last updated: 2026-12-19 (tasks 1a, 1b).
 
 **What was investigated, and what was assumed.** Read and checked against the code: the `vti-witness` setup, keyring and
 configuration patterns; the `vtc-service` `keys request` / `refresh` pattern; the template renderer, its validator and the
@@ -172,3 +172,61 @@ that have the shapes those produce.
 ### C6. Tools
 
 - `cargo nextest` is not installed; `cargo test -p vti-oidc-provider --no-fail-fast` ran the same tests (as A12).
+## Task 1b
+
+Investigated: `vti-oob-server`'s `OobHost` contract, `vtc-service`'s door and host, the `Spine` in `vti-trust-task-server`,
+`HttpContext::with_cookies` (step 0a), the store's atomic primitives (`insert_if_absent`, `swap`, `move_if_unchanged`), the
+rate-limit crate's API. Run: the full in-process exchange with real `did:key` proofs.
+
+### A13. The compare-and-set is a one-shot row, not an in-place update
+
+- **Where:** `store.rs` (`bind_authz`, `approve_authz`, `bind_oob_request`), `binding.rs`, `oob_host.rs`.
+- **Assumption:** the plan says to set the binding, and the approval, on the authorization request's record "only if none is
+  set". The store has no in-place compare-and-set on one key, so the binding is a row `<id>:bind` and the approval a row
+  `<id>:approval`, each written with `insert_if_absent` (exactly one winner among racing callers). `AuthzRequest` lost
+  `approved_did`, `auth_time` and `not_after` (now `AuthzApproval`) and gained `expires_at`. Task 1d's session path
+  records its approval through the same `approve_authz`.
+- **Reason:** atomic, no lock held across an await (root `CLAUDE.md` R1.3).
+- **Fallback:** a per-keyspace async mutex around read-modify-write of one row.
+
+### A14. Dependencies added to the crate (all already in the workspace)
+
+- **Where:** `Cargo.toml`.
+- **Assumption:** `vti-trust-task-server` and `vti-specs-core` (path), `axum`, `trust-tasks-rs`,
+  `affinidi-did-resolver-cache-sdk` (plan §2.3), plus `affinidi-rate-limit` and `ipnetwork` (workspace pins), named
+  directly because `vti-common`'s `rate-limit` feature does not re-export `KeyedRateLimiterState` or the CIDR type the
+  trusted-proxy extractor takes (plan §2.3 says the provider does not name them). Dev: `tower`, `http-body-util`,
+  `ed25519-dalek`. `vti-common` gets the `rate-limit` feature.
+- **Fallback:** a small per-address bucket of our own (tier 3), and CIDRs parsed by hand.
+
+### A15. Limits and cap values; the pending cap is a scan
+
+- **Where:** `http.rs`.
+- **Assumption:** the plan gives "per-IP limits" and "a cap of 1,000 pending requests" without numbers. The door allows a
+  burst of 30 documents per address then one a second; `/authorize` (limiter held by the `Door`, charged by task 1d) a burst
+  of 10 then one every 3 s. Pending requests are counted by scanning `oob_req:` rows for `Pending` records (as the
+  library's own per-address count does); the rows are few and short-lived.
+- **Fallback:** a counter kept beside the rows, if the scan shows up in profiles.
+
+### A16. Door response rules
+
+- **Where:** `http.rs`.
+- **Assumption:** a `request` refused by the cookie rule is answered `permissionDenied` (403, signed) with no cookie detail
+  beyond "not started from a live authorization request"; two cookies of one name is a `malformedRequest` 400; the pending
+  cap is the retryable `unavailable`. Responses carry `Cache-Control: no-store`, as `vtc-service`'s. The document types served
+  are the six of `vti_oob_server::URIS`; anything else is `unsupportedType`.
+- **Fallback:** a vaguer common refusal for every cookie failure.
+
+### A17. `serve` is built in 1b, and the session cookie value
+
+- **Where:** `serve.rs`, `cookie.rs`.
+- **Assumption:** `serve` (the plan's task 1a left it a stub for 1d) now runs the door and `/health`, so the door is usable
+  and the sweeper (ended `auth/oob` requests, accepted ids) runs; 1d adds routes to `router`. Cookie names are
+  `__Host-oidc_authz` and `__Host-oidc_session`; a session id is 256 random bits, an authorization id 128. With
+  `session_max_secs = 0` no session row and no cookie are made, and the approval is still recorded.
+- **Fallback:** keep `serve` a stub until 1d.
+
+### A18. Tools
+
+- `cargo nextest` is absent; `cargo test -p vti-oidc-provider` was run. `cargo deny` was installed in the task's temp
+  directory.

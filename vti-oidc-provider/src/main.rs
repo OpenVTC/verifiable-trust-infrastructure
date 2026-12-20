@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
-use vti_oidc_provider::{check, keys_cli, setup};
+use vti_oidc_provider::{check, keys_cli, serve, setup};
 
 #[derive(Parser)]
 #[command(
@@ -28,7 +28,7 @@ enum Command {
         #[arg(long, short, default_value = "provider.toml")]
         config: PathBuf,
     },
-    /// Serve the provider (arrives with tasks 1b and 1d of the plan).
+    /// Serve the provider: the `auth/oob` door today; the OIDC endpoints arrive with task 1d.
     Serve {
         /// The configuration `setup` wrote.
         #[arg(long, short, default_value = "provider.toml")]
@@ -116,12 +116,7 @@ async fn main() -> ExitCode {
                 println!("note: the allow list is empty, so nobody can sign in");
             }
         }),
-        Command::Serve { config } => check::run(&config).await.and_then(|_| {
-            Err(anyhow::anyhow!(
-                "the configuration is valid, but this build serves no endpoint yet: the auth/oob \
-                 door is task 1b and the OIDC endpoints task 1d of the plan"
-            ))
-        }),
+        Command::Serve { config } => serve::run(&config).await,
         Command::Template => {
             print!("{}", setup::TEMPLATE_JSON);
             Ok(())

@@ -33,7 +33,7 @@ k8s-secrets = ["vti-secrets/k8s-secrets"]
 
 [dependencies]
 # `Store` and its keyspaces, `seed_store::SeedStore`, `secure_file`.
-vti-common = { path = "../vti-common", version = "0.93" }
+vti-common = { path = "../vti-common", version = "0.93", features = ["rate-limit"] }
 # The `[secrets]` table and `create_seed_store`: the provider keeps its key
 # material behind the same backends the VTA and VTC use, never in its config.
 vti-secrets = { path = "../vti-secrets", version = "0.66" }
@@ -48,8 +48,12 @@ vta-sdk = { path = "../vta-sdk", version = "0.117", features = [
 ] }
 # The public half of a delivered private key (retired keys keep only that).
 vta-signing = { path = "../vta-signing", version = "0.4" }
-# `check_link_host`, `DEFAULT_LINK_HOST`.
+# `OobHost` and the `auth/oob` handlers, `HttpContext`, `check_link_host`.
 vti-oob-server = { path = "../vti-oob-server", version = "0.36" }
+# The receive pipeline (`Spine`) the door is built on, and proof verification.
+vti-trust-task-server = { path = "../vti-trust-task-server", version = "0.39" }
+# The `auth/oob` specifications' consumer policy (`schema_index::spec_policy_for`).
+vti-specs-core = { path = "../vti-specs-core", version = "0.17" }
 
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -72,9 +76,19 @@ p256 = { workspace = true }
 # The pairwise `sub`: HMAC-SHA256 under the subject secret (as `vtc-service`).
 hmac = { workspace = true }
 zeroize = { workspace = true }
+axum = { workspace = true }
+affinidi-did-resolver-cache-sdk = { workspace = true }
+trust-tasks-rs = { workspace = true }
+# Named so the door can hold the per-address limiter `vti-common`'s `rate-limit`
+# feature attributes clients for, and the trusted-proxy networks.
+affinidi-rate-limit = { workspace = true }
+ipnetwork = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+tower = { workspace = true, features = ["util"] }
+http-body-util = { workspace = true }
+ed25519-dalek = { workspace = true }
 # `store::test_fixture`: test stores copied from a pre-built template.
 vti-common = { path = "../vti-common", features = ["test-support"] }
 

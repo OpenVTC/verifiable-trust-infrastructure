@@ -12791,12 +12791,18 @@ dependencies = [
 name = "vti-oidc-provider"
 version = "0.1.0"
 dependencies = [
+ "affinidi-did-resolver-cache-sdk",
+ "affinidi-rate-limit",
  "anyhow",
  "async-trait",
+ "axum",
  "base64 0.23.1",
  "clap",
+ "ed25519-dalek 3.0.0",
  "hex",
  "hmac 0.13.0",
+ "http-body-util",
+ "ipnetwork",
  "multibase",
  "p256 0.14.0",
  "rand 0.10.2",
@@ -12807,14 +12813,18 @@ dependencies = [
  "tempfile",
  "tokio",
  "toml",
+ "tower",
  "tracing",
  "tracing-subscriber",
+ "trust-tasks-rs",
  "url",
  "vta-sdk",
  "vta-signing",
  "vti-common",
  "vti-oob-server",
  "vti-secrets",
+ "vti-specs-core",
+ "vti-trust-task-server",
  "zeroize",
 ]
 

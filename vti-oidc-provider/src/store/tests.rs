@@ -98,9 +98,7 @@ fn records_refuse_unknown_fields_and_print_no_request_content() {
         nonce: Some("nonce-value".into()),
         code_challenge: Some("challenge-value".into()),
         max_age: None,
-        approved_did: None,
-        not_after: 2_000,
-        auth_time: None,
+        expires_at: 2_000,
     };
     let shown = format!("{request:?}");
     for hidden in [

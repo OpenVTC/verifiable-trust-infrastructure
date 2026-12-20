@@ -9,9 +9,10 @@ accept a generic OpenID Connect provider by configuration. Design (normative): `
 Build plan: `docs/05-design-notes/oidc-provider-plan.md`. Assumptions made while building:
 `docs/05-design-notes/oidc-provider-assumptions.md`.
 
-**Built so far: tasks 1a** (crate, configuration, admission, store, keyring, setup) **and 1c** (ID-token signer, JWKS,
-pairwise subject). It serves no endpoint: `serve` checks the configuration and stops. The `auth/oob` host and door are
-task 1b, the sign-in page 1b', the OIDC endpoints 1d (see the plan's §4).
+**Built so far: tasks 1a, 1b and 1c.** 1a: crate, configuration, admission, store, keyring, setup. 1b: the `auth/oob` host
+(`ProviderOobHost`) and the `/v1/trust-tasks` door, with the authorization cookie and the binding of an `auth/oob`
+request to the browser that started it. 1c: the ID-token signer, the JWKS and the pairwise subject. `serve` runs the door
+and `/health`; the OIDC endpoints (1d) and the sign-in page and QR (1b') are still to come (the plan's §4).
 
 ## What it never does
 
@@ -35,6 +36,10 @@ task 1b, the sign-in page 1b', the OIDC endpoints 1d (see the plan's §4).
 | `src/keys.rs` | `ProviderKeyring`: one versioned blob in the `[secrets]` store (the DID's secrets bundle, retired public keys, the subject secret, a pending `keys request`) |
 | `src/keys_cli.rs` | `keys request` / `keys import --bundle` |
 | `src/setup.rs` | two-phase setup over `provision-integration`, as `vti-witness/src/setup.rs`; ships the DID template |
+| `src/oob_host.rs` | `ProviderOobHost`: the `OobHost` (gates from admission, audit, `complete` = approval + provider session) |
+| `src/http.rs` | the `/v1/trust-tasks` door on `vti-trust-task-server`'s `Spine`, per-address limits, the `request` precheck, router, `/health` |
+| `src/binding.rs`, `src/cookie.rs` | the request-to-browser binding (note §3.2 rule 3); the `__Host-` cookies |
+| `src/serve.rs` | `serve`: builds the door from the configuration and runs it, with the 60 s sweeper |
 | `src/signer.rs` | `TokenSigner`, `TokenKeys`: ES256 / EdDSA / Ed25519 signers from the keyring, signing only through `vta_signing` (`sign_jws`, `sign_jws_ed25519_named`); the JWKS (current and live retired keys; `kid` = RFC 7638 thumbprint; `alg` on the P-256 key only) |
 | `src/subject.rs` | `pairwise_sub` (HMAC-SHA256 under the subject secret, note §3.6) and `synthetic_email` |
 | `src/check.rs` | `check --config`: the rules that need the allow file and the secret store |
@@ -58,8 +63,16 @@ task 1b, the sign-in page 1b', the OIDC endpoints 1d (see the plan's §4).
 - **Secrets**: `backend = "config_seed"` is refused; a passphrase file or plaintext seed file readable by group or others
   is refused; `Debug` of the keyring, the subject secret and a client names no secret.
 
+- **The binding** (note §3.2 rule 3): a `request` is refused before dispatch unless the `__Host-oidc_authz` cookie names a
+  live, unapproved authorization request with no binding. At `audit(requested)` the binding is written with
+  `insert_if_absent` (the first only); `complete` requires the cookie on the `redeem` connection to equal it, asks
+  admission again, records the approval with `insert_if_absent` (the first only), mints a session under a fresh id and
+  deletes the one the browser's cookie named. Any failure is a refusal.
+- **Authorization rows**: `authz_requests` holds `<id>` (the request), `<id>:bind` and `<id>:approval`; each of the last
+  two is a one-shot write, which is the plan's compare-and-set (assumption A13).
+
 ## Tests
 
 `cargo test -p vti-oidc-provider` (the plan names `cargo nextest run`; `cargo test` is the same tests where nextest is not
-installed). Test names are the behaviour; requirement ids come first where one applies. Stores in tests are
+installed). Test names are the behaviour; requirement ids come first where one applies. The door is tested in-process (`tests/door.rs`, `tests/support/`: a fake wallet that signs real documents with `did:key` identities). Stores in tests are
 `vti_common::store::test_fixture` ones; mtime-driven tests set the modification time explicitly.

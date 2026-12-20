@@ -10,7 +10,7 @@
 //! |---|---|---|
 //! | [`OOB_RECORDS`] | `auth/oob` request id | the library's |
 //! | [`OOB_ACCEPTED_IDS`] | document id | the library's |
-//! | [`AUTHZ_REQUESTS`] | 128-bit id (the cookie) | claim + decision windows + 60 s |
+//! | [`AUTHZ_REQUESTS`] | 128-bit id (the cookie); `<id>:bind`, `<id>:approval` | claim + decision windows + 60 s |
 //! | [`OOB_BINDINGS`] | `auth/oob` request id | as `AUTHZ_REQUESTS` |
 //! | [`CODES`] | SHA-256 of the code | 60 s (a used code is kept, so reuse is detected) |
 //! | [`SESSIONS`] | SHA-256 of the session cookie value | until its end |
@@ -28,6 +28,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vti_common::config::StoreConfig;
+use vti_common::error::AppError;
 use vti_common::store::{KeyspaceHandle, Store};
 
 /// `vti-oob-server`'s request records.
@@ -66,11 +67,15 @@ pub fn digest_key(value: &str) -> Vec<u8> {
     hex::encode(Sha256::digest(value.as_bytes())).into_bytes()
 }
 
-/// An authorization request (`authz_requests`).
+/// An authorization request (`authz_requests`, key: its id).
 ///
-/// Holds what the app asked for and, once a wallet approves, who approved. The
-/// PKCE challenge and `state` are not secrets, but the record is still not
-/// printed by `Debug`.
+/// What the app asked for. Who approved, and which `auth/oob` request is bound
+/// to it, are rows of their own under the same keyspace ([`AuthzBinding`] at
+/// `<id>:bind`, [`AuthzApproval`] at `<id>:approval`): each is written with
+/// `insert_if_absent`, which is the first-and-only compare-and-set that note
+/// §3.2 rules 3 and 5 ask for (the store has no in-place compare-and-set, and
+/// two rows give the same guarantee, atomically). The PKCE challenge and
+/// `state` are not secrets, but the record is still not printed by `Debug`.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuthzRequest {
@@ -90,24 +95,41 @@ pub struct AuthzRequest {
     /// `max_age`, in seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_age: Option<u64>,
-    /// The DID a wallet approved, once one did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approved_did: Option<String>,
-    /// The latest moment the approval can be used, in Unix seconds.
-    pub not_after: u64,
-    /// When the person authenticated, in Unix seconds, once they have.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_time: Option<u64>,
+    /// When the request, its cookie and its rows stop being live, in Unix
+    /// seconds: `CLAIM_WINDOW_SECS + DECISION_WINDOW_SECS` plus a 60 s margin
+    /// after it was made (note §3.2 rule 2).
+    pub expires_at: u64,
 }
 
 impl std::fmt::Debug for AuthzRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthzRequest")
             .field("client_id", &self.client_id)
-            .field("approved", &self.approved_did.is_some())
-            .field("not_after", &self.not_after)
+            .field("expires_at", &self.expires_at)
             .finish_non_exhaustive()
     }
+}
+
+/// The `auth/oob` request bound to an authorization request (`<id>:bind`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthzBinding {
+    /// The `auth/oob` request id.
+    pub request_id: String,
+}
+
+/// What a wallet (or a live session) approved for an authorization request
+/// (`<id>:approval`). Written once: a second approval cannot replace it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthzApproval {
+    /// The DID that signed in.
+    pub did: String,
+    /// The latest moment the approval can be used, in Unix seconds (the
+    /// grant's `sessionEndsAt`).
+    pub not_after: u64,
+    /// When the person authenticated, in Unix seconds.
+    pub auth_time: u64,
 }
 
 /// An authorization code (`codes`). A used code is kept, not deleted, so a
@@ -239,6 +261,124 @@ impl ProviderStore {
     /// Refresh tokens.
     pub fn refresh_tokens(&self) -> &KeyspaceHandle {
         &self.refresh_tokens
+    }
+}
+
+/// The key of an authorization request's binding row.
+fn bind_key(authz_id: &str) -> String {
+    format!("{authz_id}:bind")
+}
+
+/// The key of an authorization request's approval row.
+fn approval_key(authz_id: &str) -> String {
+    format!("{authz_id}:approval")
+}
+
+/// Whether `value` has the shape of an authorization request id (128 random
+/// bits as unpadded base64url). A cookie is attacker-controlled, so it is
+/// checked before it names a row.
+pub fn is_authz_id(value: &str) -> bool {
+    value.len() == 22
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+impl ProviderStore {
+    /// Store a new authorization request under `id`.
+    pub async fn put_authz(&self, id: &str, request: &AuthzRequest) -> Result<(), AppError> {
+        self.authz_requests.insert(id, request).await
+    }
+
+    /// The authorization request `id`, if it exists and is still live at `now`.
+    pub async fn live_authz(&self, id: &str, now: u64) -> Result<Option<AuthzRequest>, AppError> {
+        if !is_authz_id(id) {
+            return Ok(None);
+        }
+        let row: Option<AuthzRequest> = self.authz_requests.get(id).await?;
+        Ok(row.filter(|r| now < r.expires_at))
+    }
+
+    /// The `auth/oob` request bound to `authz_id`, if any.
+    pub async fn authz_binding(&self, authz_id: &str) -> Result<Option<String>, AppError> {
+        let row: Option<AuthzBinding> = self.authz_requests.get(bind_key(authz_id)).await?;
+        Ok(row.map(|b| b.request_id))
+    }
+
+    /// Bind `request_id` to `authz_id` only if none is bound yet. `true` for
+    /// exactly one of any number of racing callers.
+    pub async fn bind_authz(&self, authz_id: &str, request_id: &str) -> Result<bool, AppError> {
+        self.authz_requests
+            .insert_if_absent(
+                bind_key(authz_id),
+                &AuthzBinding {
+                    request_id: request_id.to_string(),
+                },
+            )
+            .await
+    }
+
+    /// The approval recorded for `authz_id`, if any.
+    pub async fn authz_approval(&self, authz_id: &str) -> Result<Option<AuthzApproval>, AppError> {
+        self.authz_requests.get(approval_key(authz_id)).await
+    }
+
+    /// Record `approval` for `authz_id` only if none is recorded. `true` for
+    /// exactly one of any number of racing callers.
+    pub async fn approve_authz(
+        &self,
+        authz_id: &str,
+        approval: &AuthzApproval,
+    ) -> Result<bool, AppError> {
+        self.authz_requests
+            .insert_if_absent(approval_key(authz_id), approval)
+            .await
+    }
+
+    /// Write `oob_bindings[request_id] = authz_id` only if none is set.
+    pub async fn bind_oob_request(
+        &self,
+        request_id: &str,
+        authz_id: &str,
+    ) -> Result<bool, AppError> {
+        self.oob_bindings
+            .insert_raw_if_absent(request_id, authz_id.as_bytes().to_vec())
+            .await
+    }
+
+    /// The authorization request id `request_id` was bound to.
+    pub async fn oob_request_binding(&self, request_id: &str) -> Result<Option<String>, AppError> {
+        Ok(self
+            .oob_bindings
+            .get_raw(request_id)
+            .await?
+            .and_then(|b| String::from_utf8(b).ok()))
+    }
+
+    /// Store a session under the digest of its cookie value.
+    pub async fn put_session(
+        &self,
+        cookie_value: &str,
+        session: &SessionRecord,
+    ) -> Result<(), AppError> {
+        self.sessions
+            .insert(digest_key(cookie_value), session)
+            .await
+    }
+
+    /// The session a cookie value names, if the row exists and has not ended.
+    pub async fn live_session(
+        &self,
+        cookie_value: &str,
+        now: u64,
+    ) -> Result<Option<SessionRecord>, AppError> {
+        let row: Option<SessionRecord> = self.sessions.get(digest_key(cookie_value)).await?;
+        Ok(row.filter(|s| now < s.ends_at))
+    }
+
+    /// Delete the session a cookie value names.
+    pub async fn delete_session(&self, cookie_value: &str) -> Result<(), AppError> {
+        self.sessions.remove(digest_key(cookie_value)).await
     }
 }
 
