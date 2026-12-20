@@ -2390,9 +2390,7 @@ async fn cmd_community_tasks(
     check: &[String],
 ) -> Result<(), Box<dyn std::error::Error>> {
     // A malformed check fails before anything is resolved or reached.
-    for c in check {
-        vta_cli_common::commands::tasks::parse_query(c)?;
-    }
+    vta_cli_common::commands::tasks::validate_checks(check)?;
     let (slug, profile) = resolve_community(community_override, cnm_config)?;
     let did = vtc_did.or(profile.vtc_did.as_deref());
     let target = vtc::resolve_target(did, url).await?;

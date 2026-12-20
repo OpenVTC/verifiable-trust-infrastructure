@@ -203,7 +203,16 @@ pub(crate) async fn run_offline(
             }
             true
         }
-        VtaCommands::Restart | VtaCommands::Tasks { .. } => false,
+        VtaCommands::Restart => false,
+        VtaCommands::Tasks { .. } => {
+            // Validated here, before `auth::connect`, so a malformed check
+            // exits CONFIG whatever the state of the session; the command
+            // itself runs in the authenticated pass.
+            if let Err(e) = precheck(command) {
+                vta_cli_common::exit::fail(&e);
+            }
+            false
+        }
         VtaCommands::Mnemonic { command } => {
             if let Err(e) = crate::commands::mnemonic::run(command).await {
                 eprintln!("Error: {e}");
@@ -211,6 +220,15 @@ pub(crate) async fn run_offline(
             }
             true
         }
+    }
+}
+
+/// What `run_offline` checks of a command before the authenticated pass
+/// connects: that every `vta tasks --check` is a Trust Task type.
+fn precheck(command: &VtaCommands) -> Result<(), vta_cli_common::commands::tasks::BadTaskQuery> {
+    match command {
+        VtaCommands::Tasks { check } => vta_cli_common::commands::tasks::validate_checks(check),
+        _ => Ok(()),
     }
 }
 
@@ -319,6 +337,27 @@ fn print_local_only_notice(slug: &str, client_did: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A malformed `--check` is refused by the validation `run_offline` runs
+    /// before any connection, as a configuration error (exit 4) — never as an
+    /// authentication failure from a session it never needed.
+    #[test]
+    fn a_malformed_tasks_check_is_config_before_connecting() {
+        let err = precheck(&VtaCommands::Tasks {
+            check: vec!["acl/list/0.4".into(), "https://example.com/x/0.1".into()],
+        })
+        .unwrap_err();
+        assert!(
+            precheck(&VtaCommands::Tasks {
+                check: vec!["rooms/owner/retire".into()],
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            vta_cli_common::exit::exit_code_for(&err),
+            crate::exit::CONFIG
+        );
+    }
     use crate::config::VtaConfig;
 
     fn config_with(vta_did: Option<&str>) -> PnmConfig {

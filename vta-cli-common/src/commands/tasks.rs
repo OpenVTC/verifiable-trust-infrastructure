@@ -59,17 +59,17 @@ fn is_version(s: &str) -> bool {
     })
 }
 
-/// Split a short-form or full Type URI into slug and version.
+/// Split a served Type URI into slug and version.
 ///
 /// `None` for anything that is not under `https://trusttasks.org/spec/` (a
 /// served URI elsewhere is listed as it is, never guessed at).
 fn split_uri(uri: &str) -> Option<(String, Option<String>)> {
     let uri = uri.split('#').next().unwrap_or(uri);
-    let short = match uri.strip_prefix(SPEC_PREFIX) {
-        Some(rest) => rest,
-        None if uri.contains("://") => return None,
-        None => uri.strip_prefix("spec/").unwrap_or(uri),
-    };
+    split_short(uri.strip_prefix(SPEC_PREFIX)?)
+}
+
+/// Split the part of a Type URI after `spec/` into slug and version.
+fn split_short(short: &str) -> Option<(String, Option<String>)> {
     let short = short.trim_matches('/');
     if short.is_empty() {
         return None;
@@ -80,6 +80,29 @@ fn split_uri(uri: &str) -> Option<(String, Option<String>)> {
         }
         _ => Some((short.to_string(), None)),
     }
+}
+
+/// Split an operator's `--check` into slug and version: the full Type URI, or
+/// the short form after `spec/` (a leading `/` or `spec/` is accepted).
+///
+/// Stricter than [`split_uri`]: a slug never contains a `.`, so a host without
+/// a scheme (`trusttasks.org/spec/…`) or a bare version (`0.1`) is refused as
+/// malformed rather than reported missing.
+fn split_query(input: &str) -> Option<(String, Option<String>)> {
+    let input = input.split('#').next().unwrap_or(input);
+    let short = match input.strip_prefix(SPEC_PREFIX) {
+        Some(rest) => rest,
+        None if input.contains("://") => return None,
+        None => {
+            let trimmed = input.trim_matches('/');
+            trimmed.strip_prefix("spec/").unwrap_or(trimmed)
+        }
+    };
+    let (slug, version) = split_short(short)?;
+    if slug.contains('.') || slug.split('/').any(str::is_empty) {
+        return None;
+    }
+    Some((slug, version))
 }
 
 /// A `--check` argument that is not a Trust Task type: a usage fault, exit
@@ -94,7 +117,7 @@ pub struct BadTaskQuery(pub String);
 /// Normalise a `--check` argument.
 pub fn parse_query(input: &str) -> Result<TaskQuery, BadTaskQuery> {
     let trimmed = input.trim();
-    match split_uri(trimmed) {
+    match split_query(trimmed) {
         Some((slug, version)) => Ok(TaskQuery {
             input: trimmed.to_string(),
             slug,
@@ -278,8 +301,9 @@ pub fn render_checks(results: &[CheckResult], subject: &str) -> String {
     out
 }
 
-/// The `--json` form of the list.
-pub fn list_json(catalog: &Catalog, framework: Option<&str>) -> serde_json::Value {
+/// The `--json` form of the list. `other` is always present: served URIs that
+/// are not versioned Trust Task types, usually empty.
+pub fn list_json(catalog: &Catalog, subject: &str, framework: Option<&str>) -> serde_json::Value {
     let tasks: Vec<serde_json::Value> = catalog
         .slugs
         .iter()
@@ -291,10 +315,24 @@ pub fn list_json(catalog: &Catalog, framework: Option<&str>) -> serde_json::Valu
             })
         })
         .collect();
-    let mut body = serde_json::json!({ "tasks": tasks });
-    if !catalog.other.is_empty() {
-        body["other"] = serde_json::json!(catalog.other);
+    let mut body = serde_json::json!({
+        "node": subject,
+        "tasks": tasks,
+        "other": catalog.other,
+    });
+    if let Some(f) = framework {
+        body["frameworkVersion"] = serde_json::json!(f);
     }
+    body
+}
+
+/// The `--json` form of the checks.
+pub fn checks_json(
+    results: &[CheckResult],
+    subject: &str,
+    framework: Option<&str>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({ "node": subject, "checks": results });
     if let Some(f) = framework {
         body["frameworkVersion"] = serde_json::json!(f);
     }
@@ -319,6 +357,13 @@ fn parse_queries(checks: &[String]) -> Result<Vec<TaskQuery>, BadTaskQuery> {
     checks.iter().map(|c| parse_query(c)).collect()
 }
 
+/// Validate every `--check` without reaching the node. The CLIs call this
+/// before connecting, so a malformed check exits [`crate::exit::CONFIG`]
+/// whatever the state of the session.
+pub fn validate_checks(checks: &[String]) -> Result<(), BadTaskQuery> {
+    parse_queries(checks).map(|_| ())
+}
+
 /// Print the list or the checks for a discovery answer — JSON when `json` —
 /// and fail when a check is missing.
 pub fn report<S: AsRef<str>>(
@@ -333,7 +378,7 @@ pub fn report<S: AsRef<str>>(
 
     if queries.is_empty() {
         if json {
-            crate::render::print_json(&list_json(&catalog, framework))?;
+            crate::render::print_json(&list_json(&catalog, subject, framework))?;
         } else {
             print!("{}", render_list(&catalog, subject, framework));
         }
@@ -342,7 +387,7 @@ pub fn report<S: AsRef<str>>(
 
     let results = check(&catalog, &queries);
     if json {
-        crate::render::print_json(&serde_json::json!({ "checks": results }))?;
+        crate::render::print_json(&checks_json(&results, subject, framework))?;
     } else {
         print!("{}", render_checks(&results, subject));
     }
@@ -359,6 +404,11 @@ pub fn report<S: AsRef<str>>(
 
 /// `pnm vta tasks [--check <uri>…]` — what the connected VTA serves
 /// (`trust-task-discovery/0.3`, any authenticated caller).
+///
+/// 0.3 because that is what `VtaClient::supported_trust_tasks` asks: the VTA
+/// serves 0.3 and 0.4 alike, the two answer the same served list, and 0.4 adds
+/// only the expiry horizon this command does not show. Moving the SDK method
+/// to 0.4 moves this command with it.
 pub async fn cmd_vta_tasks(client: &VtaClient, checks: &[String]) -> CliResult {
     parse_queries(checks)?;
     let answer = client.supported_trust_tasks(&[]).await?;
@@ -378,13 +428,22 @@ pub async fn cmd_vtc_tasks(client: &VtcClient, checks: &[String]) -> CliResult {
     parse_queries(checks)?;
     let answer = client.discover(&[]).await?;
     let served = vtc_client::supported_type_uris(&answer);
+    let framework = vtc_framework_version(&answer);
     report(
         &served,
-        None,
+        framework.as_deref(),
         checks,
         "VTC",
         crate::render::is_json_output(),
     )
+}
+
+/// The framework version a VTC's discovery answer states, if any.
+#[allow(deprecated)] // trust-task-discovery/0.4; see `VtcClient::discover`
+fn vtc_framework_version(
+    answer: &trust_tasks_rs::specs::trust_task_discovery::v0_4::Response,
+) -> Option<String> {
+    answer.framework_version.as_ref().map(|v| v.to_string())
 }
 
 #[cfg(test)]
@@ -444,9 +503,28 @@ mod tests {
 
     #[test]
     fn a_query_outside_the_spec_namespace_is_refused() {
-        assert!(parse_query("https://example.com/spec/x/0.1").is_err());
-        assert!(parse_query("").is_err());
-        assert!(parse_query("/").is_err());
+        for bad in [
+            "https://example.com/spec/x/0.1",
+            "",
+            "/",
+            // A host without its scheme, and a bare version: malformed, not missing.
+            "trusttasks.org/spec/acl/list/0.4",
+            "0.1",
+            "acl//list/0.4",
+        ] {
+            assert!(parse_query(bad).is_err(), "{bad:?} should be refused");
+        }
+        assert!(validate_checks(&["acl/list/0.4".into(), "0.1".into()]).is_err());
+        assert!(validate_checks(&["acl/list/0.4".into(), "acl/list".into()]).is_ok());
+    }
+
+    #[test]
+    fn a_leading_slash_before_spec_is_accepted() {
+        let q = parse_query("/spec/acl/list/0.4").unwrap();
+        assert_eq!(
+            (q.slug.as_str(), q.version.as_deref()),
+            ("acl/list", Some("0.4"))
+        );
     }
 
     #[test]
@@ -608,8 +686,10 @@ mod tests {
     #[test]
     fn the_json_forms_carry_slug_family_versions_and_verdicts() {
         let catalog = Catalog::from_uris(&served());
-        let body = list_json(&catalog, Some("0.3.0"));
+        let body = list_json(&catalog, "VTA", Some("0.3.0"));
         assert_eq!(body["frameworkVersion"], "0.3.0");
+        assert_eq!(body["node"], "VTA");
+        assert_eq!(body["other"], serde_json::json!([]), "always present");
         let retire = body["tasks"]
             .as_array()
             .unwrap()
@@ -620,6 +700,10 @@ mod tests {
         assert_eq!(retire["versions"], serde_json::json!(["0.1", "0.2"]));
 
         let r = check(&catalog, &[parse_query("vta/dids/attest/0.1").unwrap()]);
+        let body = checks_json(&r, "VTC", Some("0.6.0"));
+        assert_eq!(body["node"], "VTC");
+        assert_eq!(body["frameworkVersion"], "0.6.0");
+        assert_eq!(body["checks"][0]["served"], false);
         let v = serde_json::to_value(&r[0]).unwrap();
         assert_eq!(v["served"], false);
         assert_eq!(v["servedVersions"], serde_json::json!(["0.2"]));
@@ -627,5 +711,105 @@ mod tests {
             v["typeUri"],
             "https://trusttasks.org/spec/vta/dids/attest/0.1"
         );
+    }
+
+    /// `cnm community tasks` against a VTC that answers discovery 0.4 with
+    /// both entry forms — a bare URI and an object carrying its own window —
+    /// and a framework version: every entry is indexed, and checks fail on
+    /// what is missing.
+    #[tokio::test]
+    async fn vtc_tasks_reads_both_entry_forms_of_a_discovery_answer() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const VTC_DID: &str = "did:webvh:QmTest:vtc.example.com";
+
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[9u8; 32]);
+        let did = format!(
+            "did:key:{}",
+            vta_sdk::did_key::ed25519_multibase_pubkey(&signing.verifying_key().to_bytes())
+        );
+        let private = multibase::encode(multibase::Base::Base58Btc, signing.to_bytes());
+        let key = vtc_client::HolderKey::from_did_key(&did, private).unwrap();
+
+        // A VTC that answers each request with the same discovery response.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reply = serde_json::json!({
+            "id": "urn:uuid:4d2c3f4e-1b2a-4c3d-8e9f-0a1b2c3d4e5f",
+            "type": "https://trusttasks.org/spec/trust-task-discovery/0.4#response",
+            "issuer": VTC_DID,
+            "issuedAt": "2026-12-20T00:00:00Z",
+            "payload": {
+                "frameworkVersion": "0.6.0",
+                "supportedTypes": [
+                    "https://trusttasks.org/spec/vtc/members/list/0.2",
+                    {
+                        "type": "https://trusttasks.org/spec/rooms/owner/retire/0.1",
+                        "acceptanceWindow": { "clockSkewSeconds": 30, "maxAgeSeconds": 300 }
+                    }
+                ]
+            },
+        })
+        .to_string();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                // Read the head and the declared body, then answer.
+                let mut buf = Vec::new();
+                loop {
+                    let mut chunk = [0u8; 4096];
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&buf[..i]).to_ascii_lowercase();
+                        let len: usize = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse().ok())
+                            .unwrap_or(0);
+                        if buf.len() >= i + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let _ = sock
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                             Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                            reply.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+
+        let client =
+            vtc_client::VtcClient::with_key(&format!("http://127.0.0.1:{port}/v1"), VTC_DID, key);
+
+        let answer = client.discover(&[]).await.expect("discovery");
+        let served = vtc_client::supported_type_uris(&answer);
+        let catalog = Catalog::from_uris(&served);
+        assert_eq!(catalog.slugs["rooms/owner/retire"], ["0.1"], "object form");
+        assert_eq!(catalog.slugs["vtc/members/list"], ["0.2"], "bare form");
+        assert_eq!(vtc_framework_version(&answer).as_deref(), Some("0.6.0"));
+
+        cmd_vtc_tasks(&client, &["rooms/owner/retire/0.1".into()])
+            .await
+            .expect("served");
+        let err = cmd_vtc_tasks(&client, &["rooms/owner/retire/0.2".into()])
+            .await
+            .expect_err("missing");
+        assert_eq!(
+            crate::exit::exit_code_for(err.as_ref()),
+            crate::exit::NOT_FOUND
+        );
+        server.abort();
     }
 }

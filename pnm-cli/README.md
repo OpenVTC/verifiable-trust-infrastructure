@@ -383,9 +383,14 @@ pnm vta tasks --check https://trusttasks.org/spec/acl/list/0.4 --json
 A check is the short form (`rooms/owner/retire/0.1`) or the full Type URI. With
 a version it is served or missing; a bare slug lists the versions served and is
 missing only when none is. Any missing check exits `3`, so the command can gate
-a script before it relies on a task. `--json` (or a non-terminal stdout) prints
-`{"tasks": [{slug, family, versions}], "frameworkVersion"}` for the list and
-`{"checks": [{query, typeUri, version, served, servedVersions}]}` for checks.
+a script before it relies on a task. A check that is not a Trust Task type (another URI scheme or
+host, a host without its scheme, a bare version) exits `4` before the VTA is
+reached. `--json` (or a non-terminal stdout) prints
+`{"node": "VTA", "frameworkVersion", "tasks": [{slug, family, versions}], "other": []}`
+for the list — `other` holds any served URI that is not a versioned Trust Task
+type, and is always present — and
+`{"node": "VTA", "frameworkVersion", "checks": [{query, typeUri, version, served, servedVersions}]}`
+for checks.
 
 Discovery says whether the VTA knows a task at a version, not that a payload
 will decode: two ends serving the same version can still disagree about a

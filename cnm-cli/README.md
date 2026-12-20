@@ -142,8 +142,9 @@ dispatch table. The request is signed as this community profile's identity and
 addressed to the VTC (`--vtc-did`, else the profile's — `cnm community
 set-vtc`), over the transport `--transport` picks; the VTC answers any caller
 its ACL knows. Checks take the short form or the full Type URI; a bare slug
-lists the versions served. Any missing check exits `3`. `--json` is the same
-shape as `pnm vta tasks`.
+lists the versions served. Any missing check exits `3`. A malformed check exits `4`
+before the VTC is reached. `--json` is the same shape as `pnm vta tasks`, with
+`"node": "VTC"`.
 
 ### Delete a community
 

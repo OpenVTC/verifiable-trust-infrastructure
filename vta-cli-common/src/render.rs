@@ -523,18 +523,13 @@ fn unsupported_task_hint(bin: &str, type_uri: &str) -> Option<String> {
     if bin != "pnm" {
         return None;
     }
-    let short = type_uri
-        .split('#')
-        .next()
-        .unwrap_or(type_uri)
-        .strip_prefix(crate::commands::tasks::SPEC_PREFIX)
-        .unwrap_or(type_uri);
-    let slug = match short.rsplit_once('/') {
-        Some((slug, version)) if version.contains('.') => slug,
-        _ => short,
-    };
+    // Only a Trust Task type has a slug to check; anything else gets no hint.
+    let uri = type_uri.split('#').next().unwrap_or(type_uri);
+    let short = uri.strip_prefix(crate::commands::tasks::SPEC_PREFIX)?;
+    let query = crate::commands::tasks::parse_query(short).ok()?;
     Some(format!(
-        "See which versions this VTA serves: `{bin} vta tasks --check {slug}`."
+        "See which versions this VTA serves: `{bin} vta tasks --check {}`.",
+        query.slug
     ))
 }
 
