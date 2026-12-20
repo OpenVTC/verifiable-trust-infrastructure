@@ -1099,7 +1099,30 @@ hands the page the DID, host and flow, and refuses with the fix when
 the host breaks those rules.
 
 The exchange is the **key grant** of `auth/oob/*`, every step a signed
-Trust Task document on `POST /v1/trust-tasks`:
+Trust Task document on `POST /v1/trust-tasks`.
+
+**Which versions.** The browser's tasks are `request/0.2`, `redeem/0.2`
+and `cancel/0.1`. The wallet's come in two exchanges, which differ in how
+the VTC signs step 1 and step 2:
+
+| Exchange | Wallet sends | Step 1 and step 2 signed | Served at |
+|---|---|---|---|
+| Operational | `claim/0.4`, `prove/0.6` (carrying `identify/0.2`), `respond/0.4` (carrying `grant/0.4`) | for `authentication`, addressed to the wallet's lock key `K_a`, by the community's `operational` key (level 2 or 3) or its one key (level 1) | every key assurance level |
+| Attested | `claim/0.2`, `prove/0.3` (carrying `identify/0.1`), `respond/0.3` (carrying `grant/0.3`) | for `assertionMethod` by the community's one key | level 1 only |
+
+A community at key assurance level 2 or 3 holds no `attestation` key in
+the service process, and VTI-KEY-087 forbids it to serve a version whose
+specification requires those responses under `assertionMethod`: it answers
+`claim/0.2` and `prove/0.3` with `unsupportedVersion`, naming the versions
+it serves, and changes nothing. A wallet that predates the operational
+exchange still signs in to a level-1 community. The `respond` and `cancel`
+replies are signed as the request's steps were, or for `authentication` at
+level 2 or 3. A wallet verifies the operational exchange's replies against
+the community's `authentication` keys and takes step 2 as evidence to
+itself only — never as the community's attestation that the identity is a
+member (VTI-KEY-088). The VTA is never asked to sign a sign-in reply.
+`purpose` is always `login`; the 4-digit `deviceEnrol` of the newer
+versions is a VTA's to serve, not a community's.
 
 1. The browser generates a non-extractable WebCrypto Ed25519 key `K_b`
    and signs `auth/oob/request`. Accepted only from the portal's own
@@ -1107,8 +1130,9 @@ Trust Task document on `POST /v1/trust-tasks`:
 2. The wallet, which knows this community, signs `auth/oob/claim` with a
    throwaway key `K_a` (`parentThreadId` = the request id, VTI-LNK-054).
    The first claim locks the request; the VTC answers step 1 (community,
-   portal origin, purpose, decision deadline) signed with its
-   `assertionMethod` key. A claim starts a fresh 120 s decision window.
+   portal origin, purpose, decision deadline), signed as the claim's
+   version requires (see *Which versions* below). A claim starts a fresh
+   120 s decision window.
 3. The browser's long poll (`auth/oob/redeem`, 25 s, one open poll per
    request) now shows **"Your number is 47"** — only to the holder of
    `K_b`. The number's element carries `data-oob-request-id` and
@@ -1121,13 +1145,14 @@ Trust Task document on `POST /v1/trust-tasks`:
    VTC checks the DID against the ACL **before** resolving anything, then
    the proof, then the number, and answers step 2 (the requester's
    browser, OS, approximate location and whether it is on the phone's
-   network — never an address), again signed for `assertionMethod`. Any
-   failure — a non-member, a bad signature, a wrong number — ends the
-   request.
+   network — never an address), signed like step 1. Any failure — a
+   non-member, a bad signature, a wrong number — ends the request.
 5. The member approves; their VTA signs `auth/oob/grant` for
    `assertionMethod` (after a user-verification gesture on the device),
-   naming `K_b`, `K_a`, the origin, `notAfter` and the digest of step 2.
-   The wallet sends it in `auth/oob/respond`.
+   naming `K_b`, `K_a`, the origin, `sessionEndsAt` and the digest of step
+   2 — `grant/0.3` after `prove/0.3`, `grant/0.4` (which adds `purpose`)
+   after `prove/0.6`. The wallet sends it in `auth/oob/respond` of the
+   matching version; any other is refused and ends the request.
 6. The browser's next poll redeems: the VTC creates a member session
    bound to `K_b` (`amr = ["did","oob","uv"]`, ending no later than the
    grant's `notAfter`), sets the usual portal cookies, and the page asks

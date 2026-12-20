@@ -532,7 +532,7 @@ When adding a flow, add it here and a line to the root index.
   `project`, `read`, `write_policy`, `images`, `external`, `sweep`),
   `vtc-service/src/trust_tasks/directory_tasks.rs`,
   `vtc-service/policies/default/{directory,directory_write}.rego`.
-- **The portal's key**: a member sign-in at `auth/oob/*/0.2` offers
+- **The portal's key**: a member sign-in (`auth/oob/prove/0.3` or `0.6`) offers
   `signingScope: ["vtc/directory"]`; `redeem` records a delegation for `K_b`
   (`member_portal::delegation`), and the member directory tasks read a
   document `K_b` signs as the member's while that session is live
@@ -683,8 +683,16 @@ When adding a flow, add it here and a line to the root index.
   which presents its own `did:key`. For `auth/oob`: the ACL string check comes
   before any DID resolution; every state change is a compare-and-set under one
   process lock; a failed step from the lock holder declines the request; step
-  1 and 2 responses are signed for `assertionMethod`; `identify` is verified
-  for `authentication`, `grant` for `assertionMethod`.
+  1 and 2 responses are signed for `assertionMethod` in the attested exchange
+  (`claim/0.2`, `prove/0.3`, `respond/0.3`, level 1 only) and for
+  `authentication` by the key the community lists there in the operational
+  exchange (`claim/0.4`, `prove/0.6`, `respond/0.4`, every level); at key
+  assurance level 2 or 3 the attested exchange is refused as
+  `unsupportedVersion` before anything changes (VTI-KEY-087) — never sign a
+  sign-in reply through the VTA, and never serve the attested exchange at
+  level 2; `identify` is verified for `authentication`, `grant` for
+  `assertionMethod`, and `respond` takes only the grant version its `prove`
+  offered towards.
 - **Invariants to preserve**: only an **active member** (live ACL entry, not
   expired/suspended/`application`, member record not removed) signs in, and
   that is re-read on every request and refresh — never trusted from the

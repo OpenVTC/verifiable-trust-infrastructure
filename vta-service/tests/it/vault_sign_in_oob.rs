@@ -44,6 +44,9 @@ const REGISTER: &str = "https://trusttasks.org/spec/device/register/0.2";
 const HEARTBEAT: &str = "https://trusttasks.org/spec/device/heartbeat/0.3";
 const IDENTIFY: &str = "https://trusttasks.org/spec/auth/oob/identify/0.1";
 const GRANT: &str = "https://trusttasks.org/spec/auth/oob/grant/0.3";
+/// The operational exchange's (`prove/0.6`) carried documents.
+const IDENTIFY_V0_2: &str = "https://trusttasks.org/spec/auth/oob/identify/0.2";
+const GRANT_V0_4: &str = "https://trusttasks.org/spec/auth/oob/grant/0.4";
 const DECISION: &str = "https://trusttasks.org/spec/task-consent/decision/0.2";
 const AUTHORIZE: &str = "https://trusttasks.org/spec/auth/signing-key/authorize/0.1";
 const SIGN_DOCUMENT: &str = "https://trusttasks.org/spec/keys/sign-document/0.1";
@@ -286,6 +289,14 @@ fn grant(app: &App) -> Value {
     })
 }
 
+/// [`grant`] as a `login` `grant/0.4`.
+fn grant_v0_4(app: &App) -> Value {
+    let mut g = grant(app);
+    g["type"] = json!(GRANT_V0_4);
+    g["payload"]["purpose"] = json!("login");
+    g
+}
+
 /// A `task-consent/decision/0.2` approving `digest`, issued and signed by
 /// `signer`, optionally carrying `evidence`.
 async fn decision(
@@ -507,9 +518,36 @@ async fn identify_must_match_the_schema_exactly() {
     assert_refused(s, &b, "oobDocumentInvalid");
 
     let mut version = identify(&app);
-    version["type"] = json!("https://trusttasks.org/spec/auth/oob/identify/0.2");
+    version["type"] = json!("https://trusttasks.org/spec/auth/oob/identify/0.3");
     let (s, b) = sign(&app, &version, None).await;
     assert_refused(s, &b, "oobUnsupportedType");
+
+    // identify/0.1's number has two digits; four is identify/0.2's.
+    let mut four = identify(&app);
+    four["payload"]["enteredNumber"] = json!("4711");
+    let (s, b) = sign(&app, &four, None).await;
+    assert_refused(s, &b, "oobDocumentInvalid");
+}
+
+/// The operational exchange (`prove/0.6`, which a community at key assurance
+/// level 2 serves, VTI-KEY-087) carries an `identify/0.2`: signed unattended
+/// for `authentication` like `identify/0.1`, with login's two-digit number.
+/// The schema's four digits are `deviceEnrol`'s, which this VTA does not
+/// serve, so they are refused.
+#[tokio::test]
+async fn identify_0_2_is_signed_without_user_verification_for_authentication() {
+    let app = app(Some(Value::Null)).await;
+    let mut doc = identify(&app);
+    doc["type"] = json!(IDENTIFY_V0_2);
+    let (status, body) = sign(&app, &doc, None).await;
+    assert_signed(status, &body, "authentication");
+    for number in ["4711", "471", "4a"] {
+        let mut doc = identify(&app);
+        doc["type"] = json!(IDENTIFY_V0_2);
+        doc["payload"]["enteredNumber"] = json!(number);
+        let (s, b) = sign(&app, &doc, None).await;
+        assert_refused(s, &b, "oobDocumentInvalid");
+    }
 }
 
 #[tokio::test]
@@ -568,6 +606,64 @@ async fn a_grant_approved_by_the_hardware_uv_key_is_signed_once() {
     let d2 = hardware_decision(&app, &uv, &g).await;
     let (s, b) = sign(&app, &g, Some(d2)).await;
     assert_refused(s, &b, "oobGrantReplayed");
+}
+
+/// A `grant/0.4` (the operational exchange's, after `prove/0.6`) is a
+/// `grant/0.3` with `purpose` added: a `login` one is signed on the device's
+/// UV approval for `assertionMethod`, once, exactly as a `grant/0.3` is.
+#[tokio::test]
+async fn a_login_grant_0_4_approved_by_the_hardware_uv_key_is_signed_once() {
+    let uv = hardware_key(0x5e);
+    let app = app_with_hardware(&uv).await;
+    let g = grant_v0_4(&app);
+    let d = hardware_decision(&app, &uv, &g).await;
+    let (s, b) = sign(&app, &g, Some(d)).await;
+    assert_signed(s, &b, "assertionMethod");
+    let d2 = hardware_decision(&app, &uv, &g).await;
+    let (s, b) = sign(&app, &g, Some(d2)).await;
+    assert_refused(s, &b, "oobGrantReplayed");
+}
+
+/// A `grant/0.4` this VTA does not sign: one for `deviceEnrol` (it would ask
+/// the VTA to write an ACL entry, which it does not serve), and a `login` one
+/// without `sessionEndsAt` or with an `aclScope`.
+#[tokio::test]
+async fn a_grant_0_4_for_device_enrolment_or_out_of_shape_is_refused() {
+    let uv = hardware_key(0x5f);
+    let app = app_with_hardware(&uv).await;
+    let mut enrol = grant_v0_4(&app);
+    enrol["payload"]["purpose"] = json!("deviceEnrol");
+    enrol["payload"]["decision"] = json!("decline");
+    enrol["payload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sessionEndsAt");
+    let mut open_ended = grant_v0_4(&app);
+    open_ended["payload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sessionEndsAt");
+    // A well-formed aclScope (the specification's example) on a login grant.
+    let mut scoped = grant_v0_4(&app);
+    scoped["payload"]["aclScope"] = json!({
+        "contexts": ["personal"],
+        "role": "application",
+        "capabilities": { "scope": "listed", "grants": [{ "capability": "memory.read" }] },
+        "purposes": { "scope": "listed", "purposes": ["taskExecution"] },
+        "keys": { "scope": "none" },
+        "expiresAt": vta_sdk::tt_time::stamp_secs(affinidi_time::now() + std::time::Duration::from_hours(24)),
+        "consumerKind": { "kind": "service", "serviceKind": "aiAgent" }
+    });
+    for (g, why) in [
+        (enrol, "deviceEnrol"),
+        (open_ended, "sessionEndsAt"),
+        (scoped, "aclScope"),
+    ] {
+        let d = hardware_decision(&app, &uv, &g).await;
+        let (s, b) = sign(&app, &g, Some(d)).await;
+        assert_refused(s, &b, "oobDocumentInvalid");
+        assert!(b.to_string().contains(why), "refused for {why}: {b}");
+    }
 }
 
 #[tokio::test]
