@@ -1446,6 +1446,7 @@ async fn update_1_4_offers_no_xwing_key_and_no_sealing_key() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let p = &body["payload"];
+    #[allow(deprecated)] // 1.4, superseded by 1.5, still served
     serde_json::from_value::<vti_specs::vta::webvh::dids::update::v1_4::Response>(p.clone())
         .unwrap_or_else(|e| panic!("a valid update/1.4 response: {e}: {p}"));
     assert_eq!(p["xwingKeyAgreement"], false, "{p}");
@@ -1514,6 +1515,7 @@ async fn update_1_4_lists_the_ml_kem_1024_key_over_the_spine() {
     .await;
     assert_eq!(status, StatusCode::OK, "mint: {body}");
     let p = &body["payload"];
+    #[allow(deprecated)] // 1.4, superseded by 1.5, still served
     serde_json::from_value::<vti_specs::vta::webvh::dids::update::v1_4::Response>(p.clone())
         .unwrap_or_else(|e| panic!("a valid update/1.4 response: {e}: {p}"));
     assert_eq!(p["did"], did.as_str(), "the same DID: {p}");

@@ -157,6 +157,22 @@ impl From<AppError> for KeyRoleRevokeError {
     }
 }
 
+/// A held-key refusal as the request's version takes it: the declared code
+/// with its `details` on a `vta/dids/_shared/0.6` §22 version, the conflict
+/// before it (`holder_guard`).
+impl From<holder_guard::CheckError> for KeyRoleRevokeError {
+    fn from(e: holder_guard::CheckError) -> Self {
+        match e {
+            holder_guard::CheckError::Refused(r) if r.declared => Self::Refused {
+                code: r.code,
+                message: r.message,
+                details: Some(r.details),
+            },
+            e => Self::App(e.into()),
+        }
+    }
+}
+
 impl From<KeyRoleRefusal> for KeyRoleRevokeError {
     fn from(r: KeyRoleRefusal) -> Self {
         // `vta/dids/keys/revoke` declares `notKeyRoleIdentity`, not
@@ -565,8 +581,10 @@ async fn revoke(
              vta/dids/keys/revoke/1.2",
         ));
     }
-    // 1.3 speaks `_shared` 0.4 and names an ML-KEM key; 1.1 and 1.2 do not.
-    let names_ml_kem = type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3;
+    // 1.3 and 1.5 speak `_shared` 0.4 / 0.6 and name an ML-KEM key; 1.1 and
+    // 1.2 do not.
+    let names_ml_kem = type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3
+        || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5;
     if !names_ml_kem && let Some(Some(replacement)) = request.replacement {
         refuse_mlkem1024("the replacement", replacement)?;
     }
@@ -707,6 +725,7 @@ async fn revoke(
             &auth.did,
             did,
             &log_did,
+            type_uri,
             raw,
             brk,
         )

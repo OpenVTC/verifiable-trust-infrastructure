@@ -331,6 +331,8 @@ const KNOWN_FEATURE_GATED_URIS: &[&str] = &[
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4,
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5,
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1,
     // did:webs DIDs — requires `webs`.
     vta_sdk::trust_tasks::TASK_VTA_WEBS_DIDS_CREATE_0_1,
     vta_sdk::trust_tasks::TASK_VTA_WEBS_DIDS_CREATE_0_2,
@@ -4565,6 +4567,22 @@ dispatch_table! {
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3 => dids_keys_revoke::handle_keys_revoke
         [ Destructive None false ],
+    // `vta/dids/_shared/0.6` §22 (keys held outside the VTA): each the
+    // version before with `acknowledgeHolderBreak` (none on revoke: a held
+    // last key is revoked offline only) and the declared held-key codes; the
+    // same handlers, class and — through `gated_as` — approval rules.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5 => dids_upgrade::handle_upgrade
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5 => dids_keys_retire::handle_keys_retire
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5 => dids_keys_revoke::handle_keys_revoke
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1 => dids_posture::handle_posture_set
+        [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_GET_1_0 => webvh::handle_dids_get
         [ None Metadata false ],
@@ -4604,6 +4622,16 @@ dispatch_table! {
         [ Destructive None false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0 => webvh::handle_dids_rotate_keys
+        [ Destructive None false ],
+    // `vta/dids/_shared/0.6` §22 (keys held outside the VTA): 1.5 and 1.1
+    // are 1.4 and 1.0 with `acknowledgeHolderBreak` and the declared
+    // `vta/webvh:heldElsewhere` / `wouldStrandTransport`; the same handlers,
+    // class and — through `gated_as` — approval rules.
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5 => webvh::handle_dids_update
+        [ Destructive None false ],
+    #[cfg(feature = "webvh")]
+    vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1 => webvh::handle_dids_rotate_keys
         [ Destructive None false ],
     // ─── did:webs DIDs (feature-gated: webs) ─────────────────────
     // Classes are each specification's own: rotate-keys replaces the DID's sole

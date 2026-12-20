@@ -3828,6 +3828,7 @@ pub async fn sign_raise_entry(
         uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
             || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
             || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3
+            || uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5
     };
     let fits = plan.as_ref().is_some_and(|p| {
         matches!(&p.subject, vta_key_roles::plan::PlanSubject::Identity { did } if did == head.did)
