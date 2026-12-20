@@ -1,9 +1,9 @@
 # Changing a DID's keys without stranding whoever holds them
 
-**Status:** draft for the maintainer's review, 2026-12-20. Nothing here is
-implemented. The spec changes it proposes come first (see *Spec impact*). The
-order of the phases, the form of the acknowledgement and how strict the interim
-guard should be are open questions, listed at the end.
+**Status:** for review, 2026-12-20. The maintainer decided the open questions
+the same day; they are recorded in *Decisions (2026-12-20)* at the end, and the
+design below follows them. Nothing here is implemented yet except the interim
+guard (*Interim guard*). The spec changes come first (see *Spec impact*).
 
 ## The problem
 
@@ -55,6 +55,32 @@ Recovery was manual:
 
 Even then, senders holding the old document in cache kept encrypting to
 `#key-1` until their cache expired.
+
+#### What the recovery itself broke
+
+Two further faults surfaced during and after the recovery. Neither is about the
+order of the entries, but both are part of the same change and the design has
+to cover them.
+
+- **The re-export overwrote the mediator's configuration.** Phase 2 of
+  `mediator-setup` (the sealed-export install) rewrote the live `mediator.toml`
+  even though it was run with `--config` pointing at it. It reset
+  `cors_allow_origin`, `mediator_acl_mode` / `global_acl_default`, `admin_did`,
+  `functions_file` and `did_privacy_mode` to the wizard's defaults. CORS had to
+  be fixed by hand afterwards; the ACL mode and privacy mode changes were silent.
+  **A re-export of a holder's secrets must change only the secrets.** Re-delivery
+  is the recovery path this design relies on, so it must be safe to run against
+  a configured, live holder.
+- **The published document still advertises a capability its keys cannot
+  serve.** After the raise, the mediator's document still lists
+  `didcomm/v2;env=pq-hybrid` in its `DIDCommMessaging` `accept`, but the raise
+  dropped `#mlkem1024-0`, the ML-KEM-1024 key that envelope needs. A sender that
+  honours the advertisement has no key to encapsulate to. **A key change must not
+  leave a service advertising a capability the remaining keys cannot serve**: a
+  raise carries the PQ KEM keys across (as `posture/set` already does when it
+  raises a single-key identity: "`#mlkem1024-0` kept"), and any change that does
+  remove the last key a service capability needs rewrites the service entry in
+  the same entry.
 
 ## What the code does today
 
@@ -230,27 +256,66 @@ client is `pnm did-mgmt dids posture`.
 
 ### Principles
 
-1. **Every held DID has a holder of record.** For every DID whose `operational`
-   or `messaging` keys leave the VTA, the VTA records who holds them. A change
-   that removes or replaces a key the holder uses waits on that holder.
-2. **The channel between the VTA and the holder must not depend on the keys
+1. **Every DID has one owner of its rotation, and only the owner drives a key
+   change.** The owner is not always this VTA (see *The owner* below). A party
+   that is not the owner never publishes a key change for the DID; it refuses,
+   naming the owner.
+2. **Every held DID has a holder of record.** For every DID whose `operational`
+   or `messaging` keys leave the owner, the owner records who holds them. A
+   change that removes or replaces a key the holder uses waits on that holder.
+3. **The holder has the new keys before the world does.** The owner delivers
+   the new keys to the holder, and the holder proves it holds them, *before* the
+   entry that publishes them (decision 1). A sender that resolves the new
+   document can then only reach a holder that can already decrypt.
+4. **The channel between the owner and the holder must not depend on the keys
    being changed.** Notices and acknowledgements travel between the VTA and the
    holder's **VTA credential** (its `did:key`), not the DID being changed. The
    mediator's loopback already works this way, which is why it survives a
    change to the mediator's DID.
-3. **Nothing is removed until two things are true:** the holder has proved it
+5. **Nothing is removed until two things are true:** the holder has proved it
    holds the replacement, and the cache horizon of the entry that published the
    replacement has passed.
-4. **Breaking first is allowed only for compromise, and only deliberately.**
-   The operator is told what will break, and how to recover, before applying.
+6. **It is hard to brick a held DID.** Breaking first is allowed only for
+   compromise, and online only while another key the holder already holds
+   remains in each role and relationship the revocation touches. Revoking the
+   last such key, which cuts the holder off, is an offline-command-only action
+   (decision 2, a carve-out from VTI-KEY-182). The operator is told what will
+   break, and how to recover, before applying.
+7. **A key change keeps the document's advertisements true.** A service entry
+   never advertises a capability (an `accept` profile, a TSP or DIDComm
+   transport) that the keys left after the entry cannot serve.
+
+### The owner
+
+Rotation is owned by the DID's **owner** (decision 4). There is no single
+answer to who that is, so the owner is modelled explicitly, per DID:
+
+| Owner | Example | Who drives the phases | What this VTA does |
+|---|---|---|---|
+| **This VTA** | A mediator, VTC, witness, voting service, room host or registry DID that this VTA minted and whose keys it delivers (VTI-VTA-033) | This VTA | Everything below: deliver, publish, switch, remove, gated on the holder. |
+| **Another VTA** | A DID this VTA only resolves or holds a delegated copy of; or a service whose operator moved custody to a different VTA | That VTA | Never publishes a key change. Refuses `vta/dids:notOwner`, naming the owner. |
+| **A service owner** | The webvh hosting service, which rotates its own keys as **identity generations** (`did-hosting-common/src/server/identity.rs`) after the VTA minted the first one at setup | The service | Treats the DID as foreign for key changes (refuses `notOwner`). If it still holds the service's setup context, it shows the DID as owned elsewhere rather than as stale. |
+
+The owner is a field of the holder record (below), set when the DID is minted
+or provisioned, and changed only by an explicit, audited hand-over (`pnm
+did-mgmt dids owner set`), never inferred from who last published. A hand-over
+from this VTA to a service is what `provision-integration` does today for the
+webvh host, without saying so; the record makes it visible. Today the two sides
+would diverge silently: the VTA could rotate keys of a DID whose service has
+already moved to its next generation, or the reverse.
+
+The phases below are written for the owner. Where the owner is another VTA or a
+service, that party plays "VTA" in the diagram, and this VTA, if it holds the
+keys, plays the holder.
 
 ### The holder record
 
-There is one record per held DID, in the VTA store (a `dids` keyspace prefix,
-for example `holder:<did>`):
+There is one record per held DID, in the owner's store (a `dids` keyspace
+prefix, for example `holder:<did>`):
 
 ```text
 holder:<did> → {
+  owner,          // this-vta | vta:<did> | service:<did>   (who drives rotation)
   context,        // the context whose secrets the holder fetches
   holder,         // the integration's credential DID (did:key)
   kind,           // mediator | vtc | witness | voting | room-host | registry | other
@@ -273,77 +338,81 @@ operator can list and correct the record with `pnm did-mgmt dids holders`.
 
 ### The phases
 
+The order is **deliver → acknowledge → publish beside the old → switch →
+remove after the cache horizon** (decision 1).
+
 ```mermaid
 sequenceDiagram
     autonumber
     participant Op as Operator (pnm)
-    participant VTA
+    participant VTA as VTA (owner)
     participant Host as webvh host / witness
     participant H as Holder (e.g. mediator)
     participant S as Senders / verifiers
 
     Op->>VTA: change request (upgrade / rotate / posture / ...)
-    VTA-->>Op: preview: phases, holders affected, horizons, warnings
+    VTA-->>Op: preview: owner, holders affected, phases, horizons, warnings
     Op->>VTA: apply (bound step-up)
-    Note over VTA: mint new keys (pending)<br/>record the change, phase A
-    VTA->>H: secrets/changed {changeId, add:[kids], state: staged}<br/>(to the holder's credential, old keys still work)
-    H->>VTA: contexts/secrets 1.1 (pull; staged keys released to the holder of record)
-    Note over H: load new secrets beside the old<br/>(can decrypt, not yet preferred)
+    Note over VTA: mint new keys (staged, unpublished)<br/>record the change, phase A
+    VTA->>H: secrets/changed {changeId, add:[kids], state: staged, challenges}<br/>(to the holder's credential; old keys still work)
+    H->>VTA: contexts/secrets 1.1 (pull; staged keys released to the holder of record only)
+    Note over H: load new secrets beside the old<br/>(can decrypt with both, signs with the old)
     H->>VTA: secrets/adopted {changeId, proofs of possession}
-    VTA->>Host: entry N: new keys published BESIDE the old, old first (Phase A)
+    Note over VTA: phase A gate met: holder holds every new key
+    VTA->>Host: entry N: new keys published BESIDE the old, old first (phase B)
     Host-->>S: document N (both listed)
     Note over VTA,S: wait for the cache horizon of entry N
     VTA->>H: secrets/changed {changeId, switch:[kids], at}
     Note over H: sign / authcrypt / seal TSP with the new keys<br/>keep decrypting with both
     H->>VTA: secrets/adopted {changeId, switched}
-    VTA->>Host: entry N+1: new keys first in keyAgreement (Phase C, if order is published)
+    VTA->>Host: entry N+1: new keys first in keyAgreement (phase C)
     Note over VTA,S: wait for the cache horizon of the last entry preferring the old keys
-    VTA->>Host: entry N+2: old keys removed (Phase D)
+    VTA->>Host: entry N+2: old keys removed (phase D)
     VTA->>H: secrets/changed {changeId, retire:[kids], holdUntil}
     Note over H: keep old decryption keys until holdUntil, then drop them
     H->>VTA: secrets/adopted {changeId, retired}
     VTA-->>Op: change complete (status)
 ```
 
-**Phase A: add.**
+**Phase A: deliver and acknowledge (no entry).**
 
-- One entry publishes the new keys **beside** the old ones, in the same
-  relationships (`authentication`, `assertionMethod`, `keyAgreement`, as the
-  role requires).
-- The old keys stay first in each relationship. Senders that pick the first key
-  on a curve then keep using the one the holder already has. The mediator's own
-  `pack_encrypted` behaves this way.
-- **Recommended refinement:** the holder fetches the new keys and proves it
-  holds them **before** the entry is published (steps 4–6 above). Then a sender
-  that resolves fresh and picks the new key reaches a holder that can decrypt.
-  - This means `vta/contexts/secrets` must release `staged` keys, which it does
-    not today. It would release them only to the holder of record.
-  - If the maintainer prefers the strict order (publish, then notify),
-    CONVENTIONS §10.3's "SHOULD prefer the later" has to become "MUST NOT prefer
-    a key until the holder has confirmed it". Senders cannot observe that. See
-    open question 1.
-
-**Phase B: notify and adopt.**
-
-1. The VTA sends `secrets/changed` (a new Trust Task, below) to the holder's
-   credential, over the transport that works now with the old keys.
-2. The holder pulls the bundle and loads the new keys beside the old ones.
-3. The holder acknowledges with proof that it holds each new key:
+1. The VTA mints the new keys as `staged`. Nothing is published.
+2. It sends `secrets/changed` (a new Trust Task, below) to the holder's
+   credential, over the transport that works now with the old keys. The notice
+   names the new key ids and carries one challenge per new encryption key.
+3. The holder pulls `vta/contexts/secrets/1.1`, which releases `staged` keys to
+   the holder of record and to no one else, and loads them beside the old ones.
+   It keeps signing with the old keys.
+4. The holder acknowledges with `secrets/adopted`, proving it holds each new key:
    - for each new signing key, a signature over `{changeId, did, kid, nonce}`;
    - for each new encryption key, the plaintext of a challenge the VTA sealed
      to that key in the notice (HPKE to the X25519 or X-Wing key; encapsulation
-     for ML-KEM).
-   - Authcrypt from the new `keyAgreement` key would prove an X25519 key, but
-     not an ML-KEM one, so the challenge form is the general one.
-4. The VTA records the acknowledgement on the holder record.
+     for ML-KEM). Authcrypt from the new `keyAgreement` key would prove an
+     X25519 key but not an ML-KEM one, so the challenge form is the general one.
+     *(The form of this proof is still open; see Decisions.)*
+5. The VTA records the acknowledgement on the holder record.
 
 If the holder does not answer by the change's deadline, the change stays parked
-in phase B. Nothing is removed, and the operator sees this in `status`.
+in phase A. Nothing has been published, so nothing is broken; the operator sees
+it in `status`, and `abort` discards the staged keys.
+
+**Phase B: publish beside the old.**
+
+- Only once phase A's gate is met. One entry publishes the new keys **beside**
+  the old ones, in the same relationships (`authentication`, `assertionMethod`,
+  `keyAgreement`, as the role requires).
+- The old keys stay first in each relationship. Senders that pick the first key
+  on a curve keep using the one the holder has always had; a sender that picks
+  the new one reaches a holder that can already decrypt it. The mediator's own
+  `pack_encrypted` picks the first.
+- CONVENTIONS §10.3's "senders … SHOULD prefer the later" is safe under this
+  order, because the holder already holds the later.
+- The entry keeps every service advertisement true (principle 7). A raise
+  carries the PQ KEM keys across, so `didcomm/v2;env=pq-hybrid` stays served.
 
 **Phase C: switch.**
 
-- Starts once the cache horizon of entry A has passed and the holder has
-  adopted the keys.
+- Starts once the cache horizon of entry B has passed.
 - The VTA tells the holder to switch: sign, authcrypt and seal with the new
   keys, and keep decrypting with both. The holder confirms.
 - **For `keyAgreement`**, this needs a log entry only where preference is
@@ -367,13 +436,24 @@ in phase B. Nothing is removed, and the operator sees this in `status`.
 **Emergency path (compromise).**
 
 - `keys/revoke`, and `upgrade` with `previousKeys: revoke`, stay
-  break-before-make: VTI-KEY-123 forbids overlap. Revocation is never blocked
-  (VTI-KEY-182), so here the guard below only informs.
-- Before the apply, the preview states:
-  - which holders lose which keys;
-  - what fails until they reload: inbound decryption, signing, and TSP until a
-    restart;
-  - the recovery command for each holder. For a mediator:
+  break-before-make: VTI-KEY-123 forbids overlap.
+- **Online, a revocation on a held DID is allowed only where another key the
+  holder already holds remains in each role and relationship the revocation
+  empties** (decision 2). The holder then keeps working on the remaining key
+  while the replacement goes through phases A to D. This is the case a
+  well-run held DID is in when it carries two keys per role.
+- **Revoking the last such key**, which fully cuts the holder off, is refused
+  online with `vta/dids:lastKeyOfRole`. It is an offline-command-only action:
+  stop the VTA, revoke with the offline `vta` CLI, re-deliver the keys to the
+  holder (`vta contexts reprovision`), restart. This is recorded as a carve-out
+  from VTI-KEY-182 ("revocation … MUST NOT be blocked"): it is not blocked, it is
+  moved off the network, where a stolen administrator credential cannot use it to
+  brick the service.
+- Before an online revocation is applied, the preview states:
+  - which holders lose which keys, and which key each keeps using;
+  - what fails until they reload: inbound decryption to the revoked key,
+    signing with it, and TSP until a restart;
+  - the re-delivery command for each holder. For a mediator:
     `vta contexts reprovision --id <ctx> --recipient <request.json>` on the VTA
     host, then `mediator-setup --from <bundle> --digest <d>`.
 - After the apply, the VTA immediately sends `secrets/changed` with
@@ -382,32 +462,31 @@ in phase B. Nothing is removed, and the operator sees this in `status`.
 **The self-mediated case.** This applies when `holder.selfMediated` is true,
 meaning the DID is the mediator the VTA connects through.
 
-- **The VTA refuses** any change that would remove, revoke or replace a
-  `keyAgreement` or `authentication` key whose replacement the holder has not
-  confirmed it holds. The error is `vta/dids:wouldStrandTransport`, and it names
-  the safe sequence.
-  - This applies to `revoke` too. It is the one place this design narrows
-    VTI-KEY-182. For a compromised mediator key the safe answer is offline: stop
-    the VTA, revoke with the offline CLI, reprovision. See open question 3.
+- **The VTA refuses online, with no override,** any change that would remove,
+  revoke or replace a `keyAgreement` or `authentication` key whose replacement
+  the holder has not confirmed it holds. The error is
+  `vta/dids:wouldStrandTransport`, and it names the safe sequence.
+  - This includes `revoke`, under the same carve-out: the offline CLI is the
+    path for a compromised mediator key.
 - The VTA keeps using the old keys for its own session to the mediator until
   phase C is confirmed. It addresses the mediator by resolving the mediator's
-  document, so the key order chosen in phase A matters here as well.
+  document, so the key order chosen in phase B matters here as well.
 - A loopback refresh can complete while the change is in flight, because it is
   addressed to the credential `did:key`.
 
 ### How each existing operation maps onto the phases
 
-| Operation | A: add | B: adopt | C: switch | D: remove | Change needed |
+| Operation | A: deliver + adopt | B: publish beside | C: switch | D: remove | Change needed |
 |---|---|---|---|---|---|
-| `keys/add` | ✓ (today) | **new**: notify and adopt around the entry | n/a | n/a | Gate on the holder when the role is `messaging`, since senders may choose that key. |
-| `keys/rotate` (attestation, operational, messaging) | ✓ (phase 1 today) | **new** | ✓ `KeySchedule`, now also gated on the holder | ✓ `keys/retire` / auto-retire, gated on the holder | Auto-retire waits for the holder's acknowledgement and `holdUntil`. The `messaging` successor is listed *after* its predecessor until C. |
+| `keys/add` | **new**: deliver before the entry | ✓ (today) | n/a | n/a | Gate on the holder when the role is `messaging`, since senders may choose that key. |
+| `keys/rotate` (attestation, operational, messaging) | **new** | ✓ (phase 1 today) | ✓ `KeySchedule`, now also gated on the holder | ✓ `keys/retire` / auto-retire, gated on the holder | Auto-retire waits for the holder's acknowledgement and `holdUntil`. The `messaging` successor is listed *after* its predecessor until C. |
 | `keys/rotate` (update) | — | — | — | — | None. The update key never leaves the VTA (CONVENTIONS §5.5). |
-| `upgrade` (raise) | **split**: the raise entry publishes the new role keys and the new level, and leaves `#key-1` / `#mlkem1024-0` in `keyAgreement` and `#key-0` in `authentication` as *retiring* | **new** | as for rotate | A later entry retires them, or under `keep` binds `#key-0` as `operational`. | `previousKeys` gains an overlap. The level is declared at A, because the new attestation and update keys are what make it level 2. The leftover keys are only messaging and operational custody, which level 2 permits. Needs CONVENTIONS §3.5 and VTI-KEY-147 aligned. |
-| `posture/set` moving up | ✓ | **new** | n/a, or C for `keyAgreement` order | n/a | Gate on the holder for new `messaging` keys. |
+| `upgrade` (raise) | **new** | **split**: the raise entry publishes the new role keys and the new level, and leaves `#key-1` / `#mlkem1024-0` in `keyAgreement` and `#key-0` in `authentication` as *retiring*; carries the PQ KEM keys across | as for rotate | A later entry retires them, or under `keep` binds `#key-0` as `operational`. | `previousKeys` gains an overlap. The level is declared in the B entry, because the new attestation and update keys are what make it level 2. The leftover keys are only messaging and operational custody, which level 2 permits. Needs CONVENTIONS §3.5 and VTI-KEY-147 aligned. |
+| `posture/set` moving up | **new** | ✓ | n/a, or C for `keyAgreement` order | n/a | Gate on the holder for new `messaging` keys. |
 | `posture/set` moving down | — | — | — | ✓, after the holder confirms it will stop using the keys | Treat it as a planned retire: notify, wait for confirmation and the horizon, then retire. Amend §21.7 item 1 so this can take two entries. |
 | `keys/retire` | — | — | — | ✓ | Gated on the holder: refuse while a holder still needs the key (`vta/dids:heldElsewhere`). |
-| `keys/revoke` | — | — | — | ✓ immediately | Inform, never block, except for a self-mediated holder (above). |
-| `webvh/dids/update` (level 1, caller supplies the document) | caller's | — | — | caller's | Interim guard only: refuse dropping a held key without an override. The proper path is to raise and use key roles. |
+| `keys/revoke` | — | — | — | ✓ immediately | Online only while another held key remains per role and relationship; the last one is offline only (`lastKeyOfRole`); refused online on the VTA's own mediator (`wouldStrandTransport`). |
+| `webvh/dids/update` (level 1, caller supplies the document) | — | caller's | — | caller's | Interim guard only: refuse dropping a held key without an override. The proper path is to raise and use key roles. |
 | `webvh/dids/rotate-keys/1.0` (level 1) | ✗ (same ids) | — | — | ✗ | **Refuse on a held DID.** A same-id rotation cannot overlap. Offer instead: raise to level 2, then `keys/rotate`. |
 | The VTA's own identity (`own_raise`, `own_key_switch`) | already safe *in process* | n/a (the holder is the VTA) | ✓ | ✓ | None. This is the model the others follow. |
 
@@ -417,15 +496,19 @@ The preview of a change on a held DID gains:
 
 - **`holders`**: for each holder, its kind, its credential DID, whether it is
   self-mediated, and which of the keys it holds the change touches.
-- **`phases`**: the entries the change will publish (A, C if needed, D), each
-  with its earliest time (from the cache horizons) and its gate (the holder's
-  acknowledgement).
+- **`owner`**: who drives the change; a preview on a DID this VTA does not own
+  is refused `notOwner`.
+- **`phases`**: the delivery (A) and the entries the change will publish (B, C
+  if needed, D), each with its earliest time (from the cache horizons) and its
+  gate (the holder's acknowledgement).
 - **New warnings**:
   - `holderMustAdopt`: names the holder and the transport the notice will use.
   - `holderUnreachable`: there is no way to send a notice, so the change parks
-    at B until the operator confirms by hand.
+    at A until the operator re-delivers the keys and confirms by hand.
   - `breaksHolder`: only on the emergency path, with the recovery command.
   - `wouldStrandTransport`: the self-mediated case; the change is refused.
+  - `lastKeyOfRole`: an online revocation that would leave the holder no key
+    in a role; refused, with the offline command.
 
 ### How pnm drives a change across several phases
 
@@ -451,7 +534,8 @@ change:<changeId> → { did, kind, phase, entries: [versionId…], holders: {cre
     each holder's acknowledgement, and the earliest next step.
   - `pnm did-mgmt dids changes advance <changeId>`: confirms a manual gate, for
     example a holder that has no notice transport. Needs a step-up.
-  - `pnm did-mgmt dids changes abort <changeId>`: allowed before D. It retires
+  - `pnm did-mgmt dids changes abort <changeId>`: allowed before D. In phase A
+    it discards the staged keys (nothing was published); after B it retires
     the successor, as `keys/retire` aborts a rotation today.
 - **Transport.** Send these over REST when the DID is the VTA's own mediator,
   for the same reason `docs/02-vta/mediator-connection.md` gives for rotating
@@ -502,143 +586,228 @@ Each new task is also classified in `vta_sdk::retry_safety`.
    reprovision command in the refusal.
 7. **Self-mediated boot.** When the cache is "fresh" but no longer covers the
    published document, treat it as expired rather than booting on it.
+8. **A re-export changes only the secrets.** `mediator-setup`'s sealed-export
+   install (phase 2) must not rewrite the live `mediator.toml`. With `--config`
+   naming an existing file it installs the delivered secrets into the
+   configured secrets backend and leaves every other setting as it was; it
+   never resets `cors_allow_origin`, `mediator_acl_mode` /
+   `global_acl_default`, `admin_did`, `functions_file` or `did_privacy_mode`.
+   If a setting genuinely has to change (a new DID), it prints a diff and asks,
+   or refuses under `--non-interactive` without an explicit flag. Re-delivery
+   is the recovery path of every phase above, so it has to be safe against a
+   configured, live mediator. A regression test runs phase 2 against a
+   configured `mediator.toml` and compares every non-secret key.
+9. **Advertise only what its keys serve.** On boot and on every refresh, the
+   mediator checks its own document: an `accept` profile (for example
+   `didcomm/v2;env=pq-hybrid`) whose key it does not hold, or that the document
+   no longer lists, is logged as a misconfiguration and not offered in its own
+   negotiation, rather than accepted and then failed per message.
 
 **Other holders need the same notice handler:** trust registry, room host,
 VTC, witness and voting service.
 
 - Until they have it, they are holders with no notice transport. Their changes
-  park at phase B until the operator re-delivers the keys and runs `advance`.
+  park at phase A until the operator re-delivers the keys and runs `advance`.
 - The VTC's `setup/refresh.rs` flow is that manual path today. It needs
   extending from did:webs to did:webvh, and its `#key-0`/`#key-1` fallbacks
   replaced by selection by role (VTI-KEY-094).
 
+### Changes on the VTA side for capability advertisement
+
+- **A raise carries the PQ KEM keys across.** `upgrade` treats the identity's
+  `#mlkem1024-0` (and any X-Wing key) as `messaging` keys of the new level, as
+  `posture/set` does when it raises a single-key identity, rather than
+  replacing them with nothing. The incident's raise dropped `#mlkem1024-0` and
+  left `didcomm/v2;env=pq-hybrid` advertised.
+- **Every key-changing entry is checked against its services.** Before an entry
+  is signed, the renderer's output is checked: every `accept` profile and
+  transport service must be servable by a key the entry still lists. A change
+  that removes the last such key either rewrites the service entry in the same
+  entry (the operator sees it in the preview) or is refused
+  (`vta/dids:capabilityStranded`).
+
 ### Interim guard (ship first)
 
-This is a small change inside the VTA, made before any of the above.
+This is a small change inside the VTA, made before any of the above. It is
+decisions 2 and 3.
 
-**Which DIDs count as held.** A DID is held if any of these is true:
+**Which DIDs count as held outside the VTA.** A DID is held if any of these is
+true:
 
 - `provisioned:<did>` is set;
-- its context's secrets have been exported (the audit `key.secret_export`
-  names the context);
-- it is the VTA's configured mediator DID.
+- its context's secrets were ever exported or provisioned to someone (the audit
+  `key.secret_export` names the context, or a sealed export or reprovision was
+  made for it) — decision 3 counts "ever exported" as evidence;
+- it is the VTA's configured mediator DID (its transport DID).
 
-**What the guard does.** It runs at preview and again at apply, on any plan
-whose `retireKey`, `revokeKey` or key replacement touches a `keyAgreement` or
-`authentication` key of a held DID:
+**What the guard does.** It runs at preview and again at apply, on every
+operation that is break-before-make today: `upgrade`, `posture/set` lowering,
+`webvh/dids/rotate-keys`, `keys/retire`, `keys/revoke`, and
+`webvh/dids/update` dropping a key.
 
-- The preview warns `heldElsewhere`, naming the holder evidence and the safe
-  sequence.
-- The apply is refused with `vta/dids:heldElsewhere`, unless the request
-  carries `acknowledgeHolderBreak: true`.
-- For the VTA's own mediator DID the apply is **refused** outright. The override
-  is honoured only from the offline `vta` CLI, with the VTA stopped.
+- **Held DID, planned change** (`upgrade`, lowering `posture/set`,
+  `rotate-keys`, `keys/retire`, an `update` that drops a key): refused with
+  `vta/dids:heldElsewhere`, naming the holder evidence and the safe sequence,
+  unless the request carries the explicit override. Every use of the override
+  is audited with the holder evidence it overrode, and logged `security_alert`.
+- **The VTA's own mediator / transport DID:** refused outright with
+  `vta/dids:wouldStrandTransport`. There is no online override. The safe
+  sequence is offline.
+- **`keys/revoke` on a held DID:** allowed online while another key the holder
+  holds remains in each role and relationship the revocation empties. Revoking
+  the last one is refused online with `vta/dids:lastKeyOfRole` (decision 2); no
+  online override. On the VTA's own mediator, refused as above.
+
+**The override on the wire.** The typed member (`acknowledgeHolderBreak: true`)
+comes with the next versions of the tasks (see *Spec impact*). Until VTI pins
+them, the VTA reads the override from the payload's framework extension point,
+`ext["org.openvtc.holder-break"] = { "acknowledge": true }`, which every pinned
+version of these tasks admits. The refusals use the VTA's existing typed
+`Conflict` error with the code above as its message prefix, until the codes
+are pinned.
 
 **What the guard says, per operation:**
 
-- **`upgrade`:** "This DID's keys are held by <holder>. A raise replaces its
-  `keyAgreement` key in the same entry. Until upgrade supports overlap, raise it
-  offline: stop the VTA, apply, `vta contexts reprovision --id <ctx> --recipient
-  <req>`, install with `mediator-setup` phase 2, restart."
-- **`rotate-keys/1.0`:** refused on a held DID, pointing to `upgrade` then
-  `keys/rotate`.
-- **`keys/rotate` auto-retire:** withheld unless the holder's last secrets
-  fetch postdates the successor's publication. This is a cheap check against
-  the fetch's audit record. Auto-retire is already withheld for other reasons
-  in some cases.
-- **`revoke`:** warns, never blocks (VTI-KEY-182), except on the VTA's own
-  mediator (above).
+- **`upgrade`:** "This DID's keys are held by <holder evidence>. A raise
+  replaces its `keyAgreement` key in the same entry, and the holder cannot
+  decrypt until it reloads. Re-deliver the keys right after the raise
+  (`vta contexts reprovision --id <ctx> --recipient <req>`, then install them at
+  the holder), or wait for overlap support. To proceed, re-send with the
+  override."
+- **`rotate-keys/1.0`:** "a same-id rotation cannot overlap"; points to
+  `upgrade` then `keys/rotate`.
+- **`keys/retire`:** "the holder may still use <kid>; confirm it has loaded the
+  successor, then re-send with the override."
+- **`posture/set` lowering:** "retires the PQ keys the holder decrypts with";
+  same re-delivery sequence.
+- **`webvh/dids/update`:** names the dropped key ids.
+- **`keys/revoke`, last key:** "this leaves the holder no key in <role>. Stop
+  the VTA and revoke offline, then re-deliver its keys."
+- **Mediator:** "this DID is the mediator this VTA connects through; applying
+  it online would cut the VTA off. Stop the VTA and make the change offline,
+  then reprovision the mediator (`vta contexts reprovision --id <ctx>
+  --recipient <req>`, `mediator-setup` phase 2), then restart."
+
+The offline commands the last two name (an offline revoke and an offline
+apply) do not exist yet; the interim guard ships the refusal, and the offline
+commands follow.
 
 **This guard alone would have prevented the incident.**
 
 ### Spec impact (spec first)
 
+The specification PRs are linked in *Spec PRs* below. Requirement identifiers
+are those proposed there; they are final only when those PRs merge.
+
 **VTI specification (`dtgwg-vti-spec`):**
 
-- **§04 identity keys:**
-  - **VTI-KEY-122:** define "the node first uses it" as the *holder's* use.
-    Where the keys are held outside the VTA, require the holder's confirmation
-    before removal.
-  - **VTI-KEY-147:** make item 2 describe an overlap that actually happens.
-    Cover a level-1 identity's `keyAgreement` key, not only "the single key".
-  - **New requirement:** a VTA MUST NOT remove or replace a key held by a holder
-    of record until the holder has proved it holds the successor and the cache
-    horizon has passed. Revocation for compromise is the exception.
-  - **New requirement:** a VTA MUST refuse a change that strands the transport
-    it depends on.
-- **§10 VTA, *Provisioning integrations*** (VTI-VTA-030 to 033): add the holder
-  of record, the change notice and the acknowledgement. A VTA MUST tell the
-  holder of every change to the keys it holds, over a channel that does not
-  depend on those keys.
-- **Appendix F (divergence register):** record now that the implementation of
-  VTI-KEY-147 removes replaced keys with no overlap. Also record the VTC's
-  fragment fallbacks against VTI-KEY-094.
+- **§04 identity keys, *Rotation and revocation by role*:**
+  - **VTI-KEY-122:** "the node first uses it" is the *holder's* first use;
+    where a holder of record holds the key, publication waits for delivery
+    (VTI-KEY-228) and removal for the holder (VTI-KEY-229).
+  - **VTI-KEY-226 (new), the owner:** every identity has one owner of its key
+    changes — its VTA, another VTA, or the service itself — recorded
+    explicitly; only the owner publishes a key change, and any other node
+    refuses one.
+  - **VTI-KEY-227 (new), the holder of record:** the owner records who holds the
+    `operational` and `messaging` keys it delivers, and treats any delivery of
+    an identity's keys (provisioning, a secrets export, a re-delivery) as
+    evidence of a holder.
+  - **VTI-KEY-228 (new), deliver before publish:** a planned change delivers each
+    new key to the holder of record, and obtains proof of possession, before the
+    entry that publishes it.
+  - **VTI-KEY-229 (new), overlap, no stranding:** a key a holder of record holds
+    is not removed or replaced until the holder has proved it holds the
+    successor and the cache horizon of the entry publishing the successor has
+    passed.
+  - **VTI-KEY-230 (new), revocation of a held key:** online only while another
+    key the holder holds remains in each role and relationship it empties; the
+    last one only by an offline command. **VTI-KEY-182** gains the carve-out.
+  - **VTI-KEY-231 (new), the node's own transport:** a VTA refuses online, with
+    no override, any change that would strand the transport it depends on.
+  - **VTI-KEY-232 (new), advertisements stay true:** no entry leaves a service
+    advertising a capability its remaining keys cannot serve; a raise carries
+    post-quantum key-agreement keys across.
+  - **VTI-KEY-147:** item 2 retires every replaced key with overlap under
+    VTI-KEY-229, covering every key of a level-1 identity, not only "the single
+    key"; the contradiction with CONVENTIONS §3.5 is resolved in favour of
+    overlap.
+- **§10 VTA, *Provisioning integrations*:** **VTI-VTA-063 (new)**, the change
+  notice over a channel that does not depend on the keys being changed, and its
+  acknowledgement; **VTI-VTA-064 (new)**, re-delivered key material changes the
+  receiving service's key material and nothing else.
+- **Appendix F (divergence register):** the implementation removes replaced
+  keys with no overlap (VTI-KEY-147, VTI-KEY-229), has no holder record, owner or
+  change notice (VTI-KEY-226 – 228, VTI-VTA-063), drops PQ KEM keys on a raise
+  (VTI-KEY-232), and the mediator's re-delivery rewrites its configuration
+  (VTI-VTA-064). Also the VTC's fragment fallbacks against VTI-KEY-094.
 
-**Trust Task conventions** (`dtgwg-trust-tasks-tf`,
-`specs/vta/dids/_shared/0.5/CONVENTIONS.md`):
+**Trust Task conventions** (`dtgwg-trust-tasks-tf`, a new
+`specs/vta/dids/_shared/0.6/CONVENTIONS.md`, extending 0.5):
 
 - **§3.5 Raising a level:** item 2's "removes every replaced key" becomes
-  "retires it with overlap (§10), or revokes it".
-- **§10.2 / §10.3:**
-  - phases 3 and 4 gain the holder gate;
-  - `messaging` during overlap reads "the VTA *or the holder of record* holds
-    both halves";
-  - sender preference must not run ahead of the holder (order in
-    `keyAgreement`).
-- **§11 What a caller sees:** the custody projection of `keys/list` adds the
-  holder and the state of its acknowledgement.
+  "retires it with overlap (§10), or revokes it"; PQ KEM keys are carried.
+- **§10.2 / §10.3:** a phase 0 (deliver and acknowledge) before publication;
+  phases 3 and 4 gain the holder gate; `messaging` during overlap reads "the VTA
+  *or the holder of record* holds both halves".
+- **§11 What a caller sees:** `keys/list` custody adds the owner and holder.
+- **§17 Family error codes:** `heldElsewhere`, `wouldStrandTransport`,
+  `lastKeyOfRole`, `notOwner`, `holderNotConfirmed`, `capabilityStranded`.
 - **§21.7 Changing posture:** "one change" becomes "one change, or, where a
   holder of record holds a key being retired, an add and a later retire".
-- **§17 Family error codes:** add `heldElsewhere`, `wouldStrandTransport` and
-  `holderNotConfirmed`.
+- **§22 (new) Owners and holders:** the owner model and the guard.
 
-**Task specs:**
-
-- `vta/dids/upgrade/1.5`: overlap in `previousKeys`, and `holders` and
-  `phases` in the preview.
-- `vta/dids/keys/rotate/1.5` and `keys/retire/1.4`: the holder gate.
-- `vta/dids/posture/set/1.1`: a downgrade in two entries.
-- `vta/webvh/dids/rotate-keys`: refuse on a held DID.
-- New tasks: `vta/contexts/secrets/1.1`, `vta/contexts/secrets/changed/0.1`,
-  `vta/contexts/secrets/adopted/0.1`, and a
-  `vta/dids/changes/{list,status,advance,abort}/0.1` family (or fold it into
-  `keys/list`).
+**Task specs:** `vta/dids/upgrade/1.5`, `keys/retire/1.5`, `keys/revoke/1.5`,
+`posture/set/1.1` and `vta/webvh/dids/rotate-keys/1.1`, `update/1.5`: the
+`acknowledgeHolderBreak` member and the new error codes. New tasks:
+`vta/contexts/secrets/1.1`, `vta/contexts/secrets/changed/0.1`,
+`vta/contexts/secrets/adopted/0.1`. A `vta/dids/changes/*` family follows once
+the phases are implemented.
 
 **Mediator:** no spec of its own. It implements the holder side of the three
 tasks above.
 
-## Open questions for the maintainer
+### Spec PRs
 
-1. **Publish first, or deliver first?** Your direction is A (publish) then B
-   (notify and adopt).
-   - With VTI-KEY-122's sender rule ("SHOULD prefer the later"), senders that
-     resolve fresh would encrypt to a key the holder does not have yet, during
-     the gap.
-   - Recommendation: deliver the staged keys and get the acknowledgement
-     *before* entry A, then publish with the old keys first.
-   - Cost: `contexts/secrets` releases unpublished keys to the holder of
-     record.
-2. **Proof of holding an encryption key.** Is a challenge sealed to each key
-   acceptable? Or is authcrypt from the new `keyAgreement` key enough? It is
-   enough for X25519, but not for ML-KEM.
-3. **A compromised key on a self-mediated mediator.** Refusing `revoke` there
-   narrows VTI-KEY-182 ("revocation is never blocked"). Is an offline-only
-   revoke an acceptable carve-out?
-4. **How strict is the interim guard?** Refuse with an override, or warn only?
-   And does "its secrets were ever exported" count as holder evidence, or only
-   `provision-integration` and `reprovision`?
-5. **Is the raise's level declared at phase A?** This note argues yes: the new
-   attestation and update keys carry the level, and the old keys linger only in
-   operational and messaging custody. Does the working group agree, including
-   with VTI-KEY-201?
-6. **Is a key-order entry (phase C for `keyAgreement`) worth having?** The
+(Filled in as the PRs open.)
+
+## Decisions (2026-12-20)
+
+1. **Order: deliver first.** The new keys are delivered to the holder and its
+   proof of possession obtained *before* the entry publishing them: deliver →
+   acknowledge → publish beside the old → switch → remove after the cache
+   horizon. `vta/contexts/secrets/1.1` releases `staged` keys to the holder of
+   record only.
+2. **Revocation.** Online revocation is allowed only where other keys remain
+   present for the role or relationship it empties: make it hard to brick the
+   mediator or a service. Revoking the last key of a role, which fully cuts off a
+   held DID, is an offline-command-only action. Recorded as a carve-out from
+   VTI-KEY-182 (VTI-KEY-230).
+3. **Interim guard.** Refuse, with an explicit, audited override, any change
+   that retires or removes keys held outside the VTA; refuse outright, with no
+   online override, for the VTA's own mediator / transport DID. "This DID's
+   secrets were ever exported or provisioned to someone" counts as evidence of
+   an outside holder.
+4. **Ownership.** Rotation is owned by the DID's owner: this VTA, another VTA,
+   or a service owner. Not one size fits all: the owner is modelled explicitly
+   (*The owner*), and only the owner drives the phases. The webvh hosting
+   service that manages its own key generations owns its DID; a VTA-managed DID
+   is owned by the VTA.
+
+### Still open
+
+1. **Proof of holding an encryption key.** A challenge sealed to each key (this
+   note's assumption) or authcrypt from the new `keyAgreement` key? The latter
+   is enough for X25519, but not for ML-KEM.
+2. **Is the raise's level declared in the B entry?** This note argues yes: the
+   new attestation and update keys carry the level, and the old keys linger only
+   in operational and messaging custody. Does the working group agree,
+   including with VTI-KEY-201?
+3. **Is a key-order entry (phase C for `keyAgreement`) worth having?** The
    alternative is to specify that senders choose by `keyRoles` lifecycle, which
    would need a published `staged` marker. That conflicts with CONVENTIONS §11,
    which deliberately withholds `staged` and `retiring`.
-7. **The webvh hosting service manages its own identity generations.** If its
-   DID is also VTA-managed, which side owns rotation? Today the two would
-   diverge silently.
-8. **Not verified:** the staging mediator's build. In particular, whether its
+4. **Not verified:** the staging mediator's build. In particular, whether its
    boot guard fired on restart, and whether relative and absolute key ids match
    for level-2 fragments. Worth confirming from the incident logs before the
    mediator work is scoped.
