@@ -78,13 +78,16 @@
 # Enforce mode also does not check a crate whose proposed version is ALREADY ON
 # crates.io: no release publishes it (a version cannot be published twice), so
 # no consumer can receive an under-bump from it, and there is no proposal to
-# judge. On a Release PR those are the crates release-plz left alone; on any
-# other PR the guard runs on (one the release identity opened, while that is a
-# person's account — RELEASING.md) it is every crate, so a PR that moves no
-# version passes in a minute instead of building rustdoc for hours and
+# judge. On a Release PR those are the crates release-plz left alone: their
+# check is deferred, not lost, since the next version they propose is compared
+# against their newest published baseline, which covers every change since. On
+# any other PR the guard runs on (one the release identity opened, while that is
+# a person's account — RELEASING.md) it is normally every crate, so a PR that
+# moves no version passes in a minute instead of building rustdoc for hours and
 # reporting the unreleased changes on main against versions nobody is about to
-# publish. A PR that does move a version is checked exactly as before. Those
-# crates are NAMED in the output too.
+# publish. A crate at a version not yet on crates.io (one a PR moves, or one a
+# halted publish left unpublished) is checked as before. Those skipped are NAMED
+# in the output too.
 #
 # When enforce mode does find an under-bump it names each crate with the
 # version it needs, and writes the crate names to `semver-raise.txt` for

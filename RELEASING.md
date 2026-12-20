@@ -243,10 +243,12 @@ guard had to overrule. Two things keep the guard's own run short:
 - **A crate whose proposed version is already on crates.io is not checked.**
   No release publishes it (a version cannot be published twice), so the output
   lists it as `NOT CHECKED — the proposed version is already on crates.io`.
-  On a Release PR those are the crates release-plz left alone; on any other PR
-  the guard runs on (one the release identity opened) that is every crate, so a
-  PR that moves no version passes in about a minute. One that does move a
-  version is checked as before.
+  On a Release PR those are the crates release-plz left alone; their check is
+  deferred to the next version they propose, which is compared against their
+  newest published baseline. On any other PR the guard runs on (one the release
+  identity opened) that is normally every crate, so a PR that moves no version
+  passes in about a minute. A crate at a version not yet on crates.io (moved by
+  the PR, or left unpublished by a halted publish) is checked as before.
 - **The crates.io baselines' rustdoc is cached** on the Release PR's ref, so a
   re-run after release-plz rewrites the PR builds each crate once, not twice.
 - **The subsystem crates are not checked at all.** `EXCLUDED` in
