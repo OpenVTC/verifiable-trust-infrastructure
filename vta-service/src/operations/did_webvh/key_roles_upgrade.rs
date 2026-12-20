@@ -20,6 +20,11 @@
 //!    other than the keys kept. The single key is settled as `previousKeys`
 //!    says: retired (removed), revoked (kept with `revoked` set to
 //!    `compromisedSince`), or kept as the `operational` key and nothing else.
+//!    An ML-KEM-1024 key-agreement key is never dropped with nothing in its
+//!    place: under `retire` and `keep` it is carried into `messaging` where
+//!    this VTA holds it, and otherwise a fresh one is minted there, so a
+//!    `didcomm/v2;env=pq-hybrid` advertisement stays served; one the raised
+//!    document cannot serve is taken out (CONVENTIONS §14 item 8).
 //!    Nothing is signed.
 //! 2. **The apply** (the same request with the `previewId`), held for the
 //!    plan-bound step-up (§6.5: MUST for a raise): the plan is claimed and its
@@ -674,11 +679,14 @@ fn refuse_unlisted_key_type(
 /// The roles and algorithms to mint (item 2): the layout, or the default —
 /// one `attestation` key and one `operational` key of the level-1 key's
 /// algorithm, and one `x25519` `messaging` key. `keep` mints no other
-/// `operational` key of the kept key's algorithm.
+/// `operational` key of the kept key's algorithm. `mint_ml_kem`: the level-1
+/// document's ML-KEM-1024 capability is not carried by a kept key, so a fresh
+/// `mlkem1024` `messaging` key is minted, unless the layout names one.
 fn layout_to_mint(
     request: &Request<'_>,
     own_layout: Option<Vec<(IdentityKeyRole, Vec<KeyType>)>>,
     level_one: KeyType,
+    mint_ml_kem: bool,
 ) -> Result<Vec<RoleKeyRequest>, KeyRoleUpgradeError> {
     let layout = own_layout
         .or_else(|| request.layout.clone())
@@ -721,6 +729,17 @@ fn layout_to_mint(
             });
         }
     }
+    if mint_ml_kem
+        && !requests
+            .iter()
+            .any(|r| r.role == IdentityKeyRole::Messaging && r.key_type == KeyType::Mlkem1024)
+    {
+        requests.push(RoleKeyRequest {
+            role: IdentityKeyRole::Messaging,
+            key_type: KeyType::Mlkem1024,
+            slot: KeySlot::Current,
+        });
+    }
     requests.push(RoleKeyRequest {
         role: IdentityKeyRole::Update,
         // did:webvh's update authority signs eddsa-jcs-2022 log proofs.
@@ -750,6 +769,19 @@ async fn kept_key(
             ),
         )
     };
+    held_key(deps, context_id, previous, role)
+        .await?
+        .ok_or_else(cannot)
+}
+
+/// [`kept_key`], or `None` where this VTA does not hold `previous` as a
+/// derived key in `context_id` it can carry.
+async fn held_key(
+    deps: &AppendDeps<'_>,
+    context_id: &str,
+    previous: &PreviousKey,
+    role: IdentityKeyRole,
+) -> Result<Option<PendingKey>, KeyRoleUpgradeError> {
     // Scoped to the identity's context and active: a key of another context
     // with the same public half is never reached.
     let Some(record) = crate::operations::keys::find_key_by_public_multibase_in_context(
@@ -759,14 +791,14 @@ async fn kept_key(
     )
     .await?
     .filter(|r| r.origin == KeyOrigin::Derived) else {
-        return Err(cannot());
+        return Ok(None);
     };
     // The seed generation it was derived from: a record naming none cannot be
     // re-derived by a pending key, which always names one.
     let Some(seed_id) = record.seed_id else {
-        return Err(cannot());
+        return Ok(None);
     };
-    Ok(PendingKey {
+    Ok(Some(PendingKey {
         role: role.to_string(),
         slot: KeySlot::Current,
         key_type: previous.key_type,
@@ -778,7 +810,7 @@ async fn kept_key(
         },
         label: record.label.clone(),
         switch: None,
-    })
+    }))
 }
 
 /// The key roles of [`OWN_IDENTITY_TEMPLATE`] but `update` (the raise's own
@@ -865,13 +897,35 @@ async fn preview(
     } else {
         None
     };
-    // The VTA's own ML-KEM-1024 keys go into `messaging` as they are.
+    // The post-quantum key agreement capability is carried across, never
+    // dropped: a level-1 document's ML-KEM-1024 keys are what its
+    // `didcomm/v2;env=pq-hybrid` advertisement needs, and the raise keeps every
+    // member but the keys (design note did-key-change-lifecycle, "A raise
+    // carries the PQ KEM keys across"; `vta/dids/_shared/0.4` CONVENTIONS §14
+    // item 8). The VTA's own go into `messaging` as they are (VTI-KEY-147).
+    // Any other identity's are carried the same way under `retire` and `keep`
+    // where this VTA holds them as derived keys, so the holder keeps the
+    // secret it already has; under `revoke`, or for a key not held so, a fresh
+    // ML-KEM-1024 `messaging` key is minted with the other role keys and
+    // reaches the holder as they do.
+    let ml_kem_previous: Vec<&PreviousKey> = previous
+        .iter()
+        .filter(|p| p.key_type == KeyType::Mlkem1024)
+        .collect();
+    let layout_mints_ml_kem = request.layout.as_ref().is_some_and(|l| {
+        l.iter().any(|(role, algorithms)| {
+            *role == IdentityKeyRole::Messaging && algorithms.contains(&KeyType::Mlkem1024)
+        })
+    });
     let mut carried = Vec::new();
-    if own {
-        for p in previous.iter().filter(|p| p.key_type == KeyType::Mlkem1024) {
+    for p in &ml_kem_previous {
+        if own {
             carried.push(kept_key(deps, context_id, p, IdentityKeyRole::Messaging).await?);
+        } else if !layout_mints_ml_kem && !matches!(request.previous, PreviousKeys::Revoke(_)) {
+            carried.extend(held_key(deps, context_id, p, IdentityKeyRole::Messaging).await?);
         }
     }
+    let mint_ml_kem = !own && !ml_kem_previous.is_empty() && carried.is_empty();
     let held_over: Vec<PendingKey> = kept.iter().chain(&carried).cloned().collect();
     // A previous method a held-over key keeps under its own id: no change
     // names it. One renamed (VTI-KEY-150) is retired under its old id.
@@ -930,7 +984,7 @@ async fn preview(
         ));
     }
 
-    let requests = layout_to_mint(request, own_layout, level_one)?;
+    let requests = layout_to_mint(request, own_layout, level_one, mint_ml_kem)?;
     let mut minted = mint_pending(
         deps.contexts_ks,
         deps.keys_ks,
@@ -1000,12 +1054,16 @@ async fn preview(
             .collect::<Result<_, vta_key_roles::RenderError>>()?,
         _ => Vec::new(),
     };
-    let document = render(
+    let mut document = render(
         &head.document,
         &role_keys,
         &revoked,
         &Assurance::RoleSeparated,
     )?;
+    // Never an advertisement its keys cannot serve: a profile the raised
+    // document has no ML-KEM-1024 `keyAgreement` key for is taken out in the
+    // same entry, and the preview shows it (CONVENTIONS §14 item 8).
+    vta_key_roles::posture::drop_unservable_pq_accept(&mut document);
     let commitment = commitment_of(&successor.public_key_multibase)?;
 
     let now = crate::clock::now_secs();
@@ -1041,14 +1099,14 @@ async fn preview(
             })),
             PreviousKeys::Revoke(_) => changes.push(json!({
                 "op": "revokeKey",
-                "role": IdentityKeyRole::Operational,
+                "role": role,
                 "verificationMethod": p.id,
                 "keyType": p.key_type,
                 "publicKeyMultibase": p.public_key_multibase,
             })),
             _ => changes.push(json!({
                 "op": "retireKey",
-                "role": IdentityKeyRole::Operational,
+                "role": role,
                 "verificationMethod": p.id,
                 "keyType": p.key_type,
                 "publicKeyMultibase": p.public_key_multibase,
