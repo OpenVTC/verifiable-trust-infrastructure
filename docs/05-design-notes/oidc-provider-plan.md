@@ -611,13 +611,15 @@ OpenID Connect Back-Channel Logout 1.0.
 **Goal.** The members of a community, and no one else, can sign in to its apps, with their community roles as `groups`;
 a removed member is refused at the next step.
 
-- Task 6a (PR, documents only): design `VtcMembers` as a section of the note, settling the open points of note §3.4: the
-  local member copy that answers `known`, the VTC entry the provider's DID holds (`vtc/members/show/0.1` needs an
-  administrator), subject continuity across a member's DID rotation, how a removal is learned, and the transport (TSP,
-  then DIDComm, then REST). The maintainers review it before 6b.
-- Task 6b (PR): the `Admission` implementation behind configuration, failing closed when the VTC cannot be reached.
-- **Assumption:** the VTC's existing member reads are enough and no VTC change is needed; fallback: a narrow
-  membership-status task, proposed in 6a.
+- Task 6a (PR, documents only): the design, [`oidc-provider-vtc-admission.md`](oidc-provider-vtc-admission.md), settling
+  the open points of note §3.4: the local member copy that answers `known`, the VTC entry the provider's DID holds (an
+  administrator with an empty-ceiling custom role), subject continuity across a DID rotation, how a removal is learned,
+  and the transport (TSP, then DIDComm, then HTTPS). The maintainers review it before 6b.
+- Tasks 6b-0 (`vtc-client` `show_member`), 6b (`Admission::standing`, configuration), 6c (`VtcMembers`, cache, fake VTC),
+  6d (continuity ledger), 6e (lab run) and 6f (README): the breakdown is in that note's §14. The design needs no VTC
+  change.
+- **Assumption:** the VTC's existing member reads are enough and no VTC change is needed (checked in 6a); fallback: a
+  narrow membership-status task.
 - Acceptance: a member signs in; a non-member and a removed member are refused at every step of note §3.7; an
   unreachable VTC refuses; step 5 sends a logout token for a removed member.
 - **Until then:** the operator keeps the allow list in step with the member list by hand.
