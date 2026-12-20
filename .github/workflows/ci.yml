@@ -168,6 +168,24 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --workspace --exclude vtc-service --exclude vtc-client --doc --no-fail-fast
 
+      # The OIDC conformance harness (vti-oidc-provider/conformance) plays a
+      # wallet for generated DIDs, so no build of the provider may contain it.
+      # When the harness is not in the provider's dependency graph, cargo says
+      # "did not match any packages" (exit 101): that is the pass. A printed
+      # tree means the provider (or something it uses) now depends on the
+      # harness; any other error is a broken check. The manifest side is
+      # vti-oidc-provider/tests/no_test_wallet.rs.
+      - name: The OIDC provider does not depend on its test harness
+        if: ${{ !cancelled() }}
+        run: |
+          out="$(cargo tree -p vti-oidc-provider -e normal,build -i vti-oidc-provider-conformance 2>&1 || true)"
+          echo "$out"
+          if echo "$out" | grep -q 'did not match any packages'; then
+            exit 0
+          fi
+          echo "vti-oidc-provider must not depend on vti-oidc-provider-conformance (or the check is broken)" >&2
+          exit 1
+
       # vti-oidc-provider/tests/browser.rs: a real Chrome signs in to the
       # provider, so the request headers are the browser's and not a test's.
       # It is `#[ignore]` for machines with no Chrome. The script that drives

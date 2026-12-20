@@ -12831,6 +12831,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "vti-oidc-provider-conformance"
+version = "0.1.0"
+dependencies = [
+ "affinidi-rate-limit",
+ "anyhow",
+ "axum",
+ "base64 0.23.1",
+ "clap",
+ "ed25519-dalek 3.0.0",
+ "http-body-util",
+ "multibase",
+ "rand 0.10.2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+ "trust-tasks-rs",
+ "url",
+ "vta-sdk",
+ "vti-common",
+ "vti-oidc-provider",
+ "vti-oob-server",
+]
+
+[[package]]
 name = "vti-oob-server"
 version = "0.36.0"
 dependencies = [

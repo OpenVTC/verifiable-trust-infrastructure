@@ -80,6 +80,10 @@ members = [
   # The optional OIDC provider (docs/05-design-notes/oidc-provider.md): wallet
   # sign-in for existing web apps. `publish = false`, not a default member.
   "vti-oidc-provider",
+  # The conformance harness for that provider (plan step 3): plays the sign-in
+  # page and a wallet for generated test DIDs. `publish = false`, not a default
+  # member, and nothing depends on it.
+  "vti-oidc-provider/conformance",
 ]
 # `vta-mobile-core` is a UniFFI client crate that cross-compiles to Android/iOS.
 # Keep it out of `default-members` so a bare `cargo build`/`test` for the server

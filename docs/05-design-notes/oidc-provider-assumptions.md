@@ -643,3 +643,97 @@ Investigated: the claim builder (`OpState::person`, `id_token_claims`, `add_prof
   are started again.
 - **Fallback:** none needed; a deployment that does restore the store loses nothing by it.
 
+## Step 3 (conformance harness and suite run)
+
+Assumptions made building and running step 3. The H prefix is this step's; steps 2, 4 and 6 use their own.
+
+### H1. A live session reaches the layer as a redirect, not a confirmation page
+
+- **Where:** `vti-oidc-provider/conformance/src/wallet.rs`.
+- **Assumption:** the plan says that when `/authorize` "returns the confirmation page" the layer posts "Continue". The
+  production handler does not return a page there: with a live provider session it answers `302 /authorize/resume` (and the
+  browser then loads the confirmation). The layer therefore treats a `302` to `/authorize/resume` that sets the
+  authorization cookie as the live-session case, skips the wallet, and posts "Continue" with the cookies; it does not fetch
+  the confirmation page (the form's `authz_id` is the cookie value).
+- **Reason:** read in `op/authorize.rs`; matches the plan's intent (the suite's second authorization in a two-authorization
+  test sees the session) and adds no route.
+- **Fallback:** the layer also does `GET /authorize/resume` and parses `authz_id` from the page.
+
+### H2. The harness runs in a container; the host firewall refuses the docker bridge
+
+- **Where:** `conformance/scripts/run-suite.sh`.
+- **Assumption:** a harness process on this host was refused ("connection refused", the harness was listening) from
+  containers, so the runbook runs the harness binary in a container (`ubuntu:26.04`, `HARNESS_IMAGE`, same glibc as this
+  host) on the suite's network, behind a Caddy TLS terminator aliased to the issuer host. The test certificate is a
+  self-signed RSA cert made by `openssl` for the terminator only; it is the TLS certificate of a test host, not a provider
+  key, and no RSA reaches the provider (`cargo tree -i rsa` finds nothing).
+- **Reason:** investigated, not assumed: the same request from the host to `127.0.0.1:18080` succeeded.
+- **Fallback:** a host-side firewall rule for the bridge, or build the harness inside the container image.
+
+### H3. New tools
+
+- **Assumption:** allowed by the run's autonomy, recorded here: `cargo-deny` 0.22.3 (prebuilt release binary from the
+  project's GitHub release, in the temp directory); a Python venv with `httpx` and `pyparsing` (the suite's own runner
+  `scripts/run-test-plan.py` needs them); the suite's published images `registry.gitlab.com/openid/conformance-suite` and
+  `.../nginx` (`latest` on 2026-12-19; digests are in `suite-images.json` of the run directory) and `mongo:6.0.13`,
+  `caddy:2.10-alpine`, `ubuntu:26.04`; a shallow clone of `gitlab.com/openid/conformance-suite` for the runner. None is a
+  dependency of the repository.
+- **Fallback:** the suite built from source with `mvn` (not tried).
+
+### H4. The harness lifts the door's per-address limits
+
+- **Where:** `conformance/src/app.rs`.
+- **Assumption:** one suite run makes hundreds of authorizations from the TLS terminator's single address, so the harness
+  builds the door with `Door::with_limits` and no per-address limit (the same constructor `tests/oidc.rs` uses). Every other
+  setting is the production default (`TokensConfig::default()`, the default session lifetime, `MAX_PENDING_REQUESTS`).
+- **Reason:** the production limits (10 `/authorize` per 3 s burst) would fail the suite for a reason that is not a defect.
+- **Fallback:** trust the terminator's address through `trusted_proxies` and send a distinct `X-Forwarded-For` per test.
+
+### H5. A third static client, `client2`
+
+- **Where:** `conformance/plans/basic.json.in`, `harness.toml.in`.
+- **Assumption:** the plan names two clients (basic and post). `oidcc-refresh-token` fails with "Definition for client2 not
+  present in supplied configuration" without a second client, so a third, `basic2` (same settings as `basic`), is registered.
+  Both `basic` and `basic2` have `refresh_tokens = true`; `post` has not.
+- **Fallback:** report `oidcc-refresh-token` as not run.
+
+### H6. Two tests expect the provider's error page
+
+- **Where:** `plans/basic.json.in` (`override`).
+- **Assumption:** `oidcc-ensure-registered-redirect-uri` and `oidcc-ensure-request-object-with-redirect-uri` send an
+  unregistered redirect URI, which the provider answers with its own `400` error page and never redirects (RFC 6749
+  §4.1.2.1). The suite's browser must see that page to take the snapshot the test asks for, so those two tests carry a
+  browser override waiting for the page's text ("not registered for this application"). Their result is `REVIEW`, the
+  suite's value for "a person must look at the screenshot".
+- **Fallback:** none needed; `REVIEW` is the normal outcome of these tests for any provider.
+
+### H7. Two tests wait for a screenshot of a login screen the harness does not show
+
+- **Where:** `plans/basic.json.in` (`override`), `expected-results.md`.
+- **Assumption:** `oidcc-prompt-login` and `oidcc-max-age-1` end by asking for a screenshot of the login screen; the
+  harness plays the page, so there is none. Without an override both stay `INTERRUPTED` after every functional check has
+  passed. The override lets the browser snapshot the suite's own callback page instead, so the unattended run finishes.
+  That snapshot is **not** certification evidence; the real page is covered by the lab run (task 1e).
+- **Fallback:** report both as "all checks passed, screenshot step not completed".
+
+### H8. The start-up guard checks the file the provider reads
+
+- **Where:** `conformance/src/app.rs`, `fixtures.rs`.
+- **Assumption:** the harness writes its allow list as the production file format, reads it back through the production
+  `parse_allow_list`, and refuses to start unless every `did` and `previous_dids` entry is a `did:key` that process
+  generated (a test config field, `extra_allow_dids`, exists so tests can show the refusal; the binary's own file never
+  uses it). A DID is generated at each start, so there is no supported way to name one in advance.
+- **Fallback:** an `--allow-file` option whose entries must equal the generated set.
+
+### H9. The page's `redeem` long-poll is not reproduced
+
+- **Where:** `conformance/src/wallet.rs`.
+- **Assumption:** the layer sends `claim` before the first `redeem`, so `redeem` answers `pending` with the match number at
+  once (state `claimed` with the number owed) instead of holding for up to 25 s, as `vti-oob-server`'s own test flow does.
+  The production code is unchanged and the 25 s hold is covered by `vti-oob-server`'s tests.
+- **Fallback:** run the first `redeem` concurrently and read the number from its reply.
+
+### H10. Key rotation (`oidcc-server-rotate-keys`) is not in the Basic or Config plans run here
+
+- **Assumption:** that module is not in `oidcc-basic-certification-test-plan` or `oidcc-config-certification-test-plan` in the
+  suite version run, so no rotation is exercised by the suite; task 3d's own test covers rotation.

@@ -17,6 +17,13 @@ JWKS, `/authorize` and `/authorize/resume`, `/token` (`authorization_code`, `ref
 session, `clients new-secret`. `serve` merges `signin::routes`, `op::router` and `probes::router` into the door's router; `/authorize`
 serves the real page through `signin::page_response`.
 
+**Conformance harness (plan step 3, task 3a).** `conformance/` is a separate, unpublished workspace crate
+(`vti-oidc-provider-conformance`, see its `CLAUDE.md`) that runs the production router behind a layer playing the page
+and a wallet for generated `did:key` DIDs, so the OpenID conformance suite can run. **This crate has no feature, flag or
+route for it and must never gain one**: `tests/no_test_wallet.rs` fails on any `[features]` entry, dependency or source
+line naming it, and the `Test (workspace)` CI job runs `cargo tree -p vti-oidc-provider -e normal,build -i
+vti-oidc-provider-conformance`, which must find nothing.
+
 ## What it never does
 
 - **Holds VTA keys or a VTA credential.** The VTA mints the DID's keys and delivers them once, sealed; setup grants the

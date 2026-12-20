@@ -14,6 +14,13 @@ discovery (`/.well-known/openid-configuration`), `/jwks.json`, `/authorize` and 
 `/userinfo`. Step 4 adds `/livez` and `/readyz`, a separate metrics listener and the operator's backup, restore,
 rotation and failure guidance (sections 4 to 9 below).
 
+## Conformance testing
+
+The OpenID conformance suite runs against this crate's production code through a separate, unpublished harness,
+[`conformance/`](conformance/README.md), which plays the sign-in page and a wallet for generated test DIDs. Nothing in this
+crate refers to it, and a test and a CI check keep it that way. Results of the last run:
+[`conformance/expected-results.md`](conformance/expected-results.md).
+
 ## Operator guide
 
 ### 1. The DID
