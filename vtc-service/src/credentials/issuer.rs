@@ -992,11 +992,14 @@ impl Issuer {
         }
     }
 
-    /// Sign an `auth/oob` step 1 or step 2 response for `assertionMethod`
-    /// (sign-in contract C5), at level 1. At level 2 or 3 refused:
-    /// VTI-KEY-087 forbids serving a version whose specification requires the
-    /// response to verify under `assertionMethod`, and the versions that do
-    /// not are not served yet.
+    /// Sign an `auth/oob` step 1 or step 2 response of the attested exchange
+    /// (`claim/0.2`, `prove/0.3`) for `assertionMethod` (sign-in contract
+    /// C5), at level 1. At level 2 or 3 refused: VTI-KEY-087 forbids serving a
+    /// version whose specification requires the response to verify under
+    /// `assertionMethod`. Such a community answers the operational exchange
+    /// (`claim/0.4`, `prove/0.6`), whose responses the operational key signs
+    /// for `authentication` (`trust_tasks::oob_tasks`), and the sign-in
+    /// handlers refuse the attested one before asking for this.
     pub async fn sign_attested_response(&self, doc: &mut Value) -> Result<(), AppError> {
         match self.route {
             Route::Local => self.signer.sign_attested_response(doc).await,
@@ -1062,6 +1065,19 @@ pub async fn community_checkpoint_key(
     };
     let level = community_observation(state, &signer).await?.level;
     Ok(checkpoint_key_at(&signer, level))
+}
+
+/// The community's own key assurance level, as [`Issuer::of`] reads it but
+/// needing no VTA: for what the service process signs at every level with a
+/// key it holds — the `auth/oob` step responses of the operational exchange
+/// (VTI-KEY-087) — and for deciding whether it may serve the attested one.
+/// An error when there is no signer, or the level cannot be read yet: callers
+/// fail closed.
+pub async fn community_level(state: &AppState) -> Result<KeyAssuranceLevel, String> {
+    let Some(signer) = state.credential_signer.clone() else {
+        return Err("this community has no signing key".into());
+    };
+    Ok(community_observation(state, &signer).await?.level)
 }
 
 fn unavailable(message: String) -> AppError {

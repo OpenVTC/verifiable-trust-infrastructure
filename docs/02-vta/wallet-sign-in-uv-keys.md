@@ -3,9 +3,17 @@
 A wallet signs a member in to a community with two documents the VTA signs as
 the member's persona through `vault/sign-trust-task`: `auth/oob/identify`
 ("I am this DID"), signed unattended, and `auth/oob/grant` ("let this browser
-key act as me at this origin until `notAfter`"), signed **only** with the
+key act as me at this origin until `sessionEndsAt`"), signed **only** with the
 device's user verification. The gate is
 `vta-service/src/operations/vault/oob_sign_in.rs`.
+
+Two versions of each are signed: `identify/0.1` and `grant/0.3` for a
+community that still answers the attested exchange (`claim/0.2`,
+`prove/0.3`, key assurance level 1 only), and `identify/0.2` and `grant/0.4`
+for the operational exchange (`claim/0.4`, `prove/0.6`), which a community at
+level 2 or 3 answers (VTI-KEY-087). A `grant/0.4` is signed only for
+`purpose: login`: one for `deviceEnrol` would ask this VTA to enrol a new
+client, which it does not serve, and is refused as `oobDocumentInvalid`.
 
 The user verification comes from the device's **UV key**, enrolled with the
 `org.openvtc.uv-key` extension on `device/register` or `device/heartbeat` and

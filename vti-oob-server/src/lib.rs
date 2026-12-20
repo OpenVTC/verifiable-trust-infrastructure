@@ -16,7 +16,7 @@
 //! |---|---|---|
 //! | Request rows | [`OobHost::records`] | The keyspace the `oob_req:*` rows live in |
 //! | Identity | [`OobHost::service_did`], [`OobHost::public_url`], [`OobHost::service_name`] | Its DID, its public origin, the name a wallet shows |
-//! | Step signer | [`OobHost::sign_step`] | Signs steps 1 and 2, `respond` and `cancel` for `assertionMethod` |
+//! | Step signer | [`OobHost::sign_step`], [`OobHost::serves_attested_steps`] | Signs steps 1 and 2, `respond` and `cancel`, for `assertionMethod` (the attested exchange) or `authentication` (the operational one, [`types::StepProof`]); whether it may serve the attested exchange at all (not at key assurance level 2 or 3, VTI-KEY-087) |
 //! | Carried proofs | [`OobHost::verify_authentication`], [`OobHost::verify_assertion`] | Its DID resolver |
 //! | Replay of carried documents | [`OobHost::accepted_ids`] | Its accepted-id record |
 //! | Audiences | [`Audience`] | What a request may ask for (`ext["org.openvtc.session"]`) |
@@ -26,7 +26,7 @@
 //! | What `redeem` issues | [`OobHost::complete`] | A session and cookies, a delegated key, … |
 //!
 //! [`precheck`] runs before the spine verifies a proof (T21). [`dispatch`]
-//! runs the six served tasks in the check order of
+//! runs the nine served task versions ([`URIS`]) in the check order of
 //! `design-docs/vtc-qr-login-design.md` §7.3–7.6. [`delegation`] is how a key
 //! a grant armed is later read as its approver.
 //!

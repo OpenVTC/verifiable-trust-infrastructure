@@ -218,6 +218,17 @@ the Release PR's `release bump is large enough` job runs
 version on crates.io, so a genuine API break moves the compatibility field
 whether or not anyone remembered the `!`.
 
+**CI also verify-builds what it would publish.** The Release PR's
+`release verify (no credentials)` job runs the same `cargo package` of every
+pending crate that publishing runs (`scripts/release-verify.py`, through
+`.github/actions/release-verify`), so a crate that does not compile from its
+package — a sibling requirement floor too low, as vta-sdk 0.115.1 against
+vti-specs 0.34.0 was — fails the Release PR instead of main's release after the
+merge. It is a cold build of the whole published tree, 75-108 minutes; wait for
+it before merging. It runs on the PR's head tree only: if main has moved under
+the PR it fails and says so, and release-plz's next rewrite (on the next merge
+to main, or a dispatch of the Release-plz workflow) brings the PR up to date.
+
 The check runs once, there. release-plz used to run it too, on every merge to
 main — one crate at a time to stay inside the runner's memory, 40-135 minutes
 per regeneration, restarted by each merge — and its verdicts were the ones the
@@ -271,15 +282,24 @@ That's the release. Merging runs, in order:
 - `Release-plz verify` — packages and verify-builds every crate about to
   publish (`scripts/release-verify.py`), in a job with no `id-token`, no
   environment and no secret, because every dependency's build script and proc
-  macro runs there;
+  macro runs there. **Skipped when that exact tree was already verified on the
+  Release PR**: `Release-plz verified on the Release PR?`
+  (`scripts/release-verified-on-pr.py`) skips it only when the pushed commit is
+  the merge of a `release-plz-*` PR into main, its tree is that PR head's
+  tree, and the newest `release verify (no credentials)` check run on the head
+  is a successful GitHub Actions job of `ci.yml`'s `pull_request` run for that
+  head, completed in the last 24 hours. Any other answer, or any error, runs
+  the verify as before, and the publishing job accepts only a verify that
+  passed or one skipped on that answer;
 - `Release-plz release`, in the `release` environment (a reviewer approves
   it), which compiles nothing (`publish_no_verify`, `RUSTC=/bin/false`) and:
   - tags each crate (`<crate>-v<version>`),
   - publishes to crates.io in dependency order with `cargo publish --no-verify`,
   - creates a GitHub Release per crate carrying its changelog section.
 
-A crate that does not compile fails `Release-plz verify`, before anything is
-published or anyone is asked to approve.
+A crate that does not compile fails `release verify (no credentials)` on the
+Release PR, or `Release-plz verify` when that did not cover the merged tree,
+before anything is published or anyone is asked to approve.
 
 Nothing else publishes. An ordinary feature merge runs the same job and it does
 nothing, because every version is already on crates.io.
@@ -430,7 +450,9 @@ Leave the repository variable `RELEASE_BOT_LOGINS` **empty** while the token is
 a person's PAT. The Release PR is then opened as that person, and naming them
 there would run the `release bump is large enough` guard on every PR they open
 and skip builds on any `release-plz-*` PR of theirs. Empty, the Release PR is
-built like any other PR, as today.
+built like any other PR, as today: the full test, mobile, feature-combination,
+enclave and Docker builds (~2.5 hours) on content main has already built. Its
+`release verify (no credentials)` check runs either way, whoever opened the PR.
 
 No ruleset changes: the `nightly` ruleset lets the admin role update the ref,
 and a fine-grained PAT acts as its owner, who holds that role.
