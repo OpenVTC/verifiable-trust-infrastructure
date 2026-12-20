@@ -245,6 +245,15 @@ pub fn format_entry_attestation_grants(entry: &AclEntryResponse) -> String {
 /// - `capabilityOutsideCeiling`: only an `initiator` or `application` entry
 ///   holds such a grant (VTI-ACL-111); an administrator holds the capability by
 ///   its role.
+///
+/// A refusal carrying [`vta_sdk::acl::ATTESTATION_GRANT_FIX_NAMED`] is returned
+/// unchanged: the VTA has already named the write that fixes it, and
+/// "ask an administrator to state the grant" would contradict it. That covers
+/// a restatement that changes no grant (nothing to remove), a grant that is
+/// not honoured (an administrator holding the capability restores it in two
+/// writes, removing it and stating it anew, never by stating it once), and a
+/// grant for an identity the VTA does not hold (removed, or left out of the
+/// write; no administrator can keep it).
 pub fn explain_attestation_grant_refusal(
     err: vta_sdk::error::VtaError,
     subject: &str,
@@ -262,6 +271,13 @@ pub fn explain_attestation_grant_refusal(
     let bin = crate::render::bin_name();
     let code = err.rejection_code().unwrap_or_default();
     let denied = matches!(err, VtaError::Forbidden(_)) || code == "permissionDenied";
+    if denied
+        && err
+            .to_string()
+            .contains(vta_sdk::acl::ATTESTATION_GRANT_FIX_NAMED)
+    {
+        return err.into();
+    }
     if denied {
         return format!(
             "{err}
@@ -938,6 +954,46 @@ mod tests {
             err.contains("--attestation-grant did:webvh:Qm:vtc.example"),
             "{err}"
         );
+    }
+
+    /// VTI-ACL-112: a refusal carrying the VTA's fix-named marker is not
+    /// followed by advice to ask an administrator to state the grants, whether
+    /// it arrives as `Forbidden` or as a `permissionDenied` rejection, and
+    /// whatever fix it names (a removal, or "leave it out"); a denial without
+    /// the marker still is.
+    #[test]
+    fn vti_acl_112_a_refusal_naming_its_fix_is_not_sent_to_an_administrator() {
+        use vta_sdk::acl::ATTESTATION_GRANT_FIX_NAMED as MARKER;
+        use vta_sdk::error::VtaError;
+        let grants = ["did:webvh:Qm:gone.example".to_string()];
+        let explain =
+            |err| explain_attestation_grant_refusal(err, "did:key:zSvc", None, &grants).to_string();
+        let named = format!(
+            "did:key:zSvc would carry a grant for did:webvh:Qm:gone.example, an identity this \
+             VTA does not hold. Leave it out of this write. {MARKER}"
+        );
+        for err in [
+            VtaError::Forbidden(named.clone()),
+            VtaError::Rejected {
+                code: "permissionDenied".into(),
+                message: named.clone(),
+                details: None,
+            },
+        ] {
+            let out = explain(err);
+            assert!(!out.contains("Ask such an administrator"), "{out}");
+            assert!(out.contains("Leave it out of this write"), "{out}");
+        }
+        for err in [
+            VtaError::Forbidden("refused (VTI-ACL-112)".into()),
+            VtaError::Rejected {
+                code: "permissionDenied".into(),
+                message: "refused --remove-attestation-grant (VTI-ACL-112)".into(),
+                details: None,
+            },
+        ] {
+            assert!(explain(err).contains("Ask such an administrator"));
+        }
     }
 
     // ── format_capabilities ────────────────────────────────────────
