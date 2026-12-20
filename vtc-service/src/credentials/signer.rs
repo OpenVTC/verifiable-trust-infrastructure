@@ -477,10 +477,11 @@ impl LocalSigner {
     /// primary key.
     ///
     /// Only for responses whose specification requires the service's
-    /// `assertionMethod` key: the `auth/oob` step 1 and step 2 responses
-    /// (sign-in contract C5), which a wallet verifies against this VTC's DID
-    /// document before showing anything to the member. Every other response
-    /// is operational and goes through
+    /// `assertionMethod` key: the attested exchange's `auth/oob` step 1 and
+    /// step 2 responses (`claim/0.2`, `prove/0.3`; sign-in contract C5),
+    /// served at key assurance level 1 only (VTI-KEY-087). The operational
+    /// exchange's (`claim/0.4`, `prove/0.6`) are operational, like every
+    /// other response, and go through
     /// [`sign_operational_response`](Self::sign_operational_response).
     pub async fn sign_attested_response(
         &self,

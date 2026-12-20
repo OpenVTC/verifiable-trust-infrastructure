@@ -360,7 +360,10 @@ async fn main() {
         Commands::Vta {
             command: VtaCommands::Restart,
         } => commands::vta::run_restart(&client).await,
-        Commands::Vta { .. } => unreachable!("VTA non-restart handled in pre-auth dispatch"),
+        Commands::Vta {
+            command: VtaCommands::Tasks { check },
+        } => vta_cli_common::commands::tasks::cmd_vta_tasks(&client, &check).await,
+        Commands::Vta { .. } => unreachable!("other VTA commands handled in pre-auth dispatch"),
         Commands::Health { fresh } => {
             commands::health::run(effective_url_override, &keyring_key, fresh).await
         }

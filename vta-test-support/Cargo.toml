@@ -59,6 +59,9 @@ tracing-subscriber = { workspace = true }
 wiremock = { workspace = true }
 # The REST client and the URL-direct provisioning the mock's own tests drive.
 vta-sdk = { path = "../vta-sdk", features = ["client", "provision-client"] }
+# `tests/cli_tasks.rs`: `pnm vta tasks` against a real VTA. Path-only, so
+# publishing strips it.
+vta-cli-common = { path = "../vta-cli-common" }
 
 [lints]
 workspace = true

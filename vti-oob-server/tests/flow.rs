@@ -1023,7 +1023,9 @@ async fn the_exchange_is_fixed_at_the_claim() {
 
 /// respond/0.3 belongs to the attested exchange: after prove/0.6 it is
 /// refused as `unsupportedVersion`, and at level 2 it is refused whatever
-/// the request; neither changes the request.
+/// the request; neither changes the request. Each refusal says what is
+/// served: at level 1, the one version this request is answered by; at
+/// level 2, the operational exchange (VTI-KEY-087).
 #[tokio::test]
 async fn respond_0_3_is_refused_as_unsupported_after_prove_0_6_and_at_level_2() {
     vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
@@ -1070,12 +1072,177 @@ async fn respond_0_3_is_refused_as_unsupported_after_prove_0_6_and_at_level_2() 
         )
         .await;
         assert_eq!(code(&rs), "unsupportedVersion", "{rs}");
+        let message = rs["payload"]["message"].as_str().unwrap_or_default();
+        if attested {
+            // Level 1 serves respond/0.3, just not for this request.
+            assert!(
+                message.contains(&format!("identified with {}", t2("prove")))
+                    && message.contains(&format!("answered only by {}", t2("respond")))
+                    && message.contains(&t2("grant")),
+                "names the version this request is answered by: {rs}"
+            );
+            assert!(
+                !message.contains("answers only"),
+                "does not claim respond/0.3 is unserved: {rs}"
+            );
+        } else {
+            assert!(
+                message.contains(&format!(
+                    "answers only {}, {} and {}",
+                    t2("claim"),
+                    t2("prove"),
+                    t2("respond")
+                )),
+                "names the exchange served: {rs}"
+            );
+        }
         let rec = vti_oob_server::load::<Only>(&h.ks, &id)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(rec.state, vti_oob_server::OobState::Identified);
     }
+}
+
+/// VTI-KEY-087: a request begun with the attested exchange while the service
+/// was at level 1 cannot finish once it is at level 2. Its next attested
+/// step is refused as `unsupportedVersion` and changes nothing; a step of the
+/// operational exchange on it is the other exchange, refused and declined.
+/// It fails closed and is never accepted: the wallet starts again.
+#[tokio::test]
+async fn an_attested_request_in_flight_across_an_upgrade_to_level_2_fails_closed() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let load = |h: &NetworkHost, id: &str| {
+        let ks = h.ks.clone();
+        let id = id.to_string();
+        async move {
+            vti_oob_server::load::<Only>(&ks, &id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+
+    // Claimed with claim/0.2 at level 1; the service then moves to level 2.
+    let (mut h, _dir) = host_at(&[alice], true).await;
+    let (k_b, k_a) = (did_key(33), did_key(34));
+    let (id, s1, _, number) = open_and_claim(&h, &k_b, &k_a, &t("claim")).await;
+    assert_eq!(s1["proof"]["proofPurpose"], "assertionMethod", "{s1}");
+    h.attested = false;
+    let identify = doc(
+        alice,
+        "identify",
+        json!({ "requestId": id, "approverKey": k_a, "enteredNumber": number }),
+        None,
+        "authentication",
+    );
+    let (p, _) = send(
+        &h,
+        doc(
+            &k_a,
+            "prove",
+            json!({ "identify": identify }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        None,
+    )
+    .await;
+    assert_eq!(code(&p), "unsupportedVersion", "{p}");
+    assert_eq!(load(&h, &id).await.state, vti_oob_server::OobState::Claimed);
+    let identify = typed(
+        alice,
+        &t2("identify"),
+        json!({ "requestId": id, "approverKey": k_a, "enteredNumber": number }),
+        None,
+        "authentication",
+    );
+    let (p, _) = send(
+        &h,
+        typed(
+            &k_a,
+            &t2("prove"),
+            json!({ "identify": identify }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        None,
+    )
+    .await;
+    assert_eq!(code(&p), "auth/oob:notAuthorized", "{p}");
+    assert_eq!(
+        load(&h, &id).await.state,
+        vti_oob_server::OobState::Declined
+    );
+
+    // Identified with prove/0.3 at level 1; the service then moves to level 2.
+    let (mut h, _dir) = host_at(&[alice], true).await;
+    let (id, s2, k_b, k_a) = claim_then_prove(
+        &h,
+        alice,
+        (35, 36),
+        &t("claim"),
+        &t("prove"),
+        &t("identify"),
+    )
+    .await;
+    assert_eq!(s2["payload"]["identifiedAs"], alice, "{s2}");
+    h.attested = false;
+    let grant = |task: &str, purpose: Option<&str>| {
+        let mut payload = json!({
+            "requestId": id,
+            "decision": "approve",
+            "sessionKey": k_b,
+            "approverKey": k_a,
+            "origin": ORIGIN,
+            "contextDigest": vti_oob_server::context_digest(&s2).unwrap(),
+            "sessionEndsAt": vti_oob_server::rfc3339(now_epoch() + 600),
+            "signingScope": [SCOPE],
+        });
+        if let Some(purpose) = purpose {
+            payload["purpose"] = json!(purpose);
+        }
+        typed(alice, task, payload, None, "assertionMethod")
+    };
+    let (rs, _) = send(
+        &h,
+        doc(
+            &k_a,
+            "respond",
+            json!({ "grant": grant(&t("grant"), None) }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        None,
+    )
+    .await;
+    assert_eq!(code(&rs), "unsupportedVersion", "{rs}");
+    assert_eq!(
+        load(&h, &id).await.state,
+        vti_oob_server::OobState::Identified
+    );
+    let (rs, _) = send(
+        &h,
+        typed(
+            &k_a,
+            &t2("respond"),
+            json!({ "grant": grant(&t2("grant"), Some("login")) }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        None,
+    )
+    .await;
+    assert_eq!(code(&rs), "auth/oob:notAuthorized", "{rs}");
+    assert_eq!(
+        load(&h, &id).await.state,
+        vti_oob_server::OobState::Declined
+    );
 }
 
 /// A cancel of a request nobody has claimed — no step signed yet — is signed

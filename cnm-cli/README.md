@@ -129,6 +129,23 @@ cnm -c acme keys list
 cnm community status
 ```
 
+### What the community serves
+
+```sh
+cnm community tasks                                  # every Trust Task, by family
+cnm community tasks --check rooms/owner/retire/0.1   # served or missing
+cnm community tasks --check vtc/groups/create        # which versions are served
+```
+
+Asks the community's VTC (`trust-task-discovery`), which answers from its own
+dispatch table. The request is signed as this community profile's identity and
+addressed to the VTC (`--vtc-did`, else the profile's — `cnm community
+set-vtc`), over the transport `--transport` picks; the VTC answers any caller
+its ACL knows. Checks take the short form or the full Type URI; a bare slug
+lists the versions served. Any missing check exits `3`. A malformed check exits `4`
+before the VTC is reached. `--json` is the same shape as `pnm vta tasks`, with
+`"node": "VTC"`.
+
 ### Delete a community
 
 ```sh
@@ -243,6 +260,7 @@ cnm config update --community-vta-name "My VTA" --public-url "https://vta.exampl
 | `community add`           | Add a new community interactively          |
 | `community delete <slug>` | Delete a local community connection        |
 | `community status`        | Show active community info and auth status |
+| `community tasks [--check <type>]…` | List the Trust Tasks the community's VTC serves, or check for specific ones (exit 3 if any is not served) |
 
 ### Authentication
 
