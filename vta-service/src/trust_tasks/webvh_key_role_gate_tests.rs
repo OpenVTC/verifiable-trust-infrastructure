@@ -159,3 +159,56 @@ async fn the_gate_is_no_oracle_for_a_caller_outside_the_context() {
         assert_eq!(code, unknown, "{uri}");
     }
 }
+
+/// The `level` an identity's summary reports (`vta/dids/get`, `list`) is
+/// what its current document declares (VTI-KEY-194, VTI-KEY-197), read from
+/// the same log the gates above read — so the summary and the gates cannot
+/// disagree about which line an identity is on.
+#[tokio::test]
+async fn the_summary_level_is_the_documents_declared_level() {
+    use crate::operations::dids::{DidStores, get};
+    let (state, _dir) = build_signing_test_app_state().await;
+    let auth = admin_claims_for_context(CTX);
+    let level = |did: String| {
+        let state = &state;
+        let auth = &auth;
+        async move {
+            get(DidStores::from_state(state), auth, &did)
+                .await
+                .unwrap()
+                .expect("held")
+                .level
+        }
+    };
+    assert_eq!(level(seed(&state, "QmSingle", level_one).await).await, 1);
+    assert_eq!(level(seed(&state, "QmRoles", level_two).await).await, 2);
+    fn recoverable(did: &str) -> Value {
+        let mut doc = level_two(did);
+        doc["keyAssurance"] = json!({ "level": 3, "recoveryCommitment": "zQmCommit" });
+        doc
+    }
+    assert_eq!(level(seed(&state, "QmThree", recoverable).await).await, 3);
+}
+
+/// A `keyAssurance` the VTA cannot read is a fault it reports, not a level-1
+/// identity it guesses (CONVENTIONS §3.1).
+#[tokio::test]
+async fn an_unreadable_declaration_is_not_reported_as_level_1() {
+    use crate::operations::dids::{DidStores, get};
+    let (state, _dir) = build_signing_test_app_state().await;
+    fn unreadable(did: &str) -> Value {
+        let mut doc = level_one(did);
+        doc["keyAssurance"] = json!({ "level": 9 });
+        doc
+    }
+    let did = seed(&state, "QmBad", unreadable).await;
+    assert!(
+        get(
+            DidStores::from_state(&state),
+            &admin_claims_for_context(CTX),
+            &did
+        )
+        .await
+        .is_err()
+    );
+}
