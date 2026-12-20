@@ -40,7 +40,7 @@ pub(crate) struct PartyCrypto {
     pub key_assurance_level: Option<u8>,
     /// Why the declaration could not be read, when it could not.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub key_assurance_error: Option<String>,
+    pub level_declaration_error: Option<String>,
     /// Whether the document lists `keyRoles` (a key-role identity).
     pub key_roles: bool,
     /// `cryptoPosture` as declared; `None` when absent or unknown.
@@ -249,7 +249,7 @@ fn posture_hint(did: &str) -> String {
 pub(crate) fn summarize_party(doc: &Document, upgrade_command_available: bool) -> PartyCrypto {
     let did = doc.id.to_string();
     let json = serde_json::to_value(doc).unwrap_or(Value::Null);
-    let (key_assurance_level, key_assurance_error) = match read_declaration(&json) {
+    let (key_assurance_level, level_declaration_error) = match read_declaration(&json) {
         Ok(d) => (Some(d.level.number()), None),
         Err(e) => (None, Some(e.to_string())),
     };
@@ -272,7 +272,7 @@ pub(crate) fn summarize_party(doc: &Document, upgrade_command_available: bool) -
     let mut party = PartyCrypto {
         did,
         key_assurance_level,
-        key_assurance_error,
+        level_declaration_error,
         key_roles,
         declared_posture: report.declared,
         effective_posture: report.effective,
@@ -324,7 +324,7 @@ pub(crate) fn party_verdict(p: &PartyCrypto, upgrade_command_available: bool) ->
             p.posture_gaps.join("; ")
         ));
     }
-    if let Some(e) = &p.key_assurance_error {
+    if let Some(e) = &p.level_declaration_error {
         line.push_str(&format!("; keyAssurance unreadable: {e}"));
     }
     line
