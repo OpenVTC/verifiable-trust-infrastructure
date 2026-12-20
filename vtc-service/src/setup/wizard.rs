@@ -1626,7 +1626,10 @@ async fn connect_setup_client(
 /// connect. That is safe: vta-sdk's connects are cancel-safe (its
 /// `connect_teardown`), tearing down whatever the dropped connect had started
 /// and making the next connect for the same DID (the next attempt, or the
-/// provisioning) wait for that first, so it never meets a leftover socket.
+/// provisioning) wait until that teardown has ended and the dropped connect's
+/// websocket transport has exited, so it never meets a leftover socket. That
+/// wait is bounded by the transport's own dial timeouts (up to a minute), and
+/// a next attempt still under its own `CONNECT_TIMEOUT` may spend it there.
 async fn connect_client(
     resolved: &ResolvedVta,
     did: &str,
