@@ -61,6 +61,7 @@ pub(crate) async fn run(
                 context.as_deref(),
                 did.as_deref(),
                 as_session,
+                mediator.as_deref().or(mediator_hint),
                 &mut Star::none(),
                 None,
             )?;
@@ -123,6 +124,7 @@ pub(crate) async fn run(
                 context.as_deref(),
                 did.as_deref(),
                 as_session,
+                mediator.as_deref().or(mediator_hint),
                 &mut star,
                 Some(&mut screen.terminal),
             );
@@ -241,12 +243,14 @@ fn grant_role_wire(role: GrantRole) -> &'static str {
 
 /// Pick the identity: `--as-session`; else the DIDs `--context` and `--did`
 /// narrow to; else every context DID. One candidate is taken, several are
-/// asked about.
+/// asked about, in the order [`arrange`] gives them for `mediator` (the DID
+/// the console will connect to, when known).
 fn choose(
     choices: &[IdentityChoice],
     context: Option<&str>,
     did: Option<&str>,
     as_session: bool,
+    mediator: Option<&str>,
     star: &mut Star,
     terminal: Option<&mut DefaultTerminal>,
 ) -> Result<IdentityChoice, Box<dyn std::error::Error>> {
@@ -264,9 +268,10 @@ fn choose(
         1 => Ok(candidates[0].clone()),
         // Asked about only when nothing narrowed the choice: the whole list,
         // pnm's own session included.
-        _ if context.is_none() && did.is_none() => ask(&choices, star, terminal),
+        _ if context.is_none() && did.is_none() => ask(&choices, mediator, star, terminal),
         _ => ask(
             &candidates.into_iter().cloned().collect::<Vec<_>>(),
+            mediator,
             star,
             terminal,
         ),
@@ -308,35 +313,157 @@ fn first(
     })
 }
 
-/// The line a choice shows as, and is searched by: its label, its detail, and
-/// its DID where the detail does not already carry it.
+/// Where a choice is listed, in this order. Which DID is the mediator's
+/// administrator (its `admin_did`) is in the mediator's own configuration and
+/// nothing pnm can read says it, so [`Group::Admin`] is a guess, kept simple:
+///
+/// - **likely mediator admins**: a DID whose last path segment is `admin`
+///   (`did:webvh:…:example.com:admin`), or any DID in the mediator's context —
+///   the context holding the mediator's own DID (`--mediator`, else pnm's
+///   configured mediator) — since a VTA that runs a mediator keeps its admin
+///   there;
+/// - **contexts**: every other context DID, each context's own DID first;
+/// - **this pnm session**: pnm's own DID;
+/// - **rooms and groups**: per-resource DIDs — those with a `room-dids` or
+///   `group-dids` path segment, or in a context whose id ends `/rooms` or
+///   `/groups`. Last whatever else they match: there are many, and they are
+///   rarely what a console is opened as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Group {
+    Admin,
+    Context,
+    Session,
+    Resource,
+}
+
+impl Group {
+    fn of(c: &IdentityChoice, mediator_context: Option<&str>) -> Self {
+        let did = c.did.as_deref().unwrap_or_default();
+        let segments = || did.split(':').skip(3);
+        if c.id == SESSION_CHOICE {
+            Group::Session
+        } else if segments().any(|s| s == "room-dids" || s == "group-dids")
+            || c.id.ends_with("/rooms")
+            || c.id.ends_with("/groups")
+        {
+            Group::Resource
+        } else if segments().last() == Some("admin") || mediator_context == Some(c.id.as_str()) {
+            Group::Admin
+        } else {
+            Group::Context
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Group::Admin => "likely mediator admins",
+            Group::Context => "contexts",
+            Group::Session => "this pnm session",
+            Group::Resource => "rooms and groups (per-resource DIDs)",
+        }
+    }
+}
+
+/// `choices` in the order they are offered, each with its [`Group`]: by
+/// group, and in their own order within one. `mediator` is the mediator's DID
+/// when known; the context holding it is the mediator's.
+fn arrange(choices: &[IdentityChoice], mediator: Option<&str>) -> Vec<(IdentityChoice, Group)> {
+    let mediator_context = mediator.and_then(|m| {
+        choices
+            .iter()
+            .find(|c| c.id != SESSION_CHOICE && c.did.as_deref() == Some(m))
+            .map(|c| c.id.as_str())
+    });
+    let mut arranged: Vec<(IdentityChoice, Group)> = choices
+        .iter()
+        .map(|c| (c.clone(), Group::of(c, mediator_context)))
+        .collect();
+    // Stable: the order within a group is the list's own.
+    arranged.sort_by_key(|(_, g)| *g);
+    arranged
+}
+
+/// What the context column shows for a choice.
+fn context_column(c: &IdentityChoice) -> &str {
+    if c.id == SESSION_CHOICE {
+        "pnm's own key"
+    } else {
+        &c.id
+    }
+}
+
+/// The longest DID a row shows whole; a longer one keeps its start (the
+/// method) and its end (the host and path that tell DIDs apart).
+const DID_COLUMN: usize = 48;
+
+/// `did` cut to [`DID_COLUMN`] characters with `…` in the middle.
+fn short_did(did: &str) -> String {
+    let len = did.chars().count();
+    if len <= DID_COLUMN {
+        return did.to_string();
+    }
+    let head = (DID_COLUMN - 1) / 2;
+    let tail = DID_COLUMN - 1 - head;
+    let start: String = did.chars().take(head).collect();
+    let end: String = did.chars().skip(len - tail).collect();
+    format!("{start}…{end}")
+}
+
+/// One choice as one line: `label · context · DID`, the DID shortened. Used
+/// where a choice is named in passing, such as "connecting as …".
 fn choice_line(c: &IdentityChoice) -> String {
-    let mut line = c.label.clone();
-    if let Some(d) = &c.detail {
-        line.push_str(&format!("  ({d})"));
-    }
-    if let Some(did) = &c.did
-        && !c
-            .detail
-            .as_deref()
-            .is_some_and(|d| d.contains(did.as_str()))
-    {
-        line.push_str(&format!("  {did}"));
-    }
-    line
+    let did = c.did.as_deref().map(short_did).unwrap_or_default();
+    format!("{} · {} · {did}", c.label, context_column(c))
+}
+
+/// The picker's rows for `arranged`: every row `label · context · DID`, the
+/// first two padded to a common width (up to a cap, so one long name does not
+/// push every DID off screen), the DID shortened; the full DID is still
+/// searched. Each row is in its group's section.
+fn choice_items(arranged: &[(IdentityChoice, Group)]) -> Vec<crate::picker::Item> {
+    const CAP: usize = 32;
+    let width = |f: &dyn Fn(&IdentityChoice) -> usize| {
+        arranged
+            .iter()
+            .map(|(c, _)| f(c))
+            .max()
+            .unwrap_or(0)
+            .min(CAP)
+    };
+    let label_w = width(&|c| c.label.chars().count());
+    let context_w = width(&|c| context_column(c).chars().count());
+    arranged
+        .iter()
+        .map(|(c, group)| {
+            let did = c.did.as_deref().unwrap_or_default();
+            crate::picker::Item {
+                text: format!(
+                    "{:<label_w$} · {:<context_w$} · {}",
+                    c.label,
+                    context_column(c),
+                    short_did(did)
+                ),
+                hidden: did.to_string(),
+                section: Some(group.title().to_string()),
+            }
+        })
+        .collect()
 }
 
 fn ask(
     choices: &[IdentityChoice],
+    mediator: Option<&str>,
     star: &mut Star,
     terminal: Option<&mut DefaultTerminal>,
 ) -> Result<IdentityChoice, Box<dyn std::error::Error>> {
     const PROMPT: &str = "Open the mediator console as";
-    let lines: Vec<String> = choices.iter().map(choice_line).collect();
-    let starred = star.position_in(choices);
+    let arranged = arrange(choices, mediator);
+    let items = choice_items(&arranged);
+    let choices: Vec<IdentityChoice> = arranged.into_iter().map(|(c, _)| c).collect();
+    let starred = star.position_in(&choices);
     let picked = match terminal {
-        Some(terminal) => crate::picker::pick_on(terminal, PROMPT, &lines, 0, starred),
-        None => crate::picker::pick(PROMPT, &lines, 0, starred),
+        Some(terminal) => crate::picker::pick_on(terminal, PROMPT, &items, 0, starred),
+        None => crate::picker::pick(PROMPT, &items, 0, starred),
     };
     star.set(picked.starred.and_then(|i| choices[i].did.clone()));
     Ok(choices[picked.choice?].clone())
@@ -559,19 +686,13 @@ impl IdentitySource for VtaIdentitySource<'_> {
             .map_err(|e| ConsoleError::Identity(format!("listing contexts: {e}")))?;
         let mut choices = Vec::new();
         for c in contexts.contexts {
-            let dids = self.context_dids(&c.id, c.did.as_deref()).await?;
-            let several = dids.len() > 1;
-            for did in dids {
+            for did in self.context_dids(&c.id, c.did.as_deref()).await? {
                 choices.push(IdentityChoice {
                     id: c.id.clone(),
                     label: c.name.clone(),
-                    // With several DIDs in one context, the DID is what tells
-                    // the choices apart.
-                    detail: Some(if several {
-                        format!("{did} — context {}", c.id)
-                    } else {
-                        format!("context {}", c.id)
-                    }),
+                    // The DID is its own field: the picker shows it beside
+                    // the context, the same way for every choice.
+                    detail: Some(format!("context {}", c.id)),
                     did: Some(did),
                 });
             }
@@ -748,22 +869,146 @@ mod tests {
         }
     }
 
+    const ROOM: &str =
+        "did:webvh:QmScidScidScidScidScidScidScid:rooms.example.com:room-dids:0f3a9c";
+
     #[test]
-    fn a_choice_line_carries_the_did_once() {
-        // Searchable by DID even when the detail names only the context.
-        let c = IdentityChoice {
-            detail: Some("context admin".into()),
-            ..choice("admin")
-        };
-        assert_eq!(choice_line(&c), "admin  (context admin)  did:example:admin");
-        let c = IdentityChoice {
-            detail: Some("did:example:admin — context admin".into()),
-            ..choice("admin")
-        };
+    fn every_row_has_one_layout() {
+        let arranged = vec![
+            (
+                IdentityChoice {
+                    label: "Admin".into(),
+                    detail: Some("context admin".into()),
+                    ..in_context("admin", "did:webvh:Qm:ex.com:admin")
+                },
+                Group::Admin,
+            ),
+            (
+                IdentityChoice {
+                    label: "Verifiable Data Rooms".into(),
+                    // A detail that carries the DID changes nothing.
+                    detail: Some(format!("{ROOM} — context vdr/rooms")),
+                    ..in_context("vdr/rooms", ROOM)
+                },
+                Group::Resource,
+            ),
+            (choice(SESSION_CHOICE), Group::Session),
+        ];
+        let items = choice_items(&arranged);
+        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
         assert_eq!(
-            choice_line(&c),
-            "admin  (did:example:admin — context admin)"
+            texts,
+            [
+                "Admin                 · admin         · did:webvh:Qm:ex.com:admin",
+                "Verifiable Data Rooms · vdr/rooms     · did:webvh:QmScidScidSci…ple.com:room-dids:0f3a9c",
+                "pnm-session           · pnm's own key · did:example:pnm-session",
+            ]
         );
+        // Every row is three columns, its DID last, shown once.
+        for (item, (c, _)) in items.iter().zip(&arranged) {
+            assert_eq!(item.text.matches(" · ").count(), 2, "{}", item.text);
+            assert_eq!(item.hidden, c.did.clone().unwrap());
+        }
+        assert_eq!(items[0].section.as_deref(), Some(Group::Admin.title()));
+    }
+
+    #[test]
+    fn a_long_did_is_shortened_in_the_middle_and_still_found_whole() {
+        assert_eq!(short_did("did:key:z6Mkshort"), "did:key:z6Mkshort");
+        let short = short_did(ROOM);
+        assert_eq!(short.chars().count(), DID_COLUMN);
+        assert!(short.starts_with("did:webvh:QmScid") && short.ends_with("room-dids:0f3a9c"));
+        assert!(!short.contains(ROOM));
+        let items = choice_items(&[(in_context("vdr/rooms", ROOM), Group::Resource)]);
+        // The middle of the DID is not shown, yet the search finds it, and the
+        // whole DID too.
+        let middle = "scidscidscidscidscidscid:rooms";
+        assert!(!items[0].text.to_lowercase().contains(middle));
+        assert_eq!(crate::picker::filter(&items, middle), [0]);
+        assert_eq!(crate::picker::filter(&items, ROOM), [0]);
+        assert!(crate::picker::filter(&items, "not-there").is_empty());
+        assert_eq!(
+            choice_line(&in_context("vdr/rooms", ROOM)),
+            format!("vdr/rooms · vdr/rooms · {short}")
+        );
+    }
+
+    #[test]
+    fn admins_come_first_and_rooms_and_groups_last() {
+        let choices = vec![
+            in_context("vdr/rooms", ROOM),
+            in_context("prohuman/groups", "did:webvh:Qm:ex.com:groups:7"),
+            in_context("prohuman", "did:webvh:Qm:ex.com:group-dids:8"),
+            choice(SESSION_CHOICE),
+            in_context("billing", "did:webvh:Qm:ex.com:billing"),
+            in_context("ops", "did:webvh:Qm:ex.com:admin"),
+            in_context("mediator", "did:webvh:Qm:med.example.com"),
+            in_context("mediator", "did:webvh:Qm:med.example.com:operator"),
+            in_context("payments", "did:webvh:Qm:ex.com:payments"),
+        ];
+        let order = |mediator| {
+            arrange(&choices, mediator)
+                .into_iter()
+                .map(|(c, g)| (c.did.unwrap(), g))
+                .collect::<Vec<_>>()
+        };
+        let session = format!("did:example:{SESSION_CHOICE}");
+        let expect = |rows: &[(&str, Group)]| {
+            rows.iter()
+                .map(|(d, g)| (d.to_string(), *g))
+                .collect::<Vec<_>>()
+        };
+        // With the mediator's DID known, its whole context is a likely admin.
+        assert_eq!(
+            order(Some("did:webvh:Qm:med.example.com")),
+            expect(&[
+                ("did:webvh:Qm:ex.com:admin", Group::Admin),
+                ("did:webvh:Qm:med.example.com", Group::Admin),
+                ("did:webvh:Qm:med.example.com:operator", Group::Admin),
+                ("did:webvh:Qm:ex.com:billing", Group::Context),
+                ("did:webvh:Qm:ex.com:payments", Group::Context),
+                (&session, Group::Session),
+                (ROOM, Group::Resource),
+                ("did:webvh:Qm:ex.com:groups:7", Group::Resource),
+                ("did:webvh:Qm:ex.com:group-dids:8", Group::Resource),
+            ])
+        );
+        // Without it, only a DID ending `:admin` is.
+        assert_eq!(
+            order(None),
+            expect(&[
+                ("did:webvh:Qm:ex.com:admin", Group::Admin),
+                ("did:webvh:Qm:ex.com:billing", Group::Context),
+                ("did:webvh:Qm:med.example.com", Group::Context),
+                ("did:webvh:Qm:med.example.com:operator", Group::Context),
+                ("did:webvh:Qm:ex.com:payments", Group::Context),
+                (&session, Group::Session),
+                (ROOM, Group::Resource),
+                ("did:webvh:Qm:ex.com:groups:7", Group::Resource),
+                ("did:webvh:Qm:ex.com:group-dids:8", Group::Resource),
+            ])
+        );
+        // `admin` as the method-specific id or the host is not a path segment.
+        assert_eq!(
+            Group::of(&in_context("x", "did:web:admin"), None),
+            Group::Context
+        );
+    }
+
+    #[test]
+    fn the_star_is_found_in_the_arranged_order() {
+        // The star is pinned by the picker, so arranging must not lose it.
+        let choices = vec![
+            in_context("vdr/rooms", ROOM),
+            in_context("ops", "did:webvh:Qm:ex.com:admin"),
+        ];
+        let arranged: Vec<IdentityChoice> = arrange(&choices, None)
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect();
+        let mut star = Star::none();
+        star.set(Some(ROOM.into()));
+        assert_eq!(star.position_in(&arranged), Some(1));
     }
 
     #[test]
