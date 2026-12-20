@@ -1,0 +1,307 @@
+use super::*;
+
+const BASE: &str = r#"
+[server]
+public_url = "https://signin.example.org"
+listen = "0.0.0.0:8443"
+trusted_proxies = ["10.0.0.0/8"]
+
+[identity]
+service_did = "did:webvh:QmSCID:signin.example.org"
+service_name = "Example sign-in"
+
+[store]
+data_dir = "/var/lib/vti-oidc-provider"
+
+[secrets]
+keyring_service = "vti-oidc-provider"
+
+[admission]
+allow_file = "/etc/vti-oidc-provider/allow.toml"
+"#;
+
+const CLIENT: &str = r#"
+[[clients]]
+client_id = "app-1"
+client_secret_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+redirect_uris = ["https://app.example.org/oidc/callback"]
+"#;
+
+fn parse(raw: &str) -> anyhow::Result<ProviderConfig> {
+    ProviderConfig::from_toml_str(raw)
+}
+
+fn err_of(raw: &str) -> String {
+    parse(raw).expect_err("must be refused").to_string()
+}
+
+fn with_server(line: &str) -> String {
+    BASE.replace(
+        "public_url = \"https://signin.example.org\"",
+        &format!("public_url = \"{line}\""),
+    )
+}
+
+#[test]
+fn a_valid_file_parses_with_the_documented_defaults() {
+    let config = parse(&format!("{BASE}{CLIENT}")).expect("parses");
+    assert_eq!(config.server.link_host, "link.trustoverip.org");
+    assert_eq!(config.tokens, TokensConfig::default());
+    assert_eq!(config.tokens.code_ttl_secs, 60);
+    assert_eq!(config.tokens.session_max_secs, 3600);
+    let client = &config.clients[0];
+    assert_eq!(client.token_endpoint_auth_method, "client_secret_basic");
+    assert_eq!(client.id_token_signed_response_alg, "ES256");
+    assert_eq!(client.email, "none");
+    assert!(!client.refresh_tokens && !client.groups);
+    assert_eq!(client.sector().as_deref(), Some("app.example.org"));
+}
+
+#[test]
+fn config_refuses_http_public_url() {
+    let err = err_of(&with_server("http://signin.example.org"));
+    assert!(err.contains("must be https"), "{err}");
+}
+
+#[test]
+fn config_refuses_a_port() {
+    for url in [
+        "https://signin.example.org:8443",
+        "https://signin.example.org:443",
+    ] {
+        let err = err_of(&with_server(url));
+        assert!(err.contains("must not carry a port"), "{url}: {err}");
+    }
+}
+
+#[test]
+fn the_public_url_is_the_bare_origin_the_issuer_is_exactly() {
+    for url in [
+        "https://signin.example.org/",
+        "https://signin.example.org/oidc",
+        "https://signin.example.org?x=1",
+        "https://user@signin.example.org",
+    ] {
+        parse(&with_server(url)).expect_err(url);
+    }
+    let err = err_of(&with_server("https://203.0.113.9"));
+    assert!(err.contains("DNS host"), "{err}");
+    let err = err_of(&with_server("https://Signin.Example.org"));
+    assert!(err.contains("must be written as"), "{err}");
+}
+
+#[test]
+fn config_refuses_world_readable_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let passphrase = dir.path().join("passphrase");
+    std::fs::write(&passphrase, "correct horse\n").unwrap();
+    let raw = BASE.replace(
+        "keyring_service = \"vti-oidc-provider\"",
+        &format!(
+            "backend = \"encrypted_file\"\n[secrets.encrypted_file]\nkek = {{ source = \"passphrase\", file = \"{}\" }}",
+            passphrase.display()
+        ),
+    );
+    let config = parse(&raw).expect("parses: the modes are a file check");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&passphrase, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let errors = config.validate_files();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains("readable by others"), "{errors:?}");
+
+        std::fs::set_permissions(&passphrase, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(config.validate_files().is_empty());
+    }
+    #[cfg(not(unix))]
+    let _ = config;
+}
+
+#[test]
+fn config_refuses_a_config_seed_secret_store() {
+    let raw = BASE.replace(
+        "keyring_service = \"vti-oidc-provider\"",
+        "backend = \"config_seed\"\nseed = \"00\"",
+    );
+    let err = err_of(&raw);
+    assert!(err.contains("provider.toml"), "{err}");
+}
+
+#[test]
+fn config_refuses_an_rs256_client() {
+    let raw = format!("{BASE}{CLIENT}id_token_signed_response_alg = \"RS256\"\n");
+    let err = err_of(&raw);
+    assert!(err.contains("RS256 is not offered"), "{err}");
+    for ok in OFFERED_ID_TOKEN_ALGS {
+        let raw = format!("{BASE}{CLIENT}id_token_signed_response_alg = \"{ok}\"\n");
+        parse(&raw).expect(ok);
+    }
+    let raw = format!("{BASE}{CLIENT}id_token_signed_response_alg = \"PS256\"\n");
+    assert!(err_of(&raw).contains("must be one of"));
+}
+
+#[test]
+fn config_refuses_unknown_keys() {
+    let err = err_of(&format!("{BASE}colour = \"blue\"\n"));
+    assert!(err.contains("colour"), "{err}");
+    let raw = BASE.replace("listen =", "lisen = \"x\"\nlisten =");
+    assert!(err_of(&raw).contains("lisen"));
+    // `SecretsConfig` accepts unknown keys itself; the whole-file pass catches them.
+    let raw = BASE.replace(
+        "keyring_service = \"vti-oidc-provider\"",
+        "keyring_service = \"vti-oidc-provider\"\nkeyring_servce = \"typo\"",
+    );
+    assert!(err_of(&raw).contains("keyring_servce"));
+    let raw = format!("{BASE}{CLIENT}extra = 1\n");
+    assert!(err_of(&raw).contains("extra"));
+}
+
+#[test]
+fn config_requires_a_sector_identifier_for_redirects_on_several_hosts() {
+    let two_hosts = format!("{BASE}{CLIENT}").replace(
+        "redirect_uris = [\"https://app.example.org/oidc/callback\"]",
+        "redirect_uris = [\"https://app.example.org/cb\", \"https://other.example.net/cb\"]",
+    );
+    let err = err_of(&two_hosts);
+    assert!(err.contains("sector_identifier"), "{err}");
+    let named = format!("{two_hosts}sector_identifier = \"app.example.org\"\n");
+    parse(&named).expect("a named sector is accepted");
+    let bad = format!("{two_hosts}sector_identifier = \"https://app.example.org/x\"\n");
+    assert!(err_of(&bad).contains("host name"));
+}
+
+#[test]
+fn config_refuses_a_link_host_on_the_provider_domain() {
+    for host in ["signin.example.org", "example.org", "localhost"] {
+        let raw = BASE.replace(
+            "listen = \"0.0.0.0:8443\"",
+            &format!("listen = \"0.0.0.0:8443\"\nlink_host = \"{host}\""),
+        );
+        let err = err_of(&raw);
+        assert!(err.contains("server.link_host"), "{host}: {err}");
+    }
+    let raw = BASE.replace(
+        "listen = \"0.0.0.0:8443\"",
+        "listen = \"0.0.0.0:8443\"\nlink_host = \"link.example.net\"",
+    );
+    parse(&raw).expect("a separate host is accepted");
+}
+
+#[test]
+fn require_pkce_defaults_to_true() {
+    let config = parse(&format!("{BASE}{CLIENT}")).unwrap();
+    assert!(config.clients[0].require_pkce);
+    let off = format!("{BASE}{CLIENT}require_pkce = false\n");
+    assert!(!parse(&off).unwrap().clients[0].require_pkce);
+}
+
+#[test]
+fn a_public_client_always_requires_pkce_and_holds_no_secret() {
+    let public = r#"
+[[clients]]
+client_id = "spa"
+token_endpoint_auth_method = "none"
+redirect_uris = ["https://spa.example.org/cb"]
+"#;
+    let config = parse(&format!("{BASE}{public}")).expect("public client");
+    assert!(config.clients[0].is_public() && config.clients[0].require_pkce);
+    let err = err_of(&format!("{BASE}{public}require_pkce = false\n"));
+    assert!(err.contains("always requires PKCE"), "{err}");
+    let err = err_of(&format!(
+        "{BASE}{public}client_secret_sha256 = \"{}\"\n",
+        "0".repeat(64)
+    ));
+    assert!(err.contains("holds no secret"), "{err}");
+}
+
+#[test]
+fn a_confidential_client_needs_a_well_formed_digest() {
+    let none = r#"
+[[clients]]
+client_id = "app-1"
+redirect_uris = ["https://app.example.org/cb"]
+"#;
+    assert!(err_of(&format!("{BASE}{none}")).contains("client_secret_sha256"));
+    let short = format!("{BASE}{none}client_secret_sha256 = \"abc\"\n");
+    assert!(err_of(&short).contains("64 lowercase hex"));
+    let upper = format!(
+        "{BASE}{none}client_secret_sha256 = \"{}\"\n",
+        "A".repeat(64)
+    );
+    assert!(err_of(&upper).contains("64 lowercase hex"));
+}
+
+#[test]
+fn config_refuses_an_http_redirect_uri() {
+    for uri in [
+        "http://app.example.org/cb",
+        "https://app.example.org/cb#frag",
+        "https://app.example.org/*",
+        "/relative",
+        "myapp://callback",
+    ] {
+        let raw = format!("{BASE}{CLIENT}").replace("https://app.example.org/oidc/callback", uri);
+        parse(&raw).expect_err(uri);
+    }
+}
+
+#[test]
+fn a_duplicate_client_id_and_an_empty_redirect_list_are_refused() {
+    let twice = format!("{BASE}{CLIENT}{CLIENT}");
+    assert!(err_of(&twice).contains("appears twice"));
+    let none = format!("{BASE}{CLIENT}").replace(
+        "redirect_uris = [\"https://app.example.org/oidc/callback\"]",
+        "redirect_uris = []",
+    );
+    assert!(err_of(&none).contains("redirect_uris must not be empty"));
+}
+
+#[test]
+fn a_synthetic_email_needs_its_domain() {
+    let raw = format!("{BASE}{CLIENT}email = \"synthetic\"\n");
+    assert!(err_of(&raw).contains("synthetic_email_domain"));
+    let ok = format!("{raw}synthetic_email_domain = \"users.signin.example.org\"\n");
+    parse(&ok).expect("accepted");
+    let bad = format!("{raw}synthetic_email_domain = \"not a domain\"\n");
+    assert!(err_of(&bad).contains("domain name"));
+}
+
+#[test]
+fn token_lifetimes_are_bounded() {
+    let raw = format!(
+        "{BASE}[tokens]\ncode_ttl_secs = 0\nrefresh_token_max_secs = 99999\nsession_max_secs = 0\n"
+    );
+    let err = err_of(&raw);
+    assert!(err.contains("code_ttl_secs"), "{err}");
+    assert!(err.contains("refresh_token_max_secs"), "{err}");
+    assert!(
+        !err.contains("session_max_secs"),
+        "0 turns the session off: {err}"
+    );
+}
+
+#[test]
+fn every_problem_is_reported_in_one_pass() {
+    let raw = with_server("http://signin.example.org:80").replace("0.0.0.0:8443", "nowhere");
+    let err = err_of(&raw);
+    assert!(err.contains("server.public_url"), "{err}");
+    assert!(err.contains("server.listen"), "{err}");
+}
+
+#[test]
+fn the_debug_of_a_client_shows_no_digest() {
+    let config = parse(&format!("{BASE}{CLIENT}")).unwrap();
+    let shown = format!("{config:?}");
+    assert!(!shown.contains(&"0".repeat(64)), "{shown}");
+    assert!(shown.contains("app-1"));
+}
+
+#[test]
+fn a_configuration_round_trips_through_toml() {
+    let config = parse(&format!("{BASE}{CLIENT}")).unwrap();
+    let again = parse(&config.to_toml_string().unwrap()).expect("re-parses");
+    assert_eq!(again.server.public_url, config.server.public_url);
+    assert_eq!(again.clients.len(), 1);
+}

@@ -85,7 +85,7 @@ that branch. See [RELEASES.md](RELEASES.md#what-goes-on-a-release-branch).
 
 ## What gets published
 
-**45 of 56 crates publish.** This is the authoritative count: the eleven
+**45 of 57 crates publish.** This is the authoritative count: the twelve
 workspace members that stay internal set `publish = false` in their own
 `Cargo.toml`, each with a comment saying why, and are listed here —
 `scripts/check-docs.py` fails CI when this list, or any "N of M" count in
@@ -93,8 +93,8 @@ CLAUDE.md or the engineering notes, disagrees with the manifests:
 
 <!-- internal-crates:begin -->
 `didcomm-test`, `room-host`, `vta-enclave`, `vta-mcp`, `vta-mobile-core`,
-`vtc-mcp`, `vti-e2e-tests`, `vti-mcp-common`, `vti-rooms-wasm`,
-`vti-voting-service`, `vti-witness`.
+`vtc-mcp`, `vti-e2e-tests`, `vti-mcp-common`, `vti-oidc-provider`,
+`vti-rooms-wasm`, `vti-voting-service`, `vti-witness`.
 <!-- internal-crates:end -->
 
 The fuzz crate (`vti-fuzz`, under `fuzz/`) is not a workspace member and is

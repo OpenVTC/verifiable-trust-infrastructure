@@ -1,0 +1,307 @@
+//! Admission: the allow list, and the one interface (note §3.4).
+//!
+//! Admission is closed by default: with no entry, nobody can sign in. The core
+//! ships one implementation, [`AllowList`]; there is no plug-in registry and no
+//! other trait. A follow-up (plan step 6) can supply admission from elsewhere
+//! without changing the provider, by implementing [`Admission`].
+//!
+//! # The allow-list file
+//!
+//! ```toml
+//! [[allow]]
+//! did = "did:webvh:…:alice"            # the DID that signs in now
+//! groups = ["editors"]                 # optional, static
+//! previous_dids = ["did:key:z6Mk…"]    # optional, oldest first (note §3.6)
+//! ```
+//!
+//! A DID may appear once across all entries, as `did` or in `previous_dids`; a
+//! DID listed only in `previous_dids` is not admitted. The file is re-read when
+//! its modification time (or length) changes. A file that does not parse leaves
+//! the provider refusing every sign-in ([`Unavailable`]) until a valid one is
+//! in place. A file that is absent, or holds no entry, admits nobody.
+//!
+//! # Fit with `OobHost::gate`
+//!
+//! [`Admission::known`] answers `Gate::Known`, which must come from local
+//! records with no I/O: it is a lookup in the last list that parsed.
+//! [`Admission::decide`] answers every later step (`Gate::Proved`,
+//! `Gate::Decided`, `complete`, `/authorize/resume`, every use of the provider
+//! session, `/token`, `/userinfo`): it looks at the file first, so a DID removed
+//! from it is refused at the next call.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use std::time::SystemTime;
+
+use serde::Deserialize;
+
+/// The outcome of asking whether a DID may sign in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    /// Let the sign-in through. `groups` feeds the `groups` claim;
+    /// `subject_key` is the DID the pairwise subject is derived from (note
+    /// §3.6).
+    Admit {
+        /// The static groups of the entry.
+        groups: Vec<String>,
+        /// The oldest DID the person has used: the one their `sub` stays tied
+        /// to across a rotation.
+        subject_key: String,
+    },
+    /// Do not let the sign-in through.
+    Refuse,
+}
+
+/// The admission source could not answer. Always treated as a refusal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unavailable(pub String);
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "admission is unavailable: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unavailable {}
+
+/// Who may sign in.
+#[async_trait::async_trait]
+pub trait Admission: Send + Sync {
+    /// `Gate::Known`: local only, no I/O.
+    fn known(&self, did: &str) -> bool;
+    /// Every later step. Fail closed on `Err`.
+    async fn decide(&self, did: &str) -> Result<Decision, Unavailable>;
+}
+
+/// One `[[allow]]` entry, validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllowEntry {
+    /// The DID that signs in now.
+    pub did: String,
+    /// Static groups, in file order.
+    pub groups: Vec<String>,
+    /// DIDs this person used before, oldest first.
+    pub previous_dids: Vec<String>,
+}
+
+impl AllowEntry {
+    /// The DID the pairwise subject derives from: the oldest previous DID, or
+    /// the current one when there is none.
+    pub fn subject_key(&self) -> &str {
+        self.previous_dids.first().unwrap_or(&self.did)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileShape {
+    #[serde(default)]
+    allow: Vec<RawEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawEntry {
+    did: String,
+    #[serde(default)]
+    groups: Vec<String>,
+    #[serde(default)]
+    previous_dids: Vec<String>,
+}
+
+/// The longest group name accepted.
+const MAX_GROUP_LEN: usize = 128;
+
+/// Parse and validate the text of an allow-list file.
+pub fn parse_allow_list(raw: &str) -> Result<Vec<AllowEntry>, String> {
+    let shape: FileShape = toml::from_str(raw).map_err(|e| format!("does not parse: {e}"))?;
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    let mut entries = Vec::with_capacity(shape.allow.len());
+    for (i, raw) in shape.allow.into_iter().enumerate() {
+        let n = i + 1;
+        for did in std::iter::once(&raw.did).chain(&raw.previous_dids) {
+            if !did.starts_with("did:") || did.trim() != did || did.len() < 8 {
+                return Err(format!("entry {n}: {did:?} is not a DID"));
+            }
+            if let Some(first) = seen.insert(did.clone(), n) {
+                return Err(format!(
+                    "{did} appears more than once (entries {first} and {n}); a DID may appear \
+                     once across `did` and `previous_dids`"
+                ));
+            }
+        }
+        for group in &raw.groups {
+            if group.is_empty()
+                || group.len() > MAX_GROUP_LEN
+                || group.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "entry {n}: a group must be 1 to {MAX_GROUP_LEN} characters without control \
+                     characters (got {group:?})"
+                ));
+            }
+        }
+        entries.push(AllowEntry {
+            did: raw.did,
+            groups: raw.groups,
+            previous_dids: raw.previous_dids,
+        });
+    }
+    Ok(entries)
+}
+
+/// What the last look at the file found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stamp {
+    /// `None`: the file does not exist.
+    file: Option<(SystemTime, u64)>,
+}
+
+struct Loaded {
+    stamp: Option<Stamp>,
+    /// By current DID.
+    entries: Result<Vec<AllowEntry>, String>,
+}
+
+/// The allow list: a file, reloaded when its modification time changes, that
+/// fails closed.
+pub struct AllowList {
+    path: Option<PathBuf>,
+    state: RwLock<Loaded>,
+}
+
+impl std::fmt::Debug for AllowList {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state.read().unwrap_or_else(|p| p.into_inner());
+        f.debug_struct("AllowList")
+            .field("path", &self.path)
+            .field(
+                "entries",
+                &state.entries.as_ref().map(Vec::len).map_err(String::as_str),
+            )
+            .finish()
+    }
+}
+
+impl AllowList {
+    /// An allow list read from `path`. `None` is a provider with no allow file
+    /// configured: nobody is admitted. The file is read now; a file that does
+    /// not parse gives a list that refuses everyone (see [`Self::load_error`]).
+    pub fn new(path: Option<PathBuf>) -> Self {
+        let list = Self {
+            path,
+            state: RwLock::new(Loaded {
+                stamp: None,
+                entries: Ok(Vec::new()),
+            }),
+        };
+        list.refresh();
+        list
+    }
+
+    /// An allow list over entries already parsed (tests, and callers that hold
+    /// the text some other way). It has no file to reload.
+    pub fn from_entries(entries: Vec<AllowEntry>) -> Self {
+        Self {
+            path: None,
+            state: RwLock::new(Loaded {
+                stamp: None,
+                entries: Ok(entries),
+            }),
+        }
+    }
+
+    /// Why the last read failed, or `None` when the list is usable.
+    pub fn load_error(&self) -> Option<String> {
+        self.read_state().entries.as_ref().err().cloned()
+    }
+
+    /// How many people the list admits now (zero while it is unusable).
+    pub fn len(&self) -> usize {
+        self.read_state().entries.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Whether the list admits nobody.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn read_state(&self) -> std::sync::RwLockReadGuard<'_, Loaded> {
+        // A poisoned lock still holds a consistent value: every write replaces
+        // the whole of it.
+        self.state.read().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Look at the file and, if its modification time or length changed since
+    /// the last look, read it again. Blocking, but a stat and, only after a change, the
+    /// read of a small file; [`Admission::decide`] calls it.
+    pub fn refresh(&self) {
+        let Some(path) = &self.path else { return };
+        let stamp = stamp_of(path);
+        {
+            let state = self.read_state();
+            if state.stamp.as_ref() == Some(&stamp) {
+                return;
+            }
+        }
+        // A file that does not parse will not parse the next time either, so its
+        // stamp is remembered (and the error logged once). A file that could not
+        // be read at all is looked at again at the next call.
+        let (entries, remember) = match &stamp {
+            Stamp { file: None } => (Ok(Vec::new()), true),
+            Stamp { file: Some(_) } => match std::fs::read_to_string(path) {
+                Ok(raw) => (
+                    parse_allow_list(&raw).map_err(|e| format!("{}: {e}", path.display())),
+                    true,
+                ),
+                Err(e) => (Err(format!("read {}: {e}", path.display())), false),
+            },
+        };
+        if let Err(reason) = &entries {
+            tracing::error!(%reason, "the allow list cannot be used; every sign-in is refused");
+        }
+        let mut state = self.state.write().unwrap_or_else(|p| p.into_inner());
+        state.stamp = remember.then_some(stamp);
+        state.entries = entries;
+    }
+
+    fn lookup(&self, did: &str) -> Result<Option<AllowEntry>, Unavailable> {
+        let state = self.read_state();
+        match &state.entries {
+            Ok(entries) => Ok(entries.iter().find(|e| e.did == did).cloned()),
+            Err(reason) => Err(Unavailable(reason.clone())),
+        }
+    }
+}
+
+fn stamp_of(path: &Path) -> Stamp {
+    Stamp {
+        file: std::fs::metadata(path)
+            .ok()
+            .and_then(|m| m.modified().ok().map(|t| (t, m.len()))),
+    }
+}
+
+#[async_trait::async_trait]
+impl Admission for AllowList {
+    fn known(&self, did: &str) -> bool {
+        matches!(self.lookup(did), Ok(Some(_)))
+    }
+
+    async fn decide(&self, did: &str) -> Result<Decision, Unavailable> {
+        // A stat, and a read of a small file only when it changed: cheaper than
+        // moving it to another thread on every call.
+        self.refresh();
+        match self.lookup(did)? {
+            Some(entry) => Ok(Decision::Admit {
+                subject_key: entry.subject_key().to_string(),
+                groups: entry.groups,
+            }),
+            None => Ok(Decision::Refuse),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

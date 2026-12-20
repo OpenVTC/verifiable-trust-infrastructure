@@ -114,6 +114,8 @@ Layer 6 (longest internal chain 6):
                            vti-secrets
   vta-support            → vta-config, vta-keyspaces, vta-sdk, vti-common
   vtc-mcp                → vta-sdk, vtc-client, vti-mcp-common, vti-specs
+  vti-oidc-provider      → vta-sdk, vta-signing, vti-common, vti-oob-server,
+                           vti-secrets
   vti-rooms-host         → vti-common, vti-rooms, vti-rooms-dtg,
                            vti-specs-rooms, vti-trust-task-server
 
@@ -196,6 +198,7 @@ Layer 10 (longest internal chain 10):
 | `vti-mcp-common` | What the MCP bridges share: the local per-operation guard (risk classifier, allow/deny globs, confirm levels), the redacting call recorder and the `--listen` loopback HTTP server (bearer token, no browsers, the protocol-version cap), with a census holding every pinned request URI to a classified verb. `publish = false` (detail: `vti-mcp-common/CLAUDE.md`) |
 | `vta-mcp` | MCP server bridging a VTA's agent capabilities to MCP tools over stdio (or, with `--listen`, loopback HTTP shared by every host on the machine), through the guard in `vti-mcp-common` because a host approves a tool, not a call. `publish = false` (detail: `vta-mcp/CLAUDE.md`) |
 | `vtc-mcp` | MCP server bridging a VTC to MCP tools over stdio (or, with `--listen`, loopback HTTP shared by every host on the machine) for a member's or an administrator's assistant: a native Trust Task client over TSP > DIDComm > HTTPS (`VtcClient::connect_resolved`), never a CLI subprocess; `vtc_call` by Type URI with a catalog read from the pinned specification bundles; the guard in `vti-mcp-common`. `publish = false` (detail: `vtc-mcp/CLAUDE.md`) |
+| `vti-oidc-provider` | **Optional OIDC provider** (`publish = false`, not a default member): wallet sign-in (`auth/oob`) for web apps that accept a generic OpenID Connect provider; closed by default (a DID allow list), ES256/EdDSA tokens signed with VTA-minted keys, never RS256. Task 1a of `docs/05-design-notes/oidc-provider-plan.md` is built: configuration, admission, store, keyring, setup (detail: `vti-oidc-provider/CLAUDE.md`) |
 | `vti-witness` | **Witness host service** (`publish = false`): up to 10 `did:webvh` witness identities from the `dtg-witness` template, one mediator session each (detail: `vti-witness/CLAUDE.md`) |
 | `didcomm-test` | Standalone DIDComm connectivity harness (test tool, `publish = false`) |
 | `vti-e2e-tests` | End-to-end tests across the workspace (VTA + `pnm` + mediator + webvh host), at `tests/e2e/` (`publish = false`) |
@@ -563,6 +566,7 @@ line here.
 
 - **`vta-service/CLAUDE.md`**: VTA first-boot setup; Mediator connection; Delivery receipts and waking a device through its mediator; Admin credential cold-start; Deferred VTA-DID setup; TEE Mode B bootstrap; DIDComm challenge-response auth; Context + context-admin bootstrap; Provision-integration; Runtime service management; Sealed-transfer envelope format; Signing oracle; Cryptographic posture (`vta/dids/posture/set`); Held-key guard; Approvals + task consent; External accounts; Room revocation; Room retirement (`rooms/owner/retire`); Hidden-vetting PCS engine; Witnessed party; Vault archival lifecycle; Backup / restore; Promote a serverless DID to a server-managed one; Provision a DID into a specific hosting domain; DID template management; A room's own profile; Room records: provenance, retention and prune, the epoch floor; Post-quantum member DIDs in `rooms/*`; Watching rooms for a client (`rooms/keys/watch`); Room scope on an ACL entry (`ext["org.openvtc.rooms"]`); A member's read marker (`rooms/keys/read-marker`); Held notifications (and deposit); Collection for the principal's identifiers (claims, per-context setting, operator suspension); The member's calendar (`vta/calendar/*`: sync, reminders, feeds, receipts); Calendar connectors (`vta/calendar/connectors/*`: Google, Microsoft by a redirect or a device code, CalDAV, busy time from a private iCal address); Events hosted by a person (`vta/events/*`); Finding a time with contacts (`vta/findtime/*`); HCP provider (`hcp/*`, feature `hcp`).
 - **`vtc-service/CLAUDE.md`**: first-boot setup; the link to its VTA (health); community-owned rooms; room file migration; member directory; community groups; administrator action list; member portal; direct admission; trusted witnesses; step-up: passkeys and approver devices; role-based administration; admin console live channel; git namespaces; capability modules; community elections; community boards; member badges; community events; booking pages; bookable resources; notifications: the election notice, receiving, the administrators' view and relay decisions.
+- **`vti-oidc-provider/CLAUDE.md`**: Optional OIDC provider (design and plan: `docs/05-design-notes/oidc-provider*.md`).
 - **`vti-witness/CLAUDE.md`**: Witness host service.
 
 ## Runtime guards to preserve
@@ -705,7 +709,7 @@ Mechanics: [`RELEASING.md`](RELEASING.md).
   baseline resolves without a lockfile. Read what
   `scripts/semver-build-failure.py` attributes it to before blaming our crate
   (#1667).
-- **45 of 56 crates publish**; the eleven that do not set `publish = false`
+- **45 of 57 crates publish**; the twelve that do not set `publish = false`
   with a comment saying why. `vtc-service` publishes as a binary with pre-built web
   bundles — a new `include_dir!` / `include_str!` outside tests must sit inside
   its `include` list. `vta-service` publishes because `openvtc-core`

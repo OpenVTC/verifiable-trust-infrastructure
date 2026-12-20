@@ -1,0 +1,100 @@
+{
+  "schemaVersion": 2,
+  "name": "oidc-provider",
+  "kind": "oidc-provider",
+  "description": "The DID of vti-oidc-provider, the optional OIDC provider that lets a person sign in to an existing web app with a wallet (auth/oob). Declares four key slots: `signing` (Ed25519, #key-0), which is both authentication and assertionMethod because the provider answers Trust Tasks with it; `ka` (X25519, #key-1), a key agreement the provider does not use but that provision-integration expects the document to publish; and the two ID-token keys, `id-token-es256` (P-256, #id-token-es256) and `id-token-eddsa` (Ed25519, #id-token-eddsa). The ID-token keys are listed in verificationMethod as publicKeyMultibase (a template may not mint an unpublished key in these slots, and the VTA's rotation replaces multibase keys only) and are referenced by no verification relationship, so a VTI verifier accepts neither for authentication nor assertion; the provider's JWKS publishes the same public keys. Advertises TrustTaskHTTPS at <URL>/v1 (the Trust-Task base: the endpoint is <base>/trust-tasks) and SignInPortal at <URL>/signin, whose origin is the origin of URL, which a wallet checks a sign-in trigger link against. No messaging service and no VTARest: the provider has no transport but HTTPS. URL must be an https URL on a DNS name with no port. Upload with `pnm did-templates create --file`; it is not a vta-sdk built-in.",
+  "methods": [
+    "webvh"
+  ],
+  "requiredVars": [
+    "URL"
+  ],
+  "optionalVars": {
+    "TRUST_TASKS_BASE": "/v1",
+    "SIGN_IN_PORTAL_PATH": "/signin"
+  },
+  "keys": {
+    "signing": {
+      "purpose": "signing",
+      "algorithms": [
+        "ed25519"
+      ]
+    },
+    "ka": {
+      "purpose": "keyAgreement",
+      "algorithms": [
+        "x25519"
+      ]
+    },
+    "id-token-es256": {
+      "purpose": "signing",
+      "algorithms": [
+        "p256"
+      ]
+    },
+    "id-token-eddsa": {
+      "purpose": "signing",
+      "algorithms": [
+        "ed25519"
+      ]
+    }
+  },
+  "defaults": {
+    "preRotationCount": 2,
+    "portable": true
+  },
+  "document": {
+    "@context": [
+      "https://www.w3.org/ns/did/v1",
+      "https://www.w3.org/ns/cid/v1"
+    ],
+    "id": "{DID}",
+    "verificationMethod": [
+      {
+        "id": "{DID}#key-0",
+        "type": "Multikey",
+        "controller": "{DID}",
+        "publicKeyMultibase": "{SIGNING_KEY_MB}"
+      },
+      {
+        "id": "{DID}#key-1",
+        "type": "Multikey",
+        "controller": "{DID}",
+        "publicKeyMultibase": "{KA_KEY_MB}"
+      },
+      {
+        "id": "{DID}#id-token-es256",
+        "type": "Multikey",
+        "controller": "{DID}",
+        "publicKeyMultibase": "{ID_TOKEN_ES256_KEY_MB}"
+      },
+      {
+        "id": "{DID}#id-token-eddsa",
+        "type": "Multikey",
+        "controller": "{DID}",
+        "publicKeyMultibase": "{ID_TOKEN_EDDSA_KEY_MB}"
+      }
+    ],
+    "authentication": [
+      "{DID}#key-0"
+    ],
+    "assertionMethod": [
+      "{DID}#key-0"
+    ],
+    "keyAgreement": [
+      "{DID}#key-1"
+    ],
+    "service": [
+      {
+        "id": "{DID}#trust-tasks",
+        "type": "TrustTaskHTTPS",
+        "serviceEndpoint": "{URL}{TRUST_TASKS_BASE}"
+      },
+      {
+        "id": "{DID}#sign-in-portal",
+        "type": "SignInPortal",
+        "serviceEndpoint": "{URL}{SIGN_IN_PORTAL_PATH}"
+      }
+    ]
+  }
+}
