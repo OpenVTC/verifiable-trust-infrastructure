@@ -1,11 +1,12 @@
-# DID resolution for holders (`vta/dids/resolve/0.2`)
+# DID resolution for holders (`vta/dids/resolve/0.3`)
 
 A holder's wallet asks its own VTA to resolve **any** DID — not only one the
 VTA holds — and gets the W3C DID Resolution result back. Specification:
-[`vta/dids/resolve/0.2`](https://trusttasks.org/spec/vta/dids/resolve/0.2)
-(trustoverip/dtgwg-trust-tasks-tf #1552), which extends
-[`0.1`](https://trusttasks.org/spec/vta/dids/resolve/0.1) (#1508); both are
-served. Handler: `vta-service/src/trust_tasks/did_resolve.rs`.
+[`vta/dids/resolve/0.3`](https://trusttasks.org/spec/vta/dids/resolve/0.3)
+(trustoverip/dtgwg-trust-tasks-tf #1648), which extends
+[`0.2`](https://trusttasks.org/spec/vta/dids/resolve/0.2) (#1552) and
+[`0.1`](https://trusttasks.org/spec/vta/dids/resolve/0.1) (#1508); all three
+are served. Handler: `vta-service/src/trust_tasks/did_resolve.rs`.
 
 ## Why it exists
 
@@ -25,7 +26,7 @@ Any transport the VTA serves Trust Tasks on (TSP, DIDComm, `POST
 entitlement as any other wallet task (`vta/dids/methods/list`); no context
 access is needed. An unauthenticated sender is refused before the handler.
 
-Request type `https://trusttasks.org/spec/vta/dids/resolve/0.2` (or `/0.1`):
+Request type `https://trusttasks.org/spec/vta/dids/resolve/0.3` (or `/0.2`, `/0.1`):
 
 ```json
 { "did": "did:webvh:QmBobScid:bob.example" }
@@ -33,14 +34,15 @@ Request type `https://trusttasks.org/spec/vta/dids/resolve/0.2` (or `/0.1`):
 { "did": "did:webvh:QmBobScid:bob.example", "versionId": "2-QmBobEntryHash" }
 ```
 
-`did` is a DID, not a DID URL (no path, query or fragment), at most 4,096
-characters at 0.2 — every `did:key` fits, an ML-DSA-87 one (up to 3,552) included
-— and at most 2,048 at 0.1, which refuses such a key's DID. The request may be
+`did` is a DID, not a DID URL (no path, query or fragment), at most 8,192
+characters at 0.3 (trust-tasks-tf #1648) — a post-quantum `did:peer:2` fits —,
+at most 4,096 at 0.2 — every `did:key` fits, an ML-DSA-87 one (up to 3,552)
+included — and at most 2,048 at 0.1, which refuses such a key's DID. The request may be
 32,768 bytes at 0.2 (8,192 at 0.1), so a request an ML-DSA-87 `did:key` signs
 fits. At most one of `versionTime` and `versionId`.
 
-Response type `https://trusttasks.org/spec/vta/dids/resolve/0.2#response` (the
-same shape at `/0.1#response`):
+Response type `https://trusttasks.org/spec/vta/dids/resolve/0.3#response` (the
+same shape at `/0.2#response` and `/0.1#response`):
 
 ```json
 {

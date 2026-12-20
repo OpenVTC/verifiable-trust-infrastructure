@@ -309,11 +309,13 @@ pub(crate) async fn run(
     // A did:key or did:peer resolves locally — no network.
     let client_doc = match (session.as_ref(), did_resolver.as_ref()) {
         (Some(info), Some(resolver)) => {
+            let doc = resolver.resolve(&info.client_did).await.ok().map(|r| r.doc);
             crypto.client = Some(health_crypto::client_crypto(
                 &info.client_did,
                 auth::store().is_post_quantum(keyring_key),
+                doc.as_ref(),
             ));
-            resolver.resolve(&info.client_did).await.ok().map(|r| r.doc)
+            doc
         }
         _ => None,
     };

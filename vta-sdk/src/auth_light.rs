@@ -162,15 +162,16 @@ pub async fn challenge_response_light_with(
     })
 }
 
-/// Redeem `challenge`: sign and send the `auth/authenticate/0.4` Trust Task,
+/// Redeem `challenge`: sign and send the `auth/authenticate/0.5` Trust Task,
 /// and return the body of the response that accepted it.
 ///
-/// A VTA that predates 0.4 answers it `unsupportedType`, or — since its
+/// A VTA that predates 0.5 answers it `unsupportedType`, or — since its
 /// pre-session dispatch does not know the type — `401` ("this task needs a
-/// session"); either answer to the **first** 0.4 attempt moves this login to
-/// 0.3 for the rest of its attempts, as `VtaClient::sign_document` asks an
-/// earlier version. Nothing about the challenge is spent by a refusal of the
-/// type, and a 0.4 refused for any other reason is refused at 0.3 too, so the
+/// session"); either answer, while every answer so far has been one of those,
+/// moves this login to the version before (0.4, then 0.3) for the rest of its
+/// attempts, as `VtaClient::sign_document` asks an earlier version. Nothing
+/// about the challenge is spent by a refusal of the type, and a document
+/// refused for any other reason is refused at the earlier versions too, so the
 /// caller sees the same error either way.
 ///
 /// Repeated while the authenticate step is rate limited. The challenge stays
@@ -194,6 +195,20 @@ pub(crate) async fn redeem_challenge(
     redeem_challenge_with(http, trust_tasks_url, &key, vta_did, challenge, deadline).await
 }
 
+/// Whether `body`, a 400's, is a Trust-Task error refusing the type itself
+/// (`unsupportedType` / `unsupportedVersion`) rather than the document.
+fn refuses_the_type(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("payload")
+                .and_then(|p| p.get("code"))
+                .and_then(|c| c.as_str())
+                .map(|c| c == "unsupportedType" || c == "unsupportedVersion")
+        })
+        .unwrap_or(false)
+}
+
 /// [`redeem_challenge`], signing with `key`.
 pub(crate) async fn redeem_challenge_with(
     http: &Client,
@@ -203,8 +218,17 @@ pub(crate) async fn redeem_challenge_with(
     challenge: &crate::protocols::auth::ChallengeResponse,
     deadline: Option<std::time::SystemTime>,
 ) -> Result<String, VtaError> {
-    let mut type_uri = crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4;
-    let mut first = true;
+    // Newest first. Only a refusal of the type moves down a version.
+    let mut versions = [
+        crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5,
+        crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
+        crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3,
+    ]
+    .into_iter();
+    let mut type_uri = versions
+        .next()
+        .unwrap_or(crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3);
+    let mut probing = true;
     loop {
         // Signed afresh on every attempt, so each is a new document. Signing
         // is local (no DID resolution, no I/O): the holder's key is right
@@ -231,16 +255,21 @@ pub(crate) async fn redeem_challenge_with(
             return Ok(resp.text().await?);
         }
         let err = VtaError::from_response(resp).await;
-        if std::mem::take(&mut first)
-            && matches!(
-                err,
-                VtaError::UnsupportedTaskType { .. } | VtaError::Auth(_)
-            )
-        {
-            // A VTA that predates authenticate/0.4: ask it at 0.3.
-            type_uri = crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3;
-            continue;
+        let type_refused = match &err {
+            VtaError::UnsupportedTaskType { .. } | VtaError::Auth(_) => true,
+            // A VTC answers a version it does not serve with a signed
+            // Trust-Task error document, `unsupportedVersion`, on a 400.
+            VtaError::Validation(body) => refuses_the_type(body),
+            _ => false,
+        };
+        if probing && type_refused {
+            // A VTA that predates this version: ask it at the one before.
+            if let Some(earlier) = versions.next() {
+                type_uri = earlier;
+                continue;
+            }
         }
+        probing = false;
         match authenticate_retry_wait(&err, deadline, affinidi_time::now(), retry_jitter()) {
             Some(wait) => {
                 tracing::info!(

@@ -3065,6 +3065,10 @@ dispatch_table! {
         [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3 => auth::handle_revoke_session
         [ Mutating None false ],
+    // 0.4: a `subject` of up to 8,192 characters (trust-tasks-tf #1648), so a
+    // post-quantum `did:peer:2` client's sessions can be revoked.
+    vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_4 => auth::handle_revoke_session
+        [ Mutating None false ],
     vta_sdk::trust_tasks::TASK_AUTH_WHOAMI_0_1 => auth::handle_whoami
         [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_AUTH_SESSIONS_LIST_0_1 => auth::handle_sessions_list
@@ -3385,6 +3389,10 @@ dispatch_table! {
     // 0.5 extends 0.4: `signerDid` admits 4,096 characters, so an ML-DSA-65 or
     // -87 key's own `did:key` signs. Same handler, same class.
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5 => keys::handle_sign_document
+        [ None None true ],
+    // 0.6 extends 0.5: `signerDid` admits 8,192 characters (trust-tasks-tf
+    // #1648). Same handler, same class.
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_6 => keys::handle_sign_document
         [ None None true ],
     vta_sdk::trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_0_1 => keys::handle_derive_and_sign
         [ Mutating None true ],
@@ -4431,6 +4439,10 @@ dispatch_table! {
     // same handler, which reads the request at the version asked.
     vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_2 => dids::handle_get
         [ None Metadata false ],
+    // 0.3 admits an 8,192-character `did` (a post-quantum `did:peer:2`,
+    // trust-tasks-tf #1648); same handler.
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_3 => dids::handle_get
+        [ None Metadata false ],
     vta_sdk::trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1 => dids::handle_methods_list
         [ None Metadata false ],
     // Any DID, not one the VTA holds: fetched under the egress policy for a
@@ -4442,6 +4454,10 @@ dispatch_table! {
     // 0.2: a 4,096-character `did` and a 32,768-byte request, so an ML-DSA-87
     // `did:key` resolves and a request it signs fits. Same handler.
     vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2 => did_resolve::handle_resolve
+        [ None Metadata false ],
+    // 0.3: an 8,192-character `did` and a 65,536-byte request (trust-tasks-tf
+    // #1648), so a post-quantum `did:peer:2` resolves. Same handler.
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_RESOLVE_0_3 => did_resolve::handle_resolve
         [ None Metadata false ],
     #[cfg(feature = "webvh")]
     vta_sdk::trust_tasks::TASK_WEBVH_DIDS_CREATE_1_2 => webvh::handle_dids_create
@@ -5411,9 +5427,11 @@ mod tests {
         let _ = vta_sdk::trust_tasks::TASK_AUTH_CHALLENGE_0_1;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_3;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4;
+        let _ = vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_REFRESH_0_2;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3;
+        let _ = vta_sdk::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_4;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_WHOAMI_0_1;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_SESSIONS_LIST_0_1;
         let _ = vta_sdk::trust_tasks::TASK_AUTH_PASSKEY_LOGIN_START_0_2;

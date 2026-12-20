@@ -835,8 +835,8 @@ async fn a_passkey_login_with_no_browser_key_binds_none() {
 
 /// A login naming a post-quantum subject — an ML-DSA-87 `did:key`, 3,468
 /// characters — gets its challenge like any other; the old 1,024-byte DID bound
-/// refused it. A subject past the convention's 4,096 is still refused
-/// (trust-tasks-tf #1541).
+/// refused it. A subject past the convention's 8,192 is still refused
+/// (trust-tasks-tf #1541, raised by #1648).
 #[tokio::test]
 async fn a_passkey_login_names_a_post_quantum_subject() {
     use vta_signing::Signer as _;
@@ -851,7 +851,10 @@ async fn a_passkey_login_names_a_post_quantum_subject() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(body["authId"].is_string(), "{body}");
 
-    let over = format!("did:key:z{}", "a".repeat(4_097 - "did:key:z".len()));
+    let over = format!(
+        "did:key:z{}",
+        "a".repeat(vta_sdk::identifier::MAX_DID_LEN + 1 - "did:key:z".len())
+    );
     let (status, body, _) = login_leg(&fix, "start", json!({ "subject": over })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }

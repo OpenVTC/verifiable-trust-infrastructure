@@ -950,6 +950,19 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_AUTH_REVOKE_SESSION_0_4,
+            checked!(
+                specs::auth::revoke_session::v0_4::Payload,
+                specs::auth::revoke_session::v0_4::Response,
+                // 0.4's one change: a `subject` over 0.3's 4,096 characters.
+                json!({
+                    "subject": pq_client_peer(),
+                    "reason": "access-withdrawn"
+                }),
+                json!({ "revokedCount": 3 })
+            ),
+        ),
+        (
             uris::TASK_AUTH_WHOAMI_0_1,
             checked!(
                 specs::auth::whoami::v0_1::Payload,
@@ -2377,6 +2390,51 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 checked!(
                     specs::keys::sign_document::v0_5::Payload,
                     specs::keys::sign_document::v0_5::Response,
+                    serde_json::json!({
+                        "keyId": "issuer-mldsa65",
+                        "keyOwner": OWNER_DID,
+                        "document": document
+                    }),
+                    serde_json::json!({
+                        "keyId": "issuer-mldsa65",
+                        "signerDid": did,
+                        "document": secured,
+                        "proof": proof
+                    })
+                )
+            },
+        ),
+        (
+            uris::TASK_KEYS_SIGN_DOCUMENT_0_6,
+            {
+                // 0.6's one change: a signer DID over the 4,096 characters 0.5
+                // admits — a post-quantum `did:peer:2`, its ML-DSA-65 key the
+                // signer.
+                let did = pq_client_peer();
+                let document = serde_json::json!({
+                    "@context": ["https://www.w3.org/ns/credentials/v2"],
+                    "type": ["VerifiableCredential"],
+                    "issuer": did,
+                    "credentialSubject": { "id": "did:example:member" }
+                });
+                let proof = vta_signing::di::finish_proof_in(
+                    vta_signing::di::Cryptosuite::MlDsa65Jcs2024,
+                    vta_signing::di::proof_config(
+                        vta_signing::di::Cryptosuite::MlDsa65Jcs2024,
+                        &document,
+                        &format!("{did}#key-2"),
+                        "assertionMethod",
+                        "2026-12-20T09:00:01Z",
+                        None,
+                        None,
+                    ),
+                    &[0xde, 0xad, 0xbe, 0xef],
+                );
+                let mut secured = document.clone();
+                secured["proof"] = proof.clone();
+                checked!(
+                    specs::keys::sign_document::v0_6::Payload,
+                    specs::keys::sign_document::v0_6::Response,
                     serde_json::json!({
                         "keyId": "issuer-mldsa65",
                         "keyOwner": OWNER_DID,
@@ -11847,6 +11905,12 @@ fn ml_dsa_87_did_key() -> String {
     did
 }
 
+/// A `did:peer:2` over the 4,096 characters the versions before
+/// trust-tasks-tf #1648 admit, within the 8,192 after.
+fn pq_client_peer() -> String {
+    crate::test_support::did_over_4096()
+}
+
 // `vta/dids/{get,resolve}/0.1` are superseded by 0.2 and still served.
 #[allow(deprecated)]
 fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
@@ -12046,6 +12110,19 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             ),
         ),
         (
+            uris::TASK_VTA_DIDS_GET_0_3,
+            (
+                // 0.3's one change: a `did` over 0.2's 4,096 characters.
+                json!({ "did": pq_client_peer() }),
+                parses::<vti_specs::vta::dids::get::v0_3::Payload>,
+                validates::<vti_specs::vta::dids::get::v0_3::Payload>,
+            ),
+            (
+                json!({ "did": did_summaries()[0] }),
+                parses::<vti_specs::vta::dids::get::v0_3::Response>,
+            ),
+        ),
+        (
             uris::TASK_VTA_DIDS_METHODS_LIST_0_1,
             (
                 json!({}),
@@ -12120,6 +12197,23 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                     "didResolutionMetadata": { "contentType": "application/did+json" },
                 }),
                 parses::<vti_specs::vta::dids::resolve::v0_2::Response>,
+            ),
+        ),
+        (
+            uris::TASK_VTA_DIDS_RESOLVE_0_3,
+            (
+                // 0.3's one change: a `did` over 0.2's 4,096 characters.
+                json!({ "did": pq_client_peer() }),
+                parses::<vti_specs::vta::dids::resolve::v0_3::Payload>,
+                validates::<vti_specs::vta::dids::resolve::v0_3::Payload>,
+            ),
+            (
+                json!({
+                    "didDocument": { "id": pq_client_peer() },
+                    "didDocumentMetadata": {},
+                    "didResolutionMetadata": { "contentType": "application/did+json" },
+                }),
+                parses::<vti_specs::vta::dids::resolve::v0_3::Response>,
             ),
         ),
         (
