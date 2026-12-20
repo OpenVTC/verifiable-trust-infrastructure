@@ -100,7 +100,7 @@ TOML
   pnm setup continue oidc-lab --vta-did "$VTA_DID" >&2
   pnm health >&2
 
-  log "step 1: upload the template (a copy with a shortened description if the shipped one is over 1024 chars; finding F1)"
+  log "step 1: upload the template (fallback: a shortened copy, only for a checkout older than the F1 fix)"
   "$BIN" template > "$LAB_DIR/oidc-provider.json"
   if ! pnm did-templates create --file "$LAB_DIR/oidc-provider.json" >"$LAB_DIR/template-upload.log" 2>&1; then
     tail -c 600 "$LAB_DIR/template-upload.log" >&2
@@ -164,8 +164,7 @@ PY
   "$BIN" check --config "$P/provider.toml" | tee "$LAB_DIR/check.txt" >&2
 }
 
-# The allow file is written BEFORE `serve` starts: a running provider does not see a DID that is added later
-# until something calls `decide` (finding F3); `cases` works around that and records it.
+# The allow file is written BEFORE `serve` starts; a DID added later is seen at the first gate (finding F3, fixed).
 write_allow() {
   node "$HERE/node/dids.mjs" | python3 -c '
 import json,sys

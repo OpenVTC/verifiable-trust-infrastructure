@@ -98,10 +98,14 @@ what `keys import` does with different keys, was not run.
 upload it. Fix (not made here, outside the lab's files): shorten the `description` to 1,024 characters or fewer (move the detail to the design note) and
 add a test that checks the limit. The lab uploads a copy with a shortened description.
 
+**Fixed in `3cef0b662`** (branch `feat/oidc-fix-lab`): the template's `description` is now 828 characters; a unit test (`the_template_is_within_the_vta_schema_limits`) holds the schema's limits (description 1,024; name 64 and `^[a-z0-9-]+$`; 64 `requiredVars`; 32 `methods`; 16 algorithms per slot, from `vta/did-templates/create/3.4`). Not re-uploaded to a live VTA since the change (the lab was not re-run); the lab script keeps its shortened-copy fallback for an older checkout.
+
 **F2. The pinned VTA image does not work with this checkout.** `vti-oidc-provider setup --from` against `vta:0.100.0-0faeda7d` fails: "serves
 https://trusttasks.org/spec/provision/integration/0.3 but this client dispatches ...0.5 ... version skew". The image
 predates the `provision/integration` 0.5 and sealed-transfer v3 changes (commit `bd5d40ea2`, 2026-12-15); this checkout is VTA 0.106.0. The lab therefore ran a `vta` binary
 built from the same checkout (L1). Follow-up for `openvti-starter`: advance the VTA pin to a release that serves 0.5 before anyone follows the operator guide with the pinned image.
+
+**Not fixed here: blocked on the `openvti-starter` pin** (that repo was not edited). Evidence: the pinned image `vta:0.100.0-0faeda7d` serves `provision/integration` 0.3, this client dispatches 0.5, and `setup --from` fails with the version-skew message above. Listed in plan section 7 (`e211117c6`). Unblocks when `openvti-starter` advances the VTA pin (`npm run pins:update`, then `pins:verify`) to a release that serves 0.5.
 
 **F3. A DID added to the allow file while `serve` runs is not admitted (a lock-out).** The first gate at `prove` (`Gate::Known`,
 `oob_host.rs`) calls `Admission::known`, which reads the loaded list without looking at the file; only `decide` re-reads it on a changed mtime,
@@ -111,11 +115,15 @@ so the VTI-SES-021 behaviour in C04 and C05 holds. README section 2 says the fil
 as `decide` does), or `serve` refreshes on a timer; add a test through the door that adds a DID after construction and signs in. The lab works around it by writing the allow file before `serve`
 and, for the added-DID case, making one `decide` call with a listed person's token (`poke`).
 
+**Fixed in `a564b1431`**: `AllowList::known` now calls `refresh()` (a stat, and a read only after a change of modification time or length) before it looks, so a DID added while `serve` runs is known at the first gate. A file that no longer parses leaves nobody known (fail closed), and a removal is seen at once. Tests: `a_did_added_to_the_allow_file_while_serving_can_sign_in` and `a_did_added_while_serving_is_refused_if_the_file_no_longer_parses` (both failed before the change). Lab case C03b no longer needs the `poke` workaround (removed); it was not re-run in the lab.
+
 **F4. `pnm keys bundle` is refused by the VTA over REST.** "keys/export-secret refused: a private key is released only over a channel confidential end to end — DIDComm or TSP — or sealed
 to its recipient, and this request arrived over REST/HTTPS" - with `--recipient` set, and with a request that `pnm bootstrap request` made, so it is not the provider's request. README section 4 and
 plan 1e say to run it; against a REST-only VTA it cannot. The offline `vta keys bundle` on the VTA host works, but `vta setup` seals the VTA against offline commands, so
 `vta unseal` (a challenge signed with the admin key via `pnm auth sign-challenge`) is needed first. Not run: the same export over DIDComm or TSP (needs a mediator; not set up here). Suggested: README
 section 4 names both routes and the unseal.
+
+**Fixed (documentation) in `294b4e6ff`**: README section 4 and the plan's 1e text now name the offline `vta keys bundle` after `vta unseal` as the working route, say `pnm keys bundle` is refused over REST, and say the lab could not test a real rotation because no `pnm` or `vta` command rotates a DID's keys. The DIDComm/TSP route is still untried.
 
 ## Observations (not failures)
 

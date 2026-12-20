@@ -170,6 +170,36 @@ fn render(url: &str) -> Value {
     template().render(&vars).expect("renders")
 }
 
+/// The VTA's `vta/did-templates/create` schema (`DidTemplate`): a `description` of
+/// at most 1024 characters, a `name` of at most 64 matching `^[a-z0-9-]+$`, at
+/// most 64 `requiredVars`, 32 `methods`, 16 algorithms per key slot. `pnm
+/// did-templates create` refuses a template outside them (the lab's finding F1).
+#[test]
+fn the_template_is_within_the_vta_schema_limits() {
+    let raw: Value = serde_json::from_str(TEMPLATE_JSON).expect("JSON");
+    let description = raw["description"].as_str().expect("a description");
+    let len = description.chars().count();
+    assert!(
+        len <= 1024,
+        "description is {len} characters; the VTA allows 1024"
+    );
+    let name = raw["name"].as_str().expect("a name");
+    assert!(name.len() <= 64);
+    assert!(
+        !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+        "name {name:?} must match ^[a-z0-9-]+$"
+    );
+    assert!(raw["requiredVars"].as_array().is_none_or(|a| a.len() <= 64));
+    assert!(raw["methods"].as_array().is_none_or(|a| a.len() <= 32));
+    for (slot, key) in raw["keys"].as_object().expect("keys") {
+        let n = key["algorithms"].as_array().map_or(0, Vec::len);
+        assert!(n <= 16, "slot {slot} lists {n} algorithms");
+    }
+}
+
 #[test]
 fn the_template_renders_trust_task_https_at_v1_and_sign_in_portal() {
     let doc = render("https://signin.example.org");

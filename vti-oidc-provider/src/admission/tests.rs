@@ -58,6 +58,42 @@ async fn known_is_true_only_for_a_listed_did() {
     assert_eq!(list.len(), 2);
 }
 
+#[test]
+fn a_did_added_to_the_allow_file_while_serving_can_sign_in() {
+    // `known` is the first gate at `prove`: it must see the file as it is now,
+    // not as it was when the provider started.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("allow.toml");
+    write_at(
+        &path,
+        "[[allow]]\ndid = \"did:webvh:QmBob:people.example.org:bob\"\n",
+        1_000,
+    );
+    let list = AllowList::new(Some(path.clone()));
+    assert!(list.known(BOB));
+    assert!(!list.known(ALICE));
+    write_at(&path, LIST, 2_000);
+    assert!(
+        list.known(ALICE),
+        "a DID added while serving is known at once"
+    );
+    // A removal is seen too.
+    write_at(&path, "# nobody\n", 3_000);
+    assert!(!list.known(ALICE));
+}
+
+#[test]
+fn a_did_added_while_serving_is_refused_if_the_file_no_longer_parses() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("allow.toml");
+    write_at(&path, "# nobody yet\n", 1_000);
+    let list = AllowList::new(Some(path.clone()));
+    assert!(!list.known(ALICE));
+    write_at(&path, "[[allow]]\ndid = \n not toml", 2_000);
+    assert!(!list.known(ALICE), "fail closed on an unparsable file");
+    assert!(list.load_error().is_some());
+}
+
 #[tokio::test]
 async fn a_previous_did_is_not_admitted() {
     let list = AllowList::from_entries(parse_allow_list(LIST).unwrap());
@@ -310,6 +346,21 @@ async fn a_permission_error_on_the_allow_file_never_withdraws_anyone() {
         assert!(list.decide(ALICE).await.is_err());
     }
     std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(list.standing(ALICE), Standing::Admitted);
+}
+
+#[test]
+fn the_allow_list_standing_sees_an_edit_with_no_sign_in_between() {
+    // The logout sweeper asks `standing` when nobody is signing in, so it must
+    // look at the file itself (a stat, a read only after a change).
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("allow.toml");
+    write_at(&path, LIST, 1_000);
+    let list = AllowList::new(Some(path.clone()));
+    assert_eq!(list.standing(ALICE), Standing::Admitted);
+    write_at(&path, "", 2_000);
+    assert_eq!(list.standing(ALICE), Standing::Withdrawn);
+    write_at(&path, LIST, 3_000);
     assert_eq!(list.standing(ALICE), Standing::Admitted);
 }
 

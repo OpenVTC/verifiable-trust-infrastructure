@@ -43,8 +43,8 @@ Ports are `VTA_PORT` (default 18100) and `PROV_PORT` (default 18443); `lab.sh up
 1. `lab.sh up`
    - mints a `pnm` profile (`PNM_HOME=$LAB_DIR/pnm`, `VTI_SECURE_STORE=file`: the headless host has no keyring),
      starts the VTA with the profile's DID as admin, binds the profile to it;
-   - plan 1e step 1: `pnm did-templates create --file` for `vti-oidc-provider template` (the script falls back to a
-     copy with a shortened description if the VTA refuses the shipped one, finding F1);
+   - plan 1e step 1: `pnm did-templates create --file` for `vti-oidc-provider template` (the shipped template now fits the
+     VTA's 1,024-character limit, finding F1 fixed; the script keeps a shortened-copy fallback for an older checkout);
    - phase 1 `vti-oidc-provider setup --setup-key-out`, the printed `pnm contexts create ... --admin-handoff` grant,
      phase 2 `setup --from` (plaintext secret store, `allow_plaintext = true`, lab only);
    - two clients, `app-1` (refresh tokens) and `app-2` (a second sector), each with a secret from

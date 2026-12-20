@@ -91,7 +91,7 @@ pub enum Standing {
 /// Who may sign in.
 #[async_trait::async_trait]
 pub trait Admission: Send + Sync {
-    /// `Gate::Known`: local only, no I/O.
+    /// `Gate::Known`: no network I/O (the allow list stats its file and re-reads it only after a change).
     fn known(&self, did: &str) -> bool;
     /// Every later step. Fail closed on `Err`.
     async fn decide(&self, did: &str) -> Result<Decision, Unavailable>;
@@ -270,7 +270,7 @@ impl AllowList {
 
     /// Look at the file and, if its modification time or length changed since
     /// the last look, read it again. Blocking, but a stat and, only after a change, the
-    /// read of a small file; [`Admission::decide`] calls it.
+    /// read of a small file; [`Admission::known`] and [`Admission::decide`] call it.
     pub fn refresh(&self) {
         let Some(path) = &self.path else { return };
         let stamp = match stamp_of(path) {
@@ -343,6 +343,10 @@ fn stamp_of(path: &Path) -> Result<Stamp, String> {
 #[async_trait::async_trait]
 impl Admission for AllowList {
     fn known(&self, did: &str) -> bool {
+        // The first gate at `prove` must see the file as it is now: a DID added
+        // while `serve` runs signs in without a restart. A stat, and a read only
+        // after a change; a file that does not parse leaves nobody known.
+        self.refresh();
         matches!(self.lookup(did), Ok(Some(_)))
     }
 

@@ -38,25 +38,12 @@ const app1 = mk("app-1");
 const app2 = mk("app-2");
 
 // ── the allow file ────────────────────────────────────────────────────────
-// `serve` re-reads the file when its mtime changes, but only inside `Admission::decide` (finding F3: the
-// first gate, `known`, does not look at the file). `poke` makes a `decide` call by using bob's access token
-// at /userinfo, so an ADDED DID is seen without restarting the provider. Removals do not need it.
-let bobTokens = null;
-async function poke() {
-  if (!bobTokens) return "no bob tokens";
-  let r = await app1.userinfo(bobTokens.access_token);
-  if (r.status === 401 && bobTokens.refresh_token) {
-    const rf = await app1.refresh(bobTokens.refresh_token);
-    if (rf.ok) bobTokens = { ...bobTokens, ...rf.json() };
-    r = await app1.userinfo(bobTokens.access_token);
-  }
-  return `userinfo ${r.status}`;
-}
+// `serve` re-reads the file when its mtime or length changes, at the first gate (`known`) and at every later one
+// (`decide`); no provider call is needed to see an ADDED DID (finding F3, fixed).
 async function setAllow(...dids) {
   fs.writeFileSync(cfg.allowFile, dids.map((d) => `[[allow]]\ndid = "${d}"\n`).join("\n"), { mode: 0o600 });
   const t = new Date(Date.now() + 3000 * ++setAllow.n); // a changed mtime, whatever the clock resolution
   fs.utimesSync(cfg.allowFile, t, t);
-  await poke();
 }
 setAllow.n = 0;
 const FULL = [ALICE.did, BOB.did];
@@ -114,12 +101,10 @@ const clientDigest0 = clientFilesDigest();
 
 await app1.discover();
 await app2.discover();
-// the allow file was written by lab.sh before `serve` started: alice and bob. Bob signs in once so that
-// `poke` has a token to make `decide` calls with.
+// the allow file was written by lab.sh before `serve` started: alice and bob. Bob signs in once as a warm-up.
 {
   const L = await login(app1, BOB);
   if (!L.code) throw new Error(`bob could not sign in: ${stages(L.bs)} stage ${L.bs.stage}`);
-  bobTokens = (await app1.exchange(L.code, L.a.verifier)).json();
   clientVisible.length = 0;
 }
 
@@ -192,14 +177,12 @@ await run("C03b", "a DID ADDED to the allow file while serve runs can sign in (R
   fs.writeFileSync(cfg.allowFile, [ALICE.did, BOB.did, CAROL.did].map((d) => `[[allow]]\ndid = "${d}"\n`).join("\n"), { mode: 0o600 });
   const t = new Date(Date.now() + 3000 * ++setAllow.n);
   fs.utimesSync(cfg.allowFile, t, t);
-  const cold = await login(app1, CAROL); // no poke: nothing has called `decide` since the edit
+  const cold = await login(app1, CAROL); // no other call since the edit: `known` must see the file itself
   const coldStep = cold.bs.wallet?.steps?.map((s) => `${s.stage}:${s.status}${s.code ? "/" + s.code : ""}`).join(" ");
-  const p = await poke();
-  const warm = await login(app1, CAROL);
   await setAllow(...FULL);
   return {
     pass: !!cold.code,
-    observed: `without a decide call since the edit: wallet ${coldStep}, code ${cold.code ?? "none"}; after one (${p}): code ${warm.code ? "issued" : "none"} (finding F3: prove's first gate reads the cache, which only decide refreshes)`,
+    observed: `first sign-in after the edit, no other provider call: wallet ${coldStep}, code ${cold.code ? "issued" : "none"} (finding F3: fixed, \`known\` re-reads a changed file)`,
   };
 });
 
