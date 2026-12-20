@@ -35,6 +35,11 @@ vendored-dbus = ["dep:libdbus-sys", "libdbus-sys/vendored"]
 [dependencies]
 vta-sdk = { path = "../vta-sdk", version = "0.116", features = ["session", "sealed-transfer", "attest-verify", "provision-integration", "crypto-provider", "acl-setup"] }
 affinidi-crypto = { workspace = true }
+# `pnm health`'s Crypto section: `posture::crypto_posture` and
+# `key_negotiation::recipient_ml_kem_key` (`post-quantum`), the readings the
+# VTA, the mediator and the messaging SDK act on. Already in the tree through
+# `vta-sdk`.
+affinidi-did-common = { workspace = true, features = ["post-quantum"] }
 reqwest = { workspace = true }
 # `agent-names` powers the global `--resolve-agent-names` flag; without it
 # the flag parses but can never resolve anything.
