@@ -353,7 +353,7 @@ impl VtcKeyBundle {
         rand::rngs::SysRng
             .try_fill_bytes(&mut *root)
             .map_err(|e| AppError::Internal(format!("operating-system random source: {e}")))?;
-        self.derivation_root_multibase = Some(multibase::encode(Base::Base58Btc, *root));
+        self.derivation_root_multibase = Some(multibase::encode(Base::Base58Btc, &root[..]));
         Ok(())
     }
 
@@ -385,7 +385,7 @@ impl VtcKeyBundle {
             }
             return Ok(());
         }
-        next.derivation_root_multibase = Some(multibase::encode(Base::Base58Btc, *root));
+        next.derivation_root_multibase = Some(multibase::encode(Base::Base58Btc, &root[..]));
         Ok(())
     }
 

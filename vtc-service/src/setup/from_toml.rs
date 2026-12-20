@@ -39,8 +39,8 @@ use crate::config::{MessagingConfig, SecretsConfig};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 
 use super::wizard::{
-    AttestSupport, AttestationGrant, IdentityMethod, LevelFacts, ProvisionTransport, SetupOutcome,
-    Transport, WebvhTarget, WizardInputs, WizardPlan, apply, level_refusals,
+    AttestSupport, AttestationGrant, IdentityMethod, LevelFacts, MessagingLeg, ProvisionTransport,
+    SetupOutcome, Transport, WebvhTarget, WizardInputs, WizardPlan, apply, level_refusals,
     normalize_registry_did, refuse_if_already_set_up,
 };
 
@@ -335,6 +335,8 @@ fn validate(inputs: &VtcWizardInputs, level: KeyAssuranceLevel) -> Result<(), Ap
             has_messaging: inputs.messaging.is_some(),
             did_method: inputs.did_method,
             scid_also_known_as: inputs.scid_also_known_as,
+            // Read from the VTA's DID document in `run_setup_from_file`.
+            vta_leg: MessagingLeg::Unknown,
         },
         level,
     ));
@@ -488,12 +490,48 @@ pub async fn run_setup_from_file(
         let resolved = vta_sdk::provision_client::resolve_vta(&plan.inputs.vta_did)
             .await
             .ok();
-        let attest = super::wizard::probe_attest(resolved.as_ref(), &plan.setup_key).await;
+        let leg = super::wizard::messaging_leg(resolved.as_ref(), &plan.inputs.transports);
+        require_shared_leg(&plan, leg)?;
+        let attest = super::wizard::probe_attest(
+            resolved.as_ref(),
+            &plan.setup_key,
+            plan.inputs.provision_transport,
+            leg,
+        )
+        .await;
         require_attest(&attest)?;
     }
     let outcome = apply(plan).await?;
     print_setup_summary_terse(&outcome);
+    // Persisted either way (the keys exist only here); a pipeline that asked
+    // for level 2 must not carry on as if it had it.
+    if let Some(shortfall) = super::wizard::level_shortfall(&outcome) {
+        return Err(AppError::Validation(shortfall));
+    }
     Ok(())
+}
+
+/// A level-2 headless setup stops, before anything is minted, unless the
+/// community and its VTA share TSP or DIDComm ([`super::wizard::messaging_leg`]):
+/// its link to the VTA has no REST arm.
+fn require_shared_leg(plan: &WizardPlan, leg: MessagingLeg) -> Result<(), AppError> {
+    let facts = LevelFacts {
+        identity_method: plan.inputs.identity_method,
+        has_messaging: plan.messaging.is_some(),
+        did_method: plan.inputs.did_method,
+        scid_also_known_as: plan.inputs.scid_also_known_as,
+        vta_leg: leg,
+    };
+    let why = level_refusals(&facts, plan.inputs.key_assurance);
+    if why.is_empty() {
+        Ok(())
+    } else {
+        Err(AppError::Validation(format!(
+            "cannot set the community up at key assurance level 2: {}. Nothing was minted, and \
+             the setup key's grant is unspent",
+            why.join("; ")
+        )))
+    }
 }
 
 /// A level-2 headless setup stops, before anything is minted, unless the VTA
@@ -510,6 +548,12 @@ fn require_attest(attest: &AttestSupport) -> Result<(), AppError> {
              level-1 community"
         ))),
     }
+}
+
+/// `text` on one line, for a `key=value` output line: every run of whitespace,
+/// newlines included, becomes one space.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Print a terse, scrape-friendly completion block. Unlike the
@@ -531,10 +575,17 @@ fn print_setup_summary_terse(outcome: &SetupOutcome) {
     // A level-2 community's entry at its VTA, with its seal (D6): when setup
     // could not write it, the command an administrator runs instead.
     match &outcome.attestation_grant {
-        Some(AttestationGrant::Written) => println!("attestation_grant=written"),
+        Some(AttestationGrant::Written { writer }) => {
+            println!("attestation_grant=written");
+            println!("attestation_grant_writer={writer}");
+            println!(
+                "attestation_grant_note={}",
+                one_line(&super::wizard::grant_writer_note(writer))
+            );
+        }
         Some(AttestationGrant::NotWritten { reason, command }) => {
             println!("attestation_grant=not_written");
-            println!("attestation_grant_error={reason}");
+            println!("attestation_grant_error={}", one_line(reason));
             println!("attestation_grant_command={command}");
         }
         None => {}
@@ -1209,6 +1260,58 @@ keyring_service = "vtc"
         check(&inputs).expect("valid at level 1");
     }
 
+    /// Review S1: headless, a VTA sharing neither TSP nor DIDComm with the
+    /// community (here one advertising only REST) stops a level-2 setup before
+    /// anything is minted; a shared leg passes, and so does level 1.
+    #[test]
+    fn a_headless_level_two_setup_needs_a_shared_messaging_leg() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (key_path, _) = persist_setup_key(dir.path());
+        let parse = |extra: &str| {
+            let toml = level_toml(extra, true)
+                .replace(
+                    "/srv/vtc/config.toml",
+                    dir.path().join("config.toml").to_str().unwrap(),
+                )
+                .replace("/tmp/key.json", key_path.to_str().unwrap());
+            let path = dir.path().join("setup.toml");
+            std::fs::write(&path, toml).expect("write toml");
+            match parse_from_toml(&path, false, None) {
+                Ok(plan) => plan,
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let rest_only = vta_sdk::provision_client::ResolvedVta {
+            vta_did: "did:webvh:vta.example.com:abc".into(),
+            tsp_mediator_did: None,
+            mediator_did: None,
+            rest_url: Some("https://vta.example.com".into()),
+        };
+        let plan = parse("");
+        let leg = super::super::wizard::messaging_leg(Some(&rest_only), &plan.inputs.transports);
+        let err = require_shared_leg(&plan, leg).unwrap_err().to_string();
+        assert!(err.contains("only REST"), "{err}");
+        assert!(err.contains("Nothing was minted"), "{err}");
+        assert!(err.contains("--key-assurance 1"), "{err}");
+
+        let didcomm = vta_sdk::provision_client::ResolvedVta {
+            mediator_did: Some("did:web:mediator.example.com".into()),
+            ..rest_only.clone()
+        };
+        let leg = super::super::wizard::messaging_leg(Some(&didcomm), &plan.inputs.transports);
+        require_shared_leg(&plan, leg).expect("DIDComm is shared");
+
+        let plan = parse("key_assurance_level = 1");
+        let leg = super::super::wizard::messaging_leg(Some(&rest_only), &plan.inputs.transports);
+        require_shared_leg(&plan, leg).expect("level 1 needs no leg");
+    }
+
+    /// Review L3: a multi-line error is one `key=value` line.
+    #[test]
+    fn a_reason_is_printed_on_one_line() {
+        assert_eq!(one_line("a\n  b\tc  "), "a b c");
+    }
+
     /// A VTA that does not serve `vta/dids/attest/0.1`, or one that cannot be
     /// asked, stops a headless level-2 setup before anything is minted, naming
     /// the level-1 opt-out; never a silent level 1.
@@ -1240,6 +1343,20 @@ keyring_service = "vtc"
         // example is caught too.
         assert!(inputs.base_url.starts_with("http"));
         assert!(inputs.vta_did.starts_with("did:"));
-        check(&inputs).expect("shipped example must validate");
+        // As shipped, `[messaging]` is commented out (no placeholder mediator
+        // is set up by accident), so the level-2 default refuses it, naming
+        // the table; uncommented, the example validates.
+        let err = check(&inputs).unwrap_err().to_string();
+        assert!(err.contains("[messaging]"), "{err}");
+        let filled = example
+            .replace("# [messaging]\n", "[messaging]\n")
+            .replace("# mediator_did = ", "mediator_did = ")
+            .replace("# transports   = ", "transports   = ");
+        let inputs: VtcWizardInputs = toml::from_str(&filled).expect("parses uncommented");
+        assert!(
+            inputs.messaging.is_some(),
+            "the example carries a [messaging] table"
+        );
+        check(&inputs).expect("shipped example must validate with [messaging] filled in");
     }
 }

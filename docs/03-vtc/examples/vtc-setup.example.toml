@@ -125,6 +125,10 @@ context = "default"   # the VTA context this community provisions under
 #                                      # server-assigned (webvh), top level (webs)
 
 # ── Messaging (required at key assurance level 2) ───────────────────────
+# Uncomment and fill in for a level-2 community (the default): setup refuses
+# level 2 without it. The VTA must also advertise TSPTransport or
+# DIDCommMessaging, sharing at least one of `transports` with it: the
+# community's link to its VTA has no REST arm.
 # Omit the whole table for no messaging — only with key_assurance_level = 1:
 # the daemon then stays healthy on REST and logs a one-line "messaging not
 # configured" warning at startup.
@@ -151,9 +155,9 @@ context = "default"   # the VTA context this community provisions under
 #   (then `cnm did-log install` for a VTC that serves its own did.jsonl) —
 #   see docs/03-vtc/community-lifecycle.md. Setup is still the easy moment
 #   to get it right.
-[messaging]
-mediator_did = "did:web:mediator.example.com"
-transports   = ["tsp", "didcomm"]
+# [messaging]
+# mediator_did = "did:web:mediator.example.com"
+# transports   = ["tsp", "didcomm"]
 # mediator_url = "https://mediator.example.com"
 # Open the VTC's own account on the mediator each time it connects. Needed
 # when the mediator's `global_acl_default` is explicit-allow (it otherwise

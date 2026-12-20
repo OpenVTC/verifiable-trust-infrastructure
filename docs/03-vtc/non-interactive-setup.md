@@ -135,32 +135,54 @@ unspent, when:
 | Refusal | Fix |
 |---|---|
 | no `[messaging]` table | name the mediator (the VTC reaches its VTA over it), or opt out |
+| the VTA's DID document shares neither `TSPTransport` nor `DIDCommMessaging` with the community's `transports` (a REST-only VTA, a DIDComm-only VTA beside `transports = ["tsp"]`, TSP in a build without the `tsp` feature) | advertise a transport the VTA does, or use a VTA that advertises TSP or DIDComm: the community's link to its VTA has no REST arm |
 | `identity_method = "webs"` with `key_assurance_level = 2` | a did:webs community is level 1 (its default); choose did:webvh for level 2 |
 | `did_method = "scid"` or `scid_also_known_as = true` | the VTA presents a key-role identity as did:webvh only, so far: omit them, or opt out |
 | the VTA does not serve `vta/dids/attest/0.1`, or cannot be asked | upgrade the VTA (`pnm vta tasks --check vta/dids/attest/0.1` says whether it does), or opt out |
 
-The last check is made with the setup key before provisioning. A headless
+The last two checks are made against the VTA's DID document and, with the
+setup key, the VTA itself, before provisioning. The attest question goes over
+`provision_transport` if the file names one, otherwise first over the leg the
+community's link will use (TSP > DIDComm), then whatever else the VTA
+advertises, and is bounded at 60 seconds. A headless
 setup never falls back to level 1 on its own: with nobody to ask, that would
 make a community nobody chose.
 
 **The community's entry at the VTA.** A level-2 community signs only through
 an entry holding its seal, a `sign-attestation` grant qualified by its own DID
-(Appendix C.2, VTI-ACL-111). Once the DID is minted, setup writes that entry
+(Appendix C.2, VTI-ACL-111). Once the DID is minted and everything is saved
+locally (the minted keys exist nowhere else until then), setup writes that entry
 as the admin DID the setup DID handed off to (an administrator of `context`,
 which holds `sign-attestation` for the community's DID by its role): `initiator`
 in `context`, with `key-mint`, `credential-write`, `vault-write` and `room-open`
-for the community's rooms ([`community-rooms.md`](community-rooms.md)). The
-grant lasts while that admin entry does (VTI-ACL-112). Phase 2 prints
-`key_assurance_level=2` and `attestation_grant=written`; when the write fails
-(an approval policy, a lost connection) it prints `attestation_grant=not_written`,
-`attestation_grant_error=…` and the command to run instead as an administrator
-of the context:
+for the community's rooms ([`community-rooms.md`](community-rooms.md)), the
+same entry those rooms need: an empty capability list would mean every power
+an `initiator` has, so this is the narrowest entry that also serves the rooms.
+The write is bounded at 60 seconds and uses the same transport order as the
+attest question.
+
+The grant lasts only while the entry of the administrator who wrote it does
+(VTI-ACL-112). **Before retiring the admin DID setup rolled over to, have
+another administrator of the context write the grant again** (`pnm acl update
+<vtc-did> --remove-attestation-grant <vtc-did>`, then `pnm acl update <vtc-did>
+--attestation-grant <vtc-did>`), or the community stops issuing.
+
+Phase 2 prints `key_assurance_level=2`, `attestation_grant=written`,
+`attestation_grant_writer=<admin-did>` and a one-line `attestation_grant_note=`
+saying the above. When the write fails or times out (an approval policy, a
+lost connection) setup still completes, and prints
+`attestation_grant=not_written`, a one-line `attestation_grant_error=…` and the
+command to run instead as an administrator of the context:
 
 ```bash
 pnm acl create --did <vtc-did> --role initiator --contexts <context> \
     --capabilities key-mint,credential-write,vault-write,room-open \
     --attestation-grant <vtc-did> --label "community (rooms)"
 ```
+
+If the VTA delivers a level-1 community for a level-2 ask, phase 2 saves it,
+prints the summary (`key_assurance_level=1`), and exits non-zero saying so:
+the level is fixed when the DID is minted.
 
 A level-2 bundle also stores a **derivation root** generated for it from the
 operating system's random source. The at-rest storage key, the install-token

@@ -33,7 +33,7 @@ use crate::store::keyspaces;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use dialoguer::{Confirm, Input};
 use serde_json::Value as JsonValue;
@@ -148,6 +148,31 @@ async fn collect_interactive(
         None => Vec::new(),
     };
     let provision_transport = prompt_provision_transport(resolved.as_ref())?;
+    let vta_leg = messaging_leg(resolved.as_ref(), &transports);
+
+    // An explicit `--key-assurance 2` is checked against everything known so
+    // far before the operator is sent to grant anything at the VTA: messaging,
+    // the shared leg, the did:scid choices. The method and the attest probe
+    // come after the grant (they need it), and are checked there.
+    if let Some(level @ KeyAssuranceLevel::RoleSeparated) = key_assurance {
+        let known = LevelFacts {
+            // Not chosen yet: did:webvh, the method level 2 needs, so only the
+            // other facts can refuse here.
+            identity_method: IdentityMethod::Webvh,
+            has_messaging: messaging.is_some(),
+            did_method: inputs.did_method,
+            scid_also_known_as: inputs.scid_also_known_as,
+            vta_leg,
+        };
+        let why = level_refusals(&known, level);
+        if !why.is_empty() {
+            return Err(AppError::Validation(format!(
+                "cannot set the community up at key assurance level 2 (nothing was granted or \
+                 minted): {}",
+                why.join("; ")
+            )));
+        }
+    }
 
     // 3. Mint the ephemeral DID first so we can show it to the
     //    operator before they pick a secret-store backend (the
@@ -193,9 +218,11 @@ async fn collect_interactive(
             has_messaging: messaging.is_some(),
             did_method: inputs.did_method,
             scid_also_known_as: inputs.scid_also_known_as,
+            vta_leg,
         },
         resolved.as_ref(),
         &setup_key,
+        provision_transport,
     )
     .await?;
 
@@ -247,22 +274,70 @@ pub(crate) async fn apply(plan: WizardPlan) -> Result<SetupOutcome, AppError> {
     // is for `pnm`, not the daemon setup flow.
     let provision = run_provision_quietly(&inputs, &webvh, messaging.as_ref(), &setup_key).await?;
 
-    // A community delivered at level 2 signs its attestation artefacts through
-    // its VTA (VTI-KEY-080, VTI-KEY-111), which needs its entry there to hold
-    // its seal: written now, by the admin DID this setup rolled over to (D6),
-    // before anything is written here, so a process that dies on the next
-    // line has lost nothing the provisioning had not already done (R2.1).
-    let attestation_grant = if provisioned_level_of(&provision)
+    persist_then_grant(
+        config_path,
+        inputs,
+        secrets,
+        messaging,
+        provision,
+        GRANT_TIMEOUT,
+        write_attestation_grant,
+    )
+    .await
+}
+
+/// How long writing the community's entry at its VTA may take, connection
+/// included, before setup reports it unwritten with the command to run.
+const GRANT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long asking the VTA whether it serves `vta/dids/attest/0.1` may take,
+/// connection included, before the answer counts as unknown (and level 2 is
+/// refused, failing closed).
+const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What [`apply`] does once the VTA has answered: persist everything first,
+/// then, for a community delivered at level 2, write its entry at the VTA.
+///
+/// The order matters (R2.1). Until [`persist_provisioned`] returns, the only
+/// copy of the minted community's keys is in this process: its DID is
+/// published, the setup DID's grant is spent and the sealed bundle cannot be
+/// fetched again. So nothing remote runs in between. The entry is a separate
+/// remote effect nothing local depends on: when it fails or hangs (bounded by
+/// `timeout`), setup still completes and reports it unwritten, with the `pnm`
+/// command to run instead.
+pub(crate) async fn persist_then_grant<W, Fut>(
+    config_path: PathBuf,
+    inputs: WizardInputs,
+    secrets: SecretsConfig,
+    messaging: Option<MessagingConfig>,
+    provision: ProvisionResultV2,
+    timeout: Duration,
+    write: W,
+) -> Result<SetupOutcome, AppError>
+where
+    W: FnOnce(GrantTarget) -> Fut,
+    Fut: std::future::Future<Output = AttestationGrant>,
+{
+    let requested = inputs.key_assurance;
+    let target = provisioned_level_of(&provision)
         .is_some_and(|l| l >= KeyAssuranceLevel::RoleSeparated)
-    {
-        Some(write_attestation_grant(&inputs, &provision).await)
-    } else {
-        None
-    };
+        .then(|| GrantTarget::of(&inputs, &provision));
 
     let mut outcome =
         persist_provisioned(config_path, inputs, secrets, messaging, provision).await?;
-    outcome.attestation_grant = attestation_grant;
+    outcome.requested_key_assurance = requested;
+
+    if let Some(target) = target {
+        let unwritten = target.not_written_with();
+        outcome.attestation_grant =
+            Some(match tokio::time::timeout(timeout, write(target)).await {
+                Ok(grant) => grant,
+                Err(_) => unwritten(format!(
+                    "no answer from the VTA within {}s",
+                    timeout.as_secs()
+                )),
+            });
+    }
     Ok(outcome)
 }
 
@@ -451,6 +526,7 @@ pub(crate) async fn persist_provisioned(
         admin_key_file,
         single_admin_mode: inputs.single_admin_mode,
         key_assurance: level,
+        requested_key_assurance: inputs.key_assurance,
         attestation_grant: None,
     })
 }
@@ -498,13 +574,18 @@ fn print_setup_summary_interactive(outcome: &SetupOutcome) -> Result<(), AppErro
     if let Some(level) = outcome.key_assurance {
         println!("Key assurance: {}", key_assurance_summary(level));
     }
+    if let Some(shortfall) = level_shortfall(outcome) {
+        println!();
+        println!("\x1b[1;31mWARNING:\x1b[0m {shortfall}");
+    }
     println!();
     match &outcome.attestation_grant {
-        Some(AttestationGrant::Written) => {
+        Some(AttestationGrant::Written { writer }) => {
             println!(
                 "The VTC's entry at the VTA is written (initiator, with its seal: a \
                  sign-attestation grant for its own DID, VTI-ACL-111)."
             );
+            println!("{}", grant_writer_note(writer));
             println!();
         }
         Some(AttestationGrant::NotWritten { reason, command }) => {
@@ -515,6 +596,10 @@ fn print_setup_summary_interactive(outcome: &SetupOutcome) -> Result<(), AppErro
             );
             println!("Run, as an administrator of this context at the VTA:");
             println!("  {command}");
+            println!(
+                "The grant lasts only while the entry of the administrator who writes it does \
+                 (VTI-ACL-112)."
+            );
             println!();
         }
         None => {}
@@ -875,6 +960,9 @@ pub(crate) struct SetupOutcome {
     pub(crate) single_admin_mode: bool,
     /// The key assurance level the provisioning delivered.
     pub(crate) key_assurance: Option<KeyAssuranceLevel>,
+    /// The key assurance level setup asked for; compared with the delivered
+    /// one by [`level_shortfall`].
+    pub(crate) requested_key_assurance: KeyAssuranceLevel,
     /// At level 2, whether the community's entry at its VTA, with its seal,
     /// was written ([`write_attestation_grant`]); `None` at level 1.
     pub(crate) attestation_grant: Option<AttestationGrant>,
@@ -1481,74 +1569,123 @@ async fn connect_setup_client(
     resolved: &ResolvedVta,
     setup_key: &EphemeralSetupKey,
 ) -> Result<VtaClient, AppError> {
-    connect_client(resolved, &setup_key.did, setup_key.private_key_multibase()).await
+    let order: Vec<_> = [
+        ProvisionTransport::Rest,
+        ProvisionTransport::Tsp,
+        ProvisionTransport::Didcomm,
+    ]
+    .into_iter()
+    .filter(|t| leg_order(resolved, None, None).contains(t))
+    .collect();
+    connect_client(
+        resolved,
+        &setup_key.did,
+        setup_key.private_key_multibase(),
+        &order,
+    )
+    .await
 }
 
 /// Connect to the VTA as `did` (a `did:key`), whose private key is
-/// `private_key_multibase`: the setup key, or the admin DID it hands off to.
-/// REST first, then TSP, then DIDComm, as [`connect_setup_client`] says.
+/// `private_key_multibase` (the setup key, or the admin DID it hands off to),
+/// over the first of `order` that connects. A failure to connect moves to the
+/// next; nothing has been sent by then, so this is never a resend. REST uses
+/// the SDK's configured client (finite timeouts, same-origin redirects, R1.2).
 async fn connect_client(
     resolved: &ResolvedVta,
     did: &str,
     private_key_multibase: &str,
+    order: &[ProvisionTransport],
 ) -> Result<VtaClient, AppError> {
-    if let Some(rest_url) = resolved.rest_url.as_deref() {
-        let http = reqwest::Client::new();
-        let auth = vta_sdk::auth_light::challenge_response_light(
-            &http,
-            rest_url,
-            did,
-            private_key_multibase,
-            &resolved.vta_did,
-        )
-        .await
-        .map_err(|e| AppError::Internal(format!("VTA REST authentication failed: {e}")))?;
-        // The setup key is this client's identity — it is what just
-        // authenticated, and the tasks the wizard dispatches are proof-REQUIRED
-        // like any other.
-        let client = VtaClient::authenticated(
-            rest_url,
-            vta_sdk::client::ClientIdentity {
-                client_did: did.to_string(),
-                private_key_multibase: private_key_multibase.to_string(),
-                vta_did: resolved.vta_did.clone(),
-                verification_method: None,
-                ml_dsa_65: None,
-            },
-            auth.access_token,
-        )
-        .await;
-        return Ok(client);
+    let mut failures = Vec::new();
+    for transport in order {
+        match connect_one(resolved, did, private_key_multibase, *transport).await {
+            Ok(client) => return Ok(client),
+            Err(e) => failures.push(e.to_string()),
+        }
     }
+    Err(AppError::Internal(if failures.is_empty() {
+        "the VTA advertises no transport this build can use (TSP, DIDComm or REST), or none \
+         the chosen provisioning transport allows"
+            .into()
+    } else {
+        failures.join("; ")
+    }))
+}
 
-    #[cfg(feature = "tsp")]
-    if let Some(mediator_did) = resolved.tsp_mediator_did.as_deref() {
-        return VtaClient::connect_tsp(
-            did,
-            private_key_multibase,
-            &resolved.vta_did,
-            mediator_did,
-            resolved.rest_url.clone(),
-        )
-        .await
-        .map_err(|e| AppError::Internal(format!("VTA TSP connection failed: {e}")));
+/// [`connect_client`] over one transport.
+async fn connect_one(
+    resolved: &ResolvedVta,
+    did: &str,
+    private_key_multibase: &str,
+    transport: ProvisionTransport,
+) -> Result<VtaClient, AppError> {
+    let missing =
+        || AppError::Internal(format!("the VTA does not advertise {}", transport.label()));
+    match transport {
+        ProvisionTransport::Rest => {
+            let rest_url = resolved.rest_url.as_deref().ok_or_else(missing)?;
+            let http = vta_sdk::http::rest_client();
+            let auth = vta_sdk::auth_light::challenge_response_light(
+                &http,
+                rest_url,
+                did,
+                private_key_multibase,
+                &resolved.vta_did,
+            )
+            .await
+            .map_err(|e| AppError::Internal(format!("VTA REST authentication failed: {e}")))?;
+            // The key is this client's identity — it is what just
+            // authenticated, and the tasks dispatched are proof-REQUIRED like
+            // any other.
+            Ok(VtaClient::authenticated(
+                rest_url,
+                vta_sdk::client::ClientIdentity {
+                    client_did: did.to_string(),
+                    private_key_multibase: private_key_multibase.to_string(),
+                    vta_did: resolved.vta_did.clone(),
+                    verification_method: None,
+                    ml_dsa_65: None,
+                },
+                auth.access_token,
+            )
+            .await)
+        }
+        ProvisionTransport::Tsp => {
+            #[cfg(feature = "tsp")]
+            {
+                let mediator_did = resolved.tsp_mediator_did.as_deref().ok_or_else(missing)?;
+                VtaClient::connect_tsp(
+                    did,
+                    private_key_multibase,
+                    &resolved.vta_did,
+                    mediator_did,
+                    resolved.rest_url.clone(),
+                )
+                .await
+                .map_err(|e| AppError::Internal(format!("VTA TSP connection failed: {e}")))
+            }
+            #[cfg(not(feature = "tsp"))]
+            {
+                let _ = missing;
+                Err(AppError::Internal(
+                    "this build of vtc has no `tsp` feature".into(),
+                ))
+            }
+        }
+        ProvisionTransport::Didcomm => {
+            let mediator_did = resolved.mediator_did.as_deref().ok_or_else(missing)?;
+            VtaClient::connect_didcomm(
+                did,
+                private_key_multibase,
+                &resolved.vta_did,
+                mediator_did,
+                resolved.rest_url.clone(),
+            )
+            .await
+            .map_err(|e| AppError::Internal(format!("VTA DIDComm connection failed: {e}")))
+        }
     }
-
-    if let Some(mediator_did) = resolved.mediator_did.as_deref() {
-        return VtaClient::connect_didcomm(
-            did,
-            private_key_multibase,
-            &resolved.vta_did,
-            mediator_did,
-            resolved.rest_url.clone(),
-        )
-        .await
-        .map_err(|e| AppError::Internal(format!("VTA DIDComm connection failed: {e}")));
-    }
-
-    Err(AppError::Internal(
-        "VTA advertises no transport this build can use (REST, TSP or DIDComm)".into(),
-    ))
 }
 
 /// List the VTA's registered did-hosting servers and let the operator
@@ -2028,17 +2165,129 @@ pub(crate) struct LevelFacts {
     pub(crate) has_messaging: bool,
     pub(crate) did_method: Option<vta_sdk::did_scid::DidMethod>,
     pub(crate) scid_also_known_as: Option<bool>,
+    /// The leg the community's link to its VTA would use ([`messaging_leg`]).
+    pub(crate) vta_leg: MessagingLeg,
 }
 
 impl LevelFacts {
+    /// The facts the inputs alone state; the VTA's leg is not known from them
+    /// ([`MessagingLeg::Unknown`]), and is checked where the VTA is resolved.
     pub(crate) fn of(inputs: &WizardInputs, messaging: Option<&MessagingConfig>) -> Self {
         Self {
             identity_method: inputs.identity_method,
             has_messaging: messaging.is_some(),
             did_method: inputs.did_method,
             scid_also_known_as: inputs.scid_also_known_as,
+            vta_leg: MessagingLeg::Unknown,
         }
     }
+}
+
+/// The transport a level-2 community's link to its VTA would use at runtime
+/// (`crate::vta_link`): TSP > DIDComm, never REST, the highest one both the
+/// VTA's DID document (matched on service `type`) and the community's chosen
+/// transports offer, TSP only in a build with the `tsp` feature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MessagingLeg {
+    /// The VTA's DID document was not read.
+    Unknown,
+    /// Both sides speak this one.
+    Shared(ProvisionTransport),
+    /// Nothing in common: what each side offers, for the refusal.
+    NoneShared {
+        vta_tsp: bool,
+        vta_didcomm: bool,
+        vta_rest: bool,
+        ours_tsp: bool,
+        ours_didcomm: bool,
+        tsp_compiled: bool,
+    },
+}
+
+impl MessagingLeg {
+    /// The shared leg, if there is one.
+    pub(crate) fn shared(self) -> Option<ProvisionTransport> {
+        match self {
+            Self::Shared(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+/// [`MessagingLeg`] for the VTA `resolved` and the community's `transports`.
+pub(crate) fn messaging_leg(
+    resolved: Option<&ResolvedVta>,
+    transports: &[Transport],
+) -> MessagingLeg {
+    let Some(resolved) = resolved else {
+        return MessagingLeg::Unknown;
+    };
+    let tsp_compiled = cfg!(feature = "tsp");
+    let vta_tsp = resolved.tsp_mediator_did.is_some();
+    let vta_didcomm = resolved.mediator_did.is_some();
+    let ours_tsp = transports.contains(&Transport::Tsp);
+    let ours_didcomm = transports.contains(&Transport::Didcomm);
+    if tsp_compiled && vta_tsp && ours_tsp {
+        MessagingLeg::Shared(ProvisionTransport::Tsp)
+    } else if vta_didcomm && ours_didcomm {
+        MessagingLeg::Shared(ProvisionTransport::Didcomm)
+    } else {
+        MessagingLeg::NoneShared {
+            vta_tsp,
+            vta_didcomm,
+            vta_rest: resolved.rest_url.is_some(),
+            ours_tsp,
+            ours_didcomm,
+            tsp_compiled,
+        }
+    }
+}
+
+/// Which transports to reach the VTA over during setup, in order: the
+/// operator's provisioning choice alone when there is one; otherwise `first`
+/// (the leg the community's link will use, so a probe tests the road it will
+/// travel), then the rest of what the VTA advertises, TSP > DIDComm > REST.
+/// TSP only in a build with the `tsp` feature.
+pub(crate) fn leg_order(
+    resolved: &ResolvedVta,
+    only: Option<ProvisionTransport>,
+    first: Option<ProvisionTransport>,
+) -> Vec<ProvisionTransport> {
+    let usable = |t: &ProvisionTransport| cfg!(feature = "tsp") || *t != ProvisionTransport::Tsp;
+    let advertised: Vec<_> = ProvisionTransport::advertised(resolved)
+        .into_iter()
+        .filter(usable)
+        .collect();
+    if let Some(only) = only {
+        return advertised.into_iter().filter(|t| *t == only).collect();
+    }
+    let first = first.filter(|f| advertised.contains(f));
+    first
+        .into_iter()
+        .chain(advertised.into_iter().filter(|t| Some(*t) != first))
+        .collect()
+}
+
+/// What setup said it would ask for and what the VTA delivered, when they
+/// differ downwards: a community asked for at level 2 and minted at level 1
+/// (VTI-KEY-070). The interactive wizard warns; `setup --from` fails after
+/// persisting, so a pipeline does not carry on as if it had level 2.
+pub(crate) fn level_shortfall(outcome: &SetupOutcome) -> Option<String> {
+    let delivered = outcome
+        .key_assurance
+        .unwrap_or(KeyAssuranceLevel::SingleKey);
+    (delivered < outcome.requested_key_assurance).then(|| {
+        format!(
+            "setup asked the VTA for key assurance level {} and it minted {} at level {}. The \
+             community is set up and saved at level {}: it holds its own signing key. A DID's \
+             level is fixed when it is minted; to have level 2, set up a new community against a \
+             VTA that serves the vtc-key-roles template",
+            outcome.requested_key_assurance.number(),
+            outcome.vtc_did,
+            delivered.number(),
+            delivered.number()
+        )
+    })
 }
 
 /// Why a community with these choices cannot be set up at `level`, each with
@@ -2051,6 +2300,10 @@ impl LevelFacts {
 ///   VTI-KEY-111), over its link to it, which runs on the community's mediator
 ///   (TSP > DIDComm). Without one it could sign nothing, and it never falls
 ///   back to a key of its own.
+/// - **Level 2 needs a shared leg**: that link is TSP or DIDComm only, never
+///   REST, so the VTA's DID document must advertise one the community does
+///   (and TSP only counts in a build with it), or every signature would fail
+///   with "no matching protocol" ([`messaging_leg`]).
 /// - **A key-role identity is a did:webvh**: the VTA refuses the did:scid
 ///   presentation and its alias for one, so they are refused here, before the
 ///   setup DID's one-time grant is spent.
@@ -2080,6 +2333,48 @@ pub(crate) fn level_refusals(facts: &LevelFacts, level: KeyAssuranceLevel) -> Ve
              TSP or DIDComm link to the VTA through a mediator, and this setup has no mediator. \
              Configure one (a [messaging] table with mediator_did and transports; in the \
              wizard, the VTA's mediator or another), or set {LEVEL_ONE_OPT_OUT}"
+        ));
+    }
+    if let (
+        true,
+        MessagingLeg::NoneShared {
+            vta_tsp,
+            vta_didcomm,
+            vta_rest,
+            ours_tsp,
+            ours_didcomm,
+            tsp_compiled,
+        },
+    ) = (facts.has_messaging, facts.vta_leg)
+    {
+        let list = |tsp: bool, didcomm: bool| {
+            let v: Vec<&str> = [(tsp, "TSP"), (didcomm, "DIDComm")]
+                .into_iter()
+                .filter_map(|(on, n)| on.then_some(n))
+                .collect();
+            if v.is_empty() {
+                "neither".to_string()
+            } else {
+                v.join(" and ")
+            }
+        };
+        let vta = if !vta_tsp && !vta_didcomm && vta_rest {
+            "only REST".to_string()
+        } else {
+            list(vta_tsp, vta_didcomm)
+        };
+        let unbuilt = if ours_tsp && vta_tsp && !tsp_compiled {
+            " (TSP is chosen, but this build of vtc has no `tsp` feature)"
+        } else {
+            ""
+        };
+        why.push(format!(
+            "a level-2 community reaches its VTA over TSP or DIDComm only, never REST, matched on \
+             the service types of the VTA's DID document; the VTA advertises {vta} and this \
+             community advertises {}{unbuilt}, so every signature it asked for would fail. \
+             Advertise a transport the VTA does (transports = [\"tsp\", \"didcomm\"]), use a \
+             VTA that advertises TSPTransport or DIDCommMessaging, or set {LEVEL_ONE_OPT_OUT}",
+            list(ours_tsp, ours_didcomm)
         ));
     }
     if matches!(facts.did_method, Some(vta_sdk::did_scid::DidMethod::Scid)) {
@@ -2154,25 +2449,50 @@ pub(crate) fn attest_support_of(
 /// `vta/dids/attest/0.1` (`trust-task-discovery`), before anything is minted:
 /// the setup DID's grant is spent by the provisioning, so this is the last
 /// moment a level-2 setup can turn back for free.
+///
+/// Asked over the operator's provisioning transport if one was chosen,
+/// otherwise over `leg`, the one the community's link will use, first
+/// ([`leg_order`]); bounded by [`PROBE_TIMEOUT`]. Anything short of an answer
+/// is [`AttestSupport::Unknown`], which refuses level 2 (fails closed).
 pub(crate) async fn probe_attest(
     resolved: Option<&ResolvedVta>,
     setup_key: &EphemeralSetupKey,
+    only: Option<ProvisionTransport>,
+    leg: MessagingLeg,
 ) -> AttestSupport {
     let Some(resolved) = resolved else {
         return AttestSupport::Unknown("the VTA's DID did not resolve".into());
     };
-    let client = match connect_setup_client(resolved, setup_key).await {
-        Ok(c) => c,
-        Err(e) => return AttestSupport::Unknown(e.to_string()),
+    let order = leg_order(resolved, only, leg.shared());
+    let ask = async {
+        let client = match connect_client(
+            resolved,
+            &setup_key.did,
+            setup_key.private_key_multibase(),
+            &order,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => return AttestSupport::Unknown(e.to_string()),
+        };
+        let answer = client.supported_trust_tasks(&[attest_slug()]).await;
+        // A messaging client holds the setup DID's one socket: release it
+        // before the provisioning opens its own.
+        client.shutdown().await;
+        match answer {
+            Ok(answer) => attest_support_of(&answer),
+            Err(e) => AttestSupport::Unknown(format!("trust-task-discovery: {e}")),
+        }
     };
-    let answer = client.supported_trust_tasks(&[attest_slug()]).await;
-    // A messaging client holds the setup DID's one socket: release it before
-    // the provisioning opens its own.
-    client.shutdown().await;
-    match answer {
-        Ok(answer) => attest_support_of(&answer),
-        Err(e) => AttestSupport::Unknown(format!("trust-task-discovery: {e}")),
-    }
+    tokio::time::timeout(PROBE_TIMEOUT, ask)
+        .await
+        .unwrap_or_else(|_| {
+            AttestSupport::Unknown(format!(
+                "no answer from the VTA within {}s",
+                PROBE_TIMEOUT.as_secs()
+            ))
+        })
 }
 
 /// The interactive level decision, over what is known: `preset` is
@@ -2270,12 +2590,13 @@ async fn decide_key_assurance_interactive(
     facts: &LevelFacts,
     resolved: Option<&ResolvedVta>,
     setup_key: &EphemeralSetupKey,
+    provision_transport: Option<ProvisionTransport>,
 ) -> Result<KeyAssuranceLevel, AppError> {
     let wants_two = preset != Some(KeyAssuranceLevel::SingleKey)
         && facts.identity_method == IdentityMethod::Webvh
         && level_refusals(facts, KeyAssuranceLevel::RoleSeparated).is_empty();
     let attest = if wants_two {
-        Some(probe_attest(resolved, setup_key).await)
+        Some(probe_attest(resolved, setup_key, provision_transport, facts.vta_leg).await)
     } else {
         None
     };
@@ -2291,11 +2612,61 @@ async fn decide_key_assurance_interactive(
 /// written by setup (D6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AttestationGrant {
-    /// Written by the admin DID this setup rolled over to.
-    Written,
+    /// Written by `writer`, the admin DID this setup rolled over to.
+    Written { writer: String },
     /// Not written: why, and the `pnm` command an administrator of the context
     /// runs instead.
     NotWritten { reason: String, command: String },
+}
+
+/// What writing the community's entry at its VTA needs, taken from the inputs
+/// and the provisioning before [`persist_provisioned`] consumes them.
+#[derive(Debug, Clone)]
+pub(crate) struct GrantTarget {
+    vta_did: String,
+    context: String,
+    /// The community's DID; `None` when the VTA returned none (persisting then
+    /// fails first, so this is only for the report).
+    vtc_did: Option<String>,
+    admin_did: String,
+    /// The admin DID's private key, multibase; `None` when the VTA returned
+    /// no admin key.
+    admin_key: Option<zeroize::Zeroizing<String>>,
+    transports: Vec<Transport>,
+    provision_transport: Option<ProvisionTransport>,
+}
+
+impl GrantTarget {
+    pub(crate) fn of(inputs: &WizardInputs, provision: &ProvisionResultV2) -> Self {
+        Self {
+            vta_did: inputs.vta_did.clone(),
+            context: inputs.context.clone(),
+            vtc_did: provision.integration_did().map(str::to_string),
+            admin_did: provision.admin_did().to_string(),
+            admin_key: provision
+                .admin_key()
+                .map(|k| zeroize::Zeroizing::new(k.signing_key.private_key_multibase.clone())),
+            transports: inputs.transports.clone(),
+            provision_transport: inputs.provision_transport,
+        }
+    }
+
+    /// The `pnm` command an administrator of the context runs instead.
+    fn command(&self) -> String {
+        crate::rooms::vta_access::community_entry_command(
+            self.vtc_did.as_deref().unwrap_or("<the VTC's DID>"),
+            &self.context,
+        )
+    }
+
+    /// An unwritten report for `reason`, with the command to run instead.
+    fn not_written_with(&self) -> impl Fn(String) -> AttestationGrant + use<> {
+        let command = self.command();
+        move |reason| AttestationGrant::NotWritten {
+            reason,
+            command: command.clone(),
+        }
+    }
 }
 
 /// Write the community's entry at its VTA (D6): `initiator` in the context
@@ -2306,58 +2677,59 @@ pub(crate) enum AttestationGrant {
 /// Written as the admin DID the setup DID handed off to, whose key the VTA
 /// returned in the sealed bundle: an administrator of that context, which
 /// holds `sign-attestation` for the community's DID by its role, so the grant
-/// it writes is honoured while that entry is (VTI-ACL-112). Anything that stops
-/// it is reported with the `pnm` command to run instead, never fatal: the
-/// community is minted by now, and its DID cannot be taken back.
-async fn write_attestation_grant(
-    inputs: &WizardInputs,
-    provision: &ProvisionResultV2,
-) -> AttestationGrant {
-    let Some(vtc_did) = provision.integration_did() else {
-        return AttestationGrant::NotWritten {
-            reason: "the VTA returned no community DID".into(),
-            command: crate::rooms::vta_access::community_entry_command(
-                "<the VTC's DID>",
-                &inputs.context,
-            ),
-        };
+/// it writes is honoured while that entry is (VTI-ACL-112). Reached over the
+/// operator's provisioning transport if one was chosen, otherwise the leg the
+/// community's link to its VTA will use first, then TSP > DIDComm > REST
+/// ([`leg_order`]). Anything that stops it is reported with the `pnm` command
+/// to run instead, never fatal: the community is minted and persisted by now.
+pub(crate) async fn write_attestation_grant(target: GrantTarget) -> AttestationGrant {
+    let not_written = target.not_written_with();
+    let Some(vtc_did) = target.vtc_did.as_deref() else {
+        return not_written("the VTA returned no community DID".into());
     };
-    let command = crate::rooms::vta_access::community_entry_command(vtc_did, &inputs.context);
-    let not_written = |reason: String| AttestationGrant::NotWritten {
-        reason,
-        command: command.clone(),
-    };
-    let Some(admin_key) = provision.admin_key() else {
+    let Some(admin_key) = target.admin_key.as_deref() else {
         return not_written("the VTA returned no admin key to write it with".into());
     };
-    let resolved = match resolve_vta(&inputs.vta_did).await {
+    let resolved = match resolve_vta(&target.vta_did).await {
         Ok(r) => r,
         Err(e) => return not_written(format!("the VTA's DID did not resolve: {e}")),
     };
-    let client = match connect_client(
+    let order = leg_order(
         &resolved,
-        provision.admin_did(),
-        &admin_key.signing_key.private_key_multibase,
-    )
-    .await
-    {
+        target.provision_transport,
+        messaging_leg(Some(&resolved), &target.transports).shared(),
+    );
+    let client = match connect_client(&resolved, &target.admin_did, admin_key, &order).await {
         Ok(c) => c,
         Err(e) => return not_written(e.to_string()),
     };
     let written = client
         .create_acl(crate::rooms::vta_access::community_entry_request(
             vtc_did,
-            &inputs.context,
+            &target.context,
         ))
         .await;
     client.shutdown().await;
-    grant_outcome(vtc_did, written, not_written)
+    grant_outcome(vtc_did, &target.admin_did, written, not_written)
+}
+
+/// The one line both front-ends say about a written grant (VTI-ACL-112): it
+/// lasts only while its writer's entry does, so retiring that DID stops all
+/// issuance unless another administrator writes it again first.
+pub(crate) fn grant_writer_note(writer: &str) -> String {
+    format!(
+        "The grant lasts only while {writer}, which wrote it, stays an administrator of this \
+         context (VTI-ACL-112): before retiring that DID, have another administrator write the \
+         grant again (`pnm acl update <vtc-did> --remove-attestation-grant <vtc-did>`, then \
+         `--attestation-grant <vtc-did>`), or the community stops issuing."
+    )
 }
 
 /// Read the VTA's answer to the community's entry: written only when the entry
 /// carries the grant and the VTA does not mark it unhonoured (VTI-ACL-112).
 fn grant_outcome(
     vtc_did: &str,
+    writer: &str,
     written: Result<vta_sdk::client::AclEntryResponse, vta_sdk::error::VtaError>,
     not_written: impl Fn(String) -> AttestationGrant,
 ) -> AttestationGrant {
@@ -2369,7 +2741,9 @@ fn grant_outcome(
                     .iter()
                     .any(|d| d == vtc_did) =>
         {
-            AttestationGrant::Written
+            AttestationGrant::Written {
+                writer: writer.to_string(),
+            }
         }
         Ok(_) => not_written(
             "the VTA wrote the entry without an honoured sign-attestation grant for the \
@@ -3408,14 +3782,21 @@ mod tests {
     /// two keys under the document's ids and nothing else: no attestation or
     /// update key ever reaches the VTC (VTI-VTA-033). The default template is
     /// unchanged; what the VTC signs credentials with at level 2 is slice 3's.
-    #[tokio::test]
-    async fn a_vtc_consumes_a_level_2_key_role_bundle() {
+    /// What a VTA returns for a level-2 community `did` minted from
+    /// `vtc-key-roles`: its operational and messaging keys only, and the
+    /// operational key's secret for the caller to compare against.
+    fn level_two_provision(
+        did: &str,
+    ) -> (
+        ProvisionResultV2,
+        affinidi_secrets_resolver::secrets::Secret,
+    ) {
+        let did = did.to_string();
         use affinidi_secrets_resolver::secrets::Secret;
         use vta_sdk::sealed_transfer::template_bootstrap::{
             RoleKeyMaterial, RoleKeyPair, SealedPrivateKey, TemplateBootstrapConfig,
             TemplateBootstrapPayloadV2, TemplateOutput, VtaTrustBundle,
         };
-        let did = "did:webvh:QmScid:vtc.example".to_string();
         let operational = Secret::generate_ed25519(None, Some(&[0x51; 32]));
         let messaging = Secret::generate_x25519(None, Some(&[0x52; 32])).unwrap();
         let key = |role: &str, key_type, fragment: &str, s: &Secret| RoleKeyPair {
@@ -3483,6 +3864,14 @@ mod tests {
             role_keys: Some(role_keys),
         };
 
+        (provision, operational)
+    }
+
+    #[tokio::test]
+    async fn a_vtc_consumes_a_level_2_key_role_bundle() {
+        let did = "did:webvh:QmScid:vtc.example".to_string();
+        let (provision, operational) = level_two_provision(&did);
+
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
         let outcome = persist_provisioned(
@@ -3535,6 +3924,121 @@ mod tests {
             .unwrap()
             .expect("the floor is seeded at setup");
         assert_eq!(serde_json::from_slice::<u64>(&floor).unwrap(), 2);
+    }
+
+    /// Review M1, R2.1: the community's keys are persisted before its entry at
+    /// the VTA is written, and a write that fails or never answers leaves a
+    /// completed, saved setup reporting the grant unwritten with the command
+    /// to run — never a minted community whose only key copy died with the
+    /// process.
+    #[tokio::test]
+    async fn the_bundle_is_persisted_before_the_grant_whatever_the_grant_does() {
+        let did = "did:webvh:QmScid:vtc.example";
+        let level_two_inputs = || WizardInputs {
+            transports: vec![Transport::Tsp, Transport::Didcomm],
+            key_assurance: KeyAssuranceLevel::RoleSeparated,
+            ..webs_inputs(IdentityMethod::Webvh)
+        };
+        let stored_bundle = |config_path: &std::path::Path| {
+            let config = AppConfig::load(Some(config_path.to_path_buf())).unwrap();
+            hex::decode(config.secrets.secret.as_deref().unwrap()).unwrap()
+        };
+
+        // A refused write: the writer sees the bundle already saved.
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let seen = config_path.clone();
+        let (provision, _) = level_two_provision(did);
+        let outcome = persist_then_grant(
+            config_path.clone(),
+            level_two_inputs(),
+            inline_secrets(),
+            Some(mediator()),
+            provision,
+            Duration::from_secs(5),
+            |target: GrantTarget| async move {
+                assert!(
+                    AppConfig::load(Some(seen)).is_ok(),
+                    "config.toml and the bundle are written before the grant is tried"
+                );
+                target.not_written_with()("permissionDenied: no".into())
+            },
+        )
+        .await
+        .expect("setup completes though the grant was refused");
+        assert!(!stored_bundle(&config_path).is_empty());
+        match outcome.attestation_grant {
+            Some(AttestationGrant::NotWritten { reason, command }) => {
+                assert!(reason.contains("permissionDenied"), "{reason}");
+                assert!(
+                    command.contains(&format!("--attestation-grant {did}")),
+                    "{command}"
+                );
+                assert!(command.contains("--contexts community"), "{command}");
+            }
+            other => panic!("expected NotWritten, got {other:?}"),
+        }
+
+        // A write that never answers: bounded, then reported.
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let (provision, _) = level_two_provision(did);
+        let outcome = persist_then_grant(
+            config_path.clone(),
+            level_two_inputs(),
+            inline_secrets(),
+            Some(mediator()),
+            provision,
+            Duration::from_millis(50),
+            |_target: GrantTarget| std::future::pending(),
+        )
+        .await
+        .expect("setup completes though the VTA never answered");
+        assert!(!stored_bundle(&config_path).is_empty());
+        assert!(
+            matches!(&outcome.attestation_grant,
+                Some(AttestationGrant::NotWritten { reason, .. }) if reason.contains("no answer")),
+            "{:?}",
+            outcome.attestation_grant
+        );
+        assert_eq!(
+            level_shortfall(&outcome),
+            None,
+            "level 2 asked, level 2 delivered"
+        );
+    }
+
+    /// Review L1: a level-1 delivery for a level-2 ask is said, not swallowed;
+    /// no grant is attempted for a level-1 community.
+    #[tokio::test]
+    async fn a_level_one_delivery_for_a_level_two_ask_is_reported() {
+        let (mut provision, _) = level_two_provision("did:webvh:QmScid:vtc.example");
+        provision.role_keys = None;
+        let dir = tempfile::tempdir().unwrap();
+        let outcome = persist_then_grant(
+            dir.path().join("config.toml"),
+            WizardInputs {
+                key_assurance: KeyAssuranceLevel::RoleSeparated,
+                ..webs_inputs(IdentityMethod::Webvh)
+            },
+            inline_secrets(),
+            Some(mediator()),
+            provision,
+            Duration::from_secs(5),
+            |_target: GrantTarget| async { panic!("no grant for a level-1 community") },
+        )
+        .await;
+        let outcome = outcome.expect("a level-1 delivery is persisted, not lost");
+        {
+            assert_eq!(outcome.key_assurance, Some(KeyAssuranceLevel::SingleKey));
+            assert!(outcome.attestation_grant.is_none());
+            let said = level_shortfall(&outcome).expect("the shortfall is said");
+            assert!(
+                said.contains("asked the VTA for key assurance level 2"),
+                "{said}"
+            );
+            assert!(said.contains("at level 1"), "{said}");
+        }
     }
 
     /// L-D: a level-1 bundle seeds nothing; the level a bundle declares is the
@@ -3998,6 +4502,7 @@ mod key_assurance_tests {
             has_messaging,
             did_method: None,
             scid_also_known_as: None,
+            vta_leg: MessagingLeg::Unknown,
         }
     }
 
@@ -4163,6 +4668,130 @@ mod key_assurance_tests {
         assert!(err.contains("no mediator"), "{err}");
     }
 
+    fn resolved(tsp: bool, didcomm: bool, rest: bool) -> ResolvedVta {
+        ResolvedVta {
+            vta_did: "did:webvh:QmVta:vta.example".into(),
+            tsp_mediator_did: tsp.then(|| "did:web:mediator.example".into()),
+            mediator_did: didcomm.then(|| "did:web:mediator.example".into()),
+            rest_url: rest.then(|| "https://vta.example".into()),
+        }
+    }
+
+    fn with_leg(leg: MessagingLeg) -> LevelFacts {
+        LevelFacts {
+            vta_leg: leg,
+            ..facts(IdentityMethod::Webvh, true)
+        }
+    }
+
+    /// Review S1: a level-2 community signs only over its link to the VTA,
+    /// which speaks TSP or DIDComm and has no REST arm. A VTA advertising only
+    /// REST is refused before anything is minted, naming the fix.
+    #[test]
+    fn a_rest_only_vta_refuses_level_two() {
+        let leg = messaging_leg(
+            Some(&resolved(false, false, true)),
+            &[Transport::Tsp, Transport::Didcomm],
+        );
+        assert!(matches!(leg, MessagingLeg::NoneShared { .. }), "{leg:?}");
+        let why = level_refusals(&with_leg(leg), KeyAssuranceLevel::RoleSeparated);
+        assert_eq!(why.len(), 1, "{why:?}");
+        assert!(why[0].contains("only REST"), "{why:?}");
+        assert!(
+            why[0].contains("TSPTransport or DIDCommMessaging"),
+            "{why:?}"
+        );
+        assert!(why[0].contains("--key-assurance 1"), "{why:?}");
+        assert!(level_refusals(&with_leg(leg), KeyAssuranceLevel::SingleKey).is_empty());
+    }
+
+    /// Review S1: a VTA and a community that share no messaging protocol (a
+    /// DIDComm-only VTA, a TSP-only community) are refused.
+    #[test]
+    fn no_shared_messaging_protocol_refuses_level_two() {
+        let leg = messaging_leg(Some(&resolved(false, true, true)), &[Transport::Tsp]);
+        let why = level_refusals(&with_leg(leg), KeyAssuranceLevel::RoleSeparated);
+        assert_eq!(why.len(), 1, "{why:?}");
+        assert!(why[0].contains("the VTA advertises DIDComm"), "{why:?}");
+        assert!(why[0].contains("this community advertises TSP"), "{why:?}");
+        // Sharing DIDComm is enough.
+        assert_eq!(
+            messaging_leg(
+                Some(&resolved(false, true, true)),
+                &[Transport::Tsp, Transport::Didcomm]
+            ),
+            MessagingLeg::Shared(ProvisionTransport::Didcomm)
+        );
+        // Unknown (the DID did not resolve) is not refused here: the attest
+        // probe fails closed on it.
+        assert!(
+            level_refusals(
+                &with_leg(MessagingLeg::Unknown),
+                KeyAssuranceLevel::RoleSeparated
+            )
+            .is_empty()
+        );
+    }
+
+    /// Review S1: TSP counts only in a build that has it.
+    #[test]
+    fn tsp_is_shared_only_when_built_in() {
+        let leg = messaging_leg(Some(&resolved(true, false, false)), &[Transport::Tsp]);
+        if cfg!(feature = "tsp") {
+            assert_eq!(leg, MessagingLeg::Shared(ProvisionTransport::Tsp));
+        } else {
+            let why = level_refusals(&with_leg(leg), KeyAssuranceLevel::RoleSeparated);
+            assert!(why[0].contains("no `tsp` feature"), "{why:?}");
+        }
+    }
+
+    /// Review S2: setup reaches the VTA over the operator's provisioning
+    /// transport alone when one was chosen; otherwise the community's own leg
+    /// first, then TSP > DIDComm > REST.
+    #[test]
+    fn the_setup_leg_order_honours_the_choice_and_the_preference() {
+        let all = resolved(true, true, true);
+        let tsp = cfg!(feature = "tsp");
+        let mut expected = Vec::new();
+        if tsp {
+            expected.push(ProvisionTransport::Tsp);
+        }
+        expected.extend([ProvisionTransport::Didcomm, ProvisionTransport::Rest]);
+        assert_eq!(leg_order(&all, None, None), expected);
+        assert_eq!(
+            leg_order(
+                &all,
+                Some(ProvisionTransport::Rest),
+                Some(ProvisionTransport::Didcomm)
+            ),
+            vec![ProvisionTransport::Rest]
+        );
+        assert_eq!(
+            leg_order(&all, None, Some(ProvisionTransport::Didcomm))[0],
+            ProvisionTransport::Didcomm
+        );
+        // A choice the VTA does not advertise leaves nothing to try.
+        assert!(
+            leg_order(
+                &resolved(false, true, false),
+                Some(ProvisionTransport::Rest),
+                None
+            )
+            .is_empty()
+        );
+    }
+
+    /// Review S3: the note on a written grant names its writer and what to do
+    /// before retiring it.
+    #[test]
+    fn the_writer_note_names_the_writer_and_the_fix() {
+        let note = grant_writer_note("did:key:z6MkAdmin");
+        assert!(note.contains("did:key:z6MkAdmin"), "{note}");
+        assert!(note.contains("VTI-ACL-112"), "{note}");
+        assert!(note.contains("before retiring"), "{note}");
+        assert!(note.contains("--attestation-grant"), "{note}");
+    }
+
     /// The discovery answer is read for the exact pinned URI.
     #[test]
     fn attest_support_is_read_from_discovery() {
@@ -4216,8 +4845,63 @@ mod key_assurance_tests {
             reason,
             command: "pnm acl create …".into(),
         };
+        let entry = |ext: serde_json::Value, grant: bool| {
+            let mut grants = vec![serde_json::json!({"capability": "room-open"})];
+            if grant {
+                grants.push(serde_json::json!({"capability": "sign-attestation", "resource": VTC}));
+            }
+            serde_json::from_value::<vta_sdk::client::AclEntryResponse>(serde_json::json!({
+                "subject": VTC,
+                "role": "initiator",
+                "act": {"scope": "contexts", "contexts": ["community"]},
+                "keys": {"scope": "all"},
+                "capabilities": {"scope": "listed", "grants": grants},
+                "ext": ext,
+            }))
+            .expect("an AclEntry 0.3")
+        };
+        const ADMIN: &str = "did:key:z6MkAdmin";
+        assert_eq!(
+            grant_outcome(
+                VTC,
+                ADMIN,
+                Ok(entry(serde_json::json!({}), true)),
+                not_written
+            ),
+            AttestationGrant::Written {
+                writer: ADMIN.into()
+            }
+        );
+        // Written without the grant: not written.
+        let missing = grant_outcome(
+            VTC,
+            ADMIN,
+            Ok(entry(serde_json::json!({}), false)),
+            not_written,
+        );
+        assert!(
+            matches!(&missing, AttestationGrant::NotWritten { reason, .. }
+                if reason.contains("without an honoured")),
+            "{missing:?}"
+        );
+        // Written with the grant marked unbound (VTI-ACL-112): not written.
+        let unbound_entry = entry(
+            serde_json::json!({ "org.openvtc.unbound-attestation-grants": [VTC] }),
+            true,
+        );
+        assert_eq!(
+            unbound_entry.unbound_attestation_grants(),
+            vec![VTC.to_string()]
+        );
+        let unbound = grant_outcome(VTC, ADMIN, Ok(unbound_entry), not_written);
+        assert!(
+            matches!(&unbound, AttestationGrant::NotWritten { reason, .. }
+                if reason.contains("without an honoured")),
+            "{unbound:?}"
+        );
         let refused = grant_outcome(
             VTC,
+            ADMIN,
             Err(vta_sdk::error::VtaError::Forbidden("no".into())),
             not_written,
         );

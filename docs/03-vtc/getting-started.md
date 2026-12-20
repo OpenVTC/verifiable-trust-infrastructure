@@ -156,18 +156,25 @@ Next the wizard asks the **key assurance level** of the community's DID
 chooses: the level is part of the DID minted now.
 
 A did:webs community is level 1, and the wizard says so without asking. If
-level 2 is not possible — no mediator was chosen, or the VTA does not serve
+level 2 is not possible — no mediator was chosen, the VTA shares neither TSP
+nor DIDComm with the transports chosen (the community's link to its VTA has no
+REST arm), or the VTA does not serve
 `vta/dids/attest/0.1` (asked with the setup key; `pnm vta tasks --check
 vta/dids/attest/0.1` shows the same) — the wizard says why and asks whether to
 go on at level 1, defaulting to no, which stops setup before anything is
 minted.
 
-At level 2, once the DID is minted, setup writes the community's entry at the
+`--key-assurance 2` is checked against the mediator and transports before the
+ACL step, so nothing is granted at the VTA for a setup that would be refused.
+
+At level 2, once the DID is minted and saved, setup writes the community's entry at the
 VTA, as the admin DID the setup DID handed off to: `initiator` in the context,
 with the capabilities its [rooms](community-rooms.md) use and its **seal**, a
 `sign-attestation` grant for its own DID (VTI-ACL-111). If that write fails, the
 summary prints the `pnm acl create … --attestation-grant <vtc-did>` command to
-run instead; until it runs, the community can issue nothing. The key bundle
+run instead; until it runs, the community can issue nothing. The grant lasts
+only while the admin DID that wrote it stays an administrator (VTI-ACL-112):
+before retiring that DID, have another administrator write it again. The key bundle
 also stores a derivation root generated for it, so the at-rest storage key, the
 install-token signer, the audit key and the hidden-vetting and voting keys
 never derive from the operational key (VTI-KEY-079, VTI-KEY-114). See
