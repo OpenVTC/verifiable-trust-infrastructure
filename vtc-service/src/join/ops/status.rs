@@ -126,6 +126,10 @@ pub async fn status_by_applicant(
 /// approved applicant whose every reply was lost could never learn they were
 /// admitted, and a rejected one would never learn the decision. A rejected row
 /// is answered until the retention sweeper purges it.
+///
+/// The most recent settled request decides, withdrawn ones included: if it was
+/// withdrawn the poll is `notFound` as before, rather than an older decision
+/// the applicant has since moved past.
 async fn find_pollable_request(
     state: &AppState,
     applicant_did: &str,
@@ -140,10 +144,15 @@ async fn find_pollable_request(
         .into_iter()
         .filter(|r| {
             r.applicant_did == applicant_did
-                && matches!(r.status, JoinStatus::Approved | JoinStatus::Rejected)
+                && matches!(
+                    r.status,
+                    JoinStatus::Approved | JoinStatus::Rejected | JoinStatus::Withdrawn
+                )
         })
         .max_by_key(|r| r.submitted_at);
-    Ok(settled.map(|r| r.id))
+    Ok(settled
+        .filter(|r| r.status != JoinStatus::Withdrawn)
+        .map(|r| r.id))
 }
 
 /// [`answer_inner`], logged.
@@ -594,5 +603,38 @@ mod tests {
             .await
             .expect_err("an applicant with no request is not found");
         assert_eq!(err.code(), Some(STATUS_ERR_NOT_FOUND));
+    }
+
+    /// A request the applicant withdrew after an earlier rejection is the most
+    /// recent: the id-less poll is `notFound`, not the older rejection.
+    #[tokio::test]
+    async fn the_id_less_poll_does_not_answer_a_rejection_superseded_by_a_withdrawal() {
+        let tv = crate::test_support::TestVtc::builder().build().await;
+        let mut rejected = JoinRequest::new(APPLICANT, serde_json::json!({"vp": "placeholder"}));
+        rejected.status = JoinStatus::Rejected;
+        let mut withdrawn = JoinRequest::new(APPLICANT, serde_json::json!({"vp": "placeholder"}));
+        withdrawn.status = JoinStatus::Withdrawn;
+        withdrawn.submitted_at = rejected.submitted_at + Duration::from_secs(60);
+        for r in [&rejected, &withdrawn] {
+            store_join_request(&tv.state.join_requests_ks, r)
+                .await
+                .unwrap();
+        }
+
+        let err = status_by_applicant(&tv.state, APPLICANT.into(), false)
+            .await
+            .expect_err("the withdrawal is the latest request");
+        assert_eq!(err.code(), Some(STATUS_ERR_NOT_FOUND));
+
+        // Withdrawn earlier than the rejection: the rejection is answered.
+        withdrawn.submitted_at = rejected.submitted_at - Duration::from_secs(60);
+        store_join_request(&tv.state.join_requests_ks, &withdrawn)
+            .await
+            .unwrap();
+        let resp = status_by_applicant(&tv.state, APPLICANT.into(), false)
+            .await
+            .expect("the rejection is the latest request");
+        assert_eq!(resp.request_id, rejected.id);
+        assert_eq!(resp.status, "rejected");
     }
 }
