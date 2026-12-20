@@ -45,7 +45,7 @@ pub mod util;
 
 pub use audience::{Audience, SESSION_EXT};
 pub use host::{Approved, Completion, Eligibility, Gate, OobHost, OobMessages, SignInEvent};
-pub use http::HttpContext;
+pub use http::{DuplicateCookie, HttpContext};
 pub use poll::{NOTIFIER, Notifier, PollGuard, PollRefused};
 pub use record::{
     CLAIM_WINDOW_SECS, DECISION_WINDOW_SECS, ENDED_RETENTION_SECS, MAX_PENDING_PER_ADDRESS,

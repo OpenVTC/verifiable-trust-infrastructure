@@ -1,7 +1,7 @@
 # Plan: the optional OIDC provider
 
 Status: **proposal for review, not a plan.** The maintainers have agreed [`oidc-provider.md`](oidc-provider.md) as a
-design; no step is done. Building starts after the native client libraries of the developer-kit proposal (PR #3390),
+design; step 0a (inbound cookies on `vti-oob-server`) is done, no other step is. Building starts after the native client libraries of the developer-kit proposal (PR #3390),
 where the TypeScript library may come before the Rust client gaps. Step 0a is the exception: the developer kit's Rust
 sign-in needs it too, so it lands when that work does.
 Companion to: [`oidc-provider.md`](oidc-provider.md) (design and decisions).
