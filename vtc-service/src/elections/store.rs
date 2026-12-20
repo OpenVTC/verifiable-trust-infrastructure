@@ -20,7 +20,8 @@ use crate::store::KeyspaceHandle;
 pub enum Standing {
     /// Recorded, and the registration is still being delivered (create item 8).
     PendingRegistration,
-    /// The ballot box refused the registration on a later delivery. Only a cancellation clears it.
+    /// The ballot box refused the registration on a later delivery. A cancellation clears it, or
+    /// an administrator asking again from the action list (`elections.ballotBox.review`).
     RegistrationRefused,
     /// The ballot box registered it.
     Registered,
@@ -137,6 +138,127 @@ impl RollParty {
     }
 }
 
+/// What the community has heard from an election's ballot box since it was registered, kept so
+/// an outage, or a box that no longer holds the election, is seen rather than retried in silence.
+/// Written by every request the elections sweeper sends for a registered election (its head, and
+/// before voting opens a probe of it); read by the action list ([`box_trouble`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BoxContact {
+    /// When the ballot box last answered a request for this election, by the community's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub last_answered_at: Option<SystemTime>,
+    /// The first unanswered request of the current outage; cleared by an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub failing_since: Option<SystemTime>,
+    /// Unanswered requests in the current outage.
+    #[serde(default)]
+    pub failures: u32,
+    /// Why the last request went unanswered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// When the ballot box first answered `electionUnknown` for this registered election: it holds
+    /// no board for it (its journal lost, or another box answering at its DID). Cleared once it
+    /// answers for the election again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub unknown_since: Option<SystemTime>,
+    /// When the community last probed the election before voting opened, when no head is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(with = "affinidi_time::serde_rfc3339_option")]
+    pub probed_at: Option<SystemTime>,
+}
+
+/// How long a registration may go unanswered, or a registered election's ballot box unreachable,
+/// before an administrator is asked to look (`elections.ballotBox.review`).
+pub const BOX_REVIEW_AFTER: std::time::Duration = crate::clock::hours(24);
+
+/// Why an election's ballot box needs an administrator, as the action list raises it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BoxTrouble {
+    /// The registration has gone unanswered since the election was created, for
+    /// [`BOX_REVIEW_AFTER`] or more. The sweeper keeps delivering it.
+    RegistrationUnanswered {
+        since: SystemTime,
+        attempts: u32,
+        last_error: Option<String>,
+    },
+    /// The ballot box refused the registration on a later delivery.
+    RegistrationRefused { code: String, message: String },
+    /// The ballot box has not answered for this registered election for [`BOX_REVIEW_AFTER`] or
+    /// more.
+    Unreachable {
+        since: SystemTime,
+        failures: u32,
+        last_error: Option<String>,
+    },
+    /// The ballot box answers `electionUnknown` for a registered election the community could not
+    /// register again by itself: a board head was kept, or voting has opened, so a new board
+    /// would not be the one voters cast on (VTI-VOT-050, VTI-VOT-051).
+    Unknown { since: SystemTime },
+}
+
+impl BoxTrouble {
+    /// Which trouble, for the item's key: an item dismissed for one is never raised again for it,
+    /// and a new outage or refusal is a new item.
+    #[must_use]
+    pub fn episode(&self) -> String {
+        match self {
+            Self::RegistrationUnanswered { since, .. } => {
+                format!("unanswered:{}", crate::clock::unix_secs(*since))
+            }
+            Self::RegistrationRefused { code, .. } => format!("refused:{code}"),
+            Self::Unreachable { since, .. } => {
+                format!("unreachable:{}", crate::clock::unix_secs(*since))
+            }
+            Self::Unknown { since } => format!("unknown:{}", crate::clock::unix_secs(*since)),
+        }
+    }
+}
+
+/// What, if anything, about `rec`'s ballot box an administrator should be asked to look at
+/// (`elections.ballotBox.review`). Nothing once the election is cancelled or tallied, nor for a
+/// registration a cancellation has stopped.
+#[must_use]
+pub fn box_trouble(rec: &ElectionRecord, now: SystemTime) -> Option<BoxTrouble> {
+    let overdue = |since: SystemTime| crate::clock::since(now, since) >= BOX_REVIEW_AFTER;
+    match rec.standing {
+        Standing::PendingRegistration if !rec.issuance_stopped && overdue(rec.created_at) => {
+            let d = rec.delivery.as_ref();
+            Some(BoxTrouble::RegistrationUnanswered {
+                since: rec.created_at,
+                attempts: d.map_or(0, |d| d.attempts),
+                last_error: d.and_then(|d| d.last_error.clone()),
+            })
+        }
+        Standing::RegistrationRefused if !rec.issuance_stopped => {
+            let r = rec.refusal.clone().unwrap_or(BoxRefusal {
+                code: "unknown".into(),
+                message: String::new(),
+            });
+            Some(BoxTrouble::RegistrationRefused {
+                code: r.code,
+                message: r.message,
+            })
+        }
+        Standing::Registered | Standing::Closed => {
+            let c = rec.box_contact.as_ref()?;
+            if let Some(since) = c.unknown_since {
+                return Some(BoxTrouble::Unknown { since });
+            }
+            let since = c.failing_since.filter(|s| overdue(*s))?;
+            Some(BoxTrouble::Unreachable {
+                since,
+                failures: c.failures,
+                last_error: c.last_error.clone(),
+            })
+        }
+        _ => None,
+    }
+}
+
 /// One election.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -221,6 +343,9 @@ pub struct ElectionRecord {
     /// (VTI-BRD-006); the elections sweeper retries it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_end: Option<PendingEnd>,
+    /// What the community has heard from the ballot box since registration ([`BoxContact`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_contact: Option<BoxContact>,
 }
 
 impl ElectionRecord {
@@ -592,6 +717,66 @@ mod tests {
     use super::*;
     use crate::clock;
 
+    #[test]
+    fn a_ballot_box_is_brought_to_an_administrator_only_once_it_needs_one() {
+        let now = SystemTime::now();
+        let mut rec = record(now);
+        // Registered and answering, or never asked yet: nothing.
+        assert_eq!(box_trouble(&rec, now), None);
+
+        // A registration unanswered for less than a day is the sweeper's; after, an item.
+        rec.standing = Standing::PendingRegistration;
+        rec.created_at = now - clock::hours(23);
+        assert_eq!(box_trouble(&rec, now), None);
+        rec.created_at = now - clock::hours(25);
+        assert!(matches!(
+            box_trouble(&rec, now),
+            Some(BoxTrouble::RegistrationUnanswered { .. })
+        ));
+        // A cancellation stops it.
+        rec.issuance_stopped = true;
+        assert_eq!(box_trouble(&rec, now), None);
+        rec.issuance_stopped = false;
+
+        rec.standing = Standing::RegistrationRefused;
+        assert!(matches!(
+            box_trouble(&rec, now),
+            Some(BoxTrouble::RegistrationRefused { .. })
+        ));
+
+        // A registered election's box: unreachable for a day, or no longer holding it at once.
+        rec.standing = Standing::Registered;
+        rec.box_contact = Some(BoxContact {
+            failing_since: Some(now - clock::hours(2)),
+            failures: 3,
+            ..BoxContact::default()
+        });
+        assert_eq!(box_trouble(&rec, now), None);
+        rec.box_contact.as_mut().unwrap().failing_since = Some(now - clock::hours(25));
+        let unreachable = box_trouble(&rec, now).unwrap();
+        assert!(matches!(
+            unreachable,
+            BoxTrouble::Unreachable { failures: 3, .. }
+        ));
+        rec.box_contact.as_mut().unwrap().unknown_since = Some(now);
+        let unknown = box_trouble(&rec, now).unwrap();
+        assert!(matches!(unknown, BoxTrouble::Unknown { .. }));
+        // Each trouble is its own item.
+        assert_ne!(unreachable.episode(), unknown.episode());
+
+        // Over once the election is.
+        rec.standing = Standing::Cancelled;
+        assert_eq!(box_trouble(&rec, now), None);
+    }
+
+    #[test]
+    fn a_record_written_before_box_contact_reads_with_none() {
+        let mut v = serde_json::to_value(record(SystemTime::now())).unwrap();
+        v.as_object_mut().unwrap().remove("boxContact");
+        let rec: ElectionRecord = serde_json::from_value(v).unwrap();
+        assert!(rec.box_contact.is_none());
+    }
+
     pub(super) fn record(now: SystemTime) -> ElectionRecord {
         ElectionRecord {
             election_id: "agm".into(),
@@ -622,6 +807,7 @@ mod tests {
             roll_party: None,
             verified: None,
             pending_end: None,
+            box_contact: None,
         }
     }
 

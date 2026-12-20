@@ -4383,6 +4383,13 @@ pub(crate) async fn sign_requests(
              (`rooms/owner/retire`): deactivate its DID and destroy its keys; declining dismisses \
              this item and the community keeps asking by itself.",
         ),
+        Act::ElectionBallotBoxReview => (
+            "electionBallotBoxReview",
+            json!({ "electionId": rec.subject }),
+            "Approving asks the election's ballot box again now (a refused registration is \
+             delivered again); declining dismisses this item, and the community keeps asking by \
+             itself.",
+        ),
         Act::DirectAdmission => (
             "memberAdmission",
             json!({ "subject": rec.subject }),
