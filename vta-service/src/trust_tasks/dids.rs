@@ -141,7 +141,26 @@ pub(super) async fn handle_list(
         .map_or(DEFAULT_LIST_LIMIT, |l| l as usize);
     let more = all.len() > limit;
     all.truncate(limit);
-    let mut v = json!({ "dids": all.iter().map(dids::DidSummary::to_value).collect::<Vec<_>>() });
+    // An identity whose level cannot be read keeps its place in the page (so
+    // paging is unchanged) but is no `DidSummary`: `level` is required and is
+    // 1, 2 or 3, and any of them would be a guess. It is named in the
+    // response's extension instead, so it neither fails the listing nor
+    // disappears from it.
+    let mut summaries = Vec::new();
+    let mut unreadable = Vec::new();
+    for s in &all {
+        match s.unreadable_value() {
+            Some(u) => unreadable.push(u),
+            None => match s.to_value() {
+                Ok(v) => summaries.push(v),
+                Err(e) => return app_error_to_reject(&doc, e),
+            },
+        }
+    }
+    let mut v = json!({ "dids": summaries });
+    if !unreadable.is_empty() {
+        v["ext"] = json!({ vta_sdk::client::UNREADABLE_DIDS_EXT: unreadable });
+    }
     if more && let Some(last) = all.last() {
         v["nextCursor"] = json!(issue_cursor(&filters, &last.did));
     }
@@ -171,7 +190,11 @@ pub(super) async fn handle_get(
     }
     let did = str_of(&doc.payload, "did").unwrap_or_default();
     match dids::get(DidStores::from_state(state), auth, did).await {
-        Ok(Some(summary)) => respond::<t::Response>(&doc, json!({ "did": summary.to_value() })),
+        // An identity whose level cannot be read is refused, naming why.
+        Ok(Some(summary)) => match summary.to_value() {
+            Ok(v) => respond::<t::Response>(&doc, json!({ "did": v })),
+            Err(e) => app_error_to_reject(&doc, e),
+        },
         // Absent and unreachable answer alike (CONVENTIONS.md §20.2).
         Ok(None) => reject_declared(
             &doc,

@@ -214,7 +214,7 @@ async fn every_engine_answers_one_listing_and_the_filters_narrow_it() {
     );
 
     // The wire form keys `methodDetails` by the method.
-    let v = w.to_value();
+    let v = w.to_value().unwrap();
     assert_eq!(v["methodDetails"]["webvh"]["scid"], "QmAlice");
     assert!(
         v.get("class").is_none(),

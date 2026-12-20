@@ -72,13 +72,22 @@ fn created(v: &str, full: bool) -> String {
 
 /// `dids list` — every identity the caller may see, read to the end.
 pub async fn cmd_dids_list(client: &VtaClient, filter: &DidListFilter) -> CmdResult {
-    let dids = client.list_dids(filter).await?;
+    let listing = client.list_dids_report(filter).await?;
+    let (dids, unreadable) = (listing.dids, listing.unreadable);
     if is_json_output() {
-        print_json(&serde_json::json!({ "dids": dids }))?;
+        let mut out = serde_json::json!({ "dids": dids });
+        if !unreadable.is_empty() {
+            out["unreadable"] = serde_json::to_value(&unreadable)?;
+        }
+        print_json(&out)?;
+        return Ok(());
+    }
+    if dids.is_empty() && unreadable.is_empty() {
+        println!("No DIDs found.");
         return Ok(());
     }
     if dids.is_empty() {
-        println!("No DIDs found.");
+        print_unreadable(&unreadable);
         return Ok(());
     }
     let rows: Vec<Entry> = dids
@@ -156,7 +165,28 @@ pub async fn cmd_dids_list(client: &VtaClient, filter: &DidListFilter) -> CmdRes
         );
     print_widget(table, rows.len() as u16 + 4);
     crate::render::print_truncation_hint();
+    print_unreadable(&unreadable);
     Ok(())
+}
+
+/// The identities the VTA holds but could not summarise, because their
+/// document's `keyAssurance` cannot be read: named, never dropped silently.
+fn print_unreadable(unreadable: &[vta_sdk::client::UnreadableDid]) {
+    if unreadable.is_empty() {
+        return;
+    }
+    eprintln!(
+        "\nWarning: {} DID(s) held by the VTA have an unreadable key assurance level:",
+        unreadable.len()
+    );
+    for u in unreadable {
+        eprintln!("  {}", u.did);
+        eprintln!("    Method:  {}", u.method);
+        if let Some(c) = &u.context_id {
+            eprintln!("    Context: {c}");
+        }
+        eprintln!("    Level:   unreadable ({})", u.problem);
+    }
 }
 
 /// `dids get <did>` — one identity's summary, whatever its method.

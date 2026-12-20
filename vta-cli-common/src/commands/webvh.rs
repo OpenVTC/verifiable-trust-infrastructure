@@ -148,14 +148,21 @@ pub async fn cmd_webvh_server_remove(
     // Every method's DIDs on the server, not only did:webvh: a did:webs slot
     // on it is left behind just the same.
     let dependents: Option<Vec<String>> = client
-        .list_dids(&vta_sdk::client::DidListFilter {
+        .list_dids_report(&vta_sdk::client::DidListFilter {
             server_id: Some(id.to_string()),
             include_deactivated: true,
             ..Default::default()
         })
         .await
         .ok()
-        .map(|r| r.into_iter().map(|d| d.did.to_string()).collect());
+        .map(|r| {
+            // One whose level cannot be read is on the server all the same.
+            r.dids
+                .into_iter()
+                .map(|d| d.did.to_string())
+                .chain(r.unreadable.into_iter().map(|u| u.did))
+                .collect()
+        });
     // Captured before the row goes, so the notice can print the exact
     // command that puts it back.
     let server_did = match dependents.as_deref() {
