@@ -4179,6 +4179,49 @@ pub(crate) enum WebvhCommands {
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
     },
+    /// Raise a single-key (level-1) identity to a key-role identity at key
+    /// assurance level 2 (`vta/dids/upgrade/1.3`, CONVENTIONS §3.5), in place
+    /// and without changing its identifier.
+    ///
+    /// The VTA mints a key for every role, settles the single key as
+    /// `--previous-keys` says, moves the update authority to a level-2 key and
+    /// declares the new level, in one log entry, which also ROTATES the update
+    /// key. A level is never lowered. Raise an identity before setting its
+    /// posture (`dids posture`). The preview is shown first; nothing is
+    /// published until you confirm and approve.
+    UpgradeDid {
+        /// The DID (did:webvh or did:scid).
+        #[arg(long)]
+        did: String,
+        /// The level to raise to. Only 2: level 3 needs a recovery commitment
+        /// this command does not take.
+        #[arg(long, default_value = "2", value_parser = ["2"])]
+        level: String,
+        /// What becomes of the single key: `keep` (default; it stays, bound as
+        /// the `operational` key only, so what it signed and the sessions it
+        /// holds keep working), `retire` (removed; what it signed stays valid)
+        /// or `revoke` (it may have been exposed: marked revoked from
+        /// `--compromised-since`, and everything it signed must be re-issued).
+        #[arg(long, default_value = "keep", value_parser = ["keep", "retire", "revoke"])]
+        previous_keys: String,
+        /// With `--previous-keys revoke` (and only then): when the key may
+        /// first have been exposed, RFC 3339. Err early.
+        #[arg(long, required_if_eq("previous_keys", "revoke"))]
+        compromised_since: Option<String>,
+        /// Reason recorded in the audit trail.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Skip the "Publish?" confirmation prompt (the preview is still
+        /// shown).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
+    },
     /// Set a key-role identity's cryptographic posture
     /// (`vta/dids/posture/set/1.0`, CONVENTIONS §21): `classical`, `hybrid`
     /// or `pq`.
@@ -4205,6 +4248,12 @@ pub(crate) enum WebvhCommands {
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
     },
     /// List or remove the ML-KEM-1024 key-agreement key of an existing DID, and
     /// advertise or withdraw the hybrid post-quantum DIDComm profile
@@ -4699,6 +4748,49 @@ pub(crate) enum DidMgmtDidCommands {
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
     },
+    /// Raise a single-key (level-1) identity to a key-role identity at key
+    /// assurance level 2 (`vta/dids/upgrade/1.3`, CONVENTIONS §3.5), in place
+    /// and without changing its identifier.
+    ///
+    /// The VTA mints a key for every role, settles the single key as
+    /// `--previous-keys` says, moves the update authority to a level-2 key and
+    /// declares the new level, in one log entry, which also ROTATES the update
+    /// key. A level is never lowered. Raise an identity before setting its
+    /// posture (`dids posture`). The preview is shown first; nothing is
+    /// published until you confirm and approve.
+    Upgrade {
+        /// The DID (did:webvh or did:scid).
+        #[arg(long)]
+        did: String,
+        /// The level to raise to. Only 2: level 3 needs a recovery commitment
+        /// this command does not take.
+        #[arg(long, default_value = "2", value_parser = ["2"])]
+        level: String,
+        /// What becomes of the single key: `keep` (default; it stays, bound as
+        /// the `operational` key only, so what it signed and the sessions it
+        /// holds keep working), `retire` (removed; what it signed stays valid)
+        /// or `revoke` (it may have been exposed: marked revoked from
+        /// `--compromised-since`, and everything it signed must be re-issued).
+        #[arg(long, default_value = "keep", value_parser = ["keep", "retire", "revoke"])]
+        previous_keys: String,
+        /// With `--previous-keys revoke` (and only then): when the key may
+        /// first have been exposed, RFC 3339. Err early.
+        #[arg(long, required_if_eq("previous_keys", "revoke"))]
+        compromised_since: Option<String>,
+        /// Reason recorded in the audit trail.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Skip the "Publish?" confirmation prompt (the preview is still
+        /// shown).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
+    },
     /// Set a key-role identity's cryptographic posture
     /// (`vta/dids/posture/set/1.0`, CONVENTIONS §21): `classical`, `hybrid`
     /// or `pq`.
@@ -4725,6 +4817,12 @@ pub(crate) enum DidMgmtDidCommands {
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
     },
     /// List or remove the ML-KEM-1024 key-agreement key of an existing DID, and
     /// advertise or withdraw the hybrid post-quantum DIDComm profile
@@ -5000,18 +5098,37 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     label,
                     no_confirm,
                 },
+                DidMgmtDidCommands::Upgrade {
+                    did,
+                    level,
+                    previous_keys,
+                    compromised_since,
+                    reason,
+                    no_confirm,
+                    approve,
+                } => WebvhCommands::UpgradeDid {
+                    did,
+                    level,
+                    previous_keys,
+                    compromised_since,
+                    reason,
+                    no_confirm,
+                    approve,
+                },
                 DidMgmtDidCommands::Posture {
                     did,
                     posture,
                     attestation_key_type,
                     reason,
                     no_confirm,
+                    approve,
                 } => WebvhCommands::PostureDid {
                     did,
                     posture,
                     attestation_key_type,
                     reason,
                     no_confirm,
+                    approve,
                 },
                 DidMgmtDidCommands::MlKemKey {
                     did,

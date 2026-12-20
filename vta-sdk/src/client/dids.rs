@@ -77,6 +77,74 @@ impl PostureRequest {
     }
 }
 
+/// Round-trip timeout (seconds) for a level raise, which mints a key for
+/// every role and may publish an entry.
+const UPGRADE_TT_TIMEOUT: u64 = 120;
+
+/// What [`VtaClient::upgrade_did`] asks for (`vta/dids/upgrade/1.3`,
+/// CONVENTIONS §3.5): raise an identity's key assurance level in place.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct UpgradeRequest {
+    pub did: String,
+    /// The level to raise to. Only `2` is reachable without a recovery
+    /// commitment; `3` needs one this request does not carry.
+    pub to_level: u8,
+    /// What becomes of every key the raise replaces: `keep` (from level 1
+    /// only — the single key stays as the `operational` key), `retire` or
+    /// `revoke`.
+    pub previous_keys: String,
+    /// RFC 3339; required with `previous_keys: revoke`, refused otherwise.
+    pub compromised_since: Option<String>,
+    /// Applied only at this version of the log (`versionConflict` otherwise).
+    pub expected_version_id: Option<String>,
+    /// Ask for the preview only; nothing is held or published.
+    pub dry_run: bool,
+    /// Apply the plan previewed under this id.
+    pub preview_id: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl UpgradeRequest {
+    pub fn new(did: impl Into<String>, to_level: u8, previous_keys: impl Into<String>) -> Self {
+        Self {
+            did: did.into(),
+            to_level,
+            previous_keys: previous_keys.into(),
+            compromised_since: None,
+            expected_version_id: None,
+            dry_run: false,
+            preview_id: None,
+            reason: None,
+        }
+    }
+
+    fn payload(&self) -> Value {
+        let mut p = json!({
+            "did": self.did,
+            "toLevel": self.to_level,
+            "previousKeys": self.previous_keys,
+        });
+        let o = p.as_object_mut().expect("an object");
+        if let Some(t) = &self.compromised_since {
+            o.insert("compromisedSince".into(), json!(t));
+        }
+        if let Some(v) = &self.expected_version_id {
+            o.insert("expectedVersionId".into(), json!(v));
+        }
+        if self.dry_run {
+            o.insert("dryRun".into(), json!(true));
+        }
+        if let Some(id) = &self.preview_id {
+            o.insert("previewId".into(), json!(id));
+        }
+        if let Some(r) = &self.reason {
+            o.insert("reason".into(), json!(r));
+        }
+        p
+    }
+}
+
 /// The most pages [`VtaClient::list_dids`] reads before deciding the VTA is
 /// misbehaving: a cursor that never ends must not spin a client. At the
 /// maximum page size this is 25,000 identities.
@@ -191,6 +259,89 @@ impl VtaClient {
         })
     }
 
+    /// `vta/dids/upgrade/1.3`: preview (`dry_run`) or apply a raise of an
+    /// identity's key assurance level — a single-key (level-1) identity to a
+    /// key-role identity at level 2 (CONVENTIONS §3.5). Applying holds for
+    /// the preview's approval and the caller's step-up: such an answer is
+    /// [`VtaError::NextStep`]; resubmit the same request once approved.
+    ///
+    /// The answer is returned as JSON: 1.3 is the version this VTA serves,
+    /// and its generated type is marked superseded by the spec's 1.4.
+    pub async fn upgrade_did(&self, request: &UpgradeRequest) -> Result<Value, VtaError> {
+        let uri = trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3;
+        let answer = self
+            .dispatch_trust_task(uri, request.payload(), UPGRADE_TT_TIMEOUT)
+            .await?;
+        #[allow(deprecated)] // 1.3 is the version this VTA serves
+        let checked = serde_json::from_value::<dids::upgrade::v1_3::Response>(answer)
+            .and_then(serde_json::to_value);
+        checked.map_err(|e| {
+            VtaError::Protocol(format!("{uri} response does not match its schema: {e}"))
+        })
+    }
+
+    /// Answer an inline step-up as this client's own DID: send
+    /// `auth/step-up/approve-response/0.7` approving the step-up that
+    /// `approve_request` (a [`NextStep::approve_request`](crate::next_step::NextStep)
+    /// hint, an `approve-request/0.6` payload) asks for, with `didSigned`
+    /// evidence — the document's own proof, which this client's identity makes
+    /// for `assertionMethod`.
+    ///
+    /// Refused, before anything is sent, when the hint fails its schema, when
+    /// its `subject` is not this client's DID, or when it does not accept
+    /// `didSigned` (an identity with a passkey approves with the passkey). The
+    /// caller is responsible for having shown the human what is approved, and
+    /// for checking `boundTo` names the plan it showed. Answers the response
+    /// payload once the VTA has `recorded` the approval; an answer it
+    /// `rejected` (a lapsed or replaced plan) is an error.
+    pub async fn approve_step_up(&self, approve_request: &Value) -> Result<Value, VtaError> {
+        use vti_specs::auth::step_up::approve_request::v0_6 as approve_request_spec;
+        crate::schema_cache::check_payload::<approve_request_spec::Payload>(approve_request)
+            .map_err(|e| {
+                VtaError::Protocol(format!(
+                    "the step-up request does not match auth/step-up/approve-request/0.6: {e}"
+                ))
+            })?;
+        let subject = approve_request["subject"].as_str().unwrap_or_default();
+        let me = self.signer_did().ok_or_else(|| {
+            VtaError::Validation("this client has no DID to approve a step-up as".into())
+        })?;
+        if subject != me {
+            return Err(VtaError::Validation(format!(
+                "the step-up asks {subject} to approve, not this client ({me})"
+            )));
+        }
+        let did_signed = approve_request["accepts"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "didSigned"));
+        if !did_signed {
+            return Err(VtaError::Validation(format!(
+                "the step-up does not accept a DID-signed approval: {subject} has a passkey, so \
+                 approve it with the passkey"
+            )));
+        }
+        let mut payload = json!({
+            "subject": subject,
+            "challenge": approve_request["challenge"],
+            "decision": "approved",
+        });
+        if let Some(session) = approve_request.get("sessionId") {
+            payload["sessionId"] = session.clone();
+        }
+        let uri = trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7;
+        let answer = self
+            .dispatch_trust_task(uri, payload, DIDS_TT_TIMEOUT)
+            .await?;
+        match answer["status"].as_str() {
+            Some("recorded") => Ok(answer),
+            other => Err(VtaError::Protocol(format!(
+                "the VTA did not record the approval (status {}): the change it was bound to \
+                 has lapsed, been replaced or been answered already",
+                other.unwrap_or("absent")
+            ))),
+        }
+    }
+
     /// `vta/dids/list/0.1`, one page. A page carrying `nextCursor` is not the
     /// whole listing; [`Self::list_dids`] reads to the end.
     pub async fn list_dids_page(
@@ -282,5 +433,153 @@ impl VtaClient {
             payload,
         )
         .await
+    }
+}
+
+#[cfg(all(test, feature = "test-loopback", feature = "client"))]
+mod upgrade_tests {
+    use crate::client::loopback::RecordingSink;
+    use std::sync::Arc;
+
+    use super::UpgradeRequest;
+
+    /// The producer side of `vta/dids/upgrade/1.3` (`pnm did-mgmt dids
+    /// upgrade`): the URI, the required members, and the preview / apply
+    /// members only when set.
+    #[tokio::test]
+    async fn an_upgrade_sends_its_level_and_previous_keys_under_1_3() {
+        let sink = Arc::new(RecordingSink::new());
+        let client = crate::client::VtaClient::loopback(sink.clone());
+
+        let mut request = UpgradeRequest::new("did:webvh:scid:h.example", 2, "keep");
+        request.dry_run = true;
+        let _ = client.upgrade_did(&request).await;
+        let (uri, payload) = sink.recorded().pop().expect("one task was dispatched");
+        assert_eq!(uri, crate::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3);
+        assert_eq!(payload["did"], "did:webvh:scid:h.example");
+        assert_eq!(payload["toLevel"], 2, "an integer, as the schema's enum");
+        assert_eq!(payload["previousKeys"], "keep");
+        assert_eq!(payload["dryRun"], true);
+        for absent in [
+            "previewId",
+            "compromisedSince",
+            "reason",
+            "expectedVersionId",
+        ] {
+            assert!(payload.get(absent).is_none(), "{absent}: {payload}");
+        }
+
+        let mut request = UpgradeRequest::new("did:webvh:scid:h.example", 2, "revoke");
+        request.compromised_since = Some("2026-12-01T00:00:00Z".into());
+        request.preview_id = Some("p".repeat(16));
+        request.reason = Some("key-role split".into());
+        let _ = client.upgrade_did(&request).await;
+        let (_, payload) = sink.recorded().pop().expect("dispatched");
+        assert_eq!(payload["compromisedSince"], "2026-12-01T00:00:00Z");
+        assert_eq!(payload["previewId"], "p".repeat(16));
+        assert_eq!(payload["reason"], "key-role split");
+        assert!(
+            payload.get("dryRun").is_none(),
+            "an apply omits dryRun: {payload}"
+        );
+
+        // Both read as the version's generated payload type, which holds the
+        // schema's enums (`toLevel`, `previousKeys`).
+        for (_, p) in sink.recorded() {
+            #[allow(deprecated)] // 1.3 is the version this VTA serves
+            let parsed = serde_json::from_value::<vti_specs::vta::dids::upgrade::v1_3::Payload>(p);
+            parsed.expect("the payload is a valid upgrade/1.3 payload");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "test-loopback", feature = "client"))]
+mod step_up_tests {
+    use crate::client::loopback::RecordingSink;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    const ME: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+    fn as_me(sink: Arc<RecordingSink>) -> crate::client::VtaClient {
+        crate::client::VtaClient::loopback(sink).with_identity(crate::client::ClientIdentity {
+            client_did: ME.into(),
+            private_key_multibase: String::new(),
+            vta_did: "did:key:z6MkVta".into(),
+            verification_method: None,
+            ml_dsa_65: None,
+        })
+    }
+
+    /// What `dids_step_up::hold_for_step_up` puts in its next step's hint.
+    fn hint(subject: &str, accepts: &[&str]) -> Value {
+        json!({
+            "subject": subject,
+            "challenge": "c".repeat(32),
+            "boundTo": "b".repeat(43),
+            "reason": "Raise did:webvh:x to key assurance level 2",
+            "targetAcr": "aal2",
+            "accepts": accepts,
+            "webauthn": { "challenge": "c".repeat(32), "userVerification": "required" },
+            "ttlSeconds": 300,
+        })
+    }
+
+    /// The answer echoes subject and challenge, approves, carries nothing
+    /// else, and is a valid approve-response/0.7 payload.
+    #[tokio::test]
+    async fn a_did_signed_approval_answers_the_hint() {
+        let sink = Arc::new(RecordingSink::replying_with(
+            json!({ "status": "recorded", "boundTo": "b".repeat(43) }),
+        ));
+        let client = as_me(sink.clone());
+        client
+            .approve_step_up(&hint(ME, &["didSigned", "webauthn"]))
+            .await
+            .expect("recorded");
+        let (uri, payload) = sink.recorded().pop().expect("one task was dispatched");
+        assert_eq!(
+            uri,
+            crate::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7
+        );
+        assert_eq!(
+            payload,
+            json!({ "subject": ME, "challenge": "c".repeat(32), "decision": "approved" })
+        );
+        crate::schema_cache::check_payload::<
+            vti_specs::auth::step_up::approve_response::v0_7::Payload,
+        >(&payload)
+        .expect("a valid approve-response/0.7 payload");
+    }
+
+    /// Nothing is sent for a hint that is not ours, accepts only a passkey,
+    /// or fails its schema; and an answer the VTA did not record is an error.
+    #[tokio::test]
+    async fn an_approval_is_refused_before_sending_when_it_cannot_count() {
+        let sink = Arc::new(RecordingSink::replying_with(
+            json!({ "status": "recorded" }),
+        ));
+        let client = as_me(sink.clone());
+        let mut malformed = hint(ME, &["didSigned"]);
+        malformed["challenge"] = json!("short");
+        for bad in [
+            hint("did:key:z6MkSomeoneElse", &["didSigned", "webauthn"]),
+            hint(ME, &["webauthn"]),
+            malformed,
+        ] {
+            assert!(client.approve_step_up(&bad).await.is_err(), "{bad}");
+        }
+        assert!(sink.recorded().is_empty(), "nothing is sent");
+
+        let sink = Arc::new(RecordingSink::replying_with(
+            json!({ "status": "rejected" }),
+        ));
+        let client = as_me(sink.clone());
+        assert!(
+            client
+                .approve_step_up(&hint(ME, &["didSigned"]))
+                .await
+                .is_err()
+        );
     }
 }

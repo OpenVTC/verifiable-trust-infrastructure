@@ -108,8 +108,8 @@ Layer 5 (longest internal chain 5):
                            vti-trust-task-server
 
 Layer 6 (longest internal chain 6):
-  vta-cli-common         → vta-sdk, vtc-client, vti-common, vti-rooms,
-                           vti-specs
+  vta-cli-common         → vta-key-roles, vta-sdk, vtc-client, vti-common,
+                           vti-rooms, vti-specs
   vta-keys               → vta-config, vta-sdk, vta-signing, vti-common,
                            vti-secrets
   vta-support            → vta-config, vta-keyspaces, vta-sdk, vti-common
