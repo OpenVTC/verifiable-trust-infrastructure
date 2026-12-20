@@ -498,8 +498,9 @@ Others:
   sign-in (`auth/oob`) by configuration, as an OpenID Connect provider whose
   ID tokens are signed ES256 or EdDSA with keys the VTA mints (no RS256, so
   apps must be able to set the algorithm); with its step-by-step
-  [plan](05-design-notes/oidc-provider-plan.md) and the
-  [assumptions made while building it](05-design-notes/oidc-provider-assumptions.md).
+  [plan](05-design-notes/oidc-provider-plan.md), the
+  [assumptions made while building it](05-design-notes/oidc-provider-assumptions.md), and the
+  [task 1e lab run](05-design-notes/oidc-provider-lab-results.md) (what ran against a real VTA and a real `serve`, and what did not).
 
 ### Part VI — Host services
 

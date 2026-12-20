@@ -4,7 +4,7 @@ Companion to [`oidc-provider-plan.md`](oidc-provider-plan.md) and [`oidc-provide
 says "stop and ask" or leaves a detail open, the implementer makes the most reasonable assumption and records it here,
 with where it is used, the reason, and a same-tier fallback. Each entry is open to correction in review.
 
-Last updated: 2026-12-19 (tasks 1a, 1b, 1b', 1c, 1d and their integration).
+Last updated: 2026-12-19 (tasks 1a, 1b, 1b', 1c, 1d, their integration and the 1e lab run).
 
 **What was investigated, and what was assumed.** Read and checked against the code: the `vti-witness` setup, keyring and
 configuration patterns; the `vtc-service` `keys request` / `refresh` pattern; the template renderer, its validator and the
@@ -466,3 +466,72 @@ Investigated: both branches' `lib.rs`, `serve.rs` and `/authorize`, `signin::pag
 ### I3. Tools
 
 - `cargo nextest` is not installed; `cargo test -p vti-oidc-provider --no-fail-fast` ran the same tests.
+
+## Task 1e (lab run)
+
+Companion to [`oidc-provider-lab-results.md`](oidc-provider-lab-results.md). The note above says a real provisioning against a VTA and a real
+`pnm keys bundle` export were not run; this run did the first (it works, with a VTA that serves `provision/integration` 0.5) and found the
+second refused over REST (F4).
+
+### L1. The VTA is a host binary built from this checkout, not the pinned image
+
+- **Where:** `vti-oidc-provider/lab/lab.sh` (`VTA_BIN`), `lab/RUNBOOK.md`.
+- **Assumption:** the lab runs `vta` 0.106.0 built from the same commit as the provider.
+- **Reason:** the image `openvti-starter` pins (0.100.0, ref `0faeda7d`) serves `provision/integration` 0.3 and this client dispatches 0.5, so `setup` fails (F2); no newer image was looked for beyond the local tags and `pins.json` (the registry was not searched), and an image build takes about 18 GB of RAM and 12 to 25 minutes; a `cargo build` of the binary reuses the provider's compiled dependencies.
+- **Fallback:** build an image from a ref that serves 0.5 with `openvti-starter` (`npm run images:build vta`) and run `lab.sh` with `VTA_BIN` unset.
+
+### L2. The wallet is a scripted did:key stand-in, and the browser is the production page script under Node
+
+- **Where:** `lab/node/oob.mjs`.
+- **Assumption:** a did:key persona that signs `claim`, `identify`, `prove`, `grant` (assertionMethod) and `respond` exercises the provider's `auth/oob` host as a wallet would; the page's own `runSignIn` is the browser.
+- **Reason:** Keyring is a phone app and no phone is on this host; the plan allows a lab without one only as "as far as it can be done".
+- **Fallback:** Keyring with the persona, same cases; or the step-3 conformance harness's in-process wallet. No real-wallet result is claimed anywhere.
+
+### L3. The OIDC client is a generic Node client
+
+- **Where:** `lab/node/oidc-client.mjs`.
+- **Assumption:** a code-flow client with PKCE S256 and `client_secret_basic` stands in for `mod_auth_openidc`.
+- **Reason:** the plan's own fallback ("any OIDC client the lab already runs"); `mod_auth_openidc` needs an image to pull or build and HTTPS to a DNS name.
+- **Fallback:** the `mod_auth_openidc` container, when the lab has HTTPS.
+
+### L4. Plain HTTP on loopback with the issuer's `Host` and `Origin`; clients behind `trusted_proxies`
+
+- **Where:** `lab/node/http.mjs`, `lab/lab.sh` (`trusted_proxies = ["127.0.0.1/32"]`).
+- **Assumption:** `public_url = https://oidc-lab.test`; the listener is plain HTTP on 127.0.0.1; the driver sends `Host: oidc-lab.test` and `Origin: https://oidc-lab.test` and a distinct `X-Forwarded-For` per browser.
+- **Reason:** no TLS terminator or DNS name here; the per-address rate limits (10 `/authorize` per burst) would otherwise stop the case run.
+- **Fallback:** a Caddy container in front (images are local) with a hosts entry.
+
+### L5. A shortened copy of the template is uploaded; the crate's template is untouched
+
+- **Where:** `lab/lab.sh` (`up`).
+- **Assumption:** the lab may upload a copy with a shorter `description` when the VTA refuses the shipped one (F1).
+- **Reason:** the lab may touch only new files under `vti-oidc-provider/lab/`; the fix belongs to the crate.
+- **Fallback:** the maintainer shortens `templates/oidc-provider.json` (and the lab uploads it as is).
+
+### L6. The secret store is the plaintext backend
+
+- **Where:** `lab/lab.sh` (`allow_plaintext = true`).
+- **Assumption:** `backend = "plaintext"` with `allow_plaintext = true` in a mode-0600 lab directory.
+- **Reason:** the host is headless; the OS keyring is not available, and the lab is disposable.
+- **Fallback:** `encrypted_file` with a passphrase file.
+
+### L7. The key hand-off runs without a rotation, on the VTA host
+
+- **Where:** `lab/rotate.sh`.
+- **Assumption:** `vta keys bundle` (after `vta unseal`) stands in for `pnm keys bundle`; the keys are not rotated.
+- **Reason:** the VTA refuses `pnm keys bundle` over REST (F4) and no CLI rotates a DID's keys (F4).
+- **Fallback:** DIDComm or TSP with a mediator for `pnm keys bundle`; the rotate-keys Trust Task sent by a small client.
+
+### L8. Step 2 (a vault entry for the provider DID) is not run
+
+- **Where:** plan 1e step 2.
+- **Assumption:** it applies only to a wallet backed by a VTA persona; the stand-in has none.
+- **Reason:** nothing to give an entry to. Note G3 stays open for a real wallet.
+- **Fallback:** run it with Keyring and its VTA.
+
+### L9. The allow file is written before `serve`, and one `decide` call refreshes it
+
+- **Where:** `lab/lab.sh` (`write_allow`), `lab/node/cases.mjs` (`poke`).
+- **Assumption:** the case run works around F3 so the other cases can run, and records F3 as its own failing case (C03b).
+- **Reason:** with the cache only refreshed by `decide`, a DID added after start cannot sign in.
+- **Fallback:** restart `serve` after each allow-file edit.
