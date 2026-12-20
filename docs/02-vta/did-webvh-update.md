@@ -259,6 +259,20 @@ every change of the plan (`addKey`, `retireKey`, `rotateUpdateKey`,
 to ten minutes). A refusal is printed with its code. SDK:
 `VtaClient::upgrade_did(&UpgradeRequest)`.
 
+**The step-up, answered in pnm.** The apply is held for a step-up bound to
+the plan (`auth/step-up/approve-request/0.6` in the next step's hint). When it
+asks this client's own DID and accepts `didSigned`, `dids upgrade` and `dids
+posture` answer it inline: pnm checks that `boundTo` is the binding of the plan
+it showed (`vta_key_roles::plan::step_up_binding`), prints the step-up's
+reason, asks `Approve this change as <did>? [y/N]`, sends
+`auth/step-up/approve-response/0.7` (`decision: approved`, signed by the
+client's key for `assertionMethod`) and resubmits the apply. `--yes` skips only
+"Publish?"; `--approve` answers the step-up without asking. When the identity
+has a passkey (`accepts: ["webauthn"]`), pnm says so and waits for the passkey
+approval. SDK: `VtaClient::approve_step_up(&hint)`, the hint from
+`NextStep::approve_request`. The VTA verifies a DID-signed approval against a
+`did:key` signer.
+
 ### Rotate-keys payload
 
 ```json

@@ -143,6 +143,7 @@ pub(crate) async fn run(
             compromised_since,
             reason,
             no_confirm,
+            approve,
         } => {
             // clap admits only "2" (level 3 needs a recovery commitment).
             let to_level: u8 = level.parse()?;
@@ -154,6 +155,7 @@ pub(crate) async fn run(
                 compromised_since,
                 reason,
                 no_confirm,
+                approve,
             )
             .await
         }
@@ -163,6 +165,7 @@ pub(crate) async fn run(
             attestation_key_type,
             reason,
             no_confirm,
+            approve,
         } => {
             webvh::cmd_did_posture(
                 client,
@@ -171,6 +174,7 @@ pub(crate) async fn run(
                 attestation_key_type,
                 reason,
                 no_confirm,
+                approve,
             )
             .await
         }

@@ -280,6 +280,68 @@ impl VtaClient {
         })
     }
 
+    /// Answer an inline step-up as this client's own DID: send
+    /// `auth/step-up/approve-response/0.7` approving the step-up that
+    /// `approve_request` (a [`NextStep::approve_request`](crate::next_step::NextStep)
+    /// hint, an `approve-request/0.6` payload) asks for, with `didSigned`
+    /// evidence — the document's own proof, which this client's identity makes
+    /// for `assertionMethod`.
+    ///
+    /// Refused, before anything is sent, when the hint fails its schema, when
+    /// its `subject` is not this client's DID, or when it does not accept
+    /// `didSigned` (an identity with a passkey approves with the passkey). The
+    /// caller is responsible for having shown the human what is approved, and
+    /// for checking `boundTo` names the plan it showed. Answers the response
+    /// payload once the VTA has `recorded` the approval; an answer it
+    /// `rejected` (a lapsed or replaced plan) is an error.
+    pub async fn approve_step_up(&self, approve_request: &Value) -> Result<Value, VtaError> {
+        use vti_specs::auth::step_up::approve_request::v0_6 as approve_request_spec;
+        crate::schema_cache::check_payload::<approve_request_spec::Payload>(approve_request)
+            .map_err(|e| {
+                VtaError::Protocol(format!(
+                    "the step-up request does not match auth/step-up/approve-request/0.6: {e}"
+                ))
+            })?;
+        let subject = approve_request["subject"].as_str().unwrap_or_default();
+        let me = self.signer_did().ok_or_else(|| {
+            VtaError::Validation("this client has no DID to approve a step-up as".into())
+        })?;
+        if subject != me {
+            return Err(VtaError::Validation(format!(
+                "the step-up asks {subject} to approve, not this client ({me})"
+            )));
+        }
+        let did_signed = approve_request["accepts"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|v| v == "didSigned"));
+        if !did_signed {
+            return Err(VtaError::Validation(format!(
+                "the step-up does not accept a DID-signed approval: {subject} has a passkey, so \
+                 approve it with the passkey"
+            )));
+        }
+        let mut payload = json!({
+            "subject": subject,
+            "challenge": approve_request["challenge"],
+            "decision": "approved",
+        });
+        if let Some(session) = approve_request.get("sessionId") {
+            payload["sessionId"] = session.clone();
+        }
+        let uri = trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7;
+        let answer = self
+            .dispatch_trust_task(uri, payload, DIDS_TT_TIMEOUT)
+            .await?;
+        match answer["status"].as_str() {
+            Some("recorded") => Ok(answer),
+            other => Err(VtaError::Protocol(format!(
+                "the VTA did not record the approval (status {}): the change it was bound to \
+                 has lapsed, been replaced or been answered already",
+                other.unwrap_or("absent")
+            ))),
+        }
+    }
+
     /// `vta/dids/list/0.1`, one page. A page carrying `nextCursor` is not the
     /// whole listing; [`Self::list_dids`] reads to the end.
     pub async fn list_dids_page(
@@ -428,5 +490,96 @@ mod upgrade_tests {
             let parsed = serde_json::from_value::<vti_specs::vta::dids::upgrade::v1_3::Payload>(p);
             parsed.expect("the payload is a valid upgrade/1.3 payload");
         }
+    }
+}
+
+#[cfg(all(test, feature = "test-loopback", feature = "client"))]
+mod step_up_tests {
+    use crate::client::loopback::RecordingSink;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+
+    const ME: &str = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+
+    fn as_me(sink: Arc<RecordingSink>) -> crate::client::VtaClient {
+        crate::client::VtaClient::loopback(sink).with_identity(crate::client::ClientIdentity {
+            client_did: ME.into(),
+            private_key_multibase: String::new(),
+            vta_did: "did:key:z6MkVta".into(),
+            verification_method: None,
+            ml_dsa_65: None,
+        })
+    }
+
+    /// What `dids_step_up::hold_for_step_up` puts in its next step's hint.
+    fn hint(subject: &str, accepts: &[&str]) -> Value {
+        json!({
+            "subject": subject,
+            "challenge": "c".repeat(32),
+            "boundTo": "b".repeat(43),
+            "reason": "Raise did:webvh:x to key assurance level 2",
+            "targetAcr": "aal2",
+            "accepts": accepts,
+            "webauthn": { "challenge": "c".repeat(32), "userVerification": "required" },
+            "ttlSeconds": 300,
+        })
+    }
+
+    /// The answer echoes subject and challenge, approves, carries nothing
+    /// else, and is a valid approve-response/0.7 payload.
+    #[tokio::test]
+    async fn a_did_signed_approval_answers_the_hint() {
+        let sink = Arc::new(RecordingSink::replying_with(
+            json!({ "status": "recorded", "boundTo": "b".repeat(43) }),
+        ));
+        let client = as_me(sink.clone());
+        client
+            .approve_step_up(&hint(ME, &["didSigned", "webauthn"]))
+            .await
+            .expect("recorded");
+        let (uri, payload) = sink.recorded().pop().expect("one task was dispatched");
+        assert_eq!(
+            uri,
+            crate::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7
+        );
+        assert_eq!(
+            payload,
+            json!({ "subject": ME, "challenge": "c".repeat(32), "decision": "approved" })
+        );
+        crate::schema_cache::check_payload::<
+            vti_specs::auth::step_up::approve_response::v0_7::Payload,
+        >(&payload)
+        .expect("a valid approve-response/0.7 payload");
+    }
+
+    /// Nothing is sent for a hint that is not ours, accepts only a passkey,
+    /// or fails its schema; and an answer the VTA did not record is an error.
+    #[tokio::test]
+    async fn an_approval_is_refused_before_sending_when_it_cannot_count() {
+        let sink = Arc::new(RecordingSink::replying_with(
+            json!({ "status": "recorded" }),
+        ));
+        let client = as_me(sink.clone());
+        let mut malformed = hint(ME, &["didSigned"]);
+        malformed["challenge"] = json!("short");
+        for bad in [
+            hint("did:key:z6MkSomeoneElse", &["didSigned", "webauthn"]),
+            hint(ME, &["webauthn"]),
+            malformed,
+        ] {
+            assert!(client.approve_step_up(&bad).await.is_err(), "{bad}");
+        }
+        assert!(sink.recorded().is_empty(), "nothing is sent");
+
+        let sink = Arc::new(RecordingSink::replying_with(
+            json!({ "status": "rejected" }),
+        ));
+        let client = as_me(sink.clone());
+        assert!(
+            client
+                .approve_step_up(&hint(ME, &["didSigned"]))
+                .await
+                .is_err()
+        );
     }
 }

@@ -582,6 +582,7 @@ mod tests {
                 "2026-12-01T00:00:00Z",
             ]),
             with(&["--level", "2", "--no-confirm"]),
+            with(&["--yes", "--approve"]),
         ] {
             Cli::try_parse_from(&ok).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
         }

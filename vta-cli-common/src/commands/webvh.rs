@@ -582,6 +582,150 @@ pub fn print_ml_kem_key_replacement(did: &str) {
 /// The longest `pnm` waits for an apply's approval before it stops asking.
 const POSTURE_APPROVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// How many times one apply answers a step-up before giving up: one is the
+/// norm; more means the VTA keeps asking, and asking the human again and again
+/// would not help.
+const MAX_INLINE_APPROVALS: u32 = 3;
+
+/// The apply loop's state while the VTA holds a DID change for a step-up
+/// (`dids upgrade`, `dids posture`): how long it has waited, what it has
+/// already said, and how often it has approved.
+struct ApprovalHold {
+    started: std::time::Instant,
+    announced: bool,
+    passkey_announced: bool,
+    approvals: u32,
+    /// `--approve`: answer a step-up this client may answer without asking.
+    approve: bool,
+}
+
+impl ApprovalHold {
+    fn new(approve: bool) -> Self {
+        Self {
+            started: std::time::Instant::now(),
+            announced: false,
+            passkey_announced: false,
+            approvals: 0,
+            approve,
+        }
+    }
+
+    /// Act on a step-up hold of `request_type`, the plan previewed as
+    /// `preview_id`. When the step-up is this client's own to answer with a
+    /// DID-signed approval — its `subject` is this client and it accepts
+    /// `didSigned` — and its `boundTo` names the previewed plan, ask the human
+    /// (or take `--approve`) and send the approval; otherwise wait. `Ok(true)`:
+    /// resubmit the request now or after the wait. `Ok(false)`: the human
+    /// declined; stop, nothing published.
+    async fn on_hold(
+        &mut self,
+        client: &VtaClient,
+        step: &vta_sdk::next_step::NextStep,
+        request_type: &str,
+        preview_id: Option<&str>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        let me = client.signer_did();
+        if let Some(ask) = &step.approve_request {
+            let subject = ask["subject"].as_str().unwrap_or_default();
+            let did_signed = ask["accepts"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|v| v == "didSigned"));
+            if me == Some(subject) && did_signed {
+                return self
+                    .approve(client, ask, subject, request_type, preview_id)
+                    .await;
+            }
+            if me == Some(subject) && !self.passkey_announced {
+                eprintln!(
+                    "{YELLOW}{subject} has a passkey{RESET}: this change must be approved with \
+                     it, not from pnm. Approve it with the passkey; pnm resubmits once it is \
+                     approved."
+                );
+                self.passkey_announced = true;
+            } else if me != Some(subject) && !self.passkey_announced {
+                eprintln!("The approval is {subject}'s to give, not this client's.");
+                self.passkey_announced = true;
+            }
+        }
+        if !self.announced {
+            eprintln!(
+                "Held for approval{}. Approve it (step-up) and pnm resubmits; Ctrl-C to stop — \
+                 nothing is published until it is approved.",
+                step.message
+                    .as_deref()
+                    .map(|m| format!(": {m}"))
+                    .unwrap_or_default()
+            );
+            self.announced = true;
+        }
+        if self.started.elapsed() > POSTURE_APPROVAL_WAIT {
+            return Err(
+                "not approved within ten minutes; nothing was published. Run the \
+                        command again to preview afresh"
+                    .into(),
+            );
+        }
+        let wait = step
+            .retry_after
+            .unwrap_or(std::time::Duration::from_secs(5))
+            .min(std::time::Duration::from_secs(30));
+        tokio::time::sleep(wait).await;
+        Ok(true)
+    }
+
+    /// Show the step-up, ask, and answer it as `subject` (this client).
+    async fn approve(
+        &mut self,
+        client: &VtaClient,
+        ask: &serde_json::Value,
+        subject: &str,
+        request_type: &str,
+        preview_id: Option<&str>,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        if self.approvals >= MAX_INLINE_APPROVALS {
+            return Err(format!(
+                "the VTA asked for a step-up {} times; nothing more is approved from here. \
+                 Run the command again to preview afresh",
+                self.approvals + 1
+            )
+            .into());
+        }
+        // Approve only the plan that was shown: the step-up's `boundTo` is
+        // the VTA's digest of this request type, the previewed plan and the
+        // challenge (`vta_key_roles::plan::step_up_binding`).
+        let challenge = ask["challenge"].as_str().unwrap_or_default();
+        let bound = preview_id
+            .and_then(|p| vta_key_roles::plan::step_up_binding(request_type, p, challenge).ok());
+        if bound.is_none() || ask["boundTo"].as_str() != bound.as_deref() {
+            return Err(
+                "the step-up is not bound to the plan shown above; not approving it. \
+                        Nothing was published"
+                    .into(),
+            );
+        }
+        println!("Step-up approval requested of {subject}:");
+        if let Some(reason) = ask["reason"].as_str() {
+            println!("  {reason}");
+        }
+        if !self.approve {
+            let go = dialoguer::Confirm::new()
+                .with_prompt(format!("Approve this change as {subject}?"))
+                .default(false)
+                .interact()?;
+            if !go {
+                eprintln!(
+                    "Not approved. Nothing was published; the held change lapses on its own."
+                );
+                return Ok(false);
+            }
+        }
+        client.approve_step_up(ask).await?;
+        self.approvals += 1;
+        println!("{GREEN}Approved{RESET} as {subject} (DID-signed). Applying…");
+        Ok(true)
+    }
+}
+
 /// `pnm did-mgmt dids posture`: preview a posture change
 /// (`vta/dids/posture/set/1.0`, `dryRun`), show it, then apply the plan the
 /// apply's own preview holds, resubmitting the same request while the VTA
@@ -593,6 +737,7 @@ pub async fn cmd_did_posture(
     attestation_key_type: Option<String>,
     reason: Option<String>,
     no_confirm: bool,
+    approve: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut request = vta_sdk::client::PostureRequest::new(did, posture);
     request.attestation_key_type = attestation_key_type;
@@ -641,8 +786,7 @@ pub async fn cmd_did_posture(
     // DID since is `previewStale`.
     request.dry_run = false;
     request.preview_id = preview["previewId"].as_str().map(str::to_string);
-    let started = std::time::Instant::now();
-    let mut announced = false;
+    let mut hold = ApprovalHold::new(approve);
     loop {
         match client.set_did_posture(&request).await {
             Ok(applied) => {
@@ -668,29 +812,17 @@ pub async fn cmd_did_posture(
                 if step
                     .holds_for_approval_of(vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0) =>
             {
-                if !announced {
-                    eprintln!(
-                        "Held for approval{}. Approve it (step-up) and pnm resubmits; Ctrl-C \
-                         to stop — nothing is published until it is approved.",
-                        step.message
-                            .as_deref()
-                            .map(|m| format!(": {m}"))
-                            .unwrap_or_default()
-                    );
-                    announced = true;
+                if !hold
+                    .on_hold(
+                        client,
+                        &step,
+                        vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0,
+                        request.preview_id.as_deref(),
+                    )
+                    .await?
+                {
+                    return Ok(());
                 }
-                if started.elapsed() > POSTURE_APPROVAL_WAIT {
-                    return Err(
-                        "not approved within ten minutes; nothing was published. Run the \
-                         command again to preview afresh"
-                            .into(),
-                    );
-                }
-                let wait = step
-                    .retry_after
-                    .unwrap_or(std::time::Duration::from_secs(5))
-                    .min(std::time::Duration::from_secs(30));
-                tokio::time::sleep(wait).await;
             }
             Err(e) => return Err(e.into()),
         }
@@ -709,6 +841,7 @@ pub async fn cmd_did_upgrade(
     compromised_since: Option<String>,
     reason: Option<String>,
     no_confirm: bool,
+    approve: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut request = vta_sdk::client::UpgradeRequest::new(did, to_level, previous_keys);
     request.compromised_since = compromised_since;
@@ -731,8 +864,7 @@ pub async fn cmd_did_upgrade(
     // DID since is `previewStale`.
     request.dry_run = false;
     request.preview_id = answer["preview"]["previewId"].as_str().map(str::to_string);
-    let started = std::time::Instant::now();
-    let mut announced = false;
+    let mut hold = ApprovalHold::new(approve);
     loop {
         match client.upgrade_did(&request).await {
             Ok(applied) => {
@@ -752,29 +884,17 @@ pub async fn cmd_did_upgrade(
             Err(VtaError::NextStep(step))
                 if step.holds_for_approval_of(vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3) =>
             {
-                if !announced {
-                    eprintln!(
-                        "Held for approval{}. Approve it (step-up) and pnm resubmits; Ctrl-C \
-                         to stop — nothing is published until it is approved.",
-                        step.message
-                            .as_deref()
-                            .map(|m| format!(": {m}"))
-                            .unwrap_or_default()
-                    );
-                    announced = true;
+                if !hold
+                    .on_hold(
+                        client,
+                        &step,
+                        vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3,
+                        request.preview_id.as_deref(),
+                    )
+                    .await?
+                {
+                    return Ok(());
                 }
-                if started.elapsed() > POSTURE_APPROVAL_WAIT {
-                    return Err(
-                        "not approved within ten minutes; nothing was published. Run the \
-                         command again to preview afresh"
-                            .into(),
-                    );
-                }
-                let wait = step
-                    .retry_after
-                    .unwrap_or(std::time::Duration::from_secs(5))
-                    .min(std::time::Duration::from_secs(30));
-                tokio::time::sleep(wait).await;
             }
             Err(e) => return Err(e.into()),
         }

@@ -4215,6 +4215,12 @@ pub(crate) enum WebvhCommands {
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
     },
     /// Set a key-role identity's cryptographic posture
     /// (`vta/dids/posture/set/1.0`, CONVENTIONS §21): `classical`, `hybrid`
@@ -4242,6 +4248,12 @@ pub(crate) enum WebvhCommands {
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
     },
     /// List or remove the ML-KEM-1024 key-agreement key of an existing DID, and
     /// advertise or withdraw the hybrid post-quantum DIDComm profile
@@ -4772,6 +4784,12 @@ pub(crate) enum DidMgmtDidCommands {
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
     },
     /// Set a key-role identity's cryptographic posture
     /// (`vta/dids/posture/set/1.0`, CONVENTIONS §21): `classical`, `hybrid`
@@ -4799,6 +4817,12 @@ pub(crate) enum DidMgmtDidCommands {
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
     },
     /// List or remove the ML-KEM-1024 key-agreement key of an existing DID, and
     /// advertise or withdraw the hybrid post-quantum DIDComm profile
@@ -5081,6 +5105,7 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     compromised_since,
                     reason,
                     no_confirm,
+                    approve,
                 } => WebvhCommands::UpgradeDid {
                     did,
                     level,
@@ -5088,6 +5113,7 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     compromised_since,
                     reason,
                     no_confirm,
+                    approve,
                 },
                 DidMgmtDidCommands::Posture {
                     did,
@@ -5095,12 +5121,14 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     attestation_key_type,
                     reason,
                     no_confirm,
+                    approve,
                 } => WebvhCommands::PostureDid {
                     did,
                     posture,
                     attestation_key_type,
                     reason,
                     no_confirm,
+                    approve,
                 },
                 DidMgmtDidCommands::MlKemKey {
                     did,

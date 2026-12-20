@@ -36,6 +36,9 @@ vta-sdk = { path = "../vta-sdk", version = "0.116", features = [
 ] }
 # Owner-only file-permission helper (`secure_file`), shared workspace-wide.
 vti-common = { path = "../vti-common", version = "0.92" }
+# `plan::step_up_binding`: an inline step-up is approved only when its
+# `boundTo` names the plan `pnm` showed (`dids upgrade`, `dids posture`).
+vta-key-roles = { path = "../vta-key-roles", version = "0.9" }
 # The room client. Named for the VTC, but host-neutral by construction: a room's
 # protocol is the same whether a community or a standalone `room-host` serves it,
 # and `room-host`'s own example drives itself with this crate. Taking a second

@@ -55,6 +55,12 @@ pub struct NextStep {
     pub retry_after: Option<Duration>,
     /// The recipient's human-readable reason, if it gave one. Non-normative.
     pub message: Option<String>,
+    /// The `hint` of the entry expecting `auth/step-up/approve-response`: the
+    /// `approve-request` payload an inline step-up asks the caller to answer
+    /// (subject, challenge, `boundTo`, reason, accepted evidence). Unchecked
+    /// here; [`VtaClient::approve_step_up`](crate::client::VtaClient) checks it
+    /// against its schema before answering.
+    pub approve_request: Option<serde_json::Value>,
 }
 
 impl NextStep {
@@ -108,6 +114,18 @@ impl NextStep {
             })
             .and_then(|e| e.get("hint"))
             .and_then(hold_hint);
+        let approve_request = entries
+            .iter()
+            .find(|e| {
+                e.get("typeUri")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|t| {
+                        bare(t) == bare(crate::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7)
+                    })
+            })
+            .and_then(|e| e.get("hint"))
+            .filter(|h| h.is_object())
+            .cloned();
         Some(Self {
             thread_id: doc
                 .get("threadId")
@@ -117,6 +135,7 @@ impl NextStep {
             expects,
             retry_after,
             message: str_at(payload, "message"),
+            approve_request,
         })
     }
 
