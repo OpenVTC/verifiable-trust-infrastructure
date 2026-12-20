@@ -67,6 +67,10 @@ base64 = { workspace = true }
 hex = { workspace = true }
 sha2 = { workspace = true }
 multibase = { workspace = true }
+# The P-256 public key's coordinates for the JWKS (as `vta-signing`).
+p256 = { workspace = true }
+# The pairwise `sub`: HMAC-SHA256 under the subject secret (as `vtc-service`).
+hmac = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]

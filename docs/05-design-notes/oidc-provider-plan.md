@@ -1,8 +1,7 @@
 # Plan: the optional OIDC provider
 
 Status: **proposal for review, not a plan.** The maintainers have agreed [`oidc-provider.md`](oidc-provider.md) as a
-design; step 0a (inbound cookies on `vti-oob-server`) is done and **task 1a is built** (crate, configuration, admission, store, keyring, setup; assumptions made while building it
-are in [`oidc-provider-assumptions.md`](oidc-provider-assumptions.md)); no other step is done. Building starts after the native client libraries of the developer-kit proposal (PR #3390),
+design; **steps 0a (inbound cookies on `vti-oob-server`) and 0b (`Ed25519` name in `vta-signing`) and tasks 1a (crate, configuration, admission, store, keyring, setup) and 1c (signer, JWKS, pairwise subject) are built** (assumptions made while building are in [`oidc-provider-assumptions.md`](oidc-provider-assumptions.md)); no other step is done. Building starts after the native client libraries of the developer-kit proposal (PR #3390),
 where the TypeScript library may come before the Rust client gaps. Step 0a is the exception: the developer kit's Rust
 sign-in needs it too, so it lands when that work does.
 Companion to: [`oidc-provider.md`](oidc-provider.md) (design and decisions).

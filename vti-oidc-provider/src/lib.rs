@@ -7,11 +7,12 @@
 //! `auth/oob`. Admission is closed by default: only the DIDs on an allow list
 //! sign in.
 //!
-//! This is task 1a of the plan: the crate, `provider.toml`
+//! This is tasks 1a and 1c of the plan: the crate, `provider.toml`
 //! ([`config`]), admission ([`admission`]), the store ([`store`]), the keyring
-//! ([`keys`]) and the two-phase setup ([`setup`]). It serves no endpoint yet:
-//! the `auth/oob` host and door are task 1b, the signer and subject 1c, the
-//! OIDC endpoints 1d.
+//! ([`keys`]) and the two-phase setup ([`setup`]); the ID-token signer and the
+//! JWKS ([`signer`]) and the pairwise subject ([`subject`]). It serves no
+//! endpoint yet: the `auth/oob` host and door are task 1b, the OIDC endpoints
+//! 1d.
 //!
 //! The library target exists so every core is testable without a socket; the
 //! binary is the product.
@@ -22,4 +23,6 @@ pub mod config;
 pub mod keys;
 pub mod keys_cli;
 pub mod setup;
+pub mod signer;
 pub mod store;
+pub mod subject;

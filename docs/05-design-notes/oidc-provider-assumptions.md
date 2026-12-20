@@ -126,3 +126,49 @@ that have the shapes those produce.
 - **Assumption:** `cargo nextest` is not installed on this machine, so the tests were run with `cargo test -p
   vti-oidc-provider --no-fail-fast`, which runs the same tests (nextest does not run doctests; there are none in 1a).
 - **Fallback:** run the plan's nextest command in CI.
+
+## Task 1c (signer, subject)
+
+### C1. `p256` and `hmac` added to the crate
+
+- **Where:** `vti-oidc-provider/Cargo.toml`.
+- **Assumption:** both are workspace-pinned (`{ workspace = true }`) and already have rows in plan §2.3 (`p256` for the JWK
+  coordinates, `hmac` for the pairwise `sub`), so adding them is tier 1 and needs no approval. `hex`, `sha2`, `base64` were
+  already direct dependencies.
+- **Fallback:** none needed; same tier.
+
+### C2. A `TokenKeys` holder beside the `TokenSigner` trait
+
+- **Where:** `signer.rs`.
+- **Assumption:** the plan gives the trait (one signer per algorithm) and says "JWKS from the public JWKs, current and
+  retired", but not who owns the set. `TokenKeys::from_keyring` builds three signers (`ES256`, `EdDSA`, `Ed25519`; the last
+  two share the Ed25519 key and its `kid`), `signer(alg)` returns one or `None` (so `RS256`, `none` have no signer), and
+  `jwks(now)` lists the current keys (the Ed25519 key once) and the retired ones with `drop_after > now`. It is rebuilt after
+  `keys import`; the retired list is a snapshot, filtered by time at each call.
+- **Fallback:** a `Vec<Arc<dyn TokenSigner>>` plus a free `jwks` function; same behaviour.
+
+### C3. `keys::signing_secret` made `pub(crate)`
+
+- **Where:** `keys.rs` (one visibility change).
+- **Assumption:** the signer needs the `SigningSecret` of a delivered key, and `keys.rs` already holds the one multicodec
+  decoder; a second copy would be worse than widening it inside the crate.
+- **Fallback:** a `ProviderKeyring::id_token_signers()` accessor in `keys.rs`.
+
+### C4. Retired keys are rebuilt from the multibase public key
+
+- **Where:** `signer.rs`.
+- **Assumption:** a `RetiredKey` carries `public_key_multibase`; it is read with `PublicKey::from_did_key` (which accepts the
+  bare multibase), and its `kid` is the thumbprint of that key, so a token signed before a rotation names the `kid` the
+  retired JWK still carries.
+- **Fallback:** store the `kid` on `RetiredKey` (a keyring format change, version bump).
+
+### C5. The `Ed25519` name signs through `sign_jws_ed25519_named`
+
+- **Where:** `signer.rs`.
+- **Assumption:** step 0b's API is used as built; the default `verify_jws` refuses an `Ed25519` token and
+  `verify_jws_ed25519_named` refuses an `EdDSA` one, and the tests assert both.
+- **Fallback:** list and issue `EdDSA` only (note §3.8).
+
+### C6. Tools
+
+- `cargo nextest` is not installed; `cargo test -p vti-oidc-provider --no-fail-fast` ran the same tests (as A12).

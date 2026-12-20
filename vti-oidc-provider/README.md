@@ -7,9 +7,10 @@ Design: [`docs/05-design-notes/oidc-provider.md`](../docs/05-design-notes/oidc-p
 [`oidc-provider-plan.md`](../docs/05-design-notes/oidc-provider-plan.md). This crate is `publish = false` and not a
 default member of the workspace.
 
-**Status: task 1a.** The configuration, the allow list, the store, the keys and setup are in. The provider serves no
-endpoint yet (`serve` validates the configuration and stops); the `auth/oob` host and door, the sign-in page, the signer
-and the OIDC endpoints follow (plan tasks 1b to 1d). Everything below that mentions a client secret or serving applies
+**Status: tasks 1a and 1c.** The configuration, the allow list, the store, the keys and setup are in, and so are the
+ID-token signer (ES256, EdDSA, Ed25519; the JWKS with `kid` thumbprints and retired keys) and the pairwise subject. The
+provider serves no endpoint yet (`serve` validates the configuration and stops); the `auth/oob` host and door, the
+sign-in page and the OIDC endpoints follow (plan tasks 1b, 1b' and 1d). Everything below that mentions a client secret or serving applies
 once those land.
 
 ## Operator guide

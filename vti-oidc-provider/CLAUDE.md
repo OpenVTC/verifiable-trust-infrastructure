@@ -9,9 +9,9 @@ accept a generic OpenID Connect provider by configuration. Design (normative): `
 Build plan: `docs/05-design-notes/oidc-provider-plan.md`. Assumptions made while building:
 `docs/05-design-notes/oidc-provider-assumptions.md`.
 
-**Built so far: task 1a** (crate, configuration, admission, store, keyring, setup). It serves no endpoint: `serve`
-checks the configuration and stops. The `auth/oob` host and door are task 1b, the sign-in page 1b', the signer and
-subject 1c, the OIDC endpoints 1d (see the plan's §4).
+**Built so far: tasks 1a** (crate, configuration, admission, store, keyring, setup) **and 1c** (ID-token signer, JWKS,
+pairwise subject). It serves no endpoint: `serve` checks the configuration and stops. The `auth/oob` host and door are
+task 1b, the sign-in page 1b', the OIDC endpoints 1d (see the plan's §4).
 
 ## What it never does
 
@@ -35,6 +35,8 @@ subject 1c, the OIDC endpoints 1d (see the plan's §4).
 | `src/keys.rs` | `ProviderKeyring`: one versioned blob in the `[secrets]` store (the DID's secrets bundle, retired public keys, the subject secret, a pending `keys request`) |
 | `src/keys_cli.rs` | `keys request` / `keys import --bundle` |
 | `src/setup.rs` | two-phase setup over `provision-integration`, as `vti-witness/src/setup.rs`; ships the DID template |
+| `src/signer.rs` | `TokenSigner`, `TokenKeys`: ES256 / EdDSA / Ed25519 signers from the keyring, signing only through `vta_signing` (`sign_jws`, `sign_jws_ed25519_named`); the JWKS (current and live retired keys; `kid` = RFC 7638 thumbprint; `alg` on the P-256 key only) |
+| `src/subject.rs` | `pairwise_sub` (HMAC-SHA256 under the subject secret, note §3.6) and `synthetic_email` |
 | `src/check.rs` | `check --config`: the rules that need the allow file and the secret store |
 | `templates/oidc-provider.json` | the DID template the operator uploads (`vti-oidc-provider template`) |
 
@@ -50,6 +52,8 @@ subject 1c, the OIDC endpoints 1d (see the plan's §4).
 - **Rotation is the VTA's and replaces everything**; `keys import` keeps the old ID-token public keys (public only) for
   `tokens.id_token_ttl_secs`, or drops them at once with `--drop-old-keys`. The subject secret is not derived from the
   keys, so no `sub` changes.
+- **No JWS code here.** `git grep -n "BASE64URL\|signing input" src` finds no JWS assembly; the only JWT code is the
+  `vta_signing` calls in `signer.rs`. `TokenKeys::signer` has no signer for `none` or `RS256`.
 - **No `RS256`**: a client that asks for it is refused at load.
 - **Secrets**: `backend = "config_seed"` is refused; a passphrase file or plaintext seed file readable by group or others
   is refused; `Debug` of the keyring, the subject secret and a client names no secret.

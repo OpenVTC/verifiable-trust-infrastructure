@@ -251,7 +251,7 @@ fn fragment(key_id: &str) -> &str {
 }
 
 /// The signing secret behind a delivered private key.
-fn signing_secret(entry: &SecretEntry) -> anyhow::Result<SigningSecret> {
+pub(crate) fn signing_secret(entry: &SecretEntry) -> anyhow::Result<SigningSecret> {
     let (_, bytes) = multibase::decode(&entry.private_key_multibase)
         .map_err(|e| anyhow::anyhow!("{}: the private key is not multibase: {e}", entry.key_id))?;
     let bytes = Zeroizing::new(bytes);
