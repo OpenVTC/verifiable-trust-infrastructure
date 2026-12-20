@@ -58,6 +58,9 @@ pub struct ProviderConfig {
     /// Token and session lifetimes.
     #[serde(default)]
     pub tokens: TokensConfig,
+    /// The metrics listener (step 4a). Off unless an address is set.
+    #[serde(default)]
+    pub metrics: MetricsConfig,
     /// The registered apps, as `[[clients]]` tables.
     #[serde(default, rename = "clients", skip_serializing_if = "Vec::is_empty")]
     pub clients: Vec<ClientConfig>,
@@ -122,6 +125,17 @@ pub struct AdmissionConfig {
     /// The allow-list file (note §3.4). Unset, absent or empty means nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_file: Option<PathBuf>,
+}
+
+/// `[metrics]`: the Prometheus listener, a socket of its own that is not the
+/// public one (step 4a). Absent, nothing is served.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsConfig {
+    /// The address to bind, such as `127.0.0.1:9464`. It must differ from
+    /// `server.listen`: the public port never serves `/metrics`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
 }
 
 /// `[tokens]`: lifetimes, in seconds.
@@ -323,6 +337,7 @@ impl ProviderConfig {
         self.check_identity(&mut errors);
         self.check_secrets(&mut errors);
         self.check_tokens(&mut errors);
+        self.check_metrics(&mut errors);
         self.check_clients(&mut errors);
 
         if let Some(host) = &portal_host
@@ -332,6 +347,28 @@ impl ProviderConfig {
             errors.push(format!("server.link_host: {e}"));
         }
         errors
+    }
+
+    fn check_metrics(&self, errors: &mut Vec<String>) {
+        let Some(listen) = &self.metrics.listen else {
+            return;
+        };
+        match listen.parse::<SocketAddr>() {
+            Err(_) => errors.push(format!(
+                "metrics.listen must be an address such as 127.0.0.1:9464 (got {listen:?})"
+            )),
+            Ok(addr) => {
+                if self.server.listen.parse::<SocketAddr>().ok() == Some(addr) {
+                    errors.push(
+                        "metrics.listen must not be server.listen: metrics are never served on the public port"
+                            .into(),
+                    );
+                }
+                if addr.port() == 0 {
+                    errors.push("metrics.listen needs a port".into());
+                }
+            }
+        }
     }
 
     /// The `public_url` host, when it is valid; pushes the errors otherwise.

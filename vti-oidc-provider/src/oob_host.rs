@@ -37,6 +37,7 @@ use vti_trust_task_server::{AcceptedIdStore, StoreAcceptedIds};
 use crate::admission::{Admission, Decision};
 use crate::binding;
 use crate::cookie::{self, SESSION_COOKIE};
+use crate::metrics::{Metrics, Refusal};
 use crate::store::{AuthzApproval, ProviderStore, SessionRecord};
 
 /// The `details.reason` of a refusal told to a proven DID.
@@ -85,6 +86,7 @@ struct Inner {
     accepted: StoreAcceptedIds,
     key: HolderKey,
     resolver: TrustTaskVmResolver,
+    metrics: Arc<Metrics>,
 }
 
 /// The provider as an `OobHost`. Cheap to clone.
@@ -120,8 +122,15 @@ impl ProviderOobHost {
                 accepted,
                 key,
                 resolver,
+                metrics: Arc::new(Metrics::default()),
             }),
         }
+    }
+
+    /// The counters this host feeds; share them with the other endpoints and
+    /// the metrics listener.
+    pub fn metrics(&self) -> &Arc<Metrics> {
+        &self.inner.metrics
     }
 
     /// The provider's store.
@@ -232,6 +241,7 @@ impl OobHost for ProviderOobHost {
             Gate::Known => Ok(if self.inner.admission.known(did) {
                 Eligibility::Eligible
             } else {
+                self.inner.metrics.sign_in_refused(Refusal::NotAllowed);
                 Eligibility::Refused {
                     reason: "not on the allow list".into(),
                 }
@@ -240,15 +250,23 @@ impl OobHost for ProviderOobHost {
             // now (`Decided`): the allow list is read again, each time.
             Gate::Proved | Gate::Decided => Ok(match self.inner.admission.decide(did).await {
                 Ok(Decision::Admit { .. }) => Eligibility::Eligible,
-                Ok(Decision::Refuse) => Eligibility::RefusedTelling {
-                    reason: "not on the allow list".into(),
-                    told: NOT_ADMITTED.into(),
-                    message: NOT_ADMITTED_MESSAGE.into(),
-                },
+                Ok(Decision::Refuse) => {
+                    self.inner.metrics.sign_in_refused(Refusal::NotAllowed);
+                    Eligibility::RefusedTelling {
+                        reason: "not on the allow list".into(),
+                        told: NOT_ADMITTED.into(),
+                        message: NOT_ADMITTED_MESSAGE.into(),
+                    }
+                }
                 // Fail closed, and say nothing of why.
-                Err(unavailable) => Eligibility::Refused {
-                    reason: unavailable.to_string(),
-                },
+                Err(unavailable) => {
+                    self.inner
+                        .metrics
+                        .sign_in_refused(Refusal::AdmissionUnavailable);
+                    Eligibility::Refused {
+                        reason: unavailable.to_string(),
+                    }
+                }
             }),
         }
     }
@@ -263,7 +281,18 @@ impl OobHost for ProviderOobHost {
     }
 
     async fn audit(&self, event: SignInEvent<'_, OnlyAudience>) {
+        match event.stage {
+            "requested" => self.inner.metrics.sign_in_started(),
+            "approved" => self.inner.metrics.sign_in_approved(),
+            stage => {
+                if let Some(reason) = Refusal::from_stage(stage) {
+                    self.inner.metrics.sign_in_refused(reason);
+                }
+            }
+        }
+        // The audit line: one per event, DIDs as references, never a token.
         tracing::info!(
+            target: "vti_oidc_provider::audit",
             stage = event.stage,
             request_id = %event.record.request_id,
             actor = %did_ref(event.actor),

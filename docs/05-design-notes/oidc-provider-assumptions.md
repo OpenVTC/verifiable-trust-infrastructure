@@ -6,6 +6,7 @@ with where it is used, the reason, and a same-tier fallback. Each entry is open 
 
 Last updated: 2026-12-19 (tasks 1a, 1b, 1b', 1c, 1d, their integration and the 1e lab run).
 Last updated: 2026-12-19 (tasks 1a, 1b, 1b', 1c, 1d, their integration, and step 2).
+Last updated: 2026-12-19 (tasks 1a, 1b, 1b', 1c, 1d and their integration; step 4 as the O entries).
 
 **What was investigated, and what was assumed.** Read and checked against the code: the `vti-witness` setup, keyring and
 configuration patterns; the `vtc-service` `keys request` / `refresh` pattern; the template renderer, its validator and the
@@ -582,3 +583,63 @@ Investigated: the claim builder (`OpState::person`, `id_token_claims`, `add_prof
 
 - `cargo nextest` is not installed; `cargo test -p vti-oidc-provider --no-fail-fast` ran the same tests. `cargo-deny` was
   installed into the task's temporary directory if it was missing.
+## Step 4 (operations)
+
+### O1. Metrics are in-house counters, not the `metrics` facade and its exporter
+
+- **Where:** `vti-oidc-provider/src/metrics.rs`; plan task 4a ("using only what the workspace already uses for metrics
+  (stop-and-ask otherwise)").
+- **Assumption:** the workspace's metrics path is the `metrics` facade (a workspace pin) with
+  `metrics-exporter-prometheus` (`vta-service` only, version `0.19` written in that crate, not a workspace pin). Both work
+  through one process-global recorder, which a test binary that builds several providers cannot share, and the exporter is
+  not a root pin the provider can take with `{ workspace = true }`. The provider needs eleven fixed series, so it keeps
+  them as `AtomicU64`s and renders Prometheus text itself (`Metrics::render`). No dependency is added; §2.3 is unchanged.
+  Labels come from two closed enums, so nothing a request carries reaches the output.
+- **Reason:** no new dependency (§0.3) and per-instance counters that tests can read.
+- **Fallback:** `metrics` (workspace pin) with `metrics-exporter-prometheus` as `vta-service` takes it, after the
+  maintainers approve the second pin; `Metrics`' methods stay the call sites.
+
+### O2. The metrics listener is its own socket, off by default, and unauthenticated
+
+- **Where:** `config.rs` (`[metrics] listen`), `serve.rs`, `metrics.rs`.
+- **Assumption:** "a separate listener, not public" is a second bound address in `[metrics] listen` (unset means no
+  metrics). `check` refuses the public address, a non-address and port `0`. The listener serves `GET /metrics` only and has
+  no authentication: it is meant for loopback or a private network (the README says so), as a Prometheus scrape normally
+  is. The VTA's `/metrics` needs a login because it shares the public port; this one does not share it.
+- **Reason:** the plan asks for a separate listener; a second authentication scheme for a scrape would be new surface.
+- **Fallback:** a bearer token in `[metrics]`, compared in constant time as client secrets are.
+
+### O3. Readiness covers the store, the signers and the allow list; refusal reasons are counted where they happen
+
+- **Where:** `probes.rs`, `oob_host.rs` (`gate`, `audit`), `op/mod.rs` (`OpState::admit`), `op/token.rs`.
+- **Assumption:** the plan's "store open, signer loaded, allow list readable" is the store check of
+  `vti_common::health` (`ReadinessProbe`, so `/livez` fails only for a poisoned store, as the VTA's and VTC's do), a flag
+  that the ID-token signers were built at start, and `AllowList::load_error`. A missing allow file is an empty list and
+  counts as readable (the provider is closed, not broken); a file that does not parse is not ready. A refusal is counted
+  once where it is made: at the `auth/oob` gate and at the OIDC steps' admission call (`not_allowed`,
+  `admission_unavailable`), and at the audit stages `declined`, `expired`, `cancelled` and `proofFailed`. A removed DID
+  can therefore add one count at each step that meets it; the series says how often admission refused, not how many
+  people.
+- **Reason:** the least new code that follows the sibling services and fits the closed set of reasons.
+- **Fallback:** count only at the first refusal of an authorization request (needs a per-request flag in the store).
+
+### O4. Audit stays the structured log line, on its own `tracing` target
+
+- **Where:** `oob_host.rs` (`audit`).
+- **Assumption:** note §3.3 defines `audit` as a structured log line per event, DIDs as references and never tokens;
+  that exists since task 1b. Step 4 gives it the target `vti_oidc_provider::audit` so an operator can route or keep it
+  apart (`RUST_LOG=vti_oidc_provider::audit=info`), and adds no store. Its fields are unchanged.
+- **Reason:** the note asks for no more; a chained audit store (`vta-audit`) is another crate's contract.
+- **Fallback:** write the same fields to a `vti-common` audit chain.
+
+### O5. A restore is the secret store and the allow file; the provider's own store is not restored
+
+- **Where:** `tests/restore.rs`, README "Backup".
+- **Assumption:** the acceptance "a restore from backup keeps every `sub`" is tested by copying the secret store's file
+  into a new directory with no provider store and checking that every pairwise `sub` is equal, and by restoring the allow
+  file with its `previous_dids`. The `seed.plaintext` file stands for the backend under test; other backends are backed up
+  by their own tools (keyring export, cloud secret versions).
+- **Reason:** plan §1.3 says nothing in the store needs a backup; sign-ins in flight at the time of a restore fail and
+  are started again.
+- **Fallback:** none needed; a deployment that does restore the store loses nothing by it.
+

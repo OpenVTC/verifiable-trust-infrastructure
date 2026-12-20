@@ -7,11 +7,12 @@ Design: [`docs/05-design-notes/oidc-provider.md`](../docs/05-design-notes/oidc-p
 [`oidc-provider-plan.md`](../docs/05-design-notes/oidc-provider-plan.md). This crate is `publish = false` and not a
 default member of the workspace.
 
-**Status: tasks 1a, 1b, 1b', 1c, 1d, 2a and 2b.** The configuration, the allow list, the store, the keys and setup, the `auth/oob`
+**Status: tasks 1a, 1b, 1b', 1c and 1d, and step 4 (operations).** The configuration, the allow list, the store, the keys and setup, the `auth/oob`
 door, the ID-token signer and the pairwise subject are in. The sign-in page (`web/`, a script with no dependencies and no
 build step) and the QR route `GET /signin/qr/<request id>` are in, and `serve` serves the page and the OIDC endpoints:
 discovery (`/.well-known/openid-configuration`), `/jwks.json`, `/authorize` and `/authorize/resume`, `/token` and
-`/userinfo`. The linking page `/link` and the claim rules of note §3.5 are in (step 2, below).
+`/userinfo`. Step 4 adds `/livez` and `/readyz`, a separate metrics listener and the operator's backup, restore,
+rotation and failure guidance (sections 4 to 9 below).
 
 ## Operator guide
 
@@ -85,10 +86,11 @@ is the app's.
 hosts; `link_host` apart from the provider's domain; unknown keys refused), opens the allow file, and opens the secret
 store to confirm it holds the DID's three keys and the subject secret.
 
-### 4. Key rotation
+### 4. Key rotation (the provider's DID)
 
-Rotating the provider's DID in the VTA replaces the service identity key and both ID-token keys at once. Between the
-rotation and the import below, wallet sign-in fails closed.
+Rotating the provider's DID in the VTA replaces the service identity key and both ID-token keys at once (design note
+§3.8). **Between the rotation and the import below, wallet sign-in fails closed**, because the provider still signs its
+`auth/oob` steps with a key the DID document no longer lists. Plan the import right after the rotation.
 
 ```sh
 vti-oidc-provider keys request --config provider.toml --out request.json     # keeps the request's secret in the store
@@ -96,34 +98,93 @@ pnm keys bundle <context> --recipient request.json > bundle.armor            # a
 vti-oidc-provider keys import --config provider.toml --bundle bundle.armor --digest <digest>   # provider stopped
 ```
 
-The old ID-token public keys stay in the JWKS for `tokens.id_token_ttl_secs`, so tokens signed with them still verify. On
-suspicion of compromise add `--drop-old-keys`. Where the DID log is self-hosted, republish it, then start the provider.
+The old ID-token public keys stay in the JWKS for `tokens.id_token_ttl_secs`, so tokens signed with them still verify. An
+app that meets an unknown `kid` fetches the JWKS again (OIDC Core §10.1.1); one that does not fails until its cache
+expires. On suspicion of compromise add `--drop-old-keys`, which removes the old public keys at once. Where the DID log is
+self-hosted, republish it, then start the provider. The subject secret is not derived from the keys, so rotation changes
+no `sub`. Assumption (design note §3.8, read in code, not yet run against a VTA): the export after a rotation carries every
+slot's new key; if it does not, run `setup` again into a new DID (every `sub` is kept only if you copy the subject secret,
+which `setup` does not do, so treat that as a new provider).
 
-### 5. Connecting existing accounts
+### 5. Per-app signing algorithm
 
-The provider never links accounts by email, and an app that does so would be wrong to trust it: the provider asserts no
-`email_verified` (not `true`, not `false`), sends no `email` unless the client is configured `email = "synthetic"`, and the
-synthetic address (`u-<32 hex>@<synthetic_email_domain>`) is unique per person and per app and never in a domain the app's
-people have real addresses in (`check` refuses a `synthetic_email_domain` that is the app's own host or a parent of it).
-So a person who signs in to an app that already has an account for them gets a **new** account, unless an administrator
-has connected the two. To connect them, by `sub`:
+Each `[[clients]]` table sets `id_token_signed_response_alg`: `ES256` (the default, a P-256 key), `EdDSA` or `Ed25519`
+(both the Ed25519 ID-token key; RFC 9864 names the second). Discovery lists all three. **RS256 is never offered**: an app
+whose library accepts only RS256 cannot use this provider (broker it behind an identity provider that signs RS256). Set the
+algorithm the app's OIDC library accepts, then run `check`; a client that asks for any other value is refused at load. A
+change takes effect when the provider restarts; an ID token already issued keeps its algorithm until it expires.
 
-1. The person signs in to any app with their wallet, then opens `https://<provider>/link` in the same browser. The page
-   works for ten minutes after the sign-in; later, sign in again. It shows, for each app, the person's `sub` for that
-   app, with a copy button, and the line "Give this code to the administrator of <app> to connect your existing account."
-   It shows nobody else's `sub` and no DID.
-2. The person gives that code to the administrator of the app.
-3. The administrator adds the link in the app: the account is identified by (issuer, `sub`) where the app's OpenID
-   Connect settings allow it (for `mod_auth_openidc`, map the `sub` claim; most apps have an "external identity" or
-   "link provider" field per user). Do not match on `email`.
+### 6. When a person's DID changes
 
-The `sub` is stable across a recorded DID rotation (note §3.6) and differs between apps on different sectors. Anyone who can
-write the app's link table can enter any of its accounts, which is the administrator's trust, not the provider's.
+Put the new DID in `did` and move the old one to the end of `previous_dids` (section 2). Their `sub` in every app is derived
+from the first DID in that history, so it does not change, and the old DID alone is no longer admitted. This needs the
+subject secret to be the one the `sub`s were first made with (section 8).
 
-### 6. Backup
+### 7. Health, metrics and logs
 
-Nothing in the provider's store needs a backup. Back up the secret store (the subject secret above all: losing it changes
-every `sub`) and the allow list.
+Probes (unauthenticated, on the public port, as the VTA's and VTC's; see
+[`health-probes.md`](../docs/04-reference/health-probes.md)):
+
+| Route | Answers | Fails when |
+|---|---|---|
+| `GET /livez` | `200 {"status":"ok"}` | `503 storePoisoned` once the store is poisoned (a restart is the cure) |
+| `GET /readyz` | `200 {"status":"ready","storage":"ok","signer":"ok","allowList":"ok"}` | `503` while the store is unusable, the ID-token signers did not load, or the allow file does not parse |
+| `GET /health` | `200 ok` | never |
+
+A missing allow file is an empty list: ready, and nobody can sign in. Bodies say which check failed, never why; the cause
+is in the log. Kubernetes:
+
+```yaml
+livenessProbe:  { httpGet: { path: /livez,  port: 8443 }, periodSeconds: 10, failureThreshold: 3 }
+readinessProbe: { httpGet: { path: /readyz, port: 8443 }, periodSeconds: 5,  failureThreshold: 2 }
+```
+
+(Use the port of `server.listen`; behind a TLS-terminating proxy probe the plain port the provider binds.)
+
+Metrics are off unless you set a second address, which must not be `server.listen`:
+
+```toml
+[metrics]
+listen = "127.0.0.1:9464"      # loopback or a private network only: the listener has no authentication
+```
+
+`GET /metrics` on that address returns Prometheus text: `vti_oidc_sign_ins_started_total`,
+`vti_oidc_sign_ins_approved_total`, `vti_oidc_sign_ins_refused_total{reason}` (`not_allowed`, `admission_unavailable`,
+`declined`, `expired`, `cancelled`, `proof_failed`) and `vti_oidc_tokens_issued_total{token}` (`id`, `access`, `refresh`).
+No DID, `sub`, client id or token is ever a label or value. A refusal is counted where it happens, so a removed DID can
+add one at each step it meets; read the series as "how often", not "how many people". The public port has no `/metrics`.
+
+Audit: every `auth/oob` step is one structured log line on the target `vti_oidc_provider::audit` (stage, request id,
+the DID as a short reference, reason; never a token or a code). Keep it apart with
+`RUST_LOG=info,vti_oidc_provider::audit=info` and a log pipeline that routes by target.
+
+### 8. Backup and restore
+
+Back up exactly two things: the **secret store** and the **allow list**. Nothing in the provider's own store
+(`<data_dir>/store`) needs a backup: it holds only codes, sessions and tokens that last minutes to hours.
+
+- The secret store holds the DID's keys, the retired public keys and the **subject secret**. Losing the subject secret
+  changes every `sub` in every app, which each app sees as a new person. Back it up where the backend allows (the
+  keyring's export, a cloud secret's versions, the encrypted seed file `seed.enc` plus its passphrase kept elsewhere).
+- The allow list is one file: copy it. Keep `previous_dids` with it; they are what keep `sub`s across DID changes.
+- `provider.toml` holds no secret and is the third file worth keeping (or regenerate it from your configuration management).
+
+**Restore test** (do it once, before you need it): on a spare directory, copy the secret store file and the allow list,
+point a copy of `provider.toml` at them, run `vti-oidc-provider check --config <copy>` (it opens the secret store and the
+allow file and must pass), start the provider on a spare port and sign in as a known person: the `sub` the app receives is
+the one it had. `tests/restore.rs` runs the same test in code: a copied secret gives the same pairwise `sub` in every
+sector, and a different secret changes all of them. Sign-ins in flight at the moment of a restore fail and are started
+again.
+
+### 9. When the provider is down
+
+Wallet sign-in to the apps that use it **fails closed**: an app's redirect to the provider gets an error or no answer, and
+no one is signed in on an app they were not already signed in to. The provider's outage does not touch what the app has
+already decided: **a person with a live session in an app stays signed in until the app's own session ends** (the
+provider has no back channel to the app before step 5), and an app's own sign-in (a local password, another identity
+provider) keeps working, so keep one in place for administrators. After the provider returns, in-flight authorizations are
+gone and people start again. If the allow file is broken or unreadable the provider is up but refuses everyone, and
+`/readyz` says `allowList: unavailable`. An ID token already issued stays valid until it expires (300 s by default).
 
 ## Development
 

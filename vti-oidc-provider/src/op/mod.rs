@@ -31,6 +31,7 @@ use crate::admission::{Admission, Decision, Unavailable};
 use crate::config::{ClientConfig, ProviderConfig, TokensConfig};
 use crate::http::Door;
 use crate::keys::SubjectSecret;
+use crate::metrics::{Metrics, Refusal};
 use crate::signer::TokenKeys;
 use crate::store::ProviderStore;
 use crate::subject::{pairwise_sub, synthetic_email};
@@ -98,6 +99,7 @@ pub struct OpState {
     keys: TokenKeys,
     subject: SubjectSecret,
     door: Arc<Door>,
+    metrics: Arc<Metrics>,
 }
 
 impl OpState {
@@ -117,7 +119,19 @@ impl OpState {
             keys,
             subject,
             door,
+            metrics: Arc::new(Metrics::default()),
         }
+    }
+
+    /// Count into `metrics` (the host's, so one set of counters covers both).
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = metrics;
+        self
+    }
+
+    /// The counters.
+    pub fn metrics(&self) -> &Arc<Metrics> {
+        &self.metrics
     }
 
     /// The settings the state was built from.
@@ -176,8 +190,12 @@ impl OpState {
                 groups,
                 subject_key,
             }) => Some((groups, subject_key)),
-            Ok(Decision::Refuse) => None,
+            Ok(Decision::Refuse) => {
+                self.metrics.sign_in_refused(Refusal::NotAllowed);
+                None
+            }
             Err(Unavailable(why)) => {
+                self.metrics.sign_in_refused(Refusal::AdmissionUnavailable);
                 tracing::warn!(%why, "admission unavailable; refusing");
                 None
             }

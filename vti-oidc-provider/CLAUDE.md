@@ -9,12 +9,12 @@ accept a generic OpenID Connect provider by configuration. Design (normative): `
 Build plan: `docs/05-design-notes/oidc-provider-plan.md`. Assumptions made while building:
 `docs/05-design-notes/oidc-provider-assumptions.md`.
 
-**Built so far: tasks 1a, 1b, 1b', 1c, 1d, 2a and 2b.** 1a: crate, configuration, admission, store, keyring, setup. 1b: the `auth/oob`
+**Built so far: tasks 1a, 1b, 1b', 1c and 1d, and step 4 (4a probes and metrics, 4c operator guide).** 1a: crate, configuration, admission, store, keyring, setup. 1b: the `auth/oob`
 host (`ProviderOobHost`) and the `/v1/trust-tasks` door, with the authorization cookie and the binding of an `auth/oob`
 request to the browser that started it. 1c: the ID-token signer (ES256, EdDSA, Ed25519), the JWKS and the pairwise
 subject. 1b': the sign-in page (`web/`), the QR route and the page's assets. 1d: the OIDC endpoints (`src/op/`): discovery,
 JWKS, `/authorize` and `/authorize/resume`, `/token` (`authorization_code`, `refresh_token`), `/userinfo`, the provider
-session, `clients new-secret`. 2a: the linking page `GET /link` (`src/op/link.rs`, `web/link.js`). 2b: the claim rules held by tests (`tests/safe_identity.rs`, with a relying-party fixture in `tests/relying_party/`) and one config rule (a `synthetic_email_domain` is never the app's own host or a parent of it). `serve` merges `signin::routes` and `op::router` into the door's router; `/authorize`
+session, `clients new-secret`. `serve` merges `signin::routes`, `op::router` and `probes::router` into the door's router; `/authorize`
 serves the real page through `signin::page_response`.
 
 ## What it never does
@@ -49,6 +49,8 @@ serves the real page through `signin::page_response`.
 | `src/op/discovery.rs`, `src/op/errors.rs`, `src/op/rows.rs`, `src/op/clients.rs` | discovery and JWKS; pages, redirected errors, no-store JSON; one-shot markers, the family revocation and the sweeper; `clients new-secret` |
 | `src/op/link.rs`, `web/link.{js,test.js}` | `GET /link` (a session at most 10 minutes past its `auth_time`; the `sub` for each configured client for the session's person only; no DID) and its copy-button script |
 | `src/signer.rs` | `TokenSigner`, `TokenKeys`: ES256 / EdDSA / Ed25519 signers from the keyring, signing only through `vta_signing` (`sign_jws`, `sign_jws_ed25519_named`); the JWKS (current and live retired keys; `kid` = RFC 7638 thumbprint; `alg` on the P-256 key only) |
+| `src/probes.rs` | `GET /livez` (`vti_common::health` liveness: only a poisoned store fails it) and `GET /readyz` (store, signers loaded, allow list parses); bodies name the check, never the cause |
+| `src/metrics.rs` | `Metrics`: in-house atomic counters (sign-ins started / approved / refused by reason, tokens issued) rendered as Prometheus text; `serve` runs `router` on `[metrics] listen`, a socket that is never the public one (assumptions O1-O3) |
 | `src/subject.rs` | `pairwise_sub` (HMAC-SHA256 under the subject secret, note §3.6) and `synthetic_email` |
 | `src/qr.rs`, `src/signin.rs` | the trigger link as an SVG QR (`link_for`, `qr_svg`); `GET /signin/qr/{id}`, the page's assets, `page_response` (what `/authorize` serves) and the headers every HTML page carries |
 | `web/signin.{html,js,css}`, `web/signin.test.js`, `web/jcs.vectors.json` | the sign-in page: no inline script or style, no dependencies, no build step; its Node tests and the JCS vectors both it and `tests/signin.rs` are held to |
@@ -112,9 +114,13 @@ serves the real page through `signin::page_response`.
   the synthetic domain is never the app's own domain or a parent of it (config refuses it), no DID in any token, answer or
   page. `/link` takes its person from the provider session cookie through admission (never from a parameter), is served only
   for `LINK_WINDOW_SECS` (600) after `auth_time`, and shows nothing otherwise. The tests are in `tests/safe_identity.rs`.
+- **Operations** (step 4): the public router has no `/metrics`; `[metrics] listen` may not equal `server.listen`. Metric labels
+  come from the closed enums `Refusal` and `TokenKind`: never put a DID, `sub`, client id, token or request text in a
+  label. `ProviderOobHost` owns the `Arc<Metrics>`; `OpState::with_metrics` shares it. Audit is the `tracing` target
+  `vti_oidc_provider::audit`. Backup is the secret store and the allow file only (`tests/restore.rs`).
 
 ## Tests
 
 `cargo test -p vti-oidc-provider` (the plan names `cargo nextest run`; `cargo test` is the same tests where nextest is not
-installed). Test names are the behaviour; requirement ids come first where one applies. The door is tested in-process (`tests/door.rs`, `tests/support/`: a fake wallet that signs real documents with `did:key` identities). The sign-in page's QR route, headers and assets are tested in `tests/signin.rs`; its script in `web/signin.test.js`; the OIDC endpoints in `tests/oidc.rs`; sign-in in a real Chrome in `tests/browser.rs` with `tests/browser/drive.mjs` (the only test that sees the headers a browser sends; ignored by default, run with `-- --ignored`, needs Chrome, Node 22 and `openssl`), step 2 (`/link`, the claim table, the link-by-email relying party) in `tests/safe_identity.rs` (it carries a trimmed copy of `oidc.rs`'s harness so the two files stay independent), whose small test client (a cookie jar over `tower` `oneshot`) drives the whole flow. Stores in tests are
+installed). Test names are the behaviour; requirement ids come first where one applies. The door is tested in-process (`tests/door.rs`, `tests/support/`: a fake wallet that signs real documents with `did:key` identities). The sign-in page's QR route, headers and assets are tested in `tests/signin.rs`; its script in `web/signin.test.js`; the OIDC endpoints in `tests/oidc.rs`, probes and metrics in `tests/ops.rs`, restore in `tests/restore.rs`, whose small test client (a cookie jar over `tower` `oneshot`) drives the whole flow; sign-in in a real Chrome in `tests/browser.rs` with `tests/browser/drive.mjs` (the only test that sees the headers a browser sends; ignored by default, run with `-- --ignored`, needs Chrome, Node 22 and `openssl`). Stores in tests are
 `vti_common::store::test_fixture` ones; mtime-driven tests set the modification time explicitly.

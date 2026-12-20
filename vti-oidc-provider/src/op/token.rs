@@ -20,6 +20,7 @@ use super::errors::{json_no_store, oauth_error, with_header};
 use super::rows::{REFRESH_RACE_GRACE_SECS, digest_hex};
 use super::{OpState, Params};
 use crate::config::ClientConfig;
+use crate::metrics::TokenKind;
 use crate::store::{AccessTokenRecord, AuthzApproval, AuthzRequest, RefreshTokenRecord};
 
 const FORM_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
@@ -458,6 +459,11 @@ async fn issue(
     if store.family_revoked(g.family).await? {
         store.revoke_family(g.family, now).await?;
         return Ok(invalid_grant("the grant was revoked"));
+    }
+    st.metrics().token_issued(TokenKind::Id);
+    st.metrics().token_issued(TokenKind::Access);
+    if g.refresh_expires.is_some() {
+        st.metrics().token_issued(TokenKind::Refresh);
     }
     let mut response = json_no_store(StatusCode::OK, body);
     response.headers_mut().insert(

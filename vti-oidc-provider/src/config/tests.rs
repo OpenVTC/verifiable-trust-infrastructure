@@ -323,3 +323,38 @@ fn a_configuration_round_trips_through_toml() {
     assert_eq!(again.server.public_url, config.server.public_url);
     assert_eq!(again.clients.len(), 1);
 }
+
+#[test]
+fn step_4a_metrics_are_off_unless_an_address_is_set() {
+    let config = parse(&format!("{BASE}{CLIENT}")).unwrap();
+    assert_eq!(config.metrics.listen, None);
+}
+
+#[test]
+fn step_4a_a_metrics_address_parses() {
+    let raw = format!("{BASE}{CLIENT}\n[metrics]\nlisten = \"127.0.0.1:9464\"\n");
+    assert_eq!(
+        parse(&raw).unwrap().metrics.listen.as_deref(),
+        Some("127.0.0.1:9464")
+    );
+}
+
+#[test]
+fn step_4a_the_metrics_address_may_not_be_the_public_one() {
+    let raw = format!("{BASE}{CLIENT}\n[metrics]\nlisten = \"0.0.0.0:8443\"\n");
+    assert!(err_of(&raw).contains("never served on the public port"));
+}
+
+#[test]
+fn step_4a_a_metrics_address_must_be_a_socket_address() {
+    for bad in ["9464", "localhost:9464", "127.0.0.1"] {
+        let raw = format!("{BASE}{CLIENT}\n[metrics]\nlisten = \"{bad}\"\n");
+        assert!(err_of(&raw).contains("metrics.listen"), "{bad}");
+    }
+}
+
+#[test]
+fn step_4a_an_unknown_metrics_key_is_refused() {
+    let raw = format!("{BASE}{CLIENT}\n[metrics]\nlisten = \"127.0.0.1:9464\"\nbogus = 1\n");
+    assert!(parse(&raw).is_err());
+}

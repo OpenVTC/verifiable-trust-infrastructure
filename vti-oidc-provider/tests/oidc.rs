@@ -176,24 +176,27 @@ fn build(
     } else {
         h.admission.clone()
     };
-    let st = Arc::new(OpState::new(
-        OpSettings {
-            issuer: ORIGIN.into(),
-            tokens: TokensConfig {
-                session_max_secs,
-                ..TokensConfig::default()
+    let st = Arc::new(
+        OpState::new(
+            OpSettings {
+                issuer: ORIGIN.into(),
+                tokens: TokensConfig {
+                    session_max_secs,
+                    ..TokensConfig::default()
+                },
+                clients,
+                service_did: SERVICE_DID.into(),
+                service_name: "Example sign-in".into(),
+                link_host: LINK_HOST.into(),
             },
-            clients,
-            service_did: SERVICE_DID.into(),
-            service_name: "Example sign-in".into(),
-            link_host: LINK_HOST.into(),
-        },
-        h.store.clone(),
-        admission,
-        TokenKeys::from_keyring(&ring).unwrap(),
-        ring.subject_secret().clone(),
-        h.door.clone(),
-    ));
+            h.store.clone(),
+            admission,
+            TokenKeys::from_keyring(&ring).unwrap(),
+            ring.subject_secret().clone(),
+            h.door.clone(),
+        )
+        .with_metrics(h.host.metrics().clone()),
+    );
     let signin = Arc::new(SigninState::new(h.door.clone(), LINK_HOST.into()));
     let app = router(h.door.clone())
         .merge(signin_routes(signin))
@@ -2085,4 +2088,29 @@ async fn the_sweeper_removes_what_has_expired() {
         issued_at: 0,
         used: false,
     };
+}
+
+#[tokio::test]
+async fn step_4a_a_full_sign_in_is_counted_from_start_to_tokens() {
+    let op = op();
+    let before = op.st.metrics().render();
+    assert!(
+        before.contains("vti_oidc_sign_ins_started_total 0"),
+        "{before}"
+    );
+    let _ = tokens(&op, &mut Browser::default()).await;
+    let text = op.st.metrics().render();
+    for line in [
+        "vti_oidc_sign_ins_started_total 1",
+        "vti_oidc_sign_ins_approved_total 1",
+        "vti_oidc_tokens_issued_total{token=\"id\"} 1",
+        "vti_oidc_tokens_issued_total{token=\"access\"} 1",
+        "vti_oidc_tokens_issued_total{token=\"refresh\"} 1",
+    ] {
+        assert!(text.contains(line), "missing {line:?} in\n{text}");
+    }
+    // Nothing a person or an app holds is in the output.
+    for secret in [op.h.alice.did.as_str(), APP, SECRET, ORIGIN] {
+        assert!(!text.contains(secret), "{secret} leaked into the metrics");
+    }
 }

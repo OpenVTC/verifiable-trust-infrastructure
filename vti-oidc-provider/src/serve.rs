@@ -19,6 +19,7 @@ use crate::http::{Door, router};
 use crate::keys::ProviderKeyring;
 use crate::oob_host::{HostSettings, OnlyAudience, ProviderOobHost};
 use crate::op::{OpSettings, OpState};
+use crate::probes::Probes;
 use crate::signer::TokenKeys;
 use crate::signin::{SigninState, routes as signin_routes};
 use crate::store::ProviderStore;
@@ -58,6 +59,14 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
     let store = ProviderStore::open(&config.store.data_dir)?;
     let admission = Arc::new(AllowList::new(config.admission.allow_file.clone()));
     let token_keys = TokenKeys::from_keyring(&ring)?;
+    let signers_loaded = ["ES256", "EdDSA"]
+        .iter()
+        .all(|alg| token_keys.signer(alg).is_some());
+    let probes = Arc::new(Probes::new(
+        store.oob_records().clone(),
+        signers_loaded,
+        admission.clone(),
+    ));
     let subject_secret = ring.subject_secret().clone();
     let op_store = store.clone();
     let op_admission = admission.clone();
@@ -87,14 +96,27 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
         door.clone(),
         config.server.link_host.clone(),
     ));
-    let op_state = Arc::new(OpState::new(
-        OpSettings::from_config(&config),
-        op_store,
-        op_admission,
-        token_keys,
-        subject_secret,
-        door.clone(),
-    ));
+    let metrics = host.metrics().clone();
+    let op_state = Arc::new(
+        OpState::new(
+            OpSettings::from_config(&config),
+            op_store,
+            op_admission,
+            token_keys,
+            subject_secret,
+            door.clone(),
+        )
+        .with_metrics(metrics.clone()),
+    );
+    if let Some(listen) = &config.metrics.listen {
+        // Its own socket, never the public one (`check` refuses the same address).
+        let addr: SocketAddr = listen.parse()?;
+        tokio::spawn(async move {
+            if let Err(e) = crate::metrics::serve(addr, metrics).await {
+                tracing::error!(error = %e, "the metrics listener stopped");
+            }
+        });
+    }
     tokio::spawn(sweep_loop(host, op_state.clone()));
 
     let addr: SocketAddr = config.server.listen.parse()?;
@@ -103,6 +125,7 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
     axum::serve(
         listener,
         router(door)
+            .merge(crate::probes::router(probes))
             .merge(signin_routes(signin))
             .merge(crate::op::router(op_state))
             .into_make_service_with_connect_info::<SocketAddr>(),
