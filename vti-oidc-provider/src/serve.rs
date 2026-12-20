@@ -18,6 +18,7 @@ use crate::config::ProviderConfig;
 use crate::http::{Door, router};
 use crate::keys::ProviderKeyring;
 use crate::oob_host::{HostSettings, OnlyAudience, ProviderOobHost};
+use crate::signin::{SigninState, routes as signin_routes};
 use crate::store::ProviderStore;
 
 /// How often expired rows are swept.
@@ -76,6 +77,10 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
         Door::new(host.clone(), proxies)
             .map_err(|e| anyhow::anyhow!("server.trusted_proxies: {e}"))?,
     );
+    let signin = Arc::new(SigninState::new(
+        door.clone(),
+        config.server.link_host.clone(),
+    ));
     tokio::spawn(sweep_loop(host));
 
     let addr: SocketAddr = config.server.listen.parse()?;
@@ -83,7 +88,9 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
     tracing::info!(%addr, issuer = %config.server.public_url, "serving");
     axum::serve(
         listener,
-        router(door).into_make_service_with_connect_info::<SocketAddr>(),
+        router(door)
+            .merge(signin_routes(signin))
+            .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async {
         let _ = tokio::signal::ctrl_c().await;

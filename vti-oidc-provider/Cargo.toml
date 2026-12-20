@@ -83,6 +83,8 @@ trust-tasks-rs = { workspace = true }
 # feature attributes clients for, and the trusted-proxy networks.
 affinidi-rate-limit = { workspace = true }
 ipnetwork = { workspace = true }
+# The trigger link as an SVG QR code (`qr.rs`), as `vtc-service`'s `did_qr_svg`.
+qrcode = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

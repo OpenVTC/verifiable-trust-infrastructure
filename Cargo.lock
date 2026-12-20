@@ -12805,6 +12805,7 @@ dependencies = [
  "ipnetwork",
  "multibase",
  "p256 0.14.0",
+ "qrcode",
  "rand 0.10.2",
  "serde",
  "serde_ignored",

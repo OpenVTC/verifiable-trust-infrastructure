@@ -1,7 +1,7 @@
 # Plan: the optional OIDC provider
 
 Status: **proposal for review, not a plan.** The maintainers have agreed [`oidc-provider.md`](oidc-provider.md) as a
-design; **steps 0a (inbound cookies on `vti-oob-server`) and 0b (`Ed25519` name in `vta-signing`) and tasks 1a (crate, configuration, admission, store, keyring, setup) 1b (`auth/oob` host and door) and 1c (signer, JWKS, pairwise subject) are built** (assumptions made while building are in [`oidc-provider-assumptions.md`](oidc-provider-assumptions.md)); no other step is done. Building starts after the native client libraries of the developer-kit proposal (PR #3390),
+design; **steps 0a (inbound cookies on `vti-oob-server`) and 0b (`Ed25519` name in `vta-signing`) and tasks 1a (crate, configuration, admission, store, keyring, setup), 1b (`auth/oob` host and door), 1b' (sign-in page and QR) and 1c (signer, JWKS, pairwise subject) are built** (task 1b' built) (assumptions made while building are in [`oidc-provider-assumptions.md`](oidc-provider-assumptions.md)); no other step is done. Building starts after the native client libraries of the developer-kit proposal (PR #3390),
 where the TypeScript library may come before the Rust client gaps. Step 0a is the exception: the developer kit's Rust
 sign-in needs it too, so it lands when that work does.
 Companion to: [`oidc-provider.md`](oidc-provider.md) (design and decisions).
@@ -38,12 +38,12 @@ cargo clippy -p vti-oidc-provider --all-targets -- -D warnings
 cargo fmt --all -- --check
 python3 scripts/check-docs.py        # crate map, crate counts, docs index, links
 cargo deny check
-node --test vti-oidc-provider/web/   # the sign-in page's own tests (Node's built-in runner; no npm install)
+node --test "vti-oidc-provider/web/*.test.js"   # the sign-in page's own tests (Node's built-in runner; no npm install)
 ```
 
 No CI job runs `node --test` today (the only JavaScript job is `Test (VTC admin UI)`, which runs `npx vitest run` in
 `vtc-service/admin-ui`). Task 1b' adds one: `Test (OIDC provider page)` in `.github/workflows/ci.yml`, `actions/setup-node`
-pinned by digest as that job pins it, no `npm ci`, `node --test vti-oidc-provider/web/`, gated by `affects` on the
+pinned by digest as that job pins it, no `npm ci`, `node --test "vti-oidc-provider/web/*.test.js"`, gated by `affects` on the
 crate's directory.
 
 Before a PR that touches a shared crate (step 0 here), run the workspace set in the root `CLAUDE.md` instead; a

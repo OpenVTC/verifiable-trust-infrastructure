@@ -9,10 +9,11 @@ accept a generic OpenID Connect provider by configuration. Design (normative): `
 Build plan: `docs/05-design-notes/oidc-provider-plan.md`. Assumptions made while building:
 `docs/05-design-notes/oidc-provider-assumptions.md`.
 
-**Built so far: tasks 1a, 1b and 1c.** 1a: crate, configuration, admission, store, keyring, setup. 1b: the `auth/oob` host
-(`ProviderOobHost`) and the `/v1/trust-tasks` door, with the authorization cookie and the binding of an `auth/oob`
-request to the browser that started it. 1c: the ID-token signer, the JWKS and the pairwise subject. `serve` runs the door
-and `/health`; the OIDC endpoints (1d) and the sign-in page and QR (1b') are still to come (the plan's §4).
+**Built so far: tasks 1a, 1b, 1b' and 1c.** 1a: crate, configuration, admission, store, keyring, setup. 1b: the `auth/oob`
+host (`ProviderOobHost`) and the `/v1/trust-tasks` door, with the authorization cookie and the binding of an `auth/oob`
+request to the browser that started it. 1c: the ID-token signer (ES256, EdDSA, Ed25519), the JWKS and the pairwise
+subject. 1b': the sign-in page (`web/`), the QR route and the page's assets. `serve` runs the door, `/health`, the QR
+route and the assets; the OIDC endpoints (1d) are still to come (the plan's §4).
 
 ## What it never does
 
@@ -42,6 +43,8 @@ and `/health`; the OIDC endpoints (1d) and the sign-in page and QR (1b') are sti
 | `src/serve.rs` | `serve`: builds the door from the configuration and runs it, with the 60 s sweeper |
 | `src/signer.rs` | `TokenSigner`, `TokenKeys`: ES256 / EdDSA / Ed25519 signers from the keyring, signing only through `vta_signing` (`sign_jws`, `sign_jws_ed25519_named`); the JWKS (current and live retired keys; `kid` = RFC 7638 thumbprint; `alg` on the P-256 key only) |
 | `src/subject.rs` | `pairwise_sub` (HMAC-SHA256 under the subject secret, note §3.6) and `synthetic_email` |
+| `src/qr.rs`, `src/signin.rs` | the trigger link as an SVG QR (`link_for`, `qr_svg`); `GET /signin/qr/{id}`, the page's assets, `page_response` (what task 1d's `/authorize` serves) and the headers every HTML page carries |
+| `web/signin.{html,js,css}`, `web/signin.test.js`, `web/jcs.vectors.json` | the sign-in page: no inline script or style, no dependencies, no build step; its Node tests and the JCS vectors both it and `tests/signin.rs` are held to |
 | `src/check.rs` | `check --config`: the rules that need the allow file and the secret store |
 | `templates/oidc-provider.json` | the DID template the operator uploads (`vti-oidc-provider template`) |
 
@@ -71,8 +74,17 @@ and `/health`; the OIDC endpoints (1d) and the sign-in page and QR (1b') are sti
 - **Authorization rows**: `authz_requests` holds `<id>` (the request), `<id>:bind` and `<id>:approval`; each of the last
   two is a one-shot write, which is the plan's compare-and-set (assumption A13).
 
+- **The QR route draws only a link the provider built** for a request it holds and no wallet has claimed (`Pending`, before
+  its claim deadline); anything else, including a malformed id, is the same `404`. It takes no text from a client.
+- **The page** has no inline script or style (`script-src 'self'`), and every HTML page and asset sends `frame-ancestors
+  'none'`, `X-Frame-Options: DENY`, `nosniff` and `no-referrer`. The page's own origin is the only one it talks to. After
+  `redeem` ends in anything but "pending" (success, any refusal, a lost response) it goes to `/authorize/resume`, which
+  decides from the stored approval alone. Without JavaScript the page says so; there is no no-script sign-in.
+- **The page script is hand-written**: it signs with WebCrypto (`K_b` non-extractable) and has no JS package. Tests:
+  `node --test "vti-oidc-provider/web/*.test.js"` (Node 22; a directory argument is read as a module path there).
+
 ## Tests
 
 `cargo test -p vti-oidc-provider` (the plan names `cargo nextest run`; `cargo test` is the same tests where nextest is not
-installed). Test names are the behaviour; requirement ids come first where one applies. The door is tested in-process (`tests/door.rs`, `tests/support/`: a fake wallet that signs real documents with `did:key` identities). Stores in tests are
+installed). Test names are the behaviour; requirement ids come first where one applies. The door is tested in-process (`tests/door.rs`, `tests/support/`: a fake wallet that signs real documents with `did:key` identities). The sign-in page's QR route, headers and assets are tested in `tests/signin.rs`; its script in `web/signin.test.js`. Stores in tests are
 `vti_common::store::test_fixture` ones; mtime-driven tests set the modification time explicitly.

@@ -230,3 +230,117 @@ rate-limit crate's API. Run: the full in-process exchange with real `did:key` pr
 
 - `cargo nextest` is absent; `cargo test -p vti-oidc-provider` was run. `cargo deny` was installed in the task's temp
   directory.
+
+## Task 1c (signer, subject)
+
+### C1. `p256` and `hmac` added to the crate
+
+- **Where:** `vti-oidc-provider/Cargo.toml`.
+- **Assumption:** both are workspace-pinned (`{ workspace = true }`) and already have rows in plan §2.3 (`p256` for the JWK
+  coordinates, `hmac` for the pairwise `sub`), so adding them is tier 1 and needs no approval. `hex`, `sha2`, `base64` were
+  already direct dependencies.
+- **Fallback:** none needed; same tier.
+
+### C2. A `TokenKeys` holder beside the `TokenSigner` trait
+
+- **Where:** `signer.rs`.
+- **Assumption:** the plan gives the trait (one signer per algorithm) and says "JWKS from the public JWKs, current and
+  retired", but not who owns the set. `TokenKeys::from_keyring` builds three signers (`ES256`, `EdDSA`, `Ed25519`; the last
+  two share the Ed25519 key and its `kid`), `signer(alg)` returns one or `None` (so `RS256`, `none` have no signer), and
+  `jwks(now)` lists the current keys (the Ed25519 key once) and the retired ones with `drop_after > now`. It is rebuilt after
+  `keys import`; the retired list is a snapshot, filtered by time at each call.
+- **Fallback:** a `Vec<Arc<dyn TokenSigner>>` plus a free `jwks` function; same behaviour.
+
+### C3. `keys::signing_secret` made `pub(crate)`
+
+- **Where:** `keys.rs` (one visibility change).
+- **Assumption:** the signer needs the `SigningSecret` of a delivered key, and `keys.rs` already holds the one multicodec
+  decoder; a second copy would be worse than widening it inside the crate.
+- **Fallback:** a `ProviderKeyring::id_token_signers()` accessor in `keys.rs`.
+
+### C4. Retired keys are rebuilt from the multibase public key
+
+- **Where:** `signer.rs`.
+- **Assumption:** a `RetiredKey` carries `public_key_multibase`; it is read with `PublicKey::from_did_key` (which accepts the
+  bare multibase), and its `kid` is the thumbprint of that key, so a token signed before a rotation names the `kid` the
+  retired JWK still carries.
+- **Fallback:** store the `kid` on `RetiredKey` (a keyring format change, version bump).
+
+### C5. The `Ed25519` name signs through `sign_jws_ed25519_named`
+
+- **Where:** `signer.rs`.
+- **Assumption:** step 0b's API is used as built; the default `verify_jws` refuses an `Ed25519` token and
+  `verify_jws_ed25519_named` refuses an `EdDSA` one, and the tests assert both.
+- **Fallback:** list and issue `EdDSA` only (note §3.8).
+
+### C6. Tools
+
+- `cargo nextest` is not installed; `cargo test -p vti-oidc-provider --no-fail-fast` ran the same tests (as A12).
+
+## Task 1b' (sign-in page, QR)
+
+Investigated: `vtc-service/admin-ui`'s `oob.ts`, `console-key.ts`, `jcs.ts` and their tests, `did_qr_svg`, the `redeem` codes of
+`vti-oob-server`, `trigger_link`, `ci.yml`'s `Test (VTC admin UI)` job and the `affects` job.
+
+### P1. `node --test` takes a glob, and the job runs Node 22
+
+- **Where:** plan §0.1 (command), `.github/workflows/ci.yml` (`Test (OIDC provider page)`).
+- **Assumption:** on Node 22 `node --test vti-oidc-provider/web/` fails ("Cannot find module"): a directory argument is read as
+  a module path (it was a search root on Node 20). The command is `node --test "vti-oidc-provider/web/*.test.js"`, and the
+  plan's text now says so. The job pins `node-version: "22"` (no `.nvmrc`; WebCrypto Ed25519 and globs both work there); it
+  uses `actions/setup-node` at the digest the admin-UI job pins, with no `cache:` since there is no package manager.
+- **Reason:** no JavaScript package (plan §0.3) means Node's own runner; the glob is what Node 22 accepts.
+- **Fallback:** `cd vti-oidc-provider/web && node --test` (no argument searches `*.test.js` under the working directory).
+
+### P2. The provider serves the page; `/authorize` (1d) calls `signin::page_response`
+
+- **Where:** `src/signin.rs`.
+- **Assumption:** the plan puts `/authorize` in 1d, so 1b' ships the page as a function (`page_response(service_name,
+  service_did, link_host)`, with the headers of every HTML page) plus routes for `GET /signin/qr/{id}`, `/signin/signin.js`
+  and `/signin/signin.css`, merged into the router by `serve` (`router(door).merge(signin::routes(..))`) so `http.rs` is
+  untouched. The page carries the service DID and link host as `data-` attributes, rendered server-side and escaped; the script
+  reads them (it needs the DID as the documents' `recipient`, and the link host to build the same trigger link as the QR).
+- **Reason:** keeps 1b' out of 1d's files; the page cannot be served before `/authorize` stores the authorization request.
+- **Fallback:** `Door` gains a `link_host` field and `router` registers the routes itself.
+
+### P3. `qrcode` added to the crate
+
+- **Where:** `Cargo.toml`.
+- **Assumption:** `qrcode = { workspace = true }`; it has a row in plan §2.3 and is the workspace pin `vtc-service` uses.
+- **Fallback:** none needed; same tier.
+
+### P4. QR route limits, headers and the "held, unclaimed" rule
+
+- **Where:** `src/signin.rs`, `src/qr.rs`.
+- **Assumption:** per-address limit on the route: a burst of 20, then one every 2 s (a sign-in loads one image). A request is
+  "held and not yet claimed" when `effective_state(now) == Pending` (so also not past its claim deadline); every other case,
+  including a malformed id, is the same empty `404`. The image is `no-store` (it belongs to a request that ends), `nosniff`,
+  `default-src 'none'`. A link over 251 bytes (VTI-LNK-081) is an internal error, not a QR. The page's policy is `default-src
+  'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self';
+  frame-ancestors 'none'` plus `X-Frame-Options: DENY`, `nosniff`, `Referrer-Policy: no-referrer`; the plan names only
+  `frame-ancestors` and `X-Frame-Options`, the rest only narrows what the page may do.
+- **Fallback:** the plan's two headers only.
+
+### P5. What the page does after `redeem`
+
+- **Where:** `web/signin.js` (`runSignIn`).
+- **Assumption:** the page polls `redeem` while it answers `pending` (showing `details.matchNumber`, the number the library
+  delivers through the pending refusal), waits `Retry-After` (at most 10 s) on a `429`/`rateLimited`, and on anything else
+  (success, `declined`, `requestExpired`, `alreadyDecided`, `requestNotFound`, `notAuthorized`, a network error) goes to
+  `/authorize/resume`, which decides from the stored approval. A failure to open the request (for example the door's
+  `permissionDenied` for a missing authorization cookie) stays on the page with the service's message; a page reload
+  restarts through `/authorize`. There is no no-JavaScript sign-in (`K_b` lives in the browser); `<noscript>` says so.
+- **Reason:** plan §4 and note §3.2 rule 6: resume decides, including for a refusal.
+- **Fallback:** show declined/expired on the page and offer "Try again" instead of going to resume.
+
+### P6. JCS vectors are checked from both sides; no cross-language signature fixture
+
+- **Where:** `web/jcs.vectors.json`, `tests/signin.rs`, `web/signin.test.js`.
+- **Assumption:** one vectors file holds inputs and the canonical text; `cargo test` checks it against `vta_signing`'s
+  canonicaliser and `node --test` checks the script against it. The proof construction (config hash then document hash,
+  `proofValue`) is tested in Node by verifying with WebCrypto; no Rust verification of a Node-signed document is added.
+- **Fallback:** a fixed Node-signed document verified through `vta_signing::di` in a Rust test.
+
+### P7. Tools
+
+- `cargo nextest` is not installed; `cargo test -p vti-oidc-provider --no-fail-fast` was run (as A12).

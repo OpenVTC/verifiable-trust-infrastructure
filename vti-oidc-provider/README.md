@@ -7,10 +7,11 @@ Design: [`docs/05-design-notes/oidc-provider.md`](../docs/05-design-notes/oidc-p
 [`oidc-provider-plan.md`](../docs/05-design-notes/oidc-provider-plan.md). This crate is `publish = false` and not a
 default member of the workspace.
 
-**Status: tasks 1a, 1b and 1c.** The configuration, the allow list, the store, the keys and setup are in, `serve` runs the
-`auth/oob` door (`POST /v1/trust-tasks`) and `/health`, and the ID-token signer (ES256, EdDSA, Ed25519; the JWKS with
-`kid` thumbprints and retired keys) and the pairwise subject are in. The sign-in page and the OIDC endpoints follow (plan
-tasks 1b' and 1d), so no app can sign in yet. Everything below that mentions a client secret or the OIDC endpoints
+**Status: tasks 1a, 1b, 1b' and 1c.** The configuration, the allow list, the store, the keys and setup are in, and `serve` runs
+the `auth/oob` door (`POST /v1/trust-tasks`) and `/health`. The ID-token signer (ES256, EdDSA, Ed25519; the JWKS with
+`kid` thumbprints and retired keys) and the pairwise subject are in too. The sign-in page (`web/`, a script with no dependencies
+and no build step) and the QR route `GET /signin/qr/<request id>` are in, and `serve` serves them. The OIDC endpoints follow
+(plan task 1d), so no app can sign in yet. Everything below that mentions a client secret or the OIDC endpoints
 applies once they land.
 
 ## Operator guide
