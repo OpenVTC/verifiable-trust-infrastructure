@@ -25,7 +25,7 @@ azure-secrets = ["vta-sdk/azure-secrets"]
 # `--no-default-features` (re-adding `keyring`) to drop the TSP deps; without
 # it `pnm health` still recognises an advertised `TSPTransport` service but
 # notes the probe isn't compiled in.
-tsp = ["vta-sdk/tsp"]
+tsp = ["vta-sdk/tsp", "dep:affinidi-tsp"]
 # Compile libdbus from source and link it in, instead of the system libdbus
 # pkg-config finds. For fully static Linux builds (`*-unknown-linux-musl`):
 # distros ship no musl libdbus. A no-op off Linux. On aarch64 musl also set
@@ -40,6 +40,10 @@ affinidi-crypto = { workspace = true }
 # VTA, the mediator and the messaging SDK act on. Already in the tree through
 # `vta-sdk`.
 affinidi-did-common = { workspace = true, features = ["post-quantum"] }
+# `pnm health`'s TSP leg: `vid::vid_keys` and `vid::sender_signing_scheme`, the
+# key choice the messaging SDK's TSP send makes (affinidi-messaging-sdk 0.59,
+# hybrid post-quantum TSP). Already in the tree through `vta-sdk/tsp`.
+affinidi-tsp = { version = "0.7.5", optional = true, features = ["pq"] }
 reqwest = { workspace = true }
 # `agent-names` powers the global `--resolve-agent-names` flag; without it
 # the flag parses but can never resolve anything.

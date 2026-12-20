@@ -200,7 +200,9 @@ uniffi = "0.33"
 # 0.55 is the chrono-free trust-tasks generation (trust-tasks-rs 0.46), with
 # `affinidi-messaging-sdk` 0.55, tdk-common 0.10, data-integrity 0.11,
 # did-resolver-cache-sdk 0.11 and affinidi-tsp 0.7.
-affinidi-tdk = "0.60"
+# 0.61 goes with `affinidi-messaging-sdk` 0.59 (hybrid post-quantum TSP,
+# affinidi-tdk-rs #1266).
+affinidi-tdk = "0.61"
 # Raw crypto primitives (ed25519↔x25519 conversion, did:key helpers). Pulled
 # directly so sealed-transfer can use `affinidi_crypto::did_key::*` without
 # going through the higher-level Secret wrapper in secrets-resolver.
@@ -388,7 +390,12 @@ affinidi-messaging-core = "0.1.12"
 # 0.65 (pnm's console) calls; its own manifest still asks for 0.55.2.
 # 0.58: the trust-tasks-rs 0.48 generation (chrono-free through serde_with's
 # removal), with `account_update_v0_3` the mediator console saves through.
-affinidi-messaging-sdk = { version = "0.58", default-features = false }
+# 0.59: hybrid post-quantum TSP (affinidi-tdk-rs #1266). Sends seal to the
+# recipient's `MLKEM768-X25519` key when it publishes one and sign ML-DSA-65
+# under a hybrid/pq posture; receive opens with every key the profile holds. A
+# peer on 0.58 cannot open hybrid-sealed TSP, so this lands before any DID
+# publishes a hybrid TSP key.
+affinidi-messaging-sdk = { version = "0.59", default-features = false }
 # Async `Stream` combinators (`StreamExt`, `BoxStream`) for draining the
 # delivery layer's `subscribe()` inbound. Matches the `= "0.3"` pin the
 # services already use directly.
