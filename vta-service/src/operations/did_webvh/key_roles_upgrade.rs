@@ -65,6 +65,7 @@ use vta_sdk::key_assurance::{KeyAssuranceLevel, establish_levels};
 use vta_sdk::keys::KeyOrigin;
 use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
+use super::holder_guard::{self, Break, Family, redeliver_after};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, ChangePurpose, EntryAuthority,
     EntryChange, IdentityHead, commitment_of, read_head, refuse_in_flight_for,
@@ -501,6 +502,23 @@ async fn upgrade(
     let Some(head) = read_head(deps.webvh_ks, &log_did).await? else {
         return Err(not_found(did));
     };
+    // A raise replaces every level-1 key in the entry that publishes the new
+    // ones — the key-agreement key a holder outside this VTA decrypts with
+    // included — so it strands that holder until it reloads (VTI-KEY-233,
+    // VTI-KEY-231; `holder_guard`). At the preview and again at the apply.
+    // The VTA's own identity is its own holder (`own_raise`).
+    if !own {
+        holder_guard::check(
+            deps.guard_stores(),
+            Family::Dids,
+            &auth.did,
+            did,
+            &log_did,
+            raw,
+            raise_break(request.previous),
+        )
+        .await?;
+    }
 
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
         // The plan binds this request to the version it was computed against
@@ -573,6 +591,25 @@ async fn upgrade(
         held: !request.dry_run && requires_bound_step_up(KeyChange::Upgrade, request.to_level),
         response,
     })
+}
+
+/// What a raise does to a holder's keys, by what becomes of the replaced
+/// ones.
+fn raise_break(previous: PreviousKeys) -> Break {
+    match previous {
+        // Every level-1 key revoked, and the holder holds none of the new
+        // ones: the last key of every role (VTI-KEY-230).
+        PreviousKeys::Revoke(_) => Break::LastKey {
+            what: "a raise with `previousKeys: revoke` revokes every level-1 key in one entry"
+                .into(),
+        },
+        PreviousKeys::Retire | PreviousKeys::Keep => Break::Planned {
+            what: "a raise replaces its level-1 keys, its key-agreement key included, in the \
+                   entry that publishes the new ones"
+                .into(),
+            safe: redeliver_after("a raise"),
+        },
+    }
 }
 
 fn rfc3339(secs: i64) -> String {

@@ -78,6 +78,7 @@ use vta_key_roles::rotate::{KeySchedule, ScheduleSide, role_keys};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
+use super::holder_guard::{self, Break, Family};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
     commitment_of, committed_update_key, read_head, refuse_in_flight,
@@ -798,6 +799,32 @@ async fn retire(
     }
     if is_own_identity(deps, did, &log_did).await? {
         return Err(KeyRoleRetireError::OwnIdentity);
+    }
+    // A retirement removes the key from the document at once; a holder
+    // outside this VTA still decrypting with it, or signing as it, is stranded
+    // (VTI-KEY-233, VTI-KEY-231; `holder_guard`). Asked by request only: an
+    // apply resuming its own signed entry finishes what was checked (R2.1),
+    // and the end of a rotation's overlap (`Mode::Scheduled`) is the
+    // rotation's, approved with it.
+    if mode == Mode::ByRequest && resuming.is_none() && holder_guard::holder_may_hold(role) {
+        holder_guard::check(
+            deps.guard_stores(),
+            Family::Dids,
+            &auth.did,
+            did,
+            &log_did,
+            raw,
+            Break::Planned {
+                what: format!(
+                    "retiring `{}` removes it from the document now",
+                    key.verification_method
+                ),
+                safe: "Retire it only once the holder has loaded its successor (restart the \
+                       holder, or re-deliver its keys with `vta contexts reprovision`)."
+                    .into(),
+            },
+        )
+        .await?;
     }
     if level != KeyAssuranceLevel::RoleSeparated {
         // Level 3 keys are generated under a role-key KEK this VTA does not

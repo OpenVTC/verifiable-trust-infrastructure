@@ -222,6 +222,15 @@ pub async fn build_did_secrets_bundle(
         }
     }
 
+    // The DID's operating keys now have a holder outside this VTA: recorded
+    // before they leave, so a later change that would remove or replace one
+    // of them is refused unless acknowledged (VTI-KEY-227, VTI-KEY-233;
+    // `did_webvh::holder_guard`). Refusing on a failed write, as the export's
+    // audit row does: the guard is only as good as its evidence.
+    #[cfg(feature = "webvh")]
+    if !secrets.is_empty() {
+        crate::webvh_store::mark_secrets_exported(deps.webvh_ks, &did, channel).await?;
+    }
     let mut bundle = DidSecretsBundle { did, secrets };
     restrict_to_webs_document(deps, &mut bundle).await;
     debug!(channel, %context_id, did = %bundle.did, secret_count = bundle.secrets.len(), "built did-secrets bundle from local store");

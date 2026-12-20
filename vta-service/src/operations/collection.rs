@@ -799,6 +799,13 @@ pub async fn mark_provisioned(ks: &KeyspaceHandle, did: &str) -> Result<(), AppE
     ks.insert(provisioned_key(did), &true).await
 }
 
+/// Whether [`mark_provisioned`] recorded `did` as minted for another party —
+/// evidence, for the held-key guard, that the DID's keys have a holder
+/// outside this VTA (VTI-KEY-227; `did_webvh::holder_guard`).
+pub async fn is_provisioned(ks: &KeyspaceHandle, did: &str) -> Result<bool, AppError> {
+    Ok(ks.get_raw(provisioned_key(did)).await?.is_some())
+}
+
 // ── Reading the store ──────────────────────────────────────────────────────
 
 async fn read_all<T: serde::de::DeserializeOwned>(

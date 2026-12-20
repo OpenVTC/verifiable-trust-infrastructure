@@ -332,6 +332,9 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
                     "{RED}\u{2717}{RESET} Conflict: {}",
                     extract_human_message(msg)
                 );
+                if let Some(hint) = held_key_hint(msg) {
+                    eprintln!("  {hint}");
+                }
             }
             VtaError::Gone(msg) => {
                 // Same treatment as the `Conflict` arm below: the SDK keeps
@@ -729,6 +732,36 @@ fn rate_limit_message(
 /// `vta_service::routes::bootstrap::carve_out_closed_error`.
 const CARVE_OUT_MARKER: &str = "carve-out";
 
+/// The fix for a held-key refusal (VTI-KEY-230, VTI-KEY-231, VTI-KEY-233):
+/// the VTA refuses a key change that would strand a DID's holder outside it
+/// as a `conflict` whose message starts with the code, since the pinned task
+/// versions declare none.
+fn held_key_hint(body: &str) -> Option<&'static str> {
+    if body.contains("vta/dids:wouldStrandTransport")
+        || body.contains("vta/webvh:wouldStrandTransport")
+    {
+        return Some(
+            "The DID is the mediator this VTA connects through; there is no online override. \
+             Stop the VTA and make the change offline, then re-deliver the mediator's keys \
+             (`vta contexts reprovision`) and restart both.",
+        );
+    }
+    if body.contains("vta/dids:lastKeyOfRole") {
+        return Some(
+            "Add a second key to the role first and let the holder load it, then revoke; \
+             there is no online override for the last key.",
+        );
+    }
+    if body.contains("vta/dids:heldElsewhere") || body.contains("vta/webvh:heldElsewhere") {
+        return Some(
+            "Re-deliver the keys to the holder right after the change (`vta contexts \
+             reprovision`), or, if you accept the break, re-send with \
+             ext[\"org.openvtc.holder-break\"] = {\"acknowledge\": true}.",
+        );
+    }
+    None
+}
+
 fn extract_human_message(body: &str) -> String {
     serde_json::from_str::<serde_json::Value>(body)
         .ok()
@@ -1011,7 +1044,8 @@ mod rate_limit_render_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_human_message, no_matching_protocol_message, render_widget, unsupported_task_hint,
+        extract_human_message, held_key_hint, no_matching_protocol_message, render_widget,
+        unsupported_task_hint,
     };
 
     /// A VTA that does not serve a task points `pnm` at the command that lists
@@ -1027,6 +1061,27 @@ mod tests {
             unsupported_task_hint("cnm", "https://trusttasks.org/spec/a/b/0.1"),
             None
         );
+    }
+
+    /// VTI-KEY-230, VTI-KEY-231, VTI-KEY-233: each held-key refusal gets its
+    /// fix, and only the overridable one names the override.
+    #[test]
+    fn held_key_refusals_name_their_fix() {
+        let held =
+            held_key_hint(r#"{"message":"vta/dids:heldElsewhere: did:webvh:x ..."}"#).unwrap();
+        assert!(held.contains("org.openvtc.holder-break"));
+        let webvh = held_key_hint("vta/webvh:heldElsewhere: did:webvh:x").unwrap();
+        assert!(webvh.contains("org.openvtc.holder-break"));
+        for code in [
+            "vta/dids:wouldStrandTransport",
+            "vta/webvh:wouldStrandTransport",
+            "vta/dids:lastKeyOfRole",
+        ] {
+            let hint = held_key_hint(&format!("{code}: did:webvh:x")).unwrap();
+            assert!(!hint.contains("holder-break"), "{code}");
+            assert!(hint.contains("no online override"), "{code}");
+        }
+        assert!(held_key_hint("context already exists").is_none());
     }
 
     /// The live case: a persona-signed room request from a VTA that can only
