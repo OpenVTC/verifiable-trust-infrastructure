@@ -144,7 +144,8 @@ The last two checks are made against the VTA's DID document and, with the
 setup key, the VTA itself, before provisioning. The attest question goes over
 `provision_transport` if the file names one, otherwise first over the leg the
 community's link will use (TSP > DIDComm), then whatever else the VTA
-advertises, and is bounded at 60 seconds. A headless
+advertises. Each transport has 30 seconds to connect before the next is
+tried, and the VTA 60 seconds to answer. A headless
 setup never falls back to level 1 on its own: with nobody to ask, that would
 make a community nobody chose.
 
@@ -158,7 +159,8 @@ in `context`, with `key-mint`, `credential-write`, `vault-write` and `room-open`
 for the community's rooms ([`community-rooms.md`](community-rooms.md)), the
 same entry those rooms need: an empty capability list would mean every power
 an `initiator` has, so this is the narrowest entry that also serves the rooms.
-The write is bounded at 60 seconds and uses the same transport order as the
+The write has the same limits (30 seconds per transport to connect, 60 to
+answer) and uses the same transport order as the
 attest question.
 
 The grant lasts only while the entry of the administrator who wrote it does
@@ -180,8 +182,14 @@ pnm acl create --did <vtc-did> --role initiator --contexts <context> \
     --attestation-grant <vtc-did> --label "community (rooms)"
 ```
 
+A write that timed out may still have landed. Check with `pnm acl get
+<vtc-did>` first; if the entry exists, run `pnm acl update <vtc-did>
+--attestation-grant <vtc-did>` instead of the create. The error line says so.
+
 If the VTA delivers a level-1 community for a level-2 ask, phase 2 saves it,
-prints the summary (`key_assurance_level=1`), and exits non-zero saying so:
+prints the summary (`key_assurance_level=1`), and exits with status 1 saying so
+(the same status as any other setup failure; read `key_assurance_level=` to
+tell them apart, which prints `unknown` when the bundle declares no level):
 the level is fixed when the DID is minted.
 
 A level-2 bundle also stores a **derivation root** generated for it from the

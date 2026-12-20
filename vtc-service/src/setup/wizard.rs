@@ -280,20 +280,51 @@ pub(crate) async fn apply(plan: WizardPlan) -> Result<SetupOutcome, AppError> {
         secrets,
         messaging,
         provision,
-        GRANT_TIMEOUT,
         write_attestation_grant,
     )
     .await
 }
 
-/// How long writing the community's entry at its VTA may take, connection
-/// included, before setup reports it unwritten with the command to run.
-const GRANT_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long one transport may take to connect to the VTA during setup
+/// before the next is tried ([`connect_client`]).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How long asking the VTA whether it serves `vta/dids/attest/0.1` may take,
-/// connection included, before the answer counts as unknown (and level 2 is
-/// refused, failing closed).
-const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the VTA may take to answer one request once connected (the
+/// attest question, the community's entry) before setup gives up on it.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A connected setup client: what [`bounded_request`] shuts down.
+pub(crate) trait SetupSession {
+    fn close(&self) -> impl std::future::Future<Output = ()> + Send;
+}
+
+impl SetupSession for VtaClient {
+    async fn close(&self) {
+        self.shutdown().await;
+    }
+}
+
+/// Await `request` (made on the connected `client`) for at most `timeout`,
+/// then shut the client down on every path, a timeout included.
+///
+/// The client lives outside the timed future, so a request that never answers
+/// is abandoned without dropping a live session: a dropped DIDComm or TSP
+/// session keeps reconnecting, and its next connect for the same DID (the
+/// provisioning, after a probe) fights it for the mediator's one socket per
+/// DID, which can lose the provisioning's reply after its grant is spent.
+pub(crate) async fn bounded_request<C, T>(
+    client: &C,
+    timeout: Duration,
+    request: impl std::future::Future<Output = T>,
+) -> Result<T, String>
+where
+    C: SetupSession,
+{
+    // `request` is consumed here, finished or abandoned, before the close.
+    let answer = tokio::time::timeout(timeout, request).await;
+    client.close().await;
+    answer.map_err(|_| format!("no answer from the VTA within {}s", timeout.as_secs()))
+}
 
 /// What [`apply`] does once the VTA has answered: persist everything first,
 /// then, for a community delivered at level 2, write its entry at the VTA.
@@ -302,41 +333,33 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 /// copy of the minted community's keys is in this process: its DID is
 /// published, the setup DID's grant is spent and the sealed bundle cannot be
 /// fetched again. So nothing remote runs in between. The entry is a separate
-/// remote effect nothing local depends on: when it fails or hangs (bounded by
-/// `timeout`), setup still completes and reports it unwritten, with the `pnm`
-/// command to run instead.
+/// remote effect nothing local depends on: when it fails or times out (each
+/// connection and the write are bounded inside `write`, which shuts its
+/// client down on every path), setup still completes and reports it
+/// unwritten, with the `pnm` command to run instead.
 pub(crate) async fn persist_then_grant<W, Fut>(
     config_path: PathBuf,
     inputs: WizardInputs,
     secrets: SecretsConfig,
     messaging: Option<MessagingConfig>,
     provision: ProvisionResultV2,
-    timeout: Duration,
     write: W,
 ) -> Result<SetupOutcome, AppError>
 where
     W: FnOnce(GrantTarget) -> Fut,
     Fut: std::future::Future<Output = AttestationGrant>,
 {
-    let requested = inputs.key_assurance;
     let target = provisioned_level_of(&provision)
         .is_some_and(|l| l >= KeyAssuranceLevel::RoleSeparated)
         .then(|| GrantTarget::of(&inputs, &provision));
 
     let mut outcome =
         persist_provisioned(config_path, inputs, secrets, messaging, provision).await?;
-    outcome.requested_key_assurance = requested;
 
     if let Some(target) = target {
-        let unwritten = target.not_written_with();
-        outcome.attestation_grant =
-            Some(match tokio::time::timeout(timeout, write(target)).await {
-                Ok(grant) => grant,
-                Err(_) => unwritten(format!(
-                    "no answer from the VTA within {}s",
-                    timeout.as_secs()
-                )),
-            });
+        // stderr: `setup --from` keeps stdout for its key=value block.
+        eprintln!("Writing the community's sign-attestation grant at the VTA...");
+        outcome.attestation_grant = Some(write(target).await);
     }
     Ok(outcome)
 }
@@ -596,6 +619,10 @@ fn print_setup_summary_interactive(outcome: &SetupOutcome) -> Result<(), AppErro
             );
             println!("Run, as an administrator of this context at the VTA:");
             println!("  {command}");
+            println!(
+                "(If the entry may already exist, `pnm acl get <vtc-did>` says; then use \
+                 `pnm acl update <vtc-did> --attestation-grant <vtc-did>` instead.)"
+            );
             println!(
                 "The grant lasts only while the entry of the administrator who writes it does \
                  (VTI-ACL-112)."
@@ -1599,9 +1626,29 @@ async fn connect_client(
 ) -> Result<VtaClient, AppError> {
     let mut failures = Vec::new();
     for transport in order {
-        match connect_one(resolved, did, private_key_multibase, *transport).await {
+        let attempt = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            connect_one(resolved, did, private_key_multibase, *transport),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(AppError::Internal(format!(
+                "{} did not connect within {}s",
+                transport.label(),
+                CONNECT_TIMEOUT.as_secs()
+            )))
+        });
+        match attempt {
             Ok(client) => return Ok(client),
-            Err(e) => failures.push(e.to_string()),
+            Err(e) => {
+                warn!(
+                    transport = transport.label(),
+                    vta_did = %resolved.vta_did,
+                    error = %e,
+                    "could not connect to the VTA over this transport; trying the next"
+                );
+                failures.push(e.to_string());
+            }
         }
     }
     Err(AppError::Internal(if failures.is_empty() {
@@ -2244,7 +2291,8 @@ pub(crate) fn messaging_leg(
 }
 
 /// Which transports to reach the VTA over during setup, in order: the
-/// operator's provisioning choice alone when there is one; otherwise `first`
+/// operator's provisioning choice alone when there is one the VTA advertises;
+/// otherwise `first`
 /// (the leg the community's link will use, so a probe tests the road it will
 /// travel), then the rest of what the VTA advertises, TSP > DIDComm > REST.
 /// TSP only in a build with the `tsp` feature.
@@ -2258,8 +2306,10 @@ pub(crate) fn leg_order(
         .into_iter()
         .filter(usable)
         .collect();
-    if let Some(only) = only {
-        return advertised.into_iter().filter(|t| *t == only).collect();
+    // A pinned transport the VTA does not advertise is ignored, as the
+    // provisioning runner ignores it.
+    if let Some(only) = only.filter(|o| advertised.contains(o)) {
+        return vec![only];
     }
     let first = first.filter(|f| advertised.contains(f));
     first
@@ -2452,7 +2502,8 @@ pub(crate) fn attest_support_of(
 ///
 /// Asked over the operator's provisioning transport if one was chosen,
 /// otherwise over `leg`, the one the community's link will use, first
-/// ([`leg_order`]); bounded by [`PROBE_TIMEOUT`]. Anything short of an answer
+/// ([`leg_order`]); each connection bounded by [`CONNECT_TIMEOUT`] and the
+/// question by [`REQUEST_TIMEOUT`]. Anything short of an answer
 /// is [`AttestSupport::Unknown`], which refuses level 2 (fails closed).
 pub(crate) async fn probe_attest(
     resolved: Option<&ResolvedVta>,
@@ -2464,35 +2515,31 @@ pub(crate) async fn probe_attest(
         return AttestSupport::Unknown("the VTA's DID did not resolve".into());
     };
     let order = leg_order(resolved, only, leg.shared());
-    let ask = async {
-        let client = match connect_client(
-            resolved,
-            &setup_key.did,
-            setup_key.private_key_multibase(),
-            &order,
-        )
-        .await
-        {
-            Ok(c) => c,
-            Err(e) => return AttestSupport::Unknown(e.to_string()),
-        };
-        let answer = client.supported_trust_tasks(&[attest_slug()]).await;
-        // A messaging client holds the setup DID's one socket: release it
-        // before the provisioning opens its own.
-        client.shutdown().await;
-        match answer {
-            Ok(answer) => attest_support_of(&answer),
-            Err(e) => AttestSupport::Unknown(format!("trust-task-discovery: {e}")),
-        }
+    let client = match connect_client(
+        resolved,
+        &setup_key.did,
+        setup_key.private_key_multibase(),
+        &order,
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(e) => return AttestSupport::Unknown(e.to_string()),
     };
-    tokio::time::timeout(PROBE_TIMEOUT, ask)
-        .await
-        .unwrap_or_else(|_| {
-            AttestSupport::Unknown(format!(
-                "no answer from the VTA within {}s",
-                PROBE_TIMEOUT.as_secs()
-            ))
-        })
+    // A messaging client holds the setup DID's one socket: `bounded_request`
+    // releases it on every path before the provisioning opens its own.
+    let slug = [attest_slug()];
+    match bounded_request(
+        &client,
+        REQUEST_TIMEOUT,
+        client.supported_trust_tasks(&slug),
+    )
+    .await
+    {
+        Ok(Ok(answer)) => attest_support_of(&answer),
+        Ok(Err(e)) => AttestSupport::Unknown(format!("trust-task-discovery: {e}")),
+        Err(timed_out) => AttestSupport::Unknown(timed_out),
+    }
 }
 
 /// The interactive level decision, over what is known: `preset` is
@@ -2621,7 +2668,7 @@ pub(crate) enum AttestationGrant {
 
 /// What writing the community's entry at its VTA needs, taken from the inputs
 /// and the provisioning before [`persist_provisioned`] consumes them.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct GrantTarget {
     vta_did: String,
     context: String,
@@ -2634,6 +2681,21 @@ pub(crate) struct GrantTarget {
     admin_key: Option<zeroize::Zeroizing<String>>,
     transports: Vec<Transport>,
     provision_transport: Option<ProvisionTransport>,
+}
+
+/// Redacts the admin key: `Zeroizing` would print it.
+impl std::fmt::Debug for GrantTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrantTarget")
+            .field("vta_did", &self.vta_did)
+            .field("context", &self.context)
+            .field("vtc_did", &self.vtc_did)
+            .field("admin_did", &self.admin_did)
+            .field("admin_key", &self.admin_key.as_ref().map(|_| "<redacted>"))
+            .field("transports", &self.transports)
+            .field("provision_transport", &self.provision_transport)
+            .finish()
+    }
 }
 
 impl GrantTarget {
@@ -2703,14 +2765,16 @@ pub(crate) async fn write_attestation_grant(target: GrantTarget) -> AttestationG
         Ok(c) => c,
         Err(e) => return not_written(e.to_string()),
     };
-    let written = client
-        .create_acl(crate::rooms::vta_access::community_entry_request(
-            vtc_did,
-            &target.context,
-        ))
-        .await;
-    client.shutdown().await;
-    grant_outcome(vtc_did, &target.admin_did, written, not_written)
+    let request = crate::rooms::vta_access::community_entry_request(vtc_did, &target.context);
+    match bounded_request(&client, REQUEST_TIMEOUT, client.create_acl(request)).await {
+        Ok(written) => grant_outcome(vtc_did, &target.admin_did, written, not_written),
+        // The request was sent: it may have landed after all.
+        Err(timed_out) => not_written(format!(
+            "{timed_out}; the write may still have landed: check with `pnm acl get {vtc_did}` \
+             first, and if the entry exists use `pnm acl update {vtc_did} --attestation-grant \
+             {vtc_did}` instead of the create below"
+        )),
+    }
 }
 
 /// The one line both front-ends say about a written grant (VTI-ACL-112): it
@@ -3927,12 +3991,12 @@ mod tests {
     }
 
     /// Review M1, R2.1: the community's keys are persisted before its entry at
-    /// the VTA is written, and a write that fails or never answers leaves a
+    /// the VTA is written, and a write that fails leaves a
     /// completed, saved setup reporting the grant unwritten with the command
     /// to run — never a minted community whose only key copy died with the
     /// process.
     #[tokio::test]
-    async fn the_bundle_is_persisted_before_the_grant_whatever_the_grant_does() {
+    async fn the_bundle_is_persisted_before_the_grant_is_written() {
         let did = "did:webvh:QmScid:vtc.example";
         let level_two_inputs = || WizardInputs {
             transports: vec![Transport::Tsp, Transport::Didcomm],
@@ -3955,7 +4019,6 @@ mod tests {
             inline_secrets(),
             Some(mediator()),
             provision,
-            Duration::from_secs(5),
             |target: GrantTarget| async move {
                 assert!(
                     AppConfig::load(Some(seen)).is_ok(),
@@ -3967,7 +4030,7 @@ mod tests {
         .await
         .expect("setup completes though the grant was refused");
         assert!(!stored_bundle(&config_path).is_empty());
-        match outcome.attestation_grant {
+        match &outcome.attestation_grant {
             Some(AttestationGrant::NotWritten { reason, command }) => {
                 assert!(reason.contains("permissionDenied"), "{reason}");
                 assert!(
@@ -3979,28 +4042,6 @@ mod tests {
             other => panic!("expected NotWritten, got {other:?}"),
         }
 
-        // A write that never answers: bounded, then reported.
-        let dir = tempfile::tempdir().unwrap();
-        let config_path = dir.path().join("config.toml");
-        let (provision, _) = level_two_provision(did);
-        let outcome = persist_then_grant(
-            config_path.clone(),
-            level_two_inputs(),
-            inline_secrets(),
-            Some(mediator()),
-            provision,
-            Duration::from_millis(50),
-            |_target: GrantTarget| std::future::pending(),
-        )
-        .await
-        .expect("setup completes though the VTA never answered");
-        assert!(!stored_bundle(&config_path).is_empty());
-        assert!(
-            matches!(&outcome.attestation_grant,
-                Some(AttestationGrant::NotWritten { reason, .. }) if reason.contains("no answer")),
-            "{:?}",
-            outcome.attestation_grant
-        );
         assert_eq!(
             level_shortfall(&outcome),
             None,
@@ -4024,7 +4065,6 @@ mod tests {
             inline_secrets(),
             Some(mediator()),
             provision,
-            Duration::from_secs(5),
             |_target: GrantTarget| async { panic!("no grant for a level-1 community") },
         )
         .await;
@@ -4770,14 +4810,15 @@ mod key_assurance_tests {
             leg_order(&all, None, Some(ProvisionTransport::Didcomm))[0],
             ProvisionTransport::Didcomm
         );
-        // A choice the VTA does not advertise leaves nothing to try.
-        assert!(
+        // A pinned transport the VTA does not advertise is ignored, as the
+        // provisioning runner ignores it: the full order applies.
+        assert_eq!(
             leg_order(
                 &resolved(false, true, false),
                 Some(ProvisionTransport::Rest),
                 None
-            )
-            .is_empty()
+            ),
+            vec![ProvisionTransport::Didcomm]
         );
     }
 
@@ -4790,6 +4831,57 @@ mod key_assurance_tests {
         assert!(note.contains("VTI-ACL-112"), "{note}");
         assert!(note.contains("before retiring"), "{note}");
         assert!(note.contains("--attestation-grant"), "{note}");
+    }
+
+    /// A stand-in for a connected client that records its shutdown.
+    #[derive(Default)]
+    struct Recorded(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl SetupSession for Recorded {
+        async fn close(&self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Re-review SF1: a connected client whose request never answers is shut
+    /// down when the timeout fires, not dropped live (a dropped DIDComm or TSP
+    /// session keeps reconnecting and fights the next one for the DID).
+    #[tokio::test]
+    async fn a_hung_request_is_shut_down_on_timeout_not_dropped() {
+        let client = Recorded::default();
+        let closed = client.0.clone();
+        let answer: Result<(), String> =
+            bounded_request(&client, Duration::from_millis(20), std::future::pending()).await;
+        let err = answer.unwrap_err();
+        assert!(err.contains("no answer from the VTA"), "{err}");
+        assert!(
+            closed.load(std::sync::atomic::Ordering::SeqCst),
+            "shut down on timeout"
+        );
+
+        // And on an answer.
+        let client = Recorded::default();
+        let closed = client.0.clone();
+        let answer = bounded_request(&client, Duration::from_secs(5), async { 7 }).await;
+        assert_eq!(answer, Ok(7));
+        assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// Re-review SF2: the admin key never reaches a `{:?}`.
+    #[test]
+    fn a_grant_target_debug_redacts_the_admin_key() {
+        let target = GrantTarget {
+            vta_did: "did:webvh:QmVta:vta.example".into(),
+            context: "community".into(),
+            vtc_did: Some("did:webvh:QmScid:vtc.example".into()),
+            admin_did: "did:key:z6MkAdmin".into(),
+            admin_key: Some(zeroize::Zeroizing::new("z3uSECRETADMINKEY".into())),
+            transports: vec![Transport::Didcomm],
+            provision_transport: None,
+        };
+        let shown = format!("{target:?}");
+        assert!(!shown.contains("SECRETADMINKEY"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
     }
 
     /// The discovery answer is read for the exact pinned URI.

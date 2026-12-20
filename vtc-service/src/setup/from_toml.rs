@@ -569,8 +569,10 @@ fn print_setup_summary_terse(outcome: &SetupOutcome) {
     println!("install_url={}", outcome.install_url);
     println!("claim_code={}", outcome.claim_code);
     println!("single_admin_mode={}", outcome.single_admin_mode);
-    if let Some(level) = outcome.key_assurance {
-        println!("key_assurance_level={}", level.number());
+    match outcome.key_assurance {
+        Some(level) => println!("key_assurance_level={}", level.number()),
+        // The bundle declared no level this setup could read.
+        None => println!("key_assurance_level=unknown"),
     }
     // A level-2 community's entry at its VTA, with its seal (D6): when setup
     // could not write it, the command an administrator runs instead.

@@ -233,8 +233,11 @@ When adding a flow, add it here and a line to the root index.
   **first** (until then the minted keys exist only in memory: R2.1), then
   writes the community's entry as the rolled-over admin DID (D6,
   `write_attestation_grant`: `initiator` in `vta_context`, room capabilities,
-  `attestation_grants = [vtc_did]`, VTI-ACL-111), bounded by
-  `GRANT_TIMEOUT`; a failure is not fatal and prints
+  `attestation_grants = [vtc_did]`, VTI-ACL-111), each connection bounded
+  by `CONNECT_TIMEOUT` and the request by `REQUEST_TIMEOUT` through
+  `bounded_request`, which shuts the client down on every path (a dropped
+  messaging client keeps reconnecting and fights the next one for the DID);
+  a failure is not fatal and prints
   `rooms::vta_access::community_entry_command`. Both summaries say the grant
   dies with its writer's entry (VTI-ACL-112, `grant_writer_note`); a level-1
   delivery for a level-2 ask is warned (wizard) or fails after saving
