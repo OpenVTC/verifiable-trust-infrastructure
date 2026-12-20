@@ -98,7 +98,7 @@ fn pending_map() -> std::sync::MutexGuard<'static, HashMap<String, Vec<(u64, wat
 /// Removes a teardown's entry from [`PENDING`] when the task holding it ends,
 /// then (as its fields drop) closes the channel [`settle`] waits on.
 struct Finished {
-    did: String,
+    dids: Vec<String>,
     id: u64,
     _done: watch::Sender<()>,
 }
@@ -106,10 +106,12 @@ struct Finished {
 impl Drop for Finished {
     fn drop(&mut self) {
         let mut map = pending_map();
-        if let Some(entries) = map.get_mut(&self.did) {
-            entries.retain(|(id, _)| *id != self.id);
-            if entries.is_empty() {
-                map.remove(&self.did);
+        for did in &self.dids {
+            if let Some(entries) = map.get_mut(did) {
+                entries.retain(|(id, _)| *id != self.id);
+                if entries.is_empty() {
+                    map.remove(did);
+                }
             }
         }
     }
@@ -178,15 +180,30 @@ pub(crate) fn spawn_recorded(
     did: &str,
     task: impl Future<Output = ()> + Send + 'static,
 ) -> watch::Receiver<()> {
+    spawn_recorded_under(runtime, &[did.to_string()], task)
+}
+
+/// [`spawn_recorded`], recorded under each of `dids` (a hub shutdown stops
+/// every identity on the hub). With none, the task is still spawned and its
+/// receiver still closes when it ends.
+pub(crate) fn spawn_recorded_under(
+    runtime: &tokio::runtime::Handle,
+    dids: &[String],
+    task: impl Future<Output = ()> + Send + 'static,
+) -> watch::Receiver<()> {
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (done, waiting) = watch::channel(());
     // Recorded before the spawn, so the task's own removal always finds it.
-    pending_map()
-        .entry(did.to_string())
-        .or_default()
-        .push((id, waiting.clone()));
+    {
+        let mut map = pending_map();
+        for did in dids {
+            map.entry(did.clone())
+                .or_default()
+                .push((id, waiting.clone()));
+        }
+    }
     let finished = Finished {
-        did: did.to_string(),
+        dids: dids.to_vec(),
         id,
         _done: done,
     };
