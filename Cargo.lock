@@ -12383,6 +12383,7 @@ dependencies = [
  "tracing-subscriber",
  "trust-tasks-rs",
  "uuid",
+ "vta-cli-common",
  "vta-sdk",
  "vta-service",
  "vti-common",

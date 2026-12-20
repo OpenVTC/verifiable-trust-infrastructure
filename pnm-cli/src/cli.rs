@@ -3924,6 +3924,26 @@ pub(crate) enum VtaCommands {
     },
     /// Restart the VTA service (soft restart — reloads config and reconnects)
     Restart,
+    /// List the Trust Tasks this VTA serves, grouped by family, with the
+    /// versions served for each — or check for specific ones.
+    ///
+    /// Asks the VTA (`trust-task-discovery`), which answers from its own
+    /// dispatch table. Needs an authenticated connection, like any other
+    /// task.
+    ///
+    ///   pnm vta tasks
+    ///   pnm vta tasks --check rooms/owner/retire/0.1
+    ///   pnm vta tasks --check vta/dids/attest --check acl/list/0.4
+    ///
+    /// Exits 3 if any check is not served.
+    Tasks {
+        /// A Trust Task to check for; repeatable. With a version
+        /// (`rooms/owner/retire/0.1`) it is served or missing; a bare slug
+        /// (`rooms/owner/retire`) reports every version served. The full
+        /// Type URI (`https://trusttasks.org/spec/…`) is accepted too.
+        #[arg(long = "check", value_name = "TYPE")]
+        check: Vec<String>,
+    },
     /// Open a sealed `vta/attestation/mnemonic-export` (1.1 – 1.3) backup bundle.
     Mnemonic {
         #[command(subcommand)]
@@ -6860,11 +6880,11 @@ pub(crate) enum KeyCommands {
 
 /// Returns true if this command requires authentication.
 pub(crate) fn requires_auth(cmd: &Commands) -> bool {
-    // VTA restart requires auth; other VTA subcommands don't
+    // VTA restart and tasks require auth; other VTA subcommands don't
     if matches!(
         cmd,
         Commands::Vta {
-            command: VtaCommands::Restart
+            command: VtaCommands::Restart | VtaCommands::Tasks { .. }
         }
     ) {
         return true;
@@ -8225,6 +8245,48 @@ mod removal_verb_tests {
         };
         assert_eq!(did.as_deref(), Some("did:key:z6Mk"));
         assert_eq!(out.as_deref(), Some(std::path::Path::new("vta.svg")));
+    }
+
+    /// `vta tasks` asks the VTA, so it needs the authenticated connection;
+    /// `--check` repeats.
+    #[test]
+    fn vta_tasks_parses_repeated_checks_and_needs_auth() {
+        let cli = Cli::try_parse_from(["pnm", "vta", "tasks"]).unwrap();
+        assert!(requires_auth(&cli.command));
+        let Commands::Vta {
+            command: VtaCommands::Tasks { check },
+        } = cli.command
+        else {
+            panic!("expected `vta tasks`");
+        };
+        assert!(check.is_empty());
+
+        let cli = Cli::try_parse_from([
+            "pnm",
+            "vta",
+            "tasks",
+            "--check",
+            "rooms/owner/retire/0.1",
+            "--check",
+            "https://trusttasks.org/spec/vta/dids/attest",
+        ])
+        .unwrap();
+        let Commands::Vta {
+            command: VtaCommands::Tasks { check },
+        } = cli.command
+        else {
+            panic!("expected `vta tasks`");
+        };
+        assert_eq!(
+            check,
+            [
+                "rooms/owner/retire/0.1",
+                "https://trusttasks.org/spec/vta/dids/attest"
+            ]
+        );
+        // The other `vta` verbs stay offline.
+        let list = Cli::try_parse_from(["pnm", "vta", "list"]).unwrap();
+        assert!(!requires_auth(&list.command));
     }
 
     /// `remove` was the name before removal commands were standardised on
