@@ -42,6 +42,24 @@ context = "default"   # the VTA context this community provisions under
 # `[dids] webs_enabled` + `webs_service_dids`. See docs/02-vta/did-webs.md.
 # identity_method = "webs"
 
+# The key assurance level of the community's own DID: 2 (the default when
+# omitted) or 1. At level 2 the DID is minted from `vtc-key-roles`
+# (VTI-KEY-070 onward): the VTA keeps the keys that sign the community's
+# credentials and update its DID, and signs every credential, invitation and
+# status list as the community through vta/dids/attest/0.1; this VTC holds
+# only its operational and messaging keys. Level 2 needs:
+#   - the [messaging] table below (the VTC reaches its VTA over its mediator);
+#   - a VTA serving vta/dids/attest/0.1 (`pnm vta tasks --check
+#     vta/dids/attest/0.1`); otherwise setup stops before anything is minted;
+#   - a did:webvh (a did:webs community is always level 1, its default), and
+#     no did_method = "scid" / scid_also_known_as = true.
+# Setup then writes the community's entry at the VTA (initiator, with a
+# sign-attestation grant for its own DID) as the admin DID it rolled over to,
+# or prints the `pnm acl create` to run (attestation_grant_command=...).
+# `vtc setup --key-assurance 1|2` overrides this. Only a new community
+# chooses: the level is part of the DID minted now.
+# key_assurance_level = 1
+
 # The trust registry authoritative for this community, if it has one.
 # Publishes a TrustRegistry referral in the VTC's DID document, so a client
 # holding only this community's DID resolves one hop to the registry instead
@@ -106,9 +124,10 @@ context = "default"   # the VTA context this community provisions under
 #                                      # did:webs:<host>:<path>:<AID>; omitted:
 #                                      # server-assigned (webvh), top level (webs)
 
-# ── Messaging (optional) ────────────────────────────────────────────────
-# Omit the whole table for no messaging — the daemon stays healthy on REST
-# and logs a one-line "messaging not configured" warning at startup.
+# ── Messaging (required at key assurance level 2) ───────────────────────
+# Omit the whole table for no messaging — only with key_assurance_level = 1:
+# the daemon then stays healthy on REST and logs a one-line "messaging not
+# configured" warning at startup.
 #
 # When present, `mediator_did` and `transports` are both REQUIRED;
 # `mediator_url` is informational (the endpoint is resolved from the
@@ -132,9 +151,9 @@ context = "default"   # the VTA context this community provisions under
 #   (then `cnm did-log install` for a VTC that serves its own did.jsonl) —
 #   see docs/03-vtc/community-lifecycle.md. Setup is still the easy moment
 #   to get it right.
-# [messaging]
-# mediator_did = "did:web:mediator.example.com"
-# transports   = ["tsp", "didcomm"]
+[messaging]
+mediator_did = "did:web:mediator.example.com"
+transports   = ["tsp", "didcomm"]
 # mediator_url = "https://mediator.example.com"
 # Open the VTC's own account on the mediator each time it connects. Needed
 # when the mediator's `global_acl_default` is explicit-allow (it otherwise

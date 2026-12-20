@@ -99,7 +99,10 @@ The daemon loads config from `config.toml` by default (override with
 `--config /path/to/config.toml`). Every field can be overridden via
 the `VTC_` environment-variable prefix (e.g. `VTC_SERVER_PORT=9000`).
 
-The `vtc setup` wizard writes a working config. See the
+The `vtc setup` wizard writes a working config. A new community is set up
+at key assurance level 2 by default (the VTA signs its credentials,
+invitations and status lists through `vta/dids/attest/0.1`; it needs a
+mediator), and `--key-assurance 1` opts out. See the
 [getting-started doc](../docs/03-vtc/getting-started.md) for the
 prompt-by-prompt walkthrough, and the
 [website + admin doc](../docs/03-vtc/website-and-admin.md#configuration)

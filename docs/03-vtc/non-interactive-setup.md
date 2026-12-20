@@ -79,7 +79,7 @@ vtc setup --from /srv/vtc/vtc-setup.toml
 
 The full TOML schema is
 [`examples/vtc-setup.example.toml`](examples/vtc-setup.example.toml). A
-minimal Vault-backed file:
+minimal Vault-backed file (a level-2 community, so it names its mediator):
 
 ```toml
 config_path    = "/srv/vtc/config.toml"
@@ -87,6 +87,10 @@ base_url       = "https://vtc.example.com"
 vta_did        = "did:webvh:vta.example.com:abc"
 context        = "default"
 setup_key_file = "/srv/vtc/setup-key.json"
+
+[messaging]
+mediator_did = "did:webvh:mediator.example.com:abc"
+transports   = ["tsp", "didcomm"]
 
 [secrets]
 backend           = "vault"
@@ -109,10 +113,64 @@ overwritten — a re-run writes `admin-key.<timestamp>.json` beside it) and
 `admin_key_file` names that file. Move it to wherever the client that acts as
 the admin DID keeps its keys, then delete this copy.
 
+### Key assurance level
+
+A new community is set up at **key assurance level 2** unless the file says
+otherwise (VTI-KEY-070 onward). Its DID is minted from `vtc-key-roles`: the
+VTA keeps its `attestation` keys (Ed25519 and ML-DSA-44) and its `update` key,
+never exported, and the VTC holds only its `operational` key (Trust Task and
+DIDComm signatures) and its `messaging` key. Every credential, invitation and
+status list the community issues is signed by its VTA as the community, through
+`vta/dids/attest/0.1` (VTI-KEY-080, VTI-KEY-111). If the VTA cannot be reached,
+issuing fails; the VTC never signs one with a key of its own instead.
+
+`key_assurance_level = 1` in the file, or `vtc setup --from <file>
+--key-assurance 1`, opts out: the DID is minted from `vtc-host`, with one
+signing key held by the VTC, as before. The flag replaces the file's value.
+Only a new community chooses; an existing one keeps its level.
+
+Level 2 is refused, before anything is minted and with the setup key's grant
+unspent, when:
+
+| Refusal | Fix |
+|---|---|
+| no `[messaging]` table | name the mediator (the VTC reaches its VTA over it), or opt out |
+| `identity_method = "webs"` with `key_assurance_level = 2` | a did:webs community is level 1 (its default); choose did:webvh for level 2 |
+| `did_method = "scid"` or `scid_also_known_as = true` | the VTA presents a key-role identity as did:webvh only, so far: omit them, or opt out |
+| the VTA does not serve `vta/dids/attest/0.1`, or cannot be asked | upgrade the VTA (`pnm vta tasks --check vta/dids/attest/0.1` says whether it does), or opt out |
+
+The last check is made with the setup key before provisioning. A headless
+setup never falls back to level 1 on its own: with nobody to ask, that would
+make a community nobody chose.
+
+**The community's entry at the VTA.** A level-2 community signs only through
+an entry holding its seal, a `sign-attestation` grant qualified by its own DID
+(Appendix C.2, VTI-ACL-111). Once the DID is minted, setup writes that entry
+as the admin DID the setup DID handed off to (an administrator of `context`,
+which holds `sign-attestation` for the community's DID by its role): `initiator`
+in `context`, with `key-mint`, `credential-write`, `vault-write` and `room-open`
+for the community's rooms ([`community-rooms.md`](community-rooms.md)). The
+grant lasts while that admin entry does (VTI-ACL-112). Phase 2 prints
+`key_assurance_level=2` and `attestation_grant=written`; when the write fails
+(an approval policy, a lost connection) it prints `attestation_grant=not_written`,
+`attestation_grant_error=…` and the command to run instead as an administrator
+of the context:
+
+```bash
+pnm acl create --did <vtc-did> --role initiator --contexts <context> \
+    --capabilities key-mint,credential-write,vault-write,room-open \
+    --attestation-grant <vtc-did> --label "community (rooms)"
+```
+
+A level-2 bundle also stores a **derivation root** generated for it from the
+operating system's random source. The at-rest storage key, the install-token
+signer, the audit key and the hidden-vetting and voting keys derive from it,
+never from the operational key (VTI-KEY-079, VTI-KEY-114).
+
 ### A did:webs community
 
 `identity_method = "webs"` makes the community's own DID a level-1 `did:webs`
-(alpha; VTI-KEY-001) instead of a `did:webvh`. The VTA publishes it at a
+(alpha; VTI-KEY-001; `key_assurance_level` defaults to 1 for it) instead of a `did:webvh`. The VTA publishes it at a
 did-hosting server, so `[webvh] server_id` is required — there is no
 serverless did:webs — and `path` may not be `.well-known`;
 `scid_also_known_as` does not apply. `did_method` still decides how the DIDs
