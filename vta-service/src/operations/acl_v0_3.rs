@@ -2408,6 +2408,360 @@ mod tests {
         assert!(row.attestation_grants.is_empty());
     }
 
+    /// A `MakeWriter` that keeps every log line written, for the tests that
+    /// count a warning.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = CapturedLog;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl CapturedLog {
+        fn count(&self, needle: &str) -> usize {
+            String::from_utf8_lossy(&self.0.lock().unwrap())
+                .matches(needle)
+                .count()
+        }
+    }
+
+    const KEPT_DEAD: &str = "write keeps a sign-attestation grant that is not honoured";
+
+    /// A hook that runs `f` on `subject`'s stored row once, the first time
+    /// the window between a write's read and its compare-and-swap opens.
+    fn change_row_once(
+        state: &crate::server::AppState,
+        subject: &str,
+        f: fn(&mut AclEntry),
+    ) -> v1::write_hook::Hook {
+        let ks = state.acl_ks.clone();
+        let subject = subject.to_string();
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        std::sync::Arc::new(move || {
+            let run = !fired.swap(true, std::sync::atomic::Ordering::SeqCst);
+            let (ks, subject) = (ks.clone(), subject.clone());
+            Box::pin(async move {
+                if run {
+                    let mut row = get_acl_entry(&ks, &subject).await.unwrap().unwrap();
+                    f(&mut row);
+                    crate::acl::store_acl_entry(&ks, &row).await.unwrap();
+                }
+            })
+        })
+    }
+
+    /// VTI-ACL-112: a grant a write keeps that is not honoured is reported
+    /// once the write lands, once — not once per compare-and-swap attempt —
+    /// and never by a write the rewriter check refuses. The report never
+    /// refuses.
+    #[tokio::test]
+    async fn vti_acl_112_a_kept_dead_grant_is_reported_once_and_only_when_the_write_lands() {
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(log.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let (a, b, c) = (
+            "did:webvh:QmA:a.example",
+            "did:webvh:QmB:b.example",
+            "did:webvh:QmC:c.example",
+        );
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![a.into(), b.into(), c.into()],
+        };
+        let (grantee, root, scoped) = grantee_fixture(&state, a, Role::Initiator).await;
+
+        // Refused by the rewriter check (the scoped administrator holds
+        // neither own identity): the dead B it would keep is not reported.
+        dead_grants(&state, &grantee, &[b]).await;
+        write_grants(&state, &writer, &scoped, &grantee.did, &[b, c])
+            .await
+            .expect_err("a scoped administrator does not hold C or B");
+        assert_eq!(log.count(KEPT_DEAD), 0, "a refused write keeps nothing");
+
+        // Removing A beside a dead B lands after losing one race: the kept B
+        // is reported once.
+        dead_grants(&state, &grantee, &[a, b]).await;
+        let row = stored(&state, &grantee.did).await;
+        let kept = vec![row.attestation_grant_for(b).cloned().unwrap()];
+        v1::write_hook::BEFORE_WRITE
+            .scope(
+                change_row_once(&state, &grantee.did, |r| r.label = Some("raced".into())),
+                v1::update_from_params(
+                    &state.acl_ks,
+                    &state.audit_sink,
+                    &state.contexts_ks,
+                    &root,
+                    &grantee.did,
+                    UpdateAclParams {
+                        attestation_grants: Some(kept),
+                        ..UpdateAclParams::unchanged()
+                    },
+                    Some(&writer),
+                    "test",
+                ),
+            )
+            .await
+            .expect("a removal is never refused");
+        let row = stored(&state, &grantee.did).await;
+        assert_eq!(row.label.as_deref(), Some("raced"), "the write was retried");
+        assert_eq!(row.attestation_grants.len(), 1);
+        assert_eq!(log.count(KEPT_DEAD), 1, "reported once, not per attempt");
+        assert_eq!(
+            log.count("--remove-attestation-grant did:webvh:QmB:b.example"),
+            1
+        );
+    }
+
+    /// VTI-ACL-112: a removal prepared from a read that still carried the
+    /// grant, landing after a concurrent write removed it, reaches the server
+    /// as a no-op restatement. Its refusal says that the write changes no
+    /// grant and there is nothing to remove, and that the caller lacks the
+    /// capability for the grant it restates — not to remove a grant it did.
+    #[tokio::test]
+    async fn vti_acl_112_a_no_op_refusal_says_it_changes_no_grant() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example";
+        let other = "did:webvh:QmOther:other.example";
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.into(), other.into()],
+        };
+        let (grantee, _root, scoped) = grantee_fixture(&state, own, Role::Initiator).await;
+        let mut row = stored(&state, &grantee.did).await;
+        row.attestation_grants
+            .push(AttestationGrant::new(other, "did:key:zSetup"));
+        crate::acl::store_acl_entry(&state.acl_ks, &row)
+            .await
+            .unwrap();
+
+        // `--remove-attestation-grant other`, as the CLI prepares it.
+        let remaining = vec![row.attestation_grant_for(own).cloned().unwrap()];
+        let err = v1::write_hook::BEFORE_WRITE
+            .scope(
+                change_row_once(&state, &grantee.did, |r| {
+                    r.attestation_grants
+                        .retain(|g| g.did == "did:webvh:QmOwn:vta.example")
+                }),
+                v1::update_from_params(
+                    &state.acl_ks,
+                    &state.audit_sink,
+                    &state.contexts_ks,
+                    &scoped,
+                    &grantee.did,
+                    UpdateAclParams {
+                        attestation_grants: Some(remaining),
+                        ..UpdateAclParams::unchanged()
+                    },
+                    Some(&writer),
+                    "test",
+                ),
+            )
+            .await
+            .expect_err("the retry restates a grant the scoped administrator does not hold");
+        let message = err.to_string();
+        assert!(
+            message.contains("changes no sign-attestation grant"),
+            "{message}"
+        );
+        assert!(message.contains("nothing to remove"), "{message}");
+        assert!(
+            message.contains(&format!("do not hold sign-attestation for {own}")),
+            "{message}"
+        );
+        assert!(
+            !message.contains("Remove the grant in this write"),
+            "{message}"
+        );
+
+        // A write that changes something else keeps the rewrite refusal.
+        let err = v1::update_from_params(
+            &state.acl_ks,
+            &state.audit_sink,
+            &state.contexts_ks,
+            &scoped,
+            &grantee.did,
+            UpdateAclParams {
+                label: Some("relabelled".into()),
+                ..UpdateAclParams::unchanged()
+            },
+            Some(&writer),
+            "test",
+        )
+        .await
+        .expect_err("a relabel is a rewrite the scoped administrator cannot make");
+        let message = err.to_string();
+        assert!(
+            message.contains("Remove the grant in this write"),
+            "{message}"
+        );
+        assert!(!message.contains("nothing to remove"), "{message}");
+    }
+
+    /// VTI-ACL-112: a grant for an identity the VTA no longer holds can be
+    /// kept by no one. A super-admin is told the identity is gone and given
+    /// the removal, which is never refused — not sent to an administrator who
+    /// cannot exist. A scoped administrator is told nothing that tells a gone
+    /// identity from one it cannot see.
+    #[tokio::test]
+    async fn vti_acl_112_a_grant_for_a_gone_identity_is_advised_removed() {
+        use crate::operations::attestation_grants::{
+            IdentitySight, grant_is_honoured, identity_sight,
+        };
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example";
+        let gone = "did:webvh:QmGone:gone.example";
+        let elsewhere = "did:webvh:QmElsewhere:elsewhere.example";
+        let now = crate::clock::now();
+        crate::webvh_store::store_did(
+            &state.webvh_ks,
+            &vta_sdk::webvh::WebvhDidRecord {
+                did: elsewhere.into(),
+                server_id: "serverless".into(),
+                mnemonic: String::new(),
+                scid: "QmElsewhere".into(),
+                context_id: "elsewhere".into(),
+                portable: true,
+                log_entry_count: 1,
+                pre_rotation_count: 0,
+                next_fragment_id: 2,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.into()],
+        };
+        let (grantee, root, scoped) = grantee_fixture(&state, own, Role::Initiator).await;
+        let root_entry = stored(&state, &root.did).await;
+
+        // What each caller is told of the two identities.
+        assert_eq!(
+            identity_sight(&writer, &root, gone).await.unwrap(),
+            IdentitySight::Gone
+        );
+        assert_eq!(
+            identity_sight(&writer, &root, elsewhere).await.unwrap(),
+            IdentitySight::Seen(Some("elsewhere".into()))
+        );
+        for did in [gone, elsewhere] {
+            assert_eq!(
+                identity_sight(&writer, &scoped, did).await.unwrap(),
+                IdentitySight::Unseen,
+                "{did}: a scoped caller cannot tell gone from unseen"
+            );
+        }
+
+        // The grantee carries a live grant for each, written by the
+        // super-admin.
+        let mut row = stored(&state, &grantee.did).await;
+        row.attestation_grants = vec![AttestationGrant::written_by_entry(gone, &root_entry)];
+        crate::acl::store_acl_entry(&state.acl_ks, &row)
+            .await
+            .unwrap();
+        let grant = row.attestation_grants[0].clone();
+        assert_eq!(
+            grant_is_honoured(&state.acl_ks, &writer, &root, &grant)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            grant_is_honoured(&state.acl_ks, &writer, &scoped, &grant)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let relabel = |auth: AuthClaims| {
+            let state = &state;
+            let writer = &writer;
+            let subject = grantee.did.clone();
+            async move {
+                v1::update_from_params(
+                    &state.acl_ks,
+                    &state.audit_sink,
+                    &state.contexts_ks,
+                    &auth,
+                    &subject,
+                    UpdateAclParams {
+                        label: Some("relabelled".into()),
+                        ..UpdateAclParams::unchanged()
+                    },
+                    Some(writer),
+                    "test",
+                )
+                .await
+                .expect_err("no one holds sign-attestation for a gone identity")
+                .to_string()
+            }
+        };
+        let remove = format!(
+            "pnm acl update {} --remove-attestation-grant {gone}",
+            grantee.did
+        );
+
+        // A super-admin's rewrite, and its no-op restatement: told the
+        // identity is gone, and how to remove the grant.
+        for message in [
+            relabel(root.clone()).await,
+            write_grants(&state, &writer, &root, &grantee.did, &[gone])
+                .await
+                .expect_err("restating a gone identity's grant")
+                .to_string(),
+        ] {
+            assert!(message.contains("does not hold"), "{message}");
+            assert!(message.contains(&remove), "{message}");
+            assert!(!message.contains("ask an administrator"), "{message}");
+        }
+
+        // A scoped administrator: the same refusal it gets for an identity it
+        // cannot see, with nothing about the identity's existence.
+        let gone_message = relabel(scoped.clone()).await;
+        row.attestation_grants = vec![AttestationGrant::written_by_entry(elsewhere, &root_entry)];
+        crate::acl::store_acl_entry(&state.acl_ks, &row)
+            .await
+            .unwrap();
+        let unseen_message = relabel(scoped.clone()).await;
+        assert_eq!(
+            gone_message.replace(gone, "X"),
+            unseen_message.replace(elsewhere, "X")
+        );
+        assert!(!gone_message.contains("does not hold"), "{gone_message}");
+        assert!(!gone_message.contains("deleted"), "{gone_message}");
+
+        // The advised removal is never refused.
+        row.attestation_grants = vec![grant];
+        crate::acl::store_acl_entry(&state.acl_ks, &row)
+            .await
+            .unwrap();
+        let row = write_grants(&state, &writer, &root, &grantee.did, &[])
+            .await
+            .expect("a removal is never refused");
+        assert!(row.attestation_grants.is_empty());
+    }
+
     /// VTI-ACL-112: an update's grants are reconciled against the row each
     /// attempt reads. A grant removed concurrently, between the read the
     /// request was prepared from and the write, is stated anew by the retry —

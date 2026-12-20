@@ -245,6 +245,12 @@ pub fn format_entry_attestation_grants(entry: &AclEntryResponse) -> String {
 /// - `capabilityOutsideCeiling`: only an `initiator` or `application` entry
 ///   holds such a grant (VTI-ACL-111); an administrator holds the capability by
 ///   its role.
+///
+/// A refusal in which the VTA already names a `--remove-attestation-grant`
+/// command is returned unchanged: the VTA judged that no administrator's
+/// write fixes it (a restatement that changes no grant, a grant for an
+/// identity the VTA does not hold, a grant that must be removed before it is
+/// stated anew), and "ask an administrator to run it" would contradict it.
 pub fn explain_attestation_grant_refusal(
     err: vta_sdk::error::VtaError,
     subject: &str,
@@ -262,6 +268,9 @@ pub fn explain_attestation_grant_refusal(
     let bin = crate::render::bin_name();
     let code = err.rejection_code().unwrap_or_default();
     let denied = matches!(err, VtaError::Forbidden(_)) || code == "permissionDenied";
+    if denied && err.to_string().contains("--remove-attestation-grant") {
+        return err.into();
+    }
     if denied {
         return format!(
             "{err}
@@ -938,6 +947,36 @@ mod tests {
             err.contains("--attestation-grant did:webvh:Qm:vtc.example"),
             "{err}"
         );
+    }
+
+    /// VTI-ACL-112: a refusal in which the VTA names the removal that fixes it
+    /// (a no-op restatement, a grant for an identity it does not hold) is not
+    /// followed by advice to ask an administrator to write the grants again;
+    /// any other denial still is.
+    #[test]
+    fn vti_acl_112_a_refusal_naming_its_removal_is_not_sent_to_an_administrator() {
+        let grants = ["did:webvh:Qm:gone.example".to_string()];
+        let named = "did:webvh:Qm:gone.example is an identity this VTA does not hold. Remove it: \
+                     `pnm acl update did:key:zSvc --remove-attestation-grant \
+                     did:webvh:Qm:gone.example`";
+        let err = explain_attestation_grant_refusal(
+            vta_sdk::error::VtaError::Forbidden(named.into()),
+            "did:key:zSvc",
+            None,
+            &grants,
+        )
+        .to_string();
+        assert!(!err.contains("Ask such an administrator"), "{err}");
+        assert!(err.contains("--remove-attestation-grant"), "{err}");
+
+        let err = explain_attestation_grant_refusal(
+            vta_sdk::error::VtaError::Forbidden("refused (VTI-ACL-112)".into()),
+            "did:key:zSvc",
+            None,
+            &grants,
+        )
+        .to_string();
+        assert!(err.contains("Ask such an administrator"), "{err}");
     }
 
     // ── format_capabilities ────────────────────────────────────────

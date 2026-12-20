@@ -215,7 +215,15 @@ pub enum EntryWrite {
 /// capability) is refused, naming the two writes that restore it
 /// ([`restate_advice`]): stating it again keeps it as it is, and a silent
 /// success would leave the operator believing it restored. Any other write
-/// that keeps such a grant, a removal included, only logs a warning.
+/// that keeps such a grant, a removal included, lands; its caller reports the
+/// kept grant once the write has landed ([`warn_kept_dead_grants`]).
+///
+/// A refusal names what the operator can do about it. A no-op restatement says
+/// that it changes no grant, so there is nothing to remove. A grant for an
+/// identity the VTA does not hold is one no administrator can keep, so the
+/// advice is to remove it ([`remove_advice`]); only a caller with authority
+/// over every context is told so, since to anyone else an identity it cannot
+/// see and one that does not exist look the same ([`IdentitySight`]).
 #[allow(clippy::too_many_arguments)]
 pub async fn require_rewriter_holds_every_grant(
     writer: Option<&crate::operations::acl_v0_3::AttestationGrantWriter<'_>>,
@@ -241,13 +249,7 @@ pub async fn require_rewriter_holds_every_grant(
         && no_op
         && let Some(writer) = writer
     {
-        require_no_silent_restatement(writer, acl_ks, auth, after).await?;
-    }
-    // Any other write that keeps a grant that is not honoured lands; the kept
-    // grant is reported, best effort, before the removal exemption so a
-    // removal that keeps one reports it too. This never refuses.
-    if grants_stated && let Some(writer) = writer {
-        warn_kept_dead_grants(writer, acl_ks, auth, before, after).await;
+        require_no_silent_restatement(writer, acl_ks, auth, before, after).await?;
     }
     // A removal is never refused (VTI-ACL-112), whatever the grants it keeps.
     if only_removes_grants(before, after) {
@@ -262,42 +264,155 @@ pub async fn require_rewriter_holds_every_grant(
         )));
     };
     for grant in &after.attestation_grants {
-        if !writer.party_holds(auth, me, &grant.did).await? {
+        if writer.party_holds(auth, me, &grant.did).await? {
+            continue;
+        }
+        if identity_sight(writer, auth, &grant.did).await? == IdentitySight::Gone {
+            return Err(identity_gone(before, after, &grant.did));
+        }
+        if grants_stated && no_op {
             return Err(AppError::Forbidden(format!(
-                "{} carries a sign-attestation grant for {}, and a write of that entry by another \
-                 party is refused unless it holds sign-attestation for every identity the \
-                 entry's grants name (VTI-ACL-053, VTI-ACL-112). Remove the grant in this write, \
-                 or ask an administrator who holds the capability for {} to make it",
-                after.did, grant.did, grant.did
+                "this write changes no sign-attestation grant on {subject}: it states exactly \
+                 the grants the entry carries and changes nothing else, so it removes none and \
+                 there is nothing to remove. Restating them is still a write of that entry by \
+                 another party, refused because you do not hold sign-attestation for {did} \
+                 (VTI-ACL-053, VTI-ACL-112). To remove a grant, leave it out of the write \
+                 (`pnm acl update {subject} --remove-attestation-grant <did>`, naming a grant \
+                 the entry carries); to keep the grants as they are, no write is needed",
+                subject = after.did,
+                did = grant.did,
             )));
         }
+        return Err(AppError::Forbidden(format!(
+            "{} carries a sign-attestation grant for {}, and a write of that entry by another \
+             party is refused unless it holds sign-attestation for every identity the \
+             entry's grants name (VTI-ACL-053, VTI-ACL-112). Remove the grant in this write, \
+             or ask an administrator who holds the capability for {} to make it",
+            after.did, grant.did, grant.did
+        )));
     }
     Ok(())
 }
 
-/// Log each grant `after` keeps unchanged from `before` that is not honoured
-/// (VTI-ACL-112), with the two writes that restore it. Best effort: a failed
-/// or unknown judgement is skipped, and nothing here refuses.
-async fn warn_kept_dead_grants(
+/// What the VTA tells `auth` of the identity a grant names.
+///
+/// [`crate::operations::dids::get`] answers `None` both for an identity the
+/// VTA does not hold and for one outside the caller's act scope. Only a caller
+/// whose act scope is unrestricted sees every identity, so only to it does
+/// `None` mean the identity is gone; to any other caller it stays
+/// [`IdentitySight::Unseen`], and nothing it is told tells the two apart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IdentitySight {
+    /// The VTA's own identity.
+    Own,
+    /// An identity the caller sees, recorded in this context (`None`: in no
+    /// context).
+    Seen(Option<String>),
+    /// No identity by this DID is held by the VTA. Only ever answered to a
+    /// caller with authority over every context.
+    Gone,
+    /// The caller cannot see the identity, whether or not the VTA holds it.
+    Unseen,
+}
+
+/// [`IdentitySight`] of `did`, as `auth` may be told it.
+pub async fn identity_sight(
     writer: &crate::operations::acl_v0_3::AttestationGrantWriter<'_>,
+    auth: &AuthClaims,
+    did: &str,
+) -> Result<IdentitySight, AppError> {
+    if writer.own_dids.iter().any(|o| o == did) {
+        return Ok(IdentitySight::Own);
+    }
+    // Out of the caller's sight, however the engine says so, is unknown here,
+    // never "not honoured" and never "gone"; absence is "gone" only to a
+    // caller from whom nothing the VTA holds is out of sight.
+    match crate::operations::dids::get(writer.stores, auth, did).await {
+        Ok(Some(summary)) => Ok(IdentitySight::Seen(summary.context_id)),
+        Ok(None) | Err(AppError::NotFound(_)) if auth.is_super_admin() => Ok(IdentitySight::Gone),
+        Ok(None) | Err(AppError::Forbidden(_)) | Err(AppError::NotFound(_)) => {
+            Ok(IdentitySight::Unseen)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// The refusal of a write that leaves `after` carrying a grant for `did`, an
+/// identity the VTA does not hold: no one holds `sign-attestation` for it, so
+/// no one can keep the grant (VTI-ACL-112), and the advice is to remove it —
+/// a write that only removes grants is never refused. Only for a caller
+/// [`identity_sight`] told the identity is gone.
+fn identity_gone(before: &AclEntry, after: &AclEntry, did: &str) -> AppError {
+    let fix = if before.attestation_grant_for(did).is_some() {
+        format!(
+            "Remove it; a write that only removes grants is never refused: {}",
+            remove_advice(&after.did, did)
+        )
+    } else {
+        "Leave it out of this write".to_string()
+    };
+    AppError::Forbidden(format!(
+        "{} would carry a sign-attestation grant for {did}, an identity this VTA does not hold \
+         (its record is deleted, or it was never created here). No administrator holds \
+         sign-attestation for it, so the grant can never be honoured and no write can keep it \
+         (VTI-ACL-053, VTI-ACL-112). {fix}",
+        after.did
+    ))
+}
+
+/// The command that removes `did`'s grant from `subject`'s entry: a write
+/// that only removes grants, which VTI-ACL-112 never refuses.
+pub fn remove_advice(subject: &str, did: &str) -> String {
+    format!("`pnm acl update {subject} --remove-attestation-grant {did}`")
+}
+
+/// Log each grant `after` keeps unchanged from `before` that is not honoured
+/// (VTI-ACL-112), with the writes that restore it — or, for a caller told the
+/// identity is gone, the one that removes it. Called by a write once it has
+/// landed, and once per write, never from inside its compare-and-swap loop: a
+/// write that is refused, or an attempt that lost a race, keeps nothing.
+/// Judged under the same exemptions as [`require_rewriter_holds_every_grant`]
+/// (a write that stated grants, not a revocation, not the offline principal).
+/// Best effort: a failed or unknown judgement is skipped, and nothing here
+/// refuses. Returns the identities it reported.
+#[allow(clippy::too_many_arguments)]
+pub async fn warn_kept_dead_grants(
+    writer: Option<&crate::operations::acl_v0_3::AttestationGrantWriter<'_>>,
     acl_ks: &KeyspaceHandle,
     auth: &AuthClaims,
     before: &AclEntry,
     after: &AclEntry,
-) {
+    kind: EntryWrite,
+    grants_stated: bool,
+) -> Vec<String> {
+    let mut reported = Vec::new();
+    let Some(writer) = writer else {
+        return reported;
+    };
+    if !grants_stated || kind == EntryWrite::Revocation || auth.is_local_cli_principal() {
+        return reported;
+    }
     for grant in &after.attestation_grants {
         if !before.attestation_grants.contains(grant) {
             continue;
         }
-        if let Ok(Some(false)) = grant_is_honoured(acl_ks, writer, auth, grant).await {
-            tracing::warn!(
-                subject = %after.did,
-                identity = %grant.did,
-                "write keeps a sign-attestation grant that is not honoured (VTI-ACL-112). {}",
-                restate_advice(&after.did, &grant.did)
-            );
-        }
+        let advice = match grant_standing(acl_ks, writer, auth, grant).await {
+            Ok(GrantStanding::NotHonoured) => restate_advice(&after.did, &grant.did),
+            Ok(GrantStanding::IdentityGone) => format!(
+                "This VTA holds no identity {}, so no write restores it; remove it: {}",
+                grant.did,
+                remove_advice(&after.did, &grant.did)
+            ),
+            _ => continue,
+        };
+        tracing::warn!(
+            subject = %after.did,
+            identity = %grant.did,
+            "write keeps a sign-attestation grant that is not honoured (VTI-ACL-112). {advice}"
+        );
+        reported.push(grant.did.clone());
     }
+    reported
 }
 
 /// Whether `before` and `after` carry grants for exactly the same identities,
@@ -313,63 +428,91 @@ fn same_grant_set(before: &AclEntry, after: &AclEntry) -> bool {
 /// A write that restates exactly the entry's grants and changes nothing else
 /// restores nothing: a grant the entry already carries keeps its writer
 /// (VTI-ACL-112). Where one of them is not honoured the write is refused,
-/// naming the two writes that do restore it, rather than succeeding silently.
-/// A grant whose identity the caller cannot see is not judged here.
+/// naming the two writes that do restore it, rather than succeeding silently —
+/// or, where the caller is told the identity is gone, the write that removes
+/// it. A grant whose identity the caller cannot see is not judged here.
 async fn require_no_silent_restatement(
     writer: &crate::operations::acl_v0_3::AttestationGrantWriter<'_>,
     acl_ks: &KeyspaceHandle,
     auth: &AuthClaims,
+    before: &AclEntry,
     after: &AclEntry,
 ) -> Result<(), AppError> {
     for grant in &after.attestation_grants {
-        if grant_is_honoured(acl_ks, writer, auth, grant).await? == Some(false) {
-            return Err(AppError::Forbidden(format!(
-                "{} already carries a sign-attestation grant for {}, and it is not honoured: the \
-                 entry that wrote it is gone or no longer holds sign-attestation for it \
-                 (VTI-ACL-112). {}",
-                after.did,
-                grant.did,
-                restate_advice(&after.did, &grant.did)
-            )));
+        match grant_standing(acl_ks, writer, auth, grant).await? {
+            GrantStanding::NotHonoured => {
+                return Err(AppError::Forbidden(format!(
+                    "{} already carries a sign-attestation grant for {}, and it is not honoured: \
+                     the entry that wrote it is gone or no longer holds sign-attestation for it \
+                     (VTI-ACL-112). {}",
+                    after.did,
+                    grant.did,
+                    restate_advice(&after.did, &grant.did)
+                )));
+            }
+            GrantStanding::IdentityGone => return Err(identity_gone(before, after, &grant.did)),
+            GrantStanding::Honoured | GrantStanding::Unknown => {}
         }
     }
     Ok(())
 }
 
+/// A grant's standing now, as `auth` may be told it (VTI-ACL-112).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrantStanding {
+    /// Its writing entry is found and holds `sign-attestation` for the identity.
+    Honoured,
+    /// Its writing entry is gone or no longer holds the capability.
+    NotHonoured,
+    /// The VTA holds no such identity: answered only to a caller with
+    /// authority over every context ([`IdentitySight::Gone`]).
+    IdentityGone,
+    /// The caller cannot see the identity.
+    Unknown,
+}
+
+async fn grant_standing(
+    acl_ks: &KeyspaceHandle,
+    writer: &crate::operations::acl_v0_3::AttestationGrantWriter<'_>,
+    auth: &AuthClaims,
+    grant: &AttestationGrant,
+) -> Result<GrantStanding, AppError> {
+    let (own, context) = match identity_sight(writer, auth, &grant.did).await? {
+        IdentitySight::Own => (true, None),
+        IdentitySight::Seen(context) => (false, context),
+        IdentitySight::Gone => return Ok(GrantStanding::IdentityGone),
+        IdentitySight::Unseen => return Ok(GrantStanding::Unknown),
+    };
+    let Some(w) = writing_entry(acl_ks, grant).await? else {
+        return Ok(GrantStanding::NotHonoured);
+    };
+    let now = crate::auth::session::now_epoch();
+    Ok(
+        if holds_sign_attestation(&w, own, context.as_deref(), now) {
+            GrantStanding::Honoured
+        } else {
+            GrantStanding::NotHonoured
+        },
+    )
+}
+
 /// Whether `grant` is honoured now: its writing entry is found and holds
 /// `sign-attestation` for the identity (VTI-ACL-112). `None` when the
 /// identity is not the VTA's own and `auth` cannot see it, so its context is
-/// unknown here: callers never refuse on that.
+/// unknown here: callers never refuse on that. A grant for an identity the
+/// VTA does not hold is never honoured; that is `Some(false)` only to a caller
+/// with authority over every context, and `None` to any other.
 pub async fn grant_is_honoured(
     acl_ks: &KeyspaceHandle,
     writer: &crate::operations::acl_v0_3::AttestationGrantWriter<'_>,
     auth: &AuthClaims,
     grant: &AttestationGrant,
 ) -> Result<Option<bool>, AppError> {
-    let own = writer.own_dids.iter().any(|o| o == &grant.did);
-    let context = if own {
-        None
-    } else {
-        // Out of the caller's sight, however the engine says so, is unknown
-        // here, never "not honoured".
-        match crate::operations::dids::get(writer.stores, auth, &grant.did).await {
-            Ok(Some(summary)) => summary.context_id,
-            Ok(None) | Err(AppError::Forbidden(_)) | Err(AppError::NotFound(_)) => {
-                return Ok(None);
-            }
-            Err(e) => return Err(e),
-        }
-    };
-    let Some(w) = writing_entry(acl_ks, grant).await? else {
-        return Ok(Some(false));
-    };
-    let now = crate::auth::session::now_epoch();
-    Ok(Some(holds_sign_attestation(
-        &w,
-        own,
-        context.as_deref(),
-        now,
-    )))
+    Ok(match grant_standing(acl_ks, writer, auth, grant).await? {
+        GrantStanding::Honoured => Some(true),
+        GrantStanding::NotHonoured | GrantStanding::IdentityGone => Some(false),
+        GrantStanding::Unknown => None,
+    })
 }
 
 /// How to restore a grant that is not honoured (VTI-ACL-112): a grant for an

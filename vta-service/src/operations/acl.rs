@@ -1509,7 +1509,7 @@ async fn update_acl_as(
     // checked writes nothing. In-process writers of this entry take turns.
     let _lock = vti_common::acl::lock_acl_entry(did).await;
     let mut retry = vti_common::acl::AclWriteRetry::privilege_reducing();
-    let (entry, purposes_narrowed) = loop {
+    let (entry, purposes_narrowed, landed_over) = loop {
         let params = params.clone();
         let (mut entry, expected) = vti_common::acl::get_acl_entry_with_bytes(acl_ks, did)
             .await?
@@ -1737,12 +1737,26 @@ async fn update_acl_as(
         )
         .await?
         {
-            break (entry, purposes_narrowed);
+            break (entry, purposes_narrowed, before);
         }
         if !retry.another() {
             return Err(retry.exhausted(did));
         }
     };
+
+    // A grant the landed write keeps that is not honoured is reported here,
+    // once, against the row the write replaced: never by an attempt that lost
+    // a race, nor by a write that was refused (VTI-ACL-112). Best effort.
+    super::attestation_grants::warn_kept_dead_grants(
+        attestation,
+        acl_ks,
+        auth,
+        &landed_over,
+        &entry,
+        kind,
+        params.attestation_grants.is_some(),
+    )
+    .await;
 
     info!(channel, did = %did, "ACL entry updated");
     audit!(
