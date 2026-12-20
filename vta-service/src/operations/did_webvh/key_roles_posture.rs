@@ -40,6 +40,7 @@ use vta_key_roles::{RoleKey, registry};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
+use super::holder_guard::{self, Break, Family, redeliver_after};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
     commitment_of, committed_update_key, read_head, refuse_in_flight,
@@ -405,6 +406,44 @@ async fn set(
             ),
             details: Some(json!({ "missing": ["key assurance level 2"] })),
         });
+    }
+    // Lowering a posture retires the keys the higher one published —
+    // an ML-KEM or hybrid key a holder outside this VTA decrypts with — in
+    // the entry that publishes the change (VTI-KEY-233, VTI-KEY-231;
+    // `holder_guard`). At the preview and again at the apply.
+    let retired: Vec<String> = change
+        .roles
+        .iter()
+        .filter(|r| holder_guard::holder_may_hold(r.role))
+        .flat_map(|r| {
+            r.retire.iter().map(move |k| {
+                format!(
+                    "{} ({} in `{}`)",
+                    k.verification_method.as_deref().unwrap_or("a key"),
+                    k.key_type,
+                    r.role
+                )
+            })
+        })
+        .collect();
+    if !retired.is_empty() {
+        holder_guard::check(
+            deps.guard_stores(),
+            Family::Dids,
+            &auth.did,
+            did,
+            &log_did,
+            raw,
+            Break::Planned {
+                what: format!(
+                    "moving it to `{}` retires {}",
+                    request.posture,
+                    retired.join(", ")
+                ),
+                safe: redeliver_after("a posture change"),
+            },
+        )
+        .await?;
     }
 
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {

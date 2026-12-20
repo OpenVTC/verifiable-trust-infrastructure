@@ -3497,3 +3497,8 @@ mod retire;
 // `vta/dids/keys/revoke` (key-roles step 10c) shares this harness.
 #[path = "dids_keys_revoke_tests.rs"]
 mod revoke;
+
+// The interim held-key guard (VTI-KEY-230, VTI-KEY-231, VTI-KEY-233) shares
+// this harness.
+#[path = "dids_held_key_guard_tests.rs"]
+mod held;

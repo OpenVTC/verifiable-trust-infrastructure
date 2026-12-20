@@ -509,9 +509,18 @@ async fn a_tsp_service_gets_the_mlkem768x25519_key_and_its_secret_is_provisioned
         "{wire}"
     );
 
-    // Down: retired for good, and the member that named it goes.
-    h.set(&sa, json!({ "did": did, "posture": "classical" }))
-        .await;
+    // Down: retired for good, and the member that named it goes. The secrets
+    // were just released, so the DID is held elsewhere and the break is
+    // acknowledged (VTI-KEY-233).
+    h.set(
+        &sa,
+        json!({
+            "did": did,
+            "posture": "classical",
+            "ext": { "org.openvtc.holder-break": { "acknowledge": true } },
+        }),
+    )
+    .await;
     let doc = h.document(&did).await;
     assert!(vta_key_roles::posture::tsp_key_id(&doc).is_none(), "{doc}");
     assert!(doc["service"][0].get("encryptionKey").is_none(), "{doc}");
@@ -878,5 +887,50 @@ async fn a_hybrid_dids_ed25519_trust_task_requests_are_accepted_and_replies_unch
     assert_eq!(
         before["proof"]["verificationMethod"], after["proof"]["verificationMethod"],
         "the same signing key"
+    );
+}
+
+/// VTI-KEY-233, VTI-KEY-231 (`operations::did_webvh::holder_guard`):
+/// lowering the posture of a DID held outside this VTA retires the key its
+/// holder decrypts with, so it is refused unless acknowledged
+/// (`ext["org.openvtc.holder-break"]`), audited when it is; on the mediator's
+/// DID it is refused whatever the acknowledgement. Raising one retires
+/// nothing and is not held up.
+#[tokio::test]
+async fn vti_key_233_lowering_a_held_dids_posture_needs_the_acknowledgement() {
+    use crate::operations::did_webvh::holder_guard::Family;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.with_didcomm(&sa).await;
+    crate::operations::collection::mark_provisioned(&h.state.collection_ks, &did)
+        .await
+        .unwrap();
+    h.set(&sa, json!({ "did": did, "posture": "hybrid" })).await;
+
+    let lower = json!({ "did": did, "posture": "classical", "dryRun": true });
+    let b = h.call(&sa, lower.clone()).await;
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
+    let message = b["payload"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("{}:", Family::Dids.held_elsewhere())),
+        "{b}"
+    );
+
+    let mut acknowledged = lower.clone();
+    acknowledged["ext"] = json!({ "org.openvtc.holder-break": { "acknowledge": true } });
+    let b = h.call(&sa, acknowledged.clone()).await;
+    assert!(b["payload"]["preview"].is_object(), "{b}");
+    assert!(h.audit_text().await.contains("did.keys.holder_break"));
+
+    h.state.config.write().await.messaging =
+        Some(serde_json::from_value(json!({ "mediator_did": did })).unwrap());
+    let b = h.call(&sa, acknowledged).await;
+    assert!(
+        b["payload"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&format!("{}:", Family::Dids.would_strand_transport())),
+        "{b}"
     );
 }
