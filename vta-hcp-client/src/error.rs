@@ -93,6 +93,9 @@ pub enum EndReason {
     /// [`HANDED_OVER_LIFETIME`](crate::one_scan::HANDED_OVER_LIFETIME): the
     /// person declined, or never decided. A decline pushes nothing.
     NoPush,
+    /// A grant kept across a restart could not be read back, or named another
+    /// VTA or grant, so nothing is presented under it.
+    Unreadable,
 }
 
 impl fmt::Display for EndReason {
@@ -106,6 +109,7 @@ impl fmt::Display for EndReason {
             Self::TokenRefused { code } => write!(f, "token refused ({code})"),
             Self::CodeExpired => f.write_str("the code expired before the VTA fetched the request"),
             Self::NoPush => f.write_str("no grant was pushed for the request handed over"),
+            Self::Unreadable => f.write_str("its kept record could not be read"),
         }
     }
 }

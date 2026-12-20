@@ -71,6 +71,18 @@
 //! `noticeId` ([`NoticeLog`]), answers every attempt with the empty
 //! `#response`, and then tells the host ([`HcpObserver`]).
 //!
+//! # Surviving a restart
+//!
+//! Given a [`GrantStore`] ([`HcpConfig::with_grant_store`]), the client keeps
+//! each grant in `vta-sdk`'s sealed-record store, written before the grant is
+//! reported as granted, and [`HcpClient::restore_grants`] takes them back in a
+//! new client: a temporary grant is used again until it expires, but only
+//! after the VTA has answered under it (`hcp/grants/read-own`), so a
+//! revocation made while the client was down ends the handle. A persistent
+//! grant's record holds no token; the client's key renews it. On a plaintext
+//! file backend nothing is written without a seal key, and after a restart
+//! the person connects again.
+//!
 //! # One-scan starts
 //!
 //! A site can start without sending a request first
@@ -99,6 +111,7 @@
 mod client;
 mod config;
 mod error;
+mod grants;
 mod observe;
 pub mod one_scan;
 mod token;
@@ -108,6 +121,7 @@ mod wire;
 pub use client::{Answer, GrantInfo, GrantStatus, HcpClient, Offer, QueryArgs};
 pub use config::{ClientSecrets, HcpConfig, session_key};
 pub use error::{EndReason, HcpError, Operation};
+pub use grants::{GrantRecord, GrantStore, GrantStoreError};
 pub use observe::{HcpEvent, HcpObserver, MemNoticeLog, NoticeLog};
 pub use one_scan::FetchCode;
 pub use token::scrub;

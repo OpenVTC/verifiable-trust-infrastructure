@@ -44,6 +44,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 vta-sdk = { path = "../vta-sdk", features = ["session", "tsp", "acl-setup", "test-support"] }
+tempfile = { workspace = true }
 
 [lints]
 workspace = true
