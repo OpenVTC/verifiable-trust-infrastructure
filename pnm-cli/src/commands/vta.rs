@@ -337,6 +337,7 @@ fn print_local_only_notice(slug: &str, client_did: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::VtaConfig;
 
     /// A malformed `--check` is refused by the validation `run_offline` runs
     /// before any connection, as a configuration error (exit 4) — never as an
@@ -358,7 +359,6 @@ mod tests {
             crate::exit::CONFIG
         );
     }
-    use crate::config::VtaConfig;
 
     fn config_with(vta_did: Option<&str>) -> PnmConfig {
         let mut config = PnmConfig::default();
