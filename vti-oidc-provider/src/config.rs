@@ -481,7 +481,20 @@ impl ProviderConfig {
             match c.email.as_str() {
                 "none" => {}
                 "synthetic" => match &c.synthetic_email_domain {
-                    Some(d) if is_domain(d) => {}
+                    Some(d) if is_domain(d) => {
+                        // Never a domain the app's own people have real
+                        // addresses in: its host, or a parent of it.
+                        let d = d.to_ascii_lowercase();
+                        if let Some(host) = hosts.iter().find(|h| {
+                            let h = h.to_ascii_lowercase();
+                            h == d || h.ends_with(&format!(".{d}"))
+                        }) {
+                            errors.push(format!(
+                                "{who}: synthetic_email_domain {d:?} is the domain of the app ({host}) \
+                                 or a parent of it; use a domain of its own, such as users.<issuer host>"
+                            ));
+                        }
+                    }
                     Some(d) => errors.push(format!(
                         "{who}: synthetic_email_domain must be a domain name (got {d:?})"
                     )),

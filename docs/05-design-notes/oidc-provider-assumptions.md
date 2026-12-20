@@ -5,6 +5,7 @@ says "stop and ask" or leaves a detail open, the implementer makes the most reas
 with where it is used, the reason, and a same-tier fallback. Each entry is open to correction in review.
 
 Last updated: 2026-12-19 (tasks 1a, 1b, 1b', 1c, 1d, their integration and the 1e lab run).
+Last updated: 2026-12-19 (tasks 1a, 1b, 1b', 1c, 1d, their integration, and step 2).
 
 **What was investigated, and what was assumed.** Read and checked against the code: the `vti-witness` setup, keyring and
 configuration patterns; the `vtc-service` `keys request` / `refresh` pattern; the template renderer, its validator and the
@@ -535,3 +536,49 @@ second refused over REST (F4).
 - **Assumption:** the case run works around F3 so the other cases can run, and records F3 as its own failing case (C03b).
 - **Reason:** with the cache only refreshed by `decide`, a DID added after start cannot sign in.
 - **Fallback:** restart `serve` after each allow-file edit.
+## Step 2: safe identity (S entries)
+
+Investigated: the claim builder (`OpState::person`, `id_token_claims`, `add_profile_claims`), the session row and
+`live_session`, the CSP and asset pattern of `signin.rs`, the config validator. Run: the whole crate's tests.
+
+### S1. The synthetic domain is never the app's own domain or a parent of it
+
+- **Where:** `config.rs` (`check_clients`), test `a_synthetic_email_domain_is_never_the_apps_own_domain_or_its_parent`; the
+  claim table in `tests/safe_identity.rs`.
+- **Assumption:** plan 2b says "the synthetic address never in a configured real domain" and the note says it lives "under a
+  domain the operator owns". The config has no list of real domains, so a "real domain" is taken to be the host of one of
+  the client's own redirect URIs or any parent of it (a person at an app on `app.example.org` has, or may have, an address
+  at `app.example.org` or `example.org`). `provider.toml` that sets such a `synthetic_email_domain` is refused at load.
+  A subdomain of those (`users.signin.example.org`, the note's example) is accepted.
+- **Reason:** the only way for the provider to know a real domain without a new setting. A new setting
+  (`real_email_domains`) would be a configuration change the plan does not list.
+- **Fallback:** a `real_email_domains` list per client that `check` compares against, with the redirect-host rule as its
+  default.
+
+### S2. What `/link` shows and how it refuses
+
+- **Where:** `op/link.rs`, `op/authorize.rs` (`live_session` and `LiveSession` made `pub(super)`).
+- **Assumption:** (a) the app's "name" is its `client_id` (as D7a; there is no display-name setting); (b) every configured
+  client is listed, not only the ones the person has confirmed, because the administrator needs the `sub` before the first
+  sign-in to an app; (c) "fresh" is `now - session.auth_time <= 600` (the sign-in that made the session, not the latest use
+  of it), and the session must also be live and admitted (as `/authorize`); (d) anything else (no cookie, an old, ended
+  or removed-person session, `session_max_secs = 0`) is the same `403` page that names no `sub`, so the page does not
+  tell which; (e) the copy button needs a script, so `/link/link.js` is served under the page's own policy
+  (`script-src 'self'`), the button is hidden until the script runs, and the `sub` is selectable text without it; the
+  page reuses `/signin/signin.css`; (f) `GET` only.
+- **Reason:** keeps the page to one source of the person (the session) and the claims code (`OpState::sub_for`).
+- **Fallback:** show only confirmed clients; or a `display_name` setting on the client.
+
+### S3. The relying-party fixture and the test harness
+
+- **Where:** `tests/relying_party/mod.rs`, `tests/safe_identity.rs`.
+- **Assumption:** the fixture is a plain Rust struct (accounts with an email, (issuer, `sub`) links, a sign-in that matches by
+  link and then by `email`, with and without requiring `email_verified`), driven by the real flow's ID token merged with
+  the `/userinfo` answer. `tests/safe_identity.rs` carries a trimmed copy of `tests/oidc.rs`'s harness instead of sharing it,
+  so this step does not edit the file other steps touch.
+- **Fallback:** move the harness to `tests/support/` and share it.
+
+### S4. Tools
+
+- `cargo nextest` is not installed; `cargo test -p vti-oidc-provider --no-fail-fast` ran the same tests. `cargo-deny` was
+  installed into the task's temporary directory if it was missing.

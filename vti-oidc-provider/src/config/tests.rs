@@ -269,6 +269,24 @@ fn a_synthetic_email_needs_its_domain() {
 }
 
 #[test]
+fn a_synthetic_email_domain_is_never_the_apps_own_domain_or_its_parent() {
+    let raw = format!("{BASE}{CLIENT}email = \"synthetic\"\n");
+    // CLIENT's redirect URI is on app.example.org.
+    for domain in ["app.example.org", "example.org", "APP.example.org"] {
+        let bad = format!("{raw}synthetic_email_domain = \"{domain}\"\n");
+        assert!(err_of(&bad).contains("domain of the app"), "{domain}");
+    }
+    for domain in [
+        "users.signin.example.org",
+        "example.com",
+        "xapp.example.org",
+    ] {
+        let ok = format!("{raw}synthetic_email_domain = \"{domain}\"\n");
+        parse(&ok).unwrap_or_else(|e| panic!("{domain}: {e}"));
+    }
+}
+
+#[test]
 fn token_lifetimes_are_bounded() {
     let raw = format!(
         "{BASE}[tokens]\ncode_ttl_secs = 0\nrefresh_token_max_secs = 99999\nsession_max_secs = 0\n"

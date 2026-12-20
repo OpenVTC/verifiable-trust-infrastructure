@@ -6,6 +6,7 @@
 //! | `GET`/`POST /authorize`, `GET`/`POST /authorize/resume` | [`authorize`] |
 //! | `POST /token` | [`token`] |
 //! | `GET`/`POST /userinfo` | [`userinfo`] |
+//! | `GET /link`, `GET /link/link.js` | [`link`] |
 //! | `clients new-secret` | [`clients`] |
 //!
 //! [`OpState`] is what they share: the configured clients, the store, admission,
@@ -38,6 +39,7 @@ pub mod authorize;
 pub mod clients;
 pub mod discovery;
 pub mod errors;
+pub mod link;
 pub mod rows;
 pub mod token;
 pub mod userinfo;
@@ -298,6 +300,8 @@ pub fn router(state: Arc<OpState>) -> Router {
             "/authorize/resume",
             get(authorize::resume_get).post(authorize::resume_post),
         )
+        .route("/link", get(link::link_page))
+        .route(link::SCRIPT_PATH, get(link::link_script))
         .route("/token", post(token::token))
         .route(
             "/userinfo",

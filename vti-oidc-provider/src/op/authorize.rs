@@ -56,15 +56,15 @@ fn is_challenge(value: &str) -> bool {
 }
 
 /// A provider session the browser holds, and what admission says about it now.
-struct LiveSession {
+pub(super) struct LiveSession {
     cookie: String,
-    record: SessionRecord,
-    subject_key: String,
+    pub(super) record: SessionRecord,
+    pub(super) subject_key: String,
 }
 
 /// The session the browser's cookie names, if it is live and admission still
 /// admits its person (asked at every use; a removed DID's session is deleted).
-async fn live_session(
+pub(super) async fn live_session(
     st: &OpState,
     headers: &HeaderMap,
     now: u64,

@@ -7,11 +7,11 @@ Design: [`docs/05-design-notes/oidc-provider.md`](../docs/05-design-notes/oidc-p
 [`oidc-provider-plan.md`](../docs/05-design-notes/oidc-provider-plan.md). This crate is `publish = false` and not a
 default member of the workspace.
 
-**Status: tasks 1a, 1b, 1b', 1c and 1d.** The configuration, the allow list, the store, the keys and setup, the `auth/oob`
+**Status: tasks 1a, 1b, 1b', 1c, 1d, 2a and 2b.** The configuration, the allow list, the store, the keys and setup, the `auth/oob`
 door, the ID-token signer and the pairwise subject are in. The sign-in page (`web/`, a script with no dependencies and no
 build step) and the QR route `GET /signin/qr/<request id>` are in, and `serve` serves the page and the OIDC endpoints:
 discovery (`/.well-known/openid-configuration`), `/jwks.json`, `/authorize` and `/authorize/resume`, `/token` and
-`/userinfo`.
+`/userinfo`. The linking page `/link` and the claim rules of note §3.5 are in (step 2, below).
 
 ## Operator guide
 
@@ -99,7 +99,28 @@ vti-oidc-provider keys import --config provider.toml --bundle bundle.armor --dig
 The old ID-token public keys stay in the JWKS for `tokens.id_token_ttl_secs`, so tokens signed with them still verify. On
 suspicion of compromise add `--drop-old-keys`. Where the DID log is self-hosted, republish it, then start the provider.
 
-### 5. Backup
+### 5. Connecting existing accounts
+
+The provider never links accounts by email, and an app that does so would be wrong to trust it: the provider asserts no
+`email_verified` (not `true`, not `false`), sends no `email` unless the client is configured `email = "synthetic"`, and the
+synthetic address (`u-<32 hex>@<synthetic_email_domain>`) is unique per person and per app and never in a domain the app's
+people have real addresses in (`check` refuses a `synthetic_email_domain` that is the app's own host or a parent of it).
+So a person who signs in to an app that already has an account for them gets a **new** account, unless an administrator
+has connected the two. To connect them, by `sub`:
+
+1. The person signs in to any app with their wallet, then opens `https://<provider>/link` in the same browser. The page
+   works for ten minutes after the sign-in; later, sign in again. It shows, for each app, the person's `sub` for that
+   app, with a copy button, and the line "Give this code to the administrator of <app> to connect your existing account."
+   It shows nobody else's `sub` and no DID.
+2. The person gives that code to the administrator of the app.
+3. The administrator adds the link in the app: the account is identified by (issuer, `sub`) where the app's OpenID
+   Connect settings allow it (for `mod_auth_openidc`, map the `sub` claim; most apps have an "external identity" or
+   "link provider" field per user). Do not match on `email`.
+
+The `sub` is stable across a recorded DID rotation (note §3.6) and differs between apps on different sectors. Anyone who can
+write the app's link table can enter any of its accounts, which is the administrator's trust, not the provider's.
+
+### 6. Backup
 
 Nothing in the provider's store needs a backup. Back up the secret store (the subject secret above all: losing it changes
 every `sub`) and the allow list.
