@@ -37,7 +37,6 @@
 use std::time::Duration;
 
 use affinidi_messaging_mediator_common::did_identity::did_hash;
-use affinidi_messaging_mediator_common::store::MediatorStore;
 use affinidi_messaging_test_mediator::TestMediator;
 use ed25519_dalek::SigningKey;
 use vta_sdk::did_key::ed25519_multibase_pubkey;
