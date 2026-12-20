@@ -2,7 +2,7 @@
 name = "vta-sdk"
 description = "SDK for Verifiable Trust Agents operating in Verifiable Trust Communities"
 readme = "README.md"
-version = "0.115.0"
+version = "0.116.0"
 edition.workspace = true
 publish.workspace = true
 authors.workspace = true
@@ -43,7 +43,7 @@ specs-hcp = ["vti-specs/hcp"]
 # The draft `payments/*` family (its own authority; see `vti-specs`).
 specs-payments = ["vti-specs/payments"]
 # `rooms/*`.
-specs-rooms = ["vti-specs/rooms"]
+specs-rooms = ["vti-specs/rooms", "dep:vti-specs-rooms"]
 # In-process Trust-Task transport for tests (`client::loopback`). Lets a test
 # drive the real client methods and observe the payloads they build without a
 # VTA, a mediator, or a socket — the producer side was otherwise unreachable
@@ -401,7 +401,12 @@ didwebvh-rs = { workspace = true, optional = true }
 trust-tasks-rs = { workspace = true }
 # The families are this crate's `specs-*` features; none is on unless one is
 # asked for (the default asks for all of them).
-vti-specs = { path = "../vti-specs", version = "0.34", default-features = false }
+vti-specs = { path = "../vti-specs", version = "0.35", default-features = false }
+# Not used directly: it holds the floor for `vti-specs`' `rooms` family. The
+# client calls `rooms/owner/retire/0.1` (#3406), new in 0.17.1, and the
+# published `vti-specs` 0.34.0 only asks for `0.17`, so without this a build
+# from crates.io resolves 0.17.0 and fails to compile.
+vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.17.1", optional = true }
 # The TSP binding (`tsp` feature). Carries `ENVELOPE_TYPE` — the payload wrapper
 # every Trust-Task TSP frame must use — so `tsp_binding` takes the URI from the
 # crate that defines the binding rather than writing it out locally. A binding
@@ -518,3 +523,7 @@ syn = { workspace = true, features = ["full", "parsing", "extra-traits", "visit"
 
 [lints]
 workspace = true
+
+# `vti-specs-rooms` is declared only to hold its version floor (see its entry).
+[package.metadata.cargo-machete]
+ignored = ["vti-specs-rooms"]

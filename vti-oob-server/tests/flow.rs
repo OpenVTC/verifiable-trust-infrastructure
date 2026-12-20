@@ -18,6 +18,7 @@ use vti_common::auth::session::now_epoch;
 use vti_common::error::AppError;
 use vti_common::store::KeyspaceHandle;
 use vti_oob_server::delegation::{self, AlwaysLive, Delegation};
+use vti_oob_server::types::StepProof;
 use vti_oob_server::{
     Approved, Audience, Completion, Eligibility, Gate, HttpContext, OobHost, SignInEvent,
 };
@@ -51,6 +52,11 @@ struct NetworkHost {
     accepted: InMemoryAcceptedIds,
     approvers: HashSet<String>,
     audited: Mutex<Vec<String>>,
+    /// Whether this host may sign for `assertionMethod` (key assurance level
+    /// 1); `false` is a level-2 identity (VTI-KEY-087).
+    attested: bool,
+    /// `serves_attested_steps` fails (the level cannot be read).
+    level_unreadable: bool,
 }
 
 #[async_trait::async_trait]
@@ -69,8 +75,17 @@ impl OobHost for NetworkHost {
     async fn service_name(&self) -> Option<String> {
         Some("Example Network".into())
     }
-    async fn sign_step(&self, response: &mut Value) -> Result<(), String> {
-        response["proof"] = proof(SERVICE, "assertionMethod");
+    async fn serves_attested_steps(&self) -> Result<bool, String> {
+        if self.level_unreadable {
+            return Err("the key assurance level could not be read".into());
+        }
+        Ok(self.attested)
+    }
+    async fn sign_step(&self, response: &mut Value, how: StepProof) -> Result<(), String> {
+        if how == StepProof::Attestation && !self.attested {
+            return Err("no assertionMethod key in this process".into());
+        }
+        response["proof"] = proof(SERVICE, how.proof_purpose());
         Ok(())
     }
     async fn verify_authentication(&self, received: &Value) -> Result<String, AppError> {
@@ -147,6 +162,7 @@ fn did_key(seed: u8) -> String {
     )
 }
 
+/// The attested exchange's version of each task.
 fn t(task: &str) -> String {
     let version = match task {
         "request" | "claim" | "redeem" => "0.2",
@@ -156,10 +172,32 @@ fn t(task: &str) -> String {
     format!("{BASE}/{task}/{version}")
 }
 
+/// The operational exchange's version of each task (claim 0.4, prove 0.6,
+/// identify 0.2, respond 0.4, grant 0.4); the starter's are shared.
+fn t2(task: &str) -> String {
+    let version = match task {
+        "claim" | "respond" | "grant" => "0.4",
+        "prove" => "0.6",
+        "identify" | "request" | "redeem" => "0.2",
+        _ => "0.1",
+    };
+    format!("{BASE}/{task}/{version}")
+}
+
 fn doc(issuer: &str, task: &str, payload: Value, parent: Option<&str>, purpose: &str) -> Value {
+    typed(issuer, &t(task), payload, parent, purpose)
+}
+
+fn typed(
+    issuer: &str,
+    type_uri: &str,
+    payload: Value,
+    parent: Option<&str>,
+    purpose: &str,
+) -> Value {
     let mut d = json!({
         "id": format!("urn:uuid:{}", uuid_like()),
-        "type": t(task),
+        "type": type_uri,
         "issuer": issuer,
         "recipient": SERVICE,
         "issuedAt": vti_oob_server::rfc3339(now_epoch()),
@@ -219,6 +257,12 @@ fn code(v: &Value) -> &str {
 }
 
 async fn host(approvers: &[&str]) -> (NetworkHost, tempfile::TempDir) {
+    host_at(approvers, true).await
+}
+
+/// A host that may (`attested`, level 1) or may not (level 2) sign for
+/// `assertionMethod`.
+async fn host_at(approvers: &[&str], attested: bool) -> (NetworkHost, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
         data_dir: dir.path().to_path_buf(),
@@ -230,6 +274,8 @@ async fn host(approvers: &[&str]) -> (NetworkHost, tempfile::TempDir) {
             accepted: InMemoryAcceptedIds::default(),
             approvers: approvers.iter().map(|s| s.to_string()).collect(),
             audited: Mutex::new(Vec::new()),
+            attested,
+            level_unreadable: false,
         },
         dir,
     )
@@ -581,4 +627,720 @@ fn precheck_refuses_any_signer_but_an_ed25519_did_key() {
         vti_oob_server::precheck(&d, "https://trusttasks.org/spec/vtn/groups/register/0.1")
             .is_none()
     );
+}
+
+// ── The operational exchange (claim 0.4, prove 0.6, respond 0.4) ────────────
+
+/// Open a request from `browser`, claim it with `claim_type`, and read the
+/// number the browser is shown. Returns the request id, step 1 as signed and
+/// the claim's `id`.
+async fn open_and_claim(
+    h: &NetworkHost,
+    k_b: &str,
+    k_a: &str,
+    claim_type: &str,
+) -> (String, Value, String, String) {
+    let (r, _) = send(
+        h,
+        typed(
+            k_b,
+            &t("request"),
+            json!({ "purpose": "login", "mode": "scan" }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        Some(ORIGIN),
+    )
+    .await;
+    let id = r["payload"]["requestId"].as_str().unwrap().to_string();
+    let claim = typed(
+        k_a,
+        claim_type,
+        json!({ "requestId": id }),
+        Some(&id),
+        "authentication",
+    );
+    let claim_id = claim["id"].as_str().unwrap().to_string();
+    let (s1, _) = send(h, claim, "192.0.2.40", None).await;
+    let (p, _) = send(
+        h,
+        typed(
+            k_b,
+            &t("redeem"),
+            json!({ "requestId": id }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        Some(ORIGIN),
+    )
+    .await;
+    let number = p["payload"]["details"]["matchNumber"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_default();
+    (id, s1, claim_id, number)
+}
+
+/// The proof a signed reply carries, and that it answers `request_id`'s
+/// document from the lock key `k_a` (VTI-KEY-088: `recipient` is the lock
+/// key, `threadId` the request's `id`).
+fn assert_reply(reply: &Value, purpose: &str, k_a: &str, answers: &str) {
+    assert_eq!(reply["proof"]["proofPurpose"], purpose, "{reply}");
+    assert_eq!(reply["issuer"], SERVICE, "{reply}");
+    assert_eq!(reply["recipient"], k_a, "{reply}");
+    assert_eq!(reply["threadId"], answers, "{reply}");
+}
+
+/// A level-2 service (no `assertionMethod` key in the process) answers the
+/// whole operational exchange, every reply signed for `authentication` and
+/// addressed to the lock key (VTI-KEY-087, VTI-KEY-088; claim/0.4 service
+/// item 4, prove/0.6 service item 6).
+#[tokio::test]
+async fn vti_key_087_a_level_2_service_signs_in_with_the_operational_exchange() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (h, _dir) = host_at(&[alice], false).await;
+    let (k_b, k_a) = (did_key(11), did_key(12));
+
+    let (id, s1, claim_id, number) = open_and_claim(&h, &k_b, &k_a, &t2("claim")).await;
+    assert_eq!(s1["type"], format!("{}#response", t2("claim")), "{s1}");
+    assert_reply(&s1, "authentication", &k_a, &claim_id);
+    assert_eq!(s1["payload"]["purpose"], "login");
+    assert_eq!(number.len(), 2, "login keeps two digits");
+
+    let identify = typed(
+        alice,
+        &t2("identify"),
+        json!({ "requestId": id, "approverKey": k_a, "enteredNumber": number }),
+        None,
+        "authentication",
+    );
+    let prove = typed(
+        &k_a,
+        &t2("prove"),
+        json!({ "identify": identify }),
+        None,
+        "authentication",
+    );
+    let prove_id = prove["id"].as_str().unwrap().to_string();
+    let (s2, _) = send(&h, prove, "192.0.2.40", None).await;
+    assert_eq!(s2["type"], format!("{}#response", t2("prove")), "{s2}");
+    assert_reply(&s2, "authentication", &k_a, &prove_id);
+    assert_eq!(s2["payload"]["identifiedAs"], alice);
+    assert_eq!(s2["payload"]["signingScope"], json!([SCOPE]));
+    assert!(s2["payload"].get("client").is_none(), "login: no client");
+
+    let not_after = now_epoch() + 600;
+    let grant = typed(
+        alice,
+        &t2("grant"),
+        json!({
+            "requestId": id,
+            "purpose": "login",
+            "decision": "approve",
+            "sessionKey": k_b,
+            "approverKey": k_a,
+            "origin": ORIGIN,
+            "contextDigest": vti_oob_server::context_digest(&s2).unwrap(),
+            "sessionEndsAt": vti_oob_server::rfc3339(not_after),
+            "signingScope": [SCOPE],
+        }),
+        None,
+        "assertionMethod",
+    );
+    let respond = typed(
+        &k_a,
+        &t2("respond"),
+        json!({ "grant": grant }),
+        None,
+        "authentication",
+    );
+    let respond_id = respond["id"].as_str().unwrap().to_string();
+    let (rs, _) = send(&h, respond, "192.0.2.40", None).await;
+    assert_eq!(rs["payload"]["status"], "approved", "{rs}");
+    assert_eq!(rs["type"], format!("{}#response", t2("respond")));
+    assert_reply(&rs, "authentication", &k_a, &respond_id);
+
+    let (done, _) = send(
+        &h,
+        typed(
+            &k_b,
+            &t("redeem"),
+            json!({ "requestId": id }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        Some(ORIGIN),
+    )
+    .await;
+    assert_eq!(done["payload"]["subject"], alice, "{done}");
+    let armed = delegation::armed::<Delegation, _>(
+        &h.ks,
+        &k_b,
+        "https://trusttasks.org/spec/vtn/groups/register/0.1",
+        &AlwaysLive,
+    )
+    .await
+    .unwrap()
+    .expect("a grant/0.4 arms K_b like a grant/0.3");
+    assert_eq!(armed.approver_did, alice);
+    assert_eq!(
+        *h.audited.lock().unwrap(),
+        ["requested", "claimed", "proved", "approved", "redeemed"]
+    );
+}
+
+/// VTI-KEY-087: a level-2 service serves no version whose step 1 or step 2
+/// must verify under `assertionMethod`. `claim/0.2` and `prove/0.3` are
+/// refused as `unsupportedVersion` before anything is read or changed: the
+/// request a refused claim named can still be claimed with `claim/0.4`.
+#[tokio::test]
+async fn vti_key_087_a_level_2_service_refuses_the_attested_exchange_and_changes_nothing() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (h, _dir) = host_at(&[alice], false).await;
+    let (k_b, k_a) = (did_key(13), did_key(14));
+
+    let (id, refused, _, number) = open_and_claim(&h, &k_b, &k_a, &t("claim")).await;
+    assert_eq!(code(&refused), "unsupportedVersion", "{refused}");
+    assert!(number.is_empty(), "the request was not claimed");
+    let rec = vti_oob_server::load::<Only>(&h.ks, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.state, vti_oob_server::OobState::Pending);
+    assert!(rec.approver_key.is_none());
+
+    // The same request, claimed with the version this service serves.
+    let (s1, _) = send(
+        &h,
+        typed(
+            &k_a,
+            &t2("claim"),
+            json!({ "requestId": id }),
+            Some(&id),
+            "authentication",
+        ),
+        "192.0.2.40",
+        None,
+    )
+    .await;
+    assert_eq!(s1["proof"]["proofPurpose"], "authentication", "{s1}");
+
+    // A prove/0.3 on it is refused the same way, and the request stays claimed.
+    let identify = doc(
+        alice,
+        "identify",
+        json!({ "requestId": id, "approverKey": k_a, "enteredNumber": "00" }),
+        None,
+        "authentication",
+    );
+    let (p, _) = send(
+        &h,
+        doc(
+            &k_a,
+            "prove",
+            json!({ "identify": identify }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        None,
+    )
+    .await;
+    assert_eq!(code(&p), "unsupportedVersion", "{p}");
+    let rec = vti_oob_server::load::<Only>(&h.ks, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.state, vti_oob_server::OobState::Claimed);
+    assert_eq!(*h.audited.lock().unwrap(), ["requested", "claimed"]);
+}
+
+/// At level 1 both exchanges are served. The attested exchange's replies are
+/// signed for `assertionMethod`, as they always were, and the operational
+/// exchange's for `authentication`.
+#[tokio::test]
+async fn at_level_1_each_exchange_signs_its_steps_as_its_version_requires() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let (h, _dir) = host_at(&[], true).await;
+    let (k_b, k_a) = (did_key(15), did_key(16));
+    let (_, s1, claim_id, _) = open_and_claim(&h, &k_b, &k_a, &t("claim")).await;
+    assert_reply(&s1, "assertionMethod", &k_a, &claim_id);
+    let (k_b, k_a) = (did_key(17), did_key(18));
+    let (_, s1, claim_id, _) = open_and_claim(&h, &k_b, &k_a, &t2("claim")).await;
+    assert_reply(&s1, "authentication", &k_a, &claim_id);
+}
+
+/// Prove, grant and respond are versioned together (CONVENTIONS 0.2 §5 rules
+/// 3a, 3b): after `prove/0.3`, a `respond/0.4` carrying a `grant/0.4` is
+/// refused and the request declines; and a `grant/0.4` whose purpose is not
+/// the request's is a context mismatch (respond/0.4 item 3).
+#[tokio::test]
+async fn a_respond_carries_the_grant_version_step_2_was_offered_towards() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    for (claim_type, prove_type, identify_type, wrong_purpose) in [
+        (t("claim"), t("prove"), t("identify"), false),
+        (t2("claim"), t2("prove"), t2("identify"), true),
+    ] {
+        let (h, _dir) = host_at(&[alice], true).await;
+        let (k_b, k_a) = (did_key(19), did_key(20));
+        let (id, _, _, number) = open_and_claim(&h, &k_b, &k_a, &claim_type).await;
+        let identify = typed(
+            alice,
+            &identify_type,
+            json!({ "requestId": id, "approverKey": k_a, "enteredNumber": number }),
+            None,
+            "authentication",
+        );
+        let (s2, _) = send(
+            &h,
+            typed(
+                &k_a,
+                &prove_type,
+                json!({ "identify": identify }),
+                None,
+                "authentication",
+            ),
+            "192.0.2.40",
+            None,
+        )
+        .await;
+        assert_eq!(s2["payload"]["identifiedAs"], alice, "{s2}");
+        // After prove/0.3: a well-formed login grant/0.4. After prove/0.6: a
+        // grant/0.4 declining as `deviceEnrol`, which this request is not.
+        let payload = if wrong_purpose {
+            json!({
+                "requestId": id,
+                "purpose": "deviceEnrol",
+                "decision": "decline",
+                "sessionKey": k_b,
+                "approverKey": k_a,
+                "origin": ORIGIN,
+                "contextDigest": vti_oob_server::context_digest(&s2).unwrap(),
+            })
+        } else {
+            json!({
+                "requestId": id,
+                "purpose": "login",
+                "decision": "approve",
+                "sessionKey": k_b,
+                "approverKey": k_a,
+                "origin": ORIGIN,
+                "contextDigest": vti_oob_server::context_digest(&s2).unwrap(),
+                "sessionEndsAt": vti_oob_server::rfc3339(now_epoch() + 600),
+                "signingScope": [SCOPE],
+            })
+        };
+        let grant = typed(alice, &t2("grant"), payload, None, "assertionMethod");
+        let (rs, _) = send(
+            &h,
+            typed(
+                &k_a,
+                &t2("respond"),
+                json!({ "grant": grant }),
+                None,
+                "authentication",
+            ),
+            "192.0.2.40",
+            None,
+        )
+        .await;
+        let expected = if wrong_purpose {
+            "auth/oob/respond:contextMismatch"
+        } else {
+            "auth/oob:notAuthorized"
+        };
+        assert_eq!(code(&rs), expected, "{rs}");
+        let rec = vti_oob_server::load::<Only>(&h.ks, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.state, vti_oob_server::OobState::Declined);
+    }
+}
+
+/// Claim with `claim_type`, then prove with `prove_type` (and its identify),
+/// on host `h`. Returns the request id and the prove's answer.
+async fn claim_then_prove(
+    h: &NetworkHost,
+    alice: &str,
+    seeds: (u8, u8),
+    claim_type: &str,
+    prove_type: &str,
+    identify_type: &str,
+) -> (String, Value, String, String) {
+    let (k_b, k_a) = (did_key(seeds.0), did_key(seeds.1));
+    let (id, _, _, number) = open_and_claim(h, &k_b, &k_a, claim_type).await;
+    let identify = typed(
+        alice,
+        identify_type,
+        json!({ "requestId": id, "approverKey": k_a, "enteredNumber": number }),
+        None,
+        "authentication",
+    );
+    let (answer, _) = send(
+        h,
+        typed(
+            &k_a,
+            prove_type,
+            json!({ "identify": identify }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        None,
+    )
+    .await;
+    (id, answer, k_b, k_a)
+}
+
+/// The exchange is fixed at the claim: a prove of the other exchange is
+/// refused and declines the request, so one request never mixes step proofs.
+#[tokio::test]
+async fn the_exchange_is_fixed_at_the_claim() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    for (seeds, claim_type, prove_type, identify_type) in [
+        ((21, 22), t2("claim"), t("prove"), t("identify")),
+        ((23, 24), t("claim"), t2("prove"), t2("identify")),
+    ] {
+        let (h, _dir) = host_at(&[alice], true).await;
+        let (id, answer, _, _) =
+            claim_then_prove(&h, alice, seeds, &claim_type, &prove_type, &identify_type).await;
+        assert_eq!(code(&answer), "auth/oob:notAuthorized", "{answer}");
+        let rec = vti_oob_server::load::<Only>(&h.ks, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.state, vti_oob_server::OobState::Declined);
+    }
+}
+
+/// respond/0.3 belongs to the attested exchange: after prove/0.6 it is
+/// refused as `unsupportedVersion`, and at level 2 it is refused whatever
+/// the request; neither changes the request. Each refusal says what is
+/// served: at level 1, the one version this request is answered by; at
+/// level 2, the operational exchange (VTI-KEY-087).
+#[tokio::test]
+async fn respond_0_3_is_refused_as_unsupported_after_prove_0_6_and_at_level_2() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    for (seeds, attested) in [((25, 26), true), ((27, 28), false)] {
+        let (h, _dir) = host_at(&[alice], attested).await;
+        let (id, s2, k_b, k_a) = claim_then_prove(
+            &h,
+            alice,
+            seeds,
+            &t2("claim"),
+            &t2("prove"),
+            &t2("identify"),
+        )
+        .await;
+        assert_eq!(s2["payload"]["identifiedAs"], alice, "{s2}");
+        let grant = doc(
+            alice,
+            "grant",
+            json!({
+                "requestId": id,
+                "decision": "approve",
+                "sessionKey": k_b,
+                "approverKey": k_a,
+                "origin": ORIGIN,
+                "contextDigest": vti_oob_server::context_digest(&s2).unwrap(),
+                "sessionEndsAt": vti_oob_server::rfc3339(now_epoch() + 600),
+                "signingScope": [SCOPE],
+            }),
+            None,
+            "assertionMethod",
+        );
+        let (rs, _) = send(
+            &h,
+            doc(
+                &k_a,
+                "respond",
+                json!({ "grant": grant }),
+                None,
+                "authentication",
+            ),
+            "192.0.2.40",
+            None,
+        )
+        .await;
+        assert_eq!(code(&rs), "unsupportedVersion", "{rs}");
+        let message = rs["payload"]["message"].as_str().unwrap_or_default();
+        if attested {
+            // Level 1 serves respond/0.3, just not for this request.
+            assert!(
+                message.contains(&format!("identified with {}", t2("prove")))
+                    && message.contains(&format!("answered only by {}", t2("respond")))
+                    && message.contains(&t2("grant")),
+                "names the version this request is answered by: {rs}"
+            );
+            assert!(
+                !message.contains("answers only"),
+                "does not claim respond/0.3 is unserved: {rs}"
+            );
+        } else {
+            assert!(
+                message.contains(&format!(
+                    "answers only {}, {} and {}",
+                    t2("claim"),
+                    t2("prove"),
+                    t2("respond")
+                )),
+                "names the exchange served: {rs}"
+            );
+        }
+        let rec = vti_oob_server::load::<Only>(&h.ks, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.state, vti_oob_server::OobState::Identified);
+    }
+}
+
+/// VTI-KEY-087: a request begun with the attested exchange while the service
+/// was at level 1 cannot finish once it is at level 2. Its next attested
+/// step is refused as `unsupportedVersion` and changes nothing; a step of the
+/// operational exchange on it is the other exchange, refused and declined.
+/// It fails closed and is never accepted: the wallet starts again.
+#[tokio::test]
+async fn an_attested_request_in_flight_across_an_upgrade_to_level_2_fails_closed() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let load = |h: &NetworkHost, id: &str| {
+        let ks = h.ks.clone();
+        let id = id.to_string();
+        async move {
+            vti_oob_server::load::<Only>(&ks, &id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+
+    // Claimed with claim/0.2 at level 1; the service then moves to level 2.
+    let (mut h, _dir) = host_at(&[alice], true).await;
+    let (k_b, k_a) = (did_key(33), did_key(34));
+    let (id, s1, _, number) = open_and_claim(&h, &k_b, &k_a, &t("claim")).await;
+    assert_eq!(s1["proof"]["proofPurpose"], "assertionMethod", "{s1}");
+    h.attested = false;
+    let identify = doc(
+        alice,
+        "identify",
+        json!({ "requestId": id, "approverKey": k_a, "enteredNumber": number }),
+        None,
+        "authentication",
+    );
+    let (p, _) = send(
+        &h,
+        doc(
+            &k_a,
+            "prove",
+            json!({ "identify": identify }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        None,
+    )
+    .await;
+    assert_eq!(code(&p), "unsupportedVersion", "{p}");
+    assert_eq!(load(&h, &id).await.state, vti_oob_server::OobState::Claimed);
+    let identify = typed(
+        alice,
+        &t2("identify"),
+        json!({ "requestId": id, "approverKey": k_a, "enteredNumber": number }),
+        None,
+        "authentication",
+    );
+    let (p, _) = send(
+        &h,
+        typed(
+            &k_a,
+            &t2("prove"),
+            json!({ "identify": identify }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        None,
+    )
+    .await;
+    assert_eq!(code(&p), "auth/oob:notAuthorized", "{p}");
+    assert_eq!(
+        load(&h, &id).await.state,
+        vti_oob_server::OobState::Declined
+    );
+
+    // Identified with prove/0.3 at level 1; the service then moves to level 2.
+    let (mut h, _dir) = host_at(&[alice], true).await;
+    let (id, s2, k_b, k_a) = claim_then_prove(
+        &h,
+        alice,
+        (35, 36),
+        &t("claim"),
+        &t("prove"),
+        &t("identify"),
+    )
+    .await;
+    assert_eq!(s2["payload"]["identifiedAs"], alice, "{s2}");
+    h.attested = false;
+    let grant = |task: &str, purpose: Option<&str>| {
+        let mut payload = json!({
+            "requestId": id,
+            "decision": "approve",
+            "sessionKey": k_b,
+            "approverKey": k_a,
+            "origin": ORIGIN,
+            "contextDigest": vti_oob_server::context_digest(&s2).unwrap(),
+            "sessionEndsAt": vti_oob_server::rfc3339(now_epoch() + 600),
+            "signingScope": [SCOPE],
+        });
+        if let Some(purpose) = purpose {
+            payload["purpose"] = json!(purpose);
+        }
+        typed(alice, task, payload, None, "assertionMethod")
+    };
+    let (rs, _) = send(
+        &h,
+        doc(
+            &k_a,
+            "respond",
+            json!({ "grant": grant(&t("grant"), None) }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        None,
+    )
+    .await;
+    assert_eq!(code(&rs), "unsupportedVersion", "{rs}");
+    assert_eq!(
+        load(&h, &id).await.state,
+        vti_oob_server::OobState::Identified
+    );
+    let (rs, _) = send(
+        &h,
+        typed(
+            &k_a,
+            &t2("respond"),
+            json!({ "grant": grant(&t2("grant"), Some("login")) }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        None,
+    )
+    .await;
+    assert_eq!(code(&rs), "auth/oob:notAuthorized", "{rs}");
+    assert_eq!(
+        load(&h, &id).await.state,
+        vti_oob_server::OobState::Declined
+    );
+}
+
+/// A cancel of a request nobody has claimed — no step signed yet — is signed
+/// for `assertionMethod` at level 1, as it always was, and for
+/// `authentication` at level 2, where no `assertionMethod` reply is made
+/// (VTI-KEY-081).
+#[tokio::test]
+async fn an_unclaimed_cancel_is_signed_by_level() {
+    for (seed, attested, purpose) in [(29, true, "assertionMethod"), (30, false, "authentication")]
+    {
+        let (h, _dir) = host_at(&[], attested).await;
+        let k_b = did_key(seed);
+        let (r, _) = send(
+            &h,
+            doc(
+                &k_b,
+                "request",
+                json!({ "purpose": "login", "mode": "scan" }),
+                None,
+                "authentication",
+            ),
+            "192.0.2.50",
+            Some(ORIGIN),
+        )
+        .await;
+        let id = r["payload"]["requestId"].as_str().unwrap().to_string();
+        let cancel = doc(
+            &k_b,
+            "cancel",
+            json!({ "requestId": id }),
+            None,
+            "authentication",
+        );
+        let cancel_id = cancel["id"].as_str().unwrap().to_string();
+        let (c, _) = send(&h, cancel, "192.0.2.50", Some(ORIGIN)).await;
+        assert_eq!(c["payload"]["status"], "cancelled", "{c}");
+        assert_reply(&c, purpose, &k_b, &cancel_id);
+    }
+}
+
+/// A service whose level cannot be read fails closed: claim/0.2 and
+/// prove/0.3 answer `internalError`, change nothing and audit nothing.
+#[tokio::test]
+async fn an_unreadable_level_refuses_the_attested_exchange_and_changes_nothing() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], true).await;
+    h.level_unreadable = true;
+    let (k_b, k_a) = (did_key(31), did_key(32));
+    let (id, refused, _, _) = open_and_claim(&h, &k_b, &k_a, &t("claim")).await;
+    assert_eq!(code(&refused), "internalError", "{refused}");
+    let rec = vti_oob_server::load::<Only>(&h.ks, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.state, vti_oob_server::OobState::Pending);
+    assert_eq!(*h.audited.lock().unwrap(), ["requested"]);
+
+    // Claimed with claim/0.4 (which never asks), then prove/0.3.
+    let (s1, _) = send(
+        &h,
+        typed(
+            &k_a,
+            &t2("claim"),
+            json!({ "requestId": id }),
+            Some(&id),
+            "authentication",
+        ),
+        "192.0.2.40",
+        None,
+    )
+    .await;
+    assert_eq!(s1["proof"]["proofPurpose"], "authentication", "{s1}");
+    let identify = doc(
+        alice,
+        "identify",
+        json!({ "requestId": id, "approverKey": k_a, "enteredNumber": "00" }),
+        None,
+        "authentication",
+    );
+    let (p, _) = send(
+        &h,
+        doc(
+            &k_a,
+            "prove",
+            json!({ "identify": identify }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        None,
+    )
+    .await;
+    assert_eq!(code(&p), "internalError", "{p}");
+    let rec = vti_oob_server::load::<Only>(&h.ks, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.state, vti_oob_server::OobState::Claimed);
+    assert_eq!(*h.audited.lock().unwrap(), ["requested", "claimed"]);
 }

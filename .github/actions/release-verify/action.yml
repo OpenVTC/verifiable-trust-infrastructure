@@ -1,0 +1,135 @@
+name: Release verify (no credentials)
+description: >
+  Package and verify-build every crate a release would publish
+  (scripts/release-verify.py verify), or the one recovery crate. Shared by
+  publish.yml's `Release-plz verify (no credentials)` after a Release PR
+  merges and ci.yml's `release verify (no credentials)` on the Release PR
+  itself, so both run exactly the same steps.
+
+# Where it may run (SEC-4254). Every dependency's build script and proc macro
+# runs in the verify build, so the calling job must hold no environment, no
+# secret, no `id-token: write` and nothing beyond `contents: read`.
+# release-verify.py refuses to run if an OIDC request variable or a registry
+# token is in its environment.
+#
+# The repository must be checked out first: this action lives in it.
+#
+# The verify build is a dev build of each crate's whole dependency tree, and
+# nothing it produces is kept: it exists to prove the packaged crate compiles
+# against what crates.io resolves (#1795, #1888). Debuginfo and incremental
+# state cannot change that answer, and debuginfo is a large share of the
+# compile, link time and memory of a tree this size (trust-tasks-rs peaks
+# above 10 GB), so the verify step turns both off.
+#
+# No build cache, measured on 2026-10-28: the repository's 25 GB cache
+# allowance held 25.7 GB of main's CI caches, so a multi-GB cache of this tree
+# would evict CI's own (cold `Test (workspace)` is ~28 min against a 30-minute
+# budget; scripts/prune-superseded-caches.py), to be restored by one run per
+# release.
+inputs:
+  package:
+    description: >-
+      Verify only this crate (publish.yml's recovery dispatch). Empty: every
+      crate whose version is not on crates.io yet.
+    default: ""
+  build-bundles:
+    description: >-
+      "true": build the VTC web bundles here (the Release PR, whose CI run has
+      no `release-plz-prepare`). "false": download the `vtc-web-bundles`
+      artifact an earlier job of the same run uploaded (publish.yml).
+    default: "false"
+outputs:
+  crates:
+    description: The crates verified, space-separated (empty when none was pending).
+    value: ${{ steps.verify.outputs.crates }}
+runs:
+  using: composite
+  steps:
+    - name: Validate the recovery input
+      if: inputs.package != ''
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+      run: |
+        [[ "$PACKAGE" =~ ^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$ ]] \
+          || { echo "::error::package must be a crate name"; exit 1; }
+
+    - name: Install system dependencies
+      shell: bash
+      run: bash scripts/install-build-deps.sh
+
+    # rustup from the runner image, not dtolnay/rust-toolchain: that action
+    # offers only branch refs, so there is nothing immutable to pin. See the
+    # longer note in ci.yml.
+    - name: Install the Rust toolchain
+      shell: bash
+      run: bash scripts/install-rust-toolchain.sh
+
+    # The first publish of `vti-voting` (2026-10-22) killed the runner three
+    # pushes running, ~5 minutes into its verify build, with "The runner has
+    # received a shutdown signal" — the out-of-memory signature (a bare exit
+    # 143 or a lost runner, no message). Measured cold (a RUSTC_WRAPPER
+    # recording each rustc's peak RSS): `trust-tasks-rs` 0.33 peaks at
+    # 9.75 GB and 10.39 GB in the two rustc invocations that build it,
+    # everything else under 1.1 GB. Two of those at once do not fit in the
+    # runner's 16 GB + 4 GB swap.
+    - name: Give the verify build room to run
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo swapoff /mnt/swapfile || true
+        sudo rm -f /mnt/swapfile
+        sudo fallocate -l 12G /mnt/swapfile
+        sudo chmod 600 /mnt/swapfile
+        sudo mkswap /mnt/swapfile
+        sudo swapon /mnt/swapfile
+        free -h
+
+    # vtc-service's package carries its two web bundles pre-built, and they are
+    # gitignored output, so they exist only if something builds them first.
+    # In publish.yml `release-plz-prepare` does, for this job and the
+    # publishing job alike; on the Release PR they are built here. Node from
+    # the console's `.nvmrc`, as in ci.yml.
+    - name: Download the VTC web bundles
+      if: inputs.build-bundles != 'true'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: vtc-web-bundles
+        path: vtc-service/admin-ui
+    - if: inputs.build-bundles == 'true'
+      uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      with:
+        node-version-file: vtc-service/admin-ui/.nvmrc
+        cache: npm
+        cache-dependency-path: vtc-service/admin-ui/package-lock.json
+    - name: Build the VTC web bundles
+      if: inputs.build-bundles == 'true'
+      shell: bash
+      run: bash scripts/build-vtc-web-bundles.sh
+
+    # The same check as the publishing job's: the bundles are the only
+    # difference from the commit (node_modules is gitignored too), so
+    # `--allow-dirty` admits them and nothing else.
+    - name: Check the VTC web bundles
+      shell: bash
+      run: |
+        for bundle in dist dist-members; do
+          [ -f "vtc-service/admin-ui/$bundle/index.html" ] \
+            || { echo "::error::vtc-service/admin-ui/$bundle/index.html is missing"; exit 1; }
+        done
+        if [ -n "$(git status --porcelain)" ]; then
+          git status --porcelain
+          echo "::error::the tree differs from the commit beyond the gitignored web bundles"
+          exit 1
+        fi
+
+    # Every crate release-plz will publish (or the one recovery crate), in a
+    # single `cargo package`.
+    - name: Package and verify-build the crates to publish
+      id: verify
+      shell: bash
+      env:
+        PACKAGE: ${{ inputs.package }}
+        CARGO_PROFILE_DEV_DEBUG: "0"
+        CARGO_INCREMENTAL: "0"
+      run: python3 scripts/release-verify.py verify ${PACKAGE:+"$PACKAGE"}

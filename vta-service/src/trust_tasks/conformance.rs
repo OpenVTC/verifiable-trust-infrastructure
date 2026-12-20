@@ -6815,6 +6815,30 @@ fn table() -> Vec<(&'static str, Conformance)> {
             ),
         ),
         (
+            uris::TASK_ROOMS_OWNER_RETIRE_0_1,
+            checked!(
+                specs::rooms::owner::retire::v0_1::Payload,
+                specs::rooms::owner::retire::v0_1::Response,
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "signingKeyId": "room-northwind-signing",
+                    "hosts": ["did:webvh:example.com:northwind-community"],
+                    "reason": "The deal closed" }),
+                json!({ "roomId": "did:webvh:example.com:rooms:northwind",
+                    "retiredAt": "2026-10-16T09:29:58Z",
+                    "list": { "roomId": "did:webvh:example.com:rooms:northwind",
+                        "sequence": 2, "issuedAt": "2026-10-16T09:29:58Z",
+                        "entries": [{ "kind": "room", "revokedAt": "2026-10-16T09:29:58Z" }],
+                        "proof": { "type": "DataIntegrityProof" } },
+                    "head": { "sequence": 2,
+                        "digest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR" },
+                    "deliveries": [{ "host": "did:webvh:example.com:northwind-community",
+                        "outcome": "unreachable" }],
+                    "deactivation": { "method": "webvh",
+                        "logEntry": "{\"versionId\":\"3-Qm\"}",
+                        "serverless": true, "published": false } })
+            ),
+        ),
+        (
             uris::TASK_ROOMS_OWNER_GROUP_RENEW_0_2,
             checked!(
                 specs::rooms::owner::group::renew::v0_2::Payload,
@@ -8245,6 +8269,15 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::dids::posture::set::v1_0::Payload,
                 specs::vta::dids::posture::set::v1_0::Response,
+                request.clone(),
+                preview.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_POSTURE_SET_1_1,
+            checked!(
+                specs::vta::dids::posture::set::v1_1::Payload,
+                specs::vta::dids::posture::set::v1_1::Response,
                 request,
                 preview
             ),
@@ -8515,6 +8548,15 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::dids::keys::retire::v1_3::Payload,
                 specs::vta::dids::keys::retire::v1_3::Response,
+                mlkem_request.clone(),
+                mlkem_applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_RETIRE_1_5,
+            checked!(
+                specs::vta::dids::keys::retire::v1_5::Payload,
+                specs::vta::dids::keys::retire::v1_5::Response,
                 mlkem_request,
                 mlkem_applied
             ),
@@ -8680,6 +8722,15 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::dids::keys::revoke::v1_3::Payload,
                 specs::vta::dids::keys::revoke::v1_3::Response,
+                mlkem_request.clone(),
+                mlkem_applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_KEYS_REVOKE_1_5,
+            checked!(
+                specs::vta::dids::keys::revoke::v1_5::Payload,
+                specs::vta::dids::keys::revoke::v1_5::Response,
                 mlkem_request,
                 mlkem_applied
             ),
@@ -8818,6 +8869,15 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::dids::upgrade::v1_3::Payload,
                 specs::vta::dids::upgrade::v1_3::Response,
+                request.clone(),
+                applied.clone()
+            ),
+        ));
+        t.push((
+            uris::TASK_VTA_DIDS_UPGRADE_1_5,
+            checked!(
+                specs::vta::dids::upgrade::v1_5::Payload,
+                specs::vta::dids::upgrade::v1_5::Response,
                 request,
                 applied
             ),
@@ -9287,6 +9347,42 @@ fn table() -> Vec<(&'static str, Conformance)> {
             checked!(
                 specs::vta::webvh::dids::update::v1_4::Payload,
                 specs::vta::webvh::dids::update::v1_4::Response,
+                vta_sdk::client::flatten_with_did(
+                    "did:webvh:scid:vta.example",
+                    &UpdateDidWebvhBody {
+                        xwing_key_agreement: Some(false),
+                        ml_kem_1024_key_agreement: Some(true),
+                        pq_hybrid_didcomm: Some(true),
+                        expected_version_id: Some("1-zPrior".into()),
+                        ..Default::default()
+                    },
+                )
+                .expect("the producer's own shaping succeeds"),
+                to_v(UpdateDidWebvhResultBody {
+                    did: "did:webvh:scid:vta.example".into(),
+                    new_version_id: "2-zVer".into(),
+                    new_scid: "scid".into(),
+                    new_log_entry: "{}".into(),
+                    update_keys_count: 1,
+                    pre_rotation_key_count: 2,
+                    serverless: false,
+                    scid_also_known_as: Some(true),
+                    scid_did_url: Some("did:scid:vh:1:scid?src=vta.example".into()),
+                    xwing_key_agreement: Some(false),
+                    xwing_verification_method: None,
+                    ml_kem_1024_key_agreement: Some(true),
+                    ml_kem_1024_verification_method: Some(
+                        "did:webvh:scid:vta.example#mlkem1024-0".into()
+                    ),
+                    pq_hybrid_didcomm: Some(true),
+                })
+            ),
+        ));
+        t.push((
+            uris::TASK_WEBVH_DIDS_UPDATE_1_5,
+            checked!(
+                specs::vta::webvh::dids::update::v1_5::Payload,
+                specs::vta::webvh::dids::update::v1_5::Response,
                 vta_sdk::client::flatten_with_did(
                     "did:webvh:scid:vta.example",
                     &UpdateDidWebvhBody {
@@ -12065,7 +12161,7 @@ fn did_summaries() -> Vec<Value> {
         method,
         context_id: Some("personal".into()),
         class: None,
-        level: 1,
+        level: Ok(1),
         primary: false,
         deactivated: false,
         server_id: None,
@@ -12097,7 +12193,11 @@ fn did_summaries() -> Vec<Value> {
     let mut key = base("did:key:z6Mkhold", "key");
     key.label = Some("holder".into());
     key.signing_key_id = Some("did:key:z6Mkhold#z6Mkhold".into());
-    vec![webvh.to_value(), webs.to_value(), key.to_value()]
+    vec![
+        webvh.to_value().unwrap(),
+        webs.to_value().unwrap(),
+        key.to_value().unwrap(),
+    ]
 }
 
 /// An ML-DSA-87 key's own `did:key`, the longest any key type has (3,552
@@ -12441,6 +12541,19 @@ fn webvh_and_context_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
                 json!({ "did": did, "newVersionId": "2-zVer", "newScid": "QmScid", "newLogEntry": "{}",
                   "updateKeysCount": 1, "preRotationKeyCount": 2, "serverless": false }),
                 parses::<wv::dids::rotate_keys::v1_0::Response>,
+            ),
+        ),
+        (
+            uris::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1,
+            (
+                json!({ "did": did }),
+                parses::<wv::dids::rotate_keys::v1_1::Payload>,
+                validates::<wv::dids::rotate_keys::v1_1::Payload>,
+            ),
+            (
+                json!({ "did": did, "newVersionId": "2-zVer", "newScid": "QmScid", "newLogEntry": "{}",
+                  "updateKeysCount": 1, "preRotationKeyCount": 2, "serverless": false }),
+                parses::<wv::dids::rotate_keys::v1_1::Response>,
             ),
         ),
         (

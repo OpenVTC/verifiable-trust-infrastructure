@@ -495,6 +495,7 @@ mod tests {
             expects: Vec::new(),
             retry_after: None,
             message: Some("1 more administrator(s) must approve".into()),
+            approve_request: None,
         };
         let held: CliResult = Err(Box::new(vta_sdk::error::VtaError::NextStep(Box::new(step))));
         assert!(held_for_approval(held).is_ok());

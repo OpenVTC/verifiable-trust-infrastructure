@@ -1,7 +1,7 @@
 [package]
 name = "vta-test-support"
 description = "A mock Verifiable Trust Agent for tests: a real VTA on a loopback port, an optional stub DID hosting service, and DIDComm/TSP through an embedded mediator"
-version = "0.27.0"
+version = "0.28.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
@@ -24,16 +24,16 @@ transport-harness = [
 
 [dependencies]
 # The VTA itself, with its in-crate fixtures (`test_support`) on.
-vta-service = { path = "../vta-service", version = "0.108", default-features = false, features = [
+vta-service = { path = "../vta-service", version = "0.109", default-features = false, features = [
     "test-support",
     "rest",
     "didcomm",
 ] }
 # `proof-verify`: the stub host verifies a request's proof against the
 # issuer's document as it serves it, as the real control plane does.
-vta-sdk = { path = "../vta-sdk", version = "0.115", features = ["proof-verify"] }
-vti-common = { path = "../vti-common", version = "0.91" }
-vti-specs = { path = "../vti-specs", version = "0.34" }
+vta-sdk = { path = "../vta-sdk", version = "0.116", features = ["proof-verify"] }
+vti-common = { path = "../vti-common", version = "0.92" }
+vti-specs = { path = "../vti-specs", version = "0.35" }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 affinidi-messaging-core = { workspace = true }
 affinidi-messaging-sdk = { workspace = true, optional = true }
@@ -59,6 +59,9 @@ tracing-subscriber = { workspace = true }
 wiremock = { workspace = true }
 # The REST client and the URL-direct provisioning the mock's own tests drive.
 vta-sdk = { path = "../vta-sdk", features = ["client", "provision-client"] }
+# `tests/cli_tasks.rs`: `pnm vta tasks` against a real VTA. Path-only, so
+# publishing strips it.
+vta-cli-common = { path = "../vta-cli-common" }
 
 [lints]
 workspace = true

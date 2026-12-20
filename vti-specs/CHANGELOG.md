@@ -2,6 +2,23 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.35.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-v0.34.0...vti-specs-v0.35.0) — 2026-12-19
+
+
+### Fixed
+
+- **vta-sdk**: Require vti-specs-rooms 0.17.1 for rooms/owner/retire ([#3412](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3412))
+
+* fix(vta-sdk): require vti-specs-rooms 0.17.1 for rooms/owner/retire
+
+  The 0.115.1 publish failed its package verify: vta-sdk calls
+  rooms/owner/retire/0.1 ([#3406](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3406)), new in vti-specs-rooms 0.17.1, but it
+  reaches that crate through the published vti-specs 0.34.0, whose `0.17`
+  floor resolved 0.17.0 and the build failed. vta-sdk now holds the
+  0.17.1 floor directly under specs-rooms, and vti-specs raises its own.
+
+
+
 ## [0.34.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-v0.33.0...vti-specs-v0.34.0) — 2026-12-18
 
 

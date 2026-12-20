@@ -70,7 +70,7 @@ Layer 1 (longest internal chain 1):
                            vti-specs-vtn
 
 Layer 2 (longest internal chain 2):
-  vta-sdk                → vta-signing, vti-specs
+  vta-sdk                → vta-signing, vti-specs, vti-specs-rooms
 
 Layer 3 (longest internal chain 3):
   vta-hcp-client         → vta-sdk
@@ -112,8 +112,8 @@ Layer 5 (longest internal chain 5):
                            vti-trust-task-server
 
 Layer 6 (longest internal chain 6):
-  vta-cli-common         → vta-sdk, vtc-client, vti-common, vti-rooms,
-                           vti-specs
+  vta-cli-common         → vta-key-roles, vta-sdk, vtc-client, vti-common,
+                           vti-rooms, vti-specs
   vta-keys               → vta-config, vta-sdk, vta-signing, vti-common,
                            vti-secrets
   vta-support            → vta-config, vta-keyspaces, vta-sdk, vti-common
@@ -568,7 +568,7 @@ docs — lives in the CLAUDE.md of the crate that owns it. **Read that entry
 before changing the flow.** When adding a flow, add its entry there and a
 line here.
 
-- **`vta-service/CLAUDE.md`**: VTA first-boot setup; Mediator connection; Delivery receipts and waking a device through its mediator; Admin credential cold-start; Deferred VTA-DID setup; TEE Mode B bootstrap; DIDComm challenge-response auth; Context + context-admin bootstrap; Provision-integration; Runtime service management; Sealed-transfer envelope format; Signing oracle; Cryptographic posture (`vta/dids/posture/set`); Approvals + task consent; External accounts; Room revocation; Hidden-vetting PCS engine; Witnessed party; Vault archival lifecycle; Backup / restore; Promote a serverless DID to a server-managed one; Provision a DID into a specific hosting domain; DID template management; A room's own profile; Room records: provenance, retention and prune, the epoch floor; Post-quantum member DIDs in `rooms/*`; Watching rooms for a client (`rooms/keys/watch`); Room scope on an ACL entry (`ext["org.openvtc.rooms"]`); A member's read marker (`rooms/keys/read-marker`); Held notifications (and deposit); Collection for the principal's identifiers (claims, per-context setting, operator suspension); The member's calendar (`vta/calendar/*`: sync, reminders, feeds, receipts); Calendar connectors (`vta/calendar/connectors/*`: Google, Microsoft by a redirect or a device code, CalDAV, busy time from a private iCal address); Events hosted by a person (`vta/events/*`); Finding a time with contacts (`vta/findtime/*`); HCP provider (`hcp/*`, feature `hcp`); Agent payments (`payments/*`, feature `payments`).
+- **`vta-service/CLAUDE.md`**: VTA first-boot setup; Mediator connection; Delivery receipts and waking a device through its mediator; Admin credential cold-start; Deferred VTA-DID setup; TEE Mode B bootstrap; DIDComm challenge-response auth; Context + context-admin bootstrap; Provision-integration; Runtime service management; Sealed-transfer envelope format; Signing oracle; Cryptographic posture (`vta/dids/posture/set`); Held-key guard; Approvals + task consent; External accounts; Room revocation; Room retirement (`rooms/owner/retire`); Agent payments (`payments/*`, feature `payments`); Hidden-vetting PCS engine; Witnessed party; Vault archival lifecycle; Backup / restore; Promote a serverless DID to a server-managed one; Provision a DID into a specific hosting domain; DID template management; A room's own profile; Room records: provenance, retention and prune, the epoch floor; Post-quantum member DIDs in `rooms/*`; Watching rooms for a client (`rooms/keys/watch`); Room scope on an ACL entry (`ext["org.openvtc.rooms"]`); A member's read marker (`rooms/keys/read-marker`); Held notifications (and deposit); Collection for the principal's identifiers (claims, per-context setting, operator suspension); The member's calendar (`vta/calendar/*`: sync, reminders, feeds, receipts); Calendar connectors (`vta/calendar/connectors/*`: Google, Microsoft by a redirect or a device code, CalDAV, busy time from a private iCal address); Events hosted by a person (`vta/events/*`); Finding a time with contacts (`vta/findtime/*`); HCP provider (`hcp/*`, feature `hcp`).
 - **`vtc-service/CLAUDE.md`**: first-boot setup; community-owned rooms; room file migration; member directory; community groups; administrator action list; member portal; direct admission; trusted witnesses; step-up: passkeys and approver devices; role-based administration; admin console live channel; git namespaces; capability modules; community elections; community boards; member badges; community events; booking pages; bookable resources; community payment cards (feature `payments`); notifications: the election notice, receiving, the administrators' view and relay decisions.
 - **`vti-witness/CLAUDE.md`**: Witness host service.
 

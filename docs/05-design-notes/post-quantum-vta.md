@@ -1141,21 +1141,23 @@ interleaved because D4 pulls them forward.
    and identifiers, never the document) and a `did.attest` audit row before it
    answers. `sign-attestation` is implied by `administrator` within its act
    scope (for the VTA's own identity only by unrestricted act scope), held by
-   an `application` entry only by a grant qualified by one identity's DID
+   an `initiator` or `application` entry only by a grant qualified by one
+   identity's DID (VTI-ACL-111)
    (`AclEntry::attestation_grants`, `acl/grant|update/0.3`, `pnm acl ...
    --capabilities sign-attestation@<did>`), refused unqualified or on any other
-   role; a grant for the VTA's own identity counts only while its writer's
-   stored entry is an unrestricted administrator that itself holds
-   `sign-attestation` (`did_attest::may_confer_own_identity`), checked when
-   written and again at each use — a writer with no stored entry is refused at
-   write, since its grant could never be honoured — and no grant makes an
+   role; every grant counts only while its writing entry, followed through
+   rotation and hand-off rollover, is live and holds `sign-attestation` for
+   its identity — for the VTA's own identity, as an unrestricted
+   administrator (`attestation_grants::holds_sign_attestation`, VTI-ACL-112) —
+   checked when written and again at each use; a writer with no stored entry
+   is refused at write, since its grant could never be honoured — and no grant makes an
    identity reachable. `vta/credentials/issue` and
    provisioning's `VtaAuthorizationCredential` sign through the same door
    when the VTA's own identity has an `attestation` role (level 2 or 3), from
    their caller: provisioning is refused before anything is minted unless the
    caller holds `sign-attestation` for it (in practice a super-admin, since
-   provisioning takes an administrator and C.2 grants only `application`
-   entries), with the corrected command in the error. At level 1 nothing
+   provisioning takes an administrator and C.2 grants only `initiator` and
+   `application` entries), with the corrected command in the error. At level 1 nothing
    changes (VTI-KEY-195). The internal loaders refuse an `attestation` key as
    they refuse an `update` key (`key_custody::require_internally_loadable`),
    and `tests/it/attestation_door_census.rs` fails on any other use of the

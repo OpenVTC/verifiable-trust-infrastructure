@@ -468,6 +468,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_3, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5, Keyed),
     // As keys/retire: a preview writes only a plan, and an apply spends it, so
     // a repeat cannot revoke twice — it resumes the same entry or is refused
     // `previewStale` (a key already revoked is `keyNotFound`). Keyed, so a
@@ -475,11 +476,14 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2, Keyed),
     (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5, Keyed),
     (trust_tasks::TASK_VTA_DIDS_CREATE_1_5, Keyed),
     (trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0, Keyed),
+    (trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1, Keyed),
     (trust_tasks::TASK_VTA_DIDS_METHODS_LIST_0_1, ReadOnly),
     // Fetches public DID material and changes nothing the VTA keeps.
     (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1, ReadOnly),
@@ -499,6 +503,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1, Keyed),
     (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4, Keyed),
     (trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_0, Keyed),
+    (trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5, Keyed),
+    (trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1, Keyed),
     // ── did:webs DIDs ───────────────────────────────────────────────────
     // Every create incepts a new AID: a retried one is a second DID.
     (trust_tasks::TASK_VTA_WEBS_DIDS_CREATE_0_1, Keyed),
@@ -1182,6 +1188,12 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // a re-delivery and could simply run again; the key costs nothing there.
     (trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_1, Keyed),
     (trust_tasks::TASK_ROOMS_OWNER_REVOKE_0_2, Keyed),
+    // `RetrySafe`: `rooms/owner/retire/0.1` defines its own repeat (*Repeats*, item 1). The
+    // VTA records the retirement before signing anything and answers a repeat from that
+    // record — the same `retiredAt`, list, head and deactivation, nothing signed again — so
+    // a second execution after a lost reply converges on the first, and a retirement cut off
+    // part way resumes from its record (VTI-VTA-021).
+    (trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1, RetrySafe),
     // `Keyed`, like add and remove. A second execution after a lost reply is not
     // refused — it renews again, advancing the room a second epoch the caller
     // asked for once, and every member's key holder then has two commits to

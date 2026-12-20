@@ -55,6 +55,12 @@ pub struct NextStep {
     pub retry_after: Option<Duration>,
     /// The recipient's human-readable reason, if it gave one. Non-normative.
     pub message: Option<String>,
+    /// The `hint` of the entry expecting `auth/step-up/approve-response`: the
+    /// `approve-request` payload an inline step-up asks the caller to answer
+    /// (subject, challenge, `boundTo`, reason, accepted evidence). Unchecked
+    /// here; [`VtaClient::approve_step_up`](crate::client::VtaClient) checks it
+    /// against its schema before answering.
+    pub approve_request: Option<serde_json::Value>,
 }
 
 impl NextStep {
@@ -108,6 +114,18 @@ impl NextStep {
             })
             .and_then(|e| e.get("hint"))
             .and_then(hold_hint);
+        let approve_request = entries
+            .iter()
+            .find(|e| {
+                e.get("typeUri")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|t| {
+                        bare(t) == bare(crate::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7)
+                    })
+            })
+            .and_then(|e| e.get("hint"))
+            .filter(|h| h.is_object())
+            .cloned();
         Some(Self {
             thread_id: doc
                 .get("threadId")
@@ -117,6 +135,7 @@ impl NextStep {
             expects,
             retry_after,
             message: str_at(payload, "message"),
+            approve_request,
         })
     }
 
@@ -125,6 +144,19 @@ impl NextStep {
     pub fn asks_resubmission_of(&self, request_type: &str) -> bool {
         self.continuation == Continuation::Resubmit
             && self.expects.iter().any(|t| bare(t) == bare(request_type))
+    }
+
+    /// Whether this next step holds `request_type` for a step-up: a
+    /// `resubmit` continuation that names the request itself, or that expects
+    /// the approver's `auth/step-up/approve-response` before the caller
+    /// resubmits. Either way the caller's move is the same — wait, then
+    /// re-issue the request.
+    pub fn holds_for_approval_of(&self, request_type: &str) -> bool {
+        self.asks_resubmission_of(request_type)
+            || (self.continuation == Continuation::Resubmit
+                && self.expects.iter().any(|t| {
+                    bare(t) == bare(crate::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7)
+                }))
     }
 }
 
@@ -200,6 +232,31 @@ mod tests {
         assert_eq!(step.retry_after, Some(Duration::from_secs(5)));
         assert!(step.asks_resubmission_of(REQ));
         assert!(step.to_string().contains("resubmit after 5s"));
+    }
+
+    /// A step-up hold names the approver's `approve-response`, not the request:
+    /// the caller still waits and resubmits (`pnm did-mgmt dids upgrade`
+    /// exited on this instead of waiting for the approval).
+    #[test]
+    fn a_step_up_hold_is_a_hold_for_the_request() {
+        let doc = json!({
+            "id": "urn:uuid:n",
+            "type": "https://trusttasks.org/spec/trust-task-next-step/0.1",
+            "threadId": "urn:uuid:t",
+            "payload": {
+                "continuation": "resubmit",
+                "expects": [{
+                    "typeUri": "https://trusttasks.org/spec/auth/step-up/approve-response/0.7"
+                }],
+            },
+        });
+        let step = NextStep::from_document(&doc, REQ).unwrap();
+        assert!(!step.asks_resubmission_of(REQ));
+        assert!(step.holds_for_approval_of(REQ));
+        // A different task's hold is not one.
+        let other = held(json!({}));
+        let step = NextStep::from_document(&other, REQ).unwrap();
+        assert!(!step.holds_for_approval_of("https://trusttasks.org/spec/vta/dids/upgrade/1.3"));
     }
 
     /// The hint's definition is strict; a hint that fails it is ignored, as if

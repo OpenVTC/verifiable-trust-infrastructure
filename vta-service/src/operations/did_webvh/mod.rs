@@ -8,6 +8,7 @@
 
 mod concurrency;
 pub(crate) mod document;
+pub mod holder_guard;
 pub(crate) mod host;
 pub mod key_role_append;
 pub mod key_role_reconcile;
@@ -68,6 +69,12 @@ pub use update::{
     update_did_webvh, update_did_webvh_reporting_commit,
 };
 pub(crate) use update::{ml_kem_1024_report, publishes_xwing_key_agreement};
+/// Deactivating a single-key identity (VTI-KEY-064), for `rooms/owner/retire`.
+pub mod deactivation {
+    pub use super::update::{
+        Deactivated, NotDeactivatable, check_deactivatable, deactivate, publish_deactivation,
+    };
+}
 
 use std::sync::Arc;
 
@@ -2878,7 +2885,7 @@ async fn delete_blockers(
 }
 
 /// The `server_id` a DID record stores when no hosting server publishes it.
-const SERVERLESS_SERVER_ID: &str = "serverless";
+pub(crate) const SERVERLESS_SERVER_ID: &str = "serverless";
 
 /// The refusal for a DID whose hosting server is no longer registered, naming
 /// the commands that get the operator unstuck.

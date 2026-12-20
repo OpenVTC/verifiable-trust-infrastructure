@@ -101,6 +101,7 @@
 #[cfg(test)]
 mod queue_tests;
 pub mod queues;
+pub(crate) mod removal_notices;
 pub mod summary;
 
 /// The declared error codes of `vtc/admin/actions/*`, read off the generated
@@ -1746,7 +1747,7 @@ pub(crate) async fn tally(state: &AppState, rec: &ActionRecord) -> Result<Tally,
     // A grants review is re-affirmed by one covering administrator, as an
     // `acl/update` re-affirmation is; every other act needs the threshold as
     // it stands now, if it has risen.
-    let needed = if rec.act == Act::GrantsReview || rec.act.is_queue() {
+    let needed = if rec.act == Act::GrantsReview || rec.act.is_queue() || rec.act.threshold_one() {
         rec.threshold
     } else {
         rec.threshold.max(admin_consent::threshold(state).await?)
@@ -4324,7 +4325,20 @@ pub(crate) async fn sign_requests(
         ),
         // An operator's write is acknowledged, never consented to: nothing to
         // sign a request for.
-        Act::OperatorWrite => return Ok(Vec::new()),
+        Act::OperatorWrite | Act::RoomRemovalNotice => return Ok(Vec::new()),
+        Act::ExpediteRoomRemoval => (
+            "roomRemovalExpedite",
+            json!({ "roomId": rec.subject }),
+            "The room's content may be purged before the community's stated minimum — at once, \
+             if the requested grace period has already run — and the room cannot be returned \
+             once the purge begins. Declining leaves the removal scheduled at the minimum.",
+        ),
+        Act::LowerRoomRemovalMinimum => (
+            "configChange",
+            json!({ "key": "rooms.community.removal.minimumGraceDays" }),
+            "Removals of the community's rooms requested from then on may be purged sooner; a \
+             removal already scheduled keeps its own minimum.",
+        ),
         Act::ChangeRoles => (
             "roleDefinitionChange",
             json!({ "role": rec.subject }),
@@ -4365,8 +4379,9 @@ pub(crate) async fn sign_requests(
         Act::RoomDidRetirementReview => (
             "roomDidRetirementReview",
             json!({ "roomId": rec.subject }),
-            "Approving asks the community's VTA again to delete the removed room's DID and keys; \
-             declining dismisses this item and the community keeps asking by itself.",
+            "Approving asks the community's VTA again to retire the removed room \
+             (`rooms/owner/retire`): deactivate its DID and destroy its keys; declining dismisses \
+             this item and the community keeps asking by itself.",
         ),
         Act::DirectAdmission => (
             "memberAdmission",

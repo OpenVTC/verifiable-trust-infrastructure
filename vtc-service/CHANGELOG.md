@@ -2,6 +2,44 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.56.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.55.0...vtc-service-v0.56.0) — 2026-12-19
+
+
+### Added
+
+- **vtc-service**: Retire removed community rooms through rooms/owner/retire, with purge guardrails (remove/0.2, VTI-APV-025) ([#3410](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3410))
+
+Purging a removed community room now has the community's VTA retire it as
+  its owner through rooms/owner/retire/0.1 (VTI-VTA-021, VTI-KEY-064) instead of
+  deleting its DID. The community verifies the deactivating did:webvh entry
+  (did_log_install::check) before appending it to the log it keeps serving,
+  idempotently. There is no fallback to DID delete for a VTA that lacks retire.
+  Authority over the room is renewed until the retirement is recorded.
+
+  Removal guardrails (vtc/rooms/community/remove/0.2, removal/cancel/0.2,
+  removal/settings/{show,update}/0.1, get/0.7, list/0.5; VTI-APV-025):
+  - A stored, backed-up removal minimum (default 7 days, 0 allowed for instant
+    removal) and default grace (30 days). The minimum is stamped at a removal's
+    first request; rescheduling later is free, earlier only down to it.
+  - Sooner than the minimum takes another vtc.rooms.manage holder's agreement
+    (a parked approval, tied to the removal by expediteActionId), or in
+    single-administrator mode the requester's operation-bound step-up, audited
+    Critical. With nobody else it is refused graceBelowMinimum. remove/0.1 is
+    held to the minimum.
+  - Lowering the minimum takes agreement, step-up in single-administrator mode,
+    or waits out the old minimum (pendingMinimum). A change judged on a stale
+    minimum is refused.
+  - Every other holder is told of a removal scheduled, moved, cancelled or
+    expedited, and any holder may cancel. An expedite is credited to its own
+    requester.
+  - Consent is spent only with the write it authorises, after the re-check under
+    the room lock; the purge worker re-checks the removal before beginning a
+    purge.
+
+  Console and cnm (cancel-removal, removal-settings show|update) follow.
+
+
+
 ## [0.55.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-service-v0.54.0...vtc-service-v0.55.0) — 2026-12-18
 
 

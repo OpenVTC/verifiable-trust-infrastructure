@@ -2036,6 +2036,7 @@ pub(crate) fn is_raise_plan(plan: &Plan) -> bool {
     task == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_1
         || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_2
         || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3
+        || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5
 }
 
 /// Whether `plan` is a revocation for compromise: its change revokes a key
@@ -2064,6 +2065,7 @@ pub(crate) fn takes_foreign_records(plan: &Plan) -> bool {
     task == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_1
         || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_2
         || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3
+        || task == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5
 }
 
 /// The `publicKeyMultibase` of each `revokeKey` of `plan`.

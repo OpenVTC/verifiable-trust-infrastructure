@@ -367,16 +367,63 @@ pub fn pick(prompt: &str, items: &[String], default: usize, starred: Option<usiz
             starred,
         };
     }
+    let mut terminal = ratatui::init();
+    let _restore = Restore;
+    if let Err(e) = clear_screen(&mut terminal) {
+        return Picked {
+            choice: Err(PickError::Io(e)),
+            starred,
+        };
+    }
+    pick_on(&mut terminal, prompt, items, default, starred)
+}
+
+/// [`pick`] on a terminal the caller already holds in raw mode on the
+/// alternate screen (see [`clear_screen`]), and leaves it there: a caller that
+/// goes on to another full-screen view keeps one screen throughout.
+pub fn pick_on(
+    terminal: &mut DefaultTerminal,
+    prompt: &str,
+    items: &[String],
+    default: usize,
+    starred: Option<usize>,
+) -> Picked {
     let mut picker = Picker::new(items, default, starred);
-    let choice = {
-        let mut terminal = ratatui::init();
-        let _restore = Restore;
-        picker.run(prompt, &mut terminal)
-    };
+    let choice = picker.run(prompt, terminal);
     Picked {
         choice,
         starred: picker.starred,
     }
+}
+
+/// Erase the alternate screen in the terminal's own background. ratatui
+/// writes only the cells that differ from a blank one, so spaces, and rows a
+/// narrowed list no longer covers, are never drawn: without this they keep
+/// whatever the alternate screen started as (black in some terminals), beside
+/// text drawn in the theme's background. Call it once after `ratatui::init`.
+pub fn clear_screen(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
+    terminal.clear()
+}
+
+/// One centred line of status, such as "connecting …", on a full screen.
+pub fn show_status(terminal: &mut DefaultTerminal, title: &str, message: &str) {
+    let _ = terminal.draw(|frame| {
+        let area = frame.area();
+        let [_, middle, _] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(3),
+            Constraint::Fill(1),
+        ])
+        .areas(area);
+        frame.render_widget(
+            Paragraph::new(Line::from(message.to_string()).centered()).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" {title} ")),
+            ),
+            middle,
+        );
+    });
 }
 
 #[cfg(test)]

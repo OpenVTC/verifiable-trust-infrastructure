@@ -31,6 +31,7 @@
 //! - `rotate` — `rotate_did_webvh_keys` (composes `update_did_webvh`
 //!   under a `RecordSnapshot` CAS guard).
 
+mod deactivate;
 mod errors;
 pub(in crate::operations::did_webvh) mod keys;
 mod legacy;
@@ -44,6 +45,9 @@ mod state;
 mod validate;
 mod xwing;
 
+pub use deactivate::{
+    Deactivated, NotDeactivatable, check_deactivatable, deactivate, publish_deactivation,
+};
 pub use errors::{DID_NOT_REACHABLE, UpdateDidWebvhError};
 pub(crate) use ml_kem::report as ml_kem_1024_report;
 pub use options::{
@@ -1855,6 +1859,7 @@ mod pre_rotation_e2e_tests {
             RotateDidWebvhKeysOptions {
                 pre_rotation_count: None,
                 label: None,
+                acknowledge_holder_break: None,
             },
             None,
             None,
@@ -5923,6 +5928,7 @@ mod pre_rotation_e2e_tests {
             RotateDidWebvhKeysOptions {
                 pre_rotation_count: Some(0),
                 label: None,
+                acknowledge_holder_break: None,
             },
             None,
             None,

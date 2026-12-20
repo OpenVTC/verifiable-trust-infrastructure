@@ -1,4 +1,4 @@
-//! `vta/dids/keys/revoke/1.1`, `1.2` and `1.3` — a key of a key-role identity
+//! `vta/dids/keys/revoke/1.1`, `1.2`, `1.3` and `1.5` — a key of a key-role identity
 //! revoked for compromise under the did:webvh profile (key-roles plan, step
 //! 10c). The operation is `operations::did_webvh::key_roles_revoke`, over the
 //! shared log append (`operations::did_webvh::key_role_append`); this module
@@ -6,7 +6,9 @@
 //! a next step* ([`super::dids_step_up`]), the applied `#response`, and the
 //! family's codes.
 //!
-//! All three versions are served: 1.2 speaks `vta/dids/_shared/0.3`, whose
+//! Every version is served. 1.5 is 1.3 over `vta/dids/_shared/0.6`, adding
+//! §22's declared held-key codes (no acknowledgement: a held last key is revoked offline only)
+//! (`operations::did_webvh::holder_guard`). 1.2 speaks `vta/dids/_shared/0.3`, whose
 //! `KeyType` adds `mldsa87`, and 1.3 speaks `0.4`, which adds `mlkem1024`. A
 //! version that cannot name a key's type is refused revoking or minting one
 //! (1.1: `mldsa87`, a conflict; 1.1 and 1.2: `mlkem1024`,
@@ -36,10 +38,19 @@ fn is_1_3(doc: &TrustTask<Value>) -> bool {
     doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_3
 }
 
+/// `vta/dids/_shared/0.6` §22: 1.3 with `acknowledgeHolderBreak` and the
+/// declared held-key codes (`holder_guard`).
+fn is_1_5(doc: &TrustTask<Value>) -> bool {
+    doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5
+}
+
 /// Read `doc`'s payload against its version's generated type.
 #[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
-    if is_1_3(doc) {
+    if is_1_5(doc) {
+        super::helpers::parse_payload::<vti_specs::vta::dids::keys::revoke::v1_5::Payload>(doc)
+            .map(|_| ())
+    } else if is_1_3(doc) {
         super::helpers::parse_payload::<vti_specs::vta::dids::keys::revoke::v1_3::Payload>(doc)
             .map(|_| ())
     } else if is_1_2(doc) {
@@ -57,7 +68,10 @@ fn check_payload(doc: &TrustTask<Value>) -> Result<(), TrustTaskOutcome> {
 /// it against the schema on the way out.
 #[allow(deprecated)] // reads a version superseded by its vta/dids/_shared/0.5 successor, still served
 fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOutcome> {
-    let checked = if is_1_3(doc) {
+    let checked = if is_1_5(doc) {
+        serde_json::from_value::<vti_specs::vta::dids::keys::revoke::v1_5::Response>(response)
+            .and_then(serde_json::to_value)
+    } else if is_1_3(doc) {
         serde_json::from_value::<vti_specs::vta::dids::keys::revoke::v1_3::Response>(response)
             .and_then(serde_json::to_value)
     } else if is_1_2(doc) {

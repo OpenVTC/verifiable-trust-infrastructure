@@ -78,6 +78,7 @@ use vta_key_roles::rotate::{KeySchedule, ScheduleSide, role_keys};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
+use super::holder_guard::{self, Break, Family};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
     commitment_of, committed_update_key, read_head, refuse_in_flight,
@@ -151,6 +152,22 @@ pub enum KeyRoleRetireError {
 impl From<AppError> for KeyRoleRetireError {
     fn from(e: AppError) -> Self {
         Self::App(e)
+    }
+}
+
+/// A held-key refusal as the request's version takes it: the declared code
+/// with its `details` on a `vta/dids/_shared/0.6` §22 version, the conflict
+/// before it (`holder_guard`).
+impl From<holder_guard::CheckError> for KeyRoleRetireError {
+    fn from(e: holder_guard::CheckError) -> Self {
+        match e {
+            holder_guard::CheckError::Refused(r) if r.declared => Self::Refused {
+                code: r.code,
+                message: r.message,
+                details: Some(r.details),
+            },
+            e => Self::App(e.into()),
+        }
     }
 }
 
@@ -234,12 +251,13 @@ fn refuse_mlkem1024(key: &str, key_type: KeyType) -> Result<(), KeyRoleRetireErr
 }
 
 /// Whether a retirement may name an ML-KEM key: one sent as
-/// `vta/dids/keys/retire/1.3`, whose `_shared` 0.4 can, or one the VTA makes
+/// `vta/dids/keys/retire/1.3` or 1.5, whose `_shared` 0.4 and 0.6 can, or one the VTA makes
 /// itself at the end of an `autoRetire` overlap ([`Mode::Scheduled`]), which
 /// has no wire to name it on.
 fn names_ml_kem(type_uri: &str, mode: Mode) -> bool {
     matches!(mode, Mode::Scheduled)
         || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_3
+        || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5
 }
 
 /// What a refusal to retire a key of the VTA's own identity says, on the wire
@@ -798,6 +816,33 @@ async fn retire(
     }
     if is_own_identity(deps, did, &log_did).await? {
         return Err(KeyRoleRetireError::OwnIdentity);
+    }
+    // A retirement removes the key from the document at once; a holder
+    // outside this VTA still decrypting with it, or signing as it, is stranded
+    // (VTI-KEY-233, VTI-KEY-231; `holder_guard`). Asked by request only: an
+    // apply resuming its own signed entry finishes what was checked (R2.1),
+    // and the end of a rotation's overlap (`Mode::Scheduled`) is the
+    // rotation's, approved with it.
+    if mode == Mode::ByRequest && resuming.is_none() && holder_guard::holder_may_hold(role) {
+        holder_guard::check(
+            deps.guard_stores(),
+            Family::Dids,
+            &auth.did,
+            did,
+            &log_did,
+            type_uri,
+            raw,
+            Break::Planned {
+                what: format!(
+                    "retiring `{}` removes it from the document now",
+                    key.verification_method
+                ),
+                safe: "Retire it only once the holder has loaded its successor (restart the \
+                       holder, or re-deliver its keys with `vta contexts reprovision`)."
+                    .into(),
+            },
+        )
+        .await?;
     }
     if level != KeyAssuranceLevel::RoleSeparated {
         // Level 3 keys are generated under a role-key KEK this VTA does not

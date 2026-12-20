@@ -279,6 +279,17 @@ impl ApproveScope {
     }
 }
 
+/// The marker a VTA puts in the refusal of an ACL write over
+/// `sign-attestation` grants when the refusal itself names the write (or
+/// writes) that fix it (VTI-ACL-112): a restatement that changes no grant, a
+/// grant that is not honoured and must be removed before it is stated anew, a
+/// grant for an identity the VTA does not hold. A client must not add its own
+/// "ask an administrator to state the grant" advice to a refusal carrying it,
+/// since that advice would contradict the refusal. Matched as a substring of
+/// the refusal's message, so it is never reworded; shared by the VTA, which
+/// writes it, and the CLIs, which read it.
+pub const ATTESTATION_GRANT_FIX_NAMED: &str = "(This refusal names the write that fixes it.)";
+
 /// Capabilities no role derives — held only where granted by name, and marked
 /// `additive: true` on the AclEntry 0.2 wire. Mirrors
 /// `vti_common::acl::ADDITIVE_CAPABILITIES`; a `vti-common` test pins the two

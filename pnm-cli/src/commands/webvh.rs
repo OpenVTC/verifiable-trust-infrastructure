@@ -136,12 +136,36 @@ pub(crate) async fn run(
             debug_assert!(remove);
             webvh::cmd_webvh_did_xwing_key_remove(client, &did, label, no_confirm).await
         }
+        WebvhCommands::UpgradeDid {
+            did,
+            level,
+            previous_keys,
+            compromised_since,
+            reason,
+            no_confirm,
+            approve,
+        } => {
+            // clap admits only "2" (level 3 needs a recovery commitment).
+            let to_level: u8 = level.parse()?;
+            webvh::cmd_did_upgrade(
+                client,
+                &did,
+                to_level,
+                &previous_keys,
+                compromised_since,
+                reason,
+                no_confirm,
+                approve,
+            )
+            .await
+        }
         WebvhCommands::PostureDid {
             did,
             posture,
             attestation_key_type,
             reason,
             no_confirm,
+            approve,
         } => {
             webvh::cmd_did_posture(
                 client,
@@ -150,6 +174,7 @@ pub(crate) async fn run(
                 attestation_key_type,
                 reason,
                 no_confirm,
+                approve,
             )
             .await
         }

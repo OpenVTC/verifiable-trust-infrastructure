@@ -467,6 +467,7 @@ pub(super) async fn handle_change_role(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    let writer = operations::acl_v0_3::AttestationGrantWriter::from_state(state).await;
     let body = operations::acl_v0_3::change_role(
         &state.acl_ks,
         &state.audit_sink,
@@ -475,6 +476,7 @@ pub(super) async fn handle_change_role(
         &req.from_role,
         &req.to_role,
         req.reason.as_deref(),
+        Some(&writer),
         TRANSPORT_TRUST_TASK,
     )
     .await;

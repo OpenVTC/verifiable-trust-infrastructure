@@ -252,6 +252,7 @@ fn config() -> CommunityRoomsConfig {
         authority_valid_days: None,
         authority_renew_within_days: None,
         removal_grace_days: None,
+        removal_minimum_grace_days: None,
     }
 }
 

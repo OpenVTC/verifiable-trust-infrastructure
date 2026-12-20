@@ -38,6 +38,8 @@ import {
   KIND_VETTING_REVIEW,
   KIND_EVENT_REPORT_REVIEW,
   KIND_ROOM_DID_RETIREMENT_REVIEW,
+  KIND_ROOM_REMOVAL_EXPEDITE,
+  KIND_ROOM_REMOVAL_SETTINGS,
   wireDigest,
 } from "./action-summary";
 import type { ActionSummaryWire } from "./action-summary";
@@ -634,6 +636,20 @@ export function decisionLabels(action: Pick<Action, "kind">): DecisionLabels {
         decline: "Dismiss",
         declineReason: "Why dismiss it? (optional; kept in the audit record)",
         declineReasonRequired: false,
+      };
+    case KIND_ROOM_REMOVAL_EXPEDITE:
+      return {
+        approve: "Agree — remove sooner",
+        decline: "Keep the minimum",
+        declineReason: "Why keep the minimum? (the requester sees this; the removal stays scheduled)",
+        declineReasonRequired: true,
+      };
+    case KIND_ROOM_REMOVAL_SETTINGS:
+      return {
+        approve: "Agree — lower the minimum",
+        decline: "Keep the minimum",
+        declineReason: "Why keep the minimum? (the requester sees this)",
+        declineReasonRequired: true,
       };
     default:
       return {

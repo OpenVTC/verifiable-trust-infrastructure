@@ -151,6 +151,22 @@ impl<'a> RoomKeySigner<'a> {
             verification_method: format!("{room_did}#key-1"),
         }
     }
+
+    /// The same signer naming `verification_method` — a method under the room's DID that
+    /// the caller has matched, by key material, against the room's own document — rather
+    /// than the template's `#key-1`. Whatever a host verifies against the room's document
+    /// must name the method that document lists for the key, whatever it is called.
+    pub fn with_method(
+        ctx: SigningContext<'a>,
+        key_id: impl Into<String>,
+        verification_method: impl Into<String>,
+    ) -> Self {
+        Self {
+            ctx,
+            key_id: key_id.into(),
+            verification_method: verification_method.into(),
+        }
+    }
 }
 
 #[async_trait::async_trait]

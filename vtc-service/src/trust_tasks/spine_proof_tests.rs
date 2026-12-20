@@ -606,6 +606,18 @@ const DISPATCHED_WITHOUT_PROOF: &[(&str, &str)] = &[
         community_room_tasks::GET_V6_TYPE,
         "reads one room the community owns, with its details, state, signal delay and record members; the handler authorizes vtc.rooms.manage from the signer's own entry, so an unsigned caller is refused regardless",
     ),
+    (
+        community_room_tasks::GET_V7_TYPE,
+        "reads one room the community owns, with its details, state, removal, retirement, signal delay and record members; the handler authorizes vtc.rooms.manage from the signer's own entry, so an unsigned caller is refused regardless",
+    ),
+    (
+        community_room_tasks::LIST_V5_TYPE,
+        "lists the rooms the community owns, with their details, states, removals and retirements; the handler authorizes vtc.rooms.manage from the signer's own entry, so an unsigned caller is refused regardless",
+    ),
+    (
+        community_room_tasks::SETTINGS_SHOW_TYPE,
+        "reads the community's room-removal settings; the handler authorizes vtc.rooms.manage from the signer's own entry, so an unsigned caller is refused regardless",
+    ),
     #[cfg(feature = "voting")]
     (
         election_tasks::BALLOT_BOXES_LIST_TYPE,

@@ -75,6 +75,20 @@
 # set and are NAMED in the output with both versions, the same way the excluded
 # and unpublished crates are. Report mode checks them as before.
 #
+# Enforce mode also does not check a crate whose proposed version is ALREADY ON
+# crates.io: no release publishes it (a version cannot be published twice), so
+# no consumer can receive an under-bump from it, and there is no proposal to
+# judge. On a Release PR those are the crates release-plz left alone: their
+# check is deferred, not lost, since the next version they propose is compared
+# against their newest published baseline, which covers every change since. On
+# any other PR the guard runs on (one the release identity opened, while that is
+# a person's account — RELEASING.md) it is normally every crate, so a PR that
+# moves no version passes in a minute instead of building rustdoc for hours and
+# reporting the unreleased changes on main against versions nobody is about to
+# publish. A crate at a version not yet on crates.io (one a PR moves, or one a
+# halted publish left unpublished) is checked as before. Those skipped are NAMED
+# in the output too.
+#
 # When enforce mode does find an under-bump it names each crate with the
 # version it needs, and writes the crate names to `semver-raise.txt` for
 # `scripts/fix-release-bump-sizes.py --raise`, which applies the raise and its
@@ -171,6 +185,7 @@ published_status() {
 # towards checking: a crate is skipped only when it is breaking over the newest
 # of them, and so over whichever one cargo-semver-checks takes as the baseline.
 # Prints the newest published version. Exit 0: already a breaking bump, skip.
+# Exit 3: PROPOSED is itself a published version (no release publishes it), skip.
 # Exit 1: check it — including when the index cannot be read or parsed.
 already_breaking() {
   python3 -c '
@@ -192,6 +207,9 @@ proposed = line(sys.argv[1])
 lines = [(line(v), v) for v in versions]
 if proposed is None or not lines or any(l is None for l, _ in lines):
     sys.exit(1)
+if sys.argv[1] in versions:
+    print(sys.argv[1])
+    sys.exit(3)
 newest = max(lines)
 print(newest[1])
 sys.exit(0 if proposed > newest[0] else 1)
@@ -232,6 +250,7 @@ expected=()
 unpublished=()
 unknown=()
 already=()   # enforce mode: "crate latest -> proposed", not checked
+unproposed=()   # enforce mode: "crate version", already on crates.io, not checked
 for entry in "${PUBLISHABLE[@]}"; do
   crate=${entry% *}
   version=${entry#* }
@@ -243,10 +262,16 @@ for entry in "${PUBLISHABLE[@]}"; do
 
   case "$(published_status "$crate")" in
     published)
-      if [ "$MODE" = enforce ] && latest=$(already_breaking "$version" "$crate"); then
-        already+=("$crate $latest -> $version")
-      else
+      if [ "$MODE" != enforce ]; then
         expected+=("$crate")
+      else
+        verdict=0
+        latest=$(already_breaking "$version" "$crate") || verdict=$?
+        case "$verdict" in
+          0) already+=("$crate $latest -> $version") ;;
+          3) unproposed+=("$crate $version") ;;
+          *) expected+=("$crate") ;;
+        esac
       fi
       ;;
     absent) unpublished+=("$crate") ;;
@@ -276,9 +301,16 @@ if [ ${#already[@]} -gt 0 ]; then
   echo "  No API change can require more than a breaking bump, so checking these"
   echo "  cannot change the verdict. Enforce mode only; report mode checks them."
 fi
-if [ ${#expected[@]} -eq 0 ] && [ ${#already[@]} -gt 0 ]; then
+if [ ${#unproposed[@]} -gt 0 ]; then
   echo
-  echo "nothing left to check: every other publishable library is excluded or unpublished"
+  echo "NOT CHECKED — the proposed version is already on crates.io (no new version proposed):"
+  for a in "${unproposed[@]}"; do echo "  $a"; done
+  echo "  A version cannot be published twice, so no release ships these and no"
+  echo "  consumer can receive an under-bump from them. Enforce mode only."
+fi
+if [ ${#expected[@]} -eq 0 ] && [ $((${#already[@]} + ${#unproposed[@]})) -gt 0 ]; then
+  echo
+  echo "nothing left to check: every other publishable library is excluded, unpublished or proposes no new version"
   exit 0
 fi
 if [ ${#expected[@]} -eq 0 ]; then
@@ -308,7 +340,7 @@ args=(--workspace)
 for c in "${EXCLUDED[@]}" ${unpublished[@]+"${unpublished[@]}"}; do
   args+=(--exclude "$c")
 done
-for a in ${already[@]+"${already[@]}"}; do
+for a in ${already[@]+"${already[@]}"} ${unproposed[@]+"${unproposed[@]}"}; do
   args+=(--exclude "${a%% *}")
 done
 

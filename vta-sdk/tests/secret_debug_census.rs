@@ -222,10 +222,24 @@ const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
          Link's OAuth endpoints take it as a client identifier; the client secret is an \
          external account's secret, never in config",
     ),
+    (
+        "vta-service/src/operations/room_retirement.rs",
+        "Retirement",
+        "signing_key_record",
+        "the id of the room's signing-key record (`<did>#key-0`), kept so the retirement can \
+         delete that record — an identifier, never key material",
+    ),
+    (
+        "vta-service/src/operations/room_retirement.rs",
+        "Retirement",
+        "key_context",
+        "the trust-context id the room's signing key lived in, checked against a repeat's \
+         caller — an identifier, never key material",
+    ),
 ];
 
 /// The size of [`NOT_SECRET`], asserted so the list cannot grow quietly.
-const NOT_SECRET_COUNT: usize = 28;
+const NOT_SECRET_COUNT: usize = 30;
 
 /// Field names that are exactly one of these are record or index keys, not
 /// key material.
