@@ -20,9 +20,19 @@
 //!     document lists under both.
 //!   - **level 2 or 3**: the operational exchange only (VTI-KEY-087). Its
 //!     steps, and every `respond` and `cancel` reply, are signed by the
-//!     `operational` key for `authentication`; `claim/0.2` and `prove/0.3`
-//!     are refused as `unsupportedVersion`. The VTA is never asked: no
-//!     sign-in reply is an attestation artefact (VTI-KEY-087, VTI-KEY-088).
+//!     `operational` key for `authentication`; `claim/0.2`, `prove/0.3` and
+//!     `respond/0.3` are refused as `unsupportedVersion`. The VTA is never
+//!     asked: no sign-in reply is an attestation artefact (VTI-KEY-087,
+//!     VTI-KEY-088).
+//!   - **across an upgrade**: the level is asked on every attested step, so
+//!     a request claimed with `claim/0.2` while the community was at level 1
+//!     cannot finish once the community reads its level as 2 (a cached read,
+//!     up to [`crate::credentials::issuer::LEVEL_CACHE_TTL`] after the DID
+//!     changes; until then the attested exchange is still served): its
+//!     `prove/0.3` or `respond/0.3` is refused, a `prove/0.6` or
+//!     `respond/0.4` as its next step declines it, anything else is refused,
+//!     and it expires. It fails closed, never accepted; the wallet starts
+//!     sign-in again.
 //! - **Carried proofs.** This community's DID resolver, and its accepted-id
 //!   record for their replay (T7).
 //! - **Gates.** For the member portal, an active member
@@ -201,8 +211,12 @@ impl OobHost for VtcOobHost<'_> {
     }
 
     /// Level 1 only: at level 2 or 3 the `attestation` key is the VTA's, and
-    /// VTI-KEY-087 forbids serving `claim/0.2` and `prove/0.3`. A level that
-    /// cannot be read fails closed.
+    /// VTI-KEY-087 forbids serving `claim/0.2`, `prove/0.3` and
+    /// `respond/0.3`. Asked on every attested step, so a request begun at
+    /// level 1 fails closed once the community reads its level as 2 — a
+    /// cached read ([`crate::credentials::issuer::LEVEL_CACHE_TTL`]), so up to
+    /// that long after the DID moves to level 2 the attested exchange is
+    /// still served. A level that cannot be read fails closed.
     async fn serves_attested_steps(&self) -> Result<bool, String> {
         Ok(
             crate::credentials::issuer::community_level(self.state).await?

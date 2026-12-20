@@ -1002,10 +1002,9 @@ fn is_web_origin(s: &str) -> bool {
 struct IdentifyFields {
     request_id: String,
     approver_key: String,
+    /// Two digits, for `login`, in either version. `identify/0.2`'s four
+    /// digits are `deviceEnrol`'s, refused.
     entered_number: String,
-    /// The lengths `enteredNumber` may have: two, for `login`, in either
-    /// version. `identify/0.2`'s four digits are `deviceEnrol`'s, refused.
-    digits: &'static [usize],
 }
 
 impl From<&IdentifyPayload> for IdentifyFields {
@@ -1014,7 +1013,6 @@ impl From<&IdentifyPayload> for IdentifyFields {
             request_id: p.request_id.to_string(),
             approver_key: p.approver_key.to_string(),
             entered_number: p.entered_number.to_string(),
-            digits: &[2],
         }
     }
 }
@@ -1025,7 +1023,6 @@ impl From<&IdentifyPayloadV0_2> for IdentifyFields {
             request_id: p.request_id.to_string(),
             approver_key: p.approver_key.to_string(),
             entered_number: p.entered_number.to_string(),
-            digits: &[2],
         }
     }
 }
@@ -1041,16 +1038,9 @@ fn check_identify(p: &IdentifyFields) -> Result<(), OobError> {
             "approverKey must be an Ed25519 did:key".into(),
         ));
     }
-    if !(p.digits.contains(&p.entered_number.len())
-        && p.entered_number.bytes().all(|b| b.is_ascii_digit()))
-    {
+    if !(p.entered_number.len() == 2 && p.entered_number.bytes().all(|b| b.is_ascii_digit())) {
         return Err(OobError::DocumentInvalid(
-            if p.digits == [2] {
-                "enteredNumber must be a string of two digits"
-            } else {
-                "enteredNumber must be a string of two or four digits"
-            }
-            .into(),
+            "enteredNumber must be a string of two digits".into(),
         ));
     }
     Ok(())
