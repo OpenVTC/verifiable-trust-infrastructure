@@ -77,6 +77,74 @@ impl PostureRequest {
     }
 }
 
+/// Round-trip timeout (seconds) for a level raise, which mints a key for
+/// every role and may publish an entry.
+const UPGRADE_TT_TIMEOUT: u64 = 120;
+
+/// What [`VtaClient::upgrade_did`] asks for (`vta/dids/upgrade/1.3`,
+/// CONVENTIONS §3.5): raise an identity's key assurance level in place.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct UpgradeRequest {
+    pub did: String,
+    /// The level to raise to. Only `2` is reachable without a recovery
+    /// commitment; `3` needs one this request does not carry.
+    pub to_level: u8,
+    /// What becomes of every key the raise replaces: `keep` (from level 1
+    /// only — the single key stays as the `operational` key), `retire` or
+    /// `revoke`.
+    pub previous_keys: String,
+    /// RFC 3339; required with `previous_keys: revoke`, refused otherwise.
+    pub compromised_since: Option<String>,
+    /// Applied only at this version of the log (`versionConflict` otherwise).
+    pub expected_version_id: Option<String>,
+    /// Ask for the preview only; nothing is held or published.
+    pub dry_run: bool,
+    /// Apply the plan previewed under this id.
+    pub preview_id: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl UpgradeRequest {
+    pub fn new(did: impl Into<String>, to_level: u8, previous_keys: impl Into<String>) -> Self {
+        Self {
+            did: did.into(),
+            to_level,
+            previous_keys: previous_keys.into(),
+            compromised_since: None,
+            expected_version_id: None,
+            dry_run: false,
+            preview_id: None,
+            reason: None,
+        }
+    }
+
+    fn payload(&self) -> Value {
+        let mut p = json!({
+            "did": self.did,
+            "toLevel": self.to_level,
+            "previousKeys": self.previous_keys,
+        });
+        let o = p.as_object_mut().expect("an object");
+        if let Some(t) = &self.compromised_since {
+            o.insert("compromisedSince".into(), json!(t));
+        }
+        if let Some(v) = &self.expected_version_id {
+            o.insert("expectedVersionId".into(), json!(v));
+        }
+        if self.dry_run {
+            o.insert("dryRun".into(), json!(true));
+        }
+        if let Some(id) = &self.preview_id {
+            o.insert("previewId".into(), json!(id));
+        }
+        if let Some(r) = &self.reason {
+            o.insert("reason".into(), json!(r));
+        }
+        p
+    }
+}
+
 /// The most pages [`VtaClient::list_dids`] reads before deciding the VTA is
 /// misbehaving: a cursor that never ends must not spin a client. At the
 /// maximum page size this is 25,000 identities.
@@ -191,6 +259,27 @@ impl VtaClient {
         })
     }
 
+    /// `vta/dids/upgrade/1.3`: preview (`dry_run`) or apply a raise of an
+    /// identity's key assurance level — a single-key (level-1) identity to a
+    /// key-role identity at level 2 (CONVENTIONS §3.5). Applying holds for
+    /// the preview's approval and the caller's step-up: such an answer is
+    /// [`VtaError::NextStep`]; resubmit the same request once approved.
+    ///
+    /// The answer is returned as JSON: 1.3 is the version this VTA serves,
+    /// and its generated type is marked superseded by the spec's 1.4.
+    pub async fn upgrade_did(&self, request: &UpgradeRequest) -> Result<Value, VtaError> {
+        let uri = trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3;
+        let answer = self
+            .dispatch_trust_task(uri, request.payload(), UPGRADE_TT_TIMEOUT)
+            .await?;
+        #[allow(deprecated)] // 1.3 is the version this VTA serves
+        let checked = serde_json::from_value::<dids::upgrade::v1_3::Response>(answer)
+            .and_then(serde_json::to_value);
+        checked.map_err(|e| {
+            VtaError::Protocol(format!("{uri} response does not match its schema: {e}"))
+        })
+    }
+
     /// `vta/dids/list/0.1`, one page. A page carrying `nextCursor` is not the
     /// whole listing; [`Self::list_dids`] reads to the end.
     pub async fn list_dids_page(
@@ -282,5 +371,62 @@ impl VtaClient {
             payload,
         )
         .await
+    }
+}
+
+#[cfg(all(test, feature = "test-loopback", feature = "client"))]
+mod upgrade_tests {
+    use crate::client::loopback::RecordingSink;
+    use std::sync::Arc;
+
+    use super::UpgradeRequest;
+
+    /// The producer side of `vta/dids/upgrade/1.3` (`pnm did-mgmt dids
+    /// upgrade`): the URI, the required members, and the preview / apply
+    /// members only when set.
+    #[tokio::test]
+    async fn an_upgrade_sends_its_level_and_previous_keys_under_1_3() {
+        let sink = Arc::new(RecordingSink::new());
+        let client = crate::client::VtaClient::loopback(sink.clone());
+
+        let mut request = UpgradeRequest::new("did:webvh:scid:h.example", 2, "keep");
+        request.dry_run = true;
+        let _ = client.upgrade_did(&request).await;
+        let (uri, payload) = sink.recorded().pop().expect("one task was dispatched");
+        assert_eq!(uri, crate::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3);
+        assert_eq!(payload["did"], "did:webvh:scid:h.example");
+        assert_eq!(payload["toLevel"], 2, "an integer, as the schema's enum");
+        assert_eq!(payload["previousKeys"], "keep");
+        assert_eq!(payload["dryRun"], true);
+        for absent in [
+            "previewId",
+            "compromisedSince",
+            "reason",
+            "expectedVersionId",
+        ] {
+            assert!(payload.get(absent).is_none(), "{absent}: {payload}");
+        }
+
+        let mut request = UpgradeRequest::new("did:webvh:scid:h.example", 2, "revoke");
+        request.compromised_since = Some("2026-12-01T00:00:00Z".into());
+        request.preview_id = Some("p".repeat(16));
+        request.reason = Some("key-role split".into());
+        let _ = client.upgrade_did(&request).await;
+        let (_, payload) = sink.recorded().pop().expect("dispatched");
+        assert_eq!(payload["compromisedSince"], "2026-12-01T00:00:00Z");
+        assert_eq!(payload["previewId"], "p".repeat(16));
+        assert_eq!(payload["reason"], "key-role split");
+        assert!(
+            payload.get("dryRun").is_none(),
+            "an apply omits dryRun: {payload}"
+        );
+
+        // Both read as the version's generated payload type, which holds the
+        // schema's enums (`toLevel`, `previousKeys`).
+        for (_, p) in sink.recorded() {
+            #[allow(deprecated)] // 1.3 is the version this VTA serves
+            let parsed = serde_json::from_value::<vti_specs::vta::dids::upgrade::v1_3::Payload>(p);
+            parsed.expect("the payload is a valid upgrade/1.3 payload");
+        }
     }
 }

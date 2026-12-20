@@ -697,6 +697,122 @@ pub async fn cmd_did_posture(
     }
 }
 
+/// `pnm did-mgmt dids upgrade`: preview a raise of an identity's key
+/// assurance level (`vta/dids/upgrade/1.3`, `dryRun`), show it, then apply the
+/// plan the preview holds, resubmitting the same request while the VTA holds
+/// it for its approval and the caller's step-up — as `dids posture` does.
+pub async fn cmd_did_upgrade(
+    client: &VtaClient,
+    did: &str,
+    to_level: u8,
+    previous_keys: &str,
+    compromised_since: Option<String>,
+    reason: Option<String>,
+    no_confirm: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut request = vta_sdk::client::UpgradeRequest::new(did, to_level, previous_keys);
+    request.compromised_since = compromised_since;
+    request.reason = reason;
+    request.dry_run = true;
+    let answer = client.upgrade_did(&request).await?;
+    print_upgrade_preview(did, to_level, previous_keys, &answer);
+    if !no_confirm {
+        let go = dialoguer::Confirm::new()
+            .with_prompt("Publish?")
+            .default(false)
+            .interact()?;
+        if !go {
+            eprintln!("Cancelled. Nothing was published.");
+            return Ok(());
+        }
+    }
+    // The plan the preview holds, spent once by this same request (its digest
+    // leaves out `dryRun` and `previewId`, CONVENTIONS §6.1); a change at the
+    // DID since is `previewStale`.
+    request.dry_run = false;
+    request.preview_id = answer["preview"]["previewId"].as_str().map(str::to_string);
+    let started = std::time::Instant::now();
+    let mut announced = false;
+    loop {
+        match client.upgrade_did(&request).await {
+            Ok(applied) => {
+                let version = applied["newVersionId"].as_str().unwrap_or("(unchanged)");
+                let level = applied["assuranceLevel"]
+                    .as_u64()
+                    .map_or_else(|| to_level.to_string(), |l| l.to_string());
+                println!(
+                    "{GREEN}{did} is at key assurance level {level}{RESET} at {version}: the \
+                     document declares it."
+                );
+                println!(
+                    "  Next, to set its posture: pnm did-mgmt dids posture --did {did} hybrid"
+                );
+                return Ok(());
+            }
+            Err(VtaError::NextStep(step))
+                if step.asks_resubmission_of(vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3) =>
+            {
+                if !announced {
+                    eprintln!(
+                        "Held for approval{}. Approve it (step-up) and pnm resubmits; Ctrl-C \
+                         to stop — nothing is published until it is approved.",
+                        step.message
+                            .as_deref()
+                            .map(|m| format!(": {m}"))
+                            .unwrap_or_default()
+                    );
+                    announced = true;
+                }
+                if started.elapsed() > POSTURE_APPROVAL_WAIT {
+                    return Err(
+                        "not approved within ten minutes; nothing was published. Run the \
+                         command again to preview afresh"
+                            .into(),
+                    );
+                }
+                let wait = step
+                    .retry_after
+                    .unwrap_or(std::time::Duration::from_secs(5))
+                    .min(std::time::Duration::from_secs(30));
+                tokio::time::sleep(wait).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// The preview lines of `dids upgrade`, from a `vta/dids/upgrade/1.3` answer:
+/// the levels, every change the plan makes (keys minted, kept, retired or
+/// revoked, the update authority moved, the level declared) and its warnings.
+fn print_upgrade_preview(did: &str, to_level: u8, previous_keys: &str, answer: &serde_json::Value) {
+    let preview = &answer["preview"];
+    let from = answer["fromLevel"]
+        .as_u64()
+        .map_or_else(|| "?".to_string(), |l| l.to_string());
+    let to = answer["assuranceLevel"]
+        .as_u64()
+        .map_or_else(|| to_level.to_string(), |l| l.to_string());
+    println!("Key assurance level of {did}: {from} → {to} (previous keys: {previous_keys})");
+    for c in preview["changes"].as_array().into_iter().flatten() {
+        let op = c["op"].as_str().unwrap_or("?");
+        let role = c["role"].as_str().unwrap_or("");
+        let detail = c["keyType"]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| c["assuranceLevel"].as_u64().map(|l| format!("level {l}")))
+            .unwrap_or_default();
+        let vm = c["verificationMethod"].as_str().unwrap_or_default();
+        println!("  {CYAN}{op:<26}{RESET} {role:<12} {detail:<10} {DIM}{vm}{RESET}");
+    }
+    for w in preview["warnings"].as_array().into_iter().flatten() {
+        println!(
+            "  {YELLOW}warning:{RESET} {}",
+            w.as_str().unwrap_or_default()
+        );
+    }
+    println!("  {DIM}This publishes one log entry and ROTATES the DID's update key.{RESET}");
+}
+
 /// An `ml-kem-key` refusal with the command that fixes it: the VTA's message
 /// names wire members (`mlKem1024KeyAgreement`), not this command's flags.
 fn ml_kem_refusal_hint(e: vta_sdk::error::VtaError, did: &str) -> Box<dyn std::error::Error> {

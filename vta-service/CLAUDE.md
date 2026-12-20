@@ -969,6 +969,9 @@ When adding a flow, add it here and a line to the root index.
   posture`, else classical) starts an identity in one. `pnm did-mgmt dids
   posture --did <did> classical|hybrid|pq` previews, then applies the
   previewed plan by its `previewId`.
+  A level-1 identity is raised first with `pnm did-mgmt dids upgrade --did
+  <did>` (`vta/dids/upgrade/1.3`, `previousKeys: keep` by default), which the
+  `postureUnsupported` refusal names.
 - **Invariants to preserve**: the plan is `vta_key_roles::posture::plan`, pure;
   the service never trusts a serialised `RoleKeyChange` (the own identity's
   apply recomputes it). The VTA's own DID is refused
