@@ -26,8 +26,8 @@
 //! | `webvh/dids/create/1.2`                     | `key-mint`  |
 //! | `webvh/dids/get/1.0` (log via `includeLog`) | any authed  |
 //! | `webvh/dids/delete/1.0`                     | admin       |
-//! | `webvh/dids/update/1.0`, `1.1`, `1.4`       | admin       |
-//! | `webvh/dids/rotate-keys/1.0`                | admin       |
+//! | `webvh/dids/update/1.0`, `1.1`, `1.4`, `1.5`| admin       |
+//! | `webvh/dids/rotate-keys/1.0`, `1.1`         | admin       |
 //! | `webvh/dids/realign-keys/1.0`               | admin       |
 //! | `webvh/dids/register-with-server/1.0`       | super-admin |
 //! | `webvh/agent-name/*` (list 1.1, others 1.0) | the DID's context |
@@ -37,7 +37,7 @@
 use super::helpers::TrustTaskOutcome;
 use didwebvh_rs::witness::Witnesses;
 use serde_json::Value;
-use trust_tasks_rs::{RejectReason, TrustTask};
+use trust_tasks_rs::{RejectReason, TrustTask, TrustTaskCode};
 use vti_specs::vta::webvh::dids::update::v1_4 as update_v1_4;
 
 use vta_sdk::protocols::did_management::{
@@ -215,12 +215,28 @@ async fn refuse_held_key_change(
         &auth.did,
         &record.did,
         log_did,
+        &doc.type_uri.to_string(),
         &doc.payload,
         Break::Planned { what, safe },
     )
     .await
     .err()
-    .map(|e| app_error_to_reject(doc, e))
+    .map(|e| match e {
+        // A §22 version (`update/1.5`, `rotate-keys/1.1`) declares the code.
+        holder_guard::CheckError::Refused(r) if r.declared => {
+            let (slug, local) = r.code.split_once(':').unwrap_or((r.code, ""));
+            reject_with_code(
+                doc,
+                TrustTaskCode::Extended {
+                    slug: slug.to_string(),
+                    local: local.to_string(),
+                },
+                r.message,
+                Some(r.details),
+            )
+        }
+        e => app_error_to_reject(doc, e.into()),
+    })
 }
 
 /// The document of a did:webvh log's last entry (`state`).
@@ -508,7 +524,7 @@ pub(super) async fn handle_dids_update(
         Err(resp) => return resp,
     };
     let UpdateDidWithDid { did, body } = req;
-    // One handler serves 1.0, 1.1 and 1.4 (1.2 and 1.3, whose X-Wing key was
+    // One handler serves 1.0, 1.1, 1.4 and 1.5 (1.2 and 1.3, whose X-Wing key was
     // derived from the DID's X25519 secret, are not served). The spine has
     // already read the payload against the version's closed schema, so a 1.0
     // request cannot carry `scidAlsoKnownAs` nor a 1.1 one a post-quantum
@@ -526,6 +542,16 @@ pub(super) async fn handle_dids_update(
             RejectReason::MalformedRequest {
                 reason: "xwingKeyAgreement, mlKem1024KeyAgreement and pqHybridDidcomm are \
                          vta/webvh/dids/update/1.4 members; send 1.4"
+                    .into(),
+            },
+        );
+    }
+    if minor < 5 && body.acknowledge_holder_break.is_some() {
+        return reject_with(
+            &doc,
+            RejectReason::MalformedRequest {
+                reason: "acknowledgeHolderBreak is a vta/webvh/dids/update/1.5 member; send 1.5 \
+                         (or, before it, ext[\"org.openvtc.holder-break\"])"
                     .into(),
             },
         );
@@ -870,6 +896,18 @@ pub(super) async fn handle_dids_rotate_keys(
         Ok(r) => r,
         Err(resp) => return resp,
     };
+    if req.body.acknowledge_holder_break.is_some()
+        && doc.type_uri.to_string() != vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1
+    {
+        return reject_with(
+            &doc,
+            RejectReason::MalformedRequest {
+                reason: "acknowledgeHolderBreak is a vta/webvh/dids/rotate-keys/1.1 member; send \
+                         1.1 (or, before it, ext[\"org.openvtc.holder-break\"])"
+                    .into(),
+            },
+        );
+    }
     let log_did = match log_did_of(state, &doc, &req.did).await {
         Ok(did) => did,
         Err(reject) => return reject,
@@ -904,6 +942,8 @@ pub(super) async fn handle_dids_rotate_keys(
     let options = RotateDidWebvhKeysOptions {
         pre_rotation_count: req.body.pre_rotation_count,
         label: req.body.label,
+        // Read by the held-key guard above, from the payload as received.
+        acknowledge_holder_break: None,
     };
     let _ = did_resolver;
     // In a task of its own, so a request dropped mid-way (a client that hangs
@@ -1127,11 +1167,13 @@ pub(crate) async fn own_pq_hybrid(state: &AppState) -> Option<operations::did_we
         })
 }
 
-/// The minor version of a served `vta/webvh/dids/update/1.x` request: 0, 1
-/// or 4.
+/// The minor version of a served `vta/webvh/dids/update/1.x` request: 0, 1,
+/// 4 or 5 (1.4 with `acknowledgeHolderBreak` and the declared held-key codes,
+/// `vta/dids/_shared/0.6` §22).
 fn update_minor(doc: &TrustTask<Value>) -> u8 {
     let uri = doc.type_uri.to_string();
     match uri.split('#').next() {
+        Some(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5) => 5,
         Some(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_4) => 4,
         Some(vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_1) => 1,
         _ => 0,

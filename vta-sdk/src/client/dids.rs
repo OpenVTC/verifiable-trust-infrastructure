@@ -15,6 +15,56 @@ use super::VtaClient;
 use crate::error::VtaError;
 use crate::trust_tasks;
 
+/// The typed acknowledgement of a held-key break (`vta/dids/_shared/0.6`
+/// §22.5), carried by `upgrade/1.5`, `posture/set/1.1`,
+/// `vta/webvh/dids/update/1.5` and `rotate-keys/1.1`.
+pub(crate) const HOLDER_BREAK_MEMBER: &str = "acknowledgeHolderBreak";
+
+/// `payload` for the version before §22: the typed acknowledgement, which its
+/// closed schema refuses, moved to the interim
+/// `ext["org.openvtc.holder-break"]` that VTA reads there.
+pub(crate) fn holder_break_as_ext(mut payload: Value) -> Value {
+    if let Some(o) = payload.as_object_mut()
+        && let Some(ack) = o.remove(HOLDER_BREAK_MEMBER)
+        && ack == Value::Bool(true)
+    {
+        let ext = o.entry("ext").or_insert_with(|| json!({}));
+        if let Some(ext) = ext.as_object_mut() {
+            ext.insert(
+                "org.openvtc.holder-break".into(),
+                json!({ "acknowledge": true }),
+            );
+        }
+    }
+    payload
+}
+
+impl VtaClient {
+    /// Ask `newest`, a `vta/dids/_shared/0.6` §22 version, and `older`, the
+    /// version it superseded, of a VTA that does not serve it
+    /// (`unsupportedType` / `unsupportedVersion`: the VTA did nothing, so asking
+    /// again is not a retry), the acknowledgement moved to the interim `ext`
+    /// form `older` takes ([`holder_break_as_ext`]).
+    pub(crate) async fn dispatch_held_keys(
+        &self,
+        newest: &str,
+        older: &str,
+        payload: Value,
+        timeout: u64,
+    ) -> Result<Value, VtaError> {
+        match self
+            .dispatch_trust_task(newest, payload.clone(), timeout)
+            .await
+        {
+            Err(VtaError::UnsupportedTaskType { .. }) => {
+                self.dispatch_trust_task(older, holder_break_as_ext(payload), timeout)
+                    .await
+            }
+            other => other,
+        }
+    }
+}
+
 /// Round-trip timeout (seconds): reads only.
 const DIDS_TT_TIMEOUT: u64 = 30;
 
@@ -23,7 +73,7 @@ const DIDS_TT_TIMEOUT: u64 = 30;
 const POSTURE_TT_TIMEOUT: u64 = 120;
 
 /// What [`VtaClient::set_did_posture`] asks for
-/// (`vta/dids/posture/set/1.0`, CONVENTIONS §21).
+/// (`vta/dids/posture/set/1.1`, or 1.0 of a VTA without it; CONVENTIONS §21).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct PostureRequest {
@@ -40,6 +90,10 @@ pub struct PostureRequest {
     /// Apply the plan previewed under this id.
     pub preview_id: Option<String>,
     pub reason: Option<String>,
+    /// Apply the change although a holder of the identity's keys outside the
+    /// VTA loses keys it uses (`acknowledgeHolderBreak`, `vta/dids/_shared/0.6`
+    /// §22.5): audited by the VTA, and never honoured for its own transport.
+    pub acknowledge_holder_break: bool,
 }
 
 impl PostureRequest {
@@ -52,6 +106,7 @@ impl PostureRequest {
             dry_run: false,
             preview_id: None,
             reason: None,
+            acknowledge_holder_break: false,
         }
     }
 
@@ -73,6 +128,9 @@ impl PostureRequest {
         if let Some(r) = &self.reason {
             o.insert("reason".into(), json!(r));
         }
+        if self.acknowledge_holder_break {
+            o.insert(HOLDER_BREAK_MEMBER.into(), json!(true));
+        }
         p
     }
 }
@@ -81,8 +139,9 @@ impl PostureRequest {
 /// every role and may publish an entry.
 const UPGRADE_TT_TIMEOUT: u64 = 120;
 
-/// What [`VtaClient::upgrade_did`] asks for (`vta/dids/upgrade/1.3`,
-/// CONVENTIONS §3.5): raise an identity's key assurance level in place.
+/// What [`VtaClient::upgrade_did`] asks for (`vta/dids/upgrade/1.5`, or 1.3
+/// of a VTA without it; CONVENTIONS §3.5): raise an identity's key assurance
+/// level in place.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct UpgradeRequest {
@@ -103,6 +162,11 @@ pub struct UpgradeRequest {
     /// Apply the plan previewed under this id.
     pub preview_id: Option<String>,
     pub reason: Option<String>,
+    /// Apply the raise although a holder of the identity's keys outside the
+    /// VTA loses the level-1 keys it uses (`acknowledgeHolderBreak`,
+    /// `vta/dids/_shared/0.6` §22.5): audited by the VTA, and never honoured
+    /// for its own transport or with `previous_keys: revoke`.
+    pub acknowledge_holder_break: bool,
 }
 
 impl UpgradeRequest {
@@ -116,6 +180,7 @@ impl UpgradeRequest {
             dry_run: false,
             preview_id: None,
             reason: None,
+            acknowledge_holder_break: false,
         }
     }
 
@@ -140,6 +205,9 @@ impl UpgradeRequest {
         }
         if let Some(r) = &self.reason {
             o.insert("reason".into(), json!(r));
+        }
+        if self.acknowledge_holder_break {
+            o.insert(HOLDER_BREAK_MEMBER.into(), json!(true));
         }
         p
     }
@@ -280,38 +348,49 @@ impl VtaClient {
         .await
     }
 
-    /// `vta/dids/posture/set/1.0`: preview (`dry_run`) or apply a key-role
-    /// identity's cryptographic posture (CONVENTIONS §21). Applying holds
-    /// for the preview's approval and the caller's step-up: such an answer
-    /// is [`VtaError::NextStep`]; resubmit the same request once approved.
+    /// `vta/dids/posture/set/1.1` (1.0 of a VTA without it): preview
+    /// (`dry_run`) or apply a key-role identity's cryptographic posture
+    /// (CONVENTIONS §21). Applying holds for the preview's approval and the
+    /// caller's step-up: such an answer is [`VtaError::NextStep`]; resubmit
+    /// the same request once approved. 1.1's response is 1.0's.
     pub async fn set_did_posture(
         &self,
         request: &PostureRequest,
-    ) -> Result<dids::posture::set::v1_0::Response, VtaError> {
-        let uri = trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0;
+    ) -> Result<dids::posture::set::v1_1::Response, VtaError> {
+        let uri = trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1;
         let answer = self
-            .dispatch_trust_task(uri, request.payload(), POSTURE_TT_TIMEOUT)
+            .dispatch_held_keys(
+                uri,
+                trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0,
+                request.payload(),
+                POSTURE_TT_TIMEOUT,
+            )
             .await?;
         serde_json::from_value(answer).map_err(|e| {
             VtaError::Protocol(format!("{uri} response does not match its schema: {e}"))
         })
     }
 
-    /// `vta/dids/upgrade/1.3`: preview (`dry_run`) or apply a raise of an
-    /// identity's key assurance level — a single-key (level-1) identity to a
-    /// key-role identity at level 2 (CONVENTIONS §3.5). Applying holds for
-    /// the preview's approval and the caller's step-up: such an answer is
-    /// [`VtaError::NextStep`]; resubmit the same request once approved.
+    /// `vta/dids/upgrade/1.5` (1.3 of a VTA without it): preview
+    /// (`dry_run`) or apply a raise of an identity's key assurance level — a
+    /// single-key (level-1) identity to a key-role identity at level 2
+    /// (CONVENTIONS §3.5). Applying holds for the preview's approval and the
+    /// caller's step-up: such an answer is [`VtaError::NextStep`]; resubmit
+    /// the same request once approved.
     ///
-    /// The answer is returned as JSON: 1.3 is the version this VTA serves,
-    /// and its generated type is marked superseded by the spec's 1.4.
+    /// The answer is returned as JSON, read against 1.5's response, which
+    /// admits 1.3's.
     pub async fn upgrade_did(&self, request: &UpgradeRequest) -> Result<Value, VtaError> {
-        let uri = trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3;
+        let uri = trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5;
         let answer = self
-            .dispatch_trust_task(uri, request.payload(), UPGRADE_TT_TIMEOUT)
+            .dispatch_held_keys(
+                uri,
+                trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3,
+                request.payload(),
+                UPGRADE_TT_TIMEOUT,
+            )
             .await?;
-        #[allow(deprecated)] // 1.3 is the version this VTA serves
-        let checked = serde_json::from_value::<dids::upgrade::v1_3::Response>(answer)
+        let checked = serde_json::from_value::<dids::upgrade::v1_5::Response>(answer)
             .and_then(serde_json::to_value);
         checked.map_err(|e| {
             VtaError::Protocol(format!("{uri} response does not match its schema: {e}"))
@@ -494,11 +573,11 @@ mod upgrade_tests {
 
     use super::UpgradeRequest;
 
-    /// The producer side of `vta/dids/upgrade/1.3` (`pnm did-mgmt dids
+    /// The producer side of `vta/dids/upgrade/1.5` (`pnm did-mgmt dids
     /// upgrade`): the URI, the required members, and the preview / apply
     /// members only when set.
     #[tokio::test]
-    async fn an_upgrade_sends_its_level_and_previous_keys_under_1_3() {
+    async fn an_upgrade_sends_its_level_and_previous_keys_under_1_5() {
         let sink = Arc::new(RecordingSink::new());
         let client = crate::client::VtaClient::loopback(sink.clone());
 
@@ -506,7 +585,7 @@ mod upgrade_tests {
         request.dry_run = true;
         let _ = client.upgrade_did(&request).await;
         let (uri, payload) = sink.recorded().pop().expect("one task was dispatched");
-        assert_eq!(uri, crate::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3);
+        assert_eq!(uri, crate::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5);
         assert_eq!(payload["did"], "did:webvh:scid:h.example");
         assert_eq!(payload["toLevel"], 2, "an integer, as the schema's enum");
         assert_eq!(payload["previousKeys"], "keep");
@@ -516,6 +595,7 @@ mod upgrade_tests {
             "compromisedSince",
             "reason",
             "expectedVersionId",
+            "acknowledgeHolderBreak",
         ] {
             assert!(payload.get(absent).is_none(), "{absent}: {payload}");
         }
@@ -524,8 +604,10 @@ mod upgrade_tests {
         request.compromised_since = Some("2026-12-01T00:00:00Z".into());
         request.preview_id = Some("p".repeat(16));
         request.reason = Some("key-role split".into());
+        request.acknowledge_holder_break = true;
         let _ = client.upgrade_did(&request).await;
         let (_, payload) = sink.recorded().pop().expect("dispatched");
+        assert_eq!(payload["acknowledgeHolderBreak"], true);
         assert_eq!(payload["compromisedSince"], "2026-12-01T00:00:00Z");
         assert_eq!(payload["previewId"], "p".repeat(16));
         assert_eq!(payload["reason"], "key-role split");
@@ -537,9 +619,82 @@ mod upgrade_tests {
         // Both read as the version's generated payload type, which holds the
         // schema's enums (`toLevel`, `previousKeys`).
         for (_, p) in sink.recorded() {
-            #[allow(deprecated)] // 1.3 is the version this VTA serves
-            let parsed = serde_json::from_value::<vti_specs::vta::dids::upgrade::v1_3::Payload>(p);
-            parsed.expect("the payload is a valid upgrade/1.3 payload");
+            let parsed = serde_json::from_value::<vti_specs::vta::dids::upgrade::v1_5::Payload>(p);
+            parsed.expect("the payload is a valid upgrade/1.5 payload");
+        }
+    }
+
+    /// A sink standing in for a VTA from before `vta/dids/_shared/0.6` §22:
+    /// it does not serve the newest versions.
+    struct BeforeSection22(crate::client::loopback::RecordingSink);
+
+    impl crate::client::loopback::LoopbackSink for BeforeSection22 {
+        fn dispatch(
+            &self,
+            type_uri: &str,
+            payload: &serde_json::Value,
+        ) -> Result<serde_json::Value, crate::error::VtaError> {
+            let _ = self.0.dispatch(type_uri, payload);
+            if type_uri == crate::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5
+                || type_uri == crate::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1
+            {
+                return Err(crate::error::VtaError::UnsupportedTaskType {
+                    type_uri: type_uri.to_string(),
+                    served_versions: Vec::new(),
+                });
+            }
+            Ok(serde_json::Value::Null)
+        }
+    }
+
+    /// A VTA without the §22 versions is asked the version before, the
+    /// acknowledgement moved to the interim `ext` form that version takes
+    /// (its closed schema refuses the typed member).
+    #[tokio::test]
+    async fn an_older_vta_is_asked_the_version_before_with_the_ext_acknowledgement() {
+        let sink = Arc::new(BeforeSection22(RecordingSink::new()));
+        let client = crate::client::VtaClient::loopback(sink.clone());
+
+        let mut request = UpgradeRequest::new("did:webvh:scid:h.example", 2, "keep");
+        request.acknowledge_holder_break = true;
+        let _ = client.upgrade_did(&request).await;
+        let mut posture = super::PostureRequest::new("did:webvh:scid:h.example", "classical");
+        posture.acknowledge_holder_break = true;
+        let _ = client.set_did_posture(&posture).await;
+
+        let seen = sink.0.recorded();
+        let uris: Vec<&str> = seen.iter().map(|(u, _)| u.as_str()).collect();
+        assert_eq!(
+            uris,
+            [
+                crate::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5,
+                crate::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3,
+                crate::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1,
+                crate::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0,
+            ]
+        );
+        for (i, (_, payload)) in seen.iter().enumerate() {
+            if i % 2 == 0 {
+                assert_eq!(payload["acknowledgeHolderBreak"], true, "{payload}");
+                assert!(payload.get("ext").is_none(), "{payload}");
+            } else {
+                assert!(payload.get("acknowledgeHolderBreak").is_none(), "{payload}");
+                assert_eq!(
+                    payload["ext"]["org.openvtc.holder-break"]["acknowledge"], true,
+                    "{payload}"
+                );
+            }
+        }
+        #[allow(deprecated)] // the versions a VTA before §22 serves
+        {
+            serde_json::from_value::<vti_specs::vta::dids::upgrade::v1_3::Payload>(
+                seen[1].1.clone(),
+            )
+            .expect("a valid upgrade/1.3 payload");
+            serde_json::from_value::<vti_specs::vta::dids::posture::set::v1_0::Payload>(
+                seen[3].1.clone(),
+            )
+            .expect("a valid posture/set/1.0 payload");
         }
     }
 }

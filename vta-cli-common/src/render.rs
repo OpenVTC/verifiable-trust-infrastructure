@@ -426,6 +426,9 @@ pub fn print_cli_error(err: &(dyn std::error::Error + 'static)) {
             }
             VtaError::Rejected { code, message, .. } => {
                 eprintln!("{RED}\u{2717}{RESET} Refused [{code}]: {message}");
+                if let Some(hint) = held_key_hint(code) {
+                    eprintln!("  {hint}");
+                }
                 if let Some(fix) = vta_sdk::client::webs_refusal_fix(vta_err) {
                     eprintln!("  {DIM}{fix}{RESET}");
                 }
@@ -734,8 +737,9 @@ const CARVE_OUT_MARKER: &str = "carve-out";
 
 /// The fix for a held-key refusal (VTI-KEY-230, VTI-KEY-231, VTI-KEY-233):
 /// the VTA refuses a key change that would strand a DID's holder outside it
-/// as a `conflict` whose message starts with the code, since the pinned task
-/// versions declare none.
+/// with the declared code at a `vta/dids/_shared/0.6` §22 version
+/// ([`VtaError::Rejected`](vta_sdk::error::VtaError::Rejected)), and before it
+/// as a `conflict` whose message starts with the code. `body` is either.
 fn held_key_hint(body: &str) -> Option<&'static str> {
     if body.contains("vta/dids:wouldStrandTransport")
         || body.contains("vta/webvh:wouldStrandTransport")
@@ -756,7 +760,9 @@ fn held_key_hint(body: &str) -> Option<&'static str> {
         return Some(
             "Re-deliver the keys to the holder right after the change (`vta contexts \
              reprovision`), or, if you accept the break, re-send with \
-             ext[\"org.openvtc.holder-break\"] = {\"acknowledge\": true}.",
+             `acknowledgeHolderBreak: true` (the SDK's `acknowledge_holder_break`; \
+             ext[\"org.openvtc.holder-break\"] = {\"acknowledge\": true} on a VTA \
+             before vta/dids/_shared/0.6).",
         );
     }
     None
@@ -1070,8 +1076,12 @@ mod tests {
         let held =
             held_key_hint(r#"{"message":"vta/dids:heldElsewhere: did:webvh:x ..."}"#).unwrap();
         assert!(held.contains("org.openvtc.holder-break"));
+        assert!(held.contains("acknowledgeHolderBreak"));
         let webvh = held_key_hint("vta/webvh:heldElsewhere: did:webvh:x").unwrap();
         assert!(webvh.contains("org.openvtc.holder-break"));
+        // A §22 version's refusal: the declared code alone (`Rejected`).
+        assert_eq!(held_key_hint("vta/webvh:heldElsewhere"), Some(webvh));
+        assert!(held_key_hint("vta/dids:lastKeyOfRole").is_some());
         for code in [
             "vta/dids:wouldStrandTransport",
             "vta/webvh:wouldStrandTransport",

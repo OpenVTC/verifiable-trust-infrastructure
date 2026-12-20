@@ -597,6 +597,20 @@ const MAX_INLINE_APPROVALS: u32 = 3;
 /// The apply loop's state while the VTA holds a DID change for a step-up
 /// (`dids upgrade`, `dids posture`): how long it has waited, what it has
 /// already said, and how often it has approved.
+/// The `vta/dids/posture/set` versions `VtaClient::set_did_posture` sends:
+/// 1.1, or 1.0 to a VTA without it.
+const POSTURE_SET: &[&str] = &[
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1,
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0,
+];
+
+/// The `vta/dids/upgrade` versions `VtaClient::upgrade_did` sends: 1.5, or
+/// 1.3 to a VTA without it.
+const UPGRADE: &[&str] = &[
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5,
+    vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3,
+];
+
 struct ApprovalHold {
     started: std::time::Instant,
     announced: bool,
@@ -617,7 +631,8 @@ impl ApprovalHold {
         }
     }
 
-    /// Act on a step-up hold of `request_type`, the plan previewed as
+    /// Act on a step-up hold of the request — sent as one of `request_types`,
+    /// the SDK's newest version or, at a VTA without it, the one before — the plan previewed as
     /// `preview_id`. When the step-up is this client's own to answer with a
     /// DID-signed approval — its `subject` is this client and it accepts
     /// `didSigned` — and its `boundTo` names the previewed plan, ask the human
@@ -628,7 +643,7 @@ impl ApprovalHold {
         &mut self,
         client: &VtaClient,
         step: &vta_sdk::next_step::NextStep,
-        request_type: &str,
+        request_types: &[&str],
         preview_id: Option<&str>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         let me = client.signer_did();
@@ -639,7 +654,7 @@ impl ApprovalHold {
                 .is_some_and(|a| a.iter().any(|v| v == "didSigned"));
             if me == Some(subject) && did_signed {
                 return self
-                    .approve(client, ask, subject, request_type, preview_id)
+                    .approve(client, ask, subject, request_types, preview_id)
                     .await;
             }
             if me == Some(subject) && !self.passkey_announced {
@@ -686,7 +701,7 @@ impl ApprovalHold {
         client: &VtaClient,
         ask: &serde_json::Value,
         subject: &str,
-        request_type: &str,
+        request_types: &[&str],
         preview_id: Option<&str>,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         if self.approvals >= MAX_INLINE_APPROVALS {
@@ -698,12 +713,19 @@ impl ApprovalHold {
             .into());
         }
         // Approve only the plan that was shown: the step-up's `boundTo` is
-        // the VTA's digest of this request type, the previewed plan and the
-        // challenge (`vta_key_roles::plan::step_up_binding`).
+        // the VTA's digest of the request type, the previewed plan and the
+        // challenge (`vta_key_roles::plan::step_up_binding`) — of whichever
+        // of `request_types` the SDK sent.
         let challenge = ask["challenge"].as_str().unwrap_or_default();
-        let bound = preview_id
-            .and_then(|p| vta_key_roles::plan::step_up_binding(request_type, p, challenge).ok());
-        if bound.is_none() || ask["boundTo"].as_str() != bound.as_deref() {
+        let bound_to = ask["boundTo"].as_str();
+        let bound = preview_id.is_some_and(|p| {
+            request_types.iter().any(|t| {
+                vta_key_roles::plan::step_up_binding(t, p, challenge)
+                    .ok()
+                    .is_some_and(|b| Some(b.as_str()) == bound_to)
+            })
+        });
+        if !bound {
             return Err(
                 "the step-up is not bound to the plan shown above; not approving it. \
                         Nothing was published"
@@ -816,16 +838,10 @@ pub async fn cmd_did_posture(
                 return Ok(());
             }
             Err(VtaError::NextStep(step))
-                if step
-                    .holds_for_approval_of(vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0) =>
+                if POSTURE_SET.iter().any(|t| step.holds_for_approval_of(t)) =>
             {
                 if !hold
-                    .on_hold(
-                        client,
-                        &step,
-                        vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_0,
-                        request.preview_id.as_deref(),
-                    )
+                    .on_hold(client, &step, POSTURE_SET, request.preview_id.as_deref())
                     .await?
                 {
                     return Ok(());
@@ -889,15 +905,10 @@ pub async fn cmd_did_upgrade(
                 return Ok(());
             }
             Err(VtaError::NextStep(step))
-                if step.holds_for_approval_of(vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3) =>
+                if UPGRADE.iter().any(|t| step.holds_for_approval_of(t)) =>
             {
                 if !hold
-                    .on_hold(
-                        client,
-                        &step,
-                        vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_3,
-                        request.preview_id.as_deref(),
-                    )
+                    .on_hold(client, &step, UPGRADE, request.preview_id.as_deref())
                     .await?
                 {
                     return Ok(());

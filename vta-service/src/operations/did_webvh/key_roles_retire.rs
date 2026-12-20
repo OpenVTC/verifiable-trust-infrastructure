@@ -155,6 +155,22 @@ impl From<AppError> for KeyRoleRetireError {
     }
 }
 
+/// A held-key refusal as the request's version takes it: the declared code
+/// with its `details` on a `vta/dids/_shared/0.6` §22 version, the conflict
+/// before it (`holder_guard`).
+impl From<holder_guard::CheckError> for KeyRoleRetireError {
+    fn from(e: holder_guard::CheckError) -> Self {
+        match e {
+            holder_guard::CheckError::Refused(r) if r.declared => Self::Refused {
+                code: r.code,
+                message: r.message,
+                details: Some(r.details),
+            },
+            e => Self::App(e.into()),
+        }
+    }
+}
+
 impl From<KeyRoleRefusal> for KeyRoleRetireError {
     fn from(r: KeyRoleRefusal) -> Self {
         // `vta/dids/keys/retire` declares `notKeyRoleIdentity`, not
@@ -235,12 +251,13 @@ fn refuse_mlkem1024(key: &str, key_type: KeyType) -> Result<(), KeyRoleRetireErr
 }
 
 /// Whether a retirement may name an ML-KEM key: one sent as
-/// `vta/dids/keys/retire/1.3`, whose `_shared` 0.4 can, or one the VTA makes
+/// `vta/dids/keys/retire/1.3` or 1.5, whose `_shared` 0.4 and 0.6 can, or one the VTA makes
 /// itself at the end of an `autoRetire` overlap ([`Mode::Scheduled`]), which
 /// has no wire to name it on.
 fn names_ml_kem(type_uri: &str, mode: Mode) -> bool {
     matches!(mode, Mode::Scheduled)
         || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_3
+        || type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5
 }
 
 /// What a refusal to retire a key of the VTA's own identity says, on the wire
@@ -813,6 +830,7 @@ async fn retire(
             &auth.did,
             did,
             &log_did,
+            type_uri,
             raw,
             Break::Planned {
                 what: format!(

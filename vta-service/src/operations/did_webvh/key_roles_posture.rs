@@ -109,6 +109,22 @@ impl From<AppError> for KeyRolePostureError {
     }
 }
 
+/// A held-key refusal as the request's version takes it: the declared code
+/// with its `details` on a `vta/dids/_shared/0.6` §22 version, the conflict
+/// before it (`holder_guard`).
+impl From<holder_guard::CheckError> for KeyRolePostureError {
+    fn from(e: holder_guard::CheckError) -> Self {
+        match e {
+            holder_guard::CheckError::Refused(r) if r.declared => Self::Refused {
+                code: r.code,
+                message: r.message,
+                details: Some(r.details),
+            },
+            e => Self::App(e.into()),
+        }
+    }
+}
+
 impl From<KeyRoleRefusal> for KeyRolePostureError {
     fn from(r: KeyRoleRefusal) -> Self {
         Self::Refused {
@@ -433,6 +449,7 @@ async fn set(
             &auth.did,
             did,
             &log_did,
+            type_uri,
             raw,
             Break::Planned {
                 what: format!(

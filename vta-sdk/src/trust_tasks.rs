@@ -734,10 +734,52 @@ pub const TASK_VTA_DIDS_CREATE_1_5: &str = spec_uri!(
 
 /// `spec/vta/dids/posture/set/1.0` — move an identity to a cryptographic
 /// posture: preview, then apply, one version. Auth: super-admin.
+#[allow(deprecated)] // superseded by 1.1, still served
 pub const TASK_VTA_DIDS_POSTURE_SET_1_0: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::posture::set::v1_0::Payload,
     "https://trusttasks.org/spec/vta/dids/posture/set/1.0"
+);
+
+// ─── Keys held outside the VTA (`vta/dids/_shared/0.6` §22) ────────────────
+//
+// The next version of every break-before-make key change on a held identity:
+// a typed `acknowledgeHolderBreak` member (the stop-gap
+// `ext["org.openvtc.holder-break"]` on the versions before) and the declared
+// refusal codes `heldElsewhere`, `wouldStrandTransport` and `lastKeyOfRole`
+// (VTI-KEY-230, VTI-KEY-231, VTI-KEY-233).
+
+/// `spec/vta/dids/upgrade/1.5` — as 1.3 over `vta/dids/_shared/0.6`, with
+/// `acknowledgeHolderBreak` and the held-key refusal codes.
+pub const TASK_VTA_DIDS_UPGRADE_1_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::upgrade::v1_5::Payload,
+    "https://trusttasks.org/spec/vta/dids/upgrade/1.5"
+);
+
+/// `spec/vta/dids/keys/retire/1.5` — as 1.3 over `vta/dids/_shared/0.6`, with
+/// `acknowledgeHolderBreak` and the held-key refusal codes.
+pub const TASK_VTA_DIDS_KEYS_RETIRE_1_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::retire::v1_5::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/retire/1.5"
+);
+
+/// `spec/vta/dids/keys/revoke/1.5` — as 1.3 over `vta/dids/_shared/0.6`, with
+/// the declared `lastKeyOfRole` and `wouldStrandTransport` (no override: a
+/// revocation is never acknowledged online, §22.4).
+pub const TASK_VTA_DIDS_KEYS_REVOKE_1_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::keys::revoke::v1_5::Payload,
+    "https://trusttasks.org/spec/vta/dids/keys/revoke/1.5"
+);
+
+/// `spec/vta/dids/posture/set/1.1` — as 1.0, with `acknowledgeHolderBreak`
+/// and the held-key refusal codes.
+pub const TASK_VTA_DIDS_POSTURE_SET_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::posture::set::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/dids/posture/set/1.1"
 );
 
 /// `spec/vta/dids/methods/list/0.1` — the DID methods the VTA holds, lists and
@@ -3173,6 +3215,26 @@ pub const TASK_WEBVH_DIDS_UPDATE_1_4: &str =
 /// Auth: Admin role on the DID's context.
 pub const TASK_WEBVH_DIDS_ROTATE_KEYS_1_0: &str =
     "https://trusttasks.org/spec/vta/webvh/dids/rotate-keys/1.0";
+
+/// `spec/vta/webvh/dids/update/1.5` — `update/1.4` plus
+/// `acknowledgeHolderBreak`, and the declared `vta/webvh:heldElsewhere` and
+/// `vta/webvh:wouldStrandTransport` (`vta/dids/_shared/0.6` §22). Payload:
+/// [`crate::protocols::did_management::update::UpdateDidWebvhBody`]. Auth:
+/// Admin role on the DID's context.
+pub const TASK_WEBVH_DIDS_UPDATE_1_5: &str = spec_uri!(
+    vta,
+    vti_specs::vta::webvh::dids::update::v1_5::Payload,
+    "https://trusttasks.org/spec/vta/webvh/dids/update/1.5"
+);
+
+/// `spec/vta/webvh/dids/rotate-keys/1.1` — `rotate-keys/1.0` plus
+/// `acknowledgeHolderBreak`, and the declared `vta/webvh:heldElsewhere` and
+/// `vta/webvh:wouldStrandTransport`. Auth: Admin role on the DID's context.
+pub const TASK_WEBVH_DIDS_ROTATE_KEYS_1_1: &str = spec_uri!(
+    vta,
+    vti_specs::vta::webvh::dids::rotate_keys::v1_1::Payload,
+    "https://trusttasks.org/spec/vta/webvh/dids/rotate-keys/1.1"
+);
 
 // ─── did:webs DIDs (`vta/webs/dids/*/0.1`, trust-tasks-tf #1082) ──────────
 // A did:webs relationship, persona or (0.2, when enabled) service DID the VTA
@@ -5617,6 +5679,10 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_UPGRADE_1_3,
     TASK_VTA_DIDS_CREATE_1_5,
     TASK_VTA_DIDS_POSTURE_SET_1_0,
+    TASK_VTA_DIDS_UPGRADE_1_5,
+    TASK_VTA_DIDS_KEYS_RETIRE_1_5,
+    TASK_VTA_DIDS_KEYS_REVOKE_1_5,
+    TASK_VTA_DIDS_POSTURE_SET_1_1,
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,
     TASK_VTA_DIDS_RESOLVE_0_2,
@@ -5759,6 +5825,8 @@ pub const ALL_URIS: &[&str] = &[
     TASK_WEBVH_DIDS_UPDATE_1_1,
     TASK_WEBVH_DIDS_UPDATE_1_4,
     TASK_WEBVH_DIDS_ROTATE_KEYS_1_0,
+    TASK_WEBVH_DIDS_UPDATE_1_5,
+    TASK_WEBVH_DIDS_ROTATE_KEYS_1_1,
     TASK_VTA_WEBS_DIDS_CREATE_0_1,
     TASK_VTA_WEBS_DIDS_CREATE_0_2,
     TASK_VTA_WEBS_DIDS_GET_0_1,

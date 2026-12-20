@@ -18,6 +18,33 @@ const REVOKE: &str = "https://trusttasks.org/spec/vta/dids/keys/revoke/1.2";
 const ROTATE_KEYS: &str = "https://trusttasks.org/spec/vta/webvh/dids/rotate-keys/1.0";
 const WEBVH_UPDATE: &str = "https://trusttasks.org/spec/vta/webvh/dids/update/1.0";
 const SINCE: &str = "2026-01-01T00:00:00Z";
+// `vta/dids/_shared/0.6` §22: the declared codes and the typed member.
+const UPGRADE_1_5: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_UPGRADE_1_5;
+const RETIRE_1_5: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_RETIRE_1_5;
+const REVOKE_1_5: &str = vta_sdk::trust_tasks::TASK_VTA_DIDS_KEYS_REVOKE_1_5;
+const ROTATE_KEYS_1_1: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_ROTATE_KEYS_1_1;
+const WEBVH_UPDATE_1_5: &str = vta_sdk::trust_tasks::TASK_WEBVH_DIDS_UPDATE_1_5;
+
+fn typed(mut payload: Value) -> Value {
+    payload["acknowledgeHolderBreak"] = json!(true);
+    payload
+}
+
+/// The refusal of a §22 version: the declared code, with `details.holders`
+/// (the evidence of each holder) and `details.safeSequence` (§22.5).
+#[track_caller]
+fn declared(b: &Value, code: &str) {
+    assert_eq!(super::code(b), code, "{b}");
+    let details = &b["payload"]["details"];
+    assert!(
+        details["holders"]
+            .as_array()
+            .is_some_and(|h| !h.is_empty() && h.iter().all(|e| e["kind"].is_string())),
+        "{b}"
+    );
+    assert!(details["safeSequence"].is_string(), "{b}");
+    assert!(!message(b).starts_with(&format!("{code}:")), "{b}");
+}
 
 fn acknowledged(mut payload: Value) -> Value {
     payload["ext"] = json!({ "org.openvtc.holder-break": { "acknowledge": true } });
@@ -68,21 +95,21 @@ async fn holder_breaks(h: &H) -> usize {
 async fn call_as(h: &H, caller: &Caller, type_uri: &str, payload: Value) -> Value {
     let doc = doc_with(&caller.auth.did, type_uri, payload);
     let out = match type_uri {
-        RETIRE => {
+        RETIRE | RETIRE_1_5 => {
             crate::trust_tasks::dids_keys_retire::handle_keys_retire(&h.state, &caller.auth, doc)
                 .await
         }
-        REVOKE => {
+        REVOKE | REVOKE_1_5 => {
             crate::trust_tasks::dids_keys_revoke::handle_keys_revoke(&h.state, &caller.auth, doc)
                 .await
         }
-        UPGRADE => {
+        UPGRADE | UPGRADE_1_5 => {
             crate::trust_tasks::dids_upgrade::handle_upgrade(&h.state, &caller.auth, doc).await
         }
-        ROTATE_KEYS => {
+        ROTATE_KEYS | ROTATE_KEYS_1_1 => {
             crate::trust_tasks::webvh::handle_dids_rotate_keys(&h.state, &caller.auth, doc).await
         }
-        WEBVH_UPDATE => {
+        WEBVH_UPDATE | WEBVH_UPDATE_1_5 => {
             crate::trust_tasks::webvh::handle_dids_update(&h.state, &caller.auth, doc).await
         }
         other => panic!("{other}"),
@@ -356,4 +383,159 @@ async fn vti_key_233_a_webvh_update_dropping_a_key_of_a_held_did_needs_the_ackno
     let b = call_as(&h, &sa, WEBVH_UPDATE, acknowledged(update)).await;
     assert!(b["payload"]["code"].is_null(), "{b}");
     assert_eq!(holder_breaks(&h).await, 1);
+}
+
+/// `vta/dids/_shared/0.6` §22.5, VTI-KEY-233: at `vta/dids/upgrade/1.5` a
+/// raise of a held DID is refused with the declared `vta/dids:heldElsewhere`
+/// and its `details`, acknowledged only by the typed `acknowledgeHolderBreak`
+/// (the interim `ext` is the earlier versions'). `previousKeys: revoke` is
+/// §22.4's, so 1.5, which declares no `lastKeyOfRole`, answers
+/// `heldElsewhere` and honours no acknowledgement; the mediator's DID is
+/// `vta/dids:wouldStrandTransport`.
+#[tokio::test]
+async fn section_22_a_raise_of_a_held_did_is_refused_with_the_declared_code() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    vta_webvh::webvh_store::mark_secrets_exported(&h.state.webvh_ks, &did, "offline")
+        .await
+        .unwrap();
+    let raise = json!({ "did": did, "toLevel": 2, "previousKeys": "retire" });
+
+    let b = call_as(&h, &sa, UPGRADE_1_5, dry(raise.clone())).await;
+    assert_eq!(super::code(&b), "vta/dids:heldElsewhere", "{b}");
+    declared(&b, "vta/dids:heldElsewhere");
+    assert_eq!(
+        b["payload"]["details"]["holders"][0]["kind"], "secretsExported",
+        "{b}"
+    );
+    assert!(message(&b).contains("acknowledgeHolderBreak"), "{b}");
+    assert!(!message(&b).contains("org.openvtc.holder-break"), "{b}");
+
+    // The interim `ext` is not 1.5's acknowledgement.
+    let b = call_as(&h, &sa, UPGRADE_1_5, acknowledged(dry(raise.clone()))).await;
+    assert_eq!(super::code(&b), "vta/dids:heldElsewhere", "{b}");
+    declared(&b, "vta/dids:heldElsewhere");
+    assert_eq!(holder_breaks(&h).await, 0);
+
+    let revoke = json!({
+        "did": did, "toLevel": 2, "previousKeys": "revoke", "compromisedSince": SINCE,
+    });
+    let b = call_as(&h, &sa, UPGRADE_1_5, typed(dry(revoke))).await;
+    assert_eq!(super::code(&b), "vta/dids:heldElsewhere", "{b}");
+    declared(&b, "vta/dids:heldElsewhere");
+    assert_eq!(
+        holder_breaks(&h).await,
+        0,
+        "never honoured where §22.4 applies"
+    );
+
+    let b = call_as(&h, &sa, UPGRADE_1_5, typed(dry(raise.clone()))).await;
+    assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+    assert_eq!(
+        holder_breaks(&h).await,
+        1,
+        "every acknowledged use is audited"
+    );
+
+    transport(&h, &did).await;
+    let b = call_as(&h, &sa, UPGRADE_1_5, typed(dry(raise))).await;
+    assert_eq!(super::code(&b), "vta/dids:wouldStrandTransport", "{b}");
+    declared(&b, "vta/dids:wouldStrandTransport");
+}
+
+/// §22.5 at `vta/dids/keys/retire/1.5`: the declared code, the typed
+/// acknowledgement, and `wouldStrandTransport` on the mediator's DID.
+#[tokio::test]
+async fn section_22_a_retirement_on_a_held_did_is_refused_with_the_declared_code() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let added = added_operational(&h, &sa, &did).await;
+    let retire = json!({ "did": did, "verificationMethod": added, "role": "operational" });
+    provisioned(&h, &did).await;
+
+    let b = call_as(&h, &sa, RETIRE_1_5, dry(retire.clone())).await;
+    assert_eq!(super::code(&b), "vta/dids:heldElsewhere", "{b}");
+    declared(&b, "vta/dids:heldElsewhere");
+    assert_eq!(b["payload"]["details"]["holders"][0]["kind"], "provisioned");
+
+    let b = call_as(&h, &sa, RETIRE_1_5, typed(dry(retire.clone()))).await;
+    assert_eq!(b["payload"]["outcome"], "preview", "{b}");
+    assert_eq!(holder_breaks(&h).await, 1);
+
+    transport(&h, &did).await;
+    let b = call_as(&h, &sa, RETIRE_1_5, typed(dry(retire))).await;
+    assert_eq!(super::code(&b), "vta/dids:wouldStrandTransport", "{b}");
+    declared(&b, "vta/dids:wouldStrandTransport");
+}
+
+/// §22.4 at `vta/dids/keys/revoke/1.5`: the last key of a role of a held DID
+/// is the declared `vta/dids:lastKeyOfRole`; the mediator's DID
+/// `vta/dids:wouldStrandTransport`.
+#[tokio::test]
+async fn section_22_the_last_key_of_a_role_is_refused_with_the_declared_code() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let only = role_ids(&h.head(&did).await.document, "operational")[0].clone();
+    provisioned(&h, &did).await;
+    let last = json!({
+        "did": did, "role": "operational", "verificationMethod": only,
+        "compromisedSince": SINCE,
+    });
+
+    let b = call_as(&h, &sa, REVOKE_1_5, dry(last.clone())).await;
+    assert_eq!(super::code(&b), "vta/dids:lastKeyOfRole", "{b}");
+    declared(&b, "vta/dids:lastKeyOfRole");
+
+    transport(&h, &did).await;
+    let b = call_as(&h, &sa, REVOKE_1_5, dry(last)).await;
+    assert_eq!(super::code(&b), "vta/dids:wouldStrandTransport", "{b}");
+    declared(&b, "vta/dids:wouldStrandTransport");
+}
+
+/// §22.5 at `vta/webvh/dids/rotate-keys/1.1` and `update/1.5`: the declared
+/// `vta/webvh:*` codes (SPEC §8.5) and the typed acknowledgement.
+#[tokio::test]
+async fn section_22_webvh_changes_of_a_held_did_are_refused_with_the_declared_code() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.level_one().await;
+    provisioned(&h, &did).await;
+    let rotate = json!({ "did": did });
+
+    let b = call_as(&h, &sa, ROTATE_KEYS_1_1, rotate.clone()).await;
+    assert_eq!(super::code(&b), "vta/webvh:heldElsewhere", "{b}");
+    declared(&b, "vta/webvh:heldElsewhere");
+    let b = call_as(&h, &sa, ROTATE_KEYS_1_1, acknowledged(rotate.clone())).await;
+    assert_eq!(super::code(&b), "vta/webvh:heldElsewhere", "{b}");
+    declared(&b, "vta/webvh:heldElsewhere");
+    let before = h.head(&did).await.version_id;
+    let b = call_as(&h, &sa, ROTATE_KEYS_1_1, typed(rotate)).await;
+    assert!(b["payload"]["code"].is_null(), "{b}");
+    assert_ne!(h.head(&did).await.version_id, before, "rotated");
+    assert_eq!(holder_breaks(&h).await, 1);
+
+    let current = h.head(&did).await.document;
+    let mut dropped = current.clone();
+    let vms = dropped["verificationMethod"].as_array_mut().unwrap();
+    let gone = vms.pop().unwrap()["id"].as_str().unwrap().to_string();
+    let gone_fragment = gone
+        .rsplit_once('#')
+        .map_or(gone.clone(), |(_, f)| f.to_string());
+    for rel in ["authentication", "assertionMethod", "keyAgreement"] {
+        if let Some(list) = dropped[rel].as_array_mut() {
+            list.retain(|r| !r.as_str().is_some_and(|r| r.ends_with(&gone_fragment)));
+        }
+    }
+    let update = json!({ "did": did, "document": dropped });
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, update.clone()).await;
+    assert_eq!(super::code(&b), "vta/webvh:heldElsewhere", "{b}");
+    declared(&b, "vta/webvh:heldElsewhere");
+
+    transport(&h, &did).await;
+    let b = call_as(&h, &sa, WEBVH_UPDATE_1_5, typed(update)).await;
+    assert_eq!(super::code(&b), "vta/webvh:wouldStrandTransport", "{b}");
+    declared(&b, "vta/webvh:wouldStrandTransport");
 }
