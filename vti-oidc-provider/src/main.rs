@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
-use vti_oidc_provider::{check, keys_cli, op, serve, setup};
+use vti_oidc_provider::{check, config, keys_cli, op, serve, setup};
 
 #[derive(Parser)]
 #[command(
@@ -27,6 +27,10 @@ enum Command {
         /// The configuration `setup` wrote.
         #[arg(long, short, default_value = "provider.toml")]
         config: PathBuf,
+        /// Also contact the VTC (`source = "vtc"`): resolve its DID, read the member
+        /// list, and confirm `audit/verify` is refused to the provider's entry.
+        #[arg(long)]
+        online: bool,
     },
     /// Serve the provider: the `auth/oob` door and the OIDC endpoints.
     Serve {
@@ -121,16 +125,33 @@ async fn main() -> ExitCode {
                 "give --setup-key-out <path> (phase 1) or --from <setup.toml> (phase 2)"
             )),
         },
-        Command::Check { config } => check::run(&config).await.map(|report| {
-            println!("ok: {} (issuer {})", report.service_did, report.issuer);
-            println!(
-                "clients={} allowed={} retired_keys={}",
-                report.clients, report.allowed, report.retired_keys
-            );
-            if report.allowed == 0 {
-                println!("note: the allow list is empty, so nobody can sign in");
-            }
-        }),
+        Command::Check { config, online } => {
+            let report = if online {
+                check::run_online(&config).await.map(|(r, o)| (r, Some(o)))
+            } else {
+                check::run(&config).await.map(|r| (r, None))
+            };
+            report.map(|(report, online)| {
+                println!("ok: {} (issuer {})", report.service_did, report.issuer);
+                println!(
+                    "clients={} allowed={} retired_keys={}",
+                    report.clients, report.allowed, report.retired_keys
+                );
+                if let Some(online) = online {
+                    println!(
+                        "online: the VTC's DID resolves; members/list returned {} member(s); \
+                         audit/verify is refused (permissionDenied)",
+                        online.members
+                    );
+                } else if report.source == config::AdmissionSource::Vtc {
+                    println!(
+                        "admission: the members of the VTC in [vtc] (not contacted; use --online)"
+                    );
+                } else if report.allowed == 0 {
+                    println!("note: the allow list is empty, so nobody can sign in");
+                }
+            })
+        }
         Command::Serve { config } => serve::run(&config).await,
         Command::Template => {
             print!("{}", setup::TEMPLATE_JSON);

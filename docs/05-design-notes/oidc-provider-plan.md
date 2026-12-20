@@ -202,7 +202,8 @@ verification), `vti-common` (`Store`, `AppError`, feature `rate-limit` for per-I
 `store::test_fixture`, `seed_store::SeedStore`), `vti-secrets` (`create_seed_store`, `SecretsConfig`: the secret store,
 as `vti-witness`), `vti-specs-core` (the `auth/oob` types), `vta-sdk` (`trust_task_sign`, `trust_task_proof`,
 `provision_integration`, `sealed_transfer`, `did_secrets::DidSecretsBundle`), `vta-signing` (`SigningSecret`,
-`sign_jws`, `verify_jws`).
+`sign_jws`, `verify_jws`), `vtc-client` (step 6 only: `VtcClient` with features `tsp` and `didcomm`, so that VTC membership
+can be read over TSP, DIDComm or HTTPS; by its workspace path, added in task 6c, note `oidc-provider-vtc-admission.md` §7).
 
 ### 2.3 Third-party direct dependencies
 

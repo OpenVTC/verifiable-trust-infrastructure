@@ -737,3 +737,115 @@ Assumptions made building and running step 3. The H prefix is this step's; steps
 
 - **Assumption:** that module is not in `oidcc-basic-certification-test-plan` or `oidcc-config-certification-test-plan` in the
   suite version run, so no rotation is exercised by the suite; task 3d's own test covers rotation.
+## Step 6: admission from VTC membership (V entries)
+
+Made while building tasks 6b-0 to 6f of [`oidc-provider-plan.md`](oidc-provider-plan.md) from
+[`oidc-provider-vtc-admission.md`](oidc-provider-vtc-admission.md), which the maintainers have not yet accepted. Each
+entry is where, the assumption, the reason and a same-tier fallback.
+
+### V1. The design is built as written, with option A of its §11 (the empty-ceiling custom role)
+
+- **Where:** the whole of step 6; no VTC change anywhere.
+- **Assumption:** the provider's VTC entry is an administrative entry holding a custom role with an empty ceiling and an
+  empty approve scope (note §3). The design's own recommendation; the choice is the community owner's and cannot be
+  settled by reading code.
+- **Reason:** no VTC release is needed, and nothing in the provider depends on the choice beyond the two reads behind
+  `MemberSource`.
+- **Fallback:** option B (a narrow `members/status` read at the VTC) replaces `ClientSource` only.
+
+### V2. `show_member` is added to `vtc-client` (task 6b-0), additive, and goes through `send_task`
+
+- **Where:** `vtc-client/src/lib.rs` (`task::MEMBERS_SHOW`, `VtcClient::show_member`), tests in `src/send.rs`.
+- **Assumption:** a change to another crate is acceptable when additive (one constant, one method, no version edit).
+  The plan makes it a stop-and-ask item; the autonomy instruction was to assume.
+- **Reason:** the design note said "through the same `document` path as `list_members`". That path turns a declared
+  `notFound` into an untyped session error over TSP and DIDComm; `send_task` types it on every transport and checks the
+  payload against the pinned schema. The provider needs `notFound` to be the one definite "no".
+- **Fallback:** the provider calls `send_task(MEMBERS_SHOW, ...)` itself and decodes `{ member }`, with no change to
+  `vtc-client`.
+
+### V3. `[vtc]` beside `source = "allow_list"` is refused; the VTC DID is checked for shape, not resolved, by `check --config`
+
+- **Where:** `config/vtc.rs` (`check_admission`), `check.rs`.
+- **Assumption:** the note says `allow_file` and `[vtc]` are "not both active". Read strictly: `source = "vtc"` with an
+  `allow_file`, and a `[vtc]` table with `source = "allow_list"`, are both refused (a dormant `[vtc]` hides a
+  mistake). `check --config` makes no network call, so "the VTC DID resolves" moves to `check --online` (task 6e).
+- **Reason:** one admission source per provider; resolution is I/O.
+- **Fallback:** allow the dormant `[vtc]` table; resolve in `check --config` with the provider's own resolver.
+
+### V4. `MemberSource` has `list` (a whole walk), not `list_page`
+
+- **Where:** `vtc/source.rs`.
+- **Assumption:** `vtc-client`'s `list_members` follows the cursor itself and returns every row or an error, so the
+  trait is `list() -> Result<Vec<Member>, SourceError>` and "replace only on a complete walk" holds by type.
+- **Reason:** paging inside the client is the client's job; a page-level trait would reimplement it.
+- **Fallback:** a `list_page(cursor)` method over `send_task(MEMBERS_LIST, ...)` if per-page progress is wanted.
+
+### V5. No retry of `show` in the provider
+
+- **Where:** `vtc/members.rs` (`decide`).
+- **Assumption:** the note's "one retry" is dropped: retry has exactly one owner per failure domain
+  (`VtaClient::idempotent` and the messaging layer; root `CLAUDE.md`), and a hand-rolled loop is the named mistake. A
+  timeout or failure is `Unavailable`; the person retries.
+- **Reason:** root `CLAUDE.md` "Retry has exactly one owner".
+- **Fallback:** one retry of a read-only `show` is safe by its idempotence; add it if sign-ins fail on blips.
+
+### V6. The VTC client is connected lazily and kept; `tsp` is on
+
+- **Where:** `vtc/adapter.rs`, `Cargo.toml` (`vtc-client` with feature `tsp`, which implies `didcomm`).
+- **Assumption:** the first read connects (`connect_resolved`, with the provider's secrets bundle as the identity; for
+  `transport = "https"`, `with_key`, no resolution) and the client is kept for later reads, so a VTC that is down at
+  start is reached when it returns; `/readyz` (via `VtcMembers::ready`) says not ready until a refresh succeeds. A
+  failed connect is retried on the next read, not cached. The session is closed on drop.
+- **Reason:** the note's "not ready until the first refresh"; avoids a start-up failure for a transient outage.
+- **Fallback:** connect at start and refuse to start on failure.
+
+### V7. A refusal of the provider's own entry is recognised from the error text
+
+- **Where:** `vtc/adapter.rs` (`classify`).
+- **Assumption:** HTTP 403, or `permissionDenied` in a refusal document or a session error, is `SourceError::Denied`
+  (logged as an error naming the entry; readiness fails). Everything else is `Failed`. Both are `Unavailable` to
+  `decide`; the split changes only the log and readiness.
+- **Reason:** `VtcError` has no typed `permissionDenied`.
+- **Fallback:** treat every failure as `Failed`.
+
+### V8. Until task 6d, `subject_key` is the normalised DID
+
+- **Where:** `vtc/members.rs` (`subject_key`).
+- **Assumption:** a member keeps a `sub` tied to their DID as the allow list does; the continuity ledger (6d) replaces
+  the function. DIDs are normalised with `vta_sdk::did_scid::identity` (no fragment, no `did:scid` source) for the
+  snapshot and for `decide`.
+- **Reason:** 6c is not blocked on 6d.
+- **Fallback:** none needed; 6d is the same-tier completion. **Superseded in 6d:** `VtcMembers` takes a `ContinuityStore`.
+
+### V9. Join time is compared as the parsed instant, not the wire string
+
+- **Where:** `vtc/source.rs` (`Member::joined_at`), 6d's continuity digest.
+- **Assumption:** `vtc-client` parses `joinedAt` to a `SystemTime`; the continuity id (note §5) is taken over its
+  seconds and nanoseconds since the epoch, not the RFC 3339 string.
+- **Reason:** the client does not return the string; the instant is as stable across a rotation.
+- **Fallback:** add the raw string to `MemberRecord` (another additive `vtc-client` change).
+
+### V11. The continuity file is read at start-up, not reloaded
+
+- **Where:** `vtc/continuity.rs` (`load_continuity_file`), `serve.rs`, `check.rs`.
+- **Assumption:** `[vtc] continuity_file` is parsed (duplicate DIDs refused) once at start-up and by `check --config`;
+  a change needs a restart. A file that does not parse stops the start. A file entry that contradicts a ledger row makes
+  that DID fail closed (`subject_conflict`).
+- **Reason:** the file only matters for the first sight of a member, and a contradiction should be loud once, not
+  re-evaluated per request.
+- **Fallback:** reload on a changed modification time as `AllowList` does.
+
+### V12. A member who gains a slot keeps their `sub`
+
+- **Where:** `vtc/continuity.rs` (`resolve`).
+- **Assumption:** a DID first seen with no slot (id `did:<did>`) and later with one inherits the `subject_key` it had,
+  rather than being refused as `subject_conflict`. The DID tied to the older id is repointed to the new continuity.
+- **Reason:** adding a slot is not a different person; refusing would lock a member out for an event the member did not
+  cause.
+- **Fallback:** refuse it and make the operator name the DID in the continuity file.
+
+### V10. Tooling
+
+- `cargo test` (no nextest, not installed). Heavy runs queue through `heavy-run.sh` one at a time, so each was a
+  combined fmt, clippy and test script.

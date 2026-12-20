@@ -216,3 +216,42 @@ fn unavailable_reads_as_a_refusal_with_its_reason() {
     let shown = Unavailable("the file is gone".into()).to_string();
     assert!(shown.contains("the file is gone"), "{shown}");
 }
+
+#[tokio::test]
+async fn the_allow_list_standing_matches() {
+    let list = AllowList::from_entries(parse_allow_list(LIST).unwrap());
+    assert_eq!(list.standing(ALICE), Standing::Admitted);
+    assert_eq!(list.standing(BOB), Standing::Admitted);
+    // A parsed list that does not name the DID has withdrawn it, and so has
+    // one that lists it only as a previous DID (it is not admitted).
+    assert_eq!(list.standing("did:key:z6MkNobody"), Standing::Withdrawn);
+    assert_eq!(list.standing(OLD1), Standing::Withdrawn);
+    // An empty list is a definite "nobody".
+    assert_eq!(AllowList::new(None).standing(ALICE), Standing::Withdrawn);
+
+    // A file that stops parsing cannot say: never a withdrawal.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("allow.toml");
+    write_at(&path, LIST, 1_000);
+    let list = AllowList::new(Some(path.clone()));
+    assert_eq!(list.standing(ALICE), Standing::Admitted);
+    write_at(&path, "[[allow]\nnot toml", 2_000);
+    list.refresh();
+    assert_eq!(list.standing(ALICE), Standing::Unknown);
+    assert_eq!(list.standing("did:key:z6MkNobody"), Standing::Unknown);
+}
+
+#[test]
+fn an_admission_that_does_not_say_is_unknown() {
+    struct Silent;
+    #[async_trait::async_trait]
+    impl Admission for Silent {
+        fn known(&self, _did: &str) -> bool {
+            false
+        }
+        async fn decide(&self, _did: &str) -> Result<Decision, Unavailable> {
+            Ok(Decision::Refuse)
+        }
+    }
+    assert_eq!(Silent.standing(ALICE), Standing::Unknown);
+}

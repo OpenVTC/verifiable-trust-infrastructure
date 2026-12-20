@@ -27,6 +27,7 @@ use vti_common::health::{CheckState, LiveResponse, ReadinessProbe};
 use vti_common::store::KeyspaceHandle;
 
 use crate::admission::AllowList;
+use crate::vtc::VtcMembers;
 
 /// `/readyz` body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -62,21 +63,63 @@ impl IntoResponse for Ready {
     }
 }
 
+/// The admission source whose readiness `/readyz` reports (the `allow_list`
+/// member of its body, whichever source is configured).
+#[derive(Clone)]
+pub enum AdmissionReadiness {
+    /// The allow file reads and parses.
+    AllowList(Arc<AllowList>),
+    /// The VTC member list is fresh and the provider's entry is accepted.
+    Vtc(Arc<VtcMembers>),
+}
+
+impl From<Arc<AllowList>> for AdmissionReadiness {
+    fn from(allow: Arc<AllowList>) -> Self {
+        Self::AllowList(allow)
+    }
+}
+
+impl From<Arc<VtcMembers>> for AdmissionReadiness {
+    fn from(members: Arc<VtcMembers>) -> Self {
+        Self::Vtc(members)
+    }
+}
+
+impl AdmissionReadiness {
+    /// `Err(why)` when sign-ins cannot be admitted now.
+    fn check(&self) -> Result<(), String> {
+        match self {
+            // `refresh` looks at the file's stamp (cheap) and re-reads only
+            // after a change, so a repaired file turns readiness back on at the
+            // next probe.
+            Self::AllowList(allow) => {
+                allow.refresh();
+                allow.load_error().map_or(Ok(()), Err)
+            }
+            Self::Vtc(members) => members.ready(),
+        }
+    }
+}
+
 /// What the probes look at. Cheap to share.
 pub struct Probes {
     store: ReadinessProbe,
     signers_loaded: bool,
-    allow: Arc<AllowList>,
+    allow: AdmissionReadiness,
 }
 
 impl Probes {
     /// Probes over the store `storage` was opened from, the signers' state at
     /// start and the allow list.
-    pub fn new(storage: KeyspaceHandle, signers_loaded: bool, allow: Arc<AllowList>) -> Self {
+    pub fn new(
+        storage: KeyspaceHandle,
+        signers_loaded: bool,
+        allow: impl Into<AdmissionReadiness>,
+    ) -> Self {
         Self {
             store: ReadinessProbe::new(storage),
             signers_loaded,
-            allow,
+            allow: allow.into(),
         }
     }
 
@@ -89,10 +132,7 @@ impl Probes {
     pub async fn ready(&self) -> Ready {
         let storage = self.store.check().await.storage;
         let signer = state(self.signers_loaded);
-        // `refresh` looks at the file's stamp (cheap) and re-reads only after a
-        // change, so a repaired file turns readiness back on at the next probe.
-        self.allow.refresh();
-        let allow_list = match self.allow.load_error() {
+        let allow_list = match self.allow.check().err() {
             None => CheckState::Ok,
             Some(why) => {
                 tracing::warn!(%why, "readiness: the allow list cannot be used");

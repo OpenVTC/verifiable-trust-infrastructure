@@ -13,16 +13,17 @@ use ipnetwork::IpNetwork;
 use vta_sdk::trust_task_proof::TrustTaskVmResolver;
 use vta_sdk::trust_task_sign::HolderKey;
 
-use crate::admission::AllowList;
-use crate::config::ProviderConfig;
+use crate::admission::{Admission, AllowList};
+use crate::config::{AdmissionSource, ProviderConfig};
 use crate::http::{Door, router};
 use crate::keys::ProviderKeyring;
 use crate::oob_host::{HostSettings, OnlyAudience, ProviderOobHost};
 use crate::op::{OpSettings, OpState};
-use crate::probes::Probes;
+use crate::probes::{AdmissionReadiness, Probes};
 use crate::signer::TokenKeys;
 use crate::signin::{SigninState, routes as signin_routes};
 use crate::store::ProviderStore;
+use crate::vtc::{ClientSource, VtcMembers, VtcSettings};
 
 /// How often expired rows are swept.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
@@ -57,7 +58,7 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
     .map_err(|e| anyhow::anyhow!("build the DID resolver: {e}"))?;
 
     let store = ProviderStore::open(&config.store.data_dir)?;
-    let admission = Arc::new(AllowList::new(config.admission.allow_file.clone()));
+    let (admission, readiness) = build_admission(&config, &ring, &store).await?;
     let token_keys = TokenKeys::from_keyring(&ring)?;
     let signers_loaded = ["ES256", "EdDSA"]
         .iter()
@@ -65,7 +66,7 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
     let probes = Arc::new(Probes::new(
         store.oob_records().clone(),
         signers_loaded,
-        admission.clone(),
+        readiness,
     ));
     let subject_secret = ring.subject_secret().clone();
     let op_store = store.clone();
@@ -135,6 +136,43 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
     })
     .await?;
     Ok(())
+}
+
+/// The configured admission source. With the VTC, the member list is read at
+/// once and then on its interval; until the first read succeeds nobody passes
+/// `Gate::Known` (`decide` still asks the VTC live).
+async fn build_admission(
+    config: &ProviderConfig,
+    ring: &ProviderKeyring,
+    store: &ProviderStore,
+) -> anyhow::Result<(Arc<dyn Admission>, AdmissionReadiness)> {
+    match (config.admission.source, &config.vtc) {
+        (AdmissionSource::AllowList, _) => {
+            let list = Arc::new(AllowList::new(config.admission.allow_file.clone()));
+            Ok((list.clone(), list.into()))
+        }
+        (AdmissionSource::Vtc, Some(vtc)) => {
+            let source = ClientSource::new(vtc, ring.bundle().clone());
+            let entries = match &vtc.continuity_file {
+                Some(path) => crate::vtc::load_continuity_file(path)
+                    .map_err(|e| anyhow::anyhow!("[vtc] continuity_file: {e}"))?,
+                None => Vec::new(),
+            };
+            let ledger = crate::vtc::ContinuityStore::new(store.vtc_subjects().clone(), entries);
+            ledger
+                .probe()
+                .await
+                .map_err(|e| anyhow::anyhow!("open the continuity ledger: {e}"))?;
+            let members = Arc::new(VtcMembers::new(
+                Box::new(source),
+                VtcSettings::from_config(vtc),
+                ledger,
+            ));
+            tokio::spawn(members.clone().run_refresh_loop());
+            Ok((members.clone(), members.into()))
+        }
+        (AdmissionSource::Vtc, None) => anyhow::bail!("admission.source = \"vtc\" needs [vtc]"),
+    }
 }
 
 /// Remove ended `auth/oob` requests and expired accepted document ids.

@@ -284,8 +284,10 @@ pub fn config_for(inputs: &SetupInputs, service_did: &str) -> ProviderConfig {
         },
         secrets: inputs.secrets.clone(),
         admission: AdmissionConfig {
+            source: Default::default(),
             allow_file: Some(inputs.allow_file()),
         },
+        vtc: None,
         tokens: TokensConfig::default(),
         metrics: Default::default(),
         clients: Vec::new(),

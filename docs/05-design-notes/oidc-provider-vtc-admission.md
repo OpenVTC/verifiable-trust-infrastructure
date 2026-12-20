@@ -222,7 +222,10 @@ literal `did:<did>` and it has no automatic continuity.
 2. Otherwise this is a new continuity. If `d:<did>` already exists and points at a **different** continuity, or `did`
    equals the `subject_key` of a different continuity, the DID has belonged to someone else: **refuse** (`Unavailable`,
    reason `subject_conflict`, logged for the operator). Otherwise create `c:<cid>` with `subject_key = did`.
-3. Operator file wins where it speaks (below).
+3. Operator file wins where it speaks (below). It also lifts the refusal in 1 and 2 for one case, "same person": the
+   file names this DID, and the key it gives (the oldest `previous_dids` entry, or the DID itself) is the `subject_key`
+   of the continuity `d:<did>` points at. That is a member who left and rejoined (see Limits): the new continuity
+   inherits the key and `d:<did>` is moved to it. Any other file entry leaves the refusal in place.
 
 The `subject_key` is the first DID the provider saw, so for a member who never rotated, `sub` is a function of their
 DID exactly as for the allow list, and a person moved from the allow list to the VTC keeps their `sub`.
@@ -251,8 +254,14 @@ load, as in `AllowList`.
 renewal (read in `rotate.rs`, `renew.rs`), and a slot is not handed to a different later member. Fallback: the operator
 file for every member who rotates, which is the allow list's rule.
 
-**Limits, stated.** A removed member who is re-admitted gets a new slot and join time, so a new continuity; if they had
-rotated before, their `sub` changes unless the operator file names their old DID. A lost ledger loses the mapping for
+**Limits, stated.** A removed member who is re-admitted gets a new slot and join time, so a new continuity (vtc-service
+on `origin/main`: the admission ceremony's `create_membership` writes `Member::fresh`, `joined_at` = now, at
+`members/mod.rs:228-231` and `ceremony/execute.rs:352-360`, and allocates a new revocation-list slot at
+`ceremony/execute.rs:364-365` and `:391`; a tombstone keeps the old `joined_at`, `members/mod.rs:332-337`, but a rejoin
+overwrites the row). With the same DID the `d:<did>` row still names the old continuity, so the default is to refuse
+(`subject_conflict`): the DID might have changed hands. The operator says "same person" with a `[[continuity]]` entry for
+that DID (`did = "<the DID>"`, plus `previous_dids` when the member had rotated before: the oldest is the key); the `sub`
+is then the one they had. Without the entry, a member who had rotated gets no way back in under the old key. A lost ledger loses the mapping for
 members who rotated; **the ledger is backed up with the subject secret** (plan 4c).
 
 ## 6. How a removal is learned
@@ -481,6 +490,32 @@ independent of 6 except for task 6c's `standing` use.
 Acceptance (plan step 6): a member signs in; a non-member and a removed member are refused at every step of note §3.7; an
 unreachable VTC refuses and sends no logout token; a rotated member keeps their `sub`; step 5 sends a logout token for a
 removed member.
+
+## 14.1 Lab results (task 6e, recorded 2026-12-19)
+
+What was run, what was not. Nothing here is claimed beyond that.
+
+**Run.** `vtc-service/tests/it/oidc_provider_entry.rs` drives the **real `vtc-service` router** in process (`MockVtc`,
+HTTPS, the real `vtc-client`) with the entry of §3: the custom role `oidc-provider-read` stored with an empty ceiling, and
+an ACL entry holding it. Result: `members/list` is answered, `members/show` for an unknown DID is answered with the
+declared `notFound` (so `show_member` returns `None`), `audit/verify` and `members/admit` (a member write) are both
+refused `permissionDenied`. The entry is written with `store_acl_entry`, which is what `vtc acl add` stores; the
+`vtc acl add` command line itself was not run.
+
+**Run against a scripted fake VTC only** (`vti-oidc-provider/tests/vtc.rs`, `src/vtc/tests.rs`): paging, `notFound`,
+`permissionDenied` as unavailable, an outage refusing every sign-in and reporting not ready without withdrawing anyone,
+removal refused at the next `decide`, a rotation (the fake moves the row, keeping join time and slot) keeping the `sub`,
+and `check --online` (`ClientSource::check_online`).
+
+**Not run: a real VTC in containers.** The pinned images (`vtc`, `vta`, `mediator`) are on this machine, but a VTC needs a
+VTA grant, a mediator and provisioned DIDs for its setup (`openvti-starter/vtc-entrypoint.sh`), and the provider's DID must
+then be resolvable by it; that is the 1e lab kit's job and was not duplicated here. So these were **not run** against a real
+VTC: `vtc acl add --role custom:oidc-provider --admin-role oidc-provider-read` end to end; a rotation through
+`members/rotate` keeping the `sub` (the continuity is proved against the fake, and the VTC's rotation keeping `joinedAt`
+and the slot is read in `rotate.rs`, assumption of §5); a removal ending the next sign-in and (with step 5) sending a logout
+token to a fake app; stopping the VTC refusing sign-ins; `check --online` against a real VTC and its DID resolution;
+transport selection `auto_prefers_tsp_then_didcomm_then_https` over a stubbed DID document (only the configured-transport
+mapping is tested).
 
 ## 15. References
 

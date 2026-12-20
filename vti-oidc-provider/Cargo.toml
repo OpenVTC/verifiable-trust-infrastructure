@@ -46,6 +46,10 @@ vta-sdk = { path = "../vta-sdk", version = "0.117", features = [
   "tsp",
   "crypto-provider",
 ] }
+# The VTC as a client, for admission from community membership (plan step 6; an
+# in-house crate, so by its workspace path, plan section 2.2). `tsp` implies
+# `didcomm`: TSP, then DIDComm, then HTTPS by what the VTC's DID advertises.
+vtc-client = { path = "../vtc-client", version = "0.72", features = ["tsp"] }
 # The public half of a delivered private key (retired keys keep only that).
 vta-signing = { path = "../vta-signing", version = "0.4" }
 # `OobHost` and the `auth/oob` handlers, `HttpContext`, `check_link_host`.

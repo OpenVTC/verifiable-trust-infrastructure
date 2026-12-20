@@ -112,6 +112,7 @@ mod networks;
 mod no_rebuild;
 mod notifications_admin;
 mod npm_install_scripts;
+mod oidc_provider_entry;
 mod openapi_response_census;
 mod openapi_schema_names;
 mod openapi_snapshot;

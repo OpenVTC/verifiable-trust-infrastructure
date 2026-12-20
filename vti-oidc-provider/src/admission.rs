@@ -65,6 +65,21 @@ impl std::fmt::Display for Unavailable {
 
 impl std::error::Error for Unavailable {}
 
+/// What the admission source says about a DID *now*, without asking anyone
+/// (design note `oidc-provider-vtc-admission.md` §6.1). Step 5's sweeper ends
+/// sessions only for [`Standing::Withdrawn`]: a source that merely cannot be
+/// reached must never log people out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The DID is admitted.
+    Admitted,
+    /// A definite answer from the source: the DID is not admitted.
+    Withdrawn,
+    /// The source cannot say (no snapshot yet, snapshot too old, file
+    /// unreadable). Never acted on.
+    Unknown,
+}
+
 /// Who may sign in.
 #[async_trait::async_trait]
 pub trait Admission: Send + Sync {
@@ -72,6 +87,11 @@ pub trait Admission: Send + Sync {
     fn known(&self, did: &str) -> bool;
     /// Every later step. Fail closed on `Err`.
     async fn decide(&self, did: &str) -> Result<Decision, Unavailable>;
+    /// Local, no I/O. Used by the back-channel logout sweeper (plan step 5).
+    /// Defaults to [`Standing::Unknown`], which is never acted on.
+    fn standing(&self, _did: &str) -> Standing {
+        Standing::Unknown
+    }
 }
 
 /// One `[[allow]]` entry, validated.
@@ -287,6 +307,15 @@ fn stamp_of(path: &Path) -> Stamp {
 impl Admission for AllowList {
     fn known(&self, did: &str) -> bool {
         matches!(self.lookup(did), Ok(Some(_)))
+    }
+
+    fn standing(&self, did: &str) -> Standing {
+        match self.lookup(did) {
+            Ok(Some(_)) => Standing::Admitted,
+            Ok(None) => Standing::Withdrawn,
+            // The file does not parse: the list cannot say who is on it.
+            Err(_) => Standing::Unknown,
+        }
     }
 
     async fn decide(&self, did: &str) -> Result<Decision, Unavailable> {

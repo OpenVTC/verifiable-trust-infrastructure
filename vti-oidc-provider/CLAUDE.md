@@ -9,13 +9,17 @@ accept a generic OpenID Connect provider by configuration. Design (normative): `
 Build plan: `docs/05-design-notes/oidc-provider-plan.md`. Assumptions made while building:
 `docs/05-design-notes/oidc-provider-assumptions.md`.
 
-**Built so far: tasks 1a, 1b, 1b', 1c and 1d, and step 4 (4a probes and metrics, 4c operator guide).** 1a: crate, configuration, admission, store, keyring, setup. 1b: the `auth/oob`
+**Built so far: tasks 1a, 1b, 1b', 1c, 1d, 2a and 2b, step 4 (4a probes and metrics, 4c operator guide) and step 6 in part
+(6b-0, 6b and 6c: `Admission::standing`, `[vtc]`, `VtcMembers`).** 1a: crate, configuration, admission, store, keyring, setup. 1b: the `auth/oob`
 host (`ProviderOobHost`) and the `/v1/trust-tasks` door, with the authorization cookie and the binding of an `auth/oob`
 request to the browser that started it. 1c: the ID-token signer (ES256, EdDSA, Ed25519), the JWKS and the pairwise
 subject. 1b': the sign-in page (`web/`), the QR route and the page's assets. 1d: the OIDC endpoints (`src/op/`): discovery,
 JWKS, `/authorize` and `/authorize/resume`, `/token` (`authorization_code`, `refresh_token`), `/userinfo`, the provider
-session, `clients new-secret`. `serve` merges `signin::routes`, `op::router` and `probes::router` into the door's router; `/authorize`
-serves the real page through `signin::page_response`.
+session, `clients new-secret`. 2a: the linking page `GET /link` (`src/op/link.rs`, `web/link.js`). 2b: the claim rules held
+by tests (`tests/safe_identity.rs`, with a relying-party fixture in `tests/relying_party/`) and one config rule (a
+`synthetic_email_domain` is never the app's own host or a parent of it). 4: `src/probes.rs` and `src/metrics.rs`. 6: the
+VTC as the admission source (`src/vtc/`). `serve` merges `signin::routes`, `op::router` and `probes::router` into the door's
+router; `/authorize` serves the real page through `signin::page_response`.
 
 **Conformance harness (plan step 3, task 3a).** `conformance/` is a separate, unpublished workspace crate
 (`vti-oidc-provider-conformance`, see its `CLAUDE.md`) that runs the production router behind a layer playing the page
@@ -61,10 +65,14 @@ vti-oidc-provider-conformance`, which must find nothing.
 | `src/subject.rs` | `pairwise_sub` (HMAC-SHA256 under the subject secret, note §3.6) and `synthetic_email` |
 | `src/qr.rs`, `src/signin.rs` | the trigger link as an SVG QR (`link_for`, `qr_svg`); `GET /signin/qr/{id}`, the page's assets, `page_response` (what `/authorize` serves) and the headers every HTML page carries |
 | `web/signin.{html,js,css}`, `web/signin.test.js`, `web/jcs.vectors.json` | the sign-in page: no inline script or style, no dependencies, no build step; its Node tests and the JCS vectors both it and `tests/signin.rs` are held to |
-| `src/check.rs` | `check --config`: the rules that need the allow file and the secret store |
+| `src/check.rs` | `check --config`: the rules that need the allow file, the continuity file and the secret store; `check --online` (`run_online`): resolves the VTC's DID, one `members/list`, and `audit/verify` must be refused |
+| `src/vtc/` | Admission from a VTC (plan step 6): `source` (`MemberSource`, the two reads), `adapter` (`ClientSource` over `vtc-client`; transport by what the DID advertises), `cache` (`MemberCache`, DID and role only, ages out), `continuity` (`ContinuityStore`: the `vtc_subjects` ledger, the operator's continuity file), `members` (`VtcMembers`: `Admission`, refresh loop, readiness) |
 | `templates/oidc-provider.json` | the DID template the operator uploads (`vti-oidc-provider template`) |
 
 ## Invariants to preserve
+
+- **VTC admission fails closed** (`src/vtc/`): only the VTC's declared `notFound` is "not a member"; a timeout, a refusal of the provider's own entry, a malformed reply or a reply about another DID is `Unavailable`. `decide` always asks the VTC; `known`/`standing` read the in-memory snapshot (DID and role only; a roster label or extension is dropped in the adapter). A snapshot is replaced only by a complete walk. `Standing::Withdrawn` only from a fresh snapshot.
+- **The continuity ledger is the one durable keyspace** (`vtc_subjects`, `c:<cid>` and `d:<did>`): the continuity id is a digest of join time and slot, so the slot is never stored in clear. A contradiction (`subject_conflict`) refuses; it never rewrites a `sub`. The continuity file is read at start-up. No DID or roster field in a log.
 
 - **Closed by default and fail closed.** `Admission::known` is local (no I/O); `decide` looks at the file first, so a
   removal is refused at the next call (VTI-SES-021). `Unavailable` is a refusal, never an admit.
@@ -129,5 +137,11 @@ vti-oidc-provider-conformance`, which must find nothing.
 ## Tests
 
 `cargo test -p vti-oidc-provider` (the plan names `cargo nextest run`; `cargo test` is the same tests where nextest is not
-installed). Test names are the behaviour; requirement ids come first where one applies. The door is tested in-process (`tests/door.rs`, `tests/support/`: a fake wallet that signs real documents with `did:key` identities). The sign-in page's QR route, headers and assets are tested in `tests/signin.rs`; its script in `web/signin.test.js`; the OIDC endpoints in `tests/oidc.rs`, probes and metrics in `tests/ops.rs`, restore in `tests/restore.rs`, whose small test client (a cookie jar over `tower` `oneshot`) drives the whole flow; sign-in in a real Chrome in `tests/browser.rs` with `tests/browser/drive.mjs` (the only test that sees the headers a browser sends; ignored by default, run with `-- --ignored`, needs Chrome, Node 22 and `openssl`). Stores in tests are
+installed). Test names are the behaviour; requirement ids come first where one applies. The door is tested in-process
+(`tests/door.rs`, `tests/support/`: a fake wallet that signs real documents with `did:key` identities). The sign-in page's QR
+route, headers and assets are tested in `tests/signin.rs`; its script in `web/signin.test.js`; the OIDC endpoints in
+`tests/oidc.rs`; probes and metrics in `tests/ops.rs`; restore in `tests/restore.rs`; the VTC source in `tests/vtc.rs`; step 2
+(`/link`, the claim table, the link-by-email relying party) in `tests/safe_identity.rs` (it carries a trimmed copy of
+`oidc.rs`'s harness so the files stay independent). The OIDC tests use a small test client (a cookie jar over `tower`
+`oneshot`) that drives the whole flow; sign-in in a real Chrome in `tests/browser.rs` with `tests/browser/drive.mjs` (the only test that sees the headers a browser sends; ignored by default, run with `-- --ignored`, needs Chrome, Node 22 and `openssl`). Stores in tests are
 `vti_common::store::test_fixture` ones; mtime-driven tests set the modification time explicitly.

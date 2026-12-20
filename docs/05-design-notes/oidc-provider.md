@@ -297,6 +297,8 @@ and DIDComm are not needed: the provider has no peer of its own to reach (§3.12
 
 ### 3.4 Admission: the allow list, and the one interface
 
+> Admission from the members of a VTC is designed and built in [`oidc-provider-vtc-admission.md`](oidc-provider-vtc-admission.md) (plan step 6); it replaces the open VTC question below. Everything on this page about the allow list stands.
+
 Admission is in configuration, closed by default: with no entry, nobody can sign in.
 
 ```toml
@@ -684,7 +686,7 @@ page, and run one provider per app where the wallet must name it.
 | The maintainers take an `Ed25519` algorithm name into `vta-signing` | §3.8, plan step 0b | list and issue `EdDSA` only |
 | The apps the operator has can be set to ES256 or EdDSA | §3.13 | RS256 behind a feature, as a later change |
 | The secrets export after a VTA rotation carries every key slot | §3.8 | a new provider DID through `setup` |
-| The VTC membership design: a narrow enough admin role, and polling to learn of removals | §3.4 | a narrow status read, and a removal notice, both VTC changes |
+| The VTC membership design: a narrow enough admin role, and polling to learn of removals | §3.4 | settled in [`oidc-provider-vtc-admission.md`](oidc-provider-vtc-admission.md) (empty-ceiling role, live `show` at every step, no VTC change); the lab results are recorded there |
 | The core is useful before the wallet can name the app | §3.14 | one provider per app |
 | A static, small client set per provider | §1 | none needed in the core; dynamic registration is out of scope |
 | A hand-written provider layer, tested against the OpenID conformance suite, is safer than any available provider crate | §7, plan §2 | fix our layer case by case; broker it behind an existing identity provider where an operator wants a certified front |

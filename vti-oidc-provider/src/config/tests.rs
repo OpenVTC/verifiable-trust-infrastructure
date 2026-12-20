@@ -269,24 +269,6 @@ fn a_synthetic_email_needs_its_domain() {
 }
 
 #[test]
-fn a_synthetic_email_domain_is_never_the_apps_own_domain_or_its_parent() {
-    let raw = format!("{BASE}{CLIENT}email = \"synthetic\"\n");
-    // CLIENT's redirect URI is on app.example.org.
-    for domain in ["app.example.org", "example.org", "APP.example.org"] {
-        let bad = format!("{raw}synthetic_email_domain = \"{domain}\"\n");
-        assert!(err_of(&bad).contains("domain of the app"), "{domain}");
-    }
-    for domain in [
-        "users.signin.example.org",
-        "example.com",
-        "xapp.example.org",
-    ] {
-        let ok = format!("{raw}synthetic_email_domain = \"{domain}\"\n");
-        parse(&ok).unwrap_or_else(|e| panic!("{domain}: {e}"));
-    }
-}
-
-#[test]
 fn token_lifetimes_are_bounded() {
     let raw = format!(
         "{BASE}[tokens]\ncode_ttl_secs = 0\nrefresh_token_max_secs = 99999\nsession_max_secs = 0\n"
@@ -322,6 +304,131 @@ fn a_configuration_round_trips_through_toml() {
     let again = parse(&config.to_toml_string().unwrap()).expect("re-parses");
     assert_eq!(again.server.public_url, config.server.public_url);
     assert_eq!(again.clients.len(), 1);
+}
+
+const VTC: &str = r#"
+[vtc]
+did = "did:webvh:QmCommunity:vtc.example.org"
+rest_url = "https://vtc.example.org/v1"
+"#;
+
+fn vtc_file() -> String {
+    BASE.replace(
+        "[admission]\nallow_file = \"/etc/vti-oidc-provider/allow.toml\"\n",
+        "[admission]\nsource = \"vtc\"\n",
+    ) + VTC
+}
+
+#[test]
+fn the_vtc_source_parses_with_the_documented_defaults() {
+    let config = parse(&vtc_file()).expect("parses");
+    assert_eq!(config.admission.source, AdmissionSource::Vtc);
+    let vtc = config.vtc.expect("[vtc]");
+    assert_eq!(vtc.transport, VtcTransportChoice::Auto);
+    assert_eq!(
+        (vtc.refresh_secs, vtc.max_age_secs, vtc.request_timeout_secs),
+        (60, 600, 5)
+    );
+    assert_eq!(vtc.refresh_timeout_secs, 30);
+    assert_eq!(vtc.decide_cache_secs, 0);
+    assert!(vtc.admit_roles.is_none() && vtc.group_map.is_empty());
+    // The allow list stays the default source.
+    assert_eq!(
+        parse(&format!("{BASE}{CLIENT}")).unwrap().admission.source,
+        AdmissionSource::AllowList
+    );
+}
+
+#[test]
+fn config_refuses_both_admission_sources() {
+    // The vtc source with an allow file still set.
+    let both = vtc_file().replace(
+        "source = \"vtc\"",
+        "source = \"vtc\"\nallow_file = \"/etc/x.toml\"",
+    );
+    assert!(
+        err_of(&both).contains("one admission source"),
+        "{}",
+        err_of(&both)
+    );
+    // [vtc] beside the allow-list source.
+    let stray = format!("{BASE}{VTC}");
+    assert!(
+        err_of(&stray).contains("admission.source"),
+        "{}",
+        err_of(&stray)
+    );
+    // The vtc source with no [vtc].
+    let none = BASE.replace(
+        "[admission]\nallow_file = \"/etc/vti-oidc-provider/allow.toml\"\n",
+        "[admission]\nsource = \"vtc\"\n",
+    );
+    assert!(
+        err_of(&none).contains("needs a [vtc] table"),
+        "{}",
+        err_of(&none)
+    );
+}
+
+#[test]
+fn config_requires_max_age_at_least_twice_refresh() {
+    let bad = vtc_file() + "refresh_secs = 60\nmax_age_secs = 119\n";
+    assert!(err_of(&bad).contains("at least twice"), "{}", err_of(&bad));
+    let ok = vtc_file() + "refresh_secs = 60\nmax_age_secs = 120\n";
+    parse(&ok).expect("exactly twice is allowed");
+}
+
+#[test]
+fn config_refuses_unknown_vtc_keys() {
+    let typo = vtc_file() + "refresh_sec = 5\n";
+    assert!(parse(&typo).is_err());
+    let transport = vtc_file() + "transport = \"smtp\"\n";
+    assert!(parse(&transport).is_err());
+}
+
+#[test]
+fn vtc_roles_and_the_group_map_are_checked() {
+    let application = vtc_file() + "admit_roles = [\"member\", \"application\"]\n";
+    assert!(err_of(&application).contains("application"));
+    let odd = vtc_file() + "admit_roles = [\"custom:Editor\", \"boss\"]\n";
+    let message = err_of(&odd);
+    assert!(
+        message.contains("custom:Editor") && message.contains("boss"),
+        "{message}"
+    );
+    let ok = vtc_file()
+        + "admit_roles = [\"member\", \"custom:editor\"]\n[vtc.group_map]\n\"custom:editor\" = \"editors\"\nmoderator = \"\"\n";
+    let config = parse(&ok).expect("parses");
+    assert_eq!(config.vtc.unwrap().group_map.len(), 2);
+}
+
+#[test]
+fn vtc_https_needs_a_base_and_timeouts_are_bounded() {
+    let no_base = vtc_file().replace("rest_url = \"https://vtc.example.org/v1\"\n", "")
+        + "transport = \"https\"\n";
+    assert!(err_of(&no_base).contains("rest_url"));
+    let zero = vtc_file() + "request_timeout_secs = 0\n";
+    assert!(err_of(&zero).contains("request_timeout_secs"));
+    let cache = vtc_file() + "decide_cache_secs = 301\n";
+    assert!(err_of(&cache).contains("decide_cache_secs"));
+}
+
+#[test]
+fn a_synthetic_email_domain_is_never_the_apps_own_domain_or_its_parent() {
+    let raw = format!("{BASE}{CLIENT}email = \"synthetic\"\n");
+    // CLIENT's redirect URI is on app.example.org.
+    for domain in ["app.example.org", "example.org", "APP.example.org"] {
+        let bad = format!("{raw}synthetic_email_domain = \"{domain}\"\n");
+        assert!(err_of(&bad).contains("domain of the app"), "{domain}");
+    }
+    for domain in [
+        "users.signin.example.org",
+        "example.com",
+        "xapp.example.org",
+    ] {
+        let ok = format!("{raw}synthetic_email_domain = \"{domain}\"\n");
+        parse(&ok).unwrap_or_else(|e| panic!("{domain}: {e}"));
+    }
 }
 
 #[test]

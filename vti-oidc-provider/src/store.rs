@@ -16,11 +16,13 @@
 //! | [`SESSIONS`] | SHA-256 of the session cookie value | until its end |
 //! | [`ACCESS_TOKENS`] | SHA-256 of the token | 600 s |
 //! | [`REFRESH_TOKENS`] | SHA-256 of the token | at most 8 h, at most `not_after` |
+//! | [`VTC_SUBJECTS`] | `c:<continuity id>`, `d:<did>` | **durable** (VTC admission only) |
 //!
 //! **No token, code or secret is stored in clear**: a row is keyed by
-//! [`digest_key`] of the value the client holds. Everything here is ephemeral:
-//! nothing needs a backup. The secret store (the subject secret above all) and
-//! the allow list (a file) are what must be backed up. The sweeper that removes
+//! [`digest_key`] of the value the client holds. Everything here is ephemeral
+//! except [`VTC_SUBJECTS`], which ties a member's `sub` to their continuity and
+//! is backed up with the secret store. The secret store (the subject secret
+//! above all) and the allow list (a file) must be backed up too. The sweeper that removes
 //! expired rows every 60 s arrives with the endpoints (task 1d).
 
 use std::path::Path;
@@ -49,6 +51,10 @@ pub const ACCESS_TOKENS: &str = "access_tokens";
 /// Refresh tokens, by digest.
 pub const REFRESH_TOKENS: &str = "refresh_tokens";
 
+/// The continuity ledger of VTC admission (`vtc::continuity`, note §5). The
+/// only durable keyspace: lose it and members who rotated get a new `sub`.
+pub const VTC_SUBJECTS: &str = "vtc_subjects";
+
 /// Every keyspace the provider opens.
 pub const ALL: &[&str] = &[
     OOB_RECORDS,
@@ -59,6 +65,7 @@ pub const ALL: &[&str] = &[
     SESSIONS,
     ACCESS_TOKENS,
     REFRESH_TOKENS,
+    VTC_SUBJECTS,
 ];
 
 /// The key of a row for a secret value the client holds: the lowercase hex of
@@ -213,6 +220,7 @@ pub struct ProviderStore {
     sessions: KeyspaceHandle,
     access_tokens: KeyspaceHandle,
     refresh_tokens: KeyspaceHandle,
+    vtc_subjects: KeyspaceHandle,
 }
 
 impl ProviderStore {
@@ -241,6 +249,7 @@ impl ProviderStore {
             sessions: ks(SESSIONS)?,
             access_tokens: ks(ACCESS_TOKENS)?,
             refresh_tokens: ks(REFRESH_TOKENS)?,
+            vtc_subjects: ks(VTC_SUBJECTS)?,
         })
     }
 
@@ -275,6 +284,10 @@ impl ProviderStore {
     /// Refresh tokens.
     pub fn refresh_tokens(&self) -> &KeyspaceHandle {
         &self.refresh_tokens
+    }
+    /// The VTC continuity ledger.
+    pub fn vtc_subjects(&self) -> &KeyspaceHandle {
+        &self.vtc_subjects
     }
 }
 

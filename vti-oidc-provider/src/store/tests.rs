@@ -22,6 +22,7 @@ async fn store_opens_every_keyspace() {
         store.sessions(),
         store.access_tokens(),
         store.refresh_tokens(),
+        store.vtc_subjects(),
     ];
     assert_eq!(handles.len(), ALL.len());
     for (i, ks) in handles.iter().enumerate() {

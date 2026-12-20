@@ -7,6 +7,11 @@ Design: [`docs/05-design-notes/oidc-provider.md`](../docs/05-design-notes/oidc-p
 [`oidc-provider-plan.md`](../docs/05-design-notes/oidc-provider-plan.md). This crate is `publish = false` and not a
 default member of the workspace.
 
+**Status: tasks 1a, 1b, 1b', 1c, 1d, 2a and 2b.** The configuration, the allow list, the store, the keys and setup, the `auth/oob`
+door, the ID-token signer and the pairwise subject are in. The sign-in page (`web/`, a script with no dependencies and no
+build step) and the QR route `GET /signin/qr/<request id>` are in, and `serve` serves the page and the OIDC endpoints:
+discovery (`/.well-known/openid-configuration`), `/jwks.json`, `/authorize` and `/authorize/resume`, `/token` and
+`/userinfo`. The linking page `/link` and the claim rules of note §3.5 are in (step 2, below).
 **Status: tasks 1a, 1b, 1b', 1c and 1d, and step 4 (operations).** The configuration, the allow list, the store, the keys and setup, the `auth/oob`
 door, the ID-token signer and the pairwise subject are in. The sign-in page (`web/`, a script with no dependencies and no
 build step) and the QR route `GET /signin/qr/<request id>` are in, and `serve` serves the page and the OIDC endpoints:
@@ -76,7 +81,8 @@ sign-in until it is fixed; a removed DID is refused at the next step.
 `[identity]`, `[store]`, `[secrets]` and `[admission]` tables. Add one `[[clients]]` table per app: its `client_id`, the
 SHA-256 of its secret (from `vti-oidc-provider clients new-secret`, which prints the secret once and the digest to put here), its `redirect_uris` (absolute `https`,
 no fragment), and optionally `sector_identifier`, `id_token_signed_response_alg` (`ES256`, the default, `EdDSA` or
-`Ed25519`; **never RS256**: an app that accepts only RS256 cannot sign in), `refresh_tokens`, `groups` and `email`.
+`Ed25519`; **never RS256**: an app that accepts only RS256 cannot sign in), `refresh_tokens`, `groups` and `email`, and
+for an app that can receive a logout token, `backchannel_logout_uri` and `backchannel_logout_session_secs` (section 11).
 
 ```sh
 vti-oidc-provider clients new-secret --client-id app-1     # the secret is shown once; configure the digest
@@ -101,9 +107,16 @@ Rotating the provider's DID in the VTA replaces the service identity key and bot
 
 ```sh
 vti-oidc-provider keys request --config provider.toml --out request.json     # keeps the request's secret in the store
-pnm keys bundle <context> --recipient request.json > bundle.armor            # at the VTA; note the digest it prints
+vta keys bundle -c <vta-config.toml> --context <context> --recipient request.json > bundle.armor   # on the VTA host; note the digest it prints
 vti-oidc-provider keys import --config provider.toml --bundle bundle.armor --digest <digest>   # provider stopped
 ```
+
+Export the bundle with the offline `vta keys bundle` on the VTA host. `pnm keys bundle` is refused over REST ("a private key
+is released only over a channel confidential end to end, DIDComm or TSP, or sealed to its recipient"), also with `--recipient`,
+so it works only when `pnm` reaches the VTA over DIDComm or TSP (not tried in the lab run). A VTA set up by `vta setup` is sealed
+against offline commands: run `vta unseal -c <vta-config.toml>` first, and answer its challenge with `pnm auth sign-challenge
+<challenge>` (an admin key). Lab run, 2026-12-19: this offline route worked; no rotation was run, because neither `pnm` nor `vta`
+has a command that rotates a DID's keys (the rotate-keys Trust Task has none), so what `keys import` does with new keys is untested.
 
 The old ID-token public keys stay in the JWKS for `tokens.id_token_ttl_secs`, so tokens signed with them still verify. An
 app that meets an unknown `kid` fetches the JWKS again (OIDC Core §10.1.1); one that does not fails until its cache
@@ -113,7 +126,28 @@ no `sub`. Assumption (design note §3.8, read in code, not yet run against a VTA
 slot's new key; if it does not, run `setup` again into a new DID (every `sub` is kept only if you copy the subject secret,
 which `setup` does not do, so treat that as a new provider).
 
-### 5. Per-app signing algorithm
+### 5. Connecting existing accounts
+
+The provider never links accounts by email, and an app that does so would be wrong to trust it: the provider asserts no
+`email_verified` (not `true`, not `false`), sends no `email` unless the client is configured `email = "synthetic"`, and the
+synthetic address (`u-<32 hex>@<synthetic_email_domain>`) is unique per person and per app and never in a domain the app's
+people have real addresses in (`check` refuses a `synthetic_email_domain` that is the app's own host or a parent of it).
+So a person who signs in to an app that already has an account for them gets a **new** account, unless an administrator
+has connected the two. To connect them, by `sub`:
+
+1. The person signs in to any app with their wallet, then opens `https://<provider>/link` in the same browser. The page
+   works for ten minutes after the sign-in; later, sign in again. It shows, for each app, the person's `sub` for that
+   app, with a copy button, and the line "Give this code to the administrator of <app> to connect your existing account."
+   It shows nobody else's `sub` and no DID.
+2. The person gives that code to the administrator of the app.
+3. The administrator adds the link in the app: the account is identified by (issuer, `sub`) where the app's OpenID
+   Connect settings allow it (for `mod_auth_openidc`, map the `sub` claim; most apps have an "external identity" or
+   "link provider" field per user). Do not match on `email`.
+
+The `sub` is stable across a recorded DID rotation (note §3.6) and differs between apps on different sectors. Anyone who can
+write the app's link table can enter any of its accounts, which is the administrator's trust, not the provider's.
+
+### 6. Per-app signing algorithm
 
 Each `[[clients]]` table sets `id_token_signed_response_alg`: `ES256` (the default, a P-256 key), `EdDSA` or `Ed25519`
 (both the Ed25519 ID-token key; RFC 9864 names the second). Discovery lists all three. **RS256 is never offered**: an app
@@ -121,13 +155,13 @@ whose library accepts only RS256 cannot use this provider (broker it behind an i
 algorithm the app's OIDC library accepts, then run `check`; a client that asks for any other value is refused at load. A
 change takes effect when the provider restarts; an ID token already issued keeps its algorithm until it expires.
 
-### 6. When a person's DID changes
+### 7. When a person's DID changes
 
 Put the new DID in `did` and move the old one to the end of `previous_dids` (section 2). Their `sub` in every app is derived
 from the first DID in that history, so it does not change, and the old DID alone is no longer admitted. This needs the
-subject secret to be the one the `sub`s were first made with (section 8).
+subject secret to be the one the `sub`s were first made with (section 9).
 
-### 7. Health, metrics and logs
+### 8. Health, metrics and logs
 
 Probes (unauthenticated, on the public port, as the VTA's and VTC's; see
 [`health-probes.md`](../docs/04-reference/health-probes.md)):
@@ -165,7 +199,7 @@ Audit: every `auth/oob` step is one structured log line on the target `vti_oidc_
 the DID as a short reference, reason; never a token or a code). Keep it apart with
 `RUST_LOG=info,vti_oidc_provider::audit=info` and a log pipeline that routes by target.
 
-### 8. Backup and restore
+### 9. Backup and restore
 
 Back up exactly two things: the **secret store** and the **allow list**. Nothing in the provider's own store
 (`<data_dir>/store`) needs a backup: it holds only codes, sessions and tokens that last minutes to hours.
@@ -183,15 +217,115 @@ the one it had. `tests/restore.rs` runs the same test in code: a copied secret g
 sector, and a different secret changes all of them. Sign-ins in flight at the moment of a restore fail and are started
 again.
 
-### 9. When the provider is down
+### 10. When the provider is down
 
 Wallet sign-in to the apps that use it **fails closed**: an app's redirect to the provider gets an error or no answer, and
 no one is signed in on an app they were not already signed in to. The provider's outage does not touch what the app has
-already decided: **a person with a live session in an app stays signed in until the app's own session ends** (the
-provider has no back channel to the app before step 5), and an app's own sign-in (a local password, another identity
+already decided: **a person with a live session in an app stays signed in until the app's own session ends** (back-channel logout, section 11,
+reaches only the apps that can receive it, and only when the provider can tell the person was removed), and an app's own sign-in (a local password, another identity
 provider) keeps working, so keep one in place for administrators. After the provider returns, in-flight authorizations are
 gone and people start again. If the allow file is broken or unreadable the provider is up but refuses everyone, and
 `/readyz` says `allowList: unavailable`. An ID token already issued stays valid until it expires (300 s by default).
+
+Nothing in the provider's store needs a backup except, with VTC admission (§6), the `vtc_subjects` keyspace (the
+continuity ledger). Back up the secret store (the subject secret above all: losing it changes every `sub`) and the allow
+list. Back up `<data_dir>/store` together with the secret store: a lost ledger gives every member who rotated a new `sub`
+(a member who never rotated keeps theirs). Stop the provider, or use a filesystem snapshot, when copying it.
+
+### 6. Admission from the members of a VTC
+
+Instead of an allow list, the members of one community can sign in. Set `[admission] source = "vtc"` and a `[vtc]` table
+(design: `docs/05-design-notes/oidc-provider-vtc-admission.md`; keys: `did`, `rest_url`, `transport`, `refresh_secs`,
+`max_age_secs`, `request_timeout_secs`, `refresh_timeout_secs`, `admit_roles`, `continuity_file`, `decide_cache_secs`,
+`[vtc.group_map]`). `allow_file` and `[vtc]` are not both allowed.
+
+**Give the provider an entry at the VTC.** The provider reads as its own service DID, so its entry is that DID, with a role
+that can read the member list and nothing else:
+
+1. Define the role once, as a community administrators' action (`vtc/roles/define/0.1`): `name = "oidc-provider-read"`,
+   `ceiling = []`, `approveScope = []`.
+2. Add the entry: `vtc acl add --did <service DID> --role custom:oidc-provider --admin-role oidc-provider-read --label "OIDC provider"`.
+
+`members/list` and `members/show` need only an administrator of any role, so the entry reads both and is refused
+everything else (`audit/verify`, every member write): a stolen provider key can see who the members are, not change them.
+`vti-oidc-provider check --config provider.toml --online` resolves the VTC's DID, makes one `members/list` and one
+`audit/verify`, and fails if the second is not refused.
+
+**What the provider can read, and keeps.** From each member: DID, community role, join time and status-list slot. The
+roster `label` and `extensions` are dropped before they reach memory beyond the reply. The role becomes the `groups` claim
+(through `[vtc.group_map]`; `application` is never admitted). A snapshot of DID and role is kept in memory only, replaced
+by a complete walk every `refresh_secs`.
+
+**Removal latency.** Every step after the first sign-in page (`/authorize/resume`, each use of the provider session,
+`/token`, `/userinfo`) asks the VTC about that one DID live, so a removed member is refused at the next step. Only the
+page's first look is answered from the snapshot. The provider does not poll the VTC's event stream, so a removal reaches
+the local snapshot (`known`) within `refresh_secs`.
+
+**When the VTC is down.** Every sign-in step that must ask is refused (never "not a member": only the VTC's `notFound` is
+that), and `known` turns false for everyone once the snapshot is older than `max_age_secs`. Nobody is logged out for an
+outage. The provider reports not ready until the VTC answers again.
+
+**Continuity and migration from an allow list.** A member's `sub` is derived from the first DID the provider saw for them.
+After a rotation at the VTC the row keeps its join time and status-list slot, and the ledger (`vtc_subjects`) follows that,
+so a rotation needs no operator step. A member added by hand (no slot) has no automatic continuity. To move people from an
+allow list, or to cover a member without a slot, name them in `[vtc] continuity_file`:
+
+```toml
+[[continuity]]
+did = "did:webvh:…:alice"          # the DID the VTC knows now
+previous_dids = ["did:key:z6Mk…"]  # oldest first; the oldest is the subject_key
+```
+
+The file admits nobody; it only supplies the key where the ledger has none. It is read at start-up (and by `check`): a
+change needs a restart, a DID listed twice is refused, and an entry that contradicts the ledger makes that member's
+sign-ins fail (`subject_conflict`) rather than change a `sub`. A member removed and admitted again gets a new slot and join
+time, so a new `sub` unless the file names their old DID.
+
+### 11. Back-channel logout
+
+When the provider withdraws a person's access it tells each app that can receive it to end the session it made, by sending
+a signed logout token (OpenID Connect Back-Channel Logout 1.0). Registering an app is two keys in its `[[clients]]` table:
+
+```toml
+backchannel_logout_uri = "https://app.example.org/backchannel-logout"   # https, a public host
+backchannel_logout_session_secs = 28800                                 # the longest session the app keeps
+# backchannel_logout_session_required = true                            # accepted; sid is always sent
+```
+
+Configure the same URI in the app (`mod_auth_openidc`: `OIDCBackChannelLogoutPath`; most libraries call it "back-channel
+logout URL"). `backchannel_logout_session_secs` must be at least the longest session the app keeps (1 to 30 days): the
+provider remembers which `sub` and `sid` each app was given for that long after the last ID token, which is longer than
+the provider's own session. An app with no URI is never sent anything. Discovery says `backchannel_logout_supported` and
+`backchannel_logout_session_supported`.
+
+**What starts it.** (1) The person is **definitely** no longer admitted: they were taken off the allow list (the file is
+looked at every 15 seconds, so an edit is seen at the next pass), or, with a VTC source, they are no longer a member in a
+fresh member list. (2) The person chose "Not me" on the confirmation page, which ends their provider session early. A
+source that **cannot say** (an allow file that does not parse, a VTC that cannot be reached, a member list too old) never
+sends a token: an outage or an attacker blocking the link logs nobody out, and sign-in is refused meanwhile.
+
+**What is sent.** A `POST` of `logout_token=<JWT>` (form-encoded) to the configured URI only, from the provider, through the
+workspace's hardened outbound client (`https` only; no redirects; no proxy; a name that resolves to a private, loopback or
+link-local address is refused unless the process is started with `VTA_ALLOW_PRIVATE_ENDPOINTS=1`). The token is signed
+with the app's `id_token_signed_response_alg`, header `typ: logout+jwt`, and holds `iss`, `aud`, `sub`, `sid`, `iat`, `exp`
+(two minutes), `jti` and `events` and nothing else (no `nonce`, no DID, no email). A `2xx` answer is success. No answer,
+`408`, `429` and `5xx` are retried after 30 s, 2 min, 10 min and 1 h (five attempts in all, each with a new `jti`); any
+other answer, a redirect, or a URI the address rule refuses is not retried. A failing app delays no other app and does not
+affect the removal itself. Pending logouts are kept in the provider's store, so a restart does not drop them (the store is
+otherwise ephemeral and not backed up, so a restore loses them).
+
+**What it does not reach.**
+
+- An app that cannot receive a logout token (no back-channel logout support, or a URI the provider cannot reach from where
+  it runs), and an app that is down for the whole retry window (about 72 minutes).
+- API tokens and data an app already holds; and an access token the app has stays valid until it expires (10 minutes by
+  default) unless the app checks `/userinfo`.
+- A change the provider does not learn of: one made in the wallet, at the VTA, or (with a VTC source) between two member
+  list refreshes. The VTC source adds up to `refresh_secs` plus 15 seconds to the allow-list case.
+- A person who is still admitted: signing out in the app does not sign the person out of the provider (RP-initiated
+  logout is out of scope, note §1).
+
+Short app sessions are still the main control; this is the second.
 
 ## Development
 

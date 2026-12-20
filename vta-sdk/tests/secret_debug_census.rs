@@ -234,10 +234,16 @@ const NOT_SECRET: &[(&str, &str, &str, &str)] = &[
         "subject_key",
         "the DID the pairwise `sub` is derived from (the person's oldest DID), a public identifier, not key material",
     ),
+    (
+        "vti-oidc-provider/src/vtc/continuity.rs",
+        "Continuity",
+        "subject_key",
+        "the first DID seen for a person (the `sub` input), a public identifier, not key material",
+    ),
 ];
 
 /// The size of [`NOT_SECRET`], asserted so the list cannot grow quietly.
-const NOT_SECRET_COUNT: usize = 30;
+const NOT_SECRET_COUNT: usize = 31;
 
 /// Field names that are exactly one of these are record or index keys, not
 /// key material.

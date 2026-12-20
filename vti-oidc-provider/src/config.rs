@@ -21,6 +21,9 @@ use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 use vti_secrets::{KekSource, SecretBackend, SecretsConfig};
 
+mod vtc;
+pub use vtc::{AdmissionSource, MAX_DECIDE_CACHE_SECS, VtcConfig, VtcTransportChoice, is_role};
+
 /// The ID-token algorithms a client may ask for (plan §1.2, note §3.8). Never
 /// `RS256`: there is no RSA in this workspace.
 pub const OFFERED_ID_TOKEN_ALGS: &[&str] = &["ES256", "EdDSA", "Ed25519"];
@@ -55,6 +58,10 @@ pub struct ProviderConfig {
     /// The allow list.
     #[serde(default)]
     pub admission: AdmissionConfig,
+    /// The community whose members are admitted (`admission.source = "vtc"`,
+    /// plan step 6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vtc: Option<VtcConfig>,
     /// Token and session lifetimes.
     #[serde(default)]
     pub tokens: TokensConfig,
@@ -122,6 +129,9 @@ pub struct StoreSection {
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdmissionConfig {
+    /// Where admission comes from: `allow_list` (default) or `vtc`.
+    #[serde(default)]
+    pub source: AdmissionSource,
     /// The allow-list file (note §3.4). Unset, absent or empty means nobody.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_file: Option<PathBuf>,
@@ -339,6 +349,7 @@ impl ProviderConfig {
         self.check_tokens(&mut errors);
         self.check_metrics(&mut errors);
         self.check_clients(&mut errors);
+        self.check_admission(&mut errors);
 
         if let Some(host) = &portal_host
             && let Err(e) =

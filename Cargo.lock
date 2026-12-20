@@ -12822,6 +12822,7 @@ dependencies = [
  "url",
  "vta-sdk",
  "vta-signing",
+ "vtc-client",
  "vti-common",
  "vti-oob-server",
  "vti-secrets",

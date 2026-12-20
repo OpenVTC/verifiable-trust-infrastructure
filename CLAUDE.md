@@ -119,9 +119,9 @@ Layer 6 (longest internal chain 6):
                                    vti-common
   vtc-mcp                        → vta-sdk, vtc-client, vti-mcp-common,
                                    vti-specs
-  vti-oidc-provider              → vta-sdk, vta-signing, vti-common,
-                                   vti-oob-server, vti-secrets, vti-specs-core,
-                                   vti-trust-task-server
+  vti-oidc-provider              → vta-sdk, vta-signing, vtc-client,
+                                   vti-common, vti-oob-server, vti-secrets,
+                                   vti-specs-core, vti-trust-task-server
   vti-rooms-host                 → vti-common, vti-rooms, vti-rooms-dtg,
                                    vti-specs-rooms, vti-trust-task-server
 
@@ -209,7 +209,7 @@ Layer 10 (longest internal chain 10):
 | `vti-mcp-common` | What the MCP bridges share: the local per-operation guard (risk classifier, allow/deny globs, confirm levels), the redacting call recorder and the `--listen` loopback HTTP server (bearer token, no browsers, the protocol-version cap), with a census holding every pinned request URI to a classified verb. `publish = false` (detail: `vti-mcp-common/CLAUDE.md`) |
 | `vta-mcp` | MCP server bridging a VTA's agent capabilities to MCP tools over stdio (or, with `--listen`, loopback HTTP shared by every host on the machine), through the guard in `vti-mcp-common` because a host approves a tool, not a call. `publish = false` (detail: `vta-mcp/CLAUDE.md`) |
 | `vtc-mcp` | MCP server bridging a VTC to MCP tools over stdio (or, with `--listen`, loopback HTTP shared by every host on the machine) for a member's or an administrator's assistant: a native Trust Task client over TSP > DIDComm > HTTPS (`VtcClient::connect_resolved`), never a CLI subprocess; `vtc_call` by Type URI with a catalog read from the pinned specification bundles; the guard in `vti-mcp-common`. `publish = false` (detail: `vtc-mcp/CLAUDE.md`) |
-| `vti-oidc-provider` | **Optional OIDC provider** (`publish = false`, not a default member): wallet sign-in (`auth/oob`) for web apps that accept a generic OpenID Connect provider; closed by default (a DID allow list), ES256/EdDSA tokens signed with VTA-minted keys, never RS256. Tasks 1a and 1c of `docs/05-design-notes/oidc-provider-plan.md` are built: configuration, admission, store, keyring, setup, ID-token signer and JWKS, pairwise subject (detail: `vti-oidc-provider/CLAUDE.md`) |
+| `vti-oidc-provider` | **Optional OIDC provider** (`publish = false`, not a default member): wallet sign-in (`auth/oob`) for web apps that accept a generic OpenID Connect provider; closed by default (a DID allow list), ES256/EdDSA tokens signed with VTA-minted keys, never RS256. Tasks 1a and 1c of `docs/05-design-notes/oidc-provider-plan.md` are built: configuration, admission, store, keyring, setup, ID-token signer and JWKS, pairwise subject; step 6 (admission from the members of a VTC, continuity ledger, `check --online`) is built (detail: `vti-oidc-provider/CLAUDE.md`) |
 | `vti-oidc-provider-conformance` | **Conformance harness** for the OIDC provider (`publish = false`, not a default member, nothing depends on it): serves the production provider behind a layer that plays the sign-in page and a wallet for generated `did:key` DIDs so the OpenID conformance suite can run; never shipped (detail: `vti-oidc-provider/conformance/CLAUDE.md`) |
 | `vti-witness` | **Witness host service** (`publish = false`): up to 10 `did:webvh` witness identities from the `dtg-witness` template, one mediator session each (detail: `vti-witness/CLAUDE.md`) |
 | `didcomm-test` | Standalone DIDComm connectivity harness (test tool, `publish = false`) |

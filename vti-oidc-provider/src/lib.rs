@@ -14,6 +14,7 @@
 //! binding of a request to the browser that started it ([`cookie`],
 //! [`binding`]); the ID-token signer and the JWKS ([`signer`]) and the
 //! pairwise subject ([`subject`]); and, task 1d, the OIDC endpoints ([`op`]).
+//! Step 6: admission from the members of a VTC ([`vtc`]).
 //!
 //! The library target exists so every core is testable without a socket; the
 //! binary is the product.
@@ -37,3 +38,4 @@ pub mod signer;
 pub mod signin;
 pub mod store;
 pub mod subject;
+pub mod vtc;
