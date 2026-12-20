@@ -856,10 +856,12 @@ async fn a_signer_did_too_long_for_the_response_is_failed_precondition() {
 
 /// Each version's `signerDid` bound is its pinned schema's, response and
 /// request alike: 2,048 characters through `keys/sign-document/0.4`, 4,096 at
-/// 0.5 (tt-tf #1539).
+/// 0.5 (tt-tf #1539), 8,192 at 0.6 (trust-tasks-tf #1648).
 #[test]
 fn signer_did_bounds_are_the_pinned_schemas() {
-    use crate::operations::keys::{SIGNER_DID_MAX_CHARS, SIGNER_DID_MAX_CHARS_THROUGH_0_4};
+    use crate::operations::keys::{
+        SIGNER_DID_MAX_CHARS, SIGNER_DID_MAX_CHARS_0_5, SIGNER_DID_MAX_CHARS_THROUGH_0_4,
+    };
     for (version, bundle, bound) in [
         (
             "0.1",
@@ -884,6 +886,11 @@ fn signer_did_bounds_are_the_pinned_schemas() {
         (
             "0.5",
             include_str!("../../../vti-specs-core/trust-tasks/keys/sign-document/0.5.bundle.json"),
+            SIGNER_DID_MAX_CHARS_0_5,
+        ),
+        (
+            "0.6",
+            include_str!("../../../vti-specs-core/trust-tasks/keys/sign-document/0.6.bundle.json"),
             SIGNER_DID_MAX_CHARS,
         ),
     ] {
@@ -1082,7 +1089,9 @@ async fn at_0_4_an_ml_dsa_44_did_key_signs_and_an_ml_dsa_65_one_is_too_long() {
 /// older version keeps its own bound.
 #[tokio::test]
 async fn ml_dsa_65_and_87_did_keys_sign_at_0_5_and_are_too_long_at_0_4() {
-    use crate::operations::keys::{SIGNER_DID_MAX_CHARS, SIGNER_DID_MAX_CHARS_THROUGH_0_4};
+    use crate::operations::keys::{
+        SIGNER_DID_MAX_CHARS_0_5 as SIGNER_DID_MAX_CHARS, SIGNER_DID_MAX_CHARS_THROUGH_0_4,
+    };
     let f = Fixture::new().await;
     for (key_type, suite, base) in [
         ("mldsa65", "mldsa65-jcs-2024", 'u'),
@@ -1137,7 +1146,7 @@ async fn at_0_5_a_signer_did_of_4097_characters_is_failed_precondition() {
     let f = Fixture::new().await;
     let did = format!(
         "did:web:{}",
-        "a".repeat(crate::operations::keys::SIGNER_DID_MAX_CHARS + 1 - "did:web:".len())
+        "a".repeat(crate::operations::keys::SIGNER_DID_MAX_CHARS_0_5 + 1 - "did:web:".len())
     );
     assert_eq!(did.chars().count(), 4097);
     let mut credential = f.credential();
@@ -1156,6 +1165,50 @@ async fn at_0_5_a_signer_did_of_4097_characters_is_failed_precondition() {
         body(&out)
     );
     assert!(body(&out).pointer("/payload/document").is_none());
+}
+
+// ─── keys/sign-document/0.6: an 8,192-character signerDid ──────────────
+
+/// `keys/sign-document/0.6` (trust-tasks-tf #1648) item 6: a signer DID of
+/// 8,193 characters, one over the 8,192 0.6's `signerDid` admits, is
+/// `failedPrecondition` before anything is signed (or resolved).
+#[tokio::test]
+async fn at_0_6_a_signer_did_of_8193_characters_is_failed_precondition() {
+    let f = Fixture::new().await;
+    let did = format!(
+        "did:web:{}",
+        "a".repeat(crate::operations::keys::SIGNER_DID_MAX_CHARS + 1 - "did:web:".len())
+    );
+    assert_eq!(did.chars().count(), 8193);
+    let mut credential = f.credential();
+    credential["issuer"] = serde_json::json!(did);
+    let out = sign_at(
+        &f,
+        vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_6,
+        &f.key_id,
+        credential,
+    )
+    .await;
+    assert_eq!(
+        code(&out),
+        "keys/sign-document:failedPrecondition",
+        "{:#}",
+        body(&out)
+    );
+    assert!(body(&out).pointer("/payload/document").is_none());
+}
+
+/// `keys/sign-document/0.6` keeps 0.5's suites and bases: an Ed25519 key signs
+/// `eddsa-jcs-2022`, `z`, as its DID, answered at 0.6.
+#[tokio::test]
+async fn an_ed25519_key_signs_eddsa_jcs_2022_at_0_6() {
+    let f = Fixture::new().await;
+    let uri = vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_6;
+    let out = sign_at(&f, uri, &f.key_id, f.credential()).await;
+    let p = signed_payload(&out, uri);
+    assert_eq!(p["proof"]["cryptosuite"], "eddsa-jcs-2022");
+    assert!(p["proof"]["proofValue"].as_str().unwrap().starts_with('z'));
+    verifies(&p["document"], ProofPurpose::AssertionMethod).await;
 }
 
 /// `keys/sign-document/0.5` keeps 0.4's suites and bases: an Ed25519 key

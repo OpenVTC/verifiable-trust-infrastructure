@@ -1071,12 +1071,18 @@ pub struct SignedDocument {
 pub(super) const DOCUMENT_CREATED_WINDOW: std::time::Duration =
     std::time::Duration::from_secs(5 * 60);
 
+/// The `maxLength` of `keys/sign-document/0.6`'s response `signerDid`: 8,192
+/// characters, the bound the registry sets for every DID member
+/// (trust-tasks-tf #1648). A longer signer DID is refused before signing
+/// (item 6); `signer_did_bounds_are_the_pinned_schemas` holds it to the pinned
+/// bundle.
+pub(crate) const SIGNER_DID_MAX_CHARS: usize = 8192;
+
 /// The `maxLength` of `keys/sign-document/0.5`'s response `signerDid`: 4,096
 /// characters, which every `did:key` of a key type that signs a document fits
-/// (an ML-DSA-87 one, the longest, is at most 3,552). A longer signer DID is
-/// refused before signing (item 6); `signer_did_bounds_are_the_pinned_schemas`
-/// holds it to the pinned bundle.
-pub(crate) const SIGNER_DID_MAX_CHARS: usize = 4096;
+/// (an ML-DSA-87 one, the longest, is at most 3,552). A request at 0.5 with a
+/// longer signer DID is refused `failedPrecondition` before signing.
+pub(crate) const SIGNER_DID_MAX_CHARS_0_5: usize = 4096;
 
 /// The `maxLength` of `signerDid` in `keys/sign-document/0.1` – `0.4`'s
 /// responses: 2,048 characters, which an ML-DSA-65 or -87 key's own `did:key`
@@ -1094,8 +1100,8 @@ pub(crate) const SIGNER_DID_MAX_CHARS_THROUGH_0_4: usize = 2048;
 /// the document names** in `issuer` or `controller`, and only for a
 /// relationship that DID's document grants the key. The signer DID may be at
 /// most `signer_did_max_chars` long — the version's `signerDid` bound
-/// (`SIGNER_DID_MAX_CHARS` at 0.5, `SIGNER_DID_MAX_CHARS_THROUGH_0_4`
-/// before).
+/// (`SIGNER_DID_MAX_CHARS` at 0.6, `SIGNER_DID_MAX_CHARS_0_5` at 0.5,
+/// `SIGNER_DID_MAX_CHARS_THROUGH_0_4` before).
 ///
 /// The checks run in the specification's order — the document's own before the
 /// key is looked up, the key's DID document after — so no refusal says
