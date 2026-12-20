@@ -1111,6 +1111,9 @@ impl VtaClient {
         // traffic flows without waiting for an accept (§3.6). `relate` is
         // idempotent, so a reconnect against a durable relationship store is a
         // no-op rather than an `InvalidTransition`.
+        // Cancelled during the relate, the finished session would be dropped
+        // without `shutdown()`: tear it down then too (`connect_teardown`).
+        let teardown = session.arm_teardown();
         let related = session
             .relate(vta_did)
             .await
@@ -1120,8 +1123,10 @@ impl VtaClient {
             // that falls back to another transport for the same DID does not
             // meet it on the mediator's one socket per DID.
             session.shutdown().await;
+            teardown.disarm();
             return Err(e);
         }
+        teardown.disarm();
 
         Ok(Self::tsp_transport(
             session,
@@ -1162,6 +1167,9 @@ impl VtaClient {
                 .await
                 .map_err(|e| VtaError::TspTransport(e.to_string()))?;
         // §7.2.2: relate before any Trust Task, as `connect_tsp` does.
+        // Cancelled during the relate, the finished session would be dropped
+        // without `shutdown()`: tear it down then too (`connect_teardown`).
+        let teardown = session.arm_teardown();
         let related = session
             .relate(vta_did)
             .await
@@ -1171,8 +1179,10 @@ impl VtaClient {
             // that falls back to another transport for the same DID does not
             // meet it on the mediator's one socket per DID.
             session.shutdown().await;
+            teardown.disarm();
             return Err(e);
         }
+        teardown.disarm();
         Ok(Self::tsp_transport(
             session,
             vta_did,
@@ -1220,6 +1230,9 @@ impl VtaClient {
         // traffic flows without waiting for an accept (§3.6). `relate` is
         // idempotent, so a reconnect against a durable relationship store is a
         // no-op rather than an `InvalidTransition`.
+        // Cancelled during the relate, the finished session would be dropped
+        // without `shutdown()`: tear it down then too (`connect_teardown`).
+        let teardown = session.arm_teardown();
         let related = session
             .relate(vta_did)
             .await
@@ -1229,8 +1242,10 @@ impl VtaClient {
             // that falls back to another transport for the same DID does not
             // meet it on the mediator's one socket per DID.
             session.shutdown().await;
+            teardown.disarm();
             return Err(e);
         }
+        teardown.disarm();
 
         Ok(Self::tsp_transport(
             session,
