@@ -127,6 +127,11 @@ impl SessionWire {
         }
     }
 
+    /// A session that only receives until a VTA is bound.
+    pub(crate) fn unbound(session: vta_sdk::didcomm_session::DIDCommSession) -> Self {
+        Self::new(session, String::new(), Leg::Tsp)
+    }
+
     fn peer(&self) -> Result<(String, Leg), VtaError> {
         let peer = self
             .peer

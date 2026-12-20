@@ -334,6 +334,28 @@ impl HcpClient {
         }))
     }
 
+    /// A client on a wire the open one-scan offer already opened and is
+    /// reading ([`crate::open_scan`]): the VTA is the one that fetched, the
+    /// listener is the offer's, and `resolver` is the one that checked the fetch.
+    pub(crate) fn with_open_wire(
+        config: HcpConfig,
+        wire: Arc<dyn HcpWire>,
+        resolver: TrustTaskVmResolver,
+    ) -> Result<Arc<Self>, HcpError> {
+        let key = config.client.holder_key()?;
+        Ok(Arc::new(Self {
+            did: config.client.did().to_string(),
+            vta_did: config.vta_did.clone(),
+            key,
+            config,
+            wire: OnceCell::new_with(Some(wire)),
+            resolver: OnceCell::new_with(Some(resolver)),
+            state: Mutex::default(),
+            stopping: AtomicBool::new(false),
+            pushed: tokio::sync::Notify::new(),
+        }))
+    }
+
     /// Let a held request be resubmitted now, whatever its `retryAfter`, for
     /// tests that cannot wait the VTA's hint out.
     #[cfg(any(test, feature = "test-support"))]

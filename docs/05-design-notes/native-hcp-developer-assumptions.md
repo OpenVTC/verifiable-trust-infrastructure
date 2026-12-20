@@ -217,3 +217,173 @@ crate's scripted wire.
   `vta-mcp/src/hcp.rs`.
 - **Not run:** a real phone, a real mediator outside the in-process harness, and TSP
   with a non-harness VTA document beyond what `hcp_e2e` already does.
+
+## Step 10: one scan (10a, 10b)
+
+Built on the connect scan of step 3. `origin/main` was still `982040c44` when this
+started. 10c (Keyring sends `fetch-request` 0.2) and 10d (the TypeScript library) are not part of
+this section.
+
+### Investigated
+
+- **`fetch-request` 0.2 needs no change for a site that does not know the VTA.** Read in
+  `dtgwg-trust-tasks-tf` at `origin/main` (`specs/hcp/grants/fetch-request/0.2/spec.md`; 0.2 only
+  raises `sitePeerDid` to 4,096 characters). Leg B is the provider's fetch from the site
+  (`issuer` = provider, `recipient` = site, payload `{ requestId }` only). The site's whole check
+  is "a request I issued and have not handed over". It signs the request "with `recipient` set to
+  the leg B `issuer`", so the VTA is learned from the fetch and nothing in the code, the payload
+  or the fetched request names it beforehand. The site "hands it to no other provider" (marks it
+  fetched): this is the first-fetch-wins rule. This closes the plan's assumption by reading.
+- **The `hcp-fetch` flow registration is already drafted** in the links specification
+  (VTI-LNK-132 to 139, now `dtgwg-vti-spec` PR 193). Not duplicated here.
+- **The old client could not do R4 for four reasons**, all in code: `HcpConfig` needs
+  `vta_did`; `unsigned()` and `read_reply` use it as `recipient` and sender; `read_leg_b` takes a
+  fetch only from it; `SessionWire` fixed its peer and leg at construction from the VTA's
+  document. R4 binds all four after the fetch (below) instead of rewriting them.
+- **The existing one-scan reading is reused, not copied.** The open offer calls `read_leg_b`
+  with the VTA taken from the fetch's `issuer`, so the type, recipient, proof, window and payload
+  checks are the same ones a known-VTA client makes, then the bound client makes them again on
+  the same document.
+
+### 10a: what in-repo tests prove of the existing one-scan start
+
+Known VTA, TSP, `HcpClient::offer_by_code`. Everything below runs over a scripted wire
+(`FakeVta`) with real signatures (`did:key`, `did:peer` site), in `src/client/tests.rs` and
+`src/one_scan/tests.rs`.
+
+| Plan "Done when" | Proven by (existing tests) |
+|---|---|
+| Refusing to tell the site sends nothing | `a_fetch_hands_the_request_over_and_the_pushed_grant_is_acknowledged_and_used` (nothing sent or presented before the fetch); `a_fetch_for_another_request_is_refused_and_silence_expires_the_code` |
+| A declined approval pushes no grant | `a_declined_fetch_pushes_nothing_and_the_wait_ends_not_approved`, `a_handed_over_offer_ends_when_no_push_comes_in_time` |
+| A second fetch of one code gets nothing | `a_fetch_for_another_request_is_refused_...`, `a_fetch_after_the_code_expired_is_not_answered_once_handed_over`; a re-fetch by the same VTA while the code is valid is answered again (lost answer), see A10.4 |
+| The request and grant are the VTA's, signed, on the right threads; the grant is recorded before it is acknowledged | `a_fetch_hands_the_request_over_...`, `a_failed_acknowledgement_keeps_the_grant_and_a_repush_is_acknowledged`, `a_stale_or_wrong_issuer_response_on_a_handed_over_thread_is_refused`, `a_push_for_no_request_of_ours_is_refused_and_not_used` |
+| No token in any status, event or log | the same first test, and `the_observer_hears_decisions_and_directives_without_the_token` |
+
+**Not run, and not claimed:** a live VTA, a live mediator, a phone. The three live questions the
+crate docs already list stand: a mediator accepting a TSP sign-in from a `did:peer`; the TSP layer
+accepting the VTA's relationship invite to a `did:peer`; the VTA resolving `did:peer:2` for TSP
+and for proofs. 10a is therefore **not done on the plan's terms** ("against a live VTA and
+mediator, and record the result"); what is done is the part in-repo tests can prove, and the lab
+procedure below, which is what is left.
+
+### Manual lab procedure (10a and 10b), exact steps to run
+
+Needs: a VTA built with the `hcp` feature of `vta-service`, a mediator it uses, a second mediator
+the site uses (or the same one, for the first pass), the Keyring build of step 10c or, until it
+ships, the wallet's Requests screen with the typed-address fallback, and a phone. Record the
+result against each step in a dated file under `/srv/dev/scratch/`.
+
+1. Start the VTA with HCP enabled and a mediator; note the VTA DID, and that its document lists a
+   `TSPTransport` (and, for pass B, only `DIDCommMessaging`) service naming that mediator.
+   `curl` or `vta` shows the document; both mediator and VTA hosts must be public DNS names
+   (VTI-LNK-060 refuses `localhost`, IP literals and ports, so a local lab needs a name that
+   resolves, such as a tunnel).
+2. **Pass A, known VTA (10a).** Run a site on `HcpClient::offer_by_code` with
+   `ClientSecrets::mint_site_for(vta_did, None)`. Expect: `offer_by_code` returns a code, the log
+   shows the session open, nothing is sent to the VTA.
+3. Scan the code with a wallet whose VTA is that VTA, tell the site the VTA's address, approve.
+   Expect in order: the VTA's fetch is logged as handed over (`HcpEvent::HandedOver`); the grant
+   arrives (`wait_for_pushed_grant` returns `Granted`); the acknowledgement is logged; a `query`
+   under the handle answers. If the fetch never arrives, check the three live questions above,
+   in that order, in the VTA and mediator logs.
+4. Repeat with "no" at the address question (nothing may reach the site; the wait ends
+   `CodeExpired`), and with a decline at the approval (no push; `NoPush` after
+   `HANDED_OVER_LIFETIME`, or stop the wait early).
+5. Scan the same code again from a second wallet or VTA: it gets nothing (the first VTA's re-fetch
+   while valid is answered again; any other sender is ignored).
+6. Revoke in the wallet: the revocation notice ends the handle, `query` fails `GrantEnded`.
+7. **Pass B, open offer (10b).** Run a site on `OpenOffer::connect(ClientSecrets::mint_site(site_mediator), site_mediator, ...)`
+   with the site's own mediator, which differs from the VTA's. Repeat steps 3 to 6. Also check the
+   `bind` log shows the leg the VTA's document chose (TSP, then repeat with a DIDComm-only VTA).
+8. Record: VTA and mediator versions, the leg used, the elapsed time from scan to grant, and each
+   expectation above as passed or failed.
+
+### 10b: what was built
+
+- `open_scan::OpenOffer`: `connect` (the site's session with its own mediator, receive only, plus
+  the code), `wait`, `arrived`, `confirm`, `confirmed`, `shutdown`; `OpenRequest`, `OpenStatus`,
+  `Arrived`.
+- `connect_scan::check_vta_hosts` extracted (and now returns the chosen leg), shared with the
+  connect scan.
+- `HcpWire::bind_peer` (default no-op), `SessionWire` with a bindable peer and leg,
+  `HcpClient::with_open_wire` and `adopt_offer` (crate-private), `HcpError::NotConfirmed`.
+
+### Acceptance (plan step 10, the parts testable in Rust), and the test that holds each
+
+All in `src/open_scan/tests.rs`.
+
+| Plan bullet | Test |
+|---|---|
+| A code before a VTA is known, nothing sent | `a_code_is_made_before_any_vta_is_known_and_nothing_is_sent` |
+| First fetch whose sender proves itself, over TSP or DIDComm | `the_first_provable_fetch_binds_the_offer_and_gets_the_request_over_tsp`, `a_didcomm_only_vta_is_bound_on_didcomm`, `a_vta_that_speaks_neither_transport_is_not_bound`, `a_fetch_that_does_not_prove_itself_is_ignored_and_does_not_count`, `a_stale_fetch_or_an_expired_code_binds_nothing` |
+| VTI-LNK-060 applies before the site contacts the VTA | `a_vta_or_mediator_that_breaks_the_host_rules_is_not_contacted` |
+| Push held to that VTA | `the_push_is_held_to_the_vta_that_fetched`, `a_revocation_notice_from_another_sender_is_ignored` |
+| Refusing to tell the site sends nothing | `a_code_nobody_fetches_sends_nothing_and_expires` (and the first test) |
+| A declined approval pushes no grant | `a_declined_approval_pushes_no_grant` |
+| A second fetch of one code gets nothing | `a_second_fetch_of_one_code_from_another_sender_gets_nothing`, `two_fetches_at_once_give_one_winner` |
+| The visitor confirms what arrived before it is used | `the_visitor_confirms_what_arrived_before_it_is_used_and_revoking_ends_it` |
+| The connection is listed, revoking ends reads | the same test (`grants()` lists it; a verified notice ends it) |
+| A relayed code stays a stated risk | documented in `open_scan` and note §3.3; no code can test it |
+
+### Assumptions
+
+**A10.1. The VTA is named by the fetch's `issuer`, and "proves itself" means its
+`authentication` proof verifies as that DID.** Reason: this is what a known-VTA client already
+requires of leg B, and the specification makes the site's only check the `requestId`. The
+transport's own sender authentication (TSP, or DIDComm authcrypt) is not read: the document's
+proof is, as for the connect scan's answer. Fallback: also require the transport sender to equal
+the issuer, which needs the wire to expose the sender.
+
+**A10.2. A fetch counts as the first only if it passes every check, including VTI-LNK-060 on the
+VTA's document.** Reason: otherwise a stranger could use up the code with a fetch the site could
+not answer (same reasoning as A3.5). Cost: a stranger who can prove a DID and has a reachable,
+rule-abiding document can still win the race (the relayed-code risk, unchanged). Fallback: bind
+on the first provable fetch whatever its hosts.
+
+**A10.3. The host rules run in the order of the connect scan:** the DID's text before anything is
+resolved (a `did:web` proof check resolves it, which is a contact), then the proof, then the
+document, its mediators and endpoints, then the lock. The site's own mediator is the site's and
+is not checked against the rules; only the hosts a VTA names are.
+
+**A10.4. A second fetch of one code from the bound VTA while the code is valid is answered
+again; from any other sender it gets nothing.** Reason: the known-VTA client answers a re-fetch on
+the offer's thread because the answer may have been lost; the specification has the site hand the
+request to no *other* provider. Nothing is signed twice for anyone else. Fallback: answer once,
+which loses a lost answer.
+
+**A10.5. The leg the site sends on is chosen from the VTA's document (TSP > DIDComm), once, at
+binding;** receiving reads both legs. Reason: the site's session is one socket and the document is
+authoritative for the VTA's protocols (workspace rule). Fallback: reply on the leg the fetch
+arrived on, which needs the wire to report it.
+
+**A10.6. "Confirms what arrived" is modelled as a gate on the client:** `OpenOffer::confirmed`
+returns the client and handle only after `confirm`, which needs a held grant. What the visitor is
+shown is the VTA's DID and the grant (without its token). Reason: the crate cannot own the page
+that shows it, but it can refuse to hand over the means to read until the host says the visitor
+confirmed. A host that reads the offer's status can still see the grant's description, which is
+what the visitor is shown; it cannot read under the grant without `confirmed`. Fallback: the TypeScript library's confirm of §3.2, which is the same rule.
+
+**A10.7. `HcpWire::bind_peer` is a defaulted trait method**, not a new trait, so existing
+implementors compile. `HcpError::NotConfirmed` is a new variant of a `#[non_exhaustive]` enum.
+
+**A10.8. The code is `_c=site` by default** (`shown_on_site`), as an open offer is for a website.
+A terminal site uses `offer_by_code`. Fallback: a flag on `OpenRequest`.
+
+**A10.9. The host passes what the client needs through `OpenHost`; the grant store is built when the
+VTA is known (review of #3448).** `OpenOffer::connect` took only an observer, so a grant from an open
+offer was never written (`grant_store` stayed `None`) and its notice log was the in-memory default.
+`OpenHost` now carries the observer, a `NoticeLog` and a `GrantStoreFor` (`Fn(&str) -> GrantStore`),
+because `GrantStore::new` takes the VTA's DID and an open offer learns it only from the first proven
+fetch. The factory is called once, at that fetch. **Assumption:** after a restart the host rebuilds
+an `HcpClient` itself over the same site identity and the VTA's DID (from `OpenOffer::bound_vta`,
+kept by the host) and the same store, then calls `restore_grants`; the crate does not resume an
+offer. `mint_site` holds the site's `did:peer` in memory only, so a host that keeps grants keeps the
+bundle too. Reason: the client is the same one the bound flow uses, so restore has one path.
+Fallback: `OpenOffer` keeps a host-supplied identity and a `resume` constructor.
+
+### What was not run
+
+A live VTA or mediator; the site's own mediator session (`OpenOffer::connect` is written and
+type-checked and not run); a phone; DIDComm and TSP framing (the wire is scripted in tests, and
+`SessionWire` is unchanged except for its bindable peer); the TSP relationship invite from the VTA
+to the site's `did:peer`. The lab procedure above is the way to run them.

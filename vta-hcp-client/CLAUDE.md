@@ -68,6 +68,18 @@ Design: `docs/05-design-notes/hcp.md` (§4.2, §4.3, §5.2, §8, §9.4).
   (`prune_offers`): unfetched at the code's expiry (`CodeExpired`), handed
   over with no push within `HANDED_OVER_LIFETIME` (`NoPush`). The wait is
   bounded (`MAX_PUSH_WAIT`) and sends nothing.
+- **Open one-scan (R4, `open_scan`).** The code is made before the VTA is
+  known, on the site's own mediator; the offer binds to the first fetch that
+  passes `read_leg_b` with the VTA taken from the document's `issuer` (proof
+  verifies as it), the code's `requestId` alone, VTI-LNK-060 on the DID text
+  before any resolution and on the document, mediators and endpoints
+  (`check_vta_hosts`) before the site sends. A failing fetch does not count as
+  the first. After binding the offer *is* an `HcpClient` for that VTA
+  (`HcpClient::with_open_wire`): other senders' fetches and pushes are ignored.
+  `OpenOffer::confirmed` gives the client only after `confirm`. Do not hand the
+  client out earlier.
+  The host passes `OpenHost` (observer, notice log, grant-store builder called
+  once the VTA is known); without a store a restart loses the grant.
 - **Connect scan.** A site that knows no VTA (`connect_scan`): the code is
   `ConnectScan::vta_ask_link` (a `did:peer` of the site, a lower-case v4 UUID as
   request id and thread, the grant client's `did:key`); the VTA's answer is the

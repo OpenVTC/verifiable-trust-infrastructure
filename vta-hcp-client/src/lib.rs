@@ -116,6 +116,7 @@ mod grants;
 pub mod host_rules;
 mod observe;
 pub mod one_scan;
+pub mod open_scan;
 mod token;
 pub mod uris;
 mod wire;
@@ -127,6 +128,7 @@ pub use error::{EndReason, HcpError, Operation};
 pub use grants::{GrantRecord, GrantStore, GrantStoreError};
 pub use observe::{HcpEvent, HcpObserver, MemNoticeLog, NoticeLog};
 pub use one_scan::FetchCode;
+pub use open_scan::{GrantStoreFor, OpenHost, OpenOffer, OpenRequest, OpenStatus};
 pub use token::scrub;
 pub use uris::{
     ENTRIES_CREATE, ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, FETCH_REQUEST, GRANTS_READ_OWN,
