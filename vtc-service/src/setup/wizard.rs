@@ -2668,7 +2668,7 @@ pub(crate) enum AttestationGrant {
 
 /// What writing the community's entry at its VTA needs, taken from the inputs
 /// and the provisioning before [`persist_provisioned`] consumes them.
-#[derive(Clone)]
+/// Not `Clone`: it holds the admin key (the secret census).
 pub(crate) struct GrantTarget {
     vta_did: String,
     context: String,
