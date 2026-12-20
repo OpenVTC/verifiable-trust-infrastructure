@@ -781,8 +781,11 @@ impl VtaIdentitySource<'_> {
                         "exporting {kid} (needs the KeyExport capability): {e}"
                     ))
                 })?;
-            let secret = Secret::from_multibase(&exported.private_key_multibase, Some(&kid))
+            // By the exported key's type, so the `mlkem768x25519` TSP key of a
+            // `hybrid` DID — a bare seed, no multicodec — loads too.
+            let mut secret = vta_sdk::did_key::secret_from_key_response(&exported)
                 .map_err(|e| ConsoleError::Identity(format!("{kid}: {e}")))?;
+            secret.id = kid;
             secrets.push(secret);
         }
         if secrets.is_empty() {

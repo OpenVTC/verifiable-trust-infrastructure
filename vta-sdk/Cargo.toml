@@ -83,6 +83,10 @@ x509-issuers = ["proof-verify", "dep:x509-parser"]
 key-assurance-webvh = ["proof-verify", "dep:didwebvh-rs"]
 didcomm = [
   "dep:affinidi-tdk",
+  # The resolver itself, for its `mlkem768-x25519` feature (the workspace
+  # dependency turns it on): `did_key::secret_from_entry` loads the hybrid TSP
+  # key from its seed, which `affinidi-tdk` alone does not compile in.
+  "dep:affinidi-secrets-resolver",
   "dep:affinidi-did-resolver-cache-sdk",
   "dep:affinidi-did-resolver-traits",
   "dep:affinidi-did-common",
