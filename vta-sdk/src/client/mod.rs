@@ -1111,10 +1111,17 @@ impl VtaClient {
         // traffic flows without waiting for an accept (§3.6). `relate` is
         // idempotent, so a reconnect against a durable relationship store is a
         // no-op rather than an `InvalidTransition`.
-        session
+        let related = session
             .relate(vta_did)
             .await
-            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()))?;
+            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()));
+        if let Err(e) = related {
+            // The session is live: close it rather than drop it, so a caller
+            // that falls back to another transport for the same DID does not
+            // meet it on the mediator's one socket per DID.
+            session.shutdown().await;
+            return Err(e);
+        }
 
         Ok(Self::tsp_transport(
             session,
@@ -1155,10 +1162,17 @@ impl VtaClient {
                 .await
                 .map_err(|e| VtaError::TspTransport(e.to_string()))?;
         // §7.2.2: relate before any Trust Task, as `connect_tsp` does.
-        session
+        let related = session
             .relate(vta_did)
             .await
-            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()))?;
+            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()));
+        if let Err(e) = related {
+            // The session is live: close it rather than drop it, so a caller
+            // that falls back to another transport for the same DID does not
+            // meet it on the mediator's one socket per DID.
+            session.shutdown().await;
+            return Err(e);
+        }
         Ok(Self::tsp_transport(
             session,
             vta_did,
@@ -1206,10 +1220,17 @@ impl VtaClient {
         // traffic flows without waiting for an accept (§3.6). `relate` is
         // idempotent, so a reconnect against a durable relationship store is a
         // no-op rather than an `InvalidTransition`.
-        session
+        let related = session
             .relate(vta_did)
             .await
-            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()))?;
+            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()));
+        if let Err(e) = related {
+            // The session is live: close it rather than drop it, so a caller
+            // that falls back to another transport for the same DID does not
+            // meet it on the mediator's one socket per DID.
+            session.shutdown().await;
+            return Err(e);
+        }
 
         Ok(Self::tsp_transport(
             session,
