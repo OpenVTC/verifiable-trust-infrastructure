@@ -2,6 +2,40 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.26.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.25.0...vti-specs-vta-v0.26.0) — 2026-12-20
+
+
+### Added
+
+- **vta-sdk**: 8,192-character DID task versions (trust-tasks-tf #1648) ([#3439](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3439))
+
+* feat(vti-specs): pin the 8,192-character DID versions (trust-tasks-tf #1648)
+
+  Pins auth/authenticate 0.5, auth/revoke-session 0.4 and keys/sign-document
+  0.6 in vti-specs-core, and vta/dids/get 0.3 and vta/dids/resolve 0.3 in
+  vti-specs-vta. Each raises its DID members to 8,192 characters;
+  authenticate 0.5 keeps sessionKey at 4,096. The older bundles gain only
+  their 'superseded by' deprecation notes.
+
+- **vta-service**: Serve the key-change lifecycle task versions with the declared held-key codes ([#3431](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3431))
+
+* feat(vti-specs-vta)!: pin the key-change lifecycle task versions (vta/dids/_shared/0.6 §22)
+
+  Pins, as additional versions beside the ones already pinned:
+  vta/dids/upgrade/1.5, vta/dids/keys/retire/1.5, vta/dids/keys/revoke/1.5,
+  vta/dids/posture/set/1.1, vta/webvh/dids/update/1.5,
+  vta/webvh/dids/rotate-keys/1.1, vta/contexts/secrets/1.1,
+  vta/contexts/secrets/changed/0.1 and vta/contexts/secrets/adopted/0.1.
+
+  The re-pin also takes the registry's in-place draft edits to bundles
+  already pinned: most change only their superseded note, but
+  vta/contexts/secrets/1.0's keyType enum now names mldsa44/65/87,
+  mlkem1024 and mlkem768x25519 (what the VTA already releases), so the
+  generated enum gains variants. The superseded versions' generated types
+  are now #[deprecated].
+
+
+
 ## [0.25.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-specs-vta-v0.24.0...vti-specs-vta-v0.25.0) — 2026-12-18
 
 
