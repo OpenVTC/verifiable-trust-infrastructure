@@ -17,7 +17,7 @@ use crate::grants::{GrantRecord, GrantStore};
 use crate::observe::HcpEvent;
 use crate::token::{Token, scrub, scrub_text};
 use crate::uris::{
-    ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, FETCH_REQUEST, GRANTS_READ_OWN,
+    ENTRIES_CREATE, ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, FETCH_REQUEST, GRANTS_READ_OWN,
     GRANTS_RELINQUISH, ISSUED, QUERY, RENEW, REQUEST, REVOKED, SHARES_REPORT,
 };
 use crate::wire::HcpWire;
@@ -453,7 +453,34 @@ impl HcpClient {
         thread: Option<&str>,
         token: Option<&str>,
     ) -> Result<Reply, HcpError> {
-        let doc = self.document(type_uri, payload, thread).await?;
+        self.send_keyed(type_uri, payload, thread, token, None)
+            .await
+    }
+
+    /// [`send`](Self::send), with `idempotency_key` as the document's
+    /// top-level `idempotencyKey` member, which the proof covers: the VTA
+    /// dedups the keyed task on it (a lost reply, asked again with the same
+    /// key, is answered, not done twice). Still sent once; the caller owns the
+    /// retry.
+    async fn send_keyed(
+        self: &Arc<Self>,
+        type_uri: &str,
+        payload: Value,
+        thread: Option<&str>,
+        token: Option<&str>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Reply, HcpError> {
+        // The VTA answers a repeated key with the recorded answer, which names
+        // the first attempt's thread. Every attempt under one key therefore
+        // rides one thread, named by the key, or a replayed answer would read
+        // as one that does not answer its request.
+        let keyed_thread = idempotency_key.map(keyed_thread);
+        let thread = thread.or(keyed_thread.as_deref());
+        let mut unsigned = self.unsigned(type_uri, payload, thread);
+        if let Some(key) = idempotency_key {
+            unsigned["idempotencyKey"] = json!(key);
+        }
+        let doc = self.sign(unsigned).await?;
         // SPEC §4.9: the answer names the thread it was sent on, or this
         // document's id when it starts one.
         let expected_thread = match thread {
@@ -1309,6 +1336,7 @@ impl HcpClient {
         type_uri: &str,
         operation: Operation,
         request: Value,
+        idempotency_key: Option<&str>,
     ) -> Result<Answer, HcpError> {
         let Value::Object(mut payload) = request else {
             return Err(HcpError::InvalidArguments(format!(
@@ -1329,8 +1357,51 @@ impl HcpClient {
                 detail: scrub_text(&e.to_string(), Some(token)),
             });
         }
-        let reply = self.send(type_uri, payload, None, Some(token)).await?;
+        let reply = self
+            .send_keyed(type_uri, payload, None, Some(token), idempotency_key)
+            .await?;
         self.answered(handle, &presented, operation, reply).await
+    }
+
+    /// Write a new entry into the person's context under a grant that holds
+    /// the `write` action (`hcp/entries/create/0.2`).
+    ///
+    /// `idempotency_key` names this one logical write. A caller that got no
+    /// answer (`HcpError::NoAnswer`) asks again with **the same key and the
+    /// same request**: the VTA, which may have done the first, answers it from
+    /// its record and creates nothing twice. The client never resends on its
+    /// own (the retry owner is the caller). A key the VTA would ignore (empty
+    /// after trimming, or over 255 characters) is refused here, since an
+    /// ignored key would silently turn a retry into a second entry.
+    ///
+    /// Whether the grant allows the write is the VTA's to say, never this
+    /// client's: a grant without `write`, or for another purpose or category,
+    /// is refused by the VTA (`permissionDenied`, HCP's `scope-denied`) and the
+    /// refusal is returned as [`HcpError::Refused`].
+    pub async fn create_entry(
+        self: &Arc<Self>,
+        handle: &str,
+        request: Value,
+        idempotency_key: &str,
+    ) -> Result<Answer, HcpError> {
+        if idempotency_key.trim().is_empty() || idempotency_key.trim().len() > 255 {
+            return Err(HcpError::InvalidArguments(
+                "the idempotency key is 1 to 255 characters".to_string(),
+            ));
+        }
+        if request.get("idempotencyKey").is_some() {
+            return Err(HcpError::InvalidArguments(
+                "the idempotency key is an argument, not a member of the request".to_string(),
+            ));
+        }
+        self.under_grant::<vta_sdk::specs::hcp::entries::create::v0_2::Payload>(
+            handle,
+            ENTRIES_CREATE,
+            Operation::CreateEntry,
+            request,
+            Some(idempotency_key.trim()),
+        )
+        .await
     }
 
     /// Read one entry under a grant (`hcp/entries/get/0.3`), by `entryId` or
@@ -1345,6 +1416,7 @@ impl HcpClient {
             ENTRIES_GET,
             Operation::GetEntry,
             request,
+            None,
         )
         .await
     }
@@ -1361,6 +1433,7 @@ impl HcpClient {
             ENTRIES_REVISE,
             Operation::ReviseEntry,
             request,
+            None,
         )
         .await
     }
@@ -1376,6 +1449,7 @@ impl HcpClient {
             ENTRIES_WITHDRAW,
             Operation::WithdrawEntry,
             request,
+            None,
         )
         .await
     }
@@ -1392,6 +1466,7 @@ impl HcpClient {
             SHARES_REPORT,
             Operation::ReportShare,
             request,
+            None,
         )
         .await
     }
@@ -1404,6 +1479,7 @@ impl HcpClient {
             GRANTS_READ_OWN,
             Operation::ReadGrant,
             json!({}),
+            None,
         )
         .await
     }
@@ -1434,6 +1510,7 @@ impl HcpClient {
                 GRANTS_RELINQUISH,
                 Operation::Relinquish,
                 json!({ "grantId": grant_id }),
+                None,
             )
             .await?;
         // Dropping the slot's token zeroes it.
@@ -1832,6 +1909,16 @@ fn is_persistent(response: &Value, grant: &Value) -> bool {
 /// unknown) and `grantRevoked` for a revoked grant. Either ends the grant here.
 fn refuses_the_token(code: &str) -> bool {
     code.ends_with("invalidToken") || code.ends_with("grantRevoked")
+}
+
+/// The thread every attempt under idempotency `key` rides: the key, encoded so
+/// any key is a thread with no control character.
+fn keyed_thread(key: &str) -> String {
+    use base64::Engine as _;
+    format!(
+        "urn:hcp:idempotency:{}",
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key)
+    )
 }
 
 /// Whether an RFC 3339 instant is now or past. One that does not read

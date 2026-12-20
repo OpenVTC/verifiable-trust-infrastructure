@@ -27,7 +27,7 @@
 //!   received and parsed it from are the SDK's and are not.
 //! - The token never leaves for anywhere but the VTA: the only documents that
 //!   carry it are the requests under a grant this crate signs and sends
-//!   (`hcp/entries/{query,get,revise,withdraw}`, `hcp/shares/report`,
+//!   (`hcp/entries/{query,create,get,revise,withdraw}`, `hcp/shares/report`,
 //!   `hcp/grants/{read-own,relinquish}`). A request that names its own token
 //!   is refused before anything is sent.
 //!
@@ -129,7 +129,7 @@ pub use observe::{HcpEvent, HcpObserver, MemNoticeLog, NoticeLog};
 pub use one_scan::FetchCode;
 pub use token::scrub;
 pub use uris::{
-    ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, FETCH_REQUEST, GRANTS_READ_OWN,
+    ENTRIES_CREATE, ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, FETCH_REQUEST, GRANTS_READ_OWN,
     GRANTS_RELINQUISH, ISSUED, QUERY, RENEW, REQUEST, REVOKED, SHARES_REPORT, VTA_ANSWER,
 };
 pub use wire::{HcpWire, Leg, choose_leg};

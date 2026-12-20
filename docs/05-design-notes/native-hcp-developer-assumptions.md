@@ -172,3 +172,42 @@ The camera scan, a real VTA and mediator, `MediatorInbox` against a mediator, an
 signing of the answer. The specification drafts were validated with `npm run validate` in
 `dtgwg-trust-tasks-tf`; the library regeneration (`npm run regen`) and the links specification's
 rendering were not run (see the report).
+
+## Step 6: create in Rust
+
+Re-read against `main` `982040c44`. Investigated in code: the VTA already admits the
+agent client for `hcp/entries/create` 0.1 and 0.2 (`is_context_client_task`,
+`vta-service/src/trust_tasks/hcp.rs`); the old `vta-hcp-client/CLAUDE.md` line saying
+create was not admitted was stale and is replaced. Create is `Keyed` in
+`vta_sdk::retry_safety`, and the VTA dedups on a top-level, signed `idempotencyKey`
+document member (`vta-service/src/trust_tasks/idempotency.rs`). The harness is
+`vta-mcp/src/hcp_e2e.rs` (a real VTA with `hcp`, an embedded mediator; run
+`cargo test -p vta-mcp --features hcp-e2e -- hcp_e2e`), so no fake VTA stands in for
+the acceptance test; the unit tests in `vta-hcp-client/src/client/tests.rs` use the
+crate's scripted wire.
+
+- **Assumption: version 0.2.** The client sends `hcp/entries/create/0.2` (required
+  `purpose`, checked against the grant), not the superseded 0.1. Reason: 0.1 is
+  deprecated and a client grant is purpose-bound. Fallback: send 0.1 (drop `purpose`).
+- **Assumption: `scope-denied` is `permissionDenied` on the wire.** The plan says a
+  write without the action is refused `scope-denied`. The VTA never emits HCP's
+  `scope-denied` or `invalid-token`; it answers the declared `permissionDenied`
+  (`vta-hcp` test `hcp_decision_20_...`). The test asserts `permissionDenied`, and
+  the client returns it as `HcpError::Refused { operation: CreateEntry, code }`.
+  Fallback: the client could map the code to a `scope-denied` name for the kit; not done,
+  since a host words refusals itself.
+- **Assumption: the key is a required argument.** `create_entry(handle, request,
+  idempotency_key)`. Reason: the VTA ignores an unusable key and would then create a
+  second entry on a retry, and the client must never resend itself. The client
+  refuses a blank or over-255-character key and a key inside the request. Fallback: an
+  `Option` key with a generated default, which gives no cross-attempt protection.
+- **Assumption: no client-side scope check.** The client does not test the grant's
+  `write` action before sending; the VTA is authoritative and records the refusal in
+  its audit log. Fallback: pre-check with `grant_covering`, which would hide the
+  refusal from the audit trail.
+- **Assumption: no MCP tool.** `vta-mcp` gets no `hcp_create_entry` tool in this
+  step (a model-facing write needs its own review); the e2e reaches the library
+  client through a test-only accessor. Fallback: add the tool, mapping errors in
+  `vta-mcp/src/hcp.rs`.
+- **Not run:** a real phone, a real mediator outside the in-process harness, and TSP
+  with a non-harness VTA document beyond what `hcp_e2e` already does.

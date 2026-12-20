@@ -91,8 +91,10 @@ Design: `docs/05-design-notes/hcp.md` (§4.2, §4.3, §5.2, §8, §9.4).
   TSP layer accepting the VTA's relationship invite to a `did:peer`; and the
   VTA's TSP and proof resolvers handling `did:peer:2`. Say so wherever it is
   offered, until an end-to-end run against a real VTA and mediator covers it.
-- `hcp/entries/create` is not offered: the VTA admits the agent client only for
-  the tasks `is_context_client_task` lists, and create is not one of them.
+- **Create is keyed.** `create_entry` (`hcp/entries/create/0.2`) takes the idempotency key as an argument and sends it as
+  the document's top-level, signed `idempotencyKey`; a key the VTA would ignore (blank, over 255) or one inside the
+  request is refused before sending. The client never resends: a caller with no answer asks again with the same key and
+  request. It does not pre-check the grant's `write` action: the VTA decides (`permissionDenied`).
 
 ## Tests
 
@@ -101,5 +103,5 @@ one-scan code and readers are tested in `src/one_scan/tests.rs`, against the
 vendored vector `tests/fixtures/hcp-fetch.json` too — do not edit that file;
 `tests/fixtures/README.md` says where it comes from. End to end over both
 transports against a real VTA and mediator:
-`cargo test -p vta-mcp --features hcp-e2e -- hcp_e2e` (it does not cover
+`cargo test -p vta-mcp --features hcp-e2e -- hcp_e2e` (it covers create, not
 one-scan).

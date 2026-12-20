@@ -11,6 +11,8 @@ pub const RENEW: &str = t::TASK_HCP_GRANTS_RENEW_0_1;
 pub const QUERY: &str = t::TASK_HCP_ENTRIES_QUERY_0_1;
 /// `hcp/grants/revoked/0.1` — the notice the VTA pushes; answered, never sent.
 pub const REVOKED: &str = t::TASK_HCP_GRANTS_REVOKED_0_1;
+/// `hcp/entries/create/0.2` — a write under a grant that holds the `write` action.
+pub const ENTRIES_CREATE: &str = t::TASK_HCP_ENTRIES_CREATE_0_2;
 /// `hcp/entries/get/0.3`.
 pub const ENTRIES_GET: &str = t::TASK_HCP_ENTRIES_GET_0_3;
 /// `hcp/entries/revise/0.3`.

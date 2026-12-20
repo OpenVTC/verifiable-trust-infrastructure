@@ -19,6 +19,8 @@ pub enum Operation {
     Renew,
     /// `hcp/entries/query`.
     Query,
+    /// `hcp/entries/create`.
+    CreateEntry,
     /// `hcp/entries/get`.
     GetEntry,
     /// `hcp/entries/revise`.
@@ -40,6 +42,7 @@ impl Operation {
             Self::Request => "hcp/grants/request/0.3",
             Self::Renew => "hcp/grants/renew/0.1",
             Self::Query => "hcp/entries/query/0.1",
+            Self::CreateEntry => "hcp/entries/create/0.2",
             Self::GetEntry => "hcp/entries/get/0.3",
             Self::ReviseEntry => "hcp/entries/revise/0.3",
             Self::WithdrawEntry => "hcp/entries/withdraw/0.3",
