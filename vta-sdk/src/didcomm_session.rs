@@ -426,7 +426,9 @@ impl DIDCommSession {
         // A private hub for this one identity — the shape this constructor has
         // always had, now expressed in terms of the shared machinery. Its
         // `shutdown()` tears the whole hub down, because nothing else uses it.
+        crate::connect_teardown::settle(client_did).await;
         let hub = SessionHub::new().await?;
+        let hub_teardown = hub.arm_shutdown(client_did);
         // Stringify before the shutdown await: a `Box<dyn Error>` is not `Send`,
         // and one held across an await makes this whole future non-`Send` —
         // which breaks every caller that `tokio::spawn`s a connect.
@@ -443,11 +445,15 @@ impl DIDCommSession {
         .map_err(|e| e.to_string());
 
         match outcome {
-            Ok(session) => Ok(session),
+            Ok(session) => {
+                hub_teardown.disarm();
+                Ok(session)
+            }
             Err(msg) => {
                 // The hub owns live background tasks from the moment it exists;
                 // a failed connect must not leave them running.
                 hub.shutdown().await;
+                hub_teardown.disarm();
                 Err(msg.into())
             }
         }
@@ -526,15 +532,24 @@ impl DIDCommSession {
         options: ConnectOptions,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let identity = Arc::new(hub.attach(client_did, secrets, mediator_did).await?);
+        // Every await in `finish_connect` is a point the caller may cancel at,
+        // the websocket transport's start among them, and that transport
+        // reconnects on its own until it is stopped: detach if dropped before
+        // the session is handed over (see `connect_teardown`).
+        let teardown = identity.arm_teardown();
 
         let outcome = Self::finish_connect(hub, &identity, ownership, vta_did, options)
             .await
             .map_err(|e| e.to_string());
 
         match outcome {
-            Ok(session) => Ok(session),
+            Ok(session) => {
+                teardown.disarm();
+                Ok(session)
+            }
             Err(msg) => {
                 identity.detach().await;
+                teardown.disarm();
                 Err(msg.into())
             }
         }

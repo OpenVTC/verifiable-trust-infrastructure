@@ -470,6 +470,9 @@ required-features = ["sealed-transfer", "provision-integration"]
 [dev-dependencies]
 # `test-util`: paused time, so the HCP hold tests wait out `retryAfter` instantly.
 tokio = { workspace = true, features = ["test-util"] }
+# session_hub's cancelled-connect tests accept the client's websocket upgrade
+# on a loopback "mediator". The version affinidi-messaging-sdk already builds.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tempfile = { workspace = true }
 wiremock = { workspace = true }
 # tests/shared_did_resolver.rs mints a real `did:webvh` log to serve, so the

@@ -36,9 +36,12 @@ use vti_common::error::AppError;
 
 use crate::config::{MessagingConfig, SecretsConfig};
 
+use vta_sdk::key_assurance::KeyAssuranceLevel;
+
 use super::wizard::{
-    IdentityMethod, ProvisionTransport, SetupOutcome, Transport, WebvhTarget, WizardInputs,
-    WizardPlan, apply, normalize_registry_did, refuse_if_already_set_up,
+    AttestSupport, AttestationGrant, IdentityMethod, LevelFacts, MessagingLeg, ProvisionTransport,
+    SetupOutcome, Transport, WebvhTarget, WizardInputs, WizardPlan, apply, level_refusals,
+    normalize_registry_did, refuse_if_already_set_up,
 };
 
 /// The `[messaging]` table: the mediator, plus which transports the
@@ -167,6 +170,19 @@ pub(crate) struct VtcWizardInputs {
     #[serde(default)]
     pub identity_method: IdentityMethod,
 
+    /// The key assurance level of the community's own DID: `2` or `1`.
+    /// Omitted, a did:webvh community is set up at **level 2**, minted from
+    /// `vtc-key-roles` (VTI-KEY-070 onward): the VTA keeps the keys that sign
+    /// its credentials and update its DID, and signs every credential,
+    /// invitation and status list as the community through
+    /// `vta/dids/attest/0.1`. That needs a `[messaging]` table, and a VTA
+    /// serving `vta/dids/attest/0.1`, or setup stops before anything is
+    /// minted. `1` opts out (`vtc-host`, one signing key held by the VTC);
+    /// `vtc setup --key-assurance` overrides this. A did:webs community is
+    /// always level 1, the default when `identity_method = "webs"`.
+    #[serde(default)]
+    pub key_assurance_level: Option<u8>,
+
     /// Where the VTC's DID is published. For a did:webvh all fields are
     /// optional; an empty `[webvh]` table (or omitting it) reproduces the
     /// serverless default — the VTC self-hosts its `did.jsonl` at `base_url`.
@@ -211,17 +227,20 @@ fn default_context() -> String {
 /// ephemeral setup key.
 ///
 /// `single_admin` (`--single-admin`) turns single-administrator mode on
-/// whatever the file says.
+/// whatever the file says, and `key_assurance` (`--key-assurance`) replaces
+/// its `key_assurance_level`.
 pub(crate) fn parse_from_toml(
     file_path: &Path,
     single_admin: bool,
+    key_assurance: Option<KeyAssuranceLevel>,
 ) -> Result<WizardPlan, AppError> {
     let raw = std::fs::read_to_string(file_path)
         .map_err(|e| AppError::Config(format!("read setup file {}: {e}", file_path.display())))?;
     let inputs: VtcWizardInputs = toml::from_str(&raw)
         .map_err(|e| AppError::Config(format!("parse setup file {}: {e}", file_path.display())))?;
 
-    validate(&inputs)?;
+    let level = effective_level(&inputs, key_assurance)?;
+    validate(&inputs, level)?;
 
     // Guard before touching the VTA or the setup key: a config that
     // already names a vtc_did means this VTC is provisioned.
@@ -265,6 +284,7 @@ pub(crate) fn parse_from_toml(
             did_method: inputs.did_method,
             scid_also_known_as: inputs.scid_also_known_as,
             identity_method: inputs.identity_method,
+            key_assurance: level,
         },
         webvh: inputs.webvh,
         secrets: inputs.secrets,
@@ -273,10 +293,53 @@ pub(crate) fn parse_from_toml(
     })
 }
 
+/// The level this file sets the community up at: `--key-assurance`, else
+/// `key_assurance_level`, else 2 — or 1 for a did:webs, which cannot be at
+/// level 2 (said on stderr, so the operator learns it was not their choice).
+fn effective_level(
+    inputs: &VtcWizardInputs,
+    flag: Option<KeyAssuranceLevel>,
+) -> Result<KeyAssuranceLevel, AppError> {
+    if let Some(level) = flag {
+        return Ok(level);
+    }
+    match inputs.key_assurance_level {
+        Some(n) => KeyAssuranceLevel::from_number(u64::from(n))
+            .filter(|l| *l <= KeyAssuranceLevel::RoleSeparated)
+            .ok_or_else(|| {
+                AppError::Validation(format!(
+                    "key_assurance_level must be 1 or 2 (got {n}); omit it for level 2"
+                ))
+            }),
+        None if inputs.identity_method == IdentityMethod::Webs => {
+            eprintln!(
+                "A did:webs community is set up at key assurance level 1: the VTA does not \
+                 create a key-role did:webs yet."
+            );
+            Ok(KeyAssuranceLevel::SingleKey)
+        }
+        None => Ok(KeyAssuranceLevel::RoleSeparated),
+    }
+}
+
 /// Cross-field validation, accumulating every problem so the operator
-/// fixes them in one pass rather than one-error-at-a-time.
-fn validate(inputs: &VtcWizardInputs) -> Result<(), AppError> {
+/// fixes them in one pass rather than one-error-at-a-time. `level` is
+/// [`effective_level`]'s: what stands in the way of it is one more problem
+/// ([`level_refusals`]).
+fn validate(inputs: &VtcWizardInputs, level: KeyAssuranceLevel) -> Result<(), AppError> {
     let mut errors: Vec<String> = Vec::new();
+
+    errors.extend(level_refusals(
+        &LevelFacts {
+            identity_method: inputs.identity_method,
+            has_messaging: inputs.messaging.is_some(),
+            did_method: inputs.did_method,
+            scid_also_known_as: inputs.scid_also_known_as,
+            // Read from the VTA's DID document in `run_setup_from_file`.
+            vta_leg: MessagingLeg::Unknown,
+        },
+        level,
+    ));
 
     let base = inputs.base_url.trim_end_matches('/');
     if base.is_empty() {
@@ -407,17 +470,90 @@ fn validate(inputs: &VtcWizardInputs) -> Result<(), AppError> {
     }
 }
 
-/// `vtc setup --from <file>`: parse → [`apply`] → terse summary. The
+/// `vtc setup --from <file>`: parse → (at level 2) ask the VTA whether it
+/// serves `vta/dids/attest/0.1` → [`apply`] → terse summary. The
 /// non-interactive counterpart to [`run_setup_wizard`](super::wizard::run_setup_wizard).
-pub async fn run_setup_from_file(file_path: PathBuf, single_admin: bool) -> Result<(), AppError> {
+///
+/// `key_assurance` (`--key-assurance`) replaces the file's
+/// `key_assurance_level`.
+pub async fn run_setup_from_file(
+    file_path: PathBuf,
+    single_admin: bool,
+    key_assurance: Option<KeyAssuranceLevel>,
+) -> Result<(), AppError> {
     eprintln!(
         "Running non-interactive VTC setup from {} ...",
         file_path.display()
     );
-    let plan = parse_from_toml(&file_path, single_admin)?;
+    let plan = parse_from_toml(&file_path, single_admin, key_assurance)?;
+    if plan.inputs.key_assurance >= KeyAssuranceLevel::RoleSeparated {
+        let resolved = vta_sdk::provision_client::resolve_vta(&plan.inputs.vta_did)
+            .await
+            .ok();
+        let leg = super::wizard::messaging_leg(resolved.as_ref(), &plan.inputs.transports);
+        require_shared_leg(&plan, leg)?;
+        let attest = super::wizard::probe_attest(
+            resolved.as_ref(),
+            &plan.setup_key,
+            plan.inputs.provision_transport,
+            leg,
+        )
+        .await;
+        require_attest(&attest)?;
+    }
     let outcome = apply(plan).await?;
     print_setup_summary_terse(&outcome);
+    // Persisted either way (the keys exist only here); a pipeline that asked
+    // for level 2 must not carry on as if it had it.
+    if let Some(shortfall) = super::wizard::level_shortfall(&outcome) {
+        return Err(AppError::Validation(shortfall));
+    }
     Ok(())
+}
+
+/// A level-2 headless setup stops, before anything is minted, unless the
+/// community and its VTA share TSP or DIDComm ([`super::wizard::messaging_leg`]):
+/// its link to the VTA has no REST arm.
+fn require_shared_leg(plan: &WizardPlan, leg: MessagingLeg) -> Result<(), AppError> {
+    let facts = LevelFacts {
+        identity_method: plan.inputs.identity_method,
+        has_messaging: plan.messaging.is_some(),
+        did_method: plan.inputs.did_method,
+        scid_also_known_as: plan.inputs.scid_also_known_as,
+        vta_leg: leg,
+    };
+    let why = level_refusals(&facts, plan.inputs.key_assurance);
+    if why.is_empty() {
+        Ok(())
+    } else {
+        Err(AppError::Validation(format!(
+            "cannot set the community up at key assurance level 2: {}. Nothing was minted, and \
+             the setup key's grant is unspent",
+            why.join("; ")
+        )))
+    }
+}
+
+/// A level-2 headless setup stops, before anything is minted, unless the VTA
+/// serves `vta/dids/attest/0.1`: with no one to ask, falling back to level 1
+/// would make a community the operator did not choose. The refusal names the
+/// opt-out.
+fn require_attest(attest: &AttestSupport) -> Result<(), AppError> {
+    match attest.problem() {
+        None => Ok(()),
+        Some(problem) => Err(AppError::Validation(format!(
+            "cannot set the community up at key assurance level 2: {problem}. Nothing was \
+             minted, and the setup key's grant is unspent: rerun with key_assurance_level = 1 \
+             in the setup file (or `vtc setup --from <file> --key-assurance 1`) for a \
+             level-1 community"
+        ))),
+    }
+}
+
+/// `text` on one line, for a `key=value` output line: every run of whitespace,
+/// newlines included, becomes one space.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Print a terse, scrape-friendly completion block. Unlike the
@@ -433,6 +569,29 @@ fn print_setup_summary_terse(outcome: &SetupOutcome) {
     println!("install_url={}", outcome.install_url);
     println!("claim_code={}", outcome.claim_code);
     println!("single_admin_mode={}", outcome.single_admin_mode);
+    match outcome.key_assurance {
+        Some(level) => println!("key_assurance_level={}", level.number()),
+        // The bundle declared no level this setup could read.
+        None => println!("key_assurance_level=unknown"),
+    }
+    // A level-2 community's entry at its VTA, with its seal (D6): when setup
+    // could not write it, the command an administrator runs instead.
+    match &outcome.attestation_grant {
+        Some(AttestationGrant::Written { writer }) => {
+            println!("attestation_grant=written");
+            println!("attestation_grant_writer={writer}");
+            println!(
+                "attestation_grant_note={}",
+                one_line(&super::wizard::grant_writer_note(writer))
+            );
+        }
+        Some(AttestationGrant::NotWritten { reason, command }) => {
+            println!("attestation_grant=not_written");
+            println!("attestation_grant_error={}", one_line(reason));
+            println!("attestation_grant_command={command}");
+        }
+        None => {}
+    }
     // VTI-11: the ACL is empty until the install is claimed; this is the
     // headless way to seed the admin (run with the daemon stopped).
     println!(
@@ -449,6 +608,11 @@ fn print_setup_summary_terse(outcome: &SetupOutcome) {
 mod tests {
     use super::*;
 
+    /// [`validate`] at the level the file asks for.
+    fn check(inputs: &VtcWizardInputs) -> Result<(), AppError> {
+        validate(inputs, effective_level(inputs, None)?)
+    }
+
     /// A minimal valid TOML (keyring backend, serverless DID, no
     /// messaging) parses and applies defaults.
     fn minimal_toml(config_path: &str, setup_key_file: &str) -> String {
@@ -458,6 +622,7 @@ config_path = "{config_path}"
 base_url    = "https://vtc.example.com"
 vta_did     = "did:webvh:vta.example.com:abc"
 setup_key_file = "{setup_key_file}"
+key_assurance_level = 1
 
 [secrets]
 keyring_service = "vtc-test"
@@ -497,7 +662,7 @@ keyring_service = "vtc-test"
         let webs = format!("identity_method = \"webs\"\n{base}");
         let inputs: VtcWizardInputs = toml::from_str(&webs).unwrap();
         assert_eq!(inputs.identity_method, IdentityMethod::Webs);
-        let err = validate(&inputs).unwrap_err().to_string();
+        let err = check(&inputs).unwrap_err().to_string();
         assert!(err.contains("server_id"), "{err}");
 
         let hosted = format!(
@@ -505,7 +670,7 @@ keyring_service = "vtc-test"
              [webvh]\nserver_id = \"host-1\"\npath = \".well-known\"\n"
         );
         let inputs: VtcWizardInputs = toml::from_str(&hosted).unwrap();
-        let err = validate(&inputs).unwrap_err().to_string();
+        let err = check(&inputs).unwrap_err().to_string();
         assert!(
             err.contains(".well-known") && err.contains("scid_also_known_as"),
             "{err}"
@@ -514,7 +679,7 @@ keyring_service = "vtc-test"
         let ok = format!(
             "identity_method = \"webs\"\n{base}\n[webvh]\nserver_id = \"host-1\"\npath = \"communities\"\n"
         );
-        validate(&toml::from_str(&ok).unwrap()).expect("valid");
+        check(&toml::from_str(&ok).unwrap()).expect("valid");
     }
 
     #[test]
@@ -619,7 +784,7 @@ transports   = []
 "#,
         )
         .expect("an empty list is valid TOML");
-        let err = validate(&inputs).unwrap_err().to_string();
+        let err = check(&inputs).unwrap_err().to_string();
         assert!(err.contains("at least one transport"), "{err}");
         assert!(
             err.contains("Omit the whole [messaging] table"),
@@ -646,28 +811,46 @@ transports   = ["tsp", "tsp"]
 "#,
         )
         .expect("parse");
-        let err = validate(&inputs).unwrap_err().to_string();
+        let err = check(&inputs).unwrap_err().to_string();
         assert!(err.contains("must not repeat"), "{err}");
     }
 
-    /// Omitting `[messaging]` entirely stays valid — a REST-only community is
-    /// a supported shape, and this is the migration path for an existing setup
-    /// file that never configured messaging.
+    /// Omitting `[messaging]` entirely stays valid at level 1 — a REST-only
+    /// community is a supported shape. At level 2, the default, it is refused
+    /// by name with both fixes: a level-2 community signs through its VTA over
+    /// its mediator, so without one it could sign nothing.
     #[test]
     fn no_messaging_table_needs_no_transports() {
-        let inputs: VtcWizardInputs = toml::from_str(
-            r#"
+        let file = |extra: &str| {
+            format!(
+                r#"
 config_path = "/srv/vtc/config.toml"
 base_url    = "https://vtc.example.com"
 vta_did     = "did:web:vta.example.com"
 setup_key_file = "/tmp/key.json"
+{extra}
 
 [secrets]
-"#,
-        )
-        .expect("parse");
+"#
+            )
+        };
+        let inputs: VtcWizardInputs = toml::from_str(&file("")).expect("parse");
         assert!(inputs.messaging.is_none());
-        validate(&inputs).expect("REST-only is valid");
+        let err = check(&inputs).unwrap_err().to_string();
+        assert!(err.contains("no mediator"), "{err}");
+        assert!(err.contains("[messaging]"), "{err}");
+        assert!(err.contains("key_assurance_level = 1"), "{err}");
+        assert!(err.contains("--key-assurance 1"), "{err}");
+
+        let level_one: VtcWizardInputs =
+            toml::from_str(&file("key_assurance_level = 1")).expect("parse");
+        check(&level_one).expect("REST-only is valid at level 1");
+        // `--key-assurance 1` replaces the file's (absent) level.
+        validate(
+            &inputs,
+            effective_level(&inputs, Some(KeyAssuranceLevel::SingleKey)).unwrap(),
+        )
+        .expect("the flag opts out");
     }
 
     /// One transport is legal — a community whose mediator routes only DIDComm.
@@ -688,7 +871,7 @@ transports   = ["didcomm"]
 "#,
         )
         .expect("parse");
-        validate(&inputs).expect("didcomm-only is valid");
+        check(&inputs).expect("didcomm-only is valid");
         assert_eq!(
             inputs.messaging.unwrap().transports,
             vec![Transport::Didcomm]
@@ -708,7 +891,7 @@ setup_key_file = "/tmp/key.json"
 "#,
         )
         .expect("parse");
-        let err = validate(&inputs).unwrap_err().to_string();
+        let err = check(&inputs).unwrap_err().to_string();
         assert!(err.contains("base_url must start with http"), "{err}");
         assert!(err.contains("/v1"), "{err}");
         assert!(err.contains("vta_did must be a DID"), "{err}");
@@ -731,7 +914,7 @@ transports   = ["didcomm"]
 "#,
         )
         .expect("parse");
-        let err = validate(&inputs).unwrap_err().to_string();
+        let err = check(&inputs).unwrap_err().to_string();
         assert!(err.contains("messaging.mediator_did"), "{err}");
     }
 
@@ -750,6 +933,7 @@ config_path = "{cfg}"
 base_url    = "https://vtc.example.com/"
 vta_did     = "did:webvh:vta.example.com:abc"
 setup_key_file = "{key}"
+key_assurance_level = 1
 
 [secrets]
 keyring_service = "vtc-test"
@@ -760,7 +944,7 @@ keyring_service = "vtc-test"
         let toml_path = dir.path().join("setup.toml");
         std::fs::write(&toml_path, toml).expect("write toml");
 
-        let plan = parse_from_toml(&toml_path, false).expect("parse_from_toml");
+        let plan = parse_from_toml(&toml_path, false, None).expect("parse_from_toml");
         assert_eq!(
             plan.setup_key.did, key_did,
             "the plan must carry the pre-authorised key loaded from disk"
@@ -784,7 +968,7 @@ keyring_service = "vtc-test"
 
         // `WizardPlan` deliberately holds the setup key and isn't `Debug`,
         // so match rather than `unwrap_err()` (which needs `T: Debug`).
-        let err = match parse_from_toml(&toml_path, false) {
+        let err = match parse_from_toml(&toml_path, false, None) {
             Ok(_) => panic!("expected a missing-setup-key error"),
             Err(e) => e.to_string(),
         };
@@ -808,7 +992,7 @@ keyring_service = "vtc-test"
             );
             let path = dir.path().join("setup.toml");
             std::fs::write(&path, toml).expect("write toml");
-            parse_from_toml(&path, false).map_err(|e| e.to_string())
+            parse_from_toml(&path, false, None).map_err(|e| e.to_string())
         };
         assert_eq!(parse("").unwrap().inputs.provision_transport, None);
         assert_eq!(
@@ -842,16 +1026,16 @@ keyring_service = "vtc-test"
             path
         };
         let plain = write("");
-        let off = parse_from_toml(&plain, false)
+        let off = parse_from_toml(&plain, false, None)
             .map_err(|e| e.to_string())
             .unwrap();
         assert!(!off.inputs.single_admin_mode, "off unless chosen");
-        let flagged = parse_from_toml(&plain, true)
+        let flagged = parse_from_toml(&plain, true, None)
             .map_err(|e| e.to_string())
             .unwrap();
         assert!(flagged.inputs.single_admin_mode, "--single-admin sets it");
         let in_file = write("single_admin_mode = true");
-        let on = parse_from_toml(&in_file, false)
+        let on = parse_from_toml(&in_file, false, None)
             .map_err(|e| e.to_string())
             .unwrap();
         assert!(on.inputs.single_admin_mode, "the file sets it");
@@ -865,13 +1049,13 @@ keyring_service = "vtc-test"
     fn co_admin_did_is_optional_and_must_be_a_did() {
         let none: VtcWizardInputs = toml::from_str(&minimal_toml_with("")).expect("parse");
         assert!(none.co_admin_did.is_none());
-        validate(&none).expect("one admin is a valid install");
+        check(&none).expect("one admin is a valid install");
 
         let some: VtcWizardInputs = toml::from_str(&minimal_toml_with(
             r#"co_admin_did = "did:key:z6MkCoAdmin""#,
         ))
         .expect("parse");
-        validate(&some).expect("a DID-valued co-admin is valid");
+        check(&some).expect("a DID-valued co-admin is valid");
         assert_eq!(
             super::super::wizard::normalize_co_admin_did(" did:key:z6MkCoAdmin ").unwrap(),
             Some("did:key:z6MkCoAdmin".to_string())
@@ -885,7 +1069,7 @@ keyring_service = "vtc-test"
         let bad: VtcWizardInputs =
             toml::from_str(&minimal_toml_with(r#"co_admin_did = "alice@example.com""#))
                 .expect("parse");
-        let err = validate(&bad).unwrap_err().to_string();
+        let err = check(&bad).unwrap_err().to_string();
         assert!(err.contains("co_admin_did"), "{err}");
     }
 
@@ -898,6 +1082,7 @@ config_path = "/srv/vtc/config.toml"
 base_url    = "https://vtc.example.com"
 vta_did     = "did:webvh:vta.example.com:abc"
 setup_key_file = "/secrets/vtc-setup-key.json"
+key_assurance_level = 1
 {extra}
 
 [secrets]
@@ -916,7 +1101,7 @@ keyring_service = "vtc"
             inputs.registry_did.as_deref(),
             Some("did:webvh:xyz:registry")
         );
-        validate(&inputs).expect("a DID-valued registry_did is valid");
+        check(&inputs).expect("a DID-valued registry_did is valid");
     }
 
     /// Omitting the key is the no-registry case, and must stay valid — most
@@ -926,7 +1111,7 @@ keyring_service = "vtc"
     fn registry_did_is_optional() {
         let inputs: VtcWizardInputs = toml::from_str(&minimal_toml_with("")).expect("parse");
         assert!(inputs.registry_did.is_none());
-        validate(&inputs).expect("no registry is a valid community");
+        check(&inputs).expect("no registry is a valid community");
         assert!(normalize_registry_did("").unwrap().is_none());
     }
 
@@ -939,7 +1124,7 @@ keyring_service = "vtc"
             r#"registry_did = "https://registry.example.com""#,
         ))
         .expect("parse");
-        let err = validate(&inputs).expect_err("a URL is not a DID");
+        let err = check(&inputs).expect_err("a URL is not a DID");
         assert!(err.to_string().contains("registry_did"), "got: {err}");
     }
 
@@ -949,8 +1134,206 @@ keyring_service = "vtc"
     fn blank_registry_did_reads_as_no_registry() {
         let inputs: VtcWizardInputs =
             toml::from_str(&minimal_toml_with(r#"registry_did = "   ""#)).expect("parse");
-        validate(&inputs).expect("blank is not an invalid DID, it is no registry");
+        check(&inputs).expect("blank is not an invalid DID, it is no registry");
         assert!(normalize_registry_did("   ").unwrap().is_none());
+    }
+
+    // ── key assurance level (VTI-KEY-070 onward) ───────────────────
+
+    fn level_toml(extra: &str, messaging: bool) -> String {
+        let messaging = if messaging {
+            "[messaging]\nmediator_did = \"did:web:mediator.example.com\"\ntransports = [\"tsp\", \"didcomm\"]\n"
+        } else {
+            ""
+        };
+        format!(
+            r#"
+config_path = "/srv/vtc/config.toml"
+base_url    = "https://vtc.example.com"
+vta_did     = "did:webvh:vta.example.com:abc"
+setup_key_file = "/tmp/key.json"
+{extra}
+
+{messaging}
+[secrets]
+keyring_service = "vtc"
+"#
+        )
+    }
+
+    /// Services slice 4: a headless did:webvh setup with messaging and no
+    /// stated level is level 2, minted from `vtc-key-roles`; the file's
+    /// `key_assurance_level = 1` and `--key-assurance 1` each opt out to
+    /// `vtc-host`, and the flag replaces the file.
+    #[test]
+    fn the_headless_default_is_level_two_with_a_level_one_opt_out() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (key_path, _) = persist_setup_key(dir.path());
+        let parse = |extra: &str, flag| {
+            let toml = level_toml(extra, true)
+                .replace(
+                    "/srv/vtc/config.toml",
+                    dir.path().join("config.toml").to_str().unwrap(),
+                )
+                .replace("/tmp/key.json", key_path.to_str().unwrap());
+            let path = dir.path().join("setup.toml");
+            std::fs::write(&path, toml).expect("write toml");
+            parse_from_toml(&path, false, flag).map_err(|e| e.to_string())
+        };
+        let template = |plan: &WizardPlan| {
+            super::super::wizard::provision_ask(&plan.inputs, &plan.webvh, plan.messaging.as_ref())
+                .unwrap()
+                .integration_template
+                .unwrap()
+        };
+
+        let plan = parse("", None).unwrap();
+        assert_eq!(plan.inputs.key_assurance, KeyAssuranceLevel::RoleSeparated);
+        assert_eq!(template(&plan), "vtc-key-roles");
+
+        let plan = parse("key_assurance_level = 1", None).unwrap();
+        assert_eq!(plan.inputs.key_assurance, KeyAssuranceLevel::SingleKey);
+        assert_eq!(template(&plan), "vtc-host");
+
+        let plan = parse("", Some(KeyAssuranceLevel::SingleKey)).unwrap();
+        assert_eq!(plan.inputs.key_assurance, KeyAssuranceLevel::SingleKey);
+        let plan = parse(
+            "key_assurance_level = 1",
+            Some(KeyAssuranceLevel::RoleSeparated),
+        )
+        .unwrap();
+        assert_eq!(plan.inputs.key_assurance, KeyAssuranceLevel::RoleSeparated);
+
+        let err = match parse("key_assurance_level = 3", None) {
+            Ok(_) => panic!("level 3 is refused"),
+            Err(e) => e,
+        };
+        assert!(err.contains("1 or 2"), "{err}");
+    }
+
+    /// A did:webs community stays at level 1: the default when unstated, and
+    /// an explicit level 2 is refused with the fix.
+    #[test]
+    fn a_did_webs_community_defaults_to_level_one_and_refuses_level_two() {
+        let webs = "identity_method = \"webs\"";
+        let hosted = |extra: &str| {
+            format!(
+                "{}\n[webvh]\nserver_id = \"host-1\"\n",
+                level_toml(&format!("{webs}\n{extra}"), true)
+            )
+            .replace("\n[secrets]\nkeyring_service = \"vtc\"\n", "\n")
+                + "[secrets]\nkeyring_service = \"vtc\"\n"
+        };
+        let inputs: VtcWizardInputs = toml::from_str(&hosted("")).expect("parse");
+        assert_eq!(
+            effective_level(&inputs, None).unwrap(),
+            KeyAssuranceLevel::SingleKey
+        );
+        check(&inputs).expect("a did:webs community at level 1");
+
+        let inputs: VtcWizardInputs =
+            toml::from_str(&hosted("key_assurance_level = 2")).expect("parse");
+        let err = check(&inputs).unwrap_err().to_string();
+        assert!(
+            err.contains("did:webs community stays at key assurance level 1"),
+            "{err}"
+        );
+        assert!(err.contains("key_assurance_level = 1"), "{err}");
+    }
+
+    /// A key-role identity is a did:webvh: the did:scid presentation and its
+    /// alias are refused at level 2 before the grant is spent, and accepted at
+    /// level 1.
+    #[test]
+    fn level_two_refuses_the_did_scid_presentation() {
+        let inputs: VtcWizardInputs = toml::from_str(&level_toml(
+            "did_method = \"scid\"\nscid_also_known_as = true",
+            true,
+        ))
+        .expect("parse");
+        let err = check(&inputs).unwrap_err().to_string();
+        assert!(err.contains("did_method = \"scid\""), "{err}");
+        assert!(err.contains("scid_also_known_as = true"), "{err}");
+        let inputs: VtcWizardInputs = toml::from_str(&level_toml(
+            "did_method = \"scid\"\nscid_also_known_as = true\nkey_assurance_level = 1",
+            true,
+        ))
+        .expect("parse");
+        check(&inputs).expect("valid at level 1");
+    }
+
+    /// Review S1: headless, a VTA sharing neither TSP nor DIDComm with the
+    /// community (here one advertising only REST) stops a level-2 setup before
+    /// anything is minted; a shared leg passes, and so does level 1.
+    #[test]
+    fn a_headless_level_two_setup_needs_a_shared_messaging_leg() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (key_path, _) = persist_setup_key(dir.path());
+        let parse = |extra: &str| {
+            let toml = level_toml(extra, true)
+                .replace(
+                    "/srv/vtc/config.toml",
+                    dir.path().join("config.toml").to_str().unwrap(),
+                )
+                .replace("/tmp/key.json", key_path.to_str().unwrap());
+            let path = dir.path().join("setup.toml");
+            std::fs::write(&path, toml).expect("write toml");
+            match parse_from_toml(&path, false, None) {
+                Ok(plan) => plan,
+                Err(e) => panic!("{e}"),
+            }
+        };
+        let rest_only = vta_sdk::provision_client::ResolvedVta {
+            vta_did: "did:webvh:vta.example.com:abc".into(),
+            tsp_mediator_did: None,
+            mediator_did: None,
+            rest_url: Some("https://vta.example.com".into()),
+        };
+        let plan = parse("");
+        let leg = super::super::wizard::messaging_leg(Some(&rest_only), &plan.inputs.transports);
+        let err = require_shared_leg(&plan, leg).unwrap_err().to_string();
+        assert!(err.contains("only REST"), "{err}");
+        assert!(err.contains("Nothing was minted"), "{err}");
+        assert!(err.contains("--key-assurance 1"), "{err}");
+
+        let didcomm = vta_sdk::provision_client::ResolvedVta {
+            mediator_did: Some("did:web:mediator.example.com".into()),
+            ..rest_only.clone()
+        };
+        let leg = super::super::wizard::messaging_leg(Some(&didcomm), &plan.inputs.transports);
+        require_shared_leg(&plan, leg).expect("DIDComm is shared");
+
+        let plan = parse("key_assurance_level = 1");
+        let leg = super::super::wizard::messaging_leg(Some(&rest_only), &plan.inputs.transports);
+        require_shared_leg(&plan, leg).expect("level 1 needs no leg");
+    }
+
+    /// Review L3: a multi-line error is one `key=value` line.
+    #[test]
+    fn a_reason_is_printed_on_one_line() {
+        assert_eq!(one_line("a\n  b\tc  "), "a b c");
+    }
+
+    /// A VTA that does not serve `vta/dids/attest/0.1`, or one that cannot be
+    /// asked, stops a headless level-2 setup before anything is minted, naming
+    /// the level-1 opt-out; never a silent level 1.
+    #[test]
+    fn a_vta_without_attest_stops_a_headless_level_two_setup() {
+        require_attest(&AttestSupport::Served).expect("served");
+        for attest in [
+            AttestSupport::NotServed,
+            AttestSupport::Unknown("connection refused".into()),
+        ] {
+            let err = require_attest(&attest).unwrap_err().to_string();
+            assert!(err.contains("vta/dids/attest/0.1"), "{err}");
+            assert!(err.contains("Nothing was minted"), "{err}");
+            assert!(err.contains("key_assurance_level = 1"), "{err}");
+            assert!(err.contains("--key-assurance 1"), "{err}");
+        }
+        let err = require_attest(&AttestSupport::Unknown("connection refused".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("connection refused"), "{err}");
     }
 
     /// The shipped example file must parse — keeps the docs honest.
@@ -962,6 +1345,20 @@ keyring_service = "vtc"
         // example is caught too.
         assert!(inputs.base_url.starts_with("http"));
         assert!(inputs.vta_did.starts_with("did:"));
-        validate(&inputs).expect("shipped example must validate");
+        // As shipped, `[messaging]` is commented out (no placeholder mediator
+        // is set up by accident), so the level-2 default refuses it, naming
+        // the table; uncommented, the example validates.
+        let err = check(&inputs).unwrap_err().to_string();
+        assert!(err.contains("[messaging]"), "{err}");
+        let filled = example
+            .replace("# [messaging]\n", "[messaging]\n")
+            .replace("# mediator_did = ", "mediator_did = ")
+            .replace("# transports   = ", "transports   = ");
+        let inputs: VtcWizardInputs = toml::from_str(&filled).expect("parses uncommented");
+        assert!(
+            inputs.messaging.is_some(),
+            "the example carries a [messaging] table"
+        );
+        check(&inputs).expect("shipped example must validate with [messaging] filled in");
     }
 }

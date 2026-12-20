@@ -324,6 +324,39 @@ impl VtcKeyBundle {
         }
     }
 
+    /// Give a bundle that stores no root one generated from the operating
+    /// system's random source, so nothing the VTC derives from it can be
+    /// computed from any key of any role, and no role key from it
+    /// (VTI-KEY-079, VTI-KEY-114).
+    ///
+    /// For a new community at key assurance level 2 (`vtc setup`): its
+    /// bundle's Ed25519 key is the `operational` key, which the fallback in
+    /// [`Self::derivation_root`] would otherwise make the root of the at-rest
+    /// storage key, the install-token signer, the audit key and the
+    /// hidden-vetting and voting keys — every one of them then exposed with,
+    /// and replaced only with, the operational key. The root is stored with
+    /// the bundle in the chosen secret store and carried to every successor
+    /// bundle ([`Self::carry_derivation_root_to`]).
+    ///
+    /// Refuses a bundle that already stores a root: replacing one would make
+    /// everything the VTC encrypted under it unreadable.
+    pub fn generate_derivation_root(&mut self) -> Result<(), AppError> {
+        use rand::TryRng as _;
+        if self.derivation_root_multibase.is_some() {
+            return Err(AppError::Conflict(
+                "the key bundle already stores a derivation root; replacing it would make \
+                 everything this VTC encrypted at rest unreadable"
+                    .into(),
+            ));
+        }
+        let mut root = Zeroizing::new([0u8; 32]);
+        rand::rngs::SysRng
+            .try_fill_bytes(&mut *root)
+            .map_err(|e| AppError::Internal(format!("operating-system random source: {e}")))?;
+        self.derivation_root_multibase = Some(multibase::encode(Base::Base58Btc, &root[..]));
+        Ok(())
+    }
+
     /// Make `next` — a bundle that replaces this one, such as one carrying a
     /// rotated signing key — derive from the same root as this one, writing the
     /// root down when `next` does not already carry it.
@@ -352,7 +385,7 @@ impl VtcKeyBundle {
             }
             return Ok(());
         }
-        next.derivation_root_multibase = Some(multibase::encode(Base::Base58Btc, *root));
+        next.derivation_root_multibase = Some(multibase::encode(Base::Base58Btc, &root[..]));
         Ok(())
     }
 
@@ -1314,6 +1347,62 @@ mod key_role_tests {
         b.derivation_root_multibase = Some(root.clone());
         assert!(!format!("{b:?}").contains(&root));
         assert_eq!(*b.derivation_root().unwrap(), [0x66; 32]);
+    }
+
+    /// VTI-KEY-079, VTI-KEY-114: a generated root is not the operational
+    /// (Ed25519) key, nothing derived from it is what the operational key
+    /// derives, two generations differ, it survives the secret-store round
+    /// trip, it is carried to a successor, and a stored root is never
+    /// replaced.
+    #[test]
+    fn vti_key_079_a_generated_root_is_independent_of_the_operational_key() {
+        let operational = [0x51; 32];
+        let mut b = bundle_from_raw("did:webvh:abc:vtc.example.com", &operational, &[0x52; 32]);
+        b.generate_derivation_root().unwrap();
+        let root = b.derivation_root().unwrap();
+        assert_ne!(*root, operational, "the root is not the operational key");
+        assert_ne!(
+            crate::server::derive_storage_key(&*root),
+            crate::server::derive_storage_key(&operational),
+            "the storage key does not follow the operational key"
+        );
+        use crate::install::token::{
+            InstallTokenSigner, mint_passkey_install_token, parse_install_token,
+        };
+        let by_operational = mint_passkey_install_token(
+            &InstallTokenSigner::from_master_seed(&operational).unwrap(),
+            &b.integration_did,
+            3600,
+        )
+        .unwrap();
+        assert!(
+            parse_install_token(
+                &InstallTokenSigner::from_master_seed(&*root).unwrap(),
+                &by_operational.jwt,
+            )
+            .is_err(),
+            "the operational key cannot mint an install token the root's signer accepts"
+        );
+        let mut other = bundle_from_raw("did:webvh:abc:vtc.example.com", &operational, &[0x52; 32]);
+        other.generate_derivation_root().unwrap();
+        assert_ne!(*other.derivation_root().unwrap(), *root, "generated anew");
+
+        let stored = b.to_secret_store_bytes().unwrap();
+        let own = own_key_material(&b.integration_did, &stored).unwrap();
+        assert_eq!(
+            *own.derivation_root, *root,
+            "the daemon reads the same root"
+        );
+        assert_eq!(*own.ed25519, operational);
+
+        let mut successor =
+            bundle_from_raw("did:webvh:abc:vtc.example.com", &[0x61; 32], &[0x52; 32]);
+        b.carry_derivation_root_to(&mut successor).unwrap();
+        assert_eq!(*successor.derivation_root().unwrap(), *root);
+
+        let err = b.generate_derivation_root().unwrap_err();
+        assert!(err.to_string().contains("already stores"), "{err}");
+        assert_eq!(*b.derivation_root().unwrap(), *root, "left unchanged");
     }
 
     /// A key-role bundle whose operational key does not match its stored

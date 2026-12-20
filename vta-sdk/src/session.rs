@@ -2999,7 +2999,9 @@ pub async fn send_trust_ping(
     // the ATM is what makes the teardown below real: an unregistered profile's
     // websocket survives `graceful_shutdown` and keeps reconnecting for the life
     // of the process (#830).
+    crate::connect_teardown::settle(client_did).await;
     let hub = crate::session_hub::SessionHub::new().await?;
+    let hub_teardown = hub.arm_shutdown(client_did);
 
     // Run the probe to completion, then tear down on EVERY path. An early `?`
     // here used to return while the ATM's websocket transport kept running and
@@ -3039,6 +3041,7 @@ pub async fn send_trust_ping(
     .map_err(|e| e.to_string());
 
     hub.shutdown().await;
+    hub_teardown.disarm();
     outcome.map_err(Into::into)
 }
 
@@ -3111,7 +3114,9 @@ impl TrustPingSession {
         secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        crate::connect_teardown::settle(client_did).await;
         let hub = crate::session_hub::SessionHub::new().await?;
+        let hub_teardown = hub.arm_shutdown(client_did);
         // Stringify before the shutdown await: a `Box<dyn Error>` is not `Send`,
         // and one held across an await would make this future non-`Send`.
         let outcome = Self::attach(
@@ -3125,9 +3130,13 @@ impl TrustPingSession {
         .map_err(|e| e.to_string());
 
         match outcome {
-            Ok(session) => Ok(session),
+            Ok(session) => {
+                hub_teardown.disarm();
+                Ok(session)
+            }
             Err(msg) => {
                 hub.shutdown().await;
+                hub_teardown.disarm();
                 Err(msg.into())
             }
         }
@@ -3166,6 +3175,9 @@ impl TrustPingSession {
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let identity = hub.attach(client_did, secrets, mediator_did).await?;
+        // Past the attach this connect owns the identity: detach it if the
+        // future is dropped before the session is handed over.
+        let teardown = identity.arm_teardown();
 
         // Stringified before the detach await: a boxed error is not `Send`.
         let prepared = hub
@@ -3176,9 +3188,11 @@ impl TrustPingSession {
 
         if let Err(msg) = prepared {
             identity.detach().await;
+            teardown.disarm();
             return Err(msg.into());
         }
 
+        teardown.disarm();
         Ok(Self {
             identity,
             ownership,
@@ -3321,7 +3335,9 @@ impl TspPingSession {
         secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        crate::connect_teardown::settle(client_did).await;
         let hub = crate::session_hub::SessionHub::new().await?;
+        let hub_teardown = hub.arm_shutdown(client_did);
         // Stringify before the shutdown await: a `Box<dyn Error>` is not `Send`,
         // and one held across an await would make this future non-`Send`.
         let outcome = Self::attach(
@@ -3335,9 +3351,13 @@ impl TspPingSession {
         .map_err(|e| e.to_string());
 
         match outcome {
-            Ok(session) => Ok(session),
+            Ok(session) => {
+                hub_teardown.disarm();
+                Ok(session)
+            }
             Err(msg) => {
                 hub.shutdown().await;
+                hub_teardown.disarm();
                 Err(msg.into())
             }
         }
@@ -3373,6 +3393,9 @@ impl TspPingSession {
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let identity = hub.attach(client_did, secrets, mediator_did).await?;
+        // Past the attach this connect owns the identity: detach it if the
+        // future is dropped before the session is handed over.
+        let teardown = identity.arm_teardown();
 
         // Stringified before the detach await: a boxed error is not `Send`.
         let prepared = hub
@@ -3386,10 +3409,12 @@ impl TspPingSession {
             Ok(ws) => ws,
             Err(msg) => {
                 identity.detach().await;
+                teardown.disarm();
                 return Err(msg.into());
             }
         };
 
+        teardown.disarm();
         Ok(Self {
             identity,
             ownership,
@@ -3632,6 +3657,24 @@ fn did_key_messaging_secrets(
 
 #[cfg(feature = "tsp")]
 impl TspSession {
+    /// What [`shutdown`](Self::shutdown) does to the hub, armed to run if a
+    /// constructor holding this finished session is cancelled before it hands
+    /// it over (`VtaClient::connect_tsp`'s relate). The socket itself is an
+    /// owned stream and closes when the dropped session drops it.
+    pub(crate) fn arm_teardown(&self) -> crate::connect_teardown::Teardown {
+        let hub = std::sync::Arc::clone(&self.identity.hub);
+        let did = self.identity.did.clone();
+        let ids = self.identity.secret_ids.clone();
+        let generation = self.identity.generation;
+        let exclusive = self.ownership == crate::session_hub::HubOwnership::Exclusive;
+        crate::connect_teardown::Teardown::arm(&self.identity.did, "TSP session", async move {
+            hub.detach(&did, &ids, generation).await;
+            if exclusive {
+                hub.shutdown().await;
+            }
+        })
+    }
+
     /// Connect the client's TSP websocket to `mediator_did` (the VTA's `#tsp`
     /// endpoint — the mediator the VTA is a local account on) as `client_did`.
     /// Same connect path as [`TspPingSession::new`]; the difference is lifetime
@@ -3666,7 +3709,9 @@ impl TspSession {
         secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>,
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        crate::connect_teardown::settle(client_did).await;
         let hub = crate::session_hub::SessionHub::new().await?;
+        let hub_teardown = hub.arm_shutdown(client_did);
         // Stringify before the shutdown await: a `Box<dyn Error>` is not `Send`,
         // and one held across an await would make this future non-`Send`.
         let outcome = Self::attach(
@@ -3680,9 +3725,13 @@ impl TspSession {
         .map_err(|e| e.to_string());
 
         match outcome {
-            Ok(session) => Ok(session),
+            Ok(session) => {
+                hub_teardown.disarm();
+                Ok(session)
+            }
             Err(msg) => {
                 hub.shutdown().await;
+                hub_teardown.disarm();
                 Err(msg.into())
             }
         }
@@ -3740,6 +3789,9 @@ impl TspSession {
         mediator_did: &str,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let identity = hub.attach(client_did, secrets, mediator_did).await?;
+        // Past the attach this connect owns the identity: detach it if the
+        // future is dropped before the session is handed over.
+        let teardown = identity.arm_teardown();
 
         // Stringified before the detach await: a boxed error is not `Send`.
         let prepared = hub
@@ -3753,10 +3805,12 @@ impl TspSession {
             Ok(ws) => ws,
             Err(msg) => {
                 identity.detach().await;
+                teardown.disarm();
                 return Err(msg.into());
             }
         };
 
+        teardown.disarm();
         Ok(Self {
             identity,
             ownership,

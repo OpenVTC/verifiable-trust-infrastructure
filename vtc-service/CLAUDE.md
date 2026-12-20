@@ -210,9 +210,44 @@ When adding a flow, add it here and a line to the root index.
 
 ### VTC first-boot setup (VTA-provisioned)
 - **What**: Stands up a VTC by provisioning its DID + keys from a running
-  VTA via the `vtc-host` DID template, then writing `config.toml`, the
-  `did.jsonl`, the sealed key bundle, and a one-shot admin install URL.
-  The VTC is **not** the key authority — the VTA mints; the VTC caches.
+  VTA via a DID template (`vtc-key-roles` at level 2, the default;
+  `vtc-host` at level 1; `vtc-host-classical` for a did:webs), then writing
+  `config.toml`, the `did.jsonl`, the sealed key bundle, and a one-shot admin
+  install URL. The VTC is **not** the key authority — the VTA mints; the VTC
+  caches.
+- **Key assurance level** (services slice 4, VTI-KEY-070 onward; D3: new
+  communities only): `WizardInputs::key_assurance`, level 2 unless opted out
+  (`key_assurance_level = 1` / `--key-assurance 1` / the wizard's prompt,
+  `key_assurance_answer`, scripted with `Answer::Label`). `level_refusals` is
+  the one list of what stands in the way of level 2 — did:webs (stays level 1,
+  its default), no `[messaging]` (`VtaLink` rides the mediator), `did_method =
+  scid` / `scid_also_known_as` (the VTA refuses them for key roles), and no
+  TSP / DIDComm shared with the VTA's DID document (`messaging_leg`: `VtaLink`
+  has no REST arm) — used by both front-ends and again in `provision_ask`.
+  Before provisioning, level 2 asks the VTA with the setup key whether it
+  serves `vta/dids/attest/0.1` (`probe_attest`, over `leg_order`: the
+  operator's `provision_transport`, else the community's own leg first, then
+  TSP > DIDComm > REST; bounded): the wizard explains and asks whether to go
+  on at level 1 (default no); `--from` refuses (`require_attest`) naming the
+  opt-out — **never a silent level 1**. `persist_then_grant` saves everything
+  **first** (until then the minted keys exist only in memory: R2.1), then
+  writes the community's entry as the rolled-over admin DID (D6,
+  `write_attestation_grant`: `initiator` in `vta_context`, room capabilities,
+  `attestation_grants = [vtc_did]`, VTI-ACL-111), each connection bounded
+  by `CONNECT_TIMEOUT` and the request by `REQUEST_TIMEOUT` through
+  `bounded_request`, which shuts the client down on every path (a dropped
+  messaging client keeps reconnecting and fights the next one for the DID);
+  a failure is not fatal and prints
+  `rooms::vta_access::community_entry_command`. Both summaries say the grant
+  dies with its writer's entry (VTI-ACL-112, `grant_writer_note`); a level-1
+  delivery for a level-2 ask is warned (wizard) or fails after saving
+  (`--from`, `level_shortfall`). A delivered level-2
+  bundle gets `VtcKeyBundle::generate_derivation_root` (OS random) before it is
+  stored, so nothing derives from the operational key (VTI-KEY-079, 114).
+  **What breaks it:** deriving the level from the inputs instead of the
+  delivered bundle (`provisioned_level_of`), regenerating a root a bundle
+  already stores, or moving any remote call between the provision and
+  `persist_provisioned`.
 - **Entry point**: `vtc setup` (interactive) or, for headless bring-up, a
   **two-phase** flow mirroring mediator / did-hosting:
   1. `vtc setup --setup-key-out <path> [--context <id>]` — mint + persist

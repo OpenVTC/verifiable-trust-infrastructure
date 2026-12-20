@@ -431,6 +431,27 @@ pub fn fixes(f: &Facts) -> Vec<Fix> {
     ]
 }
 
+/// The label of the community's entry at its VTA, as every command here and `vtc setup`
+/// write it.
+pub const COMMUNITY_ENTRY_LABEL: &str = "community (rooms)";
+
+/// The `pnm` command that writes the entry `vtc setup` writes for a new community at key
+/// assurance level 2 ([`community_entry_request`]), printed when setup's own admin DID
+/// cannot write it: `initiator` in `context` (the one holding the VTC's DID), the
+/// capabilities the community's rooms use, and its seal (VTI-ACL-111).
+pub fn community_entry_command(did: &str, context: &str) -> String {
+    create_from(did, context, &ROOM_CAPABILITIES.join(","), "").command
+}
+
+/// The entry [`community_entry_command`] writes, as an `acl/grant/0.3` request.
+pub fn community_entry_request(did: &str, context: &str) -> vta_sdk::client::CreateAclRequest {
+    vta_sdk::client::CreateAclRequest::new(did, "initiator")
+        .contexts(vec![context.to_string()])
+        .capabilities(ROOM_CAPABILITIES.iter().map(|c| c.to_string()).collect())
+        .attestation_grants(vec![did.to_string()])
+        .label(COMMUNITY_ENTRY_LABEL)
+}
+
 /// The entry to create: `initiator` with the room capabilities and the community's seal,
 /// a `sign-attestation` grant qualified by its own DID (VTI-ACL-111).
 fn create_from(did: &str, contexts: &str, caps: &str, purpose: &str) -> Command {
@@ -438,7 +459,7 @@ fn create_from(did: &str, contexts: &str, caps: &str, purpose: &str) -> Command 
         purpose: purpose.into(),
         command: format!(
             "pnm acl create --did {did} --role initiator --contexts {contexts} \
-             --capabilities {caps} --attestation-grant {did} --label \"community (rooms)\""
+             --capabilities {caps} --attestation-grant {did} --label \"{COMMUNITY_ENTRY_LABEL}\""
         ),
     }
 }
