@@ -2184,6 +2184,223 @@ async fn an_ml_kem_1024_previous_key_is_raised_at_1_3_only() {
     );
 }
 
+/// A v2 template `name` — an Ed25519 signing key and an X25519
+/// key-agreement key, with an ML-KEM-1024 one under the slot `pq-ka` when
+/// `ml_kem` — whose DIDComm service accepts `didcomm/v2;env=pq-hybrid`, as
+/// the mediator's DID did before its raise (2026-12-20).
+async fn store_pq_hybrid_template(h: &H, name: &str, ml_kem: bool) {
+    let mut keys = json!({
+        "signing": { "purpose": "signing", "algorithms": ["ed25519"] },
+        "ka": { "purpose": "keyAgreement", "algorithms": ["x25519"] },
+    });
+    let mut methods = vec![
+        json!({ "id": "{DID}#key-0", "type": "Multikey", "controller": "{DID}",
+                "publicKeyMultibase": "{SIGNING_KEY_MB}" }),
+        json!({ "id": "{DID}#key-1", "type": "Multikey", "controller": "{DID}",
+                "publicKeyMultibase": "{KA_KEY_MB}" }),
+    ];
+    let mut key_agreement = vec![json!("{DID}#key-1")];
+    if ml_kem {
+        keys["pq-ka"] = json!({ "purpose": "keyAgreement", "algorithms": ["mlkem1024"] });
+        methods.push(json!({ "id": "{DID}#mlkem1024-0", "type": "Multikey",
+                             "controller": "{DID}", "publicKeyMultibase": "{PQ_KA_KEY_MB}" }));
+        key_agreement.push(json!("{DID}#mlkem1024-0"));
+    }
+    let template: vta_sdk::did_templates::DidTemplate = serde_json::from_value(json!({
+        "schemaVersion": 2,
+        "name": name,
+        "kind": "integration",
+        "keys": keys,
+        "document": {
+            "id": "{DID}",
+            "verificationMethod": methods,
+            "authentication": ["{DID}#key-0"],
+            "assertionMethod": ["{DID}#key-0"],
+            "keyAgreement": key_agreement,
+            "service": [{
+                "id": "{DID}#didcomm",
+                "type": "DIDCommMessaging",
+                "serviceEndpoint": [{
+                    "uri": "https://mediator.example",
+                    "accept": ["didcomm/v2", vta_sdk::did_templates::PQ_HYBRID_ACCEPT],
+                }],
+            }],
+        },
+    }))
+    .unwrap();
+    vta_support::did_templates::store_global_template(
+        &h.state.did_templates_ks,
+        &vta_sdk::did_templates::DidTemplateRecord {
+            template,
+            scope: vta_sdk::did_templates::Scope::Global,
+            created_at: 0,
+            updated_at: 0,
+            created_by: "test".into(),
+        },
+    )
+    .await
+    .unwrap();
+}
+
+const MLKEM1024: vta_sdk::specs::vta::dids::create::v1_5::KeyType =
+    vta_sdk::specs::vta::dids::create::v1_5::KeyType::Mlkem1024;
+
+/// Whether `doc` lists `didcomm/v2;env=pq-hybrid` in any service's `accept`.
+fn advertises_pq_hybrid(doc: &Value) -> bool {
+    doc.to_string()
+        .contains(vta_sdk::did_templates::PQ_HYBRID_ACCEPT)
+}
+
+/// The `publicKeyMultibase` of every live ML-KEM-1024 `messaging` key of `doc`
+/// that `keyAgreement` lists.
+fn ml_kem_messaging_keys(doc: &Value) -> Vec<String> {
+    let messaging = role_ids(doc, "messaging");
+    let key_agreement: Vec<&str> = doc["keyAgreement"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    doc["verificationMethod"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|vm| vm.get("revoked").is_none())
+        .filter(|vm| {
+            vm["id"]
+                .as_str()
+                .is_some_and(|id| messaging.contains(&id) && key_agreement.contains(&id))
+        })
+        .filter_map(|vm| vm["publicKeyMultibase"].as_str())
+        .filter(|pk| vta_key_roles::key_type_of_multikey(pk) == Some(MLKEM1024))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Preview `payload` at 1.3, check the previewed document, then hold, approve
+/// and apply it; the preview's document and the applied response.
+async fn raise_1_3(h: &H, payload: Value) -> (Value, Value) {
+    let sa = Caller::super_admin();
+    let b = h.call(&sa, UPGRADE_1_3, payload.clone()).await;
+    let preview = b["payload"]["expects"][0]["hint"]["preview"].clone();
+    assert!(preview["document"].is_object(), "{b}");
+    let mut apply = payload;
+    apply["previewId"] = preview["previewId"].clone();
+    let held = h.call(&sa, UPGRADE_1_3, apply.clone()).await;
+    h.approve(&sa, &held).await;
+    let b = h.call(&sa, UPGRADE_1_3, apply).await;
+    assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+    (preview["document"].clone(), b["payload"].clone())
+}
+
+/// The staging mediator's raise (2026-12-20), under each `previousKeys`: a
+/// level-1 identity with an ML-KEM-1024 key-agreement key and a DIDComm
+/// service accepting `didcomm/v2;env=pq-hybrid` keeps a usable ML-KEM-1024
+/// `messaging` key at level 2, so the advertisement it keeps is served
+/// (CONVENTIONS §14 item 8; design note did-key-change-lifecycle). Under
+/// `retire` and `keep` the key the holder already has is carried across; under
+/// `revoke` it is revoked with the rest and a fresh one is minted and handed to
+/// the holder with the other new role keys.
+#[tokio::test]
+async fn a_raise_keeps_the_ml_kem_1024_key_its_pq_hybrid_advertisement_needs() {
+    for previous in ["retire", "keep", "revoke"] {
+        let h = H::new().await;
+        store_pq_hybrid_template(&h, "pq-hybrid", true).await;
+        let did = h.level_one_from(1, Some("pq-hybrid")).await;
+        let before = h.document(&did).await;
+        assert!(
+            vta_key_roles::posture::reaches_pq_hybrid(&before),
+            "{before:#}"
+        );
+        let old: Vec<String> = before["verificationMethod"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|vm| vm["publicKeyMultibase"].as_str())
+            .filter(|pk| vta_key_roles::key_type_of_multikey(pk) == Some(MLKEM1024))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(old.len(), 1, "{before:#}");
+
+        let mut payload = json!({ "did": did, "toLevel": 2, "previousKeys": previous });
+        if previous == "revoke" {
+            payload["compromisedSince"] = json!("2026-01-01T00:00:00Z");
+        }
+        let (previewed, applied) = raise_1_3(&h, payload).await;
+        let after = h.document(&did).await;
+        for doc in [&previewed, &after] {
+            assert!(advertises_pq_hybrid(doc), "{previous}: {doc:#}");
+            assert!(
+                vta_key_roles::posture::reaches_pq_hybrid(doc),
+                "{previous}: pq-hybrid advertised with no ML-KEM-1024 key: {doc:#}"
+            );
+        }
+        let now = ml_kem_messaging_keys(&after);
+        assert_eq!(now.len(), 1, "{previous}: {after:#}");
+        if previous == "revoke" {
+            assert_ne!(now, old, "a compromise raise mints a fresh key");
+            assert!(
+                after["verificationMethod"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|vm| vm["publicKeyMultibase"] == old[0].as_str()
+                        && vm.get("revoked").is_some()),
+                "the old ML-KEM-1024 key is listed revoked: {after:#}"
+            );
+        } else {
+            assert_eq!(now, old, "{previous}: the held key is carried across");
+        }
+        // The key reaches the holder as every new role key does: named in the
+        // applied response's keys, in `messaging`, backed by an active record.
+        let named = applied["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|k| k["publicKeyMultibase"] == now[0].as_str())
+            .unwrap_or_else(|| panic!("{previous}: not in the response: {applied:#}"))
+            .clone();
+        assert_eq!(named["role"], "messaging", "{named}");
+        let record = crate::operations::keys::find_key_by_public_multibase_in_context(
+            &h.state.keys_ks,
+            &now[0],
+            CONTEXT,
+        )
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("{previous}: no record of the ML-KEM-1024 key"));
+        assert_eq!(
+            record.status,
+            vta_sdk::keys::KeyStatus::Active,
+            "{previous}"
+        );
+    }
+}
+
+/// A level-1 document already advertising `didcomm/v2;env=pq-hybrid` with no
+/// ML-KEM-1024 key behind it is raised without the advertisement: no raise
+/// publishes a profile its keys cannot serve (CONVENTIONS §14 item 8).
+#[tokio::test]
+async fn a_raise_drops_a_pq_hybrid_advertisement_with_no_ml_kem_key() {
+    let h = H::new().await;
+    store_pq_hybrid_template(&h, "pq-hybrid-no-kem", false).await;
+    let did = h.level_one_from(1, Some("pq-hybrid-no-kem")).await;
+    let before = h.document(&did).await;
+    assert!(advertises_pq_hybrid(&before), "{before:#}");
+
+    let (previewed, _) = raise_1_3(
+        &h,
+        json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+    )
+    .await;
+    let after = h.document(&did).await;
+    for doc in [&previewed, &after] {
+        assert!(!advertises_pq_hybrid(doc), "{doc:#}");
+        assert!(
+            doc.to_string().contains("\"didcomm/v2\""),
+            "plain DIDComm stays: {doc:#}"
+        );
+    }
+}
+
 /// A v2 template `pq-ka`: an Ed25519 signing key, an X25519 key-agreement key
 /// and an ML-KEM-1024 one under the slot `pq-ka` (`{PQ_KA_KEY_MB}`).
 async fn store_pq_ka_template(h: &H) {
