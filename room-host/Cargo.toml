@@ -127,6 +127,9 @@ k8s-secrets = ["vti-secrets/k8s-secrets"]
 onboarding = [
     "dep:vti-secrets",
     "dep:vta-sdk",
+    # `vta_sdk::did_key::secret_from_entry`, which turns the fetched bundle
+    # into secrets — the hybrid TSP key included.
+    "vta-sdk/didcomm",
     "dep:affinidi-secrets-resolver",
     "dep:toml",
     "dep:serde_ignored",

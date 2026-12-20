@@ -10,20 +10,16 @@ use crate::keys::KeyType;
 ///
 /// # Example — constructing secrets for DIDComm
 ///
-/// Applications using `affinidi_tdk` can reconstruct `Secret` objects from the
-/// entries in this bundle using `Secret::from_multibase()`, which handles all
-/// key types (Ed25519, X25519, P-256) via their multicodec prefix:
+/// Applications using `affinidi_tdk` reconstruct `Secret` objects from the
+/// entries with `vta_sdk::did_key::secret_from_entry` (feature `didcomm`),
+/// which decodes each by its `key_type`: Ed25519, X25519, P-256, ML-KEM-1024
+/// and ML-DSA through their multicodec prefix, and the `mlkem768x25519` TSP
+/// key — which has no multicodec — from its 32-byte seed:
 ///
 /// ```ignore
-/// use affinidi_tdk::secrets_resolver::secrets::Secret;
-///
 /// let bundle = client.fetch_did_secrets_bundle("my-context").await?;
 /// for entry in &bundle.secrets {
-///     let secret = Secret::from_multibase(
-///         &entry.private_key_multibase,
-///         Some(&entry.key_id),
-///     )?;
-///     resolver.insert(secret);
+///     resolver.insert(vta_sdk::did_key::secret_from_entry(entry)?).await;
 /// }
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
