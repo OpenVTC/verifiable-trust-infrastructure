@@ -1,6 +1,8 @@
 //! Wallet sign-in started by a trigger link: `auth/oob/request/0.2`,
-//! `claim/0.2`, `prove/0.3`, `respond/0.3` (carrying a `grant/0.3`),
-//! `redeem/0.2` and `cancel/0.1` on the signed-document spine.
+//! `redeem/0.2` and `cancel/0.1`, and the wallet's tasks in two exchanges —
+//! the attested one, `claim/0.2`, `prove/0.3`, `respond/0.3` (carrying a
+//! `grant/0.3`), and the operational one, `claim/0.4`, `prove/0.6`,
+//! `respond/0.4` (carrying a `grant/0.4`) — on the signed-document spine.
 //!
 //! The handlers — the check order of base design §7.3–7.6
 //! (`design-docs/vtc-qr-login-design.md`), with the trigger link contract's
@@ -11,7 +13,16 @@
 //! - **Rows.** The member session keyspace.
 //! - **Identity.** The VTC DID, its `public_url`, and the community's name
 //!   (its profile's, else the configured one).
-//! - **Signer.** The VTC's `assertionMethod` key (`credential_signer`).
+//! - **Signer.** By key assurance level ([`crate::credentials::community_level`]):
+//!   - **level 1**: both exchanges. The attested exchange's steps are signed
+//!     for `assertionMethod` by the one key, exactly as before; the
+//!     operational exchange's for `authentication` by the same key, which the
+//!     document lists under both.
+//!   - **level 2 or 3**: the operational exchange only (VTI-KEY-087). Its
+//!     steps, and every `respond` and `cancel` reply, are signed by the
+//!     `operational` key for `authentication`; `claim/0.2` and `prove/0.3`
+//!     are refused as `unsupportedVersion`. The VTA is never asked: no
+//!     sign-in reply is an attestation artefact (VTI-KEY-087, VTI-KEY-088).
 //! - **Carried proofs.** This community's DID resolver, and its accepted-id
 //!   record for their replay (T7).
 //! - **Gates.** For the member portal, an active member
@@ -32,8 +43,8 @@
 //! login page) — [`SessionAudience`]. A member request's responses carry no
 //! extension, exactly as before the extension existed.
 
-// The auth/oob versions vti-oob-server serves; their successors add device enrolment,
-// which moves with the wallet and the VTC portal.
+// The attested exchange's auth/oob versions are superseded; they stay served at level 1
+// so a wallet that predates the operational exchange still signs in.
 #![allow(deprecated)]
 
 use super::routing::{Routes, on};
@@ -41,11 +52,13 @@ use std::net::IpAddr;
 
 use serde_json::Value;
 use trust_tasks_rs::TrustTask;
+use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vtc_audit::{AuditEvent, MemberWalletSignInData};
 use vti_common::auth::session::{
     Session, SessionState, now_epoch, store_refresh_index, store_session,
 };
 use vti_common::store::KeyspaceHandle;
+use vti_oob_server::types::StepProof;
 use vti_oob_server::{
     AMR, Approved, Completion, Eligibility, Gate, OobHost, OobMessages, SignInEvent,
 };
@@ -64,7 +77,7 @@ use crate::server::AppState;
 pub(crate) use vti_oob_server::URIS;
 
 /// The task families a member-portal sign-in offers to let `K_b` sign for as
-/// the member (`auth/oob/prove/0.3` `signingScope`): the member directory, so
+/// the member (`auth/oob/prove/0.3` and `0.6` `signingScope`): the member directory, so
 /// the portal can read it and edit the member's own card, and the community's
 /// groups, so it can list, join and leave them, and the community's boards, so
 /// a member can propose ideas and leave notes (VTI-BRD-050; deciding, selecting
@@ -100,8 +113,11 @@ pub(super) fn register(routes: Routes) -> Routes {
     use vti_specs::auth::oob;
     let routes = on!(routes, oob::request::v0_2::Payload => run);
     let routes = on!(routes, oob::claim::v0_2::Payload => run);
+    let routes = on!(routes, oob::claim::v0_4::Payload => run);
     let routes = on!(routes, oob::prove::v0_3::Payload => run);
+    let routes = on!(routes, oob::prove::v0_6::Payload => run);
     let routes = on!(routes, oob::respond::v0_3::Payload => run);
+    let routes = on!(routes, oob::respond::v0_4::Payload => run);
     let routes = on!(routes, oob::redeem::v0_2::Payload => run);
     on!(routes, oob::cancel::v0_1::Payload => run)
 }
@@ -184,20 +200,40 @@ impl OobHost for VtcOobHost<'_> {
         self.state.geoip.locate(address)
     }
 
-    async fn sign_step(&self, response: &mut Value) -> Result<(), String> {
-        if self.state.credential_signer.is_none() {
+    /// Level 1 only: at level 2 or 3 the `attestation` key is the VTA's, and
+    /// VTI-KEY-087 forbids serving `claim/0.2` and `prove/0.3`. A level that
+    /// cannot be read fails closed.
+    async fn serves_attested_steps(&self) -> Result<bool, String> {
+        Ok(
+            crate::credentials::issuer::community_level(self.state).await?
+                == KeyAssuranceLevel::SingleKey,
+        )
+    }
+
+    async fn sign_step(&self, response: &mut Value, proof: StepProof) -> Result<(), String> {
+        let Some(signer) = self.state.credential_signer.clone() else {
             return Err(
                 "this community has no signing key, so it cannot sign the sign-in response".into(),
             );
+        };
+        match proof {
+            // Through the issuer: refused at key assurance level 2 or 3, where
+            // no `assertionMethod` response may be served (VTI-KEY-087).
+            StepProof::Attestation => crate::credentials::Issuer::of(self.state)
+                .await
+                .map_err(|e| e.to_string())?
+                .sign_attested_response(response)
+                .await
+                .map_err(|e| e.to_string()),
+            // The key the community lists under `authentication`: the
+            // operational key at level 2 or 3, the one key at level 1 — what
+            // signs every other Trust Task response it sends (VTI-KEY-081).
+            StepProof::Authentication => signer
+                .sign_operational_response(response)
+                .await
+                .map_err(|e| e.to_string()),
+            other => Err(format!("unknown sign-in step proof {other:?}")),
         }
-        // Through the issuer: refused at key assurance level 2 or 3, where
-        // no `assertionMethod` response may be served (VTI-KEY-087).
-        crate::credentials::Issuer::of(self.state)
-            .await
-            .map_err(|e| e.to_string())?
-            .sign_attested_response(response)
-            .await
-            .map_err(|e| e.to_string())
     }
 
     async fn verify_authentication(
@@ -385,7 +421,7 @@ async fn redeem_member(
     let (session_id, session_end, set) =
         mint_session(state, member_did, &consumed.start_key, approved.not_after).await?;
     // A grant with `signingScope` arms `K_b` to sign those families as the
-    // member, for this session (auth/oob/grant/0.3).
+    // member, for this session (auth/oob/grant/0.3 and 0.4).
     if let Some(scope) = approved.signing_scope() {
         let delegation = crate::member_portal::delegation::Delegation {
             member_did: member_did.to_string(),

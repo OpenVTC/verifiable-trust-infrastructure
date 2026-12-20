@@ -22,6 +22,7 @@ use vti_common::store::KeyspaceHandle;
 
 use crate::audience::Audience;
 use crate::poll::NOTIFIER;
+use crate::types::{GRANT_TYPE, StepProof};
 
 // ── Clocks and limits ───────────────────────────────────────────────────────
 
@@ -115,6 +116,7 @@ pub struct RequesterDetails {
 /// audiences are `A`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", bound = "A: Audience")]
+#[non_exhaustive]
 pub struct OobRequest<A: Audience> {
     pub request_id: String,
     pub state: OobState,
@@ -129,7 +131,8 @@ pub struct OobRequest<A: Audience> {
     pub purpose: String,
     pub mode: String,
     pub origin: String,
-    /// Two digits, chosen at claim.
+    /// Two digits, chosen at claim (`login`; this crate serves no other
+    /// purpose).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_number: Option<String>,
     /// Whether a `redeem` answer has carried the number yet. The first poll
@@ -143,7 +146,8 @@ pub struct OobRequest<A: Audience> {
     /// [`crate::context_digest`] of the signed step 2 response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step2_digest: Option<String>,
-    /// The step 1 fields (`auth/oob/claim/0.2#response`) as signed, so step 2
+    /// The step 1 fields (`auth/oob/claim/0.2#response` or `0.4#response`,
+    /// which have the same members) as signed, so step 2
     /// repeats them byte for byte. Kept as JSON: step 2 is a different
     /// generated type with the same members.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,6 +175,22 @@ pub struct OobRequest<A: Audience> {
     /// `details.reason`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decline_reason: Option<String>,
+    /// How the last step the service signed for this request was proved
+    /// (`claim` sets it, `prove` replaces it), and so how its `respond` and
+    /// `cancel` replies are: the same proof, unless the service no longer
+    /// serves [`StepProof::Attestation`], when they are signed for
+    /// `authentication` (VTI-KEY-081). `None` before the claim, and on rows
+    /// stored before the field existed, which read as the attested exchange.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_proof: Option<StepProof>,
+    /// The `auth/oob/grant` Type URI step 2 was offered towards, set at
+    /// `prove`: `grant/0.3` after `prove/0.3`, `grant/0.4` after `prove/0.6`.
+    /// Prove, grant and respond are versioned together (`auth/oob`
+    /// CONVENTIONS 0.2 §5 rules 3a, 3b), so `respond` accepts only the
+    /// version that carries it. `None` on rows stored before the field
+    /// existed, which read as `grant/0.3`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_type: Option<String>,
 }
 
 impl<A: Audience> OobRequest<A> {
@@ -182,6 +202,12 @@ impl<A: Audience> OobRequest<A> {
         self.step1
             .as_ref()
             .and_then(|s| A::from_ext(s.get("ext")).ok())
+    }
+
+    /// The `auth/oob/grant` Type URI `respond` must carry for this request
+    /// ([`Self::grant_type`], `grant/0.3` on a row that predates it).
+    pub fn expected_grant_type(&self) -> &str {
+        self.grant_type.as_deref().unwrap_or(GRANT_TYPE)
     }
 
     /// The state as of `now`: a request past its clock is expired whether or
@@ -396,6 +422,8 @@ pub(crate) mod tests {
             audience: OneAudience::Only,
             decline_reason: None,
             signing_scope: None,
+            step_proof: None,
+            grant_type: None,
         }
     }
 

@@ -2627,3 +2627,297 @@ async fn ending_the_session_disarms_the_portal_key() {
         shown.body
     );
 }
+
+// ── The operational exchange (claim 0.4, prove 0.6, respond 0.4) ────────────
+//
+// What a community at key assurance level 2 answers (VTI-KEY-087,
+// trust-tasks-tf #1595): step 1, step 2 and every reply signed with a key it
+// lists under `authentication`, for `authentication`, addressed to the lock
+// key. At level 1 it is served beside the attested exchange.
+
+/// The operational exchange's version of each wallet task; the starter's are
+/// the attested exchange's ([`t`]).
+fn t2(task: &str) -> String {
+    let version = match task {
+        "claim" | "respond" | "grant" => "0.4",
+        "prove" => "0.6",
+        "identify" => "0.2",
+        _ => return t(task),
+    };
+    format!("{BASE}/{task}/{version}")
+}
+
+const OP_SEED: [u8; 32] = [43; 32];
+
+/// A community at key assurance level 2: the service holds only its
+/// `operational` key (`#operational-0`), and its `attestation` key is its
+/// VTA's. Returns the fixture and the operational key's public bytes.
+async fn level_2_fixture() -> (Fixture, Vec<u8>) {
+    oob::set_redeem_hold_for_tests(Duration::from_millis(300));
+    let operational = || {
+        LocalSigner::from_ed25519_seed_as(
+            VTC_DID.into(),
+            &format!("{VTC_DID}#operational-0"),
+            &OP_SEED,
+        )
+    };
+    let vtc = TestVtc::builder()
+        .vtc_did(VTC_DID)
+        .with_public_url(PORTAL)
+        .with_audit(true)
+        .with_credential_signer(std::sync::Arc::new(operational()))
+        .with_issuance(vtc_service::credentials::IssuanceContext::fixed(
+            vta_sdk::key_assurance::KeyAssuranceLevel::RoleSeparated,
+        ))
+        .build()
+        .await;
+    let signer = operational();
+    let public = signer.public_bytes().to_vec();
+    (Fixture { vtc, signer }, public)
+}
+
+/// `doc` is the community's reply to `answers` from the lock key `k_a`,
+/// signed for `authentication` by the key whose public bytes are `key`
+/// under `method` (VTI-KEY-087, VTI-KEY-088: `recipient` the lock key,
+/// `threadId` the request's `id`).
+fn assert_operational_reply(doc: &Value, key: &[u8], method: &str, k_a: &str, answers: &Value) {
+    let proof: DataIntegrityProof = serde_json::from_value(doc["proof"].clone()).unwrap();
+    assert_eq!(proof.proof_purpose, "authentication", "{doc}");
+    assert_eq!(proof.verification_method, method, "{doc}");
+    assert_eq!(doc["issuer"], VTC_DID, "{doc}");
+    assert_eq!(doc["recipient"], k_a, "{doc}");
+    assert_eq!(doc["threadId"], answers["id"], "{doc}");
+    let mut unsigned = doc.clone();
+    unsigned.as_object_mut().unwrap().remove("proof");
+    proof
+        .verify_with_public_key(&unsigned, key, VerifyOptions::new())
+        .expect("the community's authentication key signed it");
+}
+
+/// The whole operational exchange, end to end: a member session for `K_b`,
+/// every reply checked with `assert_reply(reply, request)`.
+async fn sign_in_operationally(
+    f: &Fixture,
+    ip: &'static str,
+    assert_reply: impl Fn(&Value, &Party, &Value),
+) {
+    let member = Party::new();
+    enrol_member(&f.vtc, &member.did, Some("Alice")).await;
+    let b = Browser {
+        key: Party::new(),
+        ip,
+    };
+    let p = Phone {
+        key: Party::new(),
+        ip,
+    };
+    let id = start(f, &b).await;
+
+    let claim = doc(
+        &p.key,
+        &t2("claim"),
+        json!({ "requestId": id }),
+        Some(&id),
+        "authentication",
+    )
+    .await;
+    let c = post(&f.vtc, &claim, p.ip, None).await;
+    assert_eq!(c.status, StatusCode::OK, "{}", c.body);
+    assert_eq!(c.body["type"], format!("{}#response", t2("claim")));
+    assert_reply(&c.body, &p.key, &claim);
+    assert_eq!(c.body["payload"]["purpose"], "login");
+    let r = redeem(f, &b, &id).await;
+    let number = r.body["payload"]["details"]["matchNumber"]
+        .as_str()
+        .expect("number once claimed")
+        .to_string();
+    assert_eq!(number.len(), 2, "login keeps two digits");
+
+    let identify = doc(
+        &member,
+        &t2("identify"),
+        json!({ "requestId": id, "approverKey": p.key.did, "enteredNumber": number }),
+        None,
+        "authentication",
+    )
+    .await;
+    let prove = doc(
+        &p.key,
+        &t2("prove"),
+        json!({ "identify": identify }),
+        None,
+        "authentication",
+    )
+    .await;
+    let pr = post(&f.vtc, &prove, p.ip, None).await;
+    assert_eq!(pr.status, StatusCode::OK, "{}", pr.body);
+    assert_eq!(pr.body["type"], format!("{}#response", t2("prove")));
+    assert_reply(&pr.body, &p.key, &prove);
+    assert_eq!(pr.body["payload"]["identifiedAs"], member.did.as_str());
+    assert_eq!(pr.body["payload"]["signingScope"], portal_scope());
+
+    let grant = doc(
+        &member,
+        &t2("grant"),
+        json!({
+            "requestId": id,
+            "purpose": "login",
+            "decision": "approve",
+            "sessionKey": b.key.did,
+            "approverKey": p.key.did,
+            "origin": PORTAL,
+            "contextDigest": oob::context_digest(&pr.body).unwrap(),
+            "sessionEndsAt": at(now_epoch() + 3600),
+            "signingScope": portal_scope(),
+        }),
+        None,
+        "assertionMethod",
+    )
+    .await;
+    let respond = doc(
+        &p.key,
+        &t2("respond"),
+        json!({ "grant": grant }),
+        None,
+        "authentication",
+    )
+    .await;
+    let rs = post(&f.vtc, &respond, p.ip, None).await;
+    assert_eq!(rs.status, StatusCode::OK, "{}", rs.body);
+    assert_eq!(rs.body["payload"]["status"], "approved");
+    assert_reply(&rs.body, &p.key, &respond);
+
+    let done = redeem(f, &b, &id).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    assert_eq!(done.body["payload"]["subject"], member.did.as_str());
+    assert!(
+        done.cookies
+            .iter()
+            .any(|c| c.starts_with("vtc_member_session=")),
+        "a member session"
+    );
+    assert_eq!(record(f, &id).await.state, OobState::Consumed);
+}
+
+/// VTI-KEY-087 / VTI-KEY-088: a community at key assurance level 2 signs a
+/// member in with the operational exchange. Step 1, step 2 and the respond
+/// reply are signed by its `operational` key for `authentication`, addressed
+/// to the lock key, and verify under that key; nothing asks its VTA.
+#[tokio::test]
+async fn vti_key_087_a_level_2_community_signs_members_in_with_claim_0_4_and_prove_0_6() {
+    let (f, key) = level_2_fixture().await;
+    let method = format!("{VTC_DID}#operational-0");
+    sign_in_operationally(&f, "198.51.100.60", |reply, k_a, request| {
+        assert_operational_reply(reply, &key, &method, &k_a.did, request)
+    })
+    .await;
+}
+
+/// At level 1 the operational exchange is served too, signed for
+/// `authentication` by the community's one key, which its document lists
+/// under both relationships.
+#[tokio::test]
+async fn at_level_1_the_operational_exchange_signs_with_the_one_key_for_authentication() {
+    let f = fixture().await;
+    let key = f.signer.public_bytes().to_vec();
+    let method = f.signer.authentication_method_id().to_string();
+    sign_in_operationally(&f, "198.51.100.61", |reply, k_a, request| {
+        assert_operational_reply(reply, &key, &method, &k_a.did, request)
+    })
+    .await;
+}
+
+/// VTI-KEY-087: a level-2 community serves no version whose step 1 or step 2
+/// must verify under `assertionMethod`. `claim/0.2` and `prove/0.3` are
+/// refused as `unsupportedVersion` and change nothing; the request is still
+/// claimable with `claim/0.4`. A cancel's reply is signed for
+/// `authentication` (VTI-KEY-081).
+#[tokio::test]
+async fn vti_key_087_a_level_2_community_refuses_claim_0_2_and_prove_0_3() {
+    let (f, key) = level_2_fixture().await;
+    let member = Party::new();
+    enrol_member(&f.vtc, &member.did, None).await;
+    let b = Browser {
+        key: Party::new(),
+        ip: "198.51.100.62",
+    };
+    let p = Phone {
+        key: Party::new(),
+        ip: "198.51.100.62",
+    };
+    let id = start(&f, &b).await;
+
+    let refused = claim(&f, &p, &id).await;
+    assert_eq!(code(&refused), "unsupportedVersion", "{}", refused.body);
+    assert!(
+        refused.body["payload"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("auth/oob/claim/0.4"),
+        "names the version served: {}",
+        refused.body
+    );
+    let rec = record(&f, &id).await;
+    assert_eq!(rec.state, OobState::Pending);
+    assert!(rec.approver_key.is_none());
+
+    let c = post(
+        &f.vtc,
+        &doc(
+            &p.key,
+            &t2("claim"),
+            json!({ "requestId": id }),
+            Some(&id),
+            "authentication",
+        )
+        .await,
+        p.ip,
+        None,
+    )
+    .await;
+    assert_eq!(c.status, StatusCode::OK, "{}", c.body);
+
+    let identify = identify(&member, &id, &p.key.did, "00").await;
+    let pr = prove(&f, &p, identify).await;
+    assert_eq!(code(&pr), "unsupportedVersion", "{}", pr.body);
+    assert_eq!(record(&f, &id).await.state, OobState::Claimed);
+
+    let cancel = op(&p.key, "cancel", json!({ "requestId": id }), None).await;
+    let r = post(&f.vtc, &cancel, p.ip, None).await;
+    assert_eq!(r.body["payload"]["status"], "cancelled", "{}", r.body);
+    assert_operational_reply(
+        &r.body,
+        &key,
+        &format!("{VTC_DID}#operational-0"),
+        &p.key.did,
+        &cancel,
+    );
+}
+
+/// A level-2 community's reply to a request no step was signed for yet —
+/// the starter cancelling an unclaimed request — is signed by its
+/// `operational` key for `authentication`: it makes no `assertionMethod`
+/// reply at all (VTI-KEY-081, VTI-KEY-087).
+#[tokio::test]
+async fn vti_key_087_a_level_2_community_signs_an_unclaimed_cancel_operationally() {
+    let (f, key) = level_2_fixture().await;
+    let b = Browser {
+        key: Party::new(),
+        ip: "198.51.100.63",
+    };
+    let id = start(&f, &b).await;
+    assert!(
+        record(&f, &id).await.step_proof.is_none(),
+        "nothing signed yet"
+    );
+    let cancel = op(&b.key, "cancel", json!({ "requestId": id }), None).await;
+    let r = post(&f.vtc, &cancel, b.ip, Some(PORTAL)).await;
+    assert_eq!(r.body["payload"]["status"], "cancelled", "{}", r.body);
+    assert_operational_reply(
+        &r.body,
+        &key,
+        &format!("{VTC_DID}#operational-0"),
+        &b.key.did,
+        &cancel,
+    );
+}

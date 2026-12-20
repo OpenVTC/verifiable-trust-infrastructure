@@ -399,8 +399,8 @@ async fn set(
             message: format!(
                 "{did} is a single-key (level-1) identity, and `{}` needs key roles. This VTA \
                  does not yet raise it within a posture change: raise it to level 2 \
-                 first with `dids upgrade` (`vta/dids/upgrade/1.3`, `previousKeys: keep`), then \
-                 set the posture again",
+                 first (`vta/dids/upgrade/1.3`, `previousKeys: keep`; from pnm: `pnm did-mgmt \
+                 dids upgrade --did {did}`), then set the posture again",
                 request.posture
             ),
             details: Some(json!({ "missing": ["key assurance level 2"] })),

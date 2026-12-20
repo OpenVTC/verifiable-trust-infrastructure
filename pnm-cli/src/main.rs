@@ -531,6 +531,77 @@ mod tests {
         Cli::try_parse_from(args).expect("should parse")
     }
 
+    /// `pnm did-mgmt dids upgrade` defaults to level 2 and `previousKeys:
+    /// keep`, and `revoke` needs its compromise time.
+    #[test]
+    fn dids_upgrade_parses_with_non_destructive_defaults() {
+        use crate::cli::{DidMgmtCommands, DidMgmtDidCommands};
+        let cli = parse(&[
+            "pnm",
+            "did-mgmt",
+            "dids",
+            "upgrade",
+            "--did",
+            "did:webvh:x:h.example",
+        ]);
+        let Commands::DidMgmt {
+            command:
+                DidMgmtCommands::Dids {
+                    command:
+                        DidMgmtDidCommands::Upgrade {
+                            level,
+                            previous_keys,
+                            compromised_since,
+                            no_confirm,
+                            ..
+                        },
+                },
+        } = cli.command
+        else {
+            panic!("not `did-mgmt dids upgrade`");
+        };
+        assert_eq!(level, "2");
+        assert_eq!(previous_keys, "keep");
+        assert!(compromised_since.is_none());
+        assert!(!no_confirm);
+
+        let base = [
+            "pnm",
+            "did-mgmt",
+            "dids",
+            "upgrade",
+            "--did",
+            "did:webvh:x:h.example",
+        ];
+        let with = |extra: &[&'static str]| -> Vec<&'static str> {
+            base.iter().chain(extra).copied().collect()
+        };
+        for ok in [
+            with(&["--previous-keys", "retire", "--yes", "--reason", "split"]),
+            with(&[
+                "--previous-keys",
+                "revoke",
+                "--compromised-since",
+                "2026-12-01T00:00:00Z",
+            ]),
+            with(&["--level", "2", "--no-confirm"]),
+            with(&["--yes", "--approve"]),
+        ] {
+            Cli::try_parse_from(&ok).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+        }
+        for bad in [
+            with(&["--previous-keys", "revoke"]),
+            with(&["--previous-keys", "destroy"]),
+            with(&["--level", "3"]),
+            with(&["--level", "1"]),
+        ] {
+            assert!(
+                Cli::try_parse_from(&bad).is_err(),
+                "{bad:?} should not parse"
+            );
+        }
+    }
+
     /// Every `pnm hcp` governance command parses, `--json` included, and
     /// the context-sources flags hold together.
     #[test]
@@ -755,6 +826,16 @@ mod tests {
                 "did-mgmt",
                 "dids",
                 "get-log",
+                "did:webvh:x:h.example",
+            ],
+            // vta-service/src/operations/did_webvh/key_roles_posture.rs
+            // (`postureUnsupported` for a level-1 identity)
+            &[
+                "pnm",
+                "did-mgmt",
+                "dids",
+                "upgrade",
+                "--did",
                 "did:webvh:x:h.example",
             ],
         ];
