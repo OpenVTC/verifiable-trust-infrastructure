@@ -271,6 +271,19 @@ pub async fn require_rewriter_holds_every_grant(
             return Err(identity_gone(before, after, &grant.did));
         }
         if grants_stated && no_op {
+            // To a caller that cannot see the identity, whether the grant is
+            // honoured is not this VTA's to say — gone and unseen alike — but
+            // where to ask is.
+            let unknown =
+                if grant_standing(acl_ks, writer, auth, grant).await? == GrantStanding::Unknown {
+                    format!(
+                        " Whether that grant is honoured is not shown to you; an administrator who \
+                     can see {} can check, and restore it if it is not.",
+                        grant.did
+                    )
+                } else {
+                    String::new()
+                };
             return Err(AppError::Forbidden(format!(
                 "this write changes no sign-attestation grant on {subject}: it states exactly \
                  the grants the entry carries and changes nothing else, so it removes none and \
@@ -278,9 +291,11 @@ pub async fn require_rewriter_holds_every_grant(
                  another party, refused because you do not hold sign-attestation for {did} \
                  (VTI-ACL-053, VTI-ACL-112). To remove a grant, leave it out of the write \
                  (`pnm acl update {subject} --remove-attestation-grant <did>`, naming a grant \
-                 the entry carries); to keep the grants as they are, no write is needed",
+                 the entry carries); to keep the grants as they are, no write is needed.\
+                 {unknown} {marker}",
                 subject = after.did,
                 did = grant.did,
+                marker = vta_sdk::acl::ATTESTATION_GRANT_FIX_NAMED,
             )));
         }
         return Err(AppError::Forbidden(format!(
@@ -308,8 +323,9 @@ pub enum IdentitySight {
     /// An identity the caller sees, recorded in this context (`None`: in no
     /// context).
     Seen(Option<String>),
-    /// No identity by this DID is held by the VTA. Only ever answered to a
-    /// caller with authority over every context.
+    /// No identity by this DID is held by the VTA, whose build has an engine
+    /// for the DID's method. Only ever answered to a caller with authority
+    /// over every context.
     Gone,
     /// The caller cannot see the identity, whether or not the VTA holds it.
     Unseen,
@@ -329,7 +345,14 @@ pub async fn identity_sight(
     // caller from whom nothing the VTA holds is out of sight.
     match crate::operations::dids::get(writer.stores, auth, did).await {
         Ok(Some(summary)) => Ok(IdentitySight::Seen(summary.context_id)),
-        Ok(None) | Err(AppError::NotFound(_)) if auth.is_super_admin() => Ok(IdentitySight::Gone),
+        // A DID of a method this build has no engine for is not one the VTA
+        // can say it does not hold (`did:webs` on a build without `webs`):
+        // unknown, never gone.
+        Ok(None) | Err(AppError::NotFound(_))
+            if auth.is_super_admin() && crate::operations::dids::for_did(did).is_some() =>
+        {
+            Ok(IdentitySight::Gone)
+        }
         Ok(None) | Err(AppError::Forbidden(_)) | Err(AppError::NotFound(_)) => {
             Ok(IdentitySight::Unseen)
         }
@@ -355,8 +378,9 @@ fn identity_gone(before: &AclEntry, after: &AclEntry, did: &str) -> AppError {
         "{} would carry a sign-attestation grant for {did}, an identity this VTA does not hold \
          (its record is deleted, or it was never created here). No administrator holds \
          sign-attestation for it, so the grant can never be honoured and no write can keep it \
-         (VTI-ACL-053, VTI-ACL-112). {fix}",
-        after.did
+         (VTI-ACL-053, VTI-ACL-112). {fix}. {marker}",
+        after.did,
+        marker = vta_sdk::acl::ATTESTATION_GRANT_FIX_NAMED,
     ))
 }
 
@@ -444,10 +468,11 @@ async fn require_no_silent_restatement(
                 return Err(AppError::Forbidden(format!(
                     "{} already carries a sign-attestation grant for {}, and it is not honoured: \
                      the entry that wrote it is gone or no longer holds sign-attestation for it \
-                     (VTI-ACL-112). {}",
+                     (VTI-ACL-112). {} {}",
                     after.did,
                     grant.did,
-                    restate_advice(&after.did, &grant.did)
+                    restate_advice(&after.did, &grant.did),
+                    vta_sdk::acl::ATTESTATION_GRANT_FIX_NAMED,
                 )));
             }
             GrantStanding::IdentityGone => return Err(identity_gone(before, after, &grant.did)),

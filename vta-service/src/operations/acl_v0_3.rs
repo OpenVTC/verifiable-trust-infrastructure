@@ -2616,6 +2616,122 @@ mod tests {
         assert!(!message.contains("nothing to remove"), "{message}");
     }
 
+    /// Records `did` as a `did:webvh` identity in context `elsewhere`, which
+    /// `grantee_fixture`'s scoped administrator does not reach.
+    async fn seed_elsewhere(state: &crate::server::AppState, did: &str) {
+        let now = crate::clock::now();
+        crate::webvh_store::store_did(
+            &state.webvh_ks,
+            &vta_sdk::webvh::WebvhDidRecord {
+                did: did.into(),
+                server_id: "serverless".into(),
+                mnemonic: String::new(),
+                scid: did.split(':').nth(2).unwrap_or_default().into(),
+                context_id: "elsewhere".into(),
+                portable: true,
+                log_entry_count: 1,
+                pre_rotation_count: 0,
+                next_fragment_id: 2,
+                created_at: now,
+                updated_at: now,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    /// VTI-ACL-112: a scoped administrator's refusals never tell a gone
+    /// identity from an existing one it cannot see — on the no-op path, where
+    /// it is told only that an administrator who can see the identity can
+    /// check the grant, and on the silent-restatement path. A super-admin is
+    /// told a grant stated anew for a gone identity is to be left out, and a
+    /// DID of a method this build has no engine for is never read as gone.
+    #[tokio::test]
+    async fn vti_acl_112_gone_and_unseen_read_alike_to_a_scoped_caller() {
+        use crate::operations::attestation_grants::{IdentitySight, identity_sight};
+        use vta_sdk::acl::ATTESTATION_GRANT_FIX_NAMED as MARKER;
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example";
+        let gone = "did:webvh:QmGone:gone.example";
+        let elsewhere = "did:webvh:QmElsewhere:elsewhere.example";
+        seed_elsewhere(&state, elsewhere).await;
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.into()],
+        };
+        let (grantee, root, scoped) = grantee_fixture(&state, own, Role::Initiator).await;
+        let root_entry = stored(&state, &root.did).await;
+        let store = |grants: Vec<AttestationGrant>| {
+            let state = &state;
+            let subject = grantee.did.clone();
+            async move {
+                let mut row = stored(state, &subject).await;
+                row.attestation_grants = grants;
+                crate::acl::store_acl_entry(&state.acl_ks, &row)
+                    .await
+                    .unwrap();
+            }
+        };
+
+        // The no-op path: the restated grant's standing is unknown to the
+        // scoped caller, whichever identity it names.
+        let mut no_op = Vec::new();
+        for did in [gone, elsewhere] {
+            store(vec![AttestationGrant::written_by_entry(did, &root_entry)]).await;
+            let message = write_grants(&state, &writer, &scoped, &grantee.did, &[did])
+                .await
+                .expect_err("the scoped administrator does not hold the identity")
+                .to_string();
+            assert!(
+                message.contains("changes no sign-attestation grant"),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("an administrator who can see {did} can check")),
+                "{message}"
+            );
+            assert!(message.contains(MARKER), "{message}");
+            no_op.push(message.replace(did, "X"));
+        }
+        assert_eq!(no_op[0], no_op[1]);
+
+        // The silent-restatement path: a dead own grant beside each.
+        let mut silent = Vec::new();
+        for did in [gone, elsewhere] {
+            dead_grants(&state, &grantee, &[own, did]).await;
+            let message = write_grants(&state, &writer, &scoped, &grantee.did, &[own, did])
+                .await
+                .expect_err("restating a dead grant")
+                .to_string();
+            assert!(message.contains("already carries"), "{message}");
+            assert!(message.contains(MARKER), "{message}");
+            silent.push(message.replace(did, "X"));
+        }
+        assert_eq!(silent[0], silent[1]);
+        for message in no_op.iter().chain(&silent) {
+            assert!(!message.contains("does not hold (its record"), "{message}");
+        }
+
+        // A super-admin stating a grant anew for a gone identity is told to
+        // leave it out: the entry carries none to remove.
+        store(vec![AttestationGrant::written_by_entry(own, &root_entry)]).await;
+        let message = write_grants(&state, &writer, &root, &grantee.did, &[own, gone])
+            .await
+            .expect_err("no one holds sign-attestation for a gone identity")
+            .to_string();
+        assert!(message.contains("Leave it out of this write"), "{message}");
+        assert!(!message.contains("--remove-attestation-grant"), "{message}");
+        assert!(message.contains(MARKER), "{message}");
+
+        // No engine for the method in this build: unknown, never gone.
+        assert_eq!(
+            identity_sight(&writer, &root, "did:web:example.com")
+                .await
+                .unwrap(),
+            IdentitySight::Unseen
+        );
+    }
+
     /// VTI-ACL-112: a grant for an identity the VTA no longer holds can be
     /// kept by no one. A super-admin is told the identity is gone and given
     /// the removal, which is never refused — not sent to an administrator who
@@ -2630,25 +2746,7 @@ mod tests {
         let own = "did:webvh:QmOwn:vta.example";
         let gone = "did:webvh:QmGone:gone.example";
         let elsewhere = "did:webvh:QmElsewhere:elsewhere.example";
-        let now = crate::clock::now();
-        crate::webvh_store::store_did(
-            &state.webvh_ks,
-            &vta_sdk::webvh::WebvhDidRecord {
-                did: elsewhere.into(),
-                server_id: "serverless".into(),
-                mnemonic: String::new(),
-                scid: "QmElsewhere".into(),
-                context_id: "elsewhere".into(),
-                portable: true,
-                log_entry_count: 1,
-                pre_rotation_count: 0,
-                next_fragment_id: 2,
-                created_at: now,
-                updated_at: now,
-            },
-        )
-        .await
-        .unwrap();
+        seed_elsewhere(&state, elsewhere).await;
         let writer = AttestationGrantWriter {
             stores: crate::operations::dids::DidStores::from_state(&state),
             own_dids: vec![own.into()],
