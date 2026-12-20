@@ -190,8 +190,9 @@ pub fn format_attestation_grants(role: &str, grants: &[String]) -> String {
 ///   own DID only a super-admin — an unrestricted administrator entry that
 ///   itself holds `sign-attestation` — writes it (`may_confer_own_identity`);
 ///   for any other identity, an administrator whose contexts reach it.
-/// - `capabilityOutsideCeiling`: only an `application` entry holds such a
-///   grant; an administrator holds the capability by its role.
+/// - `capabilityOutsideCeiling`: only an `initiator` or `application` entry
+///   holds such a grant (VTI-ACL-111); an administrator holds the capability by
+///   its role.
 pub fn explain_attestation_grant_refusal(
     err: vta_sdk::error::VtaError,
     subject: &str,
@@ -222,16 +223,28 @@ pub fn explain_attestation_grant_refusal(
         )
         .into();
     }
-    if code.ends_with("capabilityOutsideCeiling") || role.is_some_and(|r| r != "application") {
+    if code.ends_with("capabilityOutsideCeiling")
+        || role.is_some_and(|r| !role_admits_attestation_grant(r))
+    {
         return format!(
-            "{err}
-
-             Only an `application` entry holds a sign-attestation grant for one identity              (Appendix C.2, VTI-ACL-035); an administrator holds the capability by its role for              the identities its contexts reach and needs no grant. Grant it to the service's              own application entry instead:
-               {bin} acl create --did <service-did> --role application --contexts <context>{flags}"
+            "{err}\n\n\
+             Only an `initiator` or `application` entry holds a sign-attestation grant for one \
+             identity (Appendix C.2, VTI-ACL-035, VTI-ACL-111); an administrator holds the \
+             capability by its role for the identities its contexts reach and needs no grant, \
+             and a reader or monitor entry cannot hold one. Grant it to the service's own \
+             initiator or application entry instead, e.g.:\n\
+             \x20 {bin} acl create --did <service-did> --role application --contexts \
+             <context>{flags}"
         )
         .into();
     }
     err.into()
+}
+
+/// Whether an entry of `role` may hold a DID-qualified `sign-attestation`
+/// grant (Appendix C.2, VTI-ACL-111): `initiator` and `application` only.
+pub fn role_admits_attestation_grant(role: &str) -> bool {
+    matches!(role, "initiator" | "application")
 }
 
 pub fn validate_role(role: &str) -> Result<(), Box<dyn std::error::Error>> {
@@ -521,7 +534,7 @@ pub async fn cmd_acl_create(
     attestation_grants: Vec<String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     validate_role(&role)?;
-    if !attestation_grants.is_empty() && role != "application" {
+    if !attestation_grants.is_empty() && !role_admits_attestation_grant(&role) {
         return Err(explain_attestation_grant_refusal(
             vta_sdk::error::VtaError::Validation(format!(
                 "--attestation-grant on a `{role}` entry"
@@ -533,6 +546,7 @@ pub async fn cmd_acl_create(
     }
     let subject = did.clone();
     let grants_echo = attestation_grants.clone();
+    let role_echo = role.clone();
     let mut req = CreateAclRequest::new(did, role)
         .contexts(contexts)
         .attestation_grants(attestation_grants);
@@ -566,7 +580,7 @@ pub async fn cmd_acl_create(
         req = req.approve_contexts(approve_contexts);
     }
     let entry = client.create_acl(req).await.map_err(|e| {
-        explain_attestation_grant_refusal(e, &subject, Some("application"), &grants_echo)
+        explain_attestation_grant_refusal(e, &subject, Some(&role_echo), &grants_echo)
     })?;
     println!("ACL entry created:");
     println!("  DID:        {}", entry.did);
@@ -855,6 +869,33 @@ pub async fn cmd_acl_delete(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── sign-attestation grants ────────────────────────────────────
+
+    /// VTI-ACL-111, Appendix C.2: `--attestation-grant` is accepted on an
+    /// `initiator` entry as on an `application` one (a community's entry
+    /// holds its seal beside the room powers), and refused before any request
+    /// on `admin` and `reader`, with a command that does what was meant.
+    #[test]
+    fn vti_acl_111_an_attestation_grant_is_for_initiator_or_application() {
+        assert!(role_admits_attestation_grant("initiator"));
+        assert!(role_admits_attestation_grant("application"));
+        for role in ["admin", "reader", "monitor"] {
+            assert!(!role_admits_attestation_grant(role), "{role}");
+        }
+        let err = explain_attestation_grant_refusal(
+            vta_sdk::error::VtaError::Validation("--attestation-grant on a `reader` entry".into()),
+            "did:key:zSvc",
+            Some("reader"),
+            &["did:webvh:Qm:vtc.example".to_string()],
+        )
+        .to_string();
+        assert!(err.contains("initiator"), "{err}");
+        assert!(
+            err.contains("--attestation-grant did:webvh:Qm:vtc.example"),
+            "{err}"
+        );
+    }
 
     // ── format_capabilities ────────────────────────────────────────
 

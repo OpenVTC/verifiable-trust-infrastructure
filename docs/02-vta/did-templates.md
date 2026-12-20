@@ -625,16 +625,34 @@ The caller needs `sign-attestation` for the identity (Appendix C.2):
 
 - an `administrator` holds it by its role for the identities its act scope
   reaches — for the VTA's own identity only with unrestricted act scope;
-- an `application` entry holds it only by a grant qualified by one
-  identity's DID, written with `acl/grant/0.3` or `acl/update/0.3`
+- an `initiator` or `application` entry holds it only by a grant qualified
+  by one identity's DID (VTI-ACL-111), written with `acl/grant/0.3` or
+  `acl/update/0.3`
   (`pnm acl create ... --role application --attestation-grant
   did:webvh:...`, repeatable; `pnm acl update <did> --attestation-grant ...`
   makes the entry's grants exactly those, `--clear-attestation-grants` removes
   them, and `pnm acl show` lists them). An unqualified grant is refused, and
   a grant does not make the identity reachable: the entry's act scope must
-  still reach it. A grant for the VTA's own identity is written only by an
-  administrator with unrestricted act scope, and counts only while that
-  writer still is one.
+  still reach it. A `reader`, `monitor` or `admin` entry cannot hold one, and
+  a change of role between `initiator` and `application` keeps it.
+
+A grant is bounded by its **writer**, the entry that wrote it (VTI-ACL-112):
+only an administrator holding `sign-attestation` for the identity writes one —
+for the VTA's own identity, an administrator with unrestricted act scope — and
+every use checks again that the writing entry is live and still holds it. The
+writer is followed through its rotation and through a hand-off rollover to the
+successor (bounded by the authority recorded with the marker); once the
+writing entry expires or is removed, the grant is never honoured again, even
+if the same DID is enrolled anew, until an administrator holding the
+capability states it anew. Another administrator writing the grantee's entry
+(a relabel, a change of role) must itself hold `sign-attestation` for every
+identity its grants name, unless the write only removes grants; removing or
+revoking the entry is never refused. A grant written offline, with no stored
+writer, is never honoured. Grants stored before writers were recorded as
+entries are bound to their writer once at boot, and only when the entry stored
+under the writer's DID is live and predates the grant; any other is logged
+(`security_alert`), audited as `acl.attestation_grant.unbound`, and must be
+stated anew.
 
 A caller that reaches its VTA over a signed Trust Task link of its own
 rather than a `VtaClient` session (a VTC's service process) builds the request

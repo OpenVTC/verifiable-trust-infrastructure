@@ -693,8 +693,9 @@ impl AclEntryResponse {
     /// The DIDs of the identities this entry may sign attestation artefacts as
     /// by an explicit `sign-attestation` grant (Appendix C.2, VTI-ACL-035),
     /// each through `vta/dids/attest` only. Empty for every entry but an
-    /// `application` one granted it; an administrator holds the capability
-    /// by its role within its act scope, which this does not list.
+    /// `initiator` or `application` one granted it (VTI-ACL-111); an
+    /// administrator holds the capability by its role within its act scope,
+    /// which this does not list.
     pub fn attestation_grants(&self) -> &[String] {
         &self.attestation_grants
     }
@@ -868,9 +869,9 @@ pub struct CreateAclRequest {
     pub purposes: crate::acl::PurposeScope,
     /// The identities (DIDs) the entry may sign attestation artefacts as,
     /// through `vta/dids/attest` (Appendix C.2): each a `sign-attestation`
-    /// grant qualified by that DID (VTI-ACL-035). Only an `application` entry
-    /// holds them; a grant for the VTA's own DID is written only by a
-    /// super-admin. Empty: none.
+    /// grant qualified by that DID (VTI-ACL-035). Only an `initiator` or
+    /// `application` entry holds them (VTI-ACL-111); a grant for the VTA's own
+    /// DID is written only by a super-admin. Empty: none.
     pub attestation_grants: Vec<String>,
 }
 
@@ -962,8 +963,9 @@ pub(crate) fn capability_scope_with_grants(
 /// plus the additive grants ([`crate::acl::role_capability_ceiling`]).
 ///
 /// A name `<capability>@<resource>` is a grant qualified by that resource
-/// (VTI-ACL-035): `sign-attestation@<DID>` grants an `application` entry the
-/// capability for that one identity (Appendix C.2). Like an additive grant it
+/// (VTI-ACL-035): `sign-attestation@<DID>` grants an `initiator` or
+/// `application` entry the capability for that one identity (Appendix C.2,
+/// VTI-ACL-111). Like an additive grant it
 /// narrows nothing, so a list naming no plain capability keeps the whole role.
 pub(crate) fn capability_scope_for(
     role: &str,

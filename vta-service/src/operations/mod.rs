@@ -11,6 +11,7 @@ pub mod acl_v0_3;
 pub mod app_state;
 #[cfg(feature = "tee")]
 pub mod attestation;
+pub mod attestation_grants;
 pub mod audit;
 pub mod audit_checkpoint;
 /// Backup/restore export/import operations, extracted to the `vta-backup`

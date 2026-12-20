@@ -921,6 +921,16 @@ async fn prepare_handoff(
         // filter: never wider than the entry it replaces (VTI-ACL-107).
         .with_purposes(me.purposes.clone())
         .with_expires_at(marker.bound.expires_at);
+    // The successor is the writer the marked entry's grants follow to
+    // (VTI-ACL-112): it takes the marked entry's id, and is bounded, as their
+    // writer, by every marker its line rolled over through, this one included
+    // (VTI-ACL-055).
+    let mut entry = entry;
+    if me.entry_id.is_some() {
+        entry.entry_id = me.entry_id.clone();
+    }
+    entry.handoff_bounds = me.handoff_bounds.clone();
+    entry.handoff_bounds.push(marker.bound.clone());
 
     // Never wider than the marked entry: role and act scope against the token,
     // everything else against its stored row, with the one exception the
@@ -1163,8 +1173,8 @@ pub struct CreateAclParams {
     /// caller's own purposes (VTI-ACL-107).
     pub purposes: PurposeScope,
     /// DID-qualified `sign-attestation` grants ([`AclEntry::attestation_grants`]),
-    /// already judged against their writer (Appendix C.2). Refused on any role
-    /// but `application`.
+    /// already judged against their writer (Appendix C.2, VTI-ACL-112). Refused
+    /// on any role but `initiator` and `application` (VTI-ACL-111).
     pub attestation_grants: Vec<vti_common::acl::AttestationGrant>,
 }
 
@@ -1206,7 +1216,7 @@ pub async fn create_acl(
     validate_allowed_keys(allowed_keys.as_ref())?;
     validate_room_until(presentation_rooms.as_ref(), &presentation_room_until)?;
     validate_presentation_lifetime(presentation_lifetime_secs)?;
-    require_attestation_grants_on_application(&role, &attestation_grants)?;
+    super::attestation_grants::require_grants_admitted(&role, &attestation_grants)?;
     // Same rule the update path applies, for the same reason: a narrowing that
     // named something the role never had would be silently dropped, and the
     // operator would believe the entry held less than it does.
@@ -1436,8 +1446,9 @@ pub(crate) mod write_hook {
     }
 }
 
-/// Stored shape, so not `pub`. Transports go through [`update_from_params`]
-/// (and `acl_v0_3::update` / `acl_v0_3::revoke` above it).
+/// [`update_acl_as`] as a rewrite judged with no attestation-grant writer
+/// (tests).
+#[cfg(test)]
 async fn update_acl(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
@@ -1445,6 +1456,36 @@ async fn update_acl(
     auth: &AuthClaims,
     did: &str,
     params: UpdateAclParams,
+    channel: &str,
+) -> Result<CreateAclResultBody, AppError> {
+    update_acl_as(
+        acl_ks,
+        audit,
+        contexts_ks,
+        auth,
+        did,
+        params,
+        None,
+        super::attestation_grants::EntryWrite::Rewrite,
+        channel,
+    )
+    .await
+}
+
+/// Stored shape, so not `pub`. Transports go through [`update_from_params`]
+/// (and `acl_v0_3::update` / `acl_v0_3::revoke` above it). `attestation` and
+/// `kind` judge the `sign-attestation` grants the resulting entry carries
+/// (VTI-ACL-112).
+#[allow(clippy::too_many_arguments)]
+async fn update_acl_as(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    contexts_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    did: &str,
+    params: UpdateAclParams,
+    attestation: Option<&super::acl_v0_3::AttestationGrantWriter<'_>>,
+    kind: super::attestation_grants::EntryWrite,
     channel: &str,
 ) -> Result<CreateAclResultBody, AppError> {
     // Modifying an ACL entry can downgrade an existing admin's role or
@@ -1478,6 +1519,7 @@ async fn update_acl(
             return Err(not_covered(did, "update"));
         }
         let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
+        let before = entry.clone();
 
         if let Some(ref role) = params.role {
             validate_role_assignment(auth, role)?;
@@ -1512,10 +1554,11 @@ async fn update_acl(
             entry.attestation_grants = grants;
         }
         // Against the post-patch role: a `sign-attestation` grant is held by an
-        // `application` entry alone (Appendix C.2, VTI-ACL-031), so a role
-        // change that would strand one is refused rather than leaving an
-        // inert grant on the row.
-        require_attestation_grants_on_application(&entry.role, &entry.attestation_grants)?;
+        // `initiator` or `application` entry alone (Appendix C.2, VTI-ACL-031,
+        // VTI-ACL-111), so a role change that would leave one on any other role
+        // is refused rather than leaving an inert grant on the row; one that
+        // removes the grants in the same write passes.
+        super::attestation_grants::require_grants_admitted(&entry.role, &entry.attestation_grants)?;
         if let Some(approver) = params.step_up_approver {
             // Empty clears (`acl/update/0.3` `stepUp.approver: null`).
             entry.step_up_approver = (!approver.is_empty()).then_some(approver);
@@ -1649,6 +1692,23 @@ async fn update_acl(
         validate_role_assignment(auth, &entry.role)?;
         validate_acl_modification(auth, &entry.role, &entry.allowed_contexts)?;
         validate_within_caller(auth, &me, &entry)?;
+        // Whoever writes the grantee's entry must hold sign-attestation for
+        // every grant it goes on carrying (VTI-ACL-053, VTI-ACL-112).
+        super::attestation_grants::require_rewriter_holds_every_grant(
+            attestation,
+            auth,
+            &me,
+            &before,
+            &entry,
+            kind,
+        )
+        .await?;
+        // An entry renewed after it expired is a new grant of authority, not
+        // the expired one revived: it takes a new entry id, so grants the
+        // expired entry wrote are never honoured again (VTI-ACL-112).
+        if before.is_expired(now_epoch()) {
+            entry.entry_id = Some(vti_common::acl::new_entry_id());
+        }
 
         // An update is a policy change, so it moves the version (and the
         // entry's `etag`) as the other policy writers do.
@@ -1701,6 +1761,25 @@ async fn update_acl(
     Ok(to_result_body(&entry))
 }
 
+/// [`change_role_as`] with no attestation-grant writer (tests).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn change_role(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    auth: &AuthClaims,
+    subject: &str,
+    from_role: &str,
+    to_role: &str,
+    reason: Option<&str>,
+    channel: &str,
+) -> Result<CreateAclResultBody, AppError> {
+    change_role_as(
+        acl_ks, audit, auth, subject, from_role, to_role, reason, None, channel,
+    )
+    .await
+}
+
 /// `acl/change-role/0.1` — transition a subject's role, compare-and-swapped
 /// against the role the caller believes they hold.
 ///
@@ -1725,7 +1804,7 @@ async fn update_acl(
 /// Stored shape, so not `pub` — see [`get_acl`]. Transports go through
 /// [`change_role_by_subject`].
 #[allow(clippy::too_many_arguments)]
-async fn change_role(
+async fn change_role_as(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
     auth: &AuthClaims,
@@ -1733,6 +1812,7 @@ async fn change_role(
     from_role: &str,
     to_role: &str,
     reason: Option<&str>,
+    attestation: Option<&super::acl_v0_3::AttestationGrantWriter<'_>>,
     channel: &str,
 ) -> Result<CreateAclResultBody, AppError> {
     auth.require_admin()?;
@@ -1780,25 +1860,38 @@ async fn change_role(
 
         validate_role_assignment(auth, &to)?;
         validate_acl_modification(auth, &to, &entry.allowed_contexts)?;
-        // A DID-qualified `sign-attestation` grant is an `application` entry's
-        // alone (Appendix C.2): a move off that role with one held is refused,
-        // never left on the row.
-        require_attestation_grants_on_application(&to, &entry.attestation_grants).map_err(
-            |_| {
+        // A DID-qualified `sign-attestation` grant is an `initiator` or
+        // `application` entry's alone (Appendix C.2, VTI-ACL-111): a move
+        // between the two keeps it, and a move to `reader`, `monitor` or
+        // `admin` with one held is refused, never left on the row.
+        super::attestation_grants::require_grants_admitted(&to, &entry.attestation_grants)
+            .map_err(|_| {
                 AppError::Validation(format!(
                     "{subject} holds sign-attestation grants qualified by identity DIDs, which \
-                     only an application entry may hold (Appendix C.2); remove them with \
-                     acl/update/0.3 before changing its role to {to}"
+                     only an initiator or application entry may hold (Appendix C.2, \
+                     VTI-ACL-111); remove them with acl/update/0.3 before changing its role to \
+                     {to}"
                 ))
-            },
-        )?;
+            })?;
 
+        let before = entry.clone();
         entry.role = to.clone();
         entry.version = entry.version.saturating_add(1);
         // A promotion raises the entry's capability ceiling with its role, so the
         // result is bounded by the caller's own, as a grant is (VTI-ACL-053).
         let (me, me_bytes) = caller_entry_with_bytes(acl_ks, auth).await?;
         validate_within_caller(auth, &me, &entry)?;
+        // A change of the grantee's role is a write of its entry by another
+        // party, held to every grant the entry keeps (VTI-ACL-112).
+        super::attestation_grants::require_rewriter_holds_every_grant(
+            attestation,
+            auth,
+            &me,
+            &before,
+            &entry,
+            super::attestation_grants::EntryWrite::Rewrite,
+        )
+        .await?;
 
         // Conditional on the row still being the bytes the role was checked
         // against: the role check above is read-then-compare, so on its own it
@@ -2084,6 +2177,10 @@ pub async fn swap_acl_to(
     // (VTI-ACL-052), not the subject's.
     let mut entry = old.clone();
     entry.did = new_did.clone();
+    // The entry id and any hand-off bounds move with it, so the grants this
+    // entry wrote follow it to its new subject (VTI-ACL-052 item 1,
+    // VTI-ACL-112).
+    //
     // The one thing a rotation does not carry: a hand-off marker is the
     // granter's decision about the subject it was made for, and moving it to a
     // new subject would re-set it (VTI-ACL-054). Dropping it only narrows.
@@ -2183,10 +2280,19 @@ pub async fn change_role_by_subject(
     from_role: &str,
     to_role: &str,
     reason: Option<&str>,
+    attestation: Option<&super::acl_v0_3::AttestationGrantWriter<'_>>,
     channel: &str,
 ) -> Result<CreateAclResponseBody, AppError> {
-    let stored = change_role(
-        acl_ks, audit, auth, subject, from_role, to_role, reason, channel,
+    let stored = change_role_as(
+        acl_ks,
+        audit,
+        auth,
+        subject,
+        from_role,
+        to_role,
+        reason,
+        attestation,
+        channel,
     )
     .await?;
     Ok(CreateAclResponseBody {
@@ -2194,25 +2300,41 @@ pub async fn change_role_by_subject(
     })
 }
 
-/// A DID-qualified `sign-attestation` grant is within the `application` role's
-/// ceiling and no other's (Appendix C.2, VTI-ACL-030, VTI-ACL-031): refused,
-/// when written, on any other role.
-fn require_attestation_grants_on_application(
-    role: &Role,
-    grants: &[vti_common::acl::AttestationGrant],
-) -> Result<(), AppError> {
-    if grants.is_empty() || *role == Role::Application {
-        return Ok(());
-    }
-    Err(AppError::Validation(format!(
-        "a {role} entry cannot hold a sign-attestation grant qualified by an identity's DID: \
-         only an application entry holds one (Appendix C.2, VTI-ACL-031). An administrator \
-         holds sign-attestation by its role, within its act scope"
-    )))
+/// [`update_acl`], answered as the realized entry under `entry`. `attestation`
+/// judges the `sign-attestation` grants the resulting entry carries
+/// (VTI-ACL-112): without it, a write leaving the entry with any grant is
+/// refused unless it only removes grants.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_from_params(
+    acl_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    contexts_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    subject: &str,
+    params: UpdateAclParams,
+    attestation: Option<&super::acl_v0_3::AttestationGrantWriter<'_>>,
+    channel: &str,
+) -> Result<CreateAclResponseBody, AppError> {
+    let stored = update_acl_as(
+        acl_ks,
+        audit,
+        contexts_ks,
+        auth,
+        subject,
+        params,
+        attestation,
+        super::attestation_grants::EntryWrite::Rewrite,
+        channel,
+    )
+    .await?;
+    Ok(CreateAclResponseBody {
+        entry: WireAclEntry::from_result(&stored),
+    })
 }
 
-/// [`update_acl`], answered as the realized entry under `entry`.
-pub async fn update_from_params(
+/// [`update_from_params`] for an `acl/revoke` narrowing: a revocation of the
+/// grantee's entry is never refused for the grants it keeps (VTI-ACL-112).
+pub async fn revoke_from_params(
     acl_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
     contexts_ks: &KeyspaceHandle,
@@ -2221,7 +2343,18 @@ pub async fn update_from_params(
     params: UpdateAclParams,
     channel: &str,
 ) -> Result<CreateAclResponseBody, AppError> {
-    let stored = update_acl(acl_ks, audit, contexts_ks, auth, subject, params, channel).await?;
+    let stored = update_acl_as(
+        acl_ks,
+        audit,
+        contexts_ks,
+        auth,
+        subject,
+        params,
+        None,
+        super::attestation_grants::EntryWrite::Revocation,
+        channel,
+    )
+    .await?;
     Ok(CreateAclResponseBody {
         entry: WireAclEntry::from_result(&stored),
     })
@@ -5058,6 +5191,7 @@ mod tests {
                 presentation_room_until: stray,
                 ..UpdateAclParams::unchanged()
             },
+            None,
             "test",
         )
         .await
