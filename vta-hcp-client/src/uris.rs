@@ -29,3 +29,13 @@ pub const FETCH_REQUEST: &str = t::TASK_HCP_GRANTS_FETCH_REQUEST_0_1;
 /// `hcp/grants/issued/0.1` — the VTA pushing a one-scan site its grant;
 /// acknowledged, never sent.
 pub const ISSUED: &str = t::TASK_HCP_GRANTS_ISSUED_0_1;
+
+/// `hcp/grants/vta-answer/0.1` — the VTA's signed answer to a site's "which
+/// VTA?" code (the connect scan); read, never sent.
+///
+/// A literal, not a `vta-sdk` constant: the task is a local draft
+/// (a `dtgwg-trust-tasks-tf` draft) that is not yet
+/// published or pinned, so no generated module exists. The census test
+/// `vta_answer_is_not_yet_pinned` fails once it is, as the reminder to take the
+/// URI and the payload type from the generated crate.
+pub const VTA_ANSWER: &str = "https://trusttasks.org/spec/hcp/grants/vta-answer/0.1";

@@ -289,7 +289,7 @@ impl std::fmt::Debug for HcpConfig {
 }
 
 /// The VTA's DID document, through `resolver` or the environment's.
-async fn resolve_document(
+pub(crate) async fn resolve_document(
     vta_did: &str,
     resolver: Option<&affinidi_did_resolver_cache_sdk::DIDCacheClient>,
 ) -> Result<Value, VtaError> {

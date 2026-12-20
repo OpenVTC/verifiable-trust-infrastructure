@@ -68,6 +68,24 @@ Design: `docs/05-design-notes/hcp.md` (§4.2, §4.3, §5.2, §8, §9.4).
   (`prune_offers`): unfetched at the code's expiry (`CodeExpired`), handed
   over with no push within `HANDED_OVER_LIFETIME` (`NoPush`). The wait is
   bounded (`MAX_PUSH_WAIT`) and sends nothing.
+- **Connect scan.** A site that knows no VTA (`connect_scan`): the code is
+  `ConnectScan::vta_ask_link` (a `did:peer` of the site, a lower-case v4 UUID as
+  request id and thread, the grant client's `did:key`); the VTA's answer is the
+  signed task `hcp/grants/vta-answer/0.1` read by `ConnectScan::accept`, in this
+  order: the task, the recipient, exactly `{ requestId }`, the window, the
+  issuer's DID against the host rules **on its text, before it is resolved**,
+  the `authentication` proof as the issuer, then the VTA's document, transport,
+  mediators and endpoints against the host rules (`host_rules`). The first answer
+  that passes wins under the scan's lock; every other, and every later one, is
+  ignored with no reply and changes nothing, and one that fails does not count as
+  the first. A decline sends nothing, so the wait ends at expiry. The request
+  goes only through `request_access_via`, which refuses a client that is not the
+  grant client of the code for the VTA that answered, on `urn:uuid:<request id>`.
+  The match number is a wallet convention (`match_number`); nothing here checks
+  a typed number. The task is not pinned (`uris::VTA_ANSWER` is a literal and
+  `the_vta_answer_task_is_not_yet_pinned` is the reminder). `MediatorInbox`
+  is not proven against a live mediator. Vectors:
+  `tests/vectors/connect-scan.json`, for other bindings too.
 - **One-scan is not proven live.** The code cannot settle three things, and no
   test here does: the mediator accepting a TSP sign-in from a `did:peer`; the
   TSP layer accepting the VTA's relationship invite to a `did:peer`; and the

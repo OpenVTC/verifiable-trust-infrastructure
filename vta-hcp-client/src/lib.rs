@@ -110,8 +110,10 @@
 
 mod client;
 mod config;
+pub mod connect_scan;
 mod error;
 mod grants;
+pub mod host_rules;
 mod observe;
 pub mod one_scan;
 mod token;
@@ -120,6 +122,7 @@ mod wire;
 
 pub use client::{Answer, GrantInfo, GrantStatus, HcpClient, Offer, QueryArgs};
 pub use config::{ClientSecrets, HcpConfig, session_key};
+pub use connect_scan::ConnectScan;
 pub use error::{EndReason, HcpError, Operation};
 pub use grants::{GrantRecord, GrantStore, GrantStoreError};
 pub use observe::{HcpEvent, HcpObserver, MemNoticeLog, NoticeLog};
@@ -127,7 +130,7 @@ pub use one_scan::FetchCode;
 pub use token::scrub;
 pub use uris::{
     ENTRIES_GET, ENTRIES_REVISE, ENTRIES_WITHDRAW, FETCH_REQUEST, GRANTS_READ_OWN,
-    GRANTS_RELINQUISH, ISSUED, QUERY, RENEW, REQUEST, REVOKED, SHARES_REPORT,
+    GRANTS_RELINQUISH, ISSUED, QUERY, RENEW, REQUEST, REVOKED, SHARES_REPORT, VTA_ANSWER,
 };
 pub use wire::{HcpWire, Leg, choose_leg};
 

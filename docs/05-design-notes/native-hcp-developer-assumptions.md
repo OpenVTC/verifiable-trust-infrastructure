@@ -58,3 +58,117 @@ serves both; token end and revocation checks already fail closed (`instant_passe
   grant records, with the identity handed in by the host.
 - **Not covered:** the keyring and Azure backends were not exercised (no OS keyring or vault here); they are covered by
   the trait's `SecretStore` path through the in-memory test backend only. TypeScript follows the same rules in step 4.
+
+## Step 3 and G3: the connect scan in `vta-hcp-client`
+
+Specification drafts, not yet published: the task `hcp/grants/vta-answer/0.1` (a draft against
+`dtgwg-trust-tasks-tf` `origin/main` `51283b1a7`) and the flows `vta-ask`, `hcp-connect` and
+`hcp-fetch` (VTI-LNK-132 to 149, a draft against `dtgwg-vti-spec` `origin/main` `ffa0648`;
+`hcp-fetch`, VTI-LNK-132 to 139, is registered in `dtgwg-vti-spec` PR 193).
+
+### What was built
+
+- `connect_scan`: the code (`ConnectScan::vta_ask_link`, `connect_link`), the readers of both
+  links (`read_vta_ask`, `read_hcp_connect`), the match number, the reading of the VTA's
+  signed answer (`ConnectScan::accept`), the request to the VTA that answered
+  (`request_access_via`), a bounded wait over an inbox (`wait_for_answer`) and a mediator
+  inbox (`MediatorInbox`, not run live).
+- `host_rules`: VTI-LNK-060 on a host, a DID's text and a document's endpoints.
+- `tests/vectors/connect-scan.json`: the link and number vectors, for the kit's other bindings.
+
+### Acceptance (plan step 3), and the test that holds each
+
+| Plan bullet | Test (`src/connect_scan/tests.rs`) |
+|---|---|
+| Passes the link and number vectors | `the_match_number_vectors_hold`, `the_hcp_connect_vectors_are_read_and_refused_as_stated`, `the_vta_ask_vectors_are_read_and_refused_as_stated`, `a_scan_writes_links_its_readers_read_back` |
+| A second answer to one code changes nothing | `a_second_answer_changes_nothing`, `two_answers_at_once_give_one_winner` |
+| An answered VTA DID or mediator that breaks VTI-LNK-060 is not contacted | `an_answered_vta_or_mediator_that_breaks_the_host_rules_is_not_contacted` |
+| An answer with no or an invalid proof is ignored | `an_answer_with_no_proof_or_a_bad_one_is_ignored` |
+| The request goes where the answer says, on the code's thread | `the_request_goes_to_the_vta_that_answered_on_the_codes_thread` |
+
+### Fallback (documented)
+
+The Rust application takes a typed VTA address and calls `request_access` (README, "The connect
+scan"). There is then no code and no number; the person approves from the wallet's Requests
+screen. Nothing in this step is needed for it.
+
+### Investigated
+
+- **The HCP demo carries no link or number vector.** `examples/hcp-demo-ts` in
+  `dtgwg-trust-tasks-tf` runs the `hcp/*` tasks, not the trigger links; its scenario names no
+  `_from`, `_id` or number. The vectors are Keyring's (`match-number.json`, `connectLink.test.ts`
+  at `0f1d9de45`), the five numbers recomputed here independently; the `vta-ask` cases follow
+  the registration and Keyring's reader (`vtaAsk.ts`).
+- **Keyring's `_id` is a lower-case v4 UUID** for both flows, which is also the thread. It has
+  122 random bits, below VTI-LNK-033's 128-bit floor, and it passes VTI-LNK-033's grammar only by
+  accident (36 characters of `A-Za-z0-9-` that no whole number of bytes needs spared). The
+  registration states the relaxation as a departure (VTI-LNK-140); see A3.6.
+- **Keyring sends the "no" unsigned** from a one-time address, and the answer from a one-time
+  address too. A signed answer whose `issuer` is the VTA cannot also be authenticated at the
+  transport as the one-time address (SPEC 4.8.1: in-band identity and a transport identity
+  must agree), so the task states its carriage (the VTA's own sender, or no sender identity).
+- **Resolving a `did:web` is a contact.** So the host rules are applied to the answering DID's
+  text before any resolution or proof check (`accept`, and its test).
+- **No pin is possible locally.** `trust-tasks` is not installed, and the task is not on
+  `trusttasks.org`, so no generated module exists. `vta-sdk` has no constant for it.
+- **`hcp-fetch` was already drafted** in the links specification (VTI-LNK-132 to 139, now
+  `dtgwg-vti-spec` PR 193). The connect-scan flows follow it as VTI-LNK-140 to 149.
+
+### Assumptions
+
+**A3.1. The task is `hcp/grants/vta-answer` 0.1, a new slug, and its URI is a literal.**
+Reason: it is a new Trust Task, and nothing can pin it yet. Done: `uris::VTA_ANSWER`, with a test
+that fails when `vti_specs` pins it. Fallback: a rename is one constant.
+
+**A3.2. The VTA is the document's `issuer`, with its own proof; the payload is `{ requestId }`
+only.** Reason: a second statement of the DID in the payload could disagree with the proven one.
+How the wallet has the VTA sign (or sends the answer from the VTA) is the wallet's and the VTA's
+to settle and is not decided here. Fallback: the VTA sends it itself; the site's reading is
+unchanged.
+
+**A3.3. A decline sends nothing.** Reason: an unsigned "no" is indistinguishable from a forgery
+and would let anyone who sees the code end the wait. The cost: the site waits to expiry. This
+departs from Keyring, which sends `{ id, decision: 'no' }` today. Fallback: a later version
+with a `decision` member and a proof-less variant, accepted only as "stop waiting".
+
+**A3.4. The host rules run on the DID's text before resolution, then on the VTA's document.**
+Order in `accept`: task, recipient, payload, issuer, window, `expiresAt`, DID host, proof, then
+the document's transport, endpoints and mediators (a `did:web` mediator's own document is read
+for the hosts it names), then the first-answer lock. Reason: the specification's "before it
+contacts either". Fallback: none needed.
+
+**A3.5. An answer that fails any check does not count as the first.** Reason: otherwise a
+stranger with a bad-host DID could use up the code. The first answer that passes everything
+wins, under the scan's lock, so two arriving together give one winner. Recorded in
+VTI-LNK-142 (the connect-scan flows draft). Fallback: count the first provable
+answer, whatever its hosts.
+
+**A3.6. The request id stays a v4 UUID (122 bits).** Reason: Keyring reads exactly that and the
+id doubles as the thread; changing it needs a Keyring change. Fallback: a 128-bit handle in `_id`
+and the thread `urn:uuid:` of a second UUID carried in the link, a new flow version.
+
+**A3.7. The port ban of VTI-LNK-060 is applied to endpoint hosts too.** Reason: the text says
+"every endpoint host a reader contacts". A VTA or mediator on a non-default port is therefore
+not contacted. Fallback: let endpoint URLs carry a port, which is a specification change.
+
+**A3.8. The `vta-ask` reader ignores unknown names, as VTI-LNK-011 says; the `hcp-connect`
+reader refuses a name that does not start with `_`, as Keyring's does.** Reason: each follows
+the reader that exists. Fallback: align `hcp-connect` to ignore.
+
+**A3.9. The client never checks a typed number.** The match number is the wallet's; `match_number`
+exists so the kit's site can show the same four digits.
+
+**A3.10. `MediatorInbox` connects the site's session with the mediator's DID in the `vta_did`
+place** (the session only receives here) **and reads both legs.** Not run: whether a mediator
+delivers an anonymous-sender DIDComm or TSP message to a `did:peer` is not settled by the code.
+Fallback: the typed VTA address.
+
+**A3.11. Two dependencies were added** to `vta-hcp-client`: `sha2` (the match number) and `url`
+(the host parse, so that `0x7f.0x1` is refused). Both are already in the workspace lock.
+
+### What was not run
+
+The camera scan, a real VTA and mediator, `MediatorInbox` against a mediator, and the wallet's
+signing of the answer. The specification drafts were validated with `npm run validate` in
+`dtgwg-trust-tasks-tf`; the library regeneration (`npm run regen`) and the links specification's
+rendering were not run (see the report).
