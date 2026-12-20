@@ -307,6 +307,9 @@ impl SetupSession for VtaClient {
 /// Await `request` (made on the connected `client`) for at most `timeout`,
 /// then shut the client down on every path, a timeout included.
 ///
+/// A connect cut off part way is the SDK's to clean up (see
+/// [`connect_client`]); a connected client is this function's.
+///
 /// The client lives outside the timed future, so a request that never answers
 /// is abandoned without dropping a live session: a dropped DIDComm or TSP
 /// session keeps reconnecting, and its next connect for the same DID (the
@@ -1618,6 +1621,12 @@ async fn connect_setup_client(
 /// over the first of `order` that connects. A failure to connect moves to the
 /// next; nothing has been sent by then, so this is never a resend. REST uses
 /// the SDK's configured client (finite timeouts, same-origin redirects, R1.2).
+///
+/// An attempt cut off by [`CONNECT_TIMEOUT`] drops a half-built DIDComm or TSP
+/// connect. That is safe: vta-sdk's connects are cancel-safe (its
+/// `connect_teardown`), tearing down whatever the dropped connect had started
+/// and making the next connect for the same DID (the next attempt, or the
+/// provisioning) wait for that first, so it never meets a leftover socket.
 async fn connect_client(
     resolved: &ResolvedVta,
     did: &str,
