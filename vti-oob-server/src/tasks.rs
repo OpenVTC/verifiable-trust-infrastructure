@@ -26,8 +26,12 @@
 //! it (VTI-KEY-087). `claim/0.2`, `prove/0.3` and `respond/0.3` therefore
 //! ask [`OobHost::serves_attested_steps`] before anything else, and refuse as
 //! `unsupportedVersion` when it is `false`, changing nothing. The exchange is
-//! fixed at the claim: a `prove` of the other one declines the request. `claim/0.4` and
-//! `prove/0.6` are served at every level. The `respond` and `cancel` replies,
+//! fixed at the claim: a `prove` of the other one declines the request.
+//! `claim/0.4`, `prove/0.6` and `respond/0.4` are served at every level. A
+//! request claimed with `claim/0.2` at level 1 cannot finish once the service
+//! is at level 2 or 3 — its next attested step is refused, and a step of the
+//! other exchange declines it — so it fails closed and the wallet starts
+//! sign-in again (`refuse_unserved`). The `respond` and `cancel` replies,
 //! whose specifications name no proof, are signed as the request's last step
 //! was — or for `authentication` once the attested exchange is not served,
 //! since every Trust Task response is operational material (VTI-KEY-081).
@@ -315,9 +319,18 @@ async fn signed<H: OobHost, R: Serialize>(
     ))
 }
 
-/// Refuse the attested exchange's `claim` or `prove` when this service does
-/// not serve it (VTI-KEY-087, [`OobHost::serves_attested_steps`]), before
-/// anything is read or changed. `None` lets the task through.
+/// Refuse the attested exchange's `claim/0.2`, `prove/0.3` or `respond/0.3`
+/// when this service does not serve it (VTI-KEY-087,
+/// [`OobHost::serves_attested_steps`]), before anything is read or changed.
+/// `None` lets the task through.
+///
+/// This is asked on every attested task, not once per request, so a request
+/// claimed with `claim/0.2` while the service was at level 1 cannot finish
+/// once it is at level 2 or 3: its `prove/0.3` or `respond/0.3` is refused
+/// here and the request left to expire, and a `prove/0.6` or `respond/0.4`
+/// on it is the other exchange, refused (`notAuthorized`) and declined. It
+/// fails closed; the wallet starts sign-in again, with the operational
+/// exchange.
 async fn refuse_unserved<H: OobHost>(
     host: &H,
     doc: &TrustTask<Value>,
@@ -333,8 +346,9 @@ async fn refuse_unserved<H: OobHost>(
     }
 }
 
-/// The refusal of an attested-exchange task this service does not answer:
-/// `unsupportedVersion`, naming the versions it does.
+/// The refusal of an attested-exchange task this service does not answer at
+/// all (key assurance level 2 or 3): `unsupportedVersion`, naming the
+/// versions it does.
 fn unsupported_version(doc: &TrustTask<Value>) -> TrustTaskOutcome {
     reject_with_code(
         doc,
@@ -343,6 +357,24 @@ fn unsupported_version(doc: &TrustTask<Value>) -> TrustTaskOutcome {
             "this service signs its sign-in responses for authentication and answers only \
              {CLAIM_V0_4_TYPE}, {PROVE_V0_6_TYPE} and {RESPOND_V0_4_TYPE}; the version sent \
              belongs to the exchange whose responses are signed for assertionMethod (VTI-KEY-087)"
+        ),
+        None,
+    )
+}
+
+/// The refusal of a `respond/0.3` on a request whose step 2 came from
+/// `prove/0.6`, by a service that does serve `respond/0.3` (level 1):
+/// `unsupportedVersion`, naming the one version this request is answered by.
+/// Prove, grant and respond are versioned together (CONVENTIONS 0.2 §5 rules
+/// 3a, 3b).
+fn unsupported_for_request(doc: &TrustTask<Value>) -> TrustTaskOutcome {
+    reject_with_code(
+        doc,
+        TrustTaskCode::Standard(StandardCode::UnsupportedVersion),
+        format!(
+            "this sign-in request was identified with {PROVE_V0_6_TYPE}, so it is answered only \
+             by {RESPOND_V0_4_TYPE} carrying {GRANT_V0_4_TYPE}; {RESPOND_TYPE} carries \
+             {GRANT_TYPE}, which follows {PROVE_TYPE}"
         ),
         None,
     )
@@ -1094,7 +1126,9 @@ async fn handle_respond<H: OobHost>(
     exchange: Exchange,
 ) -> TrustTaskOutcome {
     // respond/0.3 belongs to the attested exchange: refused, like claim/0.2
-    // and prove/0.3, where that exchange is not served.
+    // and prove/0.3, where that exchange is not served — including on a
+    // request identified with prove/0.3 before the service moved to level 2
+    // (fails closed; the wallet starts again).
     if let Some(refused) = refuse_unserved(host, &doc, exchange).await {
         return refused;
     }
@@ -1167,8 +1201,10 @@ async fn handle_respond<H: OobHost>(
     // prove/0.6.
     // A respond/0.3 on a request whose step 2 came from prove/0.6 is a version
     // of the other exchange: refused as such, the request left as it was.
+    // (Reached only where respond/0.3 is served; elsewhere it was refused
+    // above.)
     if exchange == Exchange::Attested && rec.expected_grant_type() == GRANT_V0_4_TYPE {
-        return unsupported_version(&doc);
+        return unsupported_for_request(&doc);
     }
     if grant_type != rec.expected_grant_type() {
         fail(format!(
