@@ -2233,4 +2233,5 @@ async fn a_handed_over_offer_ends_when_no_push_comes_in_time() {
     assert!(!site.state.lock().await.threads.contains(&thread_id));
 }
 
+mod persistent;
 mod restore;

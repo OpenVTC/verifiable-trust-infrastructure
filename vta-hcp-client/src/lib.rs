@@ -63,6 +63,12 @@
 //! (HCP 13.6). A refused renewal ends the handle; every renewal refusal is
 //! final.
 //!
+//! A host asks for one with [`HcpClient::request_access_persistent`] (or
+//! [`asking_persistence`] on any request payload): `grantType: persistent`.
+//! The person's VTA offers persistence only after they approve, and the grant
+//! is persistent only if they elect it; one not elected is a temporary grant,
+//! kept and ended like any other ([`GrantInfo::persistent`] says which).
+//!
 //! # Revocation notices
 //!
 //! The VTA pushes a signed `hcp/grants/revoked` to the client when the person
@@ -121,7 +127,7 @@ mod token;
 pub mod uris;
 mod wire;
 
-pub use client::{Answer, GrantInfo, GrantStatus, HcpClient, Offer, QueryArgs};
+pub use client::{Answer, GrantInfo, GrantStatus, HcpClient, Offer, QueryArgs, asking_persistence};
 pub use config::{ClientSecrets, HcpConfig, session_key};
 pub use connect_scan::ConnectScan;
 pub use error::{EndReason, HcpError, Operation};

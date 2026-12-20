@@ -387,3 +387,46 @@ A live VTA or mediator; the site's own mediator session (`OpenOffer::connect` is
 type-checked and not run); a phone; DIDComm and TSP framing (the wire is scripted in tests, and
 `SessionWire` is unchanged except for its bindable peer); the TSP relationship invite from the VTA
 to the site's `did:peer`. The lab procedure above is the way to run them.
+
+## Step 14: keep a connection (P2), the library half
+
+What the step is: the Rust library asks with `grantType: persistent` and renews; the wallet's half (accept a persistent
+request, send `hcp/grants/elect`) is Keyring's. New API in `vta-hcp-client`: `HcpClient::request_access_persistent` and
+`request_access_persistent_on`, and `asking_persistence(payload)` for any other call site (a connect scan's
+`request_access_via` takes its payload, so a host passes `asking_persistence(payload)?`).
+
+**Fallback of the plan (in force whenever a person does not elect persistence, or the VTA is old):** temporary grants,
+24 hours at most. Nothing in the library depends on persistence being available.
+
+Investigated (read the code, not assumed):
+- **The VTA already supports all of it; nothing was built on the VTA side.** `vta-hcp` has `elect_grant` and
+  `renew_grant`, `vta-service` routes `hcp/grants/elect` (management client only) and `hcp/grants/renew`
+  (`trust_tasks/hcp.rs`), a persistent-asking request is held after approval until `electBy`, and the 24-hour token,
+  `renewableUntil`, `renewalLapsed` (grant stays active) and `grantRevoked` are covered by `vta-hcp/src/c9_tests.rs`.
+- **The client already renewed, kept no token for a persistent record, ended a handle on any renewal refusal and
+  checked restored grants on first use** (step 2). Step 14 adds the asking API and the acceptance tests; the renewal
+  code is unchanged.
+- A restored persistent grant is renewed on its first use (`check_restored`), not inside `restore_grants`, so
+  `restore_grants` alone sends nothing for it.
+- A grant counts as persistent from `election: persistent` or `grant.grantType: persistent`; one not elected comes back
+  as `election: temporary` with a token and an `expiresAt`, and is kept, ended and restored as any temporary grant.
+
+Tests (`vta-hcp-client/src/client/tests/persistent.rs`, fake VTA): the request carries the type and a conflicting
+`grantType` is refused before anything is sent; a persistent grant whose token ran out is renewed, and after a restart
+renewed again with no token in the raw store; not elected stays temporary and is never renewed; revocation (while
+down, and by notice) ends it; a `renewalLapsed` refusal reads as `Ended`/`RenewalRefused`, is not kept, and sends
+nothing more. Real VTA: `vta-mcp/src/hcp_e2e.rs` step 6 (election persistent and temporary, restart, revoke while down).
+
+- **Assumption: the library does not wait for the election itself.** The VTA holds a persistent-asking request after
+  approval until the person elects or `electBy` passes, answering the same next step as a plain hold; `wait_for_grant`
+  and `access_status` already follow it, and a person who never elects gets the VTA's own outcome (a temporary grant, or
+  the hold ending). Reason: the library has no more to decide than the VTA tells it. Fallback: a `HcpEvent` when the
+  hold's `reason`/`hint.electBy` shows an election pending, for hosts that want to say so.
+- **Assumption: a persistent request is made with `request_access_persistent`, not a new field on the payload type.**
+  The payload is a JSON value validated against the request schema, so the helper only sets `grantType`. Fallback: a
+  `RequestOptions` struct passed to `request_access`.
+- **Assumption: the e2e proves election, restart and revocation on the real clock; it cannot show 24 hours or the
+  renewal horizon.** `MockVta` runs on the real clock and the policy bounds (horizon at least 1 day) are checked when
+  config loads. Those two are shown by `vta-hcp`'s clock-injected C9 tests (VTA side) and the fake-VTA tests (client
+  side). Fallback: a policy override in `MockVta`, in a later step.
+- **Not run:** a real phone or Keyring election, a hosted VTA, the e2e against the mediator over TSP in CI.

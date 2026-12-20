@@ -618,6 +618,37 @@ impl HcpClient {
         self.request_access_on(payload, thread).await
     }
 
+    /// [`request_access`](Self::request_access) asking for a persistent
+    /// grant (`grantType: persistent`, design note §3.5, step 14).
+    ///
+    /// Asking is not getting: the person's VTA offers the choice only after
+    /// they approve, and the grant is persistent only if they elect it
+    /// (`hcp/grants/elect`). One not elected is a temporary grant, and the
+    /// answer says which it is ([`GrantInfo::persistent`]). A persistent grant
+    /// keeps no token in the store: this client's key renews it.
+    ///
+    /// # Errors
+    ///
+    /// [`HcpError::InvalidArguments`] when `payload` already names another
+    /// `grantType`.
+    pub async fn request_access_persistent(
+        self: &Arc<Self>,
+        payload: Value,
+    ) -> Result<GrantStatus, HcpError> {
+        self.request_access(asking_persistence(payload)?).await
+    }
+
+    /// [`request_access_persistent`](Self::request_access_persistent) on a
+    /// thread the host chose ([`request_access_on`](Self::request_access_on)).
+    pub async fn request_access_persistent_on(
+        self: &Arc<Self>,
+        payload: Value,
+        thread_id: impl Into<String>,
+    ) -> Result<GrantStatus, HcpError> {
+        self.request_access_on(asking_persistence(payload)?, thread_id)
+            .await
+    }
+
     /// [`request_access`](Self::request_access) on a thread the host chose
     /// — one it showed the person (in a link, or as the input of a code they
     /// confirm on their device) before the request went. The VTA matches a
@@ -1831,6 +1862,33 @@ fn spawn_notice_listener(client: Weak<HcpClient>, wire: Arc<dyn HcpWire>) {
             }
         }
     });
+}
+
+/// `payload` with `grantType: persistent`: what a host sends to ask for a
+/// persistent grant through [`HcpClient::request_access`] or a connect scan's
+/// request. A `grantType` already there must be `persistent`.
+///
+/// # Errors
+///
+/// [`HcpError::InvalidArguments`] when `payload` is not an object or names
+/// another `grantType`.
+pub fn asking_persistence(mut payload: Value) -> Result<Value, HcpError> {
+    let Some(object) = payload.as_object_mut() else {
+        return Err(HcpError::InvalidArguments(
+            "the request is a JSON object with at least `access`".into(),
+        ));
+    };
+    match object.get("grantType") {
+        None => {}
+        Some(Value::String(t)) if t == "persistent" => {}
+        Some(_) => {
+            return Err(HcpError::InvalidArguments(
+                "the request names a `grantType` other than `persistent`".into(),
+            ));
+        }
+    }
+    object.insert("grantType".into(), Value::String("persistent".into()));
+    Ok(payload)
 }
 
 /// A grant request's payload, as `hcp/grants/request/0.3` defines it.
