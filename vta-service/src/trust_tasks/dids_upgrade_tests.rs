@@ -712,7 +712,7 @@ async fn a_raised_identity_reports_level_2_and_leaves_the_level_one_line() {
     .await
     .unwrap()
     .expect("held");
-    assert_eq!(get.level, 2);
+    assert_eq!(get.level, Ok(2));
     assert!(get.signing_key_id.is_some(), "{get:?}");
     for uri in tasks {
         assert_eq!(level_one_task(uri).await, "unsupportedVersion", "{uri}");

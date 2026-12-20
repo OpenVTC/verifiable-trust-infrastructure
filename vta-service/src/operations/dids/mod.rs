@@ -49,7 +49,14 @@ pub struct DidSummary {
     /// with the document — a raise (`vta/dids/upgrade`) included — and no
     /// copy of it can go stale. `1` for every identity that is not a key-role
     /// identity (`did:key`, and a log or key event stream declaring none).
-    pub level: u8,
+    ///
+    /// `Err` names why the document's `keyAssurance` cannot be read. The
+    /// level is then never guessed (CONVENTIONS §3.1): `vta/dids/get` refuses
+    /// the identity, and `vta/dids/list` reports it apart from the summaries
+    /// rather than failing every other one. Operations that read a summary
+    /// only to find or reach an identity are unaffected; the key-role ones
+    /// decide on the document itself.
+    pub level: Result<u8, String>,
     pub primary: bool,
     pub deactivated: bool,
     pub server_id: Option<String>,
@@ -65,12 +72,20 @@ pub struct DidSummary {
 
 impl DidSummary {
     /// The wire form: the `DidSummary` definition's members, `methodDetails`
-    /// keyed by `method`.
-    pub fn to_value(&self) -> Value {
+    /// keyed by `method`. An error naming the problem for an identity whose
+    /// level cannot be read: `level` is required, and any value would be a
+    /// guess.
+    pub fn to_value(&self) -> Result<Value, AppError> {
+        let level = self.level.as_ref().map_err(|problem| {
+            AppError::Internal(format!(
+                "the key assurance level of {} cannot be read: {problem}",
+                self.did
+            ))
+        })?;
         let mut v = json!({
             "did": self.did,
             "method": self.method,
-            "level": self.level,
+            "level": level,
             "primary": self.primary,
             "deactivated": self.deactivated,
             "alsoKnownAs": self.also_known_as,
@@ -97,7 +112,19 @@ impl DidSummary {
                 json!({ self.method: Value::Object(details.clone()) }),
             );
         }
-        v
+        Ok(v)
+    }
+
+    /// An identity whose level cannot be read, as `vta/dids/list` reports it
+    /// in its response extension: `{did, method, contextId?, problem}`.
+    /// `None` for one whose level can.
+    pub fn unreadable_value(&self) -> Option<Value> {
+        let problem = self.level.as_ref().err()?;
+        let mut v = json!({ "did": self.did, "method": self.method, "problem": problem });
+        if let Some(c) = &self.context_id {
+            v["contextId"] = json!(c);
+        }
+        Some(v)
     }
 }
 
@@ -386,8 +413,8 @@ impl WebvhEngine {
         let document =
             crate::operations::persona::own_document(stores.persona(), &record.did).await?;
         let level = match &document {
-            Some(document) => declared_level(&record.did, document)?,
-            None => vta_sdk::key_assurance::KeyAssuranceLevel::SingleKey,
+            Some(document) => declared_level(&record.did, document),
+            None => Ok(1),
         };
         let key_agreement_key_id = match &document {
             Some(document) => key_agreement_from_document(stores, &record.did, document).await?,
@@ -408,7 +435,7 @@ impl WebvhEngine {
             method,
             context_id: Some(record.context_id.clone()),
             class: None,
-            level: level.number(),
+            level,
             primary: primaries.any(&forms),
             // The VTA ends a did:webvh by deleting it (`webvh/dids/delete`), so
             // every log it still holds is live.
@@ -424,18 +451,21 @@ impl WebvhEngine {
 }
 
 /// The key assurance level `document` declares (VTI-KEY-197: level 1 where it
-/// declares none). Fails closed rather than guess a level from a
-/// `keyAssurance` member that cannot be read: the VTA renders its own
-/// documents, so one it cannot read is a fault to surface, not a level-1
-/// identity (CONVENTIONS §3.1).
+/// declares none), or why its `keyAssurance` cannot be read. Never a guessed
+/// level 1 for an unreadable one (CONVENTIONS §3.1): the VTA renders its own
+/// documents, so one it cannot read is a fault to report.
 #[cfg(feature = "webvh")]
-fn declared_level(
-    did: &str,
-    document: &Value,
-) -> Result<vta_sdk::key_assurance::KeyAssuranceLevel, AppError> {
+fn declared_level(did: &str, document: &Value) -> Result<u8, String> {
     vta_sdk::key_assurance::read_declaration(document)
-        .map(|d| d.level)
-        .map_err(|e| AppError::Internal(format!("read the key assurance level of {did}: {e}")))
+        .map(|d| d.level.number())
+        .map_err(|e| {
+            tracing::warn!(
+                did,
+                problem = %e,
+                "an identity's keyAssurance cannot be read; its level is not reported"
+            );
+            e.to_string()
+        })
 }
 
 /// The VTA's id for the first key the identity's current document lists under
@@ -611,7 +641,7 @@ impl WebsEngine {
             method: "webs",
             context_id: Some(record.context_id.clone()),
             class: record.did_class.map(|c| c.as_str()),
-            level: crate::operations::did_webs::bindings::assurance_level(&record)?.number(),
+            level: Ok(crate::operations::did_webs::bindings::assurance_level(&record)?.number()),
             deactivated: record.deactivated,
             server_id: Some(record.server_id.clone()),
             label: record.label.clone(),
@@ -749,7 +779,7 @@ impl KeyEngine {
             method: "key",
             context_id: record.context_id.clone(),
             class: None,
-            level: 1,
+            level: Ok(1),
             deactivated: false,
             server_id: None,
             label: record.label.clone(),

@@ -145,6 +145,44 @@ impl UpgradeRequest {
     }
 }
 
+/// The `vta/dids/list` response extension in which a VTA names the identities
+/// of a page whose summary it cannot state — their document's `keyAssurance`
+/// cannot be read — rather than failing the whole listing or guessing a level
+/// (the `DidSummary` `level` is required, and is 1, 2 or 3).
+pub const UNREADABLE_DIDS_EXT: &str = "org.openvtc.unreadable-dids";
+
+/// An identity a VTA holds but whose summary it cannot state
+/// ([`UNREADABLE_DIDS_EXT`]).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct UnreadableDid {
+    pub did: String,
+    pub method: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_id: Option<String>,
+    /// What could not be read.
+    pub problem: String,
+}
+
+/// A whole `vta/dids/list` listing: every summary, and every identity whose
+/// summary the VTA could not state.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct DidListing {
+    pub dids: Vec<dids::list::v0_1::DidSummary>,
+    pub unreadable: Vec<UnreadableDid>,
+}
+
+/// The identities a page's extension names as unreadable. A member that is
+/// not the expected shape is ignored: an extension never fails a listing.
+fn unreadable_of(ext: Option<&dids::list::v0_1::Ext>) -> Vec<UnreadableDid> {
+    ext.and_then(|e| serde_json::to_value(e).ok())
+        .and_then(|v| v.get(UNREADABLE_DIDS_EXT).cloned())
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
 /// The most pages [`VtaClient::list_dids`] reads before deciding the VTA is
 /// misbehaving: a cursor that never ends must not spin a client. At the
 /// maximum page size this is 25,000 identities.
@@ -355,15 +393,28 @@ impl VtaClient {
 
     /// `vta/dids/list/0.1`, read to the end: every identity the caller may
     /// see, whatever its method. Only an absent `nextCursor` ends it.
+    ///
+    /// An identity the VTA could not summarise is left out; use
+    /// [`Self::list_dids_report`] to see those too.
     pub async fn list_dids(
         &self,
         filter: &DidListFilter,
     ) -> Result<Vec<dids::list::v0_1::DidSummary>, VtaError> {
-        let mut all = Vec::new();
+        Ok(self.list_dids_report(filter).await?.dids)
+    }
+
+    /// [`Self::list_dids`], with the identities the VTA holds but could not
+    /// summarise ([`UNREADABLE_DIDS_EXT`]).
+    pub async fn list_dids_report(&self, filter: &DidListFilter) -> Result<DidListing, VtaError> {
+        let mut all = DidListing {
+            dids: Vec::new(),
+            unreadable: Vec::new(),
+        };
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_PAGES {
             let page = self.list_dids_page(filter, cursor.as_deref()).await?;
-            all.extend(page.dids);
+            all.unreadable.extend(unreadable_of(page.ext.as_ref()));
+            all.dids.extend(page.dids);
             match page.next_cursor {
                 Some(next) => cursor = Some(next.to_string()),
                 None => return Ok(all),
@@ -581,5 +632,40 @@ mod step_up_tests {
                 .await
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A page naming an identity the VTA could not summarise conforms to the
+    /// pinned response, and the client reads the identity out of the
+    /// extension; a page without it, or with a malformed one, names none.
+    #[test]
+    fn the_unreadable_extension_is_read_and_never_fails_a_page() {
+        let page: dids::list::v0_1::Response = serde_json::from_value(json!({
+            "dids": [],
+            "ext": { UNREADABLE_DIDS_EXT: [{
+                "did": "did:webvh:QmBad:host.example:acme",
+                "method": "webvh",
+                "contextId": "acme",
+                "problem": "keyAssurance.level is missing or is not 1, 2 or 3",
+            }] },
+        }))
+        .expect("a conforming page");
+        let named = unreadable_of(page.ext.as_ref());
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].did, "did:webvh:QmBad:host.example:acme");
+        assert_eq!(named[0].context_id.as_deref(), Some("acme"));
+
+        let plain: dids::list::v0_1::Response =
+            serde_json::from_value(json!({ "dids": [] })).unwrap();
+        assert!(unreadable_of(plain.ext.as_ref()).is_empty());
+        let odd: dids::list::v0_1::Response = serde_json::from_value(json!({
+            "dids": [], "ext": { UNREADABLE_DIDS_EXT: "not a list" },
+        }))
+        .unwrap();
+        assert!(unreadable_of(odd.ext.as_ref()).is_empty());
     }
 }

@@ -11722,7 +11722,7 @@ fn did_summaries() -> Vec<Value> {
         method,
         context_id: Some("personal".into()),
         class: None,
-        level: 1,
+        level: Ok(1),
         primary: false,
         deactivated: false,
         server_id: None,
@@ -11754,7 +11754,11 @@ fn did_summaries() -> Vec<Value> {
     let mut key = base("did:key:z6Mkhold", "key");
     key.label = Some("holder".into());
     key.signing_key_id = Some("did:key:z6Mkhold#z6Mkhold".into());
-    vec![webvh.to_value(), webs.to_value(), key.to_value()]
+    vec![
+        webvh.to_value().unwrap(),
+        webs.to_value().unwrap(),
+        key.to_value().unwrap(),
+    ]
 }
 
 /// An ML-DSA-87 key's own `did:key`, the longest any key type has (3,552
