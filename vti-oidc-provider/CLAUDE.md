@@ -9,11 +9,13 @@ accept a generic OpenID Connect provider by configuration. Design (normative): `
 Build plan: `docs/05-design-notes/oidc-provider-plan.md`. Assumptions made while building:
 `docs/05-design-notes/oidc-provider-assumptions.md`.
 
-**Built so far: tasks 1a, 1b, 1b' and 1c.** 1a: crate, configuration, admission, store, keyring, setup. 1b: the `auth/oob`
+**Built so far: tasks 1a, 1b, 1b', 1c and 1d.** 1a: crate, configuration, admission, store, keyring, setup. 1b: the `auth/oob`
 host (`ProviderOobHost`) and the `/v1/trust-tasks` door, with the authorization cookie and the binding of an `auth/oob`
 request to the browser that started it. 1c: the ID-token signer (ES256, EdDSA, Ed25519), the JWKS and the pairwise
-subject. 1b': the sign-in page (`web/`), the QR route and the page's assets. `serve` runs the door, `/health`, the QR
-route and the assets; the OIDC endpoints (1d) are still to come (the plan's §4).
+subject. 1b': the sign-in page (`web/`), the QR route and the page's assets. 1d: the OIDC endpoints (`src/op/`): discovery,
+JWKS, `/authorize` and `/authorize/resume`, `/token` (`authorization_code`, `refresh_token`), `/userinfo`, the provider
+session, `clients new-secret`. `serve` merges `signin::routes` and `op::router` into the door's router; `/authorize`
+serves the real page through `signin::page_response`.
 
 ## What it never does
 
@@ -40,10 +42,14 @@ route and the assets; the OIDC endpoints (1d) are still to come (the plan's §4)
 | `src/oob_host.rs` | `ProviderOobHost`: the `OobHost` (gates from admission, audit, `complete` = approval + provider session) |
 | `src/http.rs` | the `/v1/trust-tasks` door on `vti-trust-task-server`'s `Spine`, per-address limits, the `request` precheck, router, `/health` |
 | `src/binding.rs`, `src/cookie.rs` | the request-to-browser binding (note §3.2 rule 3); the `__Host-` cookies |
-| `src/serve.rs` | `serve`: builds the door from the configuration and runs it, with the 60 s sweeper |
+| `src/serve.rs` | `serve`: builds the door and the OIDC state from the configuration and runs both, with the 60 s sweeper |
+| `src/op/mod.rs` | `OpState` (clients, store, admission, keys, subject secret, the door), `Params`, `router` |
+| `src/op/authorize.rs` | `/authorize` (all of note §3.2 rule 1, the session and `prompt` logic, the rate limit on the door's limiter) and `/authorize/resume` (confirmation, code, "Not me") |
+| `src/op/token.rs`, `src/op/userinfo.rs` | `/token` (client authentication, PKCE, reuse detection, refresh rotation) and `/userinfo` |
+| `src/op/discovery.rs`, `src/op/errors.rs`, `src/op/rows.rs`, `src/op/clients.rs` | discovery and JWKS; pages, redirected errors, no-store JSON; one-shot markers, the family revocation and the sweeper; `clients new-secret` |
 | `src/signer.rs` | `TokenSigner`, `TokenKeys`: ES256 / EdDSA / Ed25519 signers from the keyring, signing only through `vta_signing` (`sign_jws`, `sign_jws_ed25519_named`); the JWKS (current and live retired keys; `kid` = RFC 7638 thumbprint; `alg` on the P-256 key only) |
 | `src/subject.rs` | `pairwise_sub` (HMAC-SHA256 under the subject secret, note §3.6) and `synthetic_email` |
-| `src/qr.rs`, `src/signin.rs` | the trigger link as an SVG QR (`link_for`, `qr_svg`); `GET /signin/qr/{id}`, the page's assets, `page_response` (what task 1d's `/authorize` serves) and the headers every HTML page carries |
+| `src/qr.rs`, `src/signin.rs` | the trigger link as an SVG QR (`link_for`, `qr_svg`); `GET /signin/qr/{id}`, the page's assets, `page_response` (what `/authorize` serves) and the headers every HTML page carries |
 | `web/signin.{html,js,css}`, `web/signin.test.js`, `web/jcs.vectors.json` | the sign-in page: no inline script or style, no dependencies, no build step; its Node tests and the JCS vectors both it and `tests/signin.rs` are held to |
 | `src/check.rs` | `check --config`: the rules that need the allow file and the secret store |
 | `templates/oidc-provider.json` | the DID template the operator uploads (`vti-oidc-provider template`) |
@@ -83,8 +89,26 @@ route and the assets; the OIDC endpoints (1d) are still to come (the plan's §4)
 - **The page script is hand-written**: it signs with WebCrypto (`K_b` non-extractable) and has no JS package. Tests:
   `node --test "vti-oidc-provider/web/*.test.js"` (Node 22; a directory argument is read as a module path there).
 
+- **Admission at every step**: resume, every use of the provider session, `/token` (code and refresh) and `/userinfo` call
+  `OpState::admit`; `None` (removed or unavailable) refuses. A refused refresh also revokes its family.
+- **Claims are one-shot marker rows** (`op/rows.rs`): a code's use, a refresh token's use, an authorization's resume. A
+  spent code presented again, or a spent refresh token presented after the 2 s race window, revokes the family (write
+  `fam:<id>` first, then delete the rows; a writer re-checks the marker after inserting). Access and refresh rows carry
+  the DID, `auth_time` and `not_after`, so no step reads the authorization request after the code is spent.
+- **Every HTML page** goes through `errors::html` (`frame-ancestors 'none'`, `X-Frame-Options: DENY`, no-store); `/token`
+  and `/userinfo` answers go through `json_no_store`. `/authorize` sets no CORS header.
+- **A page that posts a form sends `Referrer-Policy: same-origin`**, every other page `no-referrer`. Under `no-referrer`
+  Chrome sends `Origin: null` on a same-origin form POST and `resume_post` (which refuses a missing, foreign or literal
+  `null` Origin) answered 403 to "Continue" (review of #3449). The only form is the confirmation page
+  (`GET /authorize/resume`); the sign-in page and `/link` post nothing (the script uses `fetch`, whose `Origin` is real).
+  `tests/oidc.rs` simulates the browser's `Origin` for each policy; it does not drive a browser.
+  <!-- REAL-BROWSER TEST (open): a test that drives sign-in through real Chrome (Playwright, Chromium) is being written
+  in a separate session on a machine with Chrome and is folded in as its own commit. It must fail on a49511d28 (the
+  confirmation page under `no-referrer`) and pass here. Put it under `vti-oidc-provider/web/e2e/` or `tests/browser/`
+  and name it in this file when it lands. -->
+
 ## Tests
 
 `cargo test -p vti-oidc-provider` (the plan names `cargo nextest run`; `cargo test` is the same tests where nextest is not
-installed). Test names are the behaviour; requirement ids come first where one applies. The door is tested in-process (`tests/door.rs`, `tests/support/`: a fake wallet that signs real documents with `did:key` identities). The sign-in page's QR route, headers and assets are tested in `tests/signin.rs`; its script in `web/signin.test.js`. Stores in tests are
+installed). Test names are the behaviour; requirement ids come first where one applies. The door is tested in-process (`tests/door.rs`, `tests/support/`: a fake wallet that signs real documents with `did:key` identities). The sign-in page's QR route, headers and assets are tested in `tests/signin.rs`; its script in `web/signin.test.js`; the OIDC endpoints in `tests/oidc.rs`, whose small test client (a cookie jar over `tower` `oneshot`) drives the whole flow; sign-in in a real Chrome in `tests/browser.rs` with `tests/browser/drive.mjs` (the only test that sees the headers a browser sends; ignored by default, run with `-- --ignored`, needs Chrome, Node 22 and `openssl`). Stores in tests are
 `vti_common::store::test_fixture` ones; mtime-driven tests set the modification time explicitly.

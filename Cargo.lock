@@ -12811,6 +12811,7 @@ dependencies = [
  "serde_ignored",
  "serde_json",
  "sha2 0.11.3",
+ "subtle",
  "tempfile",
  "tokio",
  "toml",

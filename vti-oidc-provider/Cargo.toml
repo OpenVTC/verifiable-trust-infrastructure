@@ -76,6 +76,8 @@ p256 = { workspace = true }
 # The pairwise `sub`: HMAC-SHA256 under the subject secret (as `vtc-service`).
 hmac = { workspace = true }
 zeroize = { workspace = true }
+# Constant-time comparison of client-secret and PKCE digests (as `vti-common`'s bundle store).
+subtle = { workspace = true }
 axum = { workspace = true }
 affinidi-did-resolver-cache-sdk = { workspace = true }
 trust-tasks-rs = { workspace = true }

@@ -1,7 +1,7 @@
 //! `serve`: build the door from the configuration and run it.
 //!
-//! Task 1b serves the `/v1/trust-tasks` door and `/health`. The OIDC endpoints
-//! are added to [`crate::http::router`] by task 1d.
+//! Task 1b serves the `/v1/trust-tasks` door and `/health`; task 1d merges the
+//! OIDC endpoints ([`crate::op::router`]) into the same router.
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -18,6 +18,8 @@ use crate::config::ProviderConfig;
 use crate::http::{Door, router};
 use crate::keys::ProviderKeyring;
 use crate::oob_host::{HostSettings, OnlyAudience, ProviderOobHost};
+use crate::op::{OpSettings, OpState};
+use crate::signer::TokenKeys;
 use crate::signin::{SigninState, routes as signin_routes};
 use crate::store::ProviderStore;
 
@@ -55,6 +57,10 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
 
     let store = ProviderStore::open(&config.store.data_dir)?;
     let admission = Arc::new(AllowList::new(config.admission.allow_file.clone()));
+    let token_keys = TokenKeys::from_keyring(&ring)?;
+    let subject_secret = ring.subject_secret().clone();
+    let op_store = store.clone();
+    let op_admission = admission.clone();
     let host = ProviderOobHost::new(
         HostSettings {
             service_did: config.identity.service_did.clone(),
@@ -81,7 +87,15 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
         door.clone(),
         config.server.link_host.clone(),
     ));
-    tokio::spawn(sweep_loop(host));
+    let op_state = Arc::new(OpState::new(
+        OpSettings::from_config(&config),
+        op_store,
+        op_admission,
+        token_keys,
+        subject_secret,
+        door.clone(),
+    ));
+    tokio::spawn(sweep_loop(host, op_state.clone()));
 
     let addr: SocketAddr = config.server.listen.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -90,6 +104,7 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
         listener,
         router(door)
             .merge(signin_routes(signin))
+            .merge(crate::op::router(op_state))
             .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async {
@@ -100,12 +115,15 @@ pub async fn run(path: &Path) -> anyhow::Result<()> {
 }
 
 /// Remove ended `auth/oob` requests and expired accepted document ids.
-async fn sweep_loop(host: ProviderOobHost) {
+async fn sweep_loop(host: ProviderOobHost, ops: Arc<OpState>) {
     use vti_oob_server::OobHost;
     loop {
         tokio::time::sleep(SWEEP_EVERY).await;
         if let Err(e) = vti_oob_server::sweep::<OnlyAudience>(host.records()).await {
             tracing::warn!(error = %e, "could not sweep auth/oob requests");
+        }
+        if let Err(e) = ops.sweep().await {
+            tracing::warn!(error = %e, "could not sweep expired OIDC rows");
         }
         if let Err(e) = vti_trust_task_server::accepted_store::sweep_expired(
             host.store().oob_accepted_ids(),

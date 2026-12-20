@@ -13,7 +13,7 @@
 //! the `/v1/trust-tasks` door ([`http`]), the authorization cookie and the
 //! binding of a request to the browser that started it ([`cookie`],
 //! [`binding`]); the ID-token signer and the JWKS ([`signer`]) and the
-//! pairwise subject ([`subject`]). The OIDC endpoints are 1d.
+//! pairwise subject ([`subject`]); and, task 1d, the OIDC endpoints ([`op`]).
 //!
 //! The library target exists so every core is testable without a socket; the
 //! binary is the product.
@@ -27,6 +27,7 @@ pub mod http;
 pub mod keys;
 pub mod keys_cli;
 pub mod oob_host;
+pub mod op;
 pub mod qr;
 pub mod serve;
 pub mod setup;

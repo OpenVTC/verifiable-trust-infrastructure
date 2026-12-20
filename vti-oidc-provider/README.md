@@ -7,12 +7,11 @@ Design: [`docs/05-design-notes/oidc-provider.md`](../docs/05-design-notes/oidc-p
 [`oidc-provider-plan.md`](../docs/05-design-notes/oidc-provider-plan.md). This crate is `publish = false` and not a
 default member of the workspace.
 
-**Status: tasks 1a, 1b, 1b' and 1c.** The configuration, the allow list, the store, the keys and setup are in, and `serve` runs
-the `auth/oob` door (`POST /v1/trust-tasks`) and `/health`. The ID-token signer (ES256, EdDSA, Ed25519; the JWKS with
-`kid` thumbprints and retired keys) and the pairwise subject are in too. The sign-in page (`web/`, a script with no dependencies
-and no build step) and the QR route `GET /signin/qr/<request id>` are in, and `serve` serves them. The OIDC endpoints follow
-(plan task 1d), so no app can sign in yet. Everything below that mentions a client secret or the OIDC endpoints
-applies once they land.
+**Status: tasks 1a, 1b, 1b', 1c and 1d.** The configuration, the allow list, the store, the keys and setup, the `auth/oob`
+door, the ID-token signer and the pairwise subject are in. The sign-in page (`web/`, a script with no dependencies and no
+build step) and the QR route `GET /signin/qr/<request id>` are in, and `serve` serves the page and the OIDC endpoints:
+discovery (`/.well-known/openid-configuration`), `/jwks.json`, `/authorize` and `/authorize/resume`, `/token` and
+`/userinfo`.
 
 ## Operator guide
 
@@ -67,13 +66,20 @@ sign-in until it is fixed; a removed DID is refused at the next step.
 
 `provider.toml` is described in [plan §1.2](../docs/05-design-notes/oidc-provider-plan.md); `setup` writes the `[server]`,
 `[identity]`, `[store]`, `[secrets]` and `[admission]` tables. Add one `[[clients]]` table per app: its `client_id`, the
-SHA-256 of its secret (from `clients new-secret`, which arrives with task 1d), its `redirect_uris` (absolute `https`,
+SHA-256 of its secret (from `vti-oidc-provider clients new-secret`, which prints the secret once and the digest to put here), its `redirect_uris` (absolute `https`,
 no fragment), and optionally `sector_identifier`, `id_token_signed_response_alg` (`ES256`, the default, `EdDSA` or
 `Ed25519`; **never RS256**: an app that accepts only RS256 cannot sign in), `refresh_tokens`, `groups` and `email`.
 
 ```sh
+vti-oidc-provider clients new-secret --client-id app-1     # the secret is shown once; configure the digest
 vti-oidc-provider check --config /etc/vti-oidc-provider/provider.toml
 ```
+
+An app is configured with the issuer (`public_url`; it finds the rest by discovery), its client id and secret, the scopes
+`openid` (and `email` when it wants the synthetic address), PKCE `S256`, and an ID-token algorithm of ES256 or EdDSA
+(never RS256). Admission is asked again at every step, so removing a DID from the allow list stops its next code, token,
+refresh and `/userinfo` answer; an ID token already issued stays valid until it expires (300 s) and an app's own session
+is the app's.
 
 `check` validates every rule (https URLs without a port; redirect URIs; a sector identifier for redirects on several
 hosts; `link_host` apart from the provider's domain; unknown keys refused), opens the allow file, and opens the secret

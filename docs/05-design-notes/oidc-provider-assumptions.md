@@ -4,7 +4,7 @@ Companion to [`oidc-provider-plan.md`](oidc-provider-plan.md) and [`oidc-provide
 says "stop and ask" or leaves a detail open, the implementer makes the most reasonable assumption and records it here,
 with where it is used, the reason, and a same-tier fallback. Each entry is open to correction in review.
 
-Last updated: 2026-12-19 (tasks 1a, 1b).
+Last updated: 2026-12-19 (tasks 1a, 1b, 1b', 1c, 1d and their integration).
 
 **What was investigated, and what was assumed.** Read and checked against the code: the `vti-witness` setup, keyring and
 configuration patterns; the `vtc-service` `keys request` / `refresh` pattern; the template renderer, its validator and the
@@ -344,3 +344,125 @@ Investigated: `vtc-service/admin-ui`'s `oob.ts`, `console-key.ts`, `jcs.ts` and 
 ### P7. Tools
 
 - `cargo nextest` is not installed; `cargo test -p vti-oidc-provider --no-fail-fast` was run (as A12).
+
+## Task 1d (OIDC endpoints)
+
+Investigated: the design note's §3.2, §3.5 and §3.7 rule by rule; the store's atomic primitives; the rate-limit crate's
+`refuse` and `charge`; `vta_signing`'s verifiers. Run: the whole flow in-process, with a fake wallet and a cookie-jar test
+client.
+
+### D1. `/authorize` serves a placeholder sign-in page (resolved by I1)
+
+- **Where:** `op/signin.rs` (removed in the integration merge).
+- **Assumption (as built in 1d):** task 1b' (the real page, its script and the QR route) was built concurrently in
+  another worktree. 1d served a minimal page (a module script `/signin.js`, a CSP allowing own-origin script) so
+  `/authorize` had a response and its headers and cookie could be tested.
+- **Resolved:** in the integration branch `/authorize` serves `signin::page_response` and the placeholder `PAGE`, `CSP`
+  and the `/signin.js` path are gone (see I1).
+
+### D2. Token rows carry the grant; `session_id` is the authorization request id
+
+- **Where:** `store.rs` (`AccessTokenRecord`, `RefreshTokenRecord`), `op/token.rs`.
+- **Assumption:** plan §1.3 lists "session id, client, expiry" for tokens. A refresh lives up to 8 h, far past the
+  authorization request's rows (swept 10 minutes after they expire), and `/userinfo` and refresh need the DID,
+  `auth_time` and `not_after`. The rows therefore carry `did`, `auth_time`, `not_after` and `family_id`; `session_id` is
+  the authorization request id (a label, not a lookup). Ending the provider session ("Not me") does not revoke tokens
+  already issued: they end at their own expiry, or when admission refuses the DID.
+- **Fallback:** keep the grant in a separate `grants` keyspace keyed by the authorization id, kept for 8 h.
+
+### D3. One-shot claims are marker rows; `CodeRecord.used` stays false
+
+- **Where:** `op/rows.rs`.
+- **Assumption:** as A13: the store has no in-place compare-and-set, so a code's use (`<digest>:used`), a refresh token's
+  use (`<digest>:spent`) and an authorization's resume (`<id>:resumed`) are `insert_if_absent` rows, exactly one winner.
+  The plan's "used flag" on the code row is represented by the marker; the field is kept for the row's shape.
+- **Fallback:** a per-keyspace async mutex around read-modify-write.
+
+### D4. Family revocation, and a 2 s race window for refresh
+
+- **Where:** `op/rows.rs`, `op/token.rs`.
+- **Assumption:** every token descends from one code; a spent code presented again revokes the family (RFC 6749
+  §4.1.2), and so does a refresh token presented again. Writing the `fam:<id>` marker first, deleting the rows, and
+  re-checking the marker after inserting a new token leaves nothing live in any interleaving. But the plan also asks that
+  of concurrent refreshes "exactly one succeeds", and a loser that revoked would kill the winner's tokens too (zero
+  succeed). So a spent refresh token presented within 2 s (`REFRESH_RACE_GRACE_SECS`) of its use is refused without
+  revoking; later is a replay and revokes. A refused refresh (DID removed) also revokes its family, so a later
+  re-listing does not revive it.
+- **Fallback:** a grace of 0 (every loser revokes: safest, but a client retry kills its own session) or a longer one.
+
+### D5. `subtle` is added
+
+- **Where:** `Cargo.toml`.
+- **Assumption:** `subtle` is workspace-pinned and has a row in plan §2.3 (constant-time comparison of client-secret and
+  PKCE digests); it was not yet a dependency of the crate. Tier 1; no approval needed.
+- **Fallback:** none needed.
+
+### D6. `TokenKeys::verify_own`
+
+- **Where:** `signer.rs` (task 1c's file; one additive method plus a JWK-to-key helper).
+- **Assumption:** an `id_token_hint` is verified with `vta_signing::verify_jws` (or the `Ed25519`-named verifier) against
+  the key the JWKS publishes under the token's `kid`, current or retired and not yet dropped, with `iss` equal to this
+  issuer and `aud` a registered client. `exp` is not enforced (Core §3.1.2.2). No other JWT is ever verified.
+- **Fallback:** none; it is the rule of the note.
+
+### D7. Details the note leaves open
+
+- **Where:** `op/authorize.rs`, `op/token.rs`, `op/userinfo.rs`, `op/discovery.rs`.
+- **Assumption:** (a) the confirmation page names the app by its `client_id` (there is no display-name setting);
+  (b) a session that exists but fails `max_age`, `prompt=login` or the hint comparison is not used and the wallet starts
+  (or, with `prompt=none`, `login_required`); (c) a session whose DID admission refuses (or cannot answer) is deleted;
+  (d) a sign-in refused by admission at resume redirects `access_denied`; (e) the session-approved approval's `not_after`
+  is the session's end, which is never later than the wallet grant's; (f) `invalid_client` is `401` with
+  `WWW-Authenticate: Basic` when the client tried Basic and `400` otherwise (RFC 6749 §5.2's default); (g) a spent
+  authorization request is deleted on "Not me", on a refused resume and on `access_denied`; (h) `groups` is omitted when
+  empty; (i) the discovery document and JWKS are `Cache-Control: public, max-age=300`; (j) `/userinfo` with the token both
+  in the header and the form is `invalid_request`; (k) a repeated parameter before the client and redirect URI are
+  trusted (`client_id`, `redirect_uri`) is shown on a page; elsewhere it is redirected `invalid_request`; (l) the per-address
+  limit on `/authorize` is charged for every GET and POST, before parsing (the door's burst of 10, then one every 3 s).
+- **Fallback:** each is a local change in the function named.
+
+### D8. `serve` wiring and sweeper
+
+- **Where:** `serve.rs`.
+- **Assumption:** `serve` builds `OpState` from the configuration, the keyring (ID-token keys, subject secret) and the same
+  admission and store the door uses, merges `op::router` into the door's router, and calls `OpState::sweep` in the
+  existing 60 s loop. Authorization rows are swept 10 minutes after they expire (so a code issued at the end of the window
+  can still be exchanged). `keys import` does not reload a running server's keys: restart `serve` after it.
+- **Fallback:** reload the keyring on SIGHUP.
+
+### D9. Tools
+
+- `cargo nextest` is not installed; `cargo test -p vti-oidc-provider --no-fail-fast` ran the same tests.
+
+## Integration of 1b' and 1d
+
+Investigated: both branches' `lib.rs`, `serve.rs` and `/authorize`, `signin::page_response` and its headers, the
+`tests/oidc.rs` client. Run: the 1b' acceptance flow in-process (below), `node --test` on the page script.
+
+### I1. `/authorize` serves the real page; `OpSettings` carries what the page needs
+
+- **Where:** `op/mod.rs` (`OpSettings`), `op/authorize.rs`, `serve.rs`; `op/signin.rs` removed.
+- **Assumption:** `page_response(service_name, service_did, link_host)` needs three values `OpState` did not hold, so
+  `OpSettings` gains `service_did`, `service_name` (from `[identity]`) and `link_host` (from `[server]`), the same
+  configuration values `SigninState` and the door already use. The page keeps 1b's headers (`PAGE_CSP` with
+  `frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff`, `no-referrer`, `Cache-Control: no-store`); the
+  authorization cookie is appended after. The page's assets live only under `/signin/` (`signin::routes`), so there is no
+  `/signin.js` route and the old path is `404`. Pages that are not the sign-in page (confirmation, errors) still go
+  through `errors::html`.
+- **Reason:** keeps `SigninState` and `signin.rs` untouched; one source for the three values.
+- **Fallback:** `OpState` reads `service_did` and `service_name` from `door.host().settings()` and only `link_host` is new.
+
+### I2. The 1b' acceptance test is in-process and does not run the page script
+
+- **Where:** `tests/oidc.rs`, `task_1b_prime_authorize_serves_the_page_and_the_flow_reaches_a_code`.
+- **Assumption:** the test drives `/authorize` (page, headers, cookie), the page's assets, the `request` the script would
+  send (by the fake wallet, with the authorization cookie), the QR route (drawn for the held request, `404` once claimed),
+  the wallet half, `/authorize/resume` and the code exchange, through the one router `serve` builds. The script's own
+  behaviour (JCS, document shape, WebCrypto signing, long-poll and the resume redirect) is covered by
+  `web/signin.test.js`; no browser runs both together.
+- **Reason:** a headless browser is a new tool the plan does not approve (§0.3).
+- **Fallback:** a Playwright or Chrome-driven lane after the maintainer approves the tool.
+
+### I3. Tools
+
+- `cargo nextest` is not installed; `cargo test -p vti-oidc-provider --no-fail-fast` ran the same tests.

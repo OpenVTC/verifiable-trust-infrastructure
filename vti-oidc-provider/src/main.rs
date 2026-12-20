@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
-use vti_oidc_provider::{check, keys_cli, serve, setup};
+use vti_oidc_provider::{check, keys_cli, op, serve, setup};
 
 #[derive(Parser)]
 #[command(
@@ -28,7 +28,7 @@ enum Command {
         #[arg(long, short, default_value = "provider.toml")]
         config: PathBuf,
     },
-    /// Serve the provider: the `auth/oob` door today; the OIDC endpoints arrive with task 1d.
+    /// Serve the provider: the `auth/oob` door and the OIDC endpoints.
     Serve {
         /// The configuration `setup` wrote.
         #[arg(long, short, default_value = "provider.toml")]
@@ -40,6 +40,21 @@ enum Command {
     Keys {
         #[command(subcommand)]
         command: KeysCommand,
+    },
+    /// Manage the registered applications.
+    Clients {
+        #[command(subcommand)]
+        command: ClientsCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ClientsCommand {
+    /// Make a client secret: print it once, with the digest to put in provider.toml.
+    NewSecret {
+        /// The client the secret is for (only to label the printed lines).
+        #[arg(long)]
+        client_id: Option<String>,
     },
 }
 
@@ -121,6 +136,12 @@ async fn main() -> ExitCode {
             print!("{}", setup::TEMPLATE_JSON);
             Ok(())
         }
+        Command::Clients { command } => match command {
+            ClientsCommand::NewSecret { client_id } => {
+                op::clients::run_new_secret(client_id.as_deref());
+                Ok(())
+            }
+        },
         Command::Keys { command } => match command {
             KeysCommand::Request { config, out } => keys_cli::run_request(&config, out).await,
             KeysCommand::Import {

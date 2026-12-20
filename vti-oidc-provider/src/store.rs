@@ -166,26 +166,40 @@ pub struct SessionRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AccessTokenRecord {
-    /// The session digest key it was issued under.
+    /// The authorization request (the grant) it was issued under.
     pub session_id: String,
     /// The client it was issued to.
     pub client_id: String,
     /// Expiry, in Unix seconds.
     pub expires_at: u64,
+    /// The family it belongs to: every token that descends from one code.
+    pub family_id: String,
+    /// The signed-in DID, asked about again at every use.
+    pub did: String,
+    /// When the person authenticated, in Unix seconds.
+    pub auth_time: u64,
+    /// The latest moment the grant can be used (the wallet approval's `not_after`).
+    pub not_after: u64,
 }
 
 /// A refresh token (`refresh_tokens`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefreshTokenRecord {
-    /// The session digest key it was issued under.
+    /// The authorization request (the grant) it was issued under.
     pub session_id: String,
     /// The client it was issued to.
     pub client_id: String,
     /// The rotation family: reuse of a spent member revokes the family.
     pub family_id: String,
-    /// Expiry, in Unix seconds.
+    /// Expiry, in Unix seconds: the family's, never extended by a rotation.
     pub expires_at: u64,
+    /// The signed-in DID, asked about again at every use.
+    pub did: String,
+    /// When the person authenticated, in Unix seconds (kept by every refresh).
+    pub auth_time: u64,
+    /// The latest moment the grant can be used.
+    pub not_after: u64,
 }
 
 /// The provider's keyspaces.

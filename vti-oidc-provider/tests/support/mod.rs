@@ -322,15 +322,8 @@ pub async fn wallet_approves(
     approver: &Party,
     not_after: u64,
 ) -> Reply {
-    let phone = Conn::phone("192.0.2.77");
     let k_a = party(40);
-    let s1 = send(
-        &h.app,
-        &phone,
-        &doc(&k_a, "claim", json!({ "requestId": id }), Some(id)).await,
-    )
-    .await;
-    assert_eq!(s1.status, StatusCode::OK, "{}", s1.body);
+    wallet_claims(h, &k_a, id).await;
     // The browser learns the number.
     let pending = send(
         &h.app,
@@ -348,6 +341,33 @@ pub async fn wallet_approves(
         .as_str()
         .unwrap()
         .to_string();
+    wallet_responds(h, &k_a, id, &k_b.did, &number, approver, not_after).await
+}
+
+/// `claim`: the wallet, holding `k_a`, takes the request `id`.
+pub async fn wallet_claims(h: &Harness, k_a: &Party, id: &str) {
+    let s1 = send(
+        &h.app,
+        &Conn::phone("192.0.2.77"),
+        &doc(k_a, "claim", json!({ "requestId": id }), Some(id)).await,
+    )
+    .await;
+    assert_eq!(s1.status, StatusCode::OK, "{}", s1.body);
+}
+
+/// `prove` and the approving `respond`, once the wallet has claimed `id` and
+/// the person has entered the `number` the page shows. `session_key` is the
+/// DID the browser signed its `request` with.
+pub async fn wallet_responds(
+    h: &Harness,
+    k_a: &Party,
+    id: &str,
+    session_key: &str,
+    number: &str,
+    approver: &Party,
+    not_after: u64,
+) -> Reply {
+    let phone = Conn::phone("192.0.2.77");
     let identify = doc(
         approver,
         "identify",
@@ -358,7 +378,7 @@ pub async fn wallet_approves(
     let s2 = send(
         &h.app,
         &phone,
-        &doc(&k_a, "prove", json!({ "identify": identify }), None).await,
+        &doc(k_a, "prove", json!({ "identify": identify }), None).await,
     )
     .await;
     if s2.status != StatusCode::OK {
@@ -370,7 +390,7 @@ pub async fn wallet_approves(
         json!({
             "requestId": id,
             "decision": "approve",
-            "sessionKey": k_b.did,
+            "sessionKey": session_key,
             "approverKey": k_a.did,
             "origin": ORIGIN,
             "contextDigest": vti_oob_server::context_digest(&s2.body).unwrap(),
@@ -382,7 +402,7 @@ pub async fn wallet_approves(
     send(
         &h.app,
         &phone,
-        &doc(&k_a, "respond", json!({ "grant": grant }), None).await,
+        &doc(k_a, "respond", json!({ "grant": grant }), None).await,
     )
     .await
 }

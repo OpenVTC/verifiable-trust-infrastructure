@@ -168,6 +168,25 @@ jobs:
         if: ${{ !cancelled() }}
         run: cargo test --workspace --exclude vtc-service --exclude vtc-client --doc --no-fail-fast
 
+      # vti-oidc-provider/tests/browser.rs: a real Chrome signs in to the
+      # provider, so the request headers are the browser's and not a test's.
+      # It is `#[ignore]` for machines with no Chrome. The script that drives
+      # Chrome needs Node 22 (WebSocket) and has no packages; openssl and
+      # Chrome come with the runner image. Node is set up here, after the
+      # suite, so nothing above changes.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: ${{ !cancelled() }}
+        with:
+          node-version: "22"
+
+      # The package selection of the suite above, so nothing is rebuilt.
+      - name: The OIDC provider signs in a real Chrome
+        if: ${{ !cancelled() }}
+        run: |
+          google-chrome --version
+          cargo nextest run --profile ci --workspace --exclude vtc-service --exclude vtc-client \
+            --run-ignored only -E 'binary_id(vti-oidc-provider::browser)'
+
   test-vtc:
     name: Test (VTC)
     needs: [fmt, lockfile-self-pins, lockfile-resolves, deny, authz-context-types, tooling-lint, affects]

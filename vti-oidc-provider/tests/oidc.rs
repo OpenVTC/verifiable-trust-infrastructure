@@ -1,0 +1,2088 @@
+//! Task 1d: the OIDC endpoints, in-process, against the fake wallet of task
+//! 1b and a small test client built on `tower` `oneshot` (plan §4, task 1d).
+
+mod support;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use affinidi_rate_limit::KeyedRateLimiterState;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{HeaderMap, Method, Request, StatusCode, header};
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as B64};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use support::*;
+use tower::ServiceExt;
+use vta_sdk::did_secrets::{DidSecretsBundle, SecretEntry};
+use vta_sdk::keys::KeyType;
+use vti_common::auth::session::now_epoch;
+use vti_oidc_provider::admission::{Admission, Decision, Unavailable};
+use vti_oidc_provider::config::{ClientConfig, TokensConfig};
+use vti_oidc_provider::cookie::{AUTHZ_COOKIE, SESSION_COOKIE};
+use vti_oidc_provider::http::{Door, router};
+use vti_oidc_provider::keys::ProviderKeyring;
+use vti_oidc_provider::oob_host::OnlyAudience;
+use vti_oidc_provider::op::rows::digest_hex;
+use vti_oidc_provider::op::{self, OpSettings, OpState};
+use vti_oidc_provider::qr;
+use vti_oidc_provider::signer::TokenKeys;
+use vti_oidc_provider::signin::{PAGE_CSP, SigninState, routes as signin_routes};
+use vti_oidc_provider::store::{AuthzApproval, CodeRecord};
+use vti_oidc_provider::subject::synthetic_email;
+use vti_oob_server::{OobHost, OobRequest, record_key};
+
+const APP: &str = "app-1";
+const APP_CB: &str = "https://app.example.org/oidc/callback";
+const POST_APP: &str = "app-post";
+const POST_CB: &str = "https://other.example.org/cb";
+const PUB: &str = "pub-1";
+const PUB_CB: &str = "https://pub.example.org/cb";
+const SP: &str = "app-sp";
+const SP_SECRET: &str = "a b+c&d/e=f";
+const SECRET: &str = "secret-one-0123456789-0123456789-abcdef";
+const POST_SECRET: &str = "secret-two-0123456789-0123456789-abcdef";
+const VERIFIER: &str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ0123456789";
+const EMAIL_DOMAIN: &str = "users.signin.example.org";
+const IP: &str = "192.0.2.10";
+const LINK_HOST: &str = "link.trustoverip.org";
+
+fn challenge() -> String {
+    B64.encode(Sha256::digest(VERIFIER.as_bytes()))
+}
+
+fn client(id: &str, method: &str, secret: Option<&str>, uri: &str) -> ClientConfig {
+    ClientConfig {
+        client_id: id.into(),
+        client_secret_sha256: secret.map(digest_hex),
+        token_endpoint_auth_method: method.into(),
+        redirect_uris: vec![uri.into()],
+        require_pkce: true,
+        sector_identifier: None,
+        id_token_signed_response_alg: "ES256".into(),
+        refresh_tokens: false,
+        groups: false,
+        email: "none".into(),
+        synthetic_email_domain: None,
+    }
+}
+
+fn clients() -> Vec<ClientConfig> {
+    let mut app = client(APP, "client_secret_basic", Some(SECRET), APP_CB);
+    app.refresh_tokens = true;
+    app.groups = true;
+    app.email = "synthetic".into();
+    app.synthetic_email_domain = Some(EMAIL_DOMAIN.into());
+    let mut post = client(POST_APP, "client_secret_post", Some(POST_SECRET), POST_CB);
+    post.require_pkce = false;
+    post.id_token_signed_response_alg = "Ed25519".into();
+    let public = client(PUB, "none", None, PUB_CB);
+    let sp = client(
+        SP,
+        "client_secret_basic",
+        Some(SP_SECRET),
+        "https://sp.example.org/cb",
+    );
+    vec![app, post, public, sp]
+}
+
+fn bundle() -> DidSecretsBundle {
+    let entry = |frag: &str, kt: KeyType, b: u8| {
+        let mut bytes = kt.multicodec_private().to_vec();
+        bytes.extend_from_slice(&[b; 32]);
+        SecretEntry {
+            key_id: format!("{SERVICE_DID}#{frag}"),
+            key_type: kt,
+            private_key_multibase: multibase::encode(multibase::Base::Base58Btc, bytes),
+        }
+    };
+    DidSecretsBundle {
+        did: SERVICE_DID.into(),
+        secrets: vec![
+            entry("key-0", KeyType::Ed25519, 1),
+            entry("key-1", KeyType::X25519, 2),
+            entry("id-token-es256", KeyType::P256, 3),
+            entry("id-token-eddsa", KeyType::Ed25519, 4),
+        ],
+    }
+}
+
+/// Alice's groups, when a test asks for them.
+struct Grouped(Arc<Switch>);
+
+#[async_trait::async_trait]
+impl Admission for Grouped {
+    fn known(&self, did: &str) -> bool {
+        self.0.known(did)
+    }
+    async fn decide(&self, did: &str) -> Result<Decision, Unavailable> {
+        Ok(match self.0.decide(did).await? {
+            Decision::Admit { subject_key, .. } => Decision::Admit {
+                groups: vec!["staff".into()],
+                subject_key,
+            },
+            refuse => refuse,
+        })
+    }
+}
+
+fn unlimited(host: vti_oidc_provider::oob_host::ProviderOobHost) -> Door {
+    Door::with_limits(
+        host,
+        Vec::new(),
+        KeyedRateLimiterState::new(0, 0),
+        KeyedRateLimiterState::new(0, 0),
+        1_000,
+    )
+    .unwrap()
+}
+
+fn authorize_limited(host: vti_oidc_provider::oob_host::ProviderOobHost) -> Door {
+    Door::with_limits(
+        host,
+        Vec::new(),
+        KeyedRateLimiterState::new(0, 0),
+        KeyedRateLimiterState::per_period(std::time::Duration::from_secs(3600), 2),
+        1_000,
+    )
+    .unwrap()
+}
+
+struct Op {
+    h: Harness,
+    app: Router,
+    st: Arc<OpState>,
+}
+
+fn op() -> Op {
+    build(3600, unlimited, clients(), false)
+}
+
+fn build(
+    session_max_secs: u64,
+    door: fn(vti_oidc_provider::oob_host::ProviderOobHost) -> Door,
+    clients: Vec<ClientConfig>,
+    grouped: bool,
+) -> Op {
+    let h = harness_with(session_max_secs, Some(door));
+    let ring = ProviderKeyring::new(bundle()).unwrap();
+    let admission: Arc<dyn Admission> = if grouped {
+        Arc::new(Grouped(h.admission.clone()))
+    } else {
+        h.admission.clone()
+    };
+    let st = Arc::new(OpState::new(
+        OpSettings {
+            issuer: ORIGIN.into(),
+            tokens: TokensConfig {
+                session_max_secs,
+                ..TokensConfig::default()
+            },
+            clients,
+            service_did: SERVICE_DID.into(),
+            service_name: "Example sign-in".into(),
+            link_host: LINK_HOST.into(),
+        },
+        h.store.clone(),
+        admission,
+        TokenKeys::from_keyring(&ring).unwrap(),
+        ring.subject_secret().clone(),
+        h.door.clone(),
+    ));
+    let signin = Arc::new(SigninState::new(h.door.clone(), LINK_HOST.into()));
+    let app = router(h.door.clone())
+        .merge(signin_routes(signin))
+        .merge(op::router(st.clone()));
+    Op { h, app, st }
+}
+
+// ── a small HTTP client ─────────────────────────────────────────────────────
+
+struct Resp {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Vec<u8>,
+}
+
+impl Resp {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or(Value::Null)
+    }
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+    fn header(&self, name: &str) -> &str {
+        self.headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+    }
+    fn location(&self) -> Option<url::Url> {
+        url::Url::parse(self.headers.get(header::LOCATION)?.to_str().ok()?).ok()
+    }
+    /// A query parameter of the redirect.
+    fn param(&self, name: &str) -> Option<String> {
+        self.location()?
+            .query_pairs()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+    }
+    fn is_no_store(&self) -> bool {
+        self.header("cache-control").contains("no-store") && self.header("pragma") == "no-cache"
+    }
+}
+
+async fn raw(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, String)],
+    body: Option<String>,
+) -> Resp {
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, HOST);
+    for (n, v) in headers {
+        b = b.header(*n, v);
+    }
+    let mut req = b.body(Body::from(body.unwrap_or_default())).unwrap();
+    req.extensions_mut()
+        .insert(ConnectInfo(std::net::SocketAddr::new(
+            IP.parse().unwrap(),
+            50_000,
+        )));
+    let response = app.clone().oneshot(req).await.unwrap();
+    let (status, headers) = (response.status(), response.headers().clone());
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .to_vec();
+    Resp {
+        status,
+        headers,
+        body,
+    }
+}
+
+fn form(fields: &[(&str, &str)]) -> String {
+    url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(fields)
+        .finish()
+}
+
+const FORM: (&str, &str) = ("content-type", "application/x-www-form-urlencoded");
+
+/// A browser: a cookie jar and an address.
+#[derive(Default)]
+struct Browser {
+    jar: BTreeMap<String, String>,
+}
+
+impl Browser {
+    fn absorb(&mut self, set_cookies: impl Iterator<Item = String>) {
+        for c in set_cookies {
+            let (nv, rest) = c.split_once(';').unwrap_or((c.as_str(), ""));
+            let (n, v) = nv.split_once('=').unwrap_or((nv, ""));
+            if rest.contains("Max-Age=0") {
+                self.jar.remove(n);
+            } else {
+                self.jar.insert(n.into(), v.into());
+            }
+        }
+    }
+
+    async fn send(
+        &mut self,
+        op: &Op,
+        method: Method,
+        uri: &str,
+        origin: Option<&str>,
+        body: Option<String>,
+    ) -> Resp {
+        let mut headers: Vec<(&str, String)> = Vec::new();
+        if !self.jar.is_empty() {
+            let cookie = self
+                .jar
+                .iter()
+                .map(|(n, v)| format!("{n}={v}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            headers.push(("cookie", cookie));
+        }
+        if let Some(o) = origin {
+            headers.push(("origin", o.to_string()));
+        }
+        if body.is_some() {
+            headers.push((FORM.0, FORM.1.to_string()));
+        }
+        let r = raw(&op.app, method, uri, &headers, body).await;
+        self.absorb(
+            r.headers
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .map(|v| v.to_str().unwrap().to_string()),
+        );
+        r
+    }
+
+    async fn get(&mut self, op: &Op, uri: &str) -> Resp {
+        self.send(op, Method::GET, uri, None, None).await
+    }
+
+    async fn authorize(&mut self, op: &Op, q: &str) -> Resp {
+        self.get(op, &format!("/authorize?{q}")).await
+    }
+
+    async fn resume_post(&mut self, op: &Op, action: &str) -> Resp {
+        let id = self.jar.get(AUTHZ_COOKIE).cloned().unwrap_or_default();
+        self.send(
+            op,
+            Method::POST,
+            "/authorize/resume",
+            Some(ORIGIN),
+            Some(form(&[("authz_id", &id), ("action", action)])),
+        )
+        .await
+    }
+
+    /// The wallet half: sign the person `who` in for the authorization request
+    /// this browser holds, ending at `not_after`. The browser ends up holding
+    /// the session cookie.
+    async fn wallet(&mut self, op: &Op, who: &Party, not_after: u64) {
+        static SEED: AtomicU8 = AtomicU8::new(100);
+        let k_b = party(SEED.fetch_add(1, Ordering::SeqCst));
+        let authz = self.jar[AUTHZ_COOKIE].clone();
+        let mut conn = Conn::browser(IP, Some(&authz));
+        if let Some(s) = self.jar.get(SESSION_COOKIE) {
+            conn = conn.with_cookie(SESSION_COOKIE, s);
+        }
+        let (reply, id) = request(&op.h, &k_b, &conn).await;
+        let id = id.unwrap_or_else(|| panic!("no request id: {}", reply.body));
+        let approved = wallet_approves(&op.h, &conn, &k_b, &id, who, not_after).await;
+        assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+        let done = redeem(&op.h, &conn, &k_b, &id).await;
+        assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+        self.absorb(done.set_cookies.into_iter());
+    }
+
+    /// `/authorize` through the wallet to the confirmation page.
+    async fn sign_in_as(&mut self, op: &Op, q: &str, who: &Party, not_after: u64) -> Resp {
+        let page = self.authorize(op, q).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+        self.wallet(op, who, not_after).await;
+        self.get(op, "/authorize/resume").await
+    }
+
+    /// Everything, ending with the redirect that carries the code.
+    async fn full(&mut self, op: &Op, q: &str) -> Resp {
+        let alice = op.h.alice.clone();
+        let page = self.sign_in_as(op, q, &alice, now_epoch() + 3600).await;
+        assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+        self.resume_post(op, "continue").await
+    }
+}
+
+/// An authorization query: the defaults, overridden by `over`; an empty value
+/// removes the key.
+fn q(over: &[(&str, &str)]) -> String {
+    let mut m: BTreeMap<&str, String> = BTreeMap::from([
+        ("client_id", APP.to_string()),
+        ("redirect_uri", APP_CB.to_string()),
+        ("response_type", "code".to_string()),
+        ("scope", "openid email".to_string()),
+        ("state", "st-1".to_string()),
+        ("nonce", "n-1".to_string()),
+        ("code_challenge", challenge()),
+        ("code_challenge_method", "S256".to_string()),
+    ]);
+    for (k, v) in over {
+        if v.is_empty() {
+            m.remove(k);
+        } else {
+            m.insert(k, v.to_string());
+        }
+    }
+    form(&m.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>())
+}
+
+fn basic(id: &str, secret: &str) -> (&'static str, String) {
+    let enc = |s: &str| form(&[("v", s)])[2..].to_string();
+    (
+        "authorization",
+        format!(
+            "Basic {}",
+            STANDARD.encode(format!("{}:{}", enc(id), enc(secret)))
+        ),
+    )
+}
+
+async fn token(op: &Op, auth: Option<(&'static str, String)>, fields: &[(&str, &str)]) -> Resp {
+    token_on(&op.app, auth, fields).await
+}
+
+async fn token_on(
+    app: &Router,
+    auth: Option<(&'static str, String)>,
+    fields: &[(&str, &str)],
+) -> Resp {
+    let mut headers = vec![(FORM.0, FORM.1.to_string())];
+    headers.extend(auth);
+    raw(app, Method::POST, "/token", &headers, Some(form(fields))).await
+}
+
+async fn exchange(op: &Op, code: &str) -> Resp {
+    token(
+        op,
+        Some(basic(APP, SECRET)),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", APP_CB),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await
+}
+
+/// A full sign-in and code exchange for the default client.
+async fn tokens(op: &Op, br: &mut Browser) -> Value {
+    let done = br.full(op, &q(&[])).await;
+    let code = done
+        .param("code")
+        .unwrap_or_else(|| panic!("no code: {:?}", done.headers));
+    let r = exchange(op, &code).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    r.json()
+}
+
+fn claims_of(jwt: &str) -> Value {
+    serde_json::from_slice(&B64.decode(jwt.split('.').nth(1).unwrap()).unwrap()).unwrap()
+}
+
+async fn userinfo(op: &Op, access: &str) -> Resp {
+    raw(
+        &op.app,
+        Method::GET,
+        "/userinfo",
+        &[("authorization", format!("Bearer {access}"))],
+        None,
+    )
+    .await
+}
+
+fn in_secs(secs: u64) -> u64 {
+    now_epoch() + secs
+}
+
+// ── discovery, the JWKS, framing ────────────────────────────────────────────
+
+#[tokio::test]
+async fn discovery_says_request_uri_parameter_supported_false() {
+    let op = op();
+    let r = raw(
+        &op.app,
+        Method::GET,
+        "/.well-known/openid-configuration",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.header("content-type").starts_with("application/json"));
+    let d = r.json();
+    assert_eq!(d["issuer"], ORIGIN);
+    assert_eq!(d["request_uri_parameter_supported"], false);
+    assert_eq!(d["request_parameter_supported"], false);
+    assert_eq!(d["claims_parameter_supported"], false);
+    assert_eq!(d["authorization_response_iss_parameter_supported"], true);
+    assert_eq!(d["response_types_supported"], json!(["code"]));
+    assert_eq!(d["response_modes_supported"], json!(["query"]));
+    assert_eq!(d["subject_types_supported"], json!(["pairwise"]));
+    assert_eq!(d["code_challenge_methods_supported"], json!(["S256"]));
+    assert_eq!(
+        d["grant_types_supported"],
+        json!(["authorization_code", "refresh_token"])
+    );
+    assert_eq!(
+        d["id_token_signing_alg_values_supported"],
+        json!(["ES256", "EdDSA", "Ed25519"])
+    );
+    assert!(!d.to_string().contains("RS256") && !d.to_string().contains("implicit"));
+    assert_eq!(d["token_endpoint"], format!("{ORIGIN}/token"));
+    // Without a refresh client the grant is not advertised.
+    let mut only = clients();
+    only[0].refresh_tokens = false;
+    let op = build(3600, unlimited, only, false);
+    let d = raw(
+        &op.app,
+        Method::GET,
+        "/.well-known/openid-configuration",
+        &[],
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(d["grant_types_supported"], json!(["authorization_code"]));
+}
+
+#[tokio::test]
+async fn the_jwks_verifies_the_id_token() {
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    let jwks = raw(&op.app, Method::GET, "/jwks.json", &[], None)
+        .await
+        .json();
+    let id_token = t["id_token"].as_str().unwrap();
+    let kid =
+        serde_json::from_slice::<Value>(&B64.decode(id_token.split('.').next().unwrap()).unwrap())
+            .unwrap()["kid"]
+            .clone();
+    assert!(
+        jwks["keys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|k| k["kid"] == kid)
+    );
+    assert!(op.st.keys().verify_own(id_token, now_epoch()).is_some());
+}
+
+#[tokio::test]
+async fn every_page_refuses_framing() {
+    let op = op();
+    let mut br = Browser::default();
+    let unknown = br.authorize(&op, &q(&[("client_id", "ghost")])).await;
+    let page = br.authorize(&op, &q(&[])).await;
+    br.wallet(&op, &op.h.alice.clone(), in_secs(600)).await;
+    let confirm = br.get(&op, "/authorize/resume").await;
+    for r in [&unknown, &page, &confirm] {
+        assert!(
+            r.header("content-security-policy")
+                .contains("frame-ancestors 'none'")
+        );
+        assert_eq!(r.header("x-frame-options"), "DENY");
+        assert!(
+            r.headers.get("access-control-allow-origin").is_none(),
+            "no CORS on /authorize"
+        );
+    }
+    assert_eq!(
+        (unknown.status, page.status, confirm.status),
+        (StatusCode::BAD_REQUEST, StatusCode::OK, StatusCode::OK)
+    );
+}
+
+/// Plan task 1b' acceptance, in-process: `/authorize` serves the real page; the
+/// page's assets and the QR of the request it opens are served by the same
+/// router; the wallet half ends in the confirmation, a code and tokens. What
+/// stays outside this test is the script itself running (Node tests cover it)
+/// and a real browser (not run).
+#[tokio::test]
+async fn task_1b_prime_authorize_serves_the_page_and_the_flow_reaches_a_code() {
+    let op = op();
+    let mut br = Browser::default();
+
+    // 1. /authorize answers with the real page, its headers and the cookie.
+    let page = br.authorize(&op, &q(&[])).await;
+    assert_eq!(page.status, StatusCode::OK, "{}", page.text());
+    let html = page.text();
+    assert!(html.contains(&format!("data-service-did=\"{SERVICE_DID}\"")));
+    assert!(html.contains(&format!("data-link-host=\"{LINK_HOST}\"")));
+    assert!(html.contains("data-oob-request-id"));
+    assert!(html.contains("data-oob-match-number"));
+    assert!(html.contains("Example sign-in"));
+    assert!(
+        !html.contains("Sign in with your wallet"),
+        "the placeholder is gone"
+    );
+    assert!(
+        !html.contains("src=\"/signin.js\""),
+        "the old script path is gone"
+    );
+    assert_eq!(page.header("content-security-policy"), PAGE_CSP);
+    assert_eq!(page.header("x-frame-options"), "DENY");
+    assert!(page.header("cache-control").contains("no-store"));
+    assert!(page.headers.get("access-control-allow-origin").is_none());
+    assert!(br.jar.contains_key(AUTHZ_COOKIE));
+
+    // 2. The page's script and stylesheet come from the same router.
+    let script = br.get(&op, "/signin/signin.js").await;
+    assert_eq!(script.status, StatusCode::OK);
+    assert!(html.contains("src=\"/signin/signin.js\""));
+    assert_eq!(script.header("content-security-policy"), PAGE_CSP);
+    assert_eq!(
+        br.get(&op, "/signin.js").await.status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        br.get(&op, "/signin/signin.css").await.status,
+        StatusCode::OK
+    );
+
+    // 3. What the script does: open a request with the authorization cookie.
+    let k_b = party(150);
+    let authz = br.jar[AUTHZ_COOKIE].clone();
+    let conn = Conn::browser(IP, Some(&authz));
+    let (reply, id) = request(&op.h, &k_b, &conn).await;
+    let id = id.unwrap_or_else(|| panic!("no request id: {}", reply.body));
+
+    // 4. The QR route draws the trigger link of that request, and only until
+    //    a wallet claims it.
+    let path = format!("/signin/qr/{id}");
+    let qr_page = br.get(&op, &path).await;
+    assert_eq!(qr_page.status, StatusCode::OK, "{}", qr_page.text());
+    let row: OobRequest<OnlyAudience> =
+        op.h.host
+            .records()
+            .get(record_key(&id))
+            .await
+            .unwrap()
+            .expect("the request is stored");
+    let link = qr::link_for(LINK_HOST, SERVICE_DID, &row, now_epoch()).unwrap();
+    assert_eq!(qr_page.text(), qr::qr_svg(&link).unwrap());
+
+    // 5. The wallet approves; the QR is gone; the browser redeems and holds
+    //    the provider session.
+    let approved =
+        wallet_approves(&op.h, &conn, &k_b, &id, &op.h.alice.clone(), in_secs(600)).await;
+    assert_eq!(approved.status, StatusCode::OK, "{}", approved.body);
+    assert_eq!(br.get(&op, &path).await.status, StatusCode::NOT_FOUND);
+    let done = redeem(&op.h, &conn, &k_b, &id).await;
+    assert_eq!(done.status, StatusCode::OK, "{}", done.body);
+    br.absorb(done.set_cookies.into_iter());
+
+    // 6. The page goes to /authorize/resume: the confirmation, then the code.
+    let confirm = br.get(&op, "/authorize/resume").await;
+    assert_eq!(confirm.status, StatusCode::OK, "{}", confirm.text());
+    assert_eq!(confirm.header("x-frame-options"), "DENY");
+    let done = br.resume_post(&op, "continue").await;
+    let code = done
+        .param("code")
+        .unwrap_or_else(|| panic!("no code: {:?}", done.headers));
+    assert_eq!(done.param("state").as_deref(), Some("st-1"));
+    let r = exchange(&op, &code).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+#[tokio::test]
+async fn authorize_is_rate_limited_per_address() {
+    let op = build(3600, authorize_limited, clients(), false);
+    for _ in 0..2 {
+        let r = Browser::default().authorize(&op, &q(&[])).await;
+        assert_ne!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    }
+    let r = Browser::default().authorize(&op, &q(&[])).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+// ── /authorize: parameters and errors ───────────────────────────────────────
+
+#[tokio::test]
+async fn an_unregistered_redirect_uri_is_shown_not_redirected() {
+    let op = op();
+    let mut br = Browser::default();
+    for bad in [
+        "https://evil.example.org/cb",
+        "https://app.example.org/oidc/callback/",
+        "http://app.example.org/oidc/callback",
+    ] {
+        let r = br.authorize(&op, &q(&[("redirect_uri", bad)])).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+        assert!(r.headers.get(header::LOCATION).is_none());
+    }
+    let r = br.authorize(&op, &q(&[("client_id", "ghost")])).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.headers.get(header::LOCATION).is_none());
+}
+
+#[tokio::test]
+async fn oidc_core_3_1_2_1_authorize_accepts_post() {
+    let op = op();
+    let mut br = Browser::default();
+    let r = br
+        .send(&op, Method::POST, "/authorize", None, Some(q(&[])))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert!(br.jar.contains_key(AUTHZ_COOKIE));
+}
+
+#[tokio::test]
+async fn rfc6749_3_1_a_repeated_parameter_is_invalid_request() {
+    let op = op();
+    let r = Browser::default()
+        .authorize(&op, &format!("{}&scope=openid", q(&[])))
+        .await;
+    assert_eq!(r.param("error").as_deref(), Some("invalid_request"));
+    assert_eq!(r.param("state").as_deref(), Some("st-1"));
+    // A repeated client_id cannot be trusted: shown, not redirected.
+    let r = Browser::default()
+        .authorize(&op, &format!("{}&client_id=app-post", q(&[])))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn rfc9207_iss_is_on_success_and_error_redirects() {
+    let op = op();
+    let bad = Browser::default()
+        .authorize(&op, &q(&[("response_type", "token")]))
+        .await;
+    assert_eq!(
+        bad.param("error").as_deref(),
+        Some("unsupported_response_type")
+    );
+    assert_eq!(bad.param("iss").as_deref(), Some(ORIGIN));
+    assert_eq!(bad.status, StatusCode::FOUND);
+    let ok = Browser::default().full(&op, &q(&[])).await;
+    assert_eq!(ok.status, StatusCode::FOUND);
+    assert_eq!(ok.param("iss").as_deref(), Some(ORIGIN));
+    assert_eq!(ok.param("state").as_deref(), Some("st-1"));
+    assert!(ok.param("code").is_some());
+    let scope = Browser::default()
+        .authorize(&op, &q(&[("scope", "email")]))
+        .await;
+    assert_eq!(scope.param("error").as_deref(), Some("invalid_scope"));
+}
+
+#[tokio::test]
+async fn rfc6749_4_1_2_1_a_declined_sign_in_redirects_access_denied_with_state() {
+    let op = op();
+    let mut br = Browser::default();
+    br.authorize(&op, &q(&[])).await;
+    // The page goes to resume when the sign-in ended without approval.
+    let r = br.get(&op, "/authorize/resume").await;
+    assert_eq!(r.param("error").as_deref(), Some("access_denied"));
+    assert_eq!(r.param("state").as_deref(), Some("st-1"));
+    assert_eq!(r.param("iss").as_deref(), Some(ORIGIN));
+    // Once it is gone there is no trusted redirect left: a page.
+    let gone = br.get(&op, "/authorize/resume").await;
+    assert_eq!(gone.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn oidc_core_3_1_2_6_request_and_request_uri_get_their_not_supported_errors() {
+    let op = op();
+    for (param, error) in [
+        ("request", "request_not_supported"),
+        ("request_uri", "request_uri_not_supported"),
+        ("registration", "registration_not_supported"),
+    ] {
+        let r = Browser::default().authorize(&op, &q(&[(param, "x")])).await;
+        assert_eq!(r.param("error").as_deref(), Some(error));
+        assert_eq!(r.param("state").as_deref(), Some("st-1"));
+    }
+}
+
+#[tokio::test]
+async fn oidc_core_3_1_2_6_an_unsupported_response_mode_is_400_without_redirect() {
+    let op = op();
+    let r = Browser::default()
+        .authorize(&op, &q(&[("response_mode", "fragment")]))
+        .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.headers.get(header::LOCATION).is_none());
+}
+
+#[tokio::test]
+async fn oidc_core_15_1_display_locales_acr_values_and_unknown_parameters_cause_no_error() {
+    let op = op();
+    let r = Browser::default()
+        .authorize(
+            &op,
+            &q(&[
+                ("display", "popup"),
+                ("ui_locales", "fr"),
+                ("claims_locales", "fr"),
+                ("acr_values", "x"),
+                ("login_hint", "a"),
+                ("claims", "{}"),
+                ("surprise", "1"),
+                ("prompt", "consent select_account"),
+            ]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+#[tokio::test]
+async fn pkce_s256_is_checked() {
+    let op = op();
+    let mut br = Browser::default();
+    let done = br.full(&op, &q(&[])).await;
+    let code = done.param("code").unwrap();
+    let wrong = token(
+        &op,
+        Some(basic(APP, SECRET)),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", APP_CB),
+            ("code_verifier", &"x".repeat(50)),
+        ],
+    )
+    .await;
+    assert_eq!(wrong.json()["error"], "invalid_grant");
+    // A wrong attempt does not spend the code.
+    assert_eq!(exchange(&op, &code).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_plain_pkce_method_is_refused() {
+    let op = op();
+    for method in ["plain", ""] {
+        let r = Browser::default()
+            .authorize(&op, &q(&[("code_challenge_method", method)]))
+            .await;
+        assert_eq!(
+            r.param("error").as_deref(),
+            Some("invalid_request"),
+            "{method}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rfc7636_4_4_1_a_missing_challenge_for_a_public_client_is_invalid_request() {
+    let op = op();
+    let r = Browser::default()
+        .authorize(
+            &op,
+            &q(&[
+                ("client_id", PUB),
+                ("redirect_uri", PUB_CB),
+                ("code_challenge", ""),
+                ("code_challenge_method", ""),
+            ]),
+        )
+        .await;
+    assert_eq!(r.param("error").as_deref(), Some("invalid_request"));
+    // A confidential client that does not require PKCE may go without.
+    let r = Browser::default()
+        .authorize(
+            &op,
+            &q(&[
+                ("client_id", POST_APP),
+                ("redirect_uri", POST_CB),
+                ("code_challenge", ""),
+                ("code_challenge_method", ""),
+            ]),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK);
+}
+
+// ── the code, the token endpoint ────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_code_works_once() {
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    assert_eq!(t["token_type"], "Bearer");
+    assert!(t["expires_in"].as_u64().unwrap() > 0);
+    let c = claims_of(t["id_token"].as_str().unwrap());
+    assert_eq!(
+        (c["iss"].as_str(), c["aud"].as_str(), c["nonce"].as_str()),
+        (Some(ORIGIN), Some(APP), Some("n-1"))
+    );
+    assert_eq!(c["exp"].as_u64().unwrap() - c["iat"].as_u64().unwrap(), 300);
+    assert!(
+        c.get("acr").is_none()
+            && c.get("amr").is_none()
+            && c.get("azp").is_none()
+            && c.get("at_hash").is_none()
+    );
+}
+
+#[tokio::test]
+async fn the_first_exchange_succeeds_and_the_second_does_not() {
+    let op = op();
+    let done = Browser::default().full(&op, &q(&[])).await;
+    let code = done.param("code").unwrap();
+    assert_eq!(exchange(&op, &code).await.status, StatusCode::OK);
+    let second = exchange(&op, &code).await;
+    assert_eq!(
+        (second.status, second.json()["error"].clone()),
+        (StatusCode::BAD_REQUEST, json!("invalid_grant"))
+    );
+}
+
+#[tokio::test]
+async fn a_reused_code_revokes_its_tokens() {
+    let op = op();
+    let done = Browser::default().full(&op, &q(&[])).await;
+    let code = done.param("code").unwrap();
+    let first = exchange(&op, &code).await.json();
+    let access = first["access_token"].as_str().unwrap().to_string();
+    let refresh = first["refresh_token"].as_str().unwrap().to_string();
+    assert_eq!(userinfo(&op, &access).await.status, StatusCode::OK);
+    assert_eq!(exchange(&op, &code).await.json()["error"], "invalid_grant");
+    assert_eq!(
+        userinfo(&op, &access).await.status,
+        StatusCode::UNAUTHORIZED
+    );
+    let r = token(
+        &op,
+        Some(basic(APP, SECRET)),
+        &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn an_expired_code_is_refused() {
+    let op = op();
+    let done = Browser::default().full(&op, &q(&[])).await;
+    let code = done.param("code").unwrap();
+    let mut rec = op.h.store.code(&code).await.unwrap().unwrap();
+    rec.issued_at = now_epoch() - 120;
+    op.h.store.put_code(&code, &rec).await.unwrap();
+    assert_eq!(exchange(&op, &code).await.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn client_secret_basic_and_post_both_work_as_registered() {
+    let op = op();
+    let mut br = Browser::default();
+    let done = br
+        .full(
+            &op,
+            &q(&[
+                ("client_id", POST_APP),
+                ("redirect_uri", POST_CB),
+                ("code_challenge", ""),
+                ("code_challenge_method", ""),
+            ]),
+        )
+        .await;
+    let code = done.param("code").unwrap();
+    let r = token(
+        &op,
+        None,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", POST_CB),
+            ("client_id", POST_APP),
+            ("client_secret", POST_SECRET),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // The Ed25519 name was asked for and is what the header says.
+    let header = serde_json::from_slice::<Value>(
+        &B64.decode(
+            r.json()["id_token"]
+                .as_str()
+                .unwrap()
+                .split('.')
+                .next()
+                .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(header["alg"], "Ed25519");
+    // Basic works for the Basic client (every other test), and not for the post one.
+    let done = Browser::default()
+        .full(
+            &op,
+            &q(&[
+                ("client_id", POST_APP),
+                ("redirect_uri", POST_CB),
+                ("code_challenge", ""),
+                ("code_challenge_method", ""),
+            ]),
+        )
+        .await;
+    let code = done.param("code").unwrap();
+    let r = token(
+        &op,
+        Some(basic(POST_APP, POST_SECRET)),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", POST_CB),
+        ],
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_client");
+}
+
+#[tokio::test]
+async fn a_wrong_secret_is_refused() {
+    let op = op();
+    let r = token(
+        &op,
+        Some(basic(APP, "not-the-secret")),
+        &[("grant_type", "authorization_code"), ("code", "x")],
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_client");
+    let r = token(
+        &op,
+        Some(basic("ghost", SECRET)),
+        &[("grant_type", "authorization_code"), ("code", "x")],
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_client");
+    // Credentials in the query are refused.
+    let r = raw(
+        &op.app,
+        Method::POST,
+        "/token?client_secret=x",
+        &[(FORM.0, FORM.1.to_string())],
+        Some(form(&[("grant_type", "authorization_code")])),
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_request");
+}
+
+#[tokio::test]
+async fn rfc6749_2_3_1_basic_credentials_are_form_decoded() {
+    let op = op();
+    // Right credentials, a code that does not exist: past authentication.
+    let r = token(
+        &op,
+        Some(basic(SP, SP_SECRET)),
+        &[("grant_type", "authorization_code"), ("code", "nope")],
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+    // The raw text (not form-encoded) is not the secret: `&` ends the value.
+    let undecoded = (
+        "authorization",
+        format!("Basic {}", STANDARD.encode(format!("{SP}:{SP_SECRET}"))),
+    );
+    let r = token(
+        &op,
+        Some(undecoded),
+        &[("grant_type", "authorization_code"), ("code", "nope")],
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_client");
+}
+
+#[tokio::test]
+async fn rfc6749_5_2_invalid_client_over_basic_is_401_with_www_authenticate() {
+    let op = op();
+    let r = token(
+        &op,
+        Some(basic(APP, "wrong")),
+        &[("grant_type", "authorization_code")],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    assert!(r.header("www-authenticate").starts_with("Basic"));
+    let r = token(
+        &op,
+        None,
+        &[
+            ("grant_type", "authorization_code"),
+            ("client_id", POST_APP),
+            ("client_secret", "wrong"),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.headers.get("www-authenticate").is_none());
+}
+
+#[tokio::test]
+async fn oidc_core_3_1_3_2_a_code_issued_to_another_client_is_refused() {
+    let op = op();
+    let done = Browser::default().full(&op, &q(&[])).await;
+    let code = done.param("code").unwrap();
+    let r = token(
+        &op,
+        None,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", APP_CB),
+            ("client_id", POST_APP),
+            ("client_secret", POST_SECRET),
+        ],
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+    // The rightful client can still use it.
+    assert_eq!(exchange(&op, &code).await.status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn rfc9700_2_1_1_a_code_verifier_without_a_challenge_is_refused() {
+    let op = op();
+    let done = Browser::default()
+        .full(
+            &op,
+            &q(&[
+                ("client_id", POST_APP),
+                ("redirect_uri", POST_CB),
+                ("code_challenge", ""),
+                ("code_challenge_method", ""),
+            ]),
+        )
+        .await;
+    let code = done.param("code").unwrap();
+    let r = token(
+        &op,
+        None,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", POST_CB),
+            ("client_id", POST_APP),
+            ("client_secret", POST_SECRET),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn rfc6749_5_1_token_and_userinfo_responses_are_no_store() {
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    let ok = token(
+        &op,
+        Some(basic(APP, SECRET)),
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", t["refresh_token"].as_str().unwrap()),
+        ],
+    )
+    .await;
+    let err = token(
+        &op,
+        Some(basic(APP, "x")),
+        &[("grant_type", "authorization_code")],
+    )
+    .await;
+    let info = userinfo(&op, t["access_token"].as_str().unwrap()).await;
+    let bad = userinfo(&op, "nope").await;
+    let none = raw(&op.app, Method::GET, "/userinfo", &[], None).await;
+    for r in [&ok, &err, &info, &bad, &none] {
+        assert!(r.is_no_store(), "{:?}", r.headers);
+    }
+}
+
+// ── claims, userinfo ────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn userinfo_matches_the_id_token() {
+    let op = build(3600, unlimited, clients(), true);
+    let t = tokens(&op, &mut Browser::default()).await;
+    let c = claims_of(t["id_token"].as_str().unwrap());
+    let info = userinfo(&op, t["access_token"].as_str().unwrap()).await;
+    assert_eq!(info.status, StatusCode::OK);
+    assert!(info.header("content-type").starts_with("application/json"));
+    let u = info.json();
+    for k in ["sub", "email", "groups"] {
+        assert_eq!(u[k], c[k], "{k}");
+    }
+    assert_eq!(c["sub"].as_str().unwrap().len(), 43);
+    assert_ne!(c["sub"], json!(op.h.alice.did));
+    assert_eq!(
+        c["email"],
+        json!(synthetic_email(c["sub"].as_str().unwrap(), EMAIL_DOMAIN))
+    );
+    // A POST with a form body works too.
+    let t2 = t["access_token"].as_str().unwrap();
+    let post = raw(
+        &op.app,
+        Method::POST,
+        "/userinfo",
+        &[(FORM.0, FORM.1.to_string())],
+        Some(form(&[("access_token", t2)])),
+    )
+    .await;
+    assert_eq!(post.json()["sub"], u["sub"]);
+}
+
+#[tokio::test]
+async fn email_verified_is_never_sent() {
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    assert!(
+        claims_of(t["id_token"].as_str().unwrap())
+            .get("email_verified")
+            .is_none()
+    );
+    let u = userinfo(&op, t["access_token"].as_str().unwrap())
+        .await
+        .json();
+    assert!(u.get("email_verified").is_none());
+    for k in ["name", "preferred_username"] {
+        assert!(u.get(k).is_none());
+    }
+}
+
+#[tokio::test]
+async fn groups_come_only_from_the_allow_list() {
+    let op = build(3600, unlimited, clients(), true);
+    let t = tokens(&op, &mut Browser::default()).await;
+    assert_eq!(
+        claims_of(t["id_token"].as_str().unwrap())["groups"],
+        json!(["staff"])
+    );
+    // A client not configured for groups gets none, whatever the list says.
+    let done = Browser::default()
+        .full(
+            &op,
+            &q(&[
+                ("client_id", POST_APP),
+                ("redirect_uri", POST_CB),
+                ("code_challenge", ""),
+                ("code_challenge_method", ""),
+            ]),
+        )
+        .await;
+    let r = token(
+        &op,
+        None,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &done.param("code").unwrap()),
+            ("redirect_uri", POST_CB),
+            ("client_id", POST_APP),
+            ("client_secret", POST_SECRET),
+        ],
+    )
+    .await;
+    assert!(
+        claims_of(r.json()["id_token"].as_str().unwrap())
+            .get("groups")
+            .is_none()
+    );
+    // Without the list, none.
+    let plain = op_tokens_no_groups().await;
+    assert!(plain.get("groups").is_none());
+}
+
+async fn op_tokens_no_groups() -> Value {
+    let op = op();
+    claims_of(
+        tokens(&op, &mut Browser::default()).await["id_token"]
+            .as_str()
+            .unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn oidc_core_2_auth_time_is_always_present() {
+    let op = op();
+    let before = now_epoch();
+    let t = tokens(&op, &mut Browser::default()).await;
+    let at = claims_of(t["id_token"].as_str().unwrap())["auth_time"]
+        .as_u64()
+        .unwrap();
+    assert!(at >= before && at <= now_epoch());
+}
+
+#[tokio::test]
+async fn rfc6750_3_userinfo_401s_carry_www_authenticate() {
+    let op = op();
+    let none = raw(&op.app, Method::GET, "/userinfo", &[], None).await;
+    assert_eq!(none.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(none.header("www-authenticate"), "Bearer");
+    let bad = userinfo(&op, "not-a-token").await;
+    assert_eq!(bad.status, StatusCode::UNAUTHORIZED);
+    assert!(
+        bad.header("www-authenticate")
+            .contains("error=\"invalid_token\"")
+    );
+}
+
+#[tokio::test]
+async fn rfc6750_2_3_a_query_access_token_is_refused() {
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    let r = raw(
+        &op.app,
+        Method::GET,
+        &format!(
+            "/userinfo?access_token={}",
+            t["access_token"].as_str().unwrap()
+        ),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(r.header("www-authenticate").contains("invalid_request"));
+}
+
+// ── admission at every step ─────────────────────────────────────────────────
+
+#[tokio::test]
+async fn vti_ses_021_a_did_removed_from_the_allow_list_gets_no_code() {
+    let op = op();
+    let mut br = Browser::default();
+    let alice = op.h.alice.clone();
+    br.sign_in_as(&op, &q(&[]), &alice, in_secs(3600)).await;
+    op.h.admission.remove(&alice.did);
+    let r = br.resume_post(&op, "continue").await;
+    assert_eq!(r.param("error").as_deref(), Some("access_denied"));
+    assert!(r.param("code").is_none());
+    // And one removed between the code and the exchange gets no token.
+    op.h.admission.admit(&alice.did);
+    let done = Browser::default().full(&op, &q(&[])).await;
+    op.h.admission.remove(&alice.did);
+    assert_eq!(
+        exchange(&op, &done.param("code").unwrap()).await.json()["error"],
+        "invalid_grant"
+    );
+}
+
+#[tokio::test]
+async fn vti_ses_022_a_did_removed_from_the_allow_list_gets_no_refresh() {
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    op.h.admission.remove(&op.h.alice.did);
+    let r = token(
+        &op,
+        Some(basic(APP, SECRET)),
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", t["refresh_token"].as_str().unwrap()),
+        ],
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+    // Re-listing does not revive the refresh token.
+    op.h.admission.admit(&op.h.alice.did);
+    let r = token(
+        &op,
+        Some(basic(APP, SECRET)),
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", t["refresh_token"].as_str().unwrap()),
+        ],
+    )
+    .await;
+    assert_eq!(r.json()["error"], "invalid_grant");
+}
+
+#[tokio::test]
+async fn vti_ses_021_userinfo_refuses_a_removed_did() {
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    let access = t["access_token"].as_str().unwrap();
+    assert_eq!(userinfo(&op, access).await.status, StatusCode::OK);
+    op.h.admission.remove(&op.h.alice.did);
+    assert_eq!(userinfo(&op, access).await.status, StatusCode::UNAUTHORIZED);
+    op.h.admission.set_down(true);
+    op.h.admission.admit(&op.h.alice.did);
+    assert_eq!(
+        userinfo(&op, access).await.status,
+        StatusCode::UNAUTHORIZED,
+        "unavailable is a refusal"
+    );
+}
+
+// ── refresh ─────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn oidc_core_12_2_a_refreshed_id_token_keeps_sub_and_auth_time_and_has_no_nonce() {
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    let first = claims_of(t["id_token"].as_str().unwrap());
+    assert!(first.get("nonce").is_some());
+    let r = token(
+        &op,
+        Some(basic(APP, SECRET)),
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", t["refresh_token"].as_str().unwrap()),
+        ],
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let next = r.json();
+    let c = claims_of(next["id_token"].as_str().unwrap());
+    for k in ["iss", "sub", "aud", "auth_time", "email"] {
+        assert_eq!(c[k], first[k], "{k}");
+    }
+    assert!(c.get("nonce").is_none());
+    assert_ne!(next["refresh_token"], t["refresh_token"]);
+    // Within the race window a spent token is only refused.
+    let spent = t["refresh_token"].as_str().unwrap();
+    let quick = token(
+        &op,
+        Some(basic(APP, SECRET)),
+        &[("grant_type", "refresh_token"), ("refresh_token", spent)],
+    )
+    .await;
+    assert_eq!(quick.json()["error"], "invalid_grant");
+    // Later it is reuse: refused, and the family goes with it.
+    let marker = vti_oidc_provider::op::rows::Marker {
+        until: in_secs(600),
+        at: now_epoch() - 60,
+    };
+    op.h.store
+        .refresh_tokens()
+        .insert(format!("{}:spent", digest_hex(spent)), &marker)
+        .await
+        .unwrap();
+    let again = token(
+        &op,
+        Some(basic(APP, SECRET)),
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", t["refresh_token"].as_str().unwrap()),
+        ],
+    )
+    .await;
+    assert_eq!(again.json()["error"], "invalid_grant");
+    let successor = token(
+        &op,
+        Some(basic(APP, SECRET)),
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", next["refresh_token"].as_str().unwrap()),
+        ],
+    )
+    .await;
+    assert_eq!(successor.json()["error"], "invalid_grant");
+    assert_eq!(
+        userinfo(&op, next["access_token"].as_str().unwrap())
+            .await
+            .status,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn vti_ses_030_concurrent_refreshes_succeed_once() {
+    let op = op();
+    let t = tokens(&op, &mut Browser::default()).await;
+    let refresh = t["refresh_token"].as_str().unwrap().to_string();
+    let mut set = tokio::task::JoinSet::new();
+    for _ in 0..6 {
+        let (app, refresh) = (op.app.clone(), refresh.clone());
+        set.spawn(async move {
+            token_on(
+                &app,
+                Some(basic(APP, SECRET)),
+                &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+            )
+            .await
+            .status
+        });
+    }
+    let mut ok = 0;
+    while let Some(status) = set.join_next().await {
+        if status.unwrap() == StatusCode::OK {
+            ok += 1;
+        }
+    }
+    assert_eq!(ok, 1);
+}
+
+#[tokio::test]
+async fn refresh_never_goes_past_not_after() {
+    let op = op();
+    let mut br = Browser::default();
+    let alice = op.h.alice.clone();
+    br.sign_in_as(&op, &q(&[]), &alice, in_secs(100)).await;
+    let done = br.resume_post(&op, "continue").await;
+    let t = exchange(&op, &done.param("code").unwrap()).await.json();
+    assert!(t["expires_in"].as_u64().unwrap() <= 100);
+    let rec =
+        op.h.store
+            .refresh(t["refresh_token"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(rec.expires_at <= rec.not_after && rec.not_after <= in_secs(100));
+    let acc =
+        op.h.store
+            .access(t["access_token"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(acc.expires_at <= acc.not_after);
+}
+
+// ── the provider session, prompt, max_age, id_token_hint ────────────────────
+
+#[tokio::test]
+async fn oidc_core_3_1_2_1_prompt_none_with_another_value_is_invalid_request() {
+    let op = op();
+    let r = Browser::default()
+        .authorize(&op, &q(&[("prompt", "none login")]))
+        .await;
+    assert_eq!(r.param("error").as_deref(), Some("invalid_request"));
+}
+
+#[tokio::test]
+async fn oidc_core_3_1_2_1_prompt_none_without_a_session_is_login_required() {
+    let op = op();
+    let r = Browser::default()
+        .authorize(&op, &q(&[("prompt", "none")]))
+        .await;
+    assert_eq!(r.param("error").as_deref(), Some("login_required"));
+    assert_eq!(r.param("state").as_deref(), Some("st-1"));
+    assert!(
+        r.headers.get(header::SET_COOKIE).is_none(),
+        "no page, no cookie"
+    );
+}
+
+#[tokio::test]
+async fn oidc_core_3_1_2_1_prompt_none_with_a_session_issues_a_code_with_the_original_auth_time() {
+    let op = op();
+    let mut br = Browser::default();
+    br.full(&op, &q(&[])).await;
+    // Age the session so the original auth_time is told apart from "now".
+    let cookie = br.jar[SESSION_COOKIE].clone();
+    let mut s =
+        op.h.store
+            .live_session(&cookie, now_epoch())
+            .await
+            .unwrap()
+            .unwrap();
+    s.auth_time = now_epoch() - 500;
+    let original = s.auth_time;
+    op.h.store.put_session(&cookie, &s).await.unwrap();
+    let r = br.authorize(&op, &q(&[("prompt", "none")])).await;
+    assert_eq!(r.status, StatusCode::FOUND);
+    let code = r.param("code").expect("a code");
+    assert_eq!(r.param("iss").as_deref(), Some(ORIGIN));
+    let t = exchange(&op, &code).await.json();
+    assert_eq!(
+        claims_of(t["id_token"].as_str().unwrap())["auth_time"],
+        json!(original)
+    );
+    assert_eq!(claims_of(t["id_token"].as_str().unwrap())["nonce"], "n-1");
+}
+
+#[tokio::test]
+async fn oidc_core_3_1_2_6_prompt_none_for_a_client_not_confirmed_in_the_session_is_consent_required()
+ {
+    let op = op();
+    let mut br = Browser::default();
+    br.full(&op, &q(&[])).await;
+    let r = br
+        .authorize(
+            &op,
+            &q(&[
+                ("client_id", POST_APP),
+                ("redirect_uri", POST_CB),
+                ("prompt", "none"),
+            ]),
+        )
+        .await;
+    assert_eq!(r.param("error").as_deref(), Some("consent_required"));
+    // Its own confirmation, without the wallet, and then prompt=none works.
+    let r = br
+        .authorize(
+            &op,
+            &q(&[("client_id", POST_APP), ("redirect_uri", POST_CB)]),
+        )
+        .await;
+    assert_eq!(r.header("location"), "/authorize/resume");
+    assert_eq!(
+        br.get(&op, "/authorize/resume").await.status,
+        StatusCode::OK
+    );
+    let done = br.resume_post(&op, "continue").await;
+    assert!(done.param("code").is_some());
+    let r = br
+        .authorize(
+            &op,
+            &q(&[
+                ("client_id", POST_APP),
+                ("redirect_uri", POST_CB),
+                ("prompt", "none"),
+            ]),
+        )
+        .await;
+    assert!(r.param("code").is_some(), "{:?}", r.headers);
+}
+
+#[tokio::test]
+async fn a_session_approval_uses_the_first_and_only_compare_and_set() {
+    let op = op();
+    let mut br = Browser::default();
+    br.full(&op, &q(&[])).await;
+    br.authorize(&op, &q(&[])).await;
+    let id = br.jar[AUTHZ_COOKIE].clone();
+    let first =
+        op.h.store
+            .authz_approval(&id)
+            .await
+            .unwrap()
+            .expect("approved from the session");
+    assert_eq!(first.did, op.h.alice.did);
+    let other = AuthzApproval {
+        did: "did:key:z6MkOther".into(),
+        not_after: in_secs(60),
+        auth_time: 1,
+    };
+    assert!(!op.h.store.approve_authz(&id, &other).await.unwrap());
+    assert_eq!(
+        op.h.store.authz_approval(&id).await.unwrap().unwrap(),
+        first
+    );
+    // The door refuses a wallet sign-in for an authorization already approved.
+    let (reply, rid) = request(&op.h, &party(77), &Conn::browser(IP, Some(&id))).await;
+    assert!(rid.is_none(), "{}", reply.body);
+}
+
+#[tokio::test]
+async fn resume_post_without_origin_or_with_another_authorization_id_is_refused() {
+    let op = op();
+    let mut br = Browser::default();
+    let alice = op.h.alice.clone();
+    br.sign_in_as(&op, &q(&[]), &alice, in_secs(600)).await;
+    let id = br.jar[AUTHZ_COOKIE].clone();
+    let body = |authz: &str| form(&[("authz_id", authz), ("action", "continue")]);
+    let no_origin = br
+        .send(
+            &op,
+            Method::POST,
+            "/authorize/resume",
+            None,
+            Some(body(&id)),
+        )
+        .await;
+    let wrong_origin = br
+        .send(
+            &op,
+            Method::POST,
+            "/authorize/resume",
+            Some("https://evil.example.org"),
+            Some(body(&id)),
+        )
+        .await;
+    let other_id = br
+        .send(
+            &op,
+            Method::POST,
+            "/authorize/resume",
+            Some(ORIGIN),
+            Some(body(&vti_oidc_provider::cookie::new_authz_id())),
+        )
+        .await;
+    for r in [&no_origin, &wrong_origin, &other_id] {
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+        assert!(r.param("code").is_none());
+    }
+    // None of those spent it.
+    assert!(
+        br.resume_post(&op, "continue")
+            .await
+            .param("code")
+            .is_some()
+    );
+    // Nor can it be used twice.
+    assert_ne!(
+        br.resume_post(&op, "continue").await.status,
+        StatusCode::FOUND
+    );
+}
+
+/// The `Origin` a browser sends on a same-origin form POST from a page served
+/// with `Referrer-Policy: policy` (Fetch, "append a request `Origin` header":
+/// under `no-referrer` the serialized origin is `null`, also for a same-origin
+/// request; every other policy keeps the origin). This is what Chrome did
+/// when the confirmation page said `no-referrer`.
+fn browser_origin_for(policy: &str) -> &'static str {
+    if policy == "no-referrer" {
+        "null"
+    } else {
+        ORIGIN
+    }
+}
+
+#[tokio::test]
+async fn continue_works_with_the_origin_a_browser_sends_for_the_pages_referrer_policy() {
+    // Review of #3449 (must fix): Chrome sent `Origin: null` from the
+    // confirmation page, and `resume_post` refused it (403). Every other test
+    // sets `Origin` by hand. A real-Chrome test is a separate piece of work;
+    // see `vti-oidc-provider/CLAUDE.md` (real-browser test).
+    let op = op();
+    let mut br = Browser::default();
+    let alice = op.h.alice.clone();
+    let page = br.sign_in_as(&op, &q(&[]), &alice, in_secs(600)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(page.text().contains("<form"));
+    // `same-origin` still sends no referrer to the app (and none cross-origin).
+    assert_eq!(page.header("referrer-policy"), "same-origin");
+    let origin = browser_origin_for(page.header("referrer-policy"));
+    assert_eq!(origin, ORIGIN, "the browser sends the real origin");
+    let id = br.jar[AUTHZ_COOKIE].clone();
+    let body = form(&[("authz_id", &id), ("action", "continue")]);
+
+    // A literal `null` is refused, and does not spend the sign-in.
+    let null = br
+        .send(
+            &op,
+            Method::POST,
+            "/authorize/resume",
+            Some("null"),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(null.status, StatusCode::FORBIDDEN);
+    assert!(null.param("code").is_none());
+
+    // What the browser sends for the page's own policy goes through.
+    let done = br
+        .send(
+            &op,
+            Method::POST,
+            "/authorize/resume",
+            Some(origin),
+            Some(body),
+        )
+        .await;
+    assert_eq!(done.status, StatusCode::FOUND, "{}", done.text());
+    assert!(done.param("code").is_some());
+}
+
+#[tokio::test]
+async fn every_page_with_a_form_sends_referrer_policy_same_origin() {
+    // Review of #3449: any page that posts a form needs the same policy. The
+    // provider's pages and their policies: the confirmation page is the only
+    // one with a `<form>` (the sign-in page and the link page post nothing:
+    // the script uses `fetch`, whose mode is `cors`, so `Origin` is real).
+    let op = op();
+    let mut br = Browser::default();
+    let alice = op.h.alice.clone();
+    let confirm = br.sign_in_as(&op, &q(&[]), &alice, in_secs(600)).await;
+    let pages = [
+        ("/authorize/resume", confirm),
+        ("/link", br.get(&op, "/link").await),
+        (
+            "/authorize/resume (gone)",
+            Browser::default().get(&op, "/authorize/resume").await,
+        ),
+    ];
+    for (name, r) in &pages {
+        let has_form = r.text().contains("<form");
+        let policy = r.header("referrer-policy");
+        if has_form {
+            assert_eq!(policy, "same-origin", "{name} posts a form");
+        } else {
+            assert!(
+                policy == "no-referrer" || policy == "same-origin",
+                "{name}: {policy}"
+            );
+        }
+    }
+    // The sign-in page itself (served by /authorize) posts nothing and keeps no-referrer.
+    let mut fresh = Browser::default();
+    let signin = fresh.authorize(&op, &q(&[])).await;
+    assert_eq!(signin.status, StatusCode::OK);
+    assert!(!signin.text().contains("<form"));
+    assert_eq!(signin.header("referrer-policy"), "no-referrer");
+}
+
+#[tokio::test]
+async fn oidc_core_3_1_2_1_prompt_login_and_max_age_0_need_the_wallet_again() {
+    let op = op();
+    let mut br = Browser::default();
+    br.full(&op, &q(&[])).await;
+    for over in [("prompt", "login"), ("max_age", "0")] {
+        let r = br.authorize(&op, &q(&[over])).await;
+        assert_eq!(
+            r.status,
+            StatusCode::OK,
+            "{over:?}: the sign-in page, not the confirmation"
+        );
+    }
+    let r = br
+        .authorize(&op, &q(&[("prompt", "none"), ("max_age", "0")]))
+        .await;
+    assert_eq!(r.param("error").as_deref(), Some("login_required"));
+    // max_age against the session's auth_time.
+    let cookie = br.jar[SESSION_COOKIE].clone();
+    let mut s =
+        op.h.store
+            .live_session(&cookie, now_epoch())
+            .await
+            .unwrap()
+            .unwrap();
+    s.auth_time = now_epoch() - 100;
+    op.h.store.put_session(&cookie, &s).await.unwrap();
+    assert_eq!(
+        br.authorize(&op, &q(&[("max_age", "10")])).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        br.authorize(&op, &q(&[("max_age", "10"), ("prompt", "none")]))
+            .await
+            .param("error")
+            .as_deref(),
+        Some("login_required")
+    );
+    assert!(
+        br.authorize(&op, &q(&[("max_age", "10000"), ("prompt", "none")]))
+            .await
+            .param("code")
+            .is_some()
+    );
+}
+
+/// An ID token for `who` for the default client.
+async fn token_for(op: &Op, who: &Party) -> String {
+    let mut br = Browser::default();
+    let page = br.sign_in_as(op, &q(&[]), who, in_secs(600)).await;
+    assert_eq!(page.status, StatusCode::OK);
+    let done = br.resume_post(op, "continue").await;
+    exchange(op, &done.param("code").unwrap()).await.json()["id_token"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn oidc_core_3_1_2_2_an_id_token_hint_is_compared_in_its_own_aud_sector() {
+    let op = op();
+    let mut br = Browser::default();
+    let hint = {
+        let done = br.full(&op, &q(&[])).await;
+        exchange(&op, &done.param("code").unwrap()).await.json()["id_token"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // For another client (another sector), the hint's `sub` is the one for
+    // app-1's sector: it matches the same person all the same.
+    let r = br
+        .authorize(
+            &op,
+            &q(&[
+                ("client_id", POST_APP),
+                ("redirect_uri", POST_CB),
+                ("id_token_hint", &hint),
+                ("prompt", "none"),
+            ]),
+        )
+        .await;
+    assert_eq!(
+        r.param("error").as_deref(),
+        Some("consent_required"),
+        "{:?}",
+        r.headers
+    );
+    let r = br
+        .authorize(
+            &op,
+            &q(&[
+                ("client_id", POST_APP),
+                ("redirect_uri", POST_CB),
+                ("id_token_hint", &hint),
+            ]),
+        )
+        .await;
+    assert_eq!(
+        r.header("location"),
+        "/authorize/resume",
+        "the session answered it"
+    );
+}
+
+#[tokio::test]
+async fn oidc_core_3_1_2_2_an_id_token_hint_for_another_subject_is_login_required() {
+    let op = op();
+    let bob = party(22);
+    op.h.admission.admit(&bob.did);
+    let bobs = token_for(&op, &bob).await;
+    // Alice holds a session; the hint names Bob.
+    let mut br = Browser::default();
+    br.full(&op, &q(&[])).await;
+    let r = br
+        .authorize(&op, &q(&[("id_token_hint", &bobs), ("prompt", "none")]))
+        .await;
+    assert_eq!(r.param("error").as_deref(), Some("login_required"));
+    // And if Alice signs in with the wallet for Bob's hint, resume says so.
+    let alice = op.h.alice.clone();
+    let mut fresh = Browser::default();
+    let page = fresh.authorize(&op, &q(&[("id_token_hint", &bobs)])).await;
+    assert_eq!(page.status, StatusCode::OK);
+    fresh.wallet(&op, &alice, in_secs(600)).await;
+    let r = fresh.get(&op, "/authorize/resume").await;
+    assert_eq!(r.param("error").as_deref(), Some("login_required"));
+}
+
+#[tokio::test]
+async fn oidc_core_3_1_2_2_an_id_token_hint_not_signed_here_is_refused() {
+    let op = op();
+    // Signed by another provider's keys, same claims shape.
+    let other = {
+        let mut b = bundle();
+        for (i, s) in b.secrets.iter_mut().enumerate() {
+            let mut bytes = s.key_type.multicodec_private().to_vec();
+            bytes.extend_from_slice(&[9 + i as u8; 32]);
+            s.private_key_multibase = multibase::encode(multibase::Base::Base58Btc, bytes);
+        }
+        TokenKeys::from_keyring(&ProviderKeyring::new(b).unwrap()).unwrap()
+    };
+    let claims = json!({"iss": ORIGIN, "sub": "x", "aud": APP, "exp": 1, "iat": 1});
+    let forged = other.signer("ES256").unwrap().sign(&claims).await.unwrap();
+    for hint in [forged.as_str(), "not.a.jwt", "x"] {
+        let r = Browser::default()
+            .authorize(&op, &q(&[("id_token_hint", hint)]))
+            .await;
+        assert_eq!(
+            r.param("error").as_deref(),
+            Some("invalid_request"),
+            "{hint}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_id_token_hint_whose_aud_is_no_registered_client_is_invalid_request() {
+    let op = op();
+    let claims = json!({"iss": ORIGIN, "sub": "x", "aud": "ghost", "exp": 1, "iat": 1});
+    let signed = op
+        .st
+        .keys()
+        .signer("ES256")
+        .unwrap()
+        .sign(&claims)
+        .await
+        .unwrap();
+    let r = Browser::default()
+        .authorize(&op, &q(&[("id_token_hint", &signed)]))
+        .await;
+    assert_eq!(r.param("error").as_deref(), Some("invalid_request"));
+}
+
+#[tokio::test]
+async fn the_session_never_outlives_not_after() {
+    let op = op();
+    let mut br = Browser::default();
+    let alice = op.h.alice.clone();
+    br.sign_in_as(&op, &q(&[]), &alice, in_secs(120)).await;
+    let s =
+        op.h.store
+            .live_session(&br.jar[SESSION_COOKIE], now_epoch())
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(s.ends_at <= in_secs(120));
+    // Past its end the row is not a session.
+    assert!(
+        op.h.store
+            .live_session(&br.jar[SESSION_COOKIE], s.ends_at)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // And an approval past not_after is not honoured at resume.
+    br.authorize(&op, &q(&[])).await;
+    let id = br.jar[AUTHZ_COOKIE].clone();
+    op.h.store
+        .authz_requests()
+        .remove(format!("{id}:approval"))
+        .await
+        .unwrap();
+    let old = AuthzApproval {
+        did: alice.did.clone(),
+        not_after: now_epoch() - 1,
+        auth_time: now_epoch() - 10,
+    };
+    op.h.store.approve_authz(&id, &old).await.unwrap();
+    assert_eq!(
+        br.get(&op, "/authorize/resume")
+            .await
+            .param("error")
+            .as_deref(),
+        Some("access_denied")
+    );
+}
+
+#[tokio::test]
+async fn not_me_ends_the_session_and_redirects_access_denied() {
+    let op = op();
+    let mut br = Browser::default();
+    let alice = op.h.alice.clone();
+    br.sign_in_as(&op, &q(&[]), &alice, in_secs(600)).await;
+    let session = br.jar[SESSION_COOKIE].clone();
+    let r = br.resume_post(&op, "not_me").await;
+    assert_eq!(r.param("error").as_deref(), Some("access_denied"));
+    assert_eq!(r.param("state").as_deref(), Some("st-1"));
+    assert_eq!(r.param("iss").as_deref(), Some(ORIGIN));
+    assert!(r.param("code").is_none());
+    assert!(
+        op.h.store
+            .live_session(&session, now_epoch())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!br.jar.contains_key(SESSION_COOKIE));
+    let r = br.authorize(&op, &q(&[("prompt", "none")])).await;
+    assert_eq!(r.param("error").as_deref(), Some("login_required"));
+}
+
+#[tokio::test]
+async fn session_max_secs_0_means_no_session() {
+    let op = build(0, unlimited, clients(), false);
+    let mut br = Browser::default();
+    let done = br.full(&op, &q(&[])).await;
+    assert!(done.param("code").is_some());
+    assert!(!br.jar.contains_key(SESSION_COOKIE));
+    let r = br.authorize(&op, &q(&[("prompt", "none")])).await;
+    assert_eq!(r.param("error").as_deref(), Some("login_required"));
+    assert_eq!(
+        br.authorize(&op, &q(&[])).await.status,
+        StatusCode::OK,
+        "the wallet again"
+    );
+}
+
+// ── the flow, end to end, and the sweeper ───────────────────────────────────
+
+#[tokio::test]
+async fn a_full_flow_with_a_test_client_completes() {
+    let op = op();
+    let mut br = Browser::default();
+    let t = tokens(&op, &mut br).await;
+    let c = claims_of(t["id_token"].as_str().unwrap());
+    assert_eq!(c["aud"], APP);
+    let info = userinfo(&op, t["access_token"].as_str().unwrap())
+        .await
+        .json();
+    assert_eq!(info["sub"], c["sub"]);
+    // One sector, one subject: a second sign-in gives the same one.
+    let again = tokens(&op, &mut Browser::default()).await;
+    assert_eq!(
+        claims_of(again["id_token"].as_str().unwrap())["sub"],
+        c["sub"]
+    );
+}
+
+#[tokio::test]
+async fn the_sweeper_removes_what_has_expired() {
+    let op = op();
+    let done = Browser::default().full(&op, &q(&[])).await;
+    let code = done.param("code").unwrap();
+    assert_eq!(op.st.sweep().await.unwrap(), 0, "nothing is expired yet");
+    let mut rec = op.h.store.code(&code).await.unwrap().unwrap();
+    rec.issued_at = now_epoch() - 10_000;
+    op.h.store.put_code(&code, &rec).await.unwrap();
+    assert!(op.st.sweep().await.unwrap() >= 1);
+    assert!(op.h.store.code(&code).await.unwrap().is_none());
+    let _ = CodeRecord {
+        authz_request_id: String::new(),
+        issued_at: 0,
+        used: false,
+    };
+}

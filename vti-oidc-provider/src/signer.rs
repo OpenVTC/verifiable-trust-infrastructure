@@ -23,7 +23,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde_json::{Map, Value, json};
 use sha2::{Digest as _, Sha256};
 use vta_signing::jws::{
-    ED25519_JOSE_NAME, JwsPayload, refuse_x5c, sign_jws, sign_jws_ed25519_named,
+    ED25519_JOSE_NAME, JwsPayload, refuse_x5c, sign_jws, sign_jws_ed25519_named, verify_jws,
+    verify_jws_ed25519_named,
 };
 use vta_signing::{PublicKey, Signer as _, SigningSecret};
 use vti_common::error::AppError;
@@ -187,6 +188,58 @@ impl TokenKeys {
             }
         }
         json!({ "keys": keys })
+    }
+
+    /// The claims of a compact JWS this provider signed, or `None` for anything
+    /// else: the one JWT the provider ever verifies is its own `id_token_hint`
+    /// (OIDC Core §3.1.2.1). The key is chosen by `kid` from the keys the JWKS
+    /// publishes now (current, and retired ones whose tokens may be live), the
+    /// `alg` must be one the provider signs with, and the signature is checked
+    /// by `vta_signing`. `exp` is not looked at (Core §3.1.2.2 allows an expired
+    /// hint).
+    pub fn verify_own(&self, token: &str, now: u64) -> Option<Map<String, Value>> {
+        let header_b64 = token.split('.').next()?;
+        let header: Value =
+            serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header_b64).ok()?).ok()?;
+        let alg = header.get("alg")?.as_str()?;
+        let kid = header.get("kid")?.as_str()?;
+        if !SIGNING_ALGS.contains(&alg) {
+            return None;
+        }
+        let jwks = self.jwks(now);
+        let jwk = jwks["keys"]
+            .as_array()?
+            .iter()
+            .find(|k| k["kid"].as_str() == Some(kid))?;
+        let key = public_key_of_jwk(jwk)?;
+        let verified = if alg == ED25519 {
+            verify_jws_ed25519_named(token, &key)
+        } else {
+            verify_jws(token, &key)
+        }
+        .ok()?;
+        match serde_json::from_slice(&verified.payload).ok()? {
+            Value::Object(claims) => Some(claims),
+            _ => None,
+        }
+    }
+}
+
+/// The verifying key a published JWK describes (the inverse of [`public_jwk`]).
+fn public_key_of_jwk(jwk: &Value) -> Option<PublicKey> {
+    let part = |name: &str| URL_SAFE_NO_PAD.decode(jwk.get(name)?.as_str()?).ok();
+    match (jwk.get("kty")?.as_str()?, jwk.get("crv")?.as_str()?) {
+        ("OKP", "Ed25519") => Some(PublicKey::Ed25519(part("x")?.try_into().ok()?)),
+        ("EC", "P-256") => {
+            let (x, y) = (part("x")?, part("y")?);
+            if x.len() != 32 || y.len() != 32 {
+                return None;
+            }
+            let mut sec1 = vec![2 + (y[31] & 1)];
+            sec1.extend_from_slice(&x);
+            Some(PublicKey::P256(sec1.try_into().ok()?))
+        }
+        _ => None,
     }
 }
 
