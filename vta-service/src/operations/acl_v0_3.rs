@@ -2312,6 +2312,79 @@ mod tests {
         );
     }
 
+    /// VTI-ACL-112: a grant for an identity the caller cannot see is judged
+    /// unknown (`None`), never dead, so it never decides a refusal as dead. A
+    /// scoped administrator's no-op over such a grant is refused by the
+    /// rewriter check (it does not hold the capability for it), not as a
+    /// silent restatement.
+    #[tokio::test]
+    async fn vti_acl_112_an_unseen_identity_reads_as_unknown_not_dead() {
+        use crate::operations::attestation_grants::grant_is_honoured;
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example";
+        let unseen = "did:webvh:QmUnseen:unseen.example";
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.into()],
+        };
+        let (grantee, root, scoped) = grantee_fixture(&state, own, Role::Initiator).await;
+
+        let live = stored(&state, &grantee.did).await.attestation_grants[0].clone();
+        assert_eq!(
+            grant_is_honoured(&state.acl_ks, &writer, &root, &live)
+                .await
+                .unwrap(),
+            Some(true)
+        );
+        dead_grants(&state, &grantee, &[own, unseen]).await;
+        let row = stored(&state, &grantee.did).await;
+        let dead_own = row.attestation_grant_for(own).unwrap();
+        let dead_unseen = row.attestation_grant_for(unseen).unwrap();
+        assert_eq!(
+            grant_is_honoured(&state.acl_ks, &writer, &root, dead_own)
+                .await
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            grant_is_honoured(&state.acl_ks, &writer, &scoped, dead_unseen)
+                .await
+                .unwrap(),
+            None,
+            "unseen is unknown, not dead"
+        );
+
+        dead_grants(&state, &grantee, &[unseen]).await;
+        let err = write_grants(&state, &writer, &scoped, &grantee.did, &[unseen])
+            .await
+            .expect_err("the scoped administrator does not hold the unseen identity");
+        let message = err.to_string();
+        assert!(message.contains("by another party"), "{message}");
+        assert!(!message.contains("already carries"), "{message}");
+    }
+
+    /// VTI-ACL-112: a no-op restatement is a rewrite, not a removal. A party
+    /// that does not hold the capability for a grant it restates is refused;
+    /// one that holds it passes while the grant is honoured.
+    #[tokio::test]
+    async fn vti_acl_112_a_no_op_restatement_is_judged_as_a_rewrite() {
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let own = "did:webvh:QmOwn:vta.example";
+        let writer = AttestationGrantWriter {
+            stores: crate::operations::dids::DidStores::from_state(&state),
+            own_dids: vec![own.into()],
+        };
+        let (grantee, root, scoped) = grantee_fixture(&state, own, Role::Initiator).await;
+        let err = write_grants(&state, &writer, &scoped, &grantee.did, &[own])
+            .await
+            .expect_err("a scoped administrator does not hold the own identity");
+        assert!(err.to_string().contains("by another party"), "{err}");
+        let row = write_grants(&state, &writer, &root, &grantee.did, &[own])
+            .await
+            .expect("a super-admin restates an honoured grant");
+        assert_eq!(row.attestation_grants, grantee.attestation_grants);
+    }
+
     /// VTI-ACL-112: a scoped administrator's removal is never refused, even of
     /// a grant for an identity it cannot see beside a dead one.
     #[tokio::test]

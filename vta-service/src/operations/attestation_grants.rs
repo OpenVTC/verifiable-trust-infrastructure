@@ -148,16 +148,19 @@ pub async fn writing_entry(
 }
 
 /// Whether a write left the grantee's entry exactly as it was except for
-/// grants it removed: VTI-ACL-112 never refuses such a write.
+/// grants it removed: VTI-ACL-112 never refuses such a write. At least one
+/// grant must actually go: a write that keeps every grant is a restatement,
+/// judged like any other rewrite, not a removal.
 ///
 /// The capability narrowing compares by what it confers: a client that restates
 /// the role's whole ceiling as a list beside the grants it keeps (as the SDK's
 /// `--remove-attestation-grant` does) narrows nothing.
 fn only_removes_grants(before: &AclEntry, after: &AclEntry) -> bool {
-    if !after
-        .attestation_grants
-        .iter()
-        .all(|g| before.attestation_grants.contains(g))
+    if after.attestation_grants.len() >= before.attestation_grants.len()
+        || !after
+            .attestation_grants
+            .iter()
+            .all(|g| before.attestation_grants.contains(g))
     {
         return false;
     }
@@ -206,11 +209,13 @@ pub enum EntryWrite {
 /// writer's (the local CLI principal is no caller: it holds the store and the
 /// seed). `me` is the writing party's stored entry, read with the write.
 ///
-/// Where the write states the entry's grants (`grants_stated`), a grant it
-/// keeps unchanged that is no longer honoured — no writing entry, or one that
-/// no longer holds the capability — is refused too, naming the two writes that
-/// restore it ([`restate_advice`]): stating it again would keep it as it is,
-/// and a silent success would leave the operator believing it restored.
+/// Where the write states the entry's grants (`grants_stated`) and is a pure
+/// no-op — the same grant set, nothing else changed — a grant it restates that
+/// is no longer honoured (no writing entry, or one that no longer holds the
+/// capability) is refused, naming the two writes that restore it
+/// ([`restate_advice`]): stating it again keeps it as it is, and a silent
+/// success would leave the operator believing it restored. Any other write
+/// that keeps such a grant, a removal included, only logs a warning.
 #[allow(clippy::too_many_arguments)]
 pub async fn require_rewriter_holds_every_grant(
     writer: Option<&crate::operations::acl_v0_3::AttestationGrantWriter<'_>>,
@@ -230,14 +235,19 @@ pub async fn require_rewriter_holds_every_grant(
     }
     // A write that states exactly the grants the entry carries and changes
     // nothing else is the one a silent success would mislead: it is refused
-    // when a grant it restates is not honoured. Checked before the remove-only
-    // exemption below only because a no-op is also, vacuously, remove-only.
+    // when a grant it restates is not honoured.
     let no_op = same_grant_set(before, after) && same_but_grants(before, after);
     if grants_stated
         && no_op
         && let Some(writer) = writer
     {
         require_no_silent_restatement(writer, acl_ks, auth, after).await?;
+    }
+    // Any other write that keeps a grant that is not honoured lands; the kept
+    // grant is reported, best effort, before the removal exemption so a
+    // removal that keeps one reports it too. This never refuses.
+    if grants_stated && let Some(writer) = writer {
+        warn_kept_dead_grants(writer, acl_ks, auth, before, after).await;
     }
     // A removal is never refused (VTI-ACL-112), whatever the grants it keeps.
     if only_removes_grants(before, after) {
@@ -262,23 +272,32 @@ pub async fn require_rewriter_holds_every_grant(
             )));
         }
     }
-    // A write that changes something and keeps a grant that is not honoured
-    // lands; the kept grant is only reported.
-    if grants_stated {
-        for grant in &after.attestation_grants {
-            if before.attestation_grants.contains(grant)
-                && grant_is_honoured(acl_ks, writer, auth, grant).await? == Some(false)
-            {
-                tracing::warn!(
-                    subject = %after.did,
-                    identity = %grant.did,
-                    "write keeps a sign-attestation grant that is not honoured (VTI-ACL-112). {}",
-                    restate_advice(&after.did, &grant.did)
-                );
-            }
+    Ok(())
+}
+
+/// Log each grant `after` keeps unchanged from `before` that is not honoured
+/// (VTI-ACL-112), with the two writes that restore it. Best effort: a failed
+/// or unknown judgement is skipped, and nothing here refuses.
+async fn warn_kept_dead_grants(
+    writer: &crate::operations::acl_v0_3::AttestationGrantWriter<'_>,
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    before: &AclEntry,
+    after: &AclEntry,
+) {
+    for grant in &after.attestation_grants {
+        if !before.attestation_grants.contains(grant) {
+            continue;
+        }
+        if let Ok(Some(false)) = grant_is_honoured(acl_ks, writer, auth, grant).await {
+            tracing::warn!(
+                subject = %after.did,
+                identity = %grant.did,
+                "write keeps a sign-attestation grant that is not honoured (VTI-ACL-112). {}",
+                restate_advice(&after.did, &grant.did)
+            );
         }
     }
-    Ok(())
 }
 
 /// Whether `before` and `after` carry grants for exactly the same identities,
@@ -373,15 +392,18 @@ pub fn restate_advice(subject: &str, did: &str) -> String {
 /// identity it does not carry is **stated anew** and takes this write's party,
 /// `me`, as its writer — even where `stated` was prepared from an older read
 /// that still carried it. A party with no stored entry (the local CLI) writes
-/// grants with no writing entry, never honoured.
+/// grants with no writing entry, never honoured. An identity stated twice is
+/// kept once, so a repeated grant can never pass for one the write keeps.
 pub fn reconcile_stated_grants(
     stated: Vec<AttestationGrant>,
     before: &AclEntry,
     me: &AclEntry,
     auth: &AuthClaims,
 ) -> Vec<AttestationGrant> {
+    let mut seen = std::collections::BTreeSet::new();
     stated
         .into_iter()
+        .filter(|g| seen.insert(g.did.clone()))
         .map(|g| match before.attestation_grant_for(&g.did) {
             Some(held) => held.clone(),
             None if auth.is_local_cli_principal() => {
@@ -486,6 +508,10 @@ mod tests {
         removed.attestation_grants.truncate(1);
         removed.version += 1;
         assert!(only_removes_grants(&before, &removed));
+        // Keeping every grant removes none: a restatement, not a removal.
+        let mut restated_all = before.clone();
+        restated_all.version += 1;
+        assert!(!only_removes_grants(&before, &restated_all));
 
         let mut relabelled = removed.clone();
         relabelled.label = Some("x".into());
@@ -537,5 +563,29 @@ mod tests {
         assert_eq!(out[0], row.attestation_grants[0]);
         assert_eq!(out[1].writer_entry.as_deref(), Some("me-entry"));
         assert_eq!(out[1].granted_by, me.did);
+    }
+
+    /// VTI-ACL-112: an identity stated twice is kept once, so `[A, A]` over a
+    /// stored `[A, B]` is a removal of B, never the same grant set.
+    #[test]
+    fn vti_acl_112_a_repeated_grant_is_kept_once() {
+        let writer = admin(&[]);
+        let me = AclEntry::new("did:key:zMe", Role::Admin, "did:key:zSetup");
+        let mut row = AclEntry::new("did:key:zApp", Role::Initiator, "did:key:zSetup");
+        row.attestation_grants = vec![
+            AttestationGrant::written_by_entry("did:webvh:Qm:a.example", &writer),
+            AttestationGrant::written_by_entry("did:webvh:Qm:b.example", &writer),
+        ];
+        let stated = vec![row.attestation_grants[0].clone(); 2];
+        let auth = AuthClaims {
+            did: me.did.clone(),
+            role: Role::Admin,
+            ..Default::default()
+        };
+        let mut after = row.clone();
+        after.attestation_grants = reconcile_stated_grants(stated, &row, &me, &auth);
+        assert_eq!(after.attestation_grants.len(), 1);
+        assert!(!same_grant_set(&row, &after));
+        assert!(only_removes_grants(&row, &after));
     }
 }
