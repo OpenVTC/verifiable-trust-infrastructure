@@ -12758,6 +12758,7 @@ version = "0.6.0"
 dependencies = [
  "affinidi-crypto",
  "affinidi-did-resolver-cache-sdk",
+ "affinidi-messaging-mediator-common",
  "affinidi-messaging-sdk 0.59.0",
  "affinidi-messaging-test-mediator",
  "affinidi-secrets-resolver",

@@ -1184,6 +1184,9 @@ affinidi-messaging-didcomm = "0.17.3"
 # 0.66 is the first on didwebvh-rs 0.11, the workspace's own line, so the graph
 # holds one didwebvh-rs again.
 affinidi-messaging-test-mediator = { version = "0.68", features = ["tsp"] }
+# The test mediator's store trait, for tests that inspect what it holds
+# (already in the graph through the test mediator, same release line).
+affinidi-messaging-mediator-common = "0.68"
 openmls_rust_crypto = "0.6"
 # Hidden vetting and community voting (`vti-vetting-pcs`, `vti-voting`, and
 # their hosts).

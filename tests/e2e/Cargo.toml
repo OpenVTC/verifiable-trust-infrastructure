@@ -20,6 +20,8 @@ autobins = false
 [dev-dependencies]
 # Embedded mediator fixture from affinidi-tdk-rs.
 affinidi-messaging-test-mediator = { workspace = true }
+# `MediatorStore::inbox_status`: what the mediator still holds for a DID.
+affinidi-messaging-mediator-common = { workspace = true }
 
 # VTA: enable the `test-support` feature so we can stand up complete VTA
 # state (in-memory keyspaces, default `AppConfig`, bootstrap helpers)

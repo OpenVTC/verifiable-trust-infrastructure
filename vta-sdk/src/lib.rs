@@ -190,7 +190,10 @@ pub mod x509_issuer;
 pub mod didcomm_light;
 #[cfg(feature = "session")]
 pub mod didcomm_session;
+// A `DIDCommSession`'s inbound pump: its one subscriber, read all the time.
 pub mod display_name;
+#[cfg(feature = "session")]
+mod session_inbound;
 // Pins rustls to the aws-lc-rs backend; every binary calls this at startup.
 #[cfg(feature = "crypto-provider")]
 pub mod crypto_init;
