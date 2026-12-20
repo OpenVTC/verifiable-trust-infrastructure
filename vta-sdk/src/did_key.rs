@@ -122,6 +122,12 @@ pub fn secrets_from_did_key(did: &str, seed: &[u8; 32]) -> Result<DidKeySecrets,
 /// the multicodec prefix in `private_key_multibase` is authoritative for the
 /// actual decode, so the declared `key_type` is used only for an up-front
 /// sanity check that the bundle is well-formed.
+///
+/// A `KeyType::MlKem1024` entry is the one whose private key is not 32 bytes:
+/// it carries the expanded decapsulation key (`mlkem-1024-priv`, 3,168 bytes),
+/// loaded through the same `from_multibase`, which checks its length. It must
+/// load as ML-KEM-1024, or the bundle is refused. ML-DSA entries are skipped:
+/// they sign Trust Task proofs, not messages.
 #[cfg(feature = "didcomm")]
 pub fn secrets_from_bundle(
     bundle: &crate::did_secrets::DidSecretsBundle,
@@ -142,17 +148,37 @@ pub fn secrets_from_bundle(
         ) {
             continue;
         }
-        // Validate the multibase decodes to a 32-byte key before handing it to
-        // the resolver, so a malformed entry yields our typed error (and the
-        // round-trip is exercised) rather than an opaque resolver string.
-        decode_private_key_multibase(&entry.private_key_multibase)?;
+        // An ML-KEM key's private key is not 32 bytes: it is the expanded
+        // decapsulation key (`mlkem-1024-priv`, 3,168 bytes), whose codec and
+        // length `from_multibase` checks itself. It is a messaging secret —
+        // the hybrid DIDComm envelope is opened with it beside X25519.
+        let variable_length = matches!(entry.key_type, crate::keys::KeyType::MlKem1024);
+        if !variable_length {
+            // Validate the multibase decodes to a 32-byte key before handing
+            // it to the resolver, so a malformed entry yields our typed error
+            // (and the round-trip is exercised) rather than an opaque resolver
+            // string.
+            decode_private_key_multibase(&entry.private_key_multibase)?;
+        }
 
         // `from_multibase` reads the multicodec prefix to pick the secret type
-        // (Ed25519 → generate_ed25519, X25519 → generate_x25519) and sets the
-        // verification-method id to the entry's key_id. This is the same call
-        // the VTA uses to load its own secrets.
+        // (Ed25519 → generate_ed25519, X25519 → generate_x25519, ML-KEM-1024
+        // → from_ml_kem_1024_bytes) and sets the verification-method id to the
+        // entry's key_id. This is the same call the VTA uses to load its own
+        // secrets.
         let secret = Secret::from_multibase(&entry.private_key_multibase, Some(&entry.key_id))
             .map_err(|e| DidKeyError::SecretConstruction(e.to_string()))?;
+        // The key type the entry declares is the one its codec names: an
+        // entry that says ML-KEM-1024 and carries another key is refused, not
+        // loaded as whatever its bytes are.
+        if variable_length
+            && secret.get_key_type() != affinidi_tdk::secrets_resolver::secrets::KeyType::MlKem1024
+        {
+            return Err(DidKeyError::SecretConstruction(format!(
+                "{} is declared ML-KEM-1024 but carries another key",
+                entry.key_id
+            )));
+        }
         secrets.push(secret);
     }
     Ok(secrets)
@@ -487,6 +513,69 @@ mod tests {
         assert!(matches!(
             secrets_from_bundle(&bundle),
             Err(DidKeyError::Multibase(_))
+        ));
+    }
+
+    /// An ML-KEM-1024 key-agreement entry — its expanded 3,168-byte
+    /// decapsulation key, not a 32-byte one — loads as the ML-KEM secret the
+    /// hybrid DIDComm envelope is opened with, under the entry's id, and its
+    /// public key is the one the generator gave.
+    #[cfg(feature = "didcomm")]
+    #[test]
+    fn test_secrets_from_bundle_loads_an_ml_kem_1024_key() {
+        use crate::did_secrets::{DidSecretsBundle, SecretEntry};
+        use crate::keys::KeyType;
+        use affinidi_tdk::secrets_resolver::secrets::{KeyType as ResolverKeyType, Secret};
+
+        let did = "did:webvh:QmAbc:example.com:agent";
+        let kem = Secret::generate_ml_kem_1024(None, None);
+        let x = Secret::generate_x25519(None, None).unwrap();
+        let bundle = DidSecretsBundle {
+            did: did.to_string(),
+            secrets: vec![
+                SecretEntry {
+                    key_id: format!("{did}#key-1"),
+                    key_type: KeyType::X25519,
+                    private_key_multibase: x.get_private_keymultibase().unwrap(),
+                },
+                SecretEntry {
+                    key_id: format!("{did}#key-2"),
+                    key_type: KeyType::MlKem1024,
+                    private_key_multibase: kem.get_private_keymultibase().unwrap(),
+                },
+            ],
+        };
+        let secrets = secrets_from_bundle(&bundle).expect("bundle secrets");
+        assert_eq!(secrets.len(), 2);
+        assert_eq!(secrets[1].id, format!("{did}#key-2"));
+        assert_eq!(secrets[1].get_key_type(), ResolverKeyType::MlKem1024);
+        assert_eq!(
+            secrets[1].get_public_keymultibase().unwrap(),
+            kem.get_public_keymultibase().unwrap()
+        );
+    }
+
+    /// An entry declared ML-KEM-1024 whose bytes are another key is refused,
+    /// not loaded as whatever its codec says.
+    #[cfg(feature = "didcomm")]
+    #[test]
+    fn test_secrets_from_bundle_refuses_an_ml_kem_entry_carrying_another_key() {
+        use crate::did_secrets::{DidSecretsBundle, SecretEntry};
+        use crate::keys::KeyType;
+        use affinidi_tdk::secrets_resolver::secrets::Secret;
+
+        let x = Secret::generate_x25519(None, None).unwrap();
+        let bundle = DidSecretsBundle {
+            did: "did:webvh:x:example.com:a".to_string(),
+            secrets: vec![SecretEntry {
+                key_id: "did:webvh:x:example.com:a#key-2".to_string(),
+                key_type: KeyType::MlKem1024,
+                private_key_multibase: x.get_private_keymultibase().unwrap(),
+            }],
+        };
+        assert!(matches!(
+            secrets_from_bundle(&bundle),
+            Err(DidKeyError::SecretConstruction(_))
         ));
     }
 }

@@ -179,10 +179,22 @@ pub const TASK_AUTH_AUTHENTICATE_0_3: &str = spec_uri!(
 /// (at most 64 tags of at most 256 characters) — which is why 0.4 does not
 /// extend 0.3. Refused and honoured as 0.3 is. Pre-session; see
 /// [`TASK_AUTH_CHALLENGE_0_1`].
+#[allow(deprecated)] // 0.4 is superseded by 0.5 and still served beside it.
 pub const TASK_AUTH_AUTHENTICATE_0_4: &str = spec_uri!(
     core,
     vti_specs::auth::authenticate::v0_4::Payload,
     "https://trusttasks.org/spec/auth/authenticate/0.4"
+);
+
+/// `spec/auth/authenticate/0.5` — 0.4 with a `principal` of up to 8,192
+/// characters, the bound the registry sets for every DID member
+/// (trust-tasks-tf #1648), so a post-quantum `did:peer:2` client fits.
+/// `sessionKey` stays at 4,096: it is always a `did:key`. Refused and honoured
+/// as 0.4 is. Pre-session; see [`TASK_AUTH_CHALLENGE_0_1`].
+pub const TASK_AUTH_AUTHENTICATE_0_5: &str = spec_uri!(
+    core,
+    vti_specs::auth::authenticate::v0_5::Payload,
+    "https://trusttasks.org/spec/auth/authenticate/0.5"
 );
 
 /// `spec/auth/refresh/0.2` — exchange a refresh token for a fresh access
@@ -212,10 +224,20 @@ pub const TASK_AUTH_REVOKE_SESSION_0_2: &str = spec_uri!(
 /// `spec/auth/revoke-session/0.3` — 0.2 with a `subject` of up to 4,096
 /// characters (trust-tasks-tf #1552), so the sessions of a subject whose DID
 /// is a post-quantum `did:key` can be revoked. Extends 0.2.
+#[allow(deprecated)] // 0.3 is superseded by 0.4 and still served beside it.
 pub const TASK_AUTH_REVOKE_SESSION_0_3: &str = spec_uri!(
     core,
     vti_specs::auth::revoke_session::v0_3::Payload,
     "https://trusttasks.org/spec/auth/revoke-session/0.3"
+);
+
+/// `spec/auth/revoke-session/0.4` — 0.3 with a `subject` of up to 8,192
+/// characters (trust-tasks-tf #1648), so the sessions of a post-quantum
+/// `did:peer:2` client can be revoked.
+pub const TASK_AUTH_REVOKE_SESSION_0_4: &str = spec_uri!(
+    core,
+    vti_specs::auth::revoke_session::v0_4::Payload,
+    "https://trusttasks.org/spec/auth/revoke-session/0.4"
 );
 
 /// `spec/auth/whoami/0.1` — introspect the caller's current session: the
@@ -456,10 +478,19 @@ pub const TASK_VTA_DIDS_GET_0_1: &str = spec_uri!(
 
 /// `spec/vta/dids/get/0.2` — 0.1 with a `did` of up to 4,096 characters
 /// (trust-tasks-tf #1552), which every `did:key` fits, ML-DSA-87's included.
+#[allow(deprecated)] // superseded by 0.3, still served
 pub const TASK_VTA_DIDS_GET_0_2: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::get::v0_2::Payload,
     "https://trusttasks.org/spec/vta/dids/get/0.2"
+);
+
+/// `spec/vta/dids/get/0.3` — 0.2 with a `did` of up to 8,192 characters
+/// (trust-tasks-tf #1648), so a post-quantum `did:peer:2` can be asked for.
+pub const TASK_VTA_DIDS_GET_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::get::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/get/0.3"
 );
 
 /// `spec/vta/dids/create/1.2` — create a key-role identity at key assurance
@@ -807,10 +838,20 @@ pub const TASK_VTA_DIDS_RESOLVE_0_1: &str = spec_uri!(
 /// `spec/vta/dids/resolve/0.2` — 0.1 with a `did` of up to 4,096 characters
 /// and a request of up to 32,768 bytes (trust-tasks-tf #1552), so an
 /// ML-DSA-87 `did:key` is resolved and a request signed by one fits.
+#[allow(deprecated)] // superseded by 0.3, still served
 pub const TASK_VTA_DIDS_RESOLVE_0_2: &str = spec_uri!(
     vta,
     vti_specs::vta::dids::resolve::v0_2::Payload,
     "https://trusttasks.org/spec/vta/dids/resolve/0.2"
+);
+
+/// `spec/vta/dids/resolve/0.3` — 0.2 with a `did` of up to 8,192 characters
+/// and a request of up to 65,536 bytes (trust-tasks-tf #1648), so a
+/// post-quantum `did:peer:2` is resolved and a request signed by one fits.
+pub const TASK_VTA_DIDS_RESOLVE_0_3: &str = spec_uri!(
+    vta,
+    vti_specs::vta::dids::resolve::v0_3::Payload,
+    "https://trusttasks.org/spec/vta/dids/resolve/0.3"
 );
 
 // ─── Keys under owner namespaces (keys/_shared/0.2, VTI-B084) ──────────────
@@ -1048,10 +1089,21 @@ pub const TASK_KEYS_SIGN_DOCUMENT_0_4: &str = spec_uri!(
 /// ML-DSA-87 key's own `did:key` (at most 3,552 characters) may sign. A signer
 /// DID over 4,096 characters is still refused `failedPrecondition` before
 /// signing.
+#[allow(deprecated)] // superseded by 0.6, still served
 pub const TASK_KEYS_SIGN_DOCUMENT_0_5: &str = spec_uri!(
     core,
     vti_specs::keys::sign_document::v0_5::Payload,
     "https://trusttasks.org/spec/keys/sign-document/0.5"
+);
+
+/// `keys/sign-document/0.6` — 0.5 with `signerDid` admitting 8,192 characters
+/// (trust-tasks-tf #1648), the bound the registry sets for every DID member.
+/// A signer DID over 8,192 characters is refused `failedPrecondition` before
+/// signing.
+pub const TASK_KEYS_SIGN_DOCUMENT_0_6: &str = spec_uri!(
+    core,
+    vti_specs::keys::sign_document::v0_6::Payload,
+    "https://trusttasks.org/spec/keys/sign-document/0.6"
 );
 
 // ─── Keys over keys/_shared/0.4: ML-KEM ──────────────────────────────────
@@ -5614,9 +5666,11 @@ pub const ALL_URIS: &[&str] = &[
     TASK_AUTH_CHALLENGE_0_1,
     TASK_AUTH_AUTHENTICATE_0_3,
     TASK_AUTH_AUTHENTICATE_0_4,
+    TASK_AUTH_AUTHENTICATE_0_5,
     TASK_AUTH_REFRESH_0_2,
     TASK_AUTH_REVOKE_SESSION_0_2,
     TASK_AUTH_REVOKE_SESSION_0_3,
+    TASK_AUTH_REVOKE_SESSION_0_4,
     TASK_AUTH_WHOAMI_0_1,
     TASK_AUTH_SESSIONS_LIST_0_1,
     TASK_AUTH_PASSKEY_LOGIN_START_0_2,
@@ -5652,6 +5706,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_LIST_0_1,
     TASK_VTA_DIDS_GET_0_1,
     TASK_VTA_DIDS_GET_0_2,
+    TASK_VTA_DIDS_GET_0_3,
     TASK_VTA_DIDS_CREATE_1_2,
     TASK_VTA_DIDS_CREATE_1_3,
     TASK_VTA_DIDS_KEYS_LIST_1_1,
@@ -5686,6 +5741,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VTA_DIDS_METHODS_LIST_0_1,
     TASK_VTA_DIDS_RESOLVE_0_1,
     TASK_VTA_DIDS_RESOLVE_0_2,
+    TASK_VTA_DIDS_RESOLVE_0_3,
     // Keys slice
     TASK_KEYS_LIST_0_2,
     TASK_KEYS_CREATE_0_1,
@@ -5730,6 +5786,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_KEYS_SIGN_DOCUMENT_0_3,
     TASK_KEYS_SIGN_DOCUMENT_0_4,
     TASK_KEYS_SIGN_DOCUMENT_0_5,
+    TASK_KEYS_SIGN_DOCUMENT_0_6,
     TASK_KEYS_LIST_0_5,
     TASK_KEYS_CREATE_0_4,
     TASK_KEYS_SHOW_0_4,
@@ -6281,6 +6338,7 @@ pub const REST_ROUTED_URIS: &[&str] = &[
     TASK_AUTH_CHALLENGE_0_1,
     TASK_AUTH_AUTHENTICATE_0_3,
     TASK_AUTH_AUTHENTICATE_0_4,
+    TASK_AUTH_AUTHENTICATE_0_5,
     TASK_AUTH_REFRESH_0_2,
     TASK_AUTH_PASSKEY_LOGIN_START_0_2,
     TASK_AUTH_PASSKEY_LOGIN_FINISH_0_2,

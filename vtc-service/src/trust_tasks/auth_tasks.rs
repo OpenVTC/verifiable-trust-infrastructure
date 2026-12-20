@@ -84,6 +84,7 @@ pub(crate) const CHALLENGE_TYPE: &str = <challenge::Payload as Payload>::TYPE_UR
 
 #[allow(deprecated)] // 0.3 is superseded by 0.4 and still served.
 pub(crate) const AUTHENTICATE_V0_3_TYPE: &str = <authenticate_v0_3::Payload as Payload>::TYPE_URI;
+#[allow(deprecated)] // the VTC serves 0.4; 0.5 is a follow-up.
 pub(crate) const AUTHENTICATE_V0_4_TYPE: &str = <authenticate_v0_4::Payload as Payload>::TYPE_URI;
 pub(crate) const REFRESH_V0_2_TYPE: &str = <refresh::Payload as Payload>::TYPE_URI;
 
@@ -218,7 +219,9 @@ impl AuthenticateRequest {
     /// Read `doc`'s payload at its own version.
     pub(crate) fn read(doc: &TrustTask<Value>) -> Result<Self, TrustTaskOutcome> {
         if doc.type_uri.to_string() == AUTHENTICATE_V0_4_TYPE {
+            #[allow(deprecated)] // the VTC serves 0.4; 0.5 is a follow-up.
             let p: authenticate_v0_4::Payload = parse_spec_payload(doc)?;
+            #[allow(deprecated)]
             return Ok(Self {
                 principal: p.principal.map(|d| d.to_string()),
                 session_key: p.session_key.map(|k| k.to_string()),
