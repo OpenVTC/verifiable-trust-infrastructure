@@ -547,20 +547,24 @@ change:<changeId> → { did, kind, phase, entries: [versionId…], holders: {cre
 
 - **`vta/contexts/secrets/changed/0.1`**, from the VTA to the holder's
   credential.
-  - Carries `changeId`, `did`, `contextId`, `phase`, the `add`, `switch` and
-    `retire` key-id lists, `holdUntil`, a deadline, `urgent`, and one challenge
-    per new encryption key.
+  - Carries `changeId`, `did`, `contextId`, `phase` (`deliver`, `switch`,
+    `retire`), the `add`, `switch` and `retire` key-id lists, `holdUntil`,
+    `adoptBefore` (the deadline), `urgent`, and one challenge per new key: a
+    nonce to sign, or a value HPKE-sealed to the key (suites `x25519`, `xwing`,
+    `mlkem1024`).
   - **Carries no private key material.** The holder pulls the keys.
   - Confers no authority, as with VTI-NTF-004.
   - Sent end to end to the credential, over TSP or DIDComm.
   - Precedent: `rooms/keys/changed/0.1`.
 - **`vta/contexts/secrets/adopted/0.1`**, from the holder to the VTA.
-  - Carries `changeId`, the phase reached, one proof of possession per key id,
-    and the digest of the bundle loaded.
+  - Carries `changeId`, the phase reached (`loaded`, `switched`, `retired`),
+    one proof of possession per challenge, and the digest of the bundle
+    loaded. Refusals: `unknownChange`, `notHolderOfRecord`, `proofFailed`,
+    `phaseOutOfOrder`, `bundleMismatch`.
   - Signed by the credential, **and** each proof signed by its new key.
 - **`vta/contexts/secrets/1.1`**: the existing pull, plus each key's lifecycle
-  state (`staged`, `active`, or `retiring` with `holdUntil`) and a bundle
-  version.
+  state (`staged`, `active`, or `retiring` with `holdUntil`), a
+  `bundleVersion` and a `bundleDigest`.
   - Releases `staged` and `retiring` keys only to the holder of record.
   - `1.0` keeps answering with active keys only.
 
@@ -662,9 +666,16 @@ operation that is break-before-make today: `upgrade`, `posture/set` lowering,
 comes with the next versions of the tasks (see *Spec impact*). Until VTI pins
 them, the VTA reads the override from the payload's framework extension point,
 `ext["org.openvtc.holder-break"] = { "acknowledge": true }`, which every pinned
-version of these tasks admits. The refusals use the VTA's existing typed
-`Conflict` error with the code above as its message prefix, until the codes
-are pinned.
+version of these tasks admits. The refusals use the existing conflict shape
+(`taskFailed` with `details.reason: conflict`, read by the SDK as
+`VtaError::Conflict`), with the code as the first word of the message, until
+the codes are pinned. On the `vta/webvh/dids/*` tasks the codes are
+`vta/webvh:heldElsewhere` and `vta/webvh:wouldStrandTransport` (framework SPEC
+§8.5: a family code's namespace is a prefix of the emitting slug).
+
+Implemented in [OpenVTC/verifiable-trust-infrastructure#3425](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3425).
+Not yet guarded there: the scheduled auto-retire at the end of a rotation's
+overlap.
 
 **What the guard says, per operation:**
 
@@ -769,7 +780,16 @@ tasks above.
 
 ### Spec PRs
 
-(Filled in as the PRs open.)
+- VTI specification: [trustoverip/dtgwg-vti-spec#202](https://github.com/trustoverip/dtgwg-vti-spec/pull/202):
+  VTI-KEY-226 to VTI-KEY-233, VTI-VTA-063, VTI-VTA-064; VTI-KEY-122, 147 and 182
+  amended; terms *key owner* and *holder of record*; six Appendix F.6 rows.
+- Key-role conventions and task versions: [trustoverip/dtgwg-trust-tasks-tf#1646](https://github.com/trustoverip/dtgwg-trust-tasks-tf/pull/1646):
+  `vta/dids/_shared/0.6` (§3.5, §10, §17, §21.7, new §22); `upgrade/1.5`,
+  `keys/retire/1.5`, `keys/revoke/1.5`, `posture/set/1.1`,
+  `vta/webvh/dids/rotate-keys/1.1`, `vta/webvh/dids/update/1.5`.
+- Change-notice tasks: [trustoverip/dtgwg-trust-tasks-tf#1647](https://github.com/trustoverip/dtgwg-trust-tasks-tf/pull/1647):
+  `vta/contexts/secrets/1.1`, `vta/contexts/secrets/changed/0.1`,
+  `vta/contexts/secrets/adopted/0.1`.
 
 ## Decisions (2026-12-20)
 
