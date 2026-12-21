@@ -47,11 +47,14 @@ on 2026-12-21; check them there before building on a line reference.
 ## Proposed decision 1: keys are non-exportable
 
 The VTA does the private-key work for each message. The key is minted in the
-VTA and is never released to the service that uses it. This is the stricter of
-the two custodies the specification allows: VTI-VTA-002 asks the VTA to perform
-key operations rather than export keys, and VTI-KEY-114 still permits a service
-process to hold its `messaging` key. Choosing VTA mode is therefore a
-deployment's choice, not a conformance requirement.
+VTA and is never released to the service that uses it. VTI-VTA-002 states the
+general rule (a VTA MUST perform key operations for an authorized caller rather
+than export the key), and two specific permissions sit beside it for these
+keys: VTI-KEY-114 lets an `operational` or `messaging` key be held by the
+node's service process, and VTI-VTA-033 lets a provisioning bundle carry them.
+Custody of a `messaging` key by the service is therefore permitted, and VTA
+mode is the stricter of the two; choosing it is a deployment's choice, not a
+conformance requirement.
 
 This is the one decision the rest follows from. The alternative, custody, is
 what exists today: the VTA mints the key and releases it with
@@ -74,26 +77,39 @@ A derived key is not non-exportable by being used remotely. Today:
 So a key served by `unwrap-cek` **MUST** be refused by both export doors. Two
 ways to get there:
 
-1. **Mark it `exportable: false` at creation** (`keys/set-exportability`
-   semantics; `export_key_secret` already refuses such a record on every
-   export path). The key stays derived, so it is in the VTA's backup and
-   recoverable from the seed: the operator can still obtain it. That is the
-   level-2 posture, and it is honest only if the note says so. Note that
-   `build_did_secrets_bundle` today skips only `never_exportable` role keys,
-   so a context whose messaging key is marked non-exportable would fail its
-   whole secrets bundle rather than omit the key; that needs fixing with the
-   implementation.
+1. **A derived key marked non-exportable, one way.** `export_key_secret`
+   already refuses a record marked `exportable: false` on every export path.
+   But that mark is **reversible** today: `keys/set-exportability` lets a
+   super-admin, or an admin after a fresh step-up, make the key exportable
+   again (`set_key_exportability`, `vta-service/src/operations/keys/secret.rs`;
+   `KeyExportRefusal::NotExportable` is documented as "a decision that can be
+   reversed"). The one-way refusal, `KeyBoundRefusal::NotPermittedForThisKey`,
+   covers only `attestation` and `update` keys (`never_exportable` in the role
+   key's export policy). A key `unwrap-cek` serves therefore **MUST** carry a
+   one-way marking: a `messaging` key minted for VTA mode gets the same
+   never-exportable policy as an `attestation` key, so `keys/set-exportability`
+   refuses to lift it and a deployment that wants custody rotates to a new key
+   instead. The key stays derived, so it is in the VTA's backup and
+   recoverable from the seed: the operator can still obtain it, which is the
+   level-2 posture. `build_did_secrets_bundle` already omits never-exportable
+   role keys rather than failing the bundle, so with that policy a context
+   holding such a key would keep its secrets bundle working.
 2. **Mint it as `KeyOrigin::Internal`** (CSPRNG, never derived, never
    exported, not in a backup). Then "the operator cannot obtain this key" is
-   true, and losing the keyspace loses the key. For a `did:webvh` identity
-   that strands everything encrypted to it until the document is updated, which
-   is why `vta-webvh` refuses internal keys for DID documents
-   (`docs/02-vta/internal-keys.md`). A messaging key is less dangerous to lose
-   than an update key (the document can publish a new one), but the refusal
-   would need a deliberate, reviewed exception.
+   true, and losing the keyspace loses the key. `KeyOrigin::Internal` is
+   refused only as a `did:webvh` **update** key, for signing log entries
+   (`vta-service/src/operations/did_webvh/mod.rs`; `docs/02-vta/internal-keys.md`);
+   an internal key is allowed as a `verificationMethod`, so a messaging key
+   needs no exception there. What blocks it is elsewhere:
+   `vta_keys::internal::generate` mints only signing keys and refuses
+   `x25519` ("internal keys are signing keys; X25519 is key-agreement only"),
+   and the internal-key surface's only use is `keys/sign`. Option 2 means
+   extending internal keys to key agreement (`x25519`, `mlkem1024p384`), and
+   accepting that a lost keyspace makes the identity unable to read anything
+   encrypted to that key until its document publishes a new one.
 
-Proposed: option 1 for v1, with the recoverability stated, and option 2 an
-open question.
+Proposed: option 1 for v1 (one-way, recoverable from the seed, stated as
+such), and option 2 an open question.
 
 ### Reconciling with the key-owner rules
 
@@ -318,24 +334,44 @@ sign-then-anoncrypt only where no authenticated mode exists.
 
 ### A non-exportable identity can send ECDH-1PU
 
-An earlier draft of this note said a non-exportable identity cannot send
-ECDH-1PU, because 1PU needs the sender's static private key in the key
-derivation. It can, through a **sender-side wrap task** (working name
-`wrap-cek-1pu`). The service:
+ECDH-1PU needs the sender's static private key in the key derivation, but
+that does not confine it to local keys: a non-exportable identity can send it
+through a **sender-side wrap task** (working name `wrap-cek-1pu`). The
+service:
 
 1. generates the CEK and the ephemeral key pair, and encrypts the body
    locally, obtaining the content tag (1PU key-wrap mode binds the tag into the
    KDF);
-2. sends the VTA the sender kid, the recipient's key-agreement public key (or
-   the VTA resolves the recipient kid), the protected header (`epk`, `apu`,
-   `apv`, `enc`, `skid`), the ephemeral private key or `Ze`, the tag and the
-   CEK;
+2. sends the VTA the sender kid, the **recipient kid** (a DID URL), the
+   protected header (`epk`, `apu`, `apv`, `enc`, `skid`), the ephemeral
+   private key or `Ze`, the tag and the CEK;
 3. receives `encrypted_key` for that recipient: the VTA computes
    `Zs = ECDH(sender static, recipient)`, the Concat KDF over `Ze ‖ Zs` and the
    tag, and the AES key-wrap of the CEK.
 
 The VTA never returns `Zs` (a static-ECDH result reusable across messages), only
 the wrapped CEK.
+
+**The recipient key must be validated, and preferably resolved by the VTA.**
+The caller knows the CEK and `Ze`, so from the returned `encrypted_key` it can
+test guesses about `Zs`. If the recipient point is a caller-supplied raw key,
+an invalid or small-subgroup point turns the task into an invalid-curve oracle
+on the sender's static private key: for P-256 (if a key-agreement P-256 key is
+ever added) that recovers the key; for X25519 a low-order point forces a
+predictable `Zs`. So:
+
+- the VTA **resolves the recipient kid** from the recipient DID's
+  `keyAgreement` itself and uses that key, refusing a raw recipient key
+  (proposed); and in every case
+- it applies the same point checks as unwrap: on the curve, not small-order,
+  and an all-zero X25519 result refused, each refusal logged with
+  `security_alert = true`;
+- a recipient that is **another identity this same VTA operates** is flagged
+  and, in v1, refused: the VTA would be vouching to itself, and a caller
+  scoped to one identity could use the wrap to speak, authenticated, to an
+  identity it cannot operate on the same appliance. A deployment that needs
+  identities on one VTA to talk to each other can lift that later with a
+  reasoned exception.
 
 ### The trade-off is an authentication oracle
 
@@ -351,10 +387,11 @@ constraints that make it so:
   anyone can verify and rely on) does not arise. The harm that remains is to
   the one recipient, who will believe the message came from the identity.
 - **The sender identity is scoped exactly as unwrap is** (item 1 of
-  [Authorization and audit](#authorization-and-audit)): the named key must
-  belong to an identity this ACL entry is authorised to operate, reached
-  through `key_custody::require_referenced_key_in_scope`, and the VTA's own
-  identity keys and VTA-fixed-id keys are refused outright.
+  [Authorization and audit](#authorization-and-audit)): the key is reached
+  through `key_custody::require_referenced_key_in_scope` (which only checks
+  that it is in the context's subtree), **and** a separate, new check that it
+  belongs to an identity this ACL entry is authorised to operate; the VTA's
+  own identity keys and VTA-fixed-id keys are refused outright.
 - **A capability of its own**, distinct from receive (`key-agree` reads; the
   wrap task authenticates), so a service that only receives cannot speak as
   the identity (the VTI-VTA-007 distinction between constrained and general
@@ -469,6 +506,10 @@ caller. So:
   `key_custody::require_referenced_key_in_scope` before any derivation (custody
   rule 7, `docs/05-design-notes/key-custody.md`: choosing a key is holding it).
   A raw `get_key_secret_internal` on a caller's key id is the FTL-29904 class.
+  Rule 7 is **necessary but not sufficient**: that function checks only that
+  the key lies in the context's subtree (`custody::check_key_in_scope`), not
+  which identity it belongs to. The identity check above is a separate check,
+  new with this task.
 - **The VTA's own identity keys, and every key whose id the VTA fixes
   (`{vta_did}#key-0` and the like), are refused outright**, whatever the
   caller's role. Unwrapping with the VTA's own key-agreement key would decrypt
@@ -479,10 +520,16 @@ caller. So:
 - A key **revoked for compromise** is refused immediately. VTI-KEY-123 removes
   it from every relationship with no overlap; the VTA stops unwrapping with it
   in the same step that records the revocation.
-- A **retiring** `messaging` key is served only for VTI-KEY-122's in-transit
+- A **retired or retiring** key is served only for VTI-KEY-122's in-transit
   allowance: it "MAY remain listed for as long as messages encrypted to it can
-  still be in transit, and MUST NOT be used to encrypt". Past the overlap it is
-  refused. (The sender-side wrap task never uses a retiring key.)
+  still be in transit, and MUST NOT be used to encrypt". That covers every way
+  a key stops being current: `vta/dids/keys/retire`, a revoke that is not for
+  compromise (`vta/dids/keys/revoke`), the keys a level raise or rotation
+  replaces with `previousKeys: retire` or `revoke`, and a method listed with
+  CID `revoked`. The overlap is bounded by an end the VTA **records** when the
+  key stops being current, checked on every call; past it the key is refused. A `revoke` for
+  compromise falls under the first bullet. (The sender-side wrap task never
+  uses a retired or retiring key.)
 - The capability, the identity scope and the key state are checked **on every
   call**, against the live ACL entry and key record. Nothing is cached in the
   persistent session (see [Latency and availability](#latency-and-availability)):
@@ -505,11 +552,17 @@ caller. So:
 
 - The VTA validates every `epk` (and the 1PU sender key) as on the curve and
   rejects small-order points and an all-zero X25519 result.
-- Every failure (invalid curve, unwrap failure, unknown key, key out of scope,
-  key revoked or retired, capability missing) returns **one uniform error** to
-  the caller, so the operation is not a probing oracle and does not say which
-  keys exist. In particular "out of scope" and "absent" answer alike, as
-  `keys/_shared` CONVENTIONS §6.4 does for names a producer may not reach.
+- A caller **without the capability** gets `permissionDenied`, decided first
+  and before any lookup, as `keys/_shared` CONVENTIONS §6.4 orders it: it says
+  nothing about any key.
+- Every other failure (invalid curve, unwrap failure, unknown key, key out of
+  scope, key not of an identity the entry operates, key revoked or retired)
+  returns **one uniform error**, so the operation is not a probing oracle and
+  does not say which keys exist; "out of scope" and "absent" answer alike, as
+  §6.4 does for names a producer may not reach. The mapping has to sit
+  **above** `require_referenced_key_in_scope`, which itself returns a distinct
+  `NotFound` for an absent key and a custody violation for an out-of-scope
+  one.
 - The **specific reason** goes to the audit row and the log, never the reply.
 
 ### 5. Audit, failing closed
@@ -537,11 +590,12 @@ caller. So:
 |---|---|---|
 | Compromised service, past messages | all recorded ciphertext decryptable by whoever copied the key | anyone holding recorded ciphertext can decrypt it while the service is compromised, limited only by rate limits |
 | Compromised service, future messages | attacker holds the key indefinitely | attacker can use the VTA as a decryption oracle **while it has access**; revoking `key-agree` ends that on the next call |
-| Another caller with `key-agree` in the same context | n/a (it would need the key) | refused: the named key must belong to an identity that entry operates, reached through `require_referenced_key_in_scope` |
+| Another caller with `key-agree` in the same context | n/a (it would need the key) | refused by the new identity check (the key must belong to an identity that entry operates); `require_referenced_key_in_scope` alone would not refuse it, since it checks only the context subtree |
 | Any caller naming the VTA's own key-agreement key | n/a | refused outright, so the VTA's own inbound traffic is never decryptable through the task |
 | Key revoked for compromise | copies keep decrypting | refused from the revocation (VTI-KEY-123) |
 | Key rotation | copies persist | nothing persists outside the VTA; the retiring key is served only for in-transit messages (VTI-KEY-122) |
 | Sender-side wrap (1PU) | the service authenticates as the identity with its copy | the service can authenticate as the identity, to one recipient, repudiably, while it holds the wrap capability; audited per call |
+| Wrap with a crafted recipient point | n/a | recipient resolved from its DID by the VTA and point-checked, so no invalid-curve oracle on the sender's static key; recipients the same VTA operates refused in v1 |
 | Invalid-curve / probing | n/a | points validated; one uniform error; `security_alert` |
 | Audit store down | n/a | unwrap refused (fails closed) |
 | Rate and volume | unobservable | each call is audited and rate-limitable |
@@ -688,7 +742,10 @@ needs one, at least:
 
 - a VTA performing key agreement for a caller MUST check that the named key
   belongs to an identity the requesting entry is authorised to operate (the
-  VTI-VTA-005 analogue), and MUST refuse its own identity's keys;
+  VTI-VTA-005 analogue; beyond the context-subtree check custody rule 7
+  gives), and MUST refuse its own identity's keys;
+- a key served by key agreement MUST NOT be exportable, and the marking MUST
+  be one-way;
 - it MUST record what it unwrapped, for which caller, under which authority,
   without recording ciphertext or key material (the VTI-VTA-006 analogue), and
   MUST NOT return a result whose record was not written;
@@ -735,10 +792,10 @@ needs one, at least:
 4. **The `info` context** for `HPKE-10-KE` inside DIDComm: the draft binds the
    JWE `enc` header value and allows an empty `recipient_extra_info`; whether
    DIDComm binds anything there is not decided (v1: empty).
-5. **Non-exportable how:** `exportable: false` on a derived key (recoverable
-   from the seed and backup), or `KeyOrigin::Internal` (unrecoverable, needs an
-   exception to `vta-webvh`'s refusal). Proposed decision 1 picks the first for
-   v1.
+5. **Non-exportable how:** a derived key with a one-way never-exportable
+   marking (recoverable from the seed and backup), or `KeyOrigin::Internal`
+   (unrecoverable; needs internal keys extended to key-agreement types).
+   Proposed decision 1 picks the first for v1.
 6. **Verify the draft vectors.** Whether `hpke` 0.15.2 (the lockfile's
    version) matches the draft's test vectors was not checked.
 7. **Measure.** Per-frame latency with and without a persistent session; VTA
