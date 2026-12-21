@@ -286,11 +286,14 @@ A community whose credentials its VTA signs (level 2 or 3) cannot sign while
 that VTA is unreachable, so it watches the link and says so. Every exchange
 with the VTA — a signature, a room operation, a presigned storage request —
 is recorded in the link's health, and runs under one total deadline
-(VTI-TRN-050). A prober also asks the VTA `trust-task-discovery/0.3` (every 5
-seconds, doubling to a minute, while it is down; every 5 minutes while it
-answers) and checks that it lists `vta/dids/attest/0.1`. The prober retries
-no work: when the link comes back it wakes the status-list publisher (its
-backoff reset), the events sweeper and the group-binding reconciler, which
+(VTI-TRN-050) that is the exchange's own: when it passes, the exchange stops
+waiting for the reply, forgets it, and (over TSP) resets the relationship so
+the next attempt re-forms it. A prober also asks the VTA
+`trust-task-discovery/0.3` (every 5 seconds, doubling to a minute, while the
+link is down or refusing; every 5 minutes while it works) and checks that it
+lists `vta/dids/attest/0.1`. The prober retries no work: when the link comes
+back it wakes the status-list publisher (bringing its next attempt forward,
+its backoff kept), the events sweeper and the group-binding reconciler, which
 each own their own retries.
 
 The link is in one of four states:
@@ -300,7 +303,21 @@ The link is in one of four states:
 | `unknown` | Not checked yet, or no reading for 10 minutes: a reading decays, it is never latched (R6.2, VTI-TRN-052/053) |
 | `reachable` | The VTA answered the last exchange |
 | `unreachable` | The last exchange got no answer: not delivered, or no reply within its deadline. `consecutiveFailures` and `lastError` say how long and why |
-| `refusing` | The VTA answered with a refusal of authority (`permissionDenied`, `unauthorized`, `forbidden`). The fix is the community's entry at the VTA: `pnm acl … --attestation-grant <community DID>` |
+| `refusing` | The VTA refused `vta/dids/attest` or the probe with a refusal of authority (`permissionDenied`, `unauthorized`, `forbidden`): the community holds no entry, or no attestation grant, there. The fix is the community's entry at the VTA: `pnm acl … --attestation-grant <community DID>` |
+
+A refusal of any other task — a verifier identity's `keys/sign-jws`, a
+storage account's credential — is that task's own trouble, reported where it
+is used, not here. A refusal ends only on evidence that the grant is there:
+an attestation the VTA accepts, or, for a refused probe, a discovery answer
+listing `vta/dids/attest/0.1`. It never ages into `reachable`, so a missing
+grant raises no false recovery.
+
+Discovery is answered only in part to a caller the VTA holds no entry for (a
+VTA built with `hcp` lists only what such a caller may use), so a VTA that
+does not list `vta/dids/attest/0.1` either predates it or holds no entry for
+the community; the fix names both. `prober` reports whether the prober is
+running (`notStarted`, `running`, `stopped`); a stopped one is said, never
+shown as "not checked yet".
 
 It is reported in three places, none of them a wire change:
 
@@ -308,13 +325,14 @@ It is reported in three places, none of them a wire change:
 - the action list's `ext["org.openvtc"].vtaLink`, beside `singleAdminMode`:
   `severity` is `critical` when the link is down at level 2 or 3 (nothing can
   be signed, and the status lists fall behind), `warning` at level 1, with
-  the lists behind (`statusListsBehind`) and how many;
+  the lists behind (`statusListsBehind`) and how many. A level that cannot be
+  read counts as 2 or 3 and is shown as `keyAssuranceLevel: "unknown"`;
 - the console's dashboard, as a *VTA link* and a *Status lists* row under
   *Service health*.
 
 Each change of state is logged once as a `security_alert`
 (`vta_link_unreachable`, `vta_link_refusing`, `vta_link_recovered`), never
-once per failed request. Readiness does not change: a VTC whose VTA is down
+once per failed request, and not for a good first reading after boot. Readiness does not change: a VTC whose VTA is down
 still serves its reads and its last signed lists.
 
 The route answers `Cache-Control: public, no-cache, must-revalidate` with a

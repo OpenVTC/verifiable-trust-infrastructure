@@ -1,6 +1,9 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+const ERROR: &str = "https://trusttasks.org/spec/trust-task-error/0.6";
+const SIGN_JWS: &str = "https://trusttasks.org/spec/keys/sign-jws/0.1";
+
 fn reply(type_uri: &str, payload: Value) -> TrustTask<Value> {
     serde_json::from_value(json!({
         "id": "urn:uuid:7f0e1a52-3c4b-4d5e-8f60-718293a4b5c6",
@@ -14,54 +17,99 @@ fn reply(type_uri: &str, payload: Value) -> TrustTask<Value> {
     .unwrap()
 }
 
+fn denied() -> Result<TrustTask<Value>, PeerError> {
+    Ok(reply(
+        ERROR,
+        json!({ "code": "permissionDenied", "message": "no grant" }),
+    ))
+}
+
+fn answered(type_uri: &str) -> Result<TrustTask<Value>, PeerError> {
+    Ok(reply(&format!("{type_uri}#response"), json!({})))
+}
+
+fn discovery(serves: bool) -> Result<TrustTask<Value>, PeerError> {
+    let types = if serves { vec![ATTEST] } else { vec![] };
+    Ok(reply(
+        &format!("{DISCOVERY}#response"),
+        json!({ "supportedTypes": types }),
+    ))
+}
+
 fn health() -> VtaLinkHealth {
     VtaLinkHealth::new(Some("did:example:vta".into()))
 }
 
-fn down(h: &VtaLinkHealth, at: Instant) {
-    h.record(
-        Reading::Unreachable("no answer".into()),
-        false,
-        None,
-        at,
-        SystemTime::now(),
+fn at(h: &VtaLinkHealth, type_uri: &str, outcome: Result<TrustTask<Value>, PeerError>, t: Instant) {
+    h.record(Reading::of(type_uri, &outcome), t, SystemTime::now());
+}
+
+fn down(h: &VtaLinkHealth, t: Instant) {
+    at(
+        h,
+        SIGN_JWS,
+        Err(PeerError::Transient("no answer".into())),
+        t,
     );
 }
 
-fn up(h: &VtaLinkHealth, probe: bool, at: Instant) {
-    h.record(Reading::Reachable, probe, None, at, SystemTime::now());
+fn up(h: &VtaLinkHealth, t: Instant) {
+    at(h, SIGN_JWS, answered(SIGN_JWS), t);
 }
 
-/// What one exchange reads as: any answer is reachable, a grant refusal is
-/// refusing, no answer is unreachable.
+fn counter(h: &VtaLinkHealth) -> Arc<AtomicUsize> {
+    let woken = Arc::new(AtomicUsize::new(0));
+    let w = woken.clone();
+    h.on_recovery(move || {
+        w.fetch_add(1, Ordering::SeqCst);
+    });
+    woken
+}
+
+/// What one exchange reads as: any answer is reachable, no answer is
+/// unreachable, and a refusal of authority is refusing only for
+/// `vta/dids/attest` or the probe — another task's refusal is that task's
+/// trouble (an OpenID4VP identity missing `sign-jws`), not the link's.
 #[test]
 fn an_exchange_reads_as_its_outcome() {
-    let ok = reply(
-        "https://trusttasks.org/spec/trust-task-discovery/0.3#response",
-        json!({ "supportedTypes": [] }),
-    );
-    assert_eq!(Reading::of(&Ok(ok)), Reading::Reachable);
-    let other = reply(
-        "https://trusttasks.org/spec/trust-task-error/0.6",
-        json!({ "code": "keys:notFound", "message": "no such key" }),
-    );
     assert_eq!(
-        Reading::of(&Ok(other)),
-        Reading::Reachable,
+        Reading::of(DISCOVERY, &discovery(true)).kind,
+        ReadingKind::Reachable
+    );
+    let other = Ok(reply(
+        ERROR,
+        json!({ "code": "keys:notFound", "message": "no such key" }),
+    ));
+    assert_eq!(
+        Reading::of(SIGN_JWS, &other).kind,
+        ReadingKind::Reachable,
         "a refusal about the request is still an answer"
     );
-    let denied = reply(
-        "https://trusttasks.org/spec/trust-task-error/0.6",
-        json!({ "code": "permissionDenied", "message": "no entry" }),
+    assert_eq!(
+        Reading::of(SIGN_JWS, &denied()).kind,
+        ReadingKind::Reachable,
+        "another task's missing grant is not the link refusing"
+    );
+    assert_eq!(
+        Reading::of(ATTEST, &denied()).kind,
+        ReadingKind::Refusing {
+            code: "permissionDenied".into(),
+            of_attest: true
+        }
+    );
+    assert_eq!(
+        Reading::of(DISCOVERY, &denied()).kind,
+        ReadingKind::Refusing {
+            code: "permissionDenied".into(),
+            of_attest: false
+        }
     );
     assert!(matches!(
-        Reading::of(&Ok(denied)),
-        Reading::Refusing { code, .. } if code == "permissionDenied"
+        Reading::of(SIGN_JWS, &Err(PeerError::Transient("timed out".into()))).kind,
+        ReadingKind::Unreachable(_)
     ));
-    assert!(matches!(
-        Reading::of(&Err(PeerError::Transient("timed out".into()))),
-        Reading::Unreachable(_)
-    ));
+    assert!(Reading::of(ATTEST, &answered(ATTEST)).attested);
+    assert!(!Reading::of(SIGN_JWS, &answered(SIGN_JWS)).attested);
 }
 
 /// R6.2, VTI-TRN-052: a reading is reported only while it is fresh; once it
@@ -72,7 +120,7 @@ fn a_reading_decays_to_unknown() {
     let t0 = Instant::now();
     assert_eq!(h.report_at(t0).state, LinkState::Unknown, "no reading yet");
 
-    up(&h, false, t0);
+    up(&h, t0);
     assert_eq!(h.report_at(t0).state, LinkState::Reachable);
     let later = t0 + DECAY + Duration::from_secs(1);
     let r = h.report_at(later);
@@ -95,18 +143,14 @@ fn a_reading_decays_to_unknown() {
 /// R6.2, VTI-TRN-053: nothing latches. Down, then up, then down again, each
 /// reported as it is; failures count while down and reset on an answer; and
 /// the recovery hooks run once per recovery — even when the down reading had
-/// decayed before the link came back.
+/// decayed before the link came back — and never on first contact.
 #[test]
 fn the_link_recovers_and_fails_again_without_latching() {
     let h = health();
-    let woken = Arc::new(AtomicUsize::new(0));
-    let w = woken.clone();
-    h.on_recovery(move || {
-        w.fetch_add(1, Ordering::SeqCst);
-    });
+    let woken = counter(&h);
     let t0 = Instant::now();
 
-    up(&h, false, t0);
+    up(&h, t0);
     assert_eq!(
         woken.load(Ordering::SeqCst),
         0,
@@ -119,13 +163,13 @@ fn the_link_recovers_and_fails_again_without_latching() {
     assert_eq!(r.consecutive_failures, 2);
     assert_eq!(r.last_error.as_deref(), Some("no answer"));
 
-    up(&h, true, t0);
+    up(&h, t0);
     let r = h.report_at(t0);
     assert_eq!(r.state, LinkState::Reachable);
     assert_eq!(r.consecutive_failures, 0);
     assert_eq!(r.last_error, None);
     assert_eq!(woken.load(Ordering::SeqCst), 1, "the work owners are woken");
-    up(&h, false, t0);
+    up(&h, t0);
     assert_eq!(woken.load(Ordering::SeqCst), 1, "once per recovery");
 
     down(&h, t0);
@@ -136,7 +180,7 @@ fn the_link_recovers_and_fails_again_without_latching() {
     );
     let after_decay = t0 + DECAY * 2;
     assert_eq!(h.report_at(after_decay).state, LinkState::Unknown);
-    up(&h, true, after_decay);
+    up(&h, after_decay);
     assert_eq!(
         woken.load(Ordering::SeqCst),
         2,
@@ -144,58 +188,79 @@ fn the_link_recovers_and_fails_again_without_latching() {
     );
 }
 
-/// A refusal names the grant that fixes it; a probe (discovery needs no
-/// grant) does not clear a fresh refusal, but work the VTA accepts does, and
-/// so does a probe once the refusal has aged past the decay.
+/// A refusal of `vta/dids/attest` names the attestation grant, and ends only
+/// on an attestation the VTA accepts: not on a probe's answer (discovery
+/// lists the task to any entry holder), not on another task's answer, and
+/// not by ageing — so the refusal's decay raises no false recovery.
 #[test]
-fn a_refusal_stands_until_work_is_accepted_or_it_ages() {
+fn an_attest_refusal_ends_only_on_an_accepted_attestation() {
     let h = health();
+    let woken = counter(&h);
     let t0 = Instant::now();
-    let refuse = |at| {
-        h.record(
-            Reading::Refusing {
-                code: "permissionDenied".into(),
-                message: "no attestation grant".into(),
-            },
-            false,
-            None,
-            at,
-            SystemTime::now(),
-        )
-    };
-    refuse(t0);
+    up(&h, t0);
+    at(&h, ATTEST, denied(), t0);
     let r = h.report_at(t0);
     assert_eq!(r.state, LinkState::Refusing);
     assert_eq!(r.refusal_code.as_deref(), Some("permissionDenied"));
-    assert!(r.fix.unwrap().contains("--attestation-grant"));
+    assert!(r.fix.unwrap().contains("attestation grant"));
 
-    up(&h, true, t0 + Duration::from_secs(60));
+    let t1 = t0 + Duration::from_secs(60);
+    at(&h, DISCOVERY, discovery(true), t1);
     assert_eq!(
-        h.report_at(t0 + Duration::from_secs(60)).state,
+        h.report_at(t1).state,
         LinkState::Refusing,
-        "a probe's answer does not clear a fresh refusal"
+        "a probe does not end it"
     );
-    up(&h, false, t0 + Duration::from_secs(61));
-    assert_eq!(
-        h.report_at(t0 + Duration::from_secs(61)).state,
-        LinkState::Reachable,
-        "accepted work does"
-    );
+    up(&h, t1);
+    assert_eq!(h.report_at(t1).state, LinkState::Refusing, "nor other work");
 
-    refuse(t0);
-    let aged = t0 + DECAY + Duration::from_secs(1);
-    up(&h, true, aged);
+    let aged = t1 + DECAY + Duration::from_secs(1);
+    assert_eq!(h.report_at(aged).state, LinkState::Unknown);
+    up(&h, aged);
+    assert_eq!(
+        h.report_at(aged).state,
+        LinkState::Refusing,
+        "ageing does not turn it into reachable"
+    );
+    assert_eq!(woken.load(Ordering::SeqCst), 0, "no recovery yet");
+
+    at(&h, ATTEST, answered(ATTEST), aged);
     assert_eq!(h.report_at(aged).state, LinkState::Reachable);
+    assert_eq!(
+        woken.load(Ordering::SeqCst),
+        1,
+        "an accepted attestation does"
+    );
+}
+
+/// A refusal of the probe itself (no entry at the VTA) also ends when
+/// discovery lists `vta/dids/attest/0.1`, which a VTA lists only to a caller
+/// it holds an entry for; one that does not list it leaves the refusal.
+#[test]
+fn a_probe_refusal_ends_when_discovery_lists_attest() {
+    let h = health();
+    let woken = counter(&h);
+    let t0 = Instant::now();
+    at(&h, DISCOVERY, denied(), t0);
+    let r = h.report_at(t0);
+    assert_eq!(r.state, LinkState::Refusing);
+    assert!(r.fix.unwrap().contains("no entry"));
+    at(&h, DISCOVERY, discovery(false), t0);
+    assert_eq!(h.report_at(t0).state, LinkState::Refusing);
+    at(&h, DISCOVERY, discovery(true), t0);
+    assert_eq!(h.report_at(t0).state, LinkState::Reachable);
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
 }
 
 /// The prober's cadence: at once with no reading, every five minutes from the
-/// last reading while the link works, 5 s doubling to 60 s while it does not.
+/// last reading while the link works, 5 s doubling to 60 s while it is down
+/// or refusing.
 #[test]
-fn the_prober_backs_off_while_down_and_idles_while_up() {
+fn the_prober_backs_off_while_down_or_refusing_and_idles_while_up() {
     let h = health();
     let t0 = Instant::now();
     assert_eq!(h.next_probe_in(t0, 0), Duration::ZERO);
-    up(&h, false, t0);
+    up(&h, t0);
     assert_eq!(h.next_probe_in(t0, 0), HEALTHY_INTERVAL);
     assert_eq!(
         h.next_probe_in(t0 + Duration::from_secs(60), 0),
@@ -205,30 +270,40 @@ fn the_prober_backs_off_while_down_and_idles_while_up() {
     down(&h, t0);
     let waits: Vec<_> = (1..=6).map(|n| h.next_probe_in(t0, n).as_secs()).collect();
     assert_eq!(waits, vec![5, 10, 20, 40, 60, 60]);
+    at(&h, ATTEST, denied(), t0);
+    let waits: Vec<_> = (1..=6).map(|n| h.next_probe_in(t0, n).as_secs()).collect();
+    assert_eq!(waits, vec![5, 10, 20, 40, 60, 60], "refusing backs off too");
 }
 
-/// A discovery answer says whether the VTA serves `vta/dids/attest/0.1`; one
-/// that does not gives the upgrade as the fix.
+/// A discovery answer says whether the VTA lists `vta/dids/attest/0.1`; one
+/// that does not names both causes: a VTA that predates it, or no entry.
 #[test]
 fn discovery_says_whether_attest_is_served() {
     let h = health();
-    let without = reply(
-        "https://trusttasks.org/spec/trust-task-discovery/0.3#response",
-        json!({ "supportedTypes": ["https://trusttasks.org/spec/keys/sign-document/0.1"] }),
-    );
-    h.observe(DISCOVERY, &Ok(without));
+    h.observe(DISCOVERY, &discovery(false));
     let r = h.report();
     assert_eq!(r.attest_served, Some(false));
-    assert!(r.fix.unwrap().contains("upgrade the VTA"));
+    let fix = r.fix.unwrap();
+    assert!(fix.contains("upgrade the VTA"), "{fix}");
+    assert!(fix.contains("no entry"), "{fix}");
 
-    let with = reply(
-        "https://trusttasks.org/spec/trust-task-discovery/0.3#response",
-        json!({ "supportedTypes": [ATTEST] }),
-    );
-    h.observe(DISCOVERY, &Ok(with));
+    h.observe(DISCOVERY, &discovery(true));
     let r = h.report();
     assert_eq!(r.attest_served, Some(true));
     assert_eq!(r.fix, None);
+}
+
+/// A recovery hook that panics does not take the caller's exchange down, and
+/// the other hooks still run.
+#[test]
+fn a_panicking_recovery_hook_is_contained() {
+    let h = health();
+    h.on_recovery(|| panic!("hook fault"));
+    let woken = counter(&h);
+    let t0 = Instant::now();
+    down(&h, t0);
+    up(&h, t0);
+    assert_eq!(woken.load(Ordering::SeqCst), 1);
 }
 
 /// A stand-in VTA that answers discovery, or not.
@@ -253,6 +328,20 @@ impl crate::rooms::vta_storage::VtaChannel for Stand {
             &format!("{type_uri}#response"),
             json!({ "supportedTypes": [ATTEST] }),
         ))
+    }
+}
+
+struct Shared(Arc<Stand>);
+
+#[async_trait::async_trait]
+impl crate::rooms::vta_storage::VtaChannel for Shared {
+    async fn exchange(
+        &self,
+        t: &str,
+        p: &Value,
+        d: Duration,
+    ) -> Result<TrustTask<Value>, PeerError> {
+        self.0.exchange(t, p, d).await
     }
 }
 
@@ -294,27 +383,11 @@ async fn an_exchange_is_cut_off_at_its_deadline() {
 #[tokio::test(start_paused = true)]
 async fn the_prober_follows_the_vta_down_and_back() {
     let health = Arc::new(health());
-    let woken = Arc::new(AtomicUsize::new(0));
-    let w = woken.clone();
-    health.on_recovery(move || {
-        w.fetch_add(1, Ordering::SeqCst);
-    });
+    let woken = counter(&health);
     let stand = Arc::new(Stand {
         up: AtomicBool::new(true),
         calls: AtomicUsize::new(0),
     });
-    struct Shared(Arc<Stand>);
-    #[async_trait::async_trait]
-    impl crate::rooms::vta_storage::VtaChannel for Shared {
-        async fn exchange(
-            &self,
-            t: &str,
-            p: &Value,
-            d: Duration,
-        ) -> Result<TrustTask<Value>, PeerError> {
-            self.0.exchange(t, p, d).await
-        }
-    }
     let link = Arc::new(Monitored {
         inner: Shared(stand.clone()),
         health: health.clone(),
@@ -325,6 +398,7 @@ async fn the_prober_follows_the_vta_down_and_back() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     assert_eq!(health.report().state, LinkState::Reachable);
     assert_eq!(health.report().attest_served, Some(true));
+    assert_eq!(health.report().prober, ProberState::Running);
 
     stand.up.store(false, Ordering::SeqCst);
     // The next probe is due five minutes after the last reading.
@@ -347,4 +421,59 @@ async fn the_prober_follows_the_vta_down_and_back() {
         "recovery wakes the work owners"
     );
     tx.send(true).unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(health.report().prober, ProberState::Stopped);
+}
+
+/// SHOULD 4 of the #3450 review: while a refusal stands the probe's own
+/// answer is good, yet the prober backs off as while down — about one probe a
+/// minute, never one every five seconds.
+#[tokio::test(start_paused = true)]
+async fn the_prober_backs_off_while_a_refusal_stands() {
+    let health = Arc::new(health());
+    let stand = Arc::new(Stand {
+        up: AtomicBool::new(true),
+        calls: AtomicUsize::new(0),
+    });
+    health.observe(ATTEST, &denied());
+    let link = Arc::new(Monitored {
+        inner: Shared(stand.clone()),
+        health: health.clone(),
+    });
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    spawn_prober(link, health.clone(), rx);
+    tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+    let calls = stand.calls.load(Ordering::SeqCst);
+    assert!(calls <= 15, "{calls} probes in ten minutes");
+    assert_eq!(health.report().state, LinkState::Refusing);
+}
+
+/// A shutdown sender dropped without saying "stop" ends the prober rather
+/// than waking it in a loop, and the report says it stopped.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_shutdown_sender_stops_the_prober() {
+    let health = Arc::new(health());
+    let stand = Arc::new(Stand {
+        up: AtomicBool::new(true),
+        calls: AtomicUsize::new(0),
+    });
+    let link = Arc::new(Monitored {
+        inner: Shared(stand.clone()),
+        health: health.clone(),
+    });
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    spawn_prober(link, health.clone(), rx);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    drop(tx);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(health.report().prober, ProberState::Stopped);
+    let calls = stand.calls.load(Ordering::SeqCst);
+    tokio::time::sleep(HEALTHY_INTERVAL * 2).await;
+    assert_eq!(
+        stand.calls.load(Ordering::SeqCst),
+        calls,
+        "no probe after it"
+    );
+    let r = health.report_at(Instant::now() + DECAY * 2);
+    assert!(r.fix.unwrap().contains("prober has stopped"));
 }

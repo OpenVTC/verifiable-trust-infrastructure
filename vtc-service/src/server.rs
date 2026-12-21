@@ -952,7 +952,7 @@ pub async fn run(
     {
         let publication = status_list_publication.clone();
         vta_link_health.on_recovery(move || {
-            publication.retry_now();
+            publication.wake();
             crate::community_events::kick();
             crate::groups::bindings::kick();
         });

@@ -100,12 +100,13 @@ impl VtaLink {
         payload: &Value,
         timeout: Duration,
     ) -> Result<TrustTask<Value>, PeerError> {
-        let outcome = health::within(
-            timeout,
-            self.peers
-                .exchange(&self.vta_did, type_uri, payload, timeout),
-        )
-        .await;
+        // The deadline is the exchange's own, so its timeout path (the
+        // waiter abandoned, the D4 relationship repair) always runs; an
+        // outer timer of the same length would pre-empt it.
+        let outcome = self
+            .peers
+            .exchange(&self.vta_did, type_uri, payload, timeout)
+            .await;
         if let Some(h) = &self.health {
             h.observe(type_uri, &outcome);
         }

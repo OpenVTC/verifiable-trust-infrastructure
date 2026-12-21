@@ -410,17 +410,25 @@ impl Publication {
             .collect()
     }
 
-    /// The community's VTA answers again (`crate::vta_link::health`): drop
-    /// every list's backoff and wake the publisher, so a list that fell behind
-    /// is signed now rather than at the end of a backoff of up to 5 minutes.
-    /// What it reports (`failingSince`, the last error) stays until a
-    /// signature lands.
-    pub fn retry_now(&self) {
+    /// The community's VTA answers again (`crate::vta_link::health`): bring
+    /// every waiting list's next attempt forward to now and wake the
+    /// publisher. Only the wait changes: `consecutiveFailures`,
+    /// `failingSince` and the last error stay, so a link that flaps keeps
+    /// backing off from where it was, and the report stays until a
+    /// signature lands. Never panics: it runs from the link's recovery hook,
+    /// inside another task's exchange.
+    pub fn wake(&self) {
         {
-            let mut map = self.inner.by_purpose.lock().expect("publication lock");
+            let mut map = self
+                .inner
+                .by_purpose
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
             for s in map.values_mut() {
-                s.next_attempt = None;
-                s.consecutive_failures = 0;
+                if s.next_attempt.is_some_and(|at| at > now) {
+                    s.next_attempt = Some(now);
+                }
             }
         }
         changed();

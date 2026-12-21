@@ -4873,6 +4873,15 @@
           "events"
         ]
       },
+      "ProberState": {
+        "type": "string",
+        "description": "Whether the prober is running.",
+        "enum": [
+          "notStarted",
+          "running",
+          "stopped"
+        ]
+      },
       "ProfileWithStatus": {
         "allOf": [
           {
@@ -5949,7 +5958,8 @@
         "description": "The link's health, as diagnostics and the action list report it\n(`ext[\"org.openvtc\"].vtaLink`).",
         "required": [
           "state",
-          "consecutiveFailures"
+          "consecutiveFailures",
+          "prober"
         ],
         "properties": {
           "attestServed": {
@@ -5986,6 +5996,10 @@
             ],
             "format": "date-time",
             "description": "When the reading behind `state` was taken (absent while `unknown`)."
+          },
+          "prober": {
+            "$ref": "#/components/schemas/ProberState",
+            "description": "Whether the prober that keeps this reading fresh is running."
           },
           "refusalCode": {
             "type": [

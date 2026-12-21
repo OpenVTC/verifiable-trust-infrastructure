@@ -321,21 +321,28 @@ When adding a flow, add it here and a line to the root index.
 ### VTC link to its VTA: health (`vta_link::health`)
 - **What**: Whether the community's VTA answers, for a community whose
   credentials it signs (slice 5, decision D2). `VtaLinkHealth` on `AppState`
-  is fed by every `VtaLink::exchange` outcome (each under one total deadline,
-  `health::within`, VTI-TRN-050) and by a prober (`spawn_prober`:
+  is fed by every `VtaLink::exchange` outcome and by a prober (`spawn_prober`:
   `trust-task-discovery/0.3`, also confirming `vta/dids/attest/0.1`; 5 s
-  doubling to 60 s while down, 5 min while healthy). States `unknown` /
-  `reachable` / `unreachable` / `refusing` (a refusal of authority; the fix
-  names `--attestation-grant`). Reported in diagnostics
-  (`ext.org.openvtc.vtaLink`), the action list's `ext["org.openvtc"].vtaLink`
-  (`critical` at level ≥ 2) and the console dashboard.
-- **Invariants to preserve**: never latched (R6.2, VTI-TRN-052/053) — a
-  reading decays to `unknown` after `DECAY`, and a probe never clears a fresh
-  refusal; the prober retries **no work** — on recovery it only wakes the
-  owners (`Publication::retry_now`, `community_events::kick`,
+  doubling to 60 s while down or refusing, 5 min while healthy). States
+  `unknown` / `reachable` / `unreachable` / `refusing`. Reported in
+  diagnostics (`ext.org.openvtc.vtaLink`), the action list's
+  `ext["org.openvtc"].vtaLink` (`critical` at level ≥ 2, or when the level
+  cannot be read) and the console dashboard, with the prober's own state.
+- **Invariants to preserve**: the total deadline (VTI-TRN-050) is the
+  exchange's own — `PeerTasks::exchange_by` gives the reply wait what is left,
+  so its timeout path (waiter abandoned, D4 TSP reset) always runs; never wrap
+  an exchange in an outer timer of the same length. A waiter is abandoned on
+  drop (`PendingReplies::register_guarded`). Only a refusal of authority to
+  `vta/dids/attest` or the probe is `refusing`; another task's refusal is an
+  answer. A refusal ends only on evidence (an accepted attestation; for a
+  refused probe, discovery listing attest), never by decay. Never latched
+  (R6.2, VTI-TRN-052/053): a reading decays to `unknown` after `DECAY`. The
+  prober retries **no work** — on a fresh recovery it only wakes the owners
+  (`Publication::wake`, which keeps the backoff; `community_events::kick`,
   `groups::bindings::kick`), each still the one retry owner of its own work;
-  one `security_alert` per transition, never per failure; readiness is
-  unchanged (reads and the last signed lists keep being served).
+  hooks run outside the lock and a panicking one is contained. One
+  `security_alert` per transition (none for a good first reading); readiness
+  is unchanged.
 - **Code**: `vtc-service/src/vta_link/health.rs` (+ `health_tests.rs`),
   `vtc-service/src/vta_link.rs`, `vtc-service/src/routes/health.rs`,
   `vtc-service/src/admin_actions/mod.rs`, `admin-ui/src/plugins/dashboard.tsx`;

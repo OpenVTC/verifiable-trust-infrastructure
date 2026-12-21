@@ -1203,8 +1203,10 @@ impl MockVta {
     }
 
     /// Start the inbound loop [`suspend_messaging`](Self::suspend_messaging)
-    /// stopped. Messages sent while it was stopped are not answered (nobody was
-    /// listening); new ones are. Idempotent.
+    /// stopped. New messages are answered. Messages sent while it was stopped
+    /// stay queued at the mediator, so the resumed loop may collect and answer
+    /// them too: a test waits for the answer to its own request, never for
+    /// "the next reply". Idempotent.
     #[cfg(feature = "transport-harness")]
     pub fn resume_messaging(&mut self) {
         let state = self.ctx.state.clone();

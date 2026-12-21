@@ -199,10 +199,16 @@ export function Dashboard() {
     unreachable: "Unreachable",
     refusing: "Refusing",
   };
+  // A stopped prober is said, never shown as "not checked yet": nothing
+  // keeps the reading fresh any more.
+  const proberStopped =
+    vtaLink?.state === "unknown" && vtaLink?.prober === "stopped";
   const linkTone: Tone =
     vtaLink?.state === "reachable"
       ? "ok"
-      : vtaLink?.state === "unreachable" || vtaLink?.state === "refusing"
+      : vtaLink?.state === "unreachable" ||
+          vtaLink?.state === "refusing" ||
+          proberStopped
         ? "warn"
         : "neutral";
   const linkDetail = vtaLink
@@ -214,7 +220,9 @@ export function Dashboard() {
           ? (vtaLink.fix ?? "The VTA does not serve vta/dids/attest")
           : vtaLink.state === "reachable"
             ? "Answering"
-            : undefined
+            : proberStopped
+              ? (vtaLink.fix ?? "The link's prober has stopped")
+              : undefined
     : undefined;
 
   const mediatorFoot = !mediatorDid
@@ -412,7 +420,11 @@ export function Dashboard() {
             {vtaLink?.vtaDid && (
               <HealthRow
                 label="VTA link"
-                value={linkValue[vtaLink.state] ?? vtaLink.state}
+                value={
+                  proberStopped
+                    ? "Not checked: prober stopped"
+                    : (linkValue[vtaLink.state] ?? vtaLink.state)
+                }
                 detail={linkDetail}
                 tone={linkTone}
               />

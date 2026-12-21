@@ -2795,6 +2795,11 @@ export interface components {
          */
         PolicyPurpose: "join" | "removal" | "personhood" | "registry" | "directory" | "roleDefinitions" | "crossCommunityRoles" | "crossCommunityRelationships" | "relationships" | "roleChange" | "rooms" | "vetterEligibility" | "gitNamespace" | "admission" | "directoryWrite" | "groups" | "events";
         /**
+         * @description Whether the prober is running.
+         * @enum {string}
+         */
+        ProberState: "notStarted" | "running" | "stopped";
+        /**
          * @description The persisted profile plus the one field that is computed per request.
          *
          *     `registryStatus` sits *inside* the profile object rather than beside it,
@@ -3484,6 +3489,8 @@ export interface components {
              * @description When the reading behind `state` was taken (absent while `unknown`).
              */
             observedAt?: string | null;
+            /** @description Whether the prober that keeps this reading fresh is running. */
+            prober: components["schemas"]["ProberState"];
             /** @description The VTA's refusal code, while `refusing`. */
             refusalCode?: string | null;
             /**
