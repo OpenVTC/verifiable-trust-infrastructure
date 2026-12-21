@@ -101,9 +101,12 @@ struct Progress {
 }
 
 impl Progress {
-    fn new() -> Self {
+    /// Off under `verbose`, whose debug logs share stderr with it.
+    fn new(verbose: bool) -> Self {
         Self {
-            on: !vta_cli_common::render::is_json_output() && std::io::stderr().is_terminal(),
+            on: !verbose
+                && !vta_cli_common::render::is_json_output()
+                && std::io::stderr().is_terminal(),
         }
     }
 
@@ -148,16 +151,18 @@ fn did_method(did: &str) -> String {
         .to_string()
 }
 
-/// Run `pnm health`. `full_dids` (`--verbose` / `--full-display`) shows every
-/// DID unabbreviated.
+/// Run `pnm health`. `verbose` (`--verbose`) — like `--full-display` — shows
+/// every DID unabbreviated and the full reason for each leg, and turns the
+/// progress note off.
 pub(crate) async fn run(
     url_override: Option<&str>,
     keyring_key: &str,
     fresh_tsp_probe: bool,
-    full_dids: bool,
+    verbose: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let full_dids = verbose || vta_cli_common::render::is_full_display();
     let mut report = Report::default();
-    let progress = Progress::new();
+    let progress = Progress::new(verbose);
     let session = auth::loaded_session(keyring_key);
 
     // The process-shared DID resolver — the same one the SDK's own entry points
@@ -267,7 +272,7 @@ pub(crate) async fn run(
     };
     vta.transport = mode_label;
     vta.advertises_messaging = advertises_messaging;
-    vta.advertises_tsp = caps.as_ref().is_some_and(|c| c.tsp.is_some());
+    vta.advertises_tsp = caps.as_ref().map(|c| c.tsp.is_some());
 
     // Effective URL = explicit override (CLI / config) OR what the DID
     // doc advertised. When neither is present (DIDComm-only VTA, no
@@ -311,17 +316,18 @@ pub(crate) async fn run(
                             true,
                             Some(format!("expires in {expires_in_secs}s")),
                         );
-                        Ok(Some(expires_in_secs))
+                        Some(Ok(Some(expires_in_secs)))
                     }
                     Some(_) => {
                         report.record("token", true, None);
-                        Ok(None)
+                        Some(Ok(None))
                     }
-                    None => Ok(None),
+                    // Nothing recorded, so nothing claimed.
+                    None => None,
                 },
                 Err(e) => {
                     report.record("token", false, Some(e.to_string()));
-                    Err(e.to_string())
+                    Some(Err(e.to_string()))
                 }
             };
             vta.auth = Some(AuthView::Session {
@@ -669,8 +675,13 @@ pub(crate) async fn run(
     }
 
     if failed > 0 {
+        let see = if vta_cli_common::render::is_json_output() {
+            "see `checks` in the JSON document"
+        } else {
+            "see Failed above"
+        };
         return Err(format!(
-            "{failed} health check{} failed (see Failed above)",
+            "{failed} health check{} failed ({see})",
             if failed == 1 { "" } else { "s" }
         )
         .into());
@@ -945,6 +956,26 @@ mod tests {
 
     /// `--json` is a contract: the document's members, their order and their
     /// spelling do not follow the human layout.
+    /// `pnm health --json` with every member populated, pinned byte for byte.
+    const FULL_JSON_DOCUMENT: &str = concat!(
+        r#"{"checks":[{"detail":"webvh","name":"resolution","ok":true,"section":"vta"},"#,
+        r#"{"detail":"webvh","name":"resolution","ok":true,"section":"mediator"},{"detail":"70ms","#,
+        r#""name":"trust-ping","ok":true,"section":"mediator"},{"name":"trust-ping","#,
+        r#""ok":false,"section":"vta-didcomm"},{"detail":"94ms","name":"ping","ok":true,"#,
+        r#""section":"vta-tsp"}],"crypto":{"client":{"didMethod":"key","postQuantum":false,"#,
+        r#""pqHybridDidcomm":false,"verdict":"PQC: no — classical did:key, Ed25519 Trust Task proofs (raise: pnm auth upgrade-pq)"},"#,
+        r#""legs":[{"leg":"tsp-vta","protection":"classical","reason":"the long reason"}],"#,
+        r#""mediator":{"declaredPosture":"hybrid","did":"did:webvh:Qm2:m.example","#,
+        r#""effectivePosture":"classical","keyAgreement":["X25519"],"keyAssuranceLevel":2,"#,
+        r#""keyRoles":true,"postureGaps":["no ML-KEM-1024 key under keyAgreement"],"#,
+        r#""pq":{"attestation":true,"didcomm":false,"signing":false,"tsp":false},"signing":["Ed25519","#,
+        r#""ML-DSA-44"],"verdict":"PQC: partial"},"vta":{"declaredPosture":null,"did":"did:webvh:Qm1:vta.example","#,
+        r#""effectivePosture":"classical","keyAgreement":["X25519"],"keyAssuranceLevel":2,"#,
+        r#""keyRoles":true,"postureGaps":["no ML-KEM-1024 key under keyAgreement"],"#,
+        r#""pq":{"attestation":true,"didcomm":false,"signing":false,"tsp":false},"signing":["Ed25519","#,
+        r#""ML-DSA-44"],"verdict":"PQC: partial"}},"healthy":false}"#,
+    );
+
     #[test]
     fn test_json_document_is_unchanged() {
         let mut r = Report::default();
@@ -994,6 +1025,46 @@ mod tests {
                 r#""legs":[{"leg":"tsp-vta","protection":"classical","reason":"the long reason"}]}"#
             )
         );
+
+        // The whole document, with both parties' crypto: the human-only
+        // `upgradeCommandAvailable` and `summary` never appear.
+        use affinidi_did_common::posture::CryptoPosture;
+        let party = |did: &str, posture: CryptoPosture, declared: Option<CryptoPosture>| {
+            health_crypto::PartyCrypto {
+                did: did.to_string(),
+                key_assurance_level: Some(2),
+                level_declaration_error: None,
+                key_roles: true,
+                declared_posture: declared,
+                effective_posture: posture,
+                key_agreement: vec!["X25519".to_string()],
+                signing: vec!["Ed25519".to_string(), "ML-DSA-44".to_string()],
+                pq: health_crypto::PqOffer {
+                    didcomm: false,
+                    tsp: false,
+                    signing: false,
+                    attestation: true,
+                },
+                posture_gaps: vec!["no ML-KEM-1024 key under keyAgreement".to_string()],
+                verdict: "PQC: partial".to_string(),
+                upgrade_command_available: true,
+            }
+        };
+        let crypto = CryptoSummary {
+            vta: Some(party(
+                "did:webvh:Qm1:vta.example",
+                CryptoPosture::Classical,
+                None,
+            )),
+            mediator: Some(party(
+                "did:webvh:Qm2:m.example",
+                CryptoPosture::Classical,
+                Some(CryptoPosture::Hybrid),
+            )),
+            ..crypto
+        };
+        let doc = json_document(&r, &crypto).unwrap();
+        assert_eq!(serde_json::to_string(&doc).unwrap(), FULL_JSON_DOCUMENT);
     }
 
     #[test]

@@ -458,7 +458,7 @@ pub(crate) fn tsp_leg(vta: Option<&Document>, client: Option<&Document>) -> Leg 
             return leg(
                 Protection::Refused,
                 format!("the VTA's TSP keys could not be read: {e}"),
-                "VTA's TSP keys could not be read",
+                &format!("VTA's TSP keys could not be read: {e}"),
             );
         }
     };
@@ -497,7 +497,7 @@ pub(crate) fn tsp_leg(vta: Option<&Document>, client: Option<&Document>) -> Leg 
                     "{e}: pnm's TSP sender signs Ed25519 only (its ML-DSA-65 key signs Trust \
                      Task proofs, not messages)"
                 ),
-                "posture pq, but pnm's TSP sender signs Ed25519 only",
+                &format!("{e}: pnm's TSP sender signs Ed25519 only"),
             );
         }
     };
@@ -867,6 +867,13 @@ mod tests {
         let l = tsp_leg(Some(&vta), None);
         assert_eq!(l.protection, Protection::Refused, "{}", l.reason);
         assert!(l.reason.contains("signs Ed25519 only"), "{}", l.reason);
+        // The short form the human output shows keeps the error itself.
+        assert!(
+            l.reason.starts_with(&l.summary) && l.summary.len() > "signs Ed25519 only".len() + 4,
+            "{} / {}",
+            l.summary,
+            l.reason
+        );
     }
 
     #[cfg(feature = "tsp")]

@@ -99,8 +99,9 @@ pub(crate) enum AuthView {
     NoSession,
     Session {
         client_did: String,
-        /// Expiry in seconds when known, or the error.
-        token: Result<Option<u64>, String>,
+        /// Expiry in seconds when known, or the error; `None` when no token
+        /// check was recorded (no session status to read).
+        token: Option<Result<Option<u64>, String>>,
     },
 }
 
@@ -168,8 +169,9 @@ pub(crate) struct VtaView {
     /// The transports the DID document advertises, as a label
     /// (`TSP + DIDComm`), or why they are unknown.
     pub transport: String,
-    /// Whether the document advertises TSP.
-    pub advertises_tsp: bool,
+    /// Whether the document advertises TSP; `None` when its services were not
+    /// read (an unresolved DID), so nothing is compared against the VTA's flag.
+    pub advertises_tsp: Option<bool>,
     /// Whether the document advertises TSP or DIDComm.
     pub advertises_messaging: bool,
     /// The REST URL used, and whether `--url` overrode the DID's.
@@ -420,12 +422,12 @@ fn render_vta(out: &mut Vec<String>, steps: &mut Vec<NextStep>, v: &VtaView, o: 
         health: Ok(flags), ..
     }) = &v.deployment
     {
-        if v.advertises_tsp && !flags.tsp_enabled {
+        if v.advertises_tsp == Some(true) && !flags.tsp_enabled {
             transport.push_str(&format!(
                 " · {}",
                 o.paint(YELLOW, "TSP disabled on the VTA")
             ));
-        } else if !v.advertises_tsp && flags.tsp_enabled {
+        } else if v.advertises_tsp == Some(false) && flags.tsp_enabled {
             transport.push_str(&format!(
                 " · {}",
                 o.paint(YELLOW, "TSP enabled on the VTA but not advertised")
@@ -449,17 +451,21 @@ fn render_vta(out: &mut Vec<String>, steps: &mut Vec<NextStep>, v: &VtaView, o: 
             o.dim("not authenticated")
         )),
         Some(AuthView::Session { client_did, token }) => {
-            let token = match token {
-                Ok(Some(secs)) => format!("{} token valid (expires in {secs}s)", o.ok()),
-                Ok(None) => format!("{} token valid", o.ok()),
-                Err(e) => format!("{} token: {e}", o.fail()),
-            };
             out.push(format!(
                 "{}{}",
                 o.label("Auth", LABEL),
                 display_did(client_did, o)
             ));
-            out.push(format!("{cont}{token}"));
+            if let Some(token) = token {
+                out.push(format!(
+                    "{cont}{}",
+                    match token {
+                        Ok(Some(secs)) => format!("{} token valid (expires in {secs}s)", o.ok()),
+                        Ok(None) => format!("{} token valid", o.ok()),
+                        Err(e) => format!("{} token: {e}", o.fail()),
+                    }
+                ));
+            }
         }
         None => {}
     }
@@ -543,7 +549,7 @@ fn render_build(
         DeploymentView::CouldNotConnect(e) => {
             for l in wrap(
                 &format!(
-                    "{}{}",
+                    "{}{} ",
                     o.label("Build", LABEL),
                     o.dim("(could not connect:")
                 ),
@@ -616,17 +622,19 @@ fn render_build(
             line.push_str(p);
         }
     }
+    // Whether a line carrying the Build label has been printed yet.
+    let mut labelled = false;
     if !parts.is_empty() {
         out.push(line);
+        labelled = true;
     }
     for n in notes {
-        out.push(
-            if parts.is_empty() && out.last().is_none_or(|l| !l.contains("Build")) {
-                format!("{label}{n}")
-            } else {
-                format!("{cont}{n}")
-            },
-        );
+        if labelled {
+            out.push(format!("{cont}{n}"));
+        } else {
+            out.push(format!("{label}{n}"));
+            labelled = true;
+        }
     }
 
     if let RestoreView::Status {
@@ -937,11 +945,14 @@ fn render_crypto(
                 indent(name_w - name.chars().count()),
                 indent(9 - prot.len())
             );
-            let summary = if l.summary.is_empty() {
-                &l.reason
-            } else {
-                &l.summary
-            };
+            // The short form, unless it is all there is to go on: a refused
+            // leg (the reason carries the sender's error) or `--verbose`.
+            let summary =
+                if l.summary.is_empty() || o.full_dids || l.protection == Protection::Refused {
+                    &l.reason
+                } else {
+                    &l.summary
+                };
             let summary = format!("({summary})");
             if visible_len(&head) + 24 <= w {
                 let hang = indent(visible_len(&head));
@@ -1150,7 +1161,7 @@ mod tests {
                 resolution: Some(Ok("webvh".to_string())),
                 claims: vec!["https://webvh.storm.ws/@glenn-vta".to_string()],
                 transport: "TSP + DIDComm".to_string(),
-                advertises_tsp: true,
+                advertises_tsp: Some(true),
                 advertises_messaging: true,
                 rest_url: None,
                 auth: None,
@@ -1353,11 +1364,11 @@ mod tests {
     fn a_rest_vta_shows_its_url_authentication_and_service() {
         let mut v = example();
         v.vta.transport = "DIDComm + REST".to_string();
-        v.vta.advertises_tsp = false;
+        v.vta.advertises_tsp = Some(false);
         v.vta.rest_url = Some(("https://vta.example.com".to_string(), false));
         v.vta.auth = Some(AuthView::Session {
             client_did: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_string(),
-            token: Ok(Some(3599)),
+            token: Some(Ok(Some(3599))),
         });
         v.vta.reach_tsp = None;
         v.vta.reach_rest = Some(Probe::Ok(Some("v0.110.0".to_string())));
@@ -1530,5 +1541,128 @@ mod tests {
         for (c, p) in coloured.iter().zip(&plain) {
             assert_eq!(visible_len(c), p.chars().count(), "{c:?} vs {p:?}");
         }
+    }
+
+    #[test]
+    fn a_refused_leg_and_verbose_show_the_full_reason() {
+        let mut v = example();
+        v.crypto.legs[2] = Leg {
+            leg: "tsp-vta",
+            protection: Protection::Refused,
+            reason: "signature scheme refused: pnm's TSP sender signs Ed25519 only (…)".to_string(),
+            summary: "short".to_string(),
+        };
+        let got = text(&v, &opts(200));
+        assert!(
+            got.contains(
+                "TSP → VTA           refused    (signature scheme refused: pnm's TSP sender signs"
+            ),
+            "{got}"
+        );
+        assert!(!got.contains("(short)"), "{got}");
+
+        // --verbose: every leg's full reason.
+        let o = RenderOptions {
+            full_dids: true,
+            ..opts(200)
+        };
+        let got = text(&example(), &o);
+        assert!(
+            got.contains("DIDComm → mediator  classical  (the long reason, kept for --json)"),
+            "{got}"
+        );
+    }
+
+    #[test]
+    fn unread_services_are_not_compared_with_the_vtas_tsp_flag() {
+        // An unresolved DID (say, with --url): the document's services were
+        // never read, so "not advertised" would be a guess.
+        let mut v = example();
+        v.vta.advertises_tsp = None;
+        v.vta.advertises_messaging = false;
+        v.vta.transport = "unknown (could not enumerate services)".to_string();
+        let got = text(&v, &opts(120));
+        assert!(!got.contains("not advertised"), "{got}");
+        assert!(
+            got.contains("  Transport  unknown (could not enumerate services)\n"),
+            "{got}"
+        );
+        // Read and absent, it is reported.
+        v.vta.advertises_tsp = Some(false);
+        let got = text(&v, &opts(120));
+        assert!(
+            got.contains("TSP enabled on the VTA but not advertised"),
+            "{got}"
+        );
+    }
+
+    #[test]
+    fn a_tsp_probe_not_compiled_in_says_so() {
+        let mut v = example();
+        v.vta.reach_tsp = Some(Probe::Skipped(
+            "rebuild pnm with `--features tsp`".to_string(),
+        ));
+        let got = text(&v, &opts(120));
+        assert!(
+            got.contains(
+                "  Reach      – TSP not probed (rebuild pnm with `--features tsp`)   ✓ DIDComm 72ms\n"
+            ),
+            "{got}"
+        );
+    }
+
+    #[test]
+    fn a_vta_did_the_mediator_lookup_could_not_read_is_reported() {
+        let mut v = example();
+        v.mediator = MediatorView::VtaDidError("no DIDCommMessaging service".to_string());
+        let got = text(&v, &opts(120));
+        assert!(
+            got.contains("── Mediator ───")
+                && got.contains(
+                    "  DID        ✗ could not resolve VTA DID: no DIDCommMessaging service\n"
+                ),
+            "{got}"
+        );
+    }
+
+    #[test]
+    fn a_vta_that_could_not_be_reached_for_its_report_says_why() {
+        let mut v = example();
+        v.vta.deployment = Some(DeploymentView::CouldNotConnect(
+            "connection refused".to_string(),
+        ));
+        let got = text(&v, &opts(120));
+        assert!(
+            got.contains("  Build      (could not connect: connection refused)\n"),
+            "{got}"
+        );
+        // A report whose health half failed labels its first note with Build.
+        v.vta.deployment = Some(DeploymentView::Report {
+            health: Err("unsupported".to_string()),
+            restore: RestoreView::Error("forbidden".to_string()),
+        });
+        let got = text(&v, &opts(120));
+        assert!(
+            got.contains(
+                "  Build      ✗ restore status: forbidden\n             ✗ health details: unsupported\n"
+            ),
+            "{got}"
+        );
+    }
+
+    #[test]
+    fn no_token_line_when_no_token_check_was_recorded() {
+        let mut v = example();
+        v.vta.rest_url = Some(("https://vta.example.com".to_string(), true));
+        v.vta.auth = Some(AuthView::Session {
+            client_did: "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK".to_string(),
+            token: None,
+        });
+        let got = text(&v, &opts(120));
+        assert!(!got.contains("token"), "{got}");
+        assert!(
+            got.contains("  URL        https://vta.example.com (--url override)\n"),
+            "{got}"
+        );
     }
 }
