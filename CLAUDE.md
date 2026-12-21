@@ -586,7 +586,8 @@ These are load-bearing — know they exist before adjusting nearby code.
   after the messaging SDK began honouring `sign_by` (0.57, #3377). Authcrypt
   already authenticates the sender. A flow that needs third-party provable
   origin uses `anoncrypt(sign(plaintext))` (no sender, a signer).
-  `vta-service/tests/it/authcrypt_only_census.rs` enforces it workspace-wide.
+  `vta-service/tests/it/authcrypt_only_census.rs` enforces it workspace-wide,
+  in both test binaries (`vtc-service` includes it by path).
 - **Never test `allowed_contexts.is_empty()`.** An empty context list on
   an ACL entry means *unrestricted* for `Role::Admin` and *authorized
   nowhere* for every other role, so any check that omits the role gets

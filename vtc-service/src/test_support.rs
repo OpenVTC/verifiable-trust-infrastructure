@@ -1651,6 +1651,12 @@ mod transport_harness {
         /// [`try_request`](Self::try_request) call so a clean rejection is
         /// *returned* (classified) instead of aborting the run.
         panic_on_problem_report: AtomicBool,
+        /// When set, `send` packs `authcrypt(sign(plaintext))`,
+        /// as peers built on affinidi-messaging-sdk 0.57 – 0.59 did before
+        /// `vti_common::didcomm_pack`. Off by default: the harness packs as
+        /// production does. Exists so a test can show the VTC still accepts
+        /// the older form (DIDComm v2.1: receivers MAY accept it).
+        sign_then_encrypt: AtomicBool,
     }
 
     impl TestJoinClient {
@@ -1687,6 +1693,7 @@ mod transport_harness {
                 signing_secret,
                 inbox: Mutex::new(VecDeque::new()),
                 panic_on_problem_report: AtomicBool::new(true),
+                sign_then_encrypt: AtomicBool::new(false),
             }
         }
 
@@ -1694,6 +1701,13 @@ mod transport_harness {
         /// the VTC sees as the join applicant.
         pub fn did(&self) -> &str {
             &self.did
+        }
+
+        /// Pack every later message as `authcrypt(sign(plaintext))`, the form
+        /// an older peer sends (affinidi-messaging-sdk 0.57 – 0.59 with a
+        /// signer named), instead of authcrypt only.
+        pub fn send_sign_then_encrypt(&self, on: bool) {
+            self.sign_then_encrypt.store(on, Ordering::SeqCst);
         }
 
         /// Stop this applicant's mediator websocket and the ATM behind it.
@@ -2149,11 +2163,17 @@ mod transport_harness {
         }
 
         async fn send(&self, msg: &Message, to: &str) {
-            let (jwe, _) = self
-                .atm
-                .pack_encrypted(msg, to, Some(&self.did), Some(&self.did))
-                .await
-                .expect("pack_encrypted");
+            let jwe = if self.sign_then_encrypt.load(Ordering::SeqCst) {
+                self.atm
+                    .pack_encrypted(msg, to, Some(&self.did), Some(&self.did))
+                    .await
+                    .expect("pack sign-then-encrypt")
+                    .0
+            } else {
+                vti_common::didcomm_pack::pack_authcrypt(&self.atm, msg, to, &self.did)
+                    .await
+                    .expect("pack authcrypt")
+            };
             self.atm
                 .forward_and_send_message(
                     &self.profile,
