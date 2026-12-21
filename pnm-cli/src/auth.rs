@@ -271,6 +271,12 @@ pub async fn upgrade_pq(keyring_key: &str) -> Result<(), Box<dyn std::error::Err
     println!("  previous: {}", upgrade.previous_did);
     println!("  now:      {}", upgrade.client_did);
     println!("Trust Tasks from this session are now signed with an Ed25519 + ML-DSA-65 proof set.");
+    if store().has_ml_kem_key(keyring_key) {
+        println!(
+            "It publishes an ML-KEM-1024 key, so DIDComm to it can be sealed in the hybrid \
+             envelope (didcomm/v2;env=pq-hybrid)."
+        );
+    }
     Ok(())
 }
 
