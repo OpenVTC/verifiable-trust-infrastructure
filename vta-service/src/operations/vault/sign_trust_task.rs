@@ -184,45 +184,22 @@ pub async fn sign_envelope(
     // with its `operational` key, for `authentication`, in the versions that
     // say so (grant 0.5, approve-response 0.8, decision 0.3), and only after a
     // user-verification decision bound to that document — which this path
-    // (`vault/sign-trust-task` 0.1 / 0.2) cannot take; 0.4's item 7a does.
-    // Its older versions are signed for `assertionMethod`, which such an
-    // identity lists only for its attestation key, and an attestation key
-    // never signs a Trust Task document (VTI-KEY-081). So until 0.4 is served
-    // a key-role principal's approval is refused here in every version, and a
-    // level-1 principal signs only the `assertionMethod` versions (0.7, 0.2,
-    // grant 0.4) — never the level-2 versions without the decision 0.4 adds.
-    if vti_common::auth::is_approval_document_type(&document_type) {
-        let key_role = crate::operations::persona::role_key_id_for(
-            persona,
-            &principal_did,
-            crate::operations::persona::Relationship::Authentication,
-        )
-        .await?
-        .is_some()
-            || crate::operations::persona::role_key_id_for(
-                persona,
-                &principal_did,
-                crate::operations::persona::Relationship::AssertionMethod,
-            )
-            .await?
-            .is_some();
-        if key_role {
-            return Err(AppError::Forbidden(format!(
-                "not signed: {principal_did} separates its keys by role (key level 2 or 3), and \
-                 its approvals need a user-verification decision bound to the document \
-                 (VTI-KEY-089) that vault/sign-trust-task 0.1 and 0.2 cannot take"
-            ))
-            .into());
-        }
-        if proof_purpose != ProofPurpose::AssertionMethod {
-            return Err(AppError::Forbidden(format!(
-                "not signed: {document_type} is the approval version an identity at key level \
-                 2 or 3 signs after a user-verification decision (VTI-KEY-089), which \
-                 vault/sign-trust-task 0.1 and 0.2 cannot take; a level-1 identity signs \
-                 the version before it"
-            ))
-            .into());
-        }
+    // (`vault/sign-trust-task` 0.1 / 0.2) cannot take; 0.4's item 7a does. So
+    // until 0.4 is served those versions are refused here for every
+    // principal: signed with the operational key, receivers would accept them
+    // with no user verification. The `assertionMethod` versions (0.7, 0.2,
+    // grant 0.4) still sign for a level-1 principal; a key-role principal's
+    // `assertionMethod` key is an attestation key, refused below
+    // (`AssertionMethodNeedsAttestationKey`, VTI-KEY-081).
+    if vti_common::auth::is_approval_document_type(&document_type)
+        && proof_purpose != ProofPurpose::AssertionMethod
+    {
+        return Err(AppError::Forbidden(format!(
+            "not signed: {document_type} is an approval signed for authentication, which needs a \
+             user-verification decision bound to the document (VTI-KEY-089) that \
+             vault/sign-trust-task 0.1 and 0.2 cannot take"
+        ))
+        .into());
     }
 
     // A key-role identity publishes a different key for each purpose

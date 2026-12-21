@@ -252,9 +252,9 @@ async fn vti_key_089_a_level_1_principal_signs_only_the_assertion_method_approva
 }
 
 /// A key-role principal (key level 2 or 3) is refused every approval
-/// version on this path: the older ones would be signed with its attestation
-/// key (VTI-KEY-081), and the newer ones need a user-verification decision
-/// bound to the document (VTI-KEY-089).
+/// version on this path: the level-2 versions need a user-verification
+/// decision bound to the document (VTI-KEY-089), and the older ones would be
+/// signed with its attestation key (VTI-KEY-081).
 #[cfg(feature = "webs")]
 #[tokio::test]
 async fn vti_key_089_a_key_role_principal_is_refused_every_approval_on_this_path() {
@@ -295,8 +295,14 @@ async fn vti_key_089_a_key_role_principal_is_refused_every_approval_on_this_path
         let (ok, body) = dispatch(&state, SIGN_TT, sign_request_of(&did, type_uri)).await;
         assert!(!ok, "{type_uri} must not be signed: {body}");
         assert!(
-            body.to_string().contains("VTI-KEY-089"),
+            body["payload"]["signedEnvelope"].is_null(),
             "{type_uri}: {body}"
         );
+        if type_uri == APPROVE_RESPONSE_0_8 || type_uri == DECISION_0_3 {
+            assert!(
+                body.to_string().contains("VTI-KEY-089"),
+                "{type_uri}: {body}"
+            );
+        }
     }
 }
