@@ -4998,21 +4998,27 @@ async fn handle_split(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         copy.registration_id = ce::new_registration_id();
         copy.event_id = next.event_id.clone();
         copy.occurrence = target;
+        // The copy holds no ticket and no recorded slot: it is issued one of its own.
+        // A ticket slot has one owner and never passes to another registration (a copied
+        // series-wide registration keeps its own on the original).
         copy.ticket = None;
-        // A slot recorded for an owed ticket has one owner, and never passes to
-        // another registration: one copied leaves it with the original, and a moved
-        // one's original gives it up as no longer owed (bit set, since the VTA may
-        // have signed a ticket naming it) before anything is written — an issue in
-        // flight for the original then stores nothing live in it, and a failed
-        // removal below leaves no second registration recording it. The copy is
-        // issued in a slot of its own.
         copy.ticket_slot = None;
+        // A moved per-occurrence registration's original goes below, so before anything
+        // is written it gives up what it holds: its live ticket is revoked (else it would
+        // verify until the old event ends beside the copy's), and a recorded slot is set
+        // (the VTA may have signed a ticket naming it). Each bit lands before the record
+        // changes, so an in-flight issue stores nothing live and a failed removal leaves
+        // no second registration naming the slot.
         if reg.occurrence.is_some()
-            && let Some(slot) = reg.ticket_slot
+            && (reg.ticket_slot.is_some() || reg.ticket.as_ref().is_some_and(|t| !t.revoked))
         {
-            tri!(&doc, ce::tickets::keep_unowed_slot(state, slot).await);
             let mut given_up = reg.clone();
-            given_up.ticket_slot = None;
+            if let Some(t) = given_up.ticket.as_mut() {
+                tri!(&doc, ce::tickets::revoke(state, t).await);
+            }
+            if let Some(slot) = given_up.ticket_slot.take() {
+                tri!(&doc, ce::tickets::keep_unowed_slot(state, slot).await);
+            }
             tri!(&doc, ce::put_registration(ks, &given_up).await);
         }
         copy.event_sequence = 0;

@@ -190,11 +190,17 @@ async fn owed_slot(
         return Err(failed("the registration no longer owes a ticket"));
     }
     if let Some(slot) = fresh.ticket_slot {
-        let list = status_list::get_state(&state.status_lists_ks, purpose)
+        let list = status_list::get_state(&state.status_lists_ks, purpose.clone())
             .await
             .map_err(failed)?
             .ok_or_else(|| failed("the revocation status list is not initialised"))?;
-        return Ok((slot, list.list_credential_id));
+        // A recorded slot whose bit is already set was given up — its flip landed, and the
+        // write clearing the record did not — so a ticket in it would be revoked on arrival.
+        // It stays given up; the ticket gets a fresh one.
+        if (slot as usize) < list.assigned.len() && !list.is_set(slot as usize) {
+            return Ok((slot, list.list_credential_id));
+        }
+        fresh.ticket_slot = None;
     }
     // Reserved, so a crash before the registration is written leaves the slot to the boot
     // sweep (kept; nothing was signed, but nothing says so), never assigned to nobody;
@@ -380,7 +386,7 @@ pub async fn sweep(state: &AppState, now: SystemTime) -> Result<(usize, usize), 
             }
             match reg.ticket.as_ref() {
                 Some(t) if !t.revoked && (cancelled || !going) => {
-                    if revoke_held(state, &reg, ev.tickets && live, now).await? {
+                    if revoke_held(state, &reg, !cancelled, now).await? {
                         revoked += 1;
                     }
                 }
@@ -424,12 +430,12 @@ pub async fn sweep(state: &AppState, now: SystemTime) -> Result<(usize, usize), 
 /// Revoke the live ticket `reg` holds, as the registration is now: re-read under the
 /// events' write lock, so what another writer changed since the pass read it stands.
 ///
-/// Only while it is still not owed: a registrant going again since the pass read the
-/// registration keeps the ticket they hold.
+/// Only while it is still to be revoked: on an event not cancelled, a registrant going again
+/// since the pass read the registration keeps the ticket they hold.
 async fn revoke_held(
     state: &AppState,
     reg: &Registration,
-    event_issues: bool,
+    going_keeps: bool,
     now: SystemTime,
 ) -> Result<bool, AppError> {
     let ks = &state.events_ks;
@@ -437,7 +443,7 @@ async fn revoke_held(
     let Some(mut fresh) = super::get_registration(ks, &reg.event_id, &reg.slot()).await? else {
         return Ok(false);
     };
-    if event_issues && fresh.status == RegStatus::Going {
+    if going_keeps && fresh.status == RegStatus::Going {
         return Ok(false);
     }
     let Some(t) = fresh.ticket.as_mut().filter(|t| !t.revoked) else {

@@ -1208,6 +1208,56 @@ async fn a_registrant_going_again_is_not_revoked_each_pass() {
     assert!(!reg.ticket.expect("held").revoked);
 }
 
+/// R2.1, VTI-EVT-172: a recorded slot whose bit is already set was given up (its flip landed,
+/// the write clearing the record did not). A ticket in it would be revoked on arrival, so the
+/// ticket is issued in a fresh slot and is live.
+#[tokio::test]
+async fn a_recorded_slot_already_revoked_is_not_reused() {
+    let vta = FakeVta::default();
+    let tv = community_with(Some(&vta)).await;
+    let chair = admin(&tv).await;
+    let alice = member(&tv).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Gala", "when": when_in(7), "tickets": true }),
+    )
+    .await;
+    going(&tv, &alice, &id).await;
+    let given_up = 4000u32;
+    vtc_service::status_list::with_locked(
+        &tv.state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+        move |row| {
+            vtc_service::status_list::flip(row, given_up, true).unwrap();
+            row.assigned[given_up as usize] = true;
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    let mut reg = registrations(&tv, &id).await.remove(0);
+    reg.ticket_slot = Some(given_up);
+    ce::put_registration(&tv.state.events_ks, &reg)
+        .await
+        .unwrap();
+
+    let (issued, _) = ce::tickets::sweep(&tv.state, SystemTime::now())
+        .await
+        .unwrap();
+    assert_eq!(issued, 1);
+    let reg = registrations(&tv, &id).await.remove(0);
+    let ticket = reg.ticket.expect("issued");
+    assert_ne!(ticket.status_list_index, given_up, "a fresh slot");
+    assert!(!ticket.revoked);
+    assert!(
+        !revocation_list(&tv)
+            .await
+            .is_set(ticket.status_list_index as usize)
+    );
+    assert_eq!(reg.ticket_slot, None);
+}
+
 // ─── guests (VTI-EVT-150 – 154) ──────────────────────────────────────────
 
 /// VTI-EVT-150 – 153: a guest is a party who is not a member, admitted by the event's guest

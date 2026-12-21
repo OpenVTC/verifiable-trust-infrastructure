@@ -1017,6 +1017,74 @@ async fn a_split_moving_a_registration_gives_up_its_recorded_slot() {
     assert!(list.is_set(77), "given up: its bit is set");
 }
 
+/// Invariant 2, VTI-EVT-172: a split moving a registration that holds a live ticket revokes
+/// that ticket before the original goes, so it never verifies beside the copy's.
+#[tokio::test]
+async fn a_split_moving_a_registration_revokes_its_live_ticket() {
+    let tv = community().await;
+    vtc_service::status_list::ensure_initial(
+        &tv.state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+        "https://vtc.example.com/v1/status-lists/revocation".to_string(),
+    )
+    .await
+    .unwrap();
+    let chair = admin(&tv).await;
+    let alice = member(&tv).await;
+    let id = published(&tv, &chair, weekly(-14, 6, "occurrence")).await;
+    let (status, doc) = call(
+        &tv,
+        &alice,
+        &uri("registrations/register"),
+        json!({ "eventId": id, "occurrence": nth(-14, 4), "status": "going" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let ks = &tv.state.events_ks;
+    let mut reg = vtc_service::community_events::registrations_of(ks, &id)
+        .await
+        .unwrap()
+        .remove(0);
+    reg.ticket = Some(vtc_service::community_events::Ticket {
+        credential: json!({}),
+        valid_until: SystemTime::now(),
+        status_list_index: 88,
+        revoked: false,
+    });
+    vtc_service::community_events::put_registration(ks, &reg)
+        .await
+        .unwrap();
+
+    let (status, doc) = call(
+        &tv,
+        &chair,
+        &uri("series/split"),
+        json!({ "eventId": id, "from": nth(-14, 3) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let next_id = payload(&doc)["continuation"]["eventId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let moved = vtc_service::community_events::registrations_of(ks, &next_id)
+        .await
+        .unwrap();
+    assert_eq!(moved.len(), 1);
+    assert!(moved[0].ticket.is_none(), "the copy is issued its own");
+    let list = vtc_service::status_list::get_state(
+        &tv.state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        list.is_set(88),
+        "the moved registration's ticket is revoked"
+    );
+}
+
 // ─── anonymous registration (experimental) ───────────────────────────────
 
 /// VTI-EVT-210, 211, 216, 217: an `anonymous` event is refused where its audience cannot be
