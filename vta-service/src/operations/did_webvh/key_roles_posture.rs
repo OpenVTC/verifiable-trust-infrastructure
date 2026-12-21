@@ -9,14 +9,24 @@
 //! CONVENTIONS §6), renders the next document
 //! (`vta_key_roles::posture::render_change`) and stores the preview.
 //!
+//! **The VTA's own identity** is raised in place from `classical` to
+//! `hybrid`: that change only adds keys (the suite's ML-DSA-65, ML-KEM-1024
+//! and `mlkem768x25519` keys, minted by this VTA) and the hybrid `accept`
+//! entry, so every key the running VTA signs and decrypts with stays listed,
+//! first in its role, across the publish, and no session ends. Once the entry
+//! applies, the running VTA loads the secrets of the keys it added into every
+//! holder of its own secrets (`install_own_posture_keys`), as boot and a
+//! switch to its document load them. The plan is computed here from the
+//! document the VTA holds, never taken from a request.
+//!
 //! What it does not do yet, refused rather than half-done:
 //!
-//! - **The VTA's own identity.** Its keys are the running VTA's: a change of
-//!   them goes through the own-identity path (`own_raise`), which is to gain
-//!   `own_raise::apply_own_role_change` for a posture change. Until then the
-//!   own identity is refused with [`OWN_IDENTITY_POSTURE_REFUSAL`], the plan
-//!   attached for display (`details.change`) — never as an input: the
-//!   own-identity path recomputes the plan from the document it holds.
+//! - **An own-identity change that retires a key, or `pq`.** Lowering the own
+//!   posture retires keys the running VTA holds, and `pq` turns classical
+//!   peers away from it: both need a two-step change (add, settle, then
+//!   remove) this build does not run. Refused with
+//!   [`OWN_IDENTITY_POSTURE_REFUSAL`] (`vta/dids:ownIdentityPostureUnsupported`),
+//!   the plan attached for display (`details.change`).
 //! - **A level-1 identity** asked for `hybrid` or `pq` (conformance item 3):
 //!   the raise is `vta/dids/upgrade`'s machinery, whose signing door admits the
 //!   level-1 key only for an upgrade plan (`keys::sign`, `role_keys::
@@ -66,11 +76,19 @@ const ROTATION_IN_PROGRESS: &str = "vta/dids:rotationInProgress";
 
 /// The refusal of a posture change of the VTA's own identity, naming the path
 /// that is to carry it.
-pub(crate) const OWN_IDENTITY_POSTURE_REFUSAL: &str = "the VTA's own identity changes posture \
-     only through the own-identity path, which re-keys the running VTA with the document it \
-     publishes; that path (own_raise::apply_own_role_change) is not in this build yet, so the \
-     own identity's posture is set with [crypto] posture and its keys are changed with \
-     vta/dids/upgrade/1.3 or vta/dids/keys/add (ML-KEM-1024) until it is. Nothing was minted";
+pub(crate) const OWN_IDENTITY_POSTURE_REFUSAL: &str = "the VTA's own identity is moved in place \
+     only from classical to hybrid, a change that adds keys and retires none: lowering its \
+     posture retires keys the running VTA holds, and pq turns classical peers away from it, so \
+     both wait for a two-step change (add, settle, then remove) this build does not run. \
+     Nothing was minted";
+
+/// The refusal of a hybrid own identity while `[crypto]` turns the hybrid
+/// DIDComm profile off for it (`CryptoConfig::own_pq_hybrid_didcomm`).
+pub(crate) const OWN_IDENTITY_PROFILE_OFF: &str = "the VTA's own identity is not moved to hybrid \
+     while [crypto] turns the hybrid DIDComm profile off for it ([crypto] posture = \
+     \"classical\", or pq_hybrid_didcomm = false): the document would advertise what the \
+     VTA's configuration withholds. Set [crypto] posture = \"hybrid\", restart, and preview \
+     again. Nothing was minted";
 
 /// The outcome of a posture request.
 #[derive(Debug)]
@@ -403,12 +421,9 @@ async fn set(
     let change =
         vta_key_roles::posture::plan(&head.document, &head.version_id, request.posture, &opts)?;
 
-    if super::key_roles_rotate::is_own_identity(deps, did, &log_did).await? {
-        return Err(KeyRolePostureError::OwnIdentity {
-            message: OWN_IDENTITY_POSTURE_REFUSAL.into(),
-            change: serde_json::to_value(&change)
-                .map_err(|e| AppError::Internal(format!("serialise the plan: {e}")))?,
-        });
+    let own = super::key_roles_rotate::is_own_identity(deps, did, &log_did).await?;
+    if own {
+        refuse_own_unless_additive(deps, &request, &change)?;
     }
     if change.raise_to.is_some() {
         return Err(KeyRolePostureError::Refused {
@@ -464,7 +479,7 @@ async fn set(
     }
 
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
-        return apply(deps, auth, &request, &head, preview_id, &change).await;
+        return apply(deps, auth, &request, &head, preview_id, &change, own).await;
     }
     if let Some(expected) = request.expected_version_id
         && expected != head.version_id
@@ -491,6 +506,102 @@ async fn set(
         held: !request.dry_run && !change.is_empty() && step_up(&change),
         response,
     })
+}
+
+/// Refuse a posture change of the VTA's own identity unless it is the one
+/// this build runs in place: to `hybrid`, adding keys and retiring none, with
+/// the own keys settled and `[crypto]` advertising the hybrid profile. A
+/// level-1 own identity is refused after this, as any level-1 one is, naming
+/// the raise.
+fn refuse_own_unless_additive(
+    deps: &AppendDeps<'_>,
+    request: &Request<'_>,
+    change: &RoleKeyChange,
+) -> Result<(), KeyRolePostureError> {
+    let own_refusal = |message: &str| {
+        Ok::<_, KeyRolePostureError>(KeyRolePostureError::OwnIdentity {
+            message: message.into(),
+            change: serde_json::to_value(change)
+                .map_err(|e| AppError::Internal(format!("serialise the plan: {e}")))?,
+        })
+    };
+    if change.raise_to.is_some() || change.is_empty() {
+        return Ok(());
+    }
+    if request.posture != CryptoPosture::Hybrid || change.retirements().next().is_some() {
+        return Err(own_refusal(OWN_IDENTITY_POSTURE_REFUSAL)?);
+    }
+    if !deps.config.crypto.own_pq_hybrid_didcomm() {
+        return Err(own_refusal(OWN_IDENTITY_PROFILE_OFF)?);
+    }
+    // Never over another change of the own keys still settling: a raise in
+    // flight, an own rotation's completion or an owed switch would each
+    // install keys of a document this change does not build on.
+    if let Some(vta_did) = deps.config.vta_did.as_deref()
+        && (crate::operations::own_identity::own_raise_in_flight(vta_did)
+            || super::update::own_rotation_pending(vta_did)
+            || crate::operations::own_key_switch::switch_owed(vta_did))
+    {
+        return Err(in_progress(
+            "the VTA's own keys are still settling — a raise or rotation of its own DID is \
+             pending, or its switch to the keys its document lists is owed: wait until GET \
+             /readyz answers 200, then preview the posture change again",
+        ));
+    }
+    Ok(())
+}
+
+/// After a posture change of the VTA's own identity applied: load the
+/// secrets of the post-quantum keys its stored document now lists — the
+/// ML-KEM-1024 key-agreement keys and the TSP keys (ML-DSA-65,
+/// `mlkem768x25519`) — through the loaders boot uses, into every holder of
+/// the VTA's own secrets (the shared resolver and the live session), so the
+/// hybrid envelopes the entry invites open at once. Nothing is retired and
+/// no session ends. A key that fails to load is logged by its loader, and
+/// loaded at the next start or switch regardless.
+async fn install_own_posture_keys(deps: &AppendDeps<'_>) {
+    let Some(vta_did) = deps.config.vta_did.as_deref() else {
+        return;
+    };
+    let webvh_ks = Some(deps.webvh_ks);
+    let mut secrets = crate::server::load_own_ml_kem_secrets(
+        vta_did,
+        &crate::self_keys::ml_kem_keys(vta_did, webvh_ks, None).await,
+        deps.contexts_ks,
+        deps.keys_ks,
+        deps.key_engine,
+        deps.audit,
+        CHANNEL,
+    )
+    .await;
+    secrets.extend(
+        crate::server::load_own_pq_tsp_secrets(
+            vta_did,
+            &crate::self_keys::pq_tsp_keys(vta_did, webvh_ks, None).await,
+            deps.contexts_ks,
+            deps.keys_ks,
+            deps.key_engine,
+            deps.audit,
+            CHANNEL,
+        )
+        .await,
+    );
+    if secrets.is_empty() {
+        return;
+    }
+    let held = secrets.len();
+    crate::operations::own_identity::replace_own_secrets(
+        &**deps.didcomm_bridge,
+        &[],
+        &secrets,
+        false,
+    )
+    .await;
+    tracing::info!(
+        did = %vta_did,
+        secrets = held,
+        "the VTA's own post-quantum keys are held after its posture change"
+    );
 }
 
 /// Whether the change's plan is held for a bound step-up: as any of the
@@ -825,6 +936,7 @@ async fn apply(
     head: &IdentityHead,
     preview_id: &str,
     change: &RoleKeyChange,
+    own: bool,
 ) -> Result<KeyRolePosture, KeyRolePostureError> {
     // Conformance item 8: nothing to do publishes nothing.
     if change.is_empty() {
@@ -876,6 +988,9 @@ async fn apply(
             Ok(ApplyOutcome::Applied { plan, appended }) => (plan, appended),
             Err(e) => return Err(apply_error(e, request.did)),
         };
+    if own {
+        install_own_posture_keys(deps).await;
+    }
     let did = &appended.entry.did;
     let protection = derived_protection(deps.config);
     let commitment = appended.entry.successor_commitment.clone();

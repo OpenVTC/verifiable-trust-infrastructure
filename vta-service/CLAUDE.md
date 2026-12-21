@@ -988,10 +988,18 @@ When adding a flow, add it here and a line to the root index.
   `postureUnsupported` refusal names.
 - **Invariants to preserve**: the plan is `vta_key_roles::posture::plan`, pure;
   the service never trusts a serialised `RoleKeyChange` (the own identity's
-  apply recomputes it). The VTA's own DID is refused
-  (`vta/dids:ownIdentityPostureUnsupported`, naming
-  `own_raise::apply_own_role_change`); did:webs, level 3 and a level-1
-  raise are `postureUnsupported`. A TSP service under hybrid/pq gets one
+  apply recomputes it). The VTA's own DID moves in place only from
+  `classical` to `hybrid` (additive: nothing retired, the running VTA's keys
+  stay first in their roles, no session ends); once the entry applies it
+  loads the new ML-KEM-1024 and post-quantum TSP secrets
+  (`install_own_posture_keys`). Lowering it, `pq`, or `hybrid` while
+  `[crypto]` withholds the hybrid profile is
+  `vta/dids:ownIdentityPostureUnsupported`. The own ML-DSA-65
+  (`authentication`) and `mlkem768x25519` (`keyAgreement`) keys load
+  wherever the ML-KEM-1024 ones do — boot, the messaging session, a switch —
+  through `server::load_own_pq_tsp_secrets` (`self_keys::pq_tsp_keys`);
+  the messaging SDK signs and opens TSP with them only where the document
+  lists them. did:webs, level 3 and a level-1 raise are `postureUnsupported`. A TSP service under hybrid/pq gets one
   `mlkem768x25519` `messaging` key (keys/_shared/0.5 §10), derived on its own
   path under its own label and never from the X25519 secret (§10.4), named in
   every TSP service's `encryptionKey`; going classical retires it and drops a

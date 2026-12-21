@@ -3861,6 +3861,23 @@ async fn init_auth(
             held_ids.push(secret.id.clone());
             secrets_resolver.insert(secret).await;
         }
+        // The post-quantum TSP keys (ML-DSA-65, `mlkem768x25519`) of a hybrid
+        // or pq own identity: optional in the same way, and read by the
+        // messaging SDK only where the document lists them.
+        for secret in load_own_pq_tsp_secrets(
+            &vta_did,
+            &crate::self_keys::pq_tsp_keys(&vta_did, webvh_ks, webs_ks).await,
+            contexts_ks,
+            keys_ks,
+            engine,
+            audit_sink,
+            "boot",
+        )
+        .await
+        {
+            held_ids.push(secret.id.clone());
+            secrets_resolver.insert(secret).await;
+        }
     }
 
     // 3. The session-token key (random, not BIP-32 derived), read here from
@@ -4460,6 +4477,102 @@ pub(crate) async fn load_own_ml_kem_secrets(
     out
 }
 
+/// The secrets of this VTA's own post-quantum TSP keys (`keys`, from
+/// `self_keys::pq_tsp_keys`): ML-DSA-65 (`authentication`, signs TSP) and
+/// `mlkem768x25519` (`keyAgreement`, opens hybrid TSP), each derived through
+/// key custody's record door, checked against the public key its record
+/// publishes, and held under the ids its other own secrets take
+/// (`own_identity::self_secret_ids`). The private half is built the way a
+/// released bundle entry is (`vta_sdk::did_key::secret_from_entry`), so the
+/// TSP seed is read by its key type, never by a prefix (§10.4). A key that is
+/// missing, inactive, of another type or refused is left out with a warning:
+/// the messaging SDK then signs and opens TSP classically, as before.
+///
+/// Loaded wherever the ML-KEM-1024 keys are: at boot, into the messaging
+/// session, at a switch to the stored document, and when a posture change of
+/// the own identity applies. `channel` names the caller in the custody audit
+/// row.
+pub(crate) async fn load_own_pq_tsp_secrets(
+    vta_did: &str,
+    keys: &[crate::self_keys::SelfKey],
+    contexts_ks: &KeyspaceHandle,
+    keys_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit_sink: &vta_audit::SharedAuditSink,
+    channel: &str,
+) -> Vec<affinidi_tdk::secrets_resolver::secrets::Secret> {
+    use vta_sdk::keys::KeyType;
+    let mut out = Vec::new();
+    for key in keys {
+        let record: Option<KeyRecord> = keys_ks
+            .get(crate::keys::store_key(&key.record_id))
+            .await
+            .ok()
+            .flatten();
+        let Some(record) = record else {
+            warn!(key_id = %key.record_id, "VTA post-quantum TSP key record not found; not loaded");
+            continue;
+        };
+        if !matches!(record.key_type, KeyType::MlDsa65 | KeyType::MlKem768X25519) {
+            warn!(key_id = %key.record_id, "VTA post-quantum TSP record is of another key type; not loaded");
+            continue;
+        }
+        if let Err(e) = require_active(&record) {
+            warn!(key_id = %key.record_id, "{e}");
+            continue;
+        }
+        let built = crate::operations::key_custody::derive_record_key(
+            contexts_ks,
+            keys_ks,
+            engine,
+            audit_sink,
+            VTA_IDENTITY_ACTOR,
+            &record,
+            channel,
+        )
+        .await
+        .and_then(|k| k.multibase_pair())
+        .and_then(|(_, private)| {
+            let entry = vta_sdk::did_secrets::SecretEntry {
+                key_id: key.vm_id.clone(),
+                key_type: record.key_type.clone(),
+                private_key_multibase: private.to_string(),
+            };
+            vta_sdk::did_key::secret_from_entry(&entry)
+                .map_err(|e| AppError::Internal(format!("the secret cannot be built: {e}")))
+        });
+        let secret = match built {
+            Ok(secret) => secret,
+            Err(e) => {
+                error!(
+                    security_alert = matches!(e, AppError::Forbidden(_)),
+                    key_id = %key.record_id,
+                    "VTA post-quantum TSP key refused or underivable: {e}; not loaded"
+                );
+                continue;
+            }
+        };
+        match secret.get_public_keymultibase() {
+            Ok(runtime_pub) if runtime_pub == record.public_key => {}
+            _ => {
+                error!(
+                    key_id = %key.vm_id,
+                    "POST-QUANTUM TSP KEY MISMATCH: the runtime-derived key does not match the \
+                     one published; not loaded"
+                );
+                continue;
+            }
+        }
+        for id in crate::operations::own_identity::self_secret_ids(vta_did, key.fragment()) {
+            let mut s = secret.clone();
+            s.id = id;
+            out.push(s);
+        }
+        info!(key_id = %key.vm_id, key_type = %record.key_type, "post-quantum TSP key loaded");
+    }
+    out
+}
+
 /// The VTA loads only active records as its own identity: a revoked record
 /// (retired by a rotation, or revoked outright) or a rotation's inert staging
 /// record must never become the key it signs or decrypts with.
@@ -4910,11 +5023,24 @@ impl MessagingConnect {
         // The ML-KEM-1024 key-agreement keys that open a hybrid post-quantum
         // envelope, where held: optional, so a VTA without one connects as
         // before (post-quantum design note §6.4).
-        let ml_kem_ids: Vec<String> = crate::self_keys::ml_kem_keys_from_state(app_state, vta_did)
-            .await
-            .iter()
-            .flat_map(|k| crate::operations::own_identity::self_secret_ids(vta_did, k.fragment()))
-            .collect();
+        let mut ml_kem_ids: Vec<String> =
+            crate::self_keys::ml_kem_keys_from_state(app_state, vta_did)
+                .await
+                .iter()
+                .flat_map(|k| {
+                    crate::operations::own_identity::self_secret_ids(vta_did, k.fragment())
+                })
+                .collect();
+        // The post-quantum TSP keys, where held: the session's own TSP reads
+        // them from its resolver (ML-DSA-65 signs, `mlkem768x25519` opens).
+        ml_kem_ids.extend(
+            crate::self_keys::pq_tsp_keys_from_state(app_state, vta_did)
+                .await
+                .iter()
+                .flat_map(|k| {
+                    crate::operations::own_identity::self_secret_ids(vta_did, k.fragment())
+                }),
+        );
         secrets.extend(
             crate::operations::own_identity::held_session_secrets(&**sr, &ml_kem_ids).await?,
         );
