@@ -231,7 +231,11 @@ When adding a flow, add it here and a line to the root index.
   (`own_identity::session_secrets`) — never re-open a socket beside the old
   one, never keep a session a retired key authenticated. An ended session's
   copies stay dead too: every `TspTransport` taken from it refuses to send,
-  the inbound handlers check its end signal before replying, and its cached
+  the inbound handlers check its end signal before replying — a reply that
+  finds it ended (the answer to the very request that replaced the keys) is
+  held, unsealed, in `DIDCommBridge::held_replies` (bounded, ten-minute TTL)
+  and sealed, signed and sent by the next session
+  (`messaging::service::deliver_held_replies`), never on the old one — and its cached
   mediator token is invalidated, so nothing sends on the retired key's
   authorization (#3284 review); every teardown cancels the end signal, stops
   the ATM's authentication task and empties its copy of the own keys

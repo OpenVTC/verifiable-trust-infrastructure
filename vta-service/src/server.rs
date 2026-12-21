@@ -4646,6 +4646,25 @@ impl MessagingConnect {
                         // (`vti_common::mediator_account`). Ends with the session.
                         let account = self.open_own_account(&messaging).await;
 
+                        // Replies an earlier session could not send — it was
+                        // ended by a replacement of this VTA's own keys, which
+                        // the request they answer made (VTI-KEY-125) — go now,
+                        // sealed and signed with the keys this session holds.
+                        // Spawned: a slow peer does not hold up the inbound
+                        // loop, and the session's end signal stops it.
+                        let held_delivery = tokio::spawn({
+                            let messaging = messaging.clone();
+                            let app_state = self.app_state.clone();
+                            let vta_did = self.vta_did.clone();
+                            let end = end.clone();
+                            async move {
+                                crate::messaging::service::deliver_held_replies(
+                                    &messaging, &app_state, &vta_did, &end,
+                                )
+                                .await;
+                            }
+                        });
+
                         // Await the inbound loop rather than detaching it: its
                         // return is the only signal that this session is over.
                         crate::messaging::service::run_inbound_loop_until(
@@ -4660,6 +4679,9 @@ impl MessagingConnect {
                         if let Some(account) = account {
                             account.abort();
                         }
+                        // Not aborted: a delivery in flight finishes or holds
+                        // its replies again once it sees the session ended.
+                        drop(held_delivery);
 
                         // Read before the teardown, which cancels the end
                         // signal whatever ended the session (#3284 re-review,
