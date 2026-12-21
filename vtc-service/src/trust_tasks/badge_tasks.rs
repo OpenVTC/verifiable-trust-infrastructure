@@ -1259,6 +1259,9 @@ async fn handle_create(
     {
         return app_error_to_reject(&doc, &e);
     }
+    if let Some(g) = &group {
+        identity::confirm_authority(state, g.authority.as_ref()).await;
+    }
     if let Err(e) = badges::put_badge(&state.badges_ks, &badge).await {
         return app_error_to_reject(&doc, &e);
     }
@@ -1672,6 +1675,7 @@ async fn handle_promote(
     if let Err(e) = groups::put(state.directory.ks(), &group).await {
         return app_error_to_reject(&doc, &e);
     }
+    identity::confirm_authority(state, group.authority.as_ref()).await;
     badge.kind = BadgeKind::Community;
     badge.group_id = Some(group.group_id.clone());
     badge.requestable = requestable;

@@ -122,6 +122,8 @@ fn when_in(days: i64) -> Value {
 #[derive(Clone)]
 enum Script {
     Silent,
+    /// No answer to any request of the type until cleared.
+    Down,
     Refuse(&'static str),
 }
 
@@ -141,6 +143,10 @@ impl FakeVta {
             .unwrap()
             .scripted
             .insert(type_uri.to_string(), s);
+    }
+
+    fn clear(&self, type_uri: &str) {
+        self.0.lock().unwrap().scripted.remove(type_uri);
     }
 
     fn calls_of(&self, type_uri: &str) -> Vec<Value> {
@@ -179,10 +185,13 @@ impl VtaChannel for FakeVta {
         let scripted = {
             let mut st = self.0.lock().unwrap();
             st.calls.push((type_uri.to_string(), payload.clone()));
-            st.scripted.remove(type_uri)
+            match st.scripted.get(type_uri) {
+                Some(Script::Down) => Some(Script::Down),
+                _ => st.scripted.remove(type_uri),
+            }
         };
         match scripted {
-            Some(Script::Silent) => {
+            Some(Script::Silent | Script::Down) => {
                 return Err(PeerError::Transient("no answer within the timeout".into()));
             }
             Some(Script::Refuse(code)) => {
@@ -906,6 +915,152 @@ async fn vti_evt_171_tickets_are_issued_and_revoked() {
     assert_eq!(
         payload(&doc)["credential"]["issuer"],
         ev.identity.unwrap().did.as_str()
+    );
+}
+
+async fn revocation_list(tv: &TestVtc) -> vtc_service::status_list::StatusListState {
+    vtc_service::status_list::get_state(
+        &tv.state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+    )
+    .await
+    .unwrap()
+    .unwrap()
+}
+
+async fn registrations(tv: &TestVtc, id: &str) -> Vec<ce::Registration> {
+    ce::registrations_of(&tv.state.events_ks, id).await.unwrap()
+}
+
+/// R2.1, VTI-EVT-170: while the community's VTA does not answer, the ticket sweep spends no
+/// revocation slot a pass and asks the VTA once a pass however many tickets are owed (the
+/// first unanswered request ends the pass's issuing); a registration that just failed waits
+/// before it is tried again; once the VTA answers, each owed ticket is issued in the slot
+/// recorded for it before it was first signed.
+#[tokio::test]
+async fn an_unanswering_vta_costs_the_ticket_sweep_no_slot_and_one_request_a_pass() {
+    let vta = FakeVta::default();
+    let tv = community_with(Some(&vta)).await;
+    let chair = admin(&tv).await;
+    let alice = member(&tv).await;
+    let bob = member(&tv).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Gala", "when": when_in(7), "tickets": true }),
+    )
+    .await;
+    going(&tv, &alice, &id).await;
+    going(&tv, &bob, &id).await;
+    vta.script(SIGN_DOCUMENT, Script::Down);
+    let recorded = |regs: Vec<ce::Registration>| -> std::collections::BTreeMap<String, u32> {
+        regs.into_iter()
+            .filter_map(|r| r.ticket_slot.map(|s| (r.registration_id, s)))
+            .collect()
+    };
+
+    let mut now = SystemTime::now();
+    let (issued, _) = ce::tickets::sweep(&tv.state, now).await.unwrap();
+    assert_eq!(issued, 0);
+    assert_eq!(
+        vta.calls_of(SIGN_DOCUMENT).len(),
+        1,
+        "one request, then the pass stops"
+    );
+    assert_eq!(
+        recorded(registrations(&tv, &id).await).len(),
+        1,
+        "the slot is recorded before signing"
+    );
+
+    // Straight away: the registration that failed waits; the other is tried, once.
+    ce::tickets::sweep(&tv.state, now).await.unwrap();
+    assert_eq!(vta.calls_of(SIGN_DOCUMENT).len(), 2);
+    ce::tickets::sweep(&tv.state, now).await.unwrap();
+    assert_eq!(
+        vta.calls_of(SIGN_DOCUMENT).len(),
+        2,
+        "both back off: nothing is asked"
+    );
+    let slots = recorded(registrations(&tv, &id).await);
+    assert_eq!(slots.len(), 2, "{slots:?}");
+    let assigned = revocation_list(&tv).await.count_assigned();
+
+    for pass in 1..=5 {
+        now += StdDuration::from_secs(301);
+        let (issued, _) = ce::tickets::sweep(&tv.state, now).await.unwrap();
+        assert_eq!(issued, 0);
+        assert_eq!(
+            vta.calls_of(SIGN_DOCUMENT).len(),
+            2 + pass,
+            "one request a pass"
+        );
+        assert_eq!(
+            revocation_list(&tv).await.count_assigned(),
+            assigned,
+            "no slot spent by pass {pass}"
+        );
+        assert_eq!(recorded(registrations(&tv, &id).await), slots);
+    }
+
+    vta.clear(SIGN_DOCUMENT);
+    now += StdDuration::from_secs(301);
+    let (issued, _) = ce::tickets::sweep(&tv.state, now).await.unwrap();
+    assert_eq!(issued, 2);
+    assert_eq!(revocation_list(&tv).await.count_assigned(), assigned);
+    for reg in registrations(&tv, &id).await {
+        let ticket = reg.ticket.expect("issued");
+        assert!(!ticket.revoked);
+        assert_eq!(reg.ticket_slot, None, "the ticket holds the slot now");
+        assert_eq!(
+            Some(&ticket.status_list_index),
+            slots.get(&reg.registration_id),
+            "issued in the recorded slot"
+        );
+    }
+}
+
+/// R2.1, VTI-EVT-172: a slot recorded for a ticket the VTA never answered for is revoked once
+/// the ticket is no longer owed — the VTA may have signed one naming it — and the record goes.
+#[tokio::test]
+async fn a_recorded_ticket_slot_no_longer_owed_is_revoked() {
+    let vta = FakeVta::default();
+    let tv = community_with(Some(&vta)).await;
+    let chair = admin(&tv).await;
+    let alice = member(&tv).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Gala", "when": when_in(7), "tickets": true }),
+    )
+    .await;
+    going(&tv, &alice, &id).await;
+    vta.script(SIGN_DOCUMENT, Script::Silent);
+    ce::tickets::sweep(&tv.state, SystemTime::now())
+        .await
+        .unwrap();
+    let slot = registrations(&tv, &id).await[0]
+        .ticket_slot
+        .expect("recorded before signing");
+    assert!(!revocation_list(&tv).await.is_set(slot as usize));
+
+    let (status, doc) = call(
+        &tv,
+        &alice,
+        &uri("registrations/withdraw"),
+        json!({ "eventId": id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    ce::tickets::sweep(&tv.state, SystemTime::now())
+        .await
+        .unwrap();
+    let reg = registrations(&tv, &id).await.remove(0);
+    assert_eq!(reg.ticket_slot, None);
+    assert!(reg.ticket.is_none());
+    assert!(
+        revocation_list(&tv).await.is_set(slot as usize),
+        "kept: its bit is set"
     );
 }
 

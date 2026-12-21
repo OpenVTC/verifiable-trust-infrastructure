@@ -12,7 +12,9 @@
 //!
 //! A process that dies before settling leaves the slot listed. At boot,
 //! [`sweep`] settles each one before anything is served: a slot whose owner was
-//! stored (a member's `status_list_index`, an invitation's `slot`) was issued,
+//! stored ([`SlotOwners`]: a member's `status_list_index`, an invitation's
+//! `slot`, an endorsement or vetter grant row's, a group's or an event
+//! identity's authority) was issued,
 //! and only leaves the set; any other is **kept** exactly as
 //! `settle_unissued` keeps one after an ambiguous failure — its bit set,
 //! counted in `keptSlots`, alerted — because whether the VTA signed a
@@ -86,6 +88,24 @@ impl Reservation {
             list_credential_id,
             armed: true,
         })
+    }
+
+    /// [`Self::take`], answering `None` when the list has no free slot.
+    pub(crate) async fn try_take(
+        ks: &KeyspaceHandle,
+        purpose: StatusPurpose,
+    ) -> Result<Option<Self>, AppError> {
+        let Some((slot, list_credential_id)) = super::try_reserve(ks, purpose.clone()).await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            ks: ks.clone(),
+            purpose,
+            slot,
+            list_credential_id,
+            armed: true,
+        }))
     }
 
     pub(crate) fn slot(&self) -> u32 {
@@ -163,25 +183,42 @@ pub(crate) struct SweepOutcome {
     pub kept: usize,
 }
 
+/// The records that own a revocation slot a reservation was made for: where the
+/// boot sweep looks for a reserved slot's owner. Every caller of
+/// [`super::reserve`] stores its slot's owner in one of these; a new caller
+/// adds its record here, or a crash between its owner's write and
+/// [`confirm_issued`] would revoke a credential that was issued.
+#[derive(Clone, Copy)]
+pub(crate) struct SlotOwners<'a> {
+    /// Members' `status_list_index`.
+    pub members: &'a KeyspaceHandle,
+    /// Invitations' `slot`.
+    pub invitations: &'a KeyspaceHandle,
+    /// Endorsement and vetter-grant rows' `status_list_index`.
+    pub endorsements: &'a KeyspaceHandle,
+    /// Groups' `authority` (the directory keyspace).
+    pub directory: &'a KeyspaceHandle,
+    /// Event identities' `authority`.
+    pub events: &'a KeyspaceHandle,
+}
+
 /// Settle every reservation a stopped process left (rev3397 L-B), on every
 /// stored list. Run at boot before anything is served, so no issuance is in
-/// flight. `members_ks` and `invitations_ks` say which slots were issued: a
-/// member's `status_list_index` or an invitation's `slot` on the revocation
-/// list (the only list [`super::reserve`]'s callers reserve from).
+/// flight. `owners` says which slots were issued (on the revocation list, the
+/// only list [`super::reserve`]'s callers reserve from).
 ///
 /// An error is returned, not swallowed: a boot that cannot settle these must
 /// not issue more (the caller refuses to start).
 pub(crate) async fn sweep(
     ks: &KeyspaceHandle,
-    members_ks: &KeyspaceHandle,
-    invitations_ks: &KeyspaceHandle,
+    owners: SlotOwners<'_>,
 ) -> Result<SweepOutcome, AppError> {
     let mut outcome = SweepOutcome::default();
     let lists = super::list_states(ks).await?;
     if lists.iter().all(|l| l.pending.is_empty()) {
         return Ok(outcome);
     }
-    let issued = issued_revocation_slots(members_ks, invitations_ks).await?;
+    let issued = issued_revocation_slots(owners).await?;
     for list in lists.into_iter().filter(|l| !l.pending.is_empty()) {
         let purpose = list.purpose.clone();
         let owned = |slot: u32| purpose == StatusPurpose::Revocation && issued.contains(&slot);
@@ -226,20 +263,30 @@ fn needs_keeping(state: &StatusListState, slot: u32) -> bool {
     i < state.capacity && state.assigned[i] && !state.is_set(i)
 }
 
-async fn issued_revocation_slots(
-    members_ks: &KeyspaceHandle,
-    invitations_ks: &KeyspaceHandle,
-) -> Result<HashSet<u32>, AppError> {
-    let mut slots: HashSet<u32> = crate::members::storage::list_members(members_ks)
+async fn issued_revocation_slots(owners: SlotOwners<'_>) -> Result<HashSet<u32>, AppError> {
+    let mut slots: HashSet<u32> = crate::members::storage::list_members(owners.members)
         .await?
         .into_iter()
         .filter_map(|m| m.status_list_index)
         .collect();
     slots.extend(
-        crate::credentials::invitation_registry::list_invitations(invitations_ks)
+        crate::credentials::invitation_registry::list_invitations(owners.invitations)
             .await?
             .into_iter()
             .map(|i| i.slot),
+    );
+    slots.extend(crate::endorsements::storage::status_list_indexes(owners.endorsements).await?);
+    slots.extend(
+        crate::groups::all(owners.directory)
+            .await?
+            .into_iter()
+            .filter_map(|g| g.authority.map(|a| a.status_list_index)),
+    );
+    slots.extend(
+        crate::community_events::events(owners.events)
+            .await?
+            .into_iter()
+            .filter_map(|e| e.identity.map(|i| i.authority.status_list_index)),
     );
     Ok(slots)
 }
@@ -263,6 +310,9 @@ mod tests {
         lists: KeyspaceHandle,
         members: KeyspaceHandle,
         invitations: KeyspaceHandle,
+        endorsements: KeyspaceHandle,
+        directory: KeyspaceHandle,
+        events: KeyspaceHandle,
     }
 
     async fn fixture() -> Fixture {
@@ -274,6 +324,9 @@ mod tests {
         let lists = store.keyspace("status_lists").expect("keyspace");
         let members = store.keyspace("members").expect("keyspace");
         let invitations = store.keyspace("invitations").expect("keyspace");
+        let endorsements = store.keyspace("endorsements").expect("keyspace");
+        let directory = store.keyspace("directory").expect("keyspace");
+        let events = store.keyspace("events").expect("keyspace");
         store_state(
             &lists,
             &StatusListState::new(StatusPurpose::Revocation, LIST.into()),
@@ -286,6 +339,9 @@ mod tests {
             lists,
             members,
             invitations,
+            endorsements,
+            directory,
+            events,
         }
     }
 
@@ -301,7 +357,80 @@ mod tests {
     }
 
     async fn sweep_of(f: &Fixture) -> SweepOutcome {
-        sweep(&f.lists, &f.members, &f.invitations).await.unwrap()
+        sweep(
+            &f.lists,
+            SlotOwners {
+                members: &f.members,
+                invitations: &f.invitations,
+                endorsements: &f.endorsements,
+                directory: &f.directory,
+                events: &f.events,
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Services slice 5 (R2.1): a slot reserved for an endorsement row or a
+    /// group's authority whose owner was stored before the process stopped
+    /// was issued, so the boot sweep leaves it; it never revokes an issued
+    /// credential because its owner is not a member or invitation.
+    #[tokio::test]
+    async fn an_endorsement_or_group_authority_owns_its_reserved_slot() {
+        let f = fixture().await;
+        let endorsement_slot = reserve_one(&f.lists).await;
+        let group_slot = reserve_one(&f.lists).await;
+        let now = std::time::SystemTime::now();
+        crate::endorsements::storage::store_endorsement(
+            &f.endorsements,
+            &crate::endorsements::Endorsement {
+                id: uuid::Uuid::new_v4(),
+                endorsement_type: crate::endorsements::VETTER_GRANT_ROW_TYPE.into(),
+                issuer_did: "did:key:z6MkCommunity".into(),
+                subject_did: "did:key:z6MkMember".into(),
+                claim: serde_json::json!({ "role": "vetter" }),
+                status_list_index: endorsement_slot,
+                credential_id: "urn:uuid:grant".into(),
+                created_at: now,
+                revoked_at: None,
+                valid_until: None,
+                auto_granted: false,
+                credential: None,
+            },
+        )
+        .await
+        .unwrap();
+        let group: crate::groups::Group = serde_json::from_value(serde_json::json!({
+            "groupId": "grp_EngineeringGroup0001",
+            "groupDid": "did:key:z6MkGroup",
+            "signingKeyId": "k",
+            "name": "Engineering",
+            "joinPolicy": "closed",
+            "visibility": "members",
+            "showMembers": "members",
+            "issuesCredentials": true,
+            "authority": {
+                "credentialId": "urn:uuid:authority",
+                "validUntil": crate::clock::rfc3339(now),
+                "statusListIndex": group_slot,
+            },
+            "createdAt": crate::clock::rfc3339(now),
+            "updatedAt": crate::clock::rfc3339(now),
+        }))
+        .unwrap();
+        crate::groups::put(&f.directory, &group).await.unwrap();
+
+        let outcome = sweep_of(&f).await;
+        assert_eq!((outcome.settled, outcome.kept), (2, 0));
+        let after = row(&f.lists).await;
+        for owned in [endorsement_slot, group_slot] {
+            assert!(
+                !after.is_set(owned as usize),
+                "an issued slot is not revoked"
+            );
+            assert!(after.assigned[owned as usize]);
+        }
+        assert!(after.pending.is_empty());
     }
 
     /// rev3397 L-B: a reservation whose process stopped before it was settled

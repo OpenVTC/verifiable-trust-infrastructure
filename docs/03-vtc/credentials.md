@@ -250,8 +250,9 @@ the member record or invitation naming the slot is stored. Every one of those
 changes is the same row write as the slot's, so the record can never outlive
 the reservation. If the service stops in between, the next start settles what
 it left before serving anything, whether or not `public_url` is set, and
-refuses to start if it cannot. A slot a member or invitation records was
-issued and is left alone. Any other is kept exactly as an ambiguous failure
+refuses to start if it cannot. A slot a record names was issued and is left
+alone: a member's or invitation's, an endorsement or vetter-grant row's, or
+the authority of a group or an event's identity. Any other is kept exactly as an ambiguous failure
 is (bit set, counted, `status_list_slot_kept`), because whether the VTA signed
 a credential naming it cannot be known. A request cancelled while it holds a
 reservation (a timeout, a client gone) keeps the slot at once, the same way.
@@ -261,10 +262,18 @@ any, and they are settled at the next start, so restart after restoring.
 Rolling back to a binary older than this drops the record on its next write
 to the list, so roll back only with no admission in flight.
 
-Only admissions and invitations reserve this way. Badges, event tickets,
-endorsements, group authority and vetter grants still allocate their slot
-directly and sign before recording it, so a crash in between leaves that slot
-assigned with its bit clear.
+Admissions, invitations, endorsements, vetter grants, personhood and a new
+group's or event identity's authority all reserve this way. Two kinds of
+credential record their slot before signing instead, so they need no
+reservation. A badge shared outside the community records its holder's slot
+first. An event ticket records its slot on the registration
+(`ticketSlot`) and reuses it on every attempt, so while the VTA is not
+answering the events sweeper spends no slot. The sweeper also waits after
+a failed attempt (5 seconds, doubling to 5 minutes), and the first attempt
+the VTA does not answer ends that pass's issuing, so an outage costs one
+request a pass. Once a ticket is no longer owed (the registrant withdrew, or
+the event was cancelled or ended), a recorded slot that never got its ticket
+has its bit set.
 
 When signing fails — at level 2, the community's VTA unreachable or refusing
 — the last signed copy keeps being served, the failure is logged as a

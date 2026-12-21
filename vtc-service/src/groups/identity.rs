@@ -301,25 +301,85 @@ pub async fn issue_authority_as(
     slot: Option<u32>,
 ) -> Result<(Authority, Value), Failure> {
     let valid_until = valid_from + clock::days(i64::from(setup.authority_days));
-    let slot = status_list::with_locked(
-        &state.status_lists_ks,
-        affinidi_status_list::StatusPurpose::Revocation,
-        move |row| {
-            let slot = match slot {
-                Some(slot) => Some(slot),
-                None => status_list::allocate(row),
+    let purpose = affinidi_status_list::StatusPurpose::Revocation;
+    // A renewal names the slot it holds. A fresh one is reserved (R2.1):
+    // pending until the record naming it (the group's or event's `authority`)
+    // is stored — the caller confirms it, or the boot sweep finds the owner —
+    // and settled here on a failure: released if the VTA signed nothing, kept
+    // (bit set) if it may have.
+    let (slot, list_credential_id, reservation) = match slot {
+        Some(slot) => {
+            let list = status_list::get_state(&state.status_lists_ks, purpose)
+                .await
+                .map_err(Failure::Local)?
+                .ok_or_else(|| {
+                    Failure::Local(AppError::Internal(
+                        "revocation status list not initialised".into(),
+                    ))
+                })?;
+            (slot, list.list_credential_id, None)
+        }
+        None => {
+            let Some(r) =
+                status_list::pending::Reservation::try_take(&state.status_lists_ks, purpose)
+                    .await
+                    .map_err(Failure::Local)?
+            else {
+                return Err(Failure::Local(AppError::Internal(
+                    "revocation status list is full — cannot allocate a slot for a group's \
+                     authority"
+                        .into(),
+                )));
             };
-            Ok(slot.map(|slot| (slot, row.list_credential_id.clone())))
-        },
-    )
-    .await
-    .map_err(Failure::Local)?;
-    let Some((slot, list_credential_id)) = slot else {
-        return Err(Failure::Local(AppError::Internal(
-            "revocation status list is full — cannot allocate a slot for a group's authority"
-                .into(),
-        )));
+            (r.slot(), r.list_credential_id().to_string(), Some(r))
+        }
     };
+    let signed = sign_authority(
+        state,
+        setup,
+        group_did,
+        action,
+        valid_from,
+        valid_until,
+        &list_credential_id,
+        slot,
+    )
+    .await;
+    let (credential_id, signed) = match signed {
+        Ok(x) => x,
+        Err(e) => {
+            if let Some(r) = reservation {
+                let may_have_signed = matches!(&e, Failure::Holder(h, _) if h.may_have_signed());
+                r.settle(may_have_signed).await;
+            }
+            return Err(e);
+        }
+    };
+    if let Some(r) = reservation {
+        r.hand_over();
+    }
+    Ok((
+        Authority {
+            credential_id,
+            valid_until,
+            status_list_index: slot,
+        },
+        signed,
+    ))
+}
+
+/// Build and sign the authority credential naming `slot`; its id and the signed credential.
+#[allow(clippy::too_many_arguments)]
+async fn sign_authority(
+    state: &AppState,
+    setup: &Setup,
+    group_did: &str,
+    action: &str,
+    valid_from: SystemTime,
+    valid_until: SystemTime,
+    list_credential_id: &str,
+    slot: u32,
+) -> Result<(String, Value), Failure> {
     let dtg = dtg_credentials::DTGCredential::new_vac(
         setup.community_did.clone(),
         dtg_credentials::IssuerScope::Public,
@@ -339,9 +399,11 @@ pub async fn issue_authority_as(
         .map_err(|e| Failure::Local(AppError::Internal(format!("group authority: {e}"))))?;
     let credential_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     document["id"] = json!(credential_id);
-    document["credentialStatus"] =
-        serde_json::to_value(CredentialStatusRef::revocation(list_credential_id, slot))
-            .map_err(|e| Failure::Local(AppError::Internal(format!("credentialStatus: {e}"))))?;
+    document["credentialStatus"] = serde_json::to_value(CredentialStatusRef::revocation(
+        list_credential_id.to_string(),
+        slot,
+    ))
+    .map_err(|e| Failure::Local(AppError::Internal(format!("credentialStatus: {e}"))))?;
 
     // As the community, by its level (VTI-KEY-080, VTI-KEY-110).
     let signed = crate::credentials::issuer::sign_held(
@@ -353,14 +415,22 @@ pub async fn issue_authority_as(
     )
     .await
     .map_err(|e| Failure::Holder(e, None))?;
-    Ok((
-        Authority {
-            credential_id,
-            valid_until,
-            status_list_index: slot,
-        },
-        signed,
-    ))
+    Ok((credential_id, signed))
+}
+
+/// Settle the reservation behind `authority`'s slot ([`issue_authority_as`]) once the record
+/// naming it — the group's, or the event's identity — is stored. Harmless for a slot that
+/// was never pending (a renewal's). One left unsettled is settled by the boot sweep, which
+/// finds the record.
+pub async fn confirm_authority(state: &AppState, authority: Option<&Authority>) {
+    if let Some(a) = authority {
+        status_list::confirm_issued(
+            &state.status_lists_ks,
+            affinidi_status_list::StatusPurpose::Revocation,
+            a.status_list_index,
+        )
+        .await;
+    }
 }
 
 /// Revoke a group's authority credential in the community's revocation list.

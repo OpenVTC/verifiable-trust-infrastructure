@@ -1787,6 +1787,7 @@ pub fn host_registration(ev: &EventRecord, entry: &str, now: SystemTime) -> Regi
         persona: false,
         checked_in: None,
         ticket: None,
+        ticket_slot: None,
         occurrence: None,
         occurrence_check_ins: Default::default(),
         status: RegStatus::Going,

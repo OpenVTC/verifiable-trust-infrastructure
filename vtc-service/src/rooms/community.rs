@@ -471,6 +471,14 @@ pub enum HolderError {
 }
 
 impl HolderError {
+    /// Whether the VTA may have signed what it was asked to: no answer, or none this service
+    /// could read. A refusal signed nothing. A status-list slot the request named is then
+    /// kept, never reused (`status_list::settle_unissued`).
+    #[must_use]
+    pub fn may_have_signed(&self) -> bool {
+        matches!(self, Self::Unavailable(_))
+    }
+
     /// `details` for a `keyHolderRefused`: the VTA's own code and message, bounded as the
     /// specifications bound them.
     pub fn refused_details(code: &str, message: &str) -> Value {

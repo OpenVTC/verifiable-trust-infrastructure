@@ -702,6 +702,7 @@ async fn handle_create(
     if let Err(e) = groups::put(state.directory.ks(), &group).await {
         return app_error_to_reject(&doc, &e);
     }
+    identity::confirm_authority(state, group.authority.as_ref()).await;
     if dynamic {
         groups::dynamic::kick();
     }
@@ -894,6 +895,7 @@ async fn handle_update(
     if let Err(e) = groups::put(state.directory.ks(), &next).await {
         return app_error_to_reject(&doc, &e);
     }
+    identity::confirm_authority(state, next.authority.as_ref()).await;
     // Item 6: a changed rule recomputes the membership.
     if next.rule != before.rule {
         groups::dynamic::kick();
