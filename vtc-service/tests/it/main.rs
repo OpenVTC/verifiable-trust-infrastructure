@@ -28,8 +28,6 @@ mod admin_authority_stopgaps;
 mod admin_bootstrap;
 mod admin_config;
 mod admin_events;
-// The workspace-wide authcrypt-only census, one file shared with
-// `vta-service`'s test binary so a `vtc-service`-only PR runs it too.
 mod admin_invites;
 mod admin_passkeys;
 mod admin_roles;
@@ -43,6 +41,8 @@ mod auth_audience;
 mod auth_authcrypt_sender_binding;
 mod auth_di_trust_task;
 mod auth_forged_plaintext;
+// The workspace-wide authcrypt-only census, one file shared with
+// `vta-service`'s test binary so a `vtc-service`-only PR runs it too.
 #[path = "../../../vta-service/tests/it/authcrypt_only_census.rs"]
 mod authcrypt_only_census;
 mod backup;

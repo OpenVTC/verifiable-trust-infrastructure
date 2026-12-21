@@ -30,25 +30,31 @@
 //! # What it reads
 //!
 //! The messaging SDK's signing entry points, keyed on their argument shape
-//! (a method call, or the same call in function form with the receiver first):
+//! (a method call, or the same call in function form with the receiver first,
+//! which takes one argument more):
 //!
-//! | Call | Method args | Function-form args | Sender, signer |
+//! | Call | Signing (method) | Sender, signer | Known non-signing (method) |
 //! |---|---|---|---|
-//! | `pack_encrypted` | 4 | 5 | the last two |
-//! | `pack_encrypted_signed` | 4 | 5 | the last two |
-//! | `send_to` (`ATM::send_to`, protocols/tsp.rs) | 5 | 6 | the last two |
+//! | `pack_encrypted` | 4 (`ATM::pack_encrypted`) | the last two | 3 (`SharedState::pack_encrypted`) |
+//! | `pack_encrypted_signed` | 4 | the last two | — |
+//! | `send_to` | 5 (`ATM::send_to`, protocols/tsp.rs) | the last two | 2 (VTI's `TspTransport::send_to`) |
 //!
-//! A call of any other arity is not one of these: `SharedState::pack_encrypted`
-//! takes three (and cannot sign), and VTI's own `TspTransport::send_to` takes
-//! two. Comments and string literals are skipped, using the shared lexer.
+//! A call of any other arity **fails** the census: it is either a new SDK
+//! signature (which may add a way to sign) or a new function of the same
+//! name, and either way the table above needs updating alongside it. Comments
+//! and string literals are skipped, using the shared lexer.
 //!
 //! Every crate at the top of the workspace is read: `src/`, `examples/`,
-//! `benches/` and `build.rs`, without their `#[cfg(test)]` modules. Skipped
-//! by name: `tests/` trees and `tests.rs` / `*_tests.rs` (test modules by
-//! convention), and a file named `*test_support*` — only when it is gated to
-//! test builds or a `test-support` feature, by its declaration or its own
-//! `#![cfg(…)]`, so an ungated production file of that name is still read.
-//!
+//! `benches/` and `build.rs`, without their `#[cfg(test)]` modules. Skipped:
+//! `tests/` trees and `tests.rs` / `*_tests.rs` (test modules by convention),
+//! and a file named `*test_support*` (or inside a `*test_support*` module
+//! directory) only when it is gated to test builds or the `test-support`
+//! feature — by its leading `#![cfg(…)]`, or by the attributes directly on its
+//! `mod` declaration in the parent module file that owns its path. An
+//! ungated production file of that name is still read, and a gate the census
+//! cannot read leaves the file read: every mistake here errs toward reading
+//! more.
+
 //! # Where it runs
 //!
 //! This one file runs in two test binaries: `vta-service`'s (`Test
@@ -66,11 +72,25 @@ mod source_scan;
 use source_scan::{literal_end, production_lines};
 use std::path::{Path, PathBuf};
 
-/// `(name, arity as a method call)`. The function form takes one more.
-const SIGNING_CALLS: &[(&str, usize)] = &[
-    ("pack_encrypted", 4),
-    ("pack_encrypted_signed", 4),
-    ("send_to", 5),
+/// `(name, signing arity as a method call, known non-signing method arities)`.
+/// The function form of each takes one argument more.
+const CALLS: &[(&str, usize, &[usize])] = &[
+    ("pack_encrypted", 4, &[3]),
+    ("pack_encrypted_signed", 4, &[]),
+    ("send_to", 5, &[2]),
+];
+
+/// Files that must be read and hold a signing-shaped call: if one goes
+/// missing, crate enumeration has broken and the census reads nothing.
+const MUST_SEE_CALLS_IN: &[&str] = &[
+    "vti-common/src/didcomm_pack.rs",
+    "vta-sdk/src/didcomm_session.rs",
+];
+
+/// Files that must be read: one per service the census exists to cover.
+const MUST_READ: &[&str] = &[
+    "vtc-service/src/messaging.rs",
+    "vta-service/src/messaging/service.rs",
 ];
 
 #[test]
@@ -79,11 +99,12 @@ fn no_production_code_emits_authcrypt_over_a_signed_plaintext() {
         .parent()
         .expect("workspace root");
     let mut offenders = Vec::new();
-    let mut seen = 0usize;
+    let mut unknown = Vec::new();
+    let mut read = Vec::new();
+    let mut with_calls = Vec::new();
 
     for krate in workspace_crates(workspace) {
-        let files = crate_files(&krate);
-        let texts: Vec<(PathBuf, String)> = files
+        let texts: Vec<(PathBuf, String)> = crate_files(&krate)
             .into_iter()
             .map(|f| {
                 let text = std::fs::read_to_string(&f).expect("read source file");
@@ -95,43 +116,60 @@ fn no_production_code_emits_authcrypt_over_a_signed_plaintext() {
                 .strip_prefix(workspace)
                 .unwrap_or(file)
                 .display()
-                .to_string();
-            if is_test_file(file, text, &texts) {
+                .to_string()
+                .replace('\\', "/");
+            if is_test_file(&rel, file, text, &texts) {
                 continue;
             }
+            read.push(rel.clone());
             let lines = production_lines(text);
             let production: String = lines.iter().map(|(_, s)| *s).collect();
             for call in calls(&production) {
-                let Some(&(_, method_arity)) = SIGNING_CALLS.iter().find(|(n, _)| *n == call.name)
-                else {
-                    continue;
-                };
-                let arity = if call.method {
-                    method_arity
-                } else {
-                    method_arity + 1
-                };
-                if call.args.len() != arity {
-                    // Not the SDK's signing entry point (see the module docs).
-                    continue;
-                }
-                seen += 1;
-                let sender = call.args[arity - 2].trim();
-                let signer = call.args[arity - 1].trim();
-                if sender != "None" && signer != "None" {
-                    offenders.push(format!(
-                        "{rel}:{} {}(…, {sender}, {signer})",
-                        line_of(&lines, call.offset),
-                        call.name
-                    ));
+                let line = line_of(&lines, call.offset);
+                match classify(&call) {
+                    Shape::Signing(arity) => {
+                        with_calls.push(rel.clone());
+                        let sender = call.args[arity - 2].trim();
+                        let signer = call.args[arity - 1].trim();
+                        if sender != "None" && signer != "None" {
+                            offenders
+                                .push(format!("{rel}:{line} {}(…, {sender}, {signer})", call.name));
+                        }
+                    }
+                    Shape::NonSigning => {}
+                    Shape::Unknown => unknown.push(format!(
+                        "{rel}:{line} {}{}() with {} arguments",
+                        if call.method { "." } else { "::" },
+                        call.name,
+                        call.args.len()
+                    )),
                 }
             }
         }
     }
 
-    // The helper's own call, at least: a census that finds nothing has stopped
-    // reading the workspace.
-    assert!(seen > 0, "found no pack_encrypted call at all");
+    for must in MUST_READ {
+        assert!(
+            read.iter().any(|r| r == must),
+            "the census did not read {must}: crate enumeration or the test-file filter is broken"
+        );
+    }
+    for must in MUST_SEE_CALLS_IN {
+        assert!(
+            with_calls.iter().any(|r| r == must),
+            "the census saw no signing-shaped call in {must}: crate enumeration or call \
+             parsing is broken (or the call moved — update MUST_SEE_CALLS_IN)"
+        );
+    }
+    assert!(
+        unknown.is_empty(),
+        "these calls share a name with a messaging-SDK signing entry point but match none of \
+         the shapes this census knows:\n  {}\n\
+         If the SDK changed the signature, or a new function took the name, update `CALLS` in \
+         vta-service/tests/it/authcrypt_only_census.rs alongside it (and say whether the new \
+         shape can sign).",
+        unknown.join("\n  "),
+    );
     assert!(
         offenders.is_empty(),
         "these calls pack authcrypt(sign(plaintext)), which DIDComm v2.1 says SHOULD NOT be \
@@ -140,6 +178,28 @@ fn no_production_code_emits_authcrypt_over_a_signed_plaintext() {
          who sent the message, use anoncrypt(sign(plaintext)) — no sender, a signer.",
         offenders.join("\n  "),
     );
+}
+
+enum Shape {
+    /// A signing entry point of this many arguments: sender, signer last.
+    Signing(usize),
+    NonSigning,
+    Unknown,
+}
+
+fn classify(call: &Call) -> Shape {
+    let Some(&(_, signing, non_signing)) = CALLS.iter().find(|(n, _, _)| *n == call.name) else {
+        return Shape::NonSigning;
+    };
+    let extra = usize::from(!call.method);
+    let n = call.args.len();
+    if n == signing + extra {
+        Shape::Signing(n)
+    } else if non_signing.iter().any(|a| a + extra == n) {
+        Shape::NonSigning
+    } else {
+        Shape::Unknown
+    }
 }
 
 /// The census's own reading, on inputs it must get right.
@@ -159,12 +219,11 @@ fn the_census_reads_call_shapes_comments_and_strings() {
         );
         let f = format!("x.pack_encrypted(a, b, Some(c), Some(d))");
         let g = atm.pack_encrypted(&m, "a // b, c", Some(me), None);
+        let h = shared.pack_encrypted(&m, to, Some(me));
+        let i = atm.pack_encrypted(&m, to, Some(me), Some(me), opts);
     "#;
-    let found: Vec<(String, bool, Vec<String>)> = calls(text)
-        .into_iter()
-        .map(|c| (c.name, c.method, c.args))
-        .collect();
-    let names: Vec<&str> = found.iter().map(|(n, _, _)| n.as_str()).collect();
+    let found = calls(text);
+    let names: Vec<&str> = found.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(
         names,
         [
@@ -173,15 +232,152 @@ fn the_census_reads_call_shapes_comments_and_strings() {
             "send_to",
             "send_to",
             "pack_encrypted",
+            "pack_encrypted",
+            "pack_encrypted",
             "pack_encrypted"
         ],
         "{found:?}"
     );
-    assert!(found[0].1 && !found[1].1, "method vs function form");
-    assert_eq!(found[1].2.len(), 5);
-    assert_eq!(found[3].2.len(), 2, "VTI's TspTransport::send_to");
-    assert_eq!(found[4].2, ["&m", "to", "Some(me)", "None"]);
-    assert_eq!(found[5].2, ["&m", "\"a // b, c\"", "Some(me)", "None"]);
+    assert!(
+        found[0].method && !found[1].method,
+        "method vs function form"
+    );
+    assert_eq!(found[4].args, ["&m", "to", "Some(me)", "None"]);
+    assert_eq!(found[5].args, ["&m", "\"a // b, c\"", "Some(me)", "None"]);
+    let shapes: Vec<&str> = found
+        .iter()
+        .map(|c| match classify(c) {
+            Shape::Signing(_) => "signing",
+            Shape::NonSigning => "non-signing",
+            Shape::Unknown => "unknown",
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        [
+            "signing",     // a
+            "signing",     // b: function form, 5
+            "signing",     // c: ATM::send_to
+            "non-signing", // d: TspTransport::send_to
+            "signing",     // e
+            "signing",     // g
+            "non-signing", // h: SharedState::pack_encrypted
+            "unknown",     // i: a signature the census does not know fails it
+        ]
+    );
+}
+
+/// The test-file filter, on the ways a looser one was fooled (#3452 review).
+#[test]
+fn the_census_reads_test_gates_strictly() {
+    let p = |s: &str| PathBuf::from(s);
+    let gated = |rel: &str, files: &[(&str, &str)]| {
+        let texts: Vec<(PathBuf, String)> =
+            files.iter().map(|(f, t)| (p(f), t.to_string())).collect();
+        let (file, text) = texts.iter().find(|(f, _)| *f == p(rel)).expect("file");
+        is_test_file(rel, file, text, &texts)
+    };
+
+    // Gated by its declaration in the owning file, or its leading inner attribute.
+    assert!(gated(
+        "c/src/test_support.rs",
+        &[
+            ("c/src/lib.rs", "#[cfg(test)]\nmod test_support;\n"),
+            ("c/src/test_support.rs", "")
+        ]
+    ));
+    assert!(gated(
+        "c/src/test_support.rs",
+        &[
+            ("c/src/lib.rs", "pub mod test_support;\n"),
+            (
+                "c/src/test_support.rs",
+                "//! Docs.\n\n#![cfg(any(test, feature = \"test-support\"))]\n"
+            ),
+        ]
+    ));
+    assert!(gated(
+        "c/src/test_support.rs",
+        &[
+            (
+                "c/src/lib.rs",
+                "#[cfg(feature = \"test-support\")]\npub mod test_support;\n"
+            ),
+            ("c/src/test_support.rs", ""),
+        ]
+    ));
+    // A child of a gated test_support module is gated with it.
+    assert!(gated(
+        "c/src/test_support/x.rs",
+        &[
+            ("c/src/lib.rs", "pub mod test_support;\n"),
+            ("c/src/test_support.rs", "#![cfg(test)]\npub mod x;\n"),
+            ("c/src/test_support/x.rs", ""),
+        ]
+    ));
+
+    // `not(test)`, an `any` with a production arm, and `not(test-support)` are
+    // production.
+    for cfg in [
+        "#[cfg(not(test))]",
+        "#[cfg(any(test, feature = \"x\"))]",
+        "#[cfg(not(feature = \"test-support\"))]",
+    ] {
+        let lib = format!("{cfg}\nmod test_support;\n");
+        assert!(
+            !gated(
+                "c/src/test_support.rs",
+                &[("c/src/lib.rs", &lib), ("c/src/test_support.rs", "")]
+            ),
+            "{cfg}"
+        );
+    }
+    // A same-named declaration in a file that does not own the path does not
+    // gate it (`operations/keys/mod.rs` gates its own `keys/test_support.rs`).
+    assert!(!gated(
+        "c/src/test_support.rs",
+        &[
+            ("c/src/lib.rs", "pub mod test_support;\n"),
+            ("c/src/keys/mod.rs", "#[cfg(test)]\nmod test_support;\n"),
+            ("c/src/test_support.rs", ""),
+        ]
+    ));
+    // A `cfg(test)` on another item above the declaration is not its attribute.
+    assert!(!gated(
+        "c/src/test_support.rs",
+        &[
+            (
+                "c/src/lib.rs",
+                "#[cfg(test)]\nfn helper() {}\nmod test_support;\n"
+            ),
+            ("c/src/test_support.rs", ""),
+        ]
+    ));
+    assert!(!gated(
+        "c/src/test_support.rs",
+        &[
+            (
+                "c/src/lib.rs",
+                "#[cfg(test)] use x::y;\nmod test_support;\n"
+            ),
+            ("c/src/test_support.rs", ""),
+        ]
+    ));
+    // An inner `#![cfg(test)]` that is not leading (in an inline module) does
+    // not gate the file.
+    assert!(!gated(
+        "c/src/test_support.rs",
+        &[
+            ("c/src/lib.rs", "pub mod test_support;\n"),
+            (
+                "c/src/test_support.rs",
+                "pub fn f() {}\nmod tests {\n    #![cfg(test)]\n}\n"
+            ),
+        ]
+    ));
+    // `tests` is read from the workspace-relative path only.
+    assert!(gated("c/tests/x.rs", &[("c/tests/x.rs", "")]));
+    assert!(!gated("c/src/x.rs", &[("c/src/x.rs", "")]));
 }
 
 /// Every top-level directory holding a crate (a `Cargo.toml`).
@@ -224,15 +420,12 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Test-only sources: a `tests/` tree, `tests.rs` / `*_tests.rs`, and a
-/// `*test_support*` file (or one inside a `*test_support*` module directory)
-/// that is gated to test builds.
-fn is_test_file(file: &Path, text: &str, crate_texts: &[(PathBuf, String)]) -> bool {
+/// Test-only sources: a `tests/` tree (read from `rel`, the workspace-relative
+/// path), `tests.rs` / `*_tests.rs`, and a `*test_support*` file (or one inside
+/// a `*test_support*` module directory) that is gated to test builds.
+fn is_test_file(rel: &str, file: &Path, text: &str, crate_texts: &[(PathBuf, String)]) -> bool {
     let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if file.components().any(|c| c.as_os_str() == "tests")
-        || name == "tests.rs"
-        || name.ends_with("_tests.rs")
-    {
+    if rel.split('/').any(|c| c == "tests") || name == "tests.rs" || name.ends_with("_tests.rs") {
         return true;
     }
     if name.contains("test_support") {
@@ -255,44 +448,169 @@ fn is_test_file(file: &Path, text: &str, crate_texts: &[(PathBuf, String)]) -> b
 }
 
 /// Whether the module in `file` compiles only for tests or the `test-support`
-/// feature: its own `#![cfg(…)]`, or a gate on its `mod` declaration.
+/// feature: by a leading inner `#![cfg(…)]`, or by the attributes directly on
+/// its `mod` declaration in the module file that owns its path.
 fn test_gated(file: &Path, text: &str, crate_texts: &[(PathBuf, String)]) -> bool {
-    if text
-        .lines()
-        .any(|l| l.trim_start().starts_with("#![cfg(") && is_test_gate(l))
+    if leading_inner_attributes(text)
+        .iter()
+        .any(|a| is_test_gate(a))
     {
         return true;
     }
     let Some(stem) = file.file_stem().and_then(|s| s.to_str()) else {
         return false;
     };
-    crate_texts.iter().any(|(_, t)| {
-        let lines: Vec<&str> = t.lines().collect();
-        lines.iter().enumerate().any(|(i, l)| {
-            let l = l.trim();
-            let decl = l
-                .trim_start_matches("pub(crate) ")
-                .trim_start_matches("pub ");
-            if decl != format!("mod {stem};") {
-                return false;
-            }
-            lines[..i]
+    let owners = owning_files(file);
+    crate_texts
+        .iter()
+        .filter(|(f, _)| owners.contains(f))
+        .any(|(_, t)| {
+            declaration_attributes(t, stem)
                 .iter()
-                .rev()
-                .map(|p| p.trim())
-                .take_while(|p| p.starts_with("#[") || p.starts_with("//"))
-                .any(|p| p.starts_with("#[cfg(") && is_test_gate(p))
+                .any(|a| is_test_gate(a))
         })
-    })
 }
 
-/// A `cfg` naming `test` or the `test-support` feature.
+/// The files that may declare the module at `file`: for `dir/x.rs`, `dir.rs`
+/// or `dir/mod.rs`; at a crate root (`src/x.rs`), also `src/lib.rs` and
+/// `src/main.rs`.
+fn owning_files(file: &Path) -> Vec<PathBuf> {
+    let Some(dir) = file.parent() else {
+        return Vec::new();
+    };
+    let mut out = vec![dir.with_extension("rs"), dir.join("mod.rs")];
+    if dir.file_name().is_some_and(|n| n == "src") {
+        out.push(dir.join("lib.rs"));
+        out.push(dir.join("main.rs"));
+    }
+    out
+}
+
+/// The `#![…]` attributes at the head of a file, before its first item —
+/// past blank lines and comments, nowhere else.
+fn leading_inner_attributes(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with("//") {
+            continue;
+        }
+        if l.starts_with("#![") && l.ends_with(']') {
+            out.push(l.to_string());
+            continue;
+        }
+        break;
+    }
+    out
+}
+
+/// The outer attributes written directly on `mod <stem>;` in `text`: the run
+/// of whole-line `#[…]` attributes (and comments) immediately above it. An
+/// attribute sharing its line with another item, or one above another item,
+/// is not the declaration's.
+fn declaration_attributes(text: &str, stem: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let want = format!("mod {stem};");
+    let mut out = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let l = line.trim();
+        let decl = l
+            .strip_prefix("pub(crate) ")
+            .or_else(|| l.strip_prefix("pub "))
+            .unwrap_or(l);
+        if decl != want {
+            continue;
+        }
+        for above in lines[..i].iter().rev().map(|p| p.trim()) {
+            if above.starts_with("//") {
+                continue;
+            }
+            if above.starts_with("#[") && above.ends_with(']') && attribute_is_whole(above) {
+                out.push(above.to_string());
+                continue;
+            }
+            break;
+        }
+    }
+    out
+}
+
+/// Whether `line` (starting `#[`, ending `]`) is one attribute and nothing
+/// else: its first bracket closes at the end of the line.
+fn attribute_is_whole(line: &str) -> bool {
+    let mut depth = 0i32;
+    for (i, c) in line.char_indices() {
+        match c {
+            '[' => depth += 1,
+            ']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i == line.len() - 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// A `cfg` that compiles its item only in test builds
+/// ([`source_scan::is_test_only_cfg`]), or only under the `test-support`
+/// feature — which exists to compile test fixtures into another crate's tests,
+/// and is never enabled in a production build. `any(…)` counts only when every
+/// arm is `test` or that feature; `not(…)` never does.
 fn is_test_gate(attribute: &str) -> bool {
-    let compact: String = attribute.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.contains("feature=\"test-support\"")
-        || compact
-            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .any(|token| token == "test")
+    let outer = attribute.replacen("#![", "#[", 1);
+    if source_scan::is_test_only_cfg(&outer) {
+        return true;
+    }
+    let compact: String = outer.chars().filter(|c| !c.is_whitespace()).collect();
+    let Some(predicate) = compact
+        .strip_prefix("#[cfg(")
+        .and_then(|rest| rest.strip_suffix(")]"))
+    else {
+        return false;
+    };
+    const FEATURE: &str = "feature=\"test-support\"";
+    let is_arm = |a: &str| a == "test" || a == FEATURE;
+    if predicate == FEATURE {
+        return true;
+    }
+    if let Some(args) = predicate
+        .strip_prefix("any(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        let arms = split_top_level(args);
+        return !arms.is_empty() && arms.iter().all(|a| is_arm(a));
+    }
+    if let Some(args) = predicate
+        .strip_prefix("all(")
+        .and_then(|r| r.strip_suffix(')'))
+    {
+        return split_top_level(args).iter().any(|a| is_arm(a));
+    }
+    false
+}
+
+/// A compact cfg list's top-level arguments (not inside parentheses or a string).
+fn split_top_level(args: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let (mut depth, mut in_str, mut start) = (0i32, false, 0);
+    for (i, c) in args.char_indices() {
+        match c {
+            '"' => in_str = !in_str,
+            '(' if !in_str => depth += 1,
+            ')' if !in_str => depth -= 1,
+            ',' if !in_str && depth == 0 => {
+                parts.push(args[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(args[start..].to_string());
+    parts.retain(|p| !p.is_empty());
+    parts
 }
 
 /// The line of the original file that byte `offset` of the concatenated
@@ -317,7 +635,7 @@ struct Call {
     args: Vec<String>,
 }
 
-/// Every call of a [`SIGNING_CALLS`] name, as a method (`.name(`) or in
+/// Every call of a [`CALLS`] name, as a method (`.name(`) or in
 /// function form (`::name(`), with its top-level arguments — outside
 /// comments and string literals, whose text is not code.
 fn calls(text: &str) -> Vec<Call> {
@@ -329,7 +647,7 @@ fn calls(text: &str) -> Vec<Call> {
             i = end.max(i + 1);
             continue;
         }
-        let found = SIGNING_CALLS.iter().find_map(|(name, _)| {
+        let found = CALLS.iter().find_map(|(name, _, _)| {
             let rest = &text[i..];
             let (method, after) = match rest.strip_prefix('.') {
                 Some(r) => (true, r),

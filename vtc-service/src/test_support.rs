@@ -2164,11 +2164,19 @@ mod transport_harness {
 
         async fn send(&self, msg: &Message, to: &str) {
             let jwe = if self.sign_then_encrypt.load(Ordering::SeqCst) {
-                self.atm
+                let (jwe, meta) = self
+                    .atm
                     .pack_encrypted(msg, to, Some(&self.did), Some(&self.did))
                     .await
-                    .expect("pack sign-then-encrypt")
-                    .0
+                    .expect("pack sign-then-encrypt");
+                // Proof the older-peer path really signs: without a signing
+                // key the SDK would refuse rather than send unsigned, but say
+                // so here rather than rely on it.
+                assert!(
+                    meta.sign_by_kid.is_some(),
+                    "the sign-then-encrypt harness packed an unsigned message"
+                );
+                jwe
             } else {
                 vti_common::didcomm_pack::pack_authcrypt(&self.atm, msg, to, &self.did)
                     .await
