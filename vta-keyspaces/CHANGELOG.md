@@ -2,6 +2,47 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.67.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.66.0...vta-keyspaces-v0.67.0) — 2026-12-20
+
+
+### Added
+
+- **vta-service**: Refuse key changes that strand a holder outside the VTA (VTI-KEY-230, VTI-KEY-231, VTI-KEY-233) ([#3425](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3425))
+
+The interim held-key guard from the did-key-change lifecycle design note
+  ([#3422](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3422)). Every break-before-make key change on a DID whose keys a holder
+  outside this VTA uses now checks that holder first, at the preview and
+  again at the apply:
+
+  - vta/dids/upgrade (all pinned versions), vta/dids/posture/set lowering
+    (any retired key), vta/dids/keys/retire (by request), webvh
+    rotate-keys/1.0 and a webvh update dropping or replacing a key:
+    vta/dids:heldElsewhere (vta/webvh:heldElsewhere for the webvh tasks,
+    SPEC 8.5) unless acknowledged with
+    ext["org.openvtc.holder-break"] = {"acknowledge": true}; each
+    acknowledged use is audited (did.keys.holder_break) with security_alert.
+  - vta/dids/keys/revoke: allowed online only while the role keeps another
+    key of the revoked key's type in force (VTI-KEY-182); the last one (and
+    a raise with previousKeys: revoke) is vta/dids:lastKeyOfRole, no online
+    override (VTI-KEY-230).
+  - The VTA's configured mediator DID: vta/dids:wouldStrandTransport /
+    vta/webvh:wouldStrandTransport, no online override (VTI-KEY-231).
+
+  Held means: the provisioned: marker, a new durable secrets_exported:
+  marker written on every release of a DID's secrets
+  (build_did_secrets_bundle), a key.secret_export audit row naming one of
+  its keys (releases before the marker), or the configured mediator DID.
+  The VTA's own identity and attestation/update keys (never exported) are
+  not guarded.
+
+  The pinned task versions declare none of the codes, so each refusal is
+  the existing conflict (taskFailed, details.reason: conflict, read by the
+  SDK as VtaError::Conflict) with the code as the first word of the
+  message; pnm/cnm print the fix. The typed acknowledgeHolderBreak member is
+  read too, for the next task versions (dtgwg-trust-tasks-tf).
+
+
+
 ## [0.66.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-keyspaces-v0.65.0...vta-keyspaces-v0.66.0) — 2026-12-18
 
 
