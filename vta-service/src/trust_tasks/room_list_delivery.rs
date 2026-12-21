@@ -38,9 +38,10 @@
 //! a delivery retained and attempted for every host with none, the deactivating entry signed
 //! and kept if it is not, then collection, watches and group state ended and the keys
 //! retired — through the very steps the request runs, under the room's retirement lock, so
-//! nothing kept is signed twice. It signs the list under authority confined to the signing
-//! key's own context as the record kept it, and delivers as the record's persona; one it
-//! cannot sign is retried on the backoff with `security_alert`, never dropped. It then
+//! nothing kept is signed twice. It signs the list with the stored key record the retirement
+//! began with, under authority confined to that record's own context, and delivers as the
+//! record's persona; one it cannot sign is retried on the backoff with `security_alert`,
+//! never dropped. A room whose lock a request holds is skipped for that pass. It then
 //! publishes each retired room's deactivation until its hosting service accepts it.
 //!
 //! The deliveries are made as the persona the record names — the identity whose `admin` grant
@@ -242,6 +243,8 @@ pub(crate) enum Resumed {
     /// A record kept before retirements kept their hosts: only a repeat, which names them,
     /// carries it on. Parked.
     NoHosts,
+    /// A request holds the room's retirement lock: skipped this pass, without backoff.
+    Busy,
 }
 
 /// `rooms/owner/retire/0.1`, VTI-VTA-021, R2.1: carry on every retirement that stopped part
@@ -294,6 +297,10 @@ pub(crate) async fn resume_due(
                      keys refuse every other use, and a host not yet given its final list \
                      honours its credentials until it is; kept, retrying later");
             }
+            Resumed::Busy => {
+                tracing::debug!(room = %room_id,
+                    "a room retirement is being carried on by a request; skipped this pass");
+            }
             Resumed::NoHosts => {
                 if schedule.park(room_id, now) {
                     tracing::warn!(room = %room_id,
@@ -308,14 +315,17 @@ pub(crate) async fn resume_due(
 }
 
 /// One attempt at carrying the retirement of `room_id` on, under its lock, from the record as
-/// it stands once the lock is held.
+/// it stands once the lock is held. A room whose lock a request holds is skipped
+/// ([`Resumed::Busy`]): the sweep never stalls behind one request.
 pub(crate) async fn resume_retirement(state: &AppState, room_id: &str) -> Resumed {
     use super::room_owner_retire::{Stopped, carry_on};
     use crate::operations::persona::PersonaStores;
     use crate::operations::room_retirement as retirement;
     let pending = |why: String| Resumed::Pending { why };
 
-    let _retiring = retirement::lock(room_id).await;
+    let Some(_retiring) = retirement::try_lock(room_id) else {
+        return Resumed::Busy;
+    };
     let (mut rec, pass) = match retirement::resume(
         &state.room_groups_ks,
         PersonaStores::from_state(state),
@@ -330,7 +340,7 @@ pub(crate) async fn resume_retirement(state: &AppState, room_id: &str) -> Resume
         Err(vti_common::error::AppError::Forbidden(why)) => return Resumed::Unsignable { why },
         Err(e) => return pending(e.to_string()),
     };
-    // A request may have finished it while this waited for the lock.
+    // A request may have finished it since the list was read.
     if !rec.unfinished() {
         return Resumed::Done;
     }
@@ -343,7 +353,16 @@ pub(crate) async fn resume_retirement(state: &AppState, room_id: &str) -> Resume
     let room = rec.room_id.clone();
     let persona = rec.persona.clone();
     let hosts = rec.undelivered();
-    let signer = key_authority(&rec);
+    // Authority to sign the final list, only while it is not kept.
+    let signer = if rec.list.is_none() {
+        match key_authority(state, &rec.signing_key_record).await {
+            Ok(a) => Some(a),
+            Err(Acting::Failed(why)) => return pending(why),
+            Err(Acting::Unheld(why)) => return Resumed::Unsignable { why },
+        }
+    } else {
+        None
+    };
 
     // The deliveries are made as the persona the record names, under authority confined to
     // its own context — only when there is a host to deliver to.
@@ -377,39 +396,59 @@ pub(crate) async fn resume_retirement(state: &AppState, room_id: &str) -> Resume
     };
     let deliverer = host_call.as_ref().zip(presentation.as_ref());
 
-    match carry_on(
-        state, &signer, &resolver, deliverer, &hosts, &mut rec, &pass,
+    let before = rec.clone();
+    let carried = carry_on(
+        state,
+        signer.as_ref(),
+        ACTOR,
+        &resolver,
+        deliverer,
+        &hosts,
+        &mut rec,
+        &pass,
     )
-    .await
-    {
-        Ok(_) => {
-            super::room_group::record(state, "rooms.owner.retire.resumed", &signer, &room).await;
-            if rec.unfinished() {
-                // A delivery whose record did not write: retained and attempted next time.
-                pending("a host's delivery could not be retained yet".into())
-            } else {
-                Resumed::Done
-            }
-        }
+    .await;
+    // Audited only on a pass that moved the retirement on.
+    if rec != before {
+        super::room_group::record(state, "rooms.owner.retire.resumed", &own_claims(), &room).await;
+    }
+    match carried {
+        Ok(_) if rec.unfinished() => pending("a step is not yet kept".into()),
+        Ok(_) => Resumed::Done,
         Err(Stopped::List(e)) => Resumed::Unsignable {
             why: format!("the final list could not be signed: {e}"),
         },
         Err(Stopped::Deactivation(why)) => Resumed::Unsignable {
             why: format!("the deactivating entry could not be signed: {why}"),
         },
+        Err(Stopped::Undelivered { .. }) => pending(
+            "a host's delivery could not be retained, so the deactivation waits for it".into(),
+        ),
         Err(Stopped::Store(e)) => pending(e.to_string()),
     }
 }
 
 /// The authority a resumed retirement signs its final list under: an administrator of
-/// exactly the trust context the room's signing key lived in, as the record kept it — no
-/// wider. A key in no context is one only an unrestricted administrator reaches, which is
-/// what this agent's own authority is ([`acting_as`] reads a persona's key the same way).
-fn key_authority(rec: &crate::operations::room_retirement::Retirement) -> AuthClaims {
-    AuthClaims {
-        allowed_contexts: rec.key_context.iter().cloned().collect(),
+/// exactly the trust context the room's signing key record itself lives in, read from that
+/// stored record as [`acting_as`] reads a persona's — never the record's copy of it, and no
+/// wider. Only a stored key record in no context is reached with this agent's unrestricted
+/// authority, as only an unrestricted administrator reaches it. A key record that is gone
+/// cannot sign the list.
+async fn key_authority(state: &AppState, signing_key_record: &str) -> Result<AuthClaims, Acting> {
+    let record = state
+        .keys_ks
+        .get::<vta_sdk::keys::KeyRecord>(crate::keys::store_key(signing_key_record))
+        .await
+        .map_err(|e| Acting::Failed(e.to_string()))?
+        .ok_or_else(|| {
+            Acting::Unheld(format!(
+                "the room's signing key record `{signing_key_record}` is not held"
+            ))
+        })?;
+    Ok(AuthClaims {
+        allowed_contexts: record.context_id.into_iter().collect(),
         ..own_claims()
-    }
+    })
 }
 
 /// When each retired room's unpublished deactivation is next due, and how many attempts it

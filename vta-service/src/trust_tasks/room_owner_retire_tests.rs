@@ -854,6 +854,14 @@ async fn begin_retirement(r: &Retiring) -> room_retirement::RetirementPass {
 /// The retirement begun — the room's keys marked and the record kept with the request's
 /// host — and stopped there, as a process that died after item 3 leaves it.
 async fn begun(r: &Retiring) -> (room_retirement::Retirement, room_retirement::RetirementPass) {
+    begun_with(r, vec![r.host.did.clone()]).await
+}
+
+/// [`begun`], the record keeping `hosts`.
+async fn begun_with(
+    r: &Retiring,
+    hosts: Vec<String>,
+) -> (room_retirement::Retirement, room_retirement::RetirementPass) {
     let key = crate::operations::keys::require_key_nameable(
         &r.state.keys_ks,
         &r.state.acl_ks,
@@ -873,7 +881,7 @@ async fn begun(r: &Retiring) -> (room_retirement::Retirement, room_retirement::R
         list: None,
         deactivation: None,
         keys_retired: false,
-        hosts: vec![r.host.did.clone()],
+        hosts,
         handed_off: Vec::new(),
     };
     let pass = room_retirement::begin(
@@ -1271,7 +1279,7 @@ async fn rooms_owner_retire_0_1_vti_vta_021_the_sweep_resumes_a_retirement_stopp
     let (mut rec, pass) = begun(&r).await;
     let list = crate::trust_tasks::room_owner_retire::sign_final_list(
         &r.state,
-        &crate::test_support::super_admin_claims(),
+        Some(&crate::test_support::super_admin_claims()),
         &mut rec,
         &pass,
     )
@@ -1302,7 +1310,10 @@ async fn rooms_owner_retire_0_1_vti_vta_021_the_sweep_resumes_a_retirement_stopp
     let (mut rec, pass) = begun(&r).await;
     let auth = crate::test_support::super_admin_claims();
     let list = crate::trust_tasks::room_owner_retire::sign_final_list(
-        &r.state, &auth, &mut rec, &pass,
+        &r.state,
+        Some(&auth),
+        &mut rec,
+        &pass,
     )
     .await
     .unwrap_or_else(|_| panic!("the final list was not signed"));
@@ -1342,31 +1353,38 @@ async fn rooms_owner_retire_0_1_vti_vta_021_the_sweep_resumes_a_retirement_stopp
     assert_sweep_is_idle(&r).await;
 }
 
-/// R2.1: a delivery whose record does not write is not attempted — no send with no retry
-/// owner behind it — and is answered `unreachable`; the retry owner retains and delivers it
-/// once the record writes.
+/// R2.1, item 5's order: a delivery whose record does not write is not attempted — no send
+/// with no retry owner behind it — and is reported `unreachable`; the room is not deactivated
+/// before that host has the list, so the request answers the retirement carried on, not done.
+/// The retry owner retains and delivers it once the record writes, and only then deactivates.
 #[tokio::test]
 async fn rooms_owner_retire_0_1_r2_1_an_unretained_delivery_is_not_sent_and_the_sweep_delivers_it()
 {
     let r = retiring(0, true).await;
     crate::operations::room_revocation::test_faults::fail_retain(&r.room, true);
     let out = retire(&r).await;
-    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
-    assert_eq!(out["payload"]["deliveries"][0]["host"], r.host.did);
-    assert_eq!(
-        out["payload"]["deliveries"][0]["outcome"], "unreachable",
-        "{out}"
+    assert!(
+        !out["type"].as_str().unwrap().ends_with("#response"),
+        "the retirement answered done with a host not handed the list: {out}"
     );
+    let deliveries = &out["payload"]["details"]["deliveries"];
+    assert_eq!(deliveries[0]["host"], r.host.did, "{out}");
+    assert_eq!(deliveries[0]["outcome"], "unreachable", "{out}");
     assert!(
         r.host.state.lock().unwrap().lists.is_empty(),
         "the list was sent with no retained delivery record"
     );
-    let rec = record(&r).await.unwrap();
-    assert!(rec.complete());
-    assert!(rec.handed_off.is_empty());
-    assert_eq!(rec.undelivered(), vec![r.host.did.clone()]);
+    let not_deactivated = |rec: &room_retirement::Retirement| {
+        assert!(rec.list.is_some());
+        assert!(rec.deactivation.is_none(), "deactivated before the host had the list");
+        assert!(!rec.keys_retired);
+        assert!(rec.handed_off.is_empty());
+        assert_eq!(rec.undelivered(), vec![r.host.did.clone()]);
+    };
+    not_deactivated(&record(&r).await.unwrap());
+    assert_ne!(log_head(&r).await["parameters"]["deactivated"], true);
 
-    // Still failing: still not sent, kept for the next sweep.
+    // Still failing: still not sent, not deactivated, kept for the next sweep.
     let out = sweep(&r).await;
     assert!(
         matches!(
@@ -1376,6 +1394,8 @@ async fn rooms_owner_retire_0_1_r2_1_an_unretained_delivery_is_not_sent_and_the_
         "{out:?}"
     );
     assert!(r.host.state.lock().unwrap().lists.is_empty());
+    not_deactivated(&record(&r).await.unwrap());
+    assert_ne!(log_head(&r).await["parameters"]["deactivated"], true);
 
     crate::operations::room_revocation::test_faults::fail_retain(&r.room, false);
     let out = sweep(&r).await;
@@ -1389,35 +1409,227 @@ async fn rooms_owner_retire_0_1_r2_1_an_unretained_delivery_is_not_sent_and_the_
     assert_sweep_is_idle(&r).await;
 }
 
-/// The retirement lock serializes a repeat request and the retry owner resuming the same
-/// retirement: whichever runs second finds the steps kept, so one final list and one
-/// deactivating entry are signed between them, and both end with the room retired.
+/// A repeat delivers to the hosts it names and to every kept host a part-finished retirement
+/// left undelivered; its answer reports the hosts it names.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_a_repeat_delivers_to_every_undelivered_host() {
+    let mut r = retiring(0, true).await;
+    let vta_did = r.state.config.read().await.vta_did.clone().unwrap();
+    let (mirror, mirror_doc) = start_host(vta_did).await;
+    r.state
+        .did_resolver
+        .as_mut()
+        .unwrap()
+        .add_did_document(&mirror.did, serde_json::from_value(mirror_doc).unwrap())
+        .await;
+    let (_, pass) = begun_with(&r, vec![r.host.did.clone(), mirror.did.clone()]).await;
+    drop(pass);
+
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    let deliveries = out["payload"]["deliveries"].as_array().unwrap();
+    assert_eq!(deliveries.len(), 1, "{out}");
+    assert_eq!(deliveries[0]["host"], r.host.did);
+    let at_mirror = mirror.state.lock().unwrap().lists.clone();
+    assert_eq!(at_mirror, vec![out["payload"]["list"].clone()], "the mirror was left out");
+    let rec = record(&r).await.unwrap();
+    assert!(rec.complete());
+    assert!(rec.undelivered().is_empty(), "{rec:?}");
+}
+
+/// The room's signing key held in its original caller's owner namespace — a storage id
+/// `<handle>/<name>` the request named by `<name>` — resolves for no one else by that name.
+/// Returns the key's name and storage id.
+async fn namespaced_room_key(r: &Retiring) -> (String, String) {
+    let handle = vta_keys::owner::ensure_handle(&r.state.keys_ks, "did:key:z6MkOriginalCaller", None)
+        .await
+        .unwrap();
+    let name = "room-signing".to_string();
+    let storage_id = vta_keys::owner::storage_id(&handle, &name);
+    let mut record: crate::keys::KeyRecord = r
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&r.room_key))
+        .await
+        .unwrap()
+        .unwrap();
+    record.key_id = storage_id.clone();
+    record.owner_handle = Some(handle);
+    r.state
+        .keys_ks
+        .insert(crate::keys::store_key(&storage_id), &record)
+        .await
+        .unwrap();
+    (name, storage_id)
+}
+
+/// Begun with the room's namespaced key, as a request by its original caller would.
+async fn begun_namespaced(r: &Retiring, name: &str, storage_id: &str) {
+    let record: crate::keys::KeyRecord = r
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(storage_id))
+        .await
+        .unwrap()
+        .unwrap();
+    let pass = room_retirement::begin(
+        &r.state.room_groups_ks,
+        crate::operations::persona::PersonaStores::from_state(&r.state),
+        &r.state.collection,
+        &mut room_retirement::Retirement {
+            room_id: r.room.clone(),
+            retired_at: vta_sdk::tt_time::now_rfc3339_secs(),
+            signing_key_id: name.to_string(),
+            signing_key_record: storage_id.to_string(),
+            key_context: record.context_id.clone(),
+            persona: r.member.clone(),
+            verification_method: None,
+            list: None,
+            deactivation: None,
+            keys_retired: false,
+            hosts: vec![r.host.did.clone()],
+            handed_off: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    drop(pass);
+}
+
+/// #3447 review, S1: the sweep signs the final list with the key record the retirement began
+/// with, by its storage id — so a key named in its original caller's owner namespace, which
+/// the sweep's own authority has none of, resumes rather than parks for good.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_the_sweep_resumes_with_a_namespaced_key() {
+    let r = retiring(0, true).await;
+    let document = held_document(&r).await;
+    let (name, storage_id) = namespaced_room_key(&r).await;
+    begun_namespaced(&r, &name, &storage_id).await;
+
+    let out = sweep(&r).await;
+    assert_eq!(
+        out,
+        vec![(
+            r.room.clone(),
+            crate::trust_tasks::room_list_delivery::Resumed::Done
+        )]
+    );
+    assert_retired_once(&r).await;
+    let kept = record(&r).await.unwrap().list.unwrap();
+    assert_list_verifies(&r, &document, &kept).await;
+    assert!(
+        r.state
+            .keys_ks
+            .get_raw(crate::keys::store_key(&storage_id))
+            .await
+            .unwrap()
+            .is_none(),
+        "the namespaced room key survived"
+    );
+}
+
+/// #3447 review, S1: a bare key record of the same name in the same context — made later,
+/// or restored — is never used for the final list: the list is signed with the room's own
+/// key record, and verifies against the room's document.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_a_same_named_bare_key_is_never_used() {
+    let r = retiring(0, true).await;
+    let document = held_document(&r).await;
+    let (name, storage_id) = namespaced_room_key(&r).await;
+    begun_namespaced(&r, &name, &storage_id).await;
+    // A bare `key:room-signing` in the room's context, holding a key that is not the room's.
+    let persona_key = format!(
+        "{}#{}",
+        r.member,
+        r.member.strip_prefix("did:key:").unwrap()
+    );
+    let mut impostor: crate::keys::KeyRecord = r
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&persona_key))
+        .await
+        .unwrap()
+        .unwrap();
+    let room_ctx: crate::keys::KeyRecord = r
+        .state
+        .keys_ks
+        .get(crate::keys::store_key(&storage_id))
+        .await
+        .unwrap()
+        .unwrap();
+    impostor.key_id = name.clone();
+    impostor.context_id = room_ctx.context_id.clone();
+    impostor.owner_handle = None;
+    r.state
+        .keys_ks
+        .insert(crate::keys::store_key(&name), &impostor)
+        .await
+        .unwrap();
+
+    let out = sweep(&r).await;
+    assert_eq!(
+        out,
+        vec![(
+            r.room.clone(),
+            crate::trust_tasks::room_list_delivery::Resumed::Done
+        )]
+    );
+    assert_retired_once(&r).await;
+    let kept = record(&r).await.unwrap().list.unwrap();
+    assert_list_verifies(&r, &document, &kept).await;
+    // The same-named bare record is not the room's: it was neither used nor destroyed.
+    assert!(
+        r.state
+            .keys_ks
+            .get_raw(crate::keys::store_key(&name))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+/// The retirement lock serializes a repeat request and the retry owner: the sweep skips a
+/// room whose lock is held (never stalling the rest of its pass), a request waits for it, and
+/// between them one final list and one deactivating entry are signed.
 #[tokio::test]
 async fn rooms_owner_retire_0_1_vti_vta_021_a_repeat_racing_the_sweep_is_serialized() {
     let r = retiring(0, true).await;
     let (_, pass) = begun(&r).await;
     drop(pass);
 
-    // Both start while the room's retirement lock is held, and neither takes a step until it
-    // is released: then one runs the steps and the other finds them kept.
     let held = room_retirement::lock(&r.room).await;
-    let both = async { tokio::join!(retire(&r), sweep(&r)) };
-    tokio::pin!(both);
+    // The sweep skips the room, taking no step.
+    assert_eq!(
+        sweep(&r).await,
+        vec![(
+            r.room.clone(),
+            crate::trust_tasks::room_list_delivery::Resumed::Busy
+        )]
+    );
+    // A request waits for the lock, taking no step.
+    let request = retire(&r);
+    tokio::pin!(request);
     assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(500), &mut both)
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut request)
             .await
             .is_err(),
-        "a retirement step ran without the room's retirement lock"
+        "a request took a retirement step without the room's retirement lock"
     );
     assert!(record(&r).await.unwrap().list.is_none());
     assert!(r.host.state.lock().unwrap().lists.is_empty());
     drop(held);
-    let (out, swept) = both.await;
+
+    // Released: the request and a sweep race, and whichever is second finds the steps kept.
+    let (out, swept) = tokio::join!(request, sweep(&r));
     assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
     assert!(
         matches!(
             swept.as_slice(),
-            [(_, crate::trust_tasks::room_list_delivery::Resumed::Done)]
+            [] | [(
+                _,
+                crate::trust_tasks::room_list_delivery::Resumed::Done
+                    | crate::trust_tasks::room_list_delivery::Resumed::Busy
+            )]
         ),
         "{swept:?}"
     );

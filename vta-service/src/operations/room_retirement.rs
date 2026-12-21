@@ -110,13 +110,13 @@ pub struct Retirement {
     /// retirement that stopped part way on to every one of them without a repeat. Absent in
     /// a record kept before it was recorded: such a retirement is carried on only by a repeat,
     /// which names its hosts.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) hosts: Vec<String>,
     /// The hosts whose delivery of the final list is retained
     /// (`room_revocation::OutstandingDelivery`) or settled: from then the retry owner carries
     /// it. A host in [`hosts`](Self::hosts) and not here has had no delivery the retirement can
     /// rely on, and is delivered to when the retirement is next carried on.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) handed_off: Vec<String>,
 }
 
@@ -424,8 +424,10 @@ pub(crate) async fn key_belongs_to_room(
 
 /// The method the key record `signing_key_record` is one of `room_id`'s signing keys under
 /// ([`key_belongs_to_room`]), read again from the record and the room's held document: `None`
-/// when the record is gone or no longer matches.
-async fn method_of_record(
+/// when the record is gone or no longer matches. Read again just before the final list is
+/// signed, so it is signed only with the record the retirement began with, while that record
+/// is still the room's.
+pub(crate) async fn method_of_record(
     stores: PersonaStores<'_>,
     room_id: &str,
     signing_key_record: &str,
@@ -610,23 +612,30 @@ pub async fn mark_published(groups: &KeyspaceHandle, room_id: &str) -> Result<()
 /// The lock one retirement of `room_id` runs under in this process, so two requests — or a
 /// request and the retry owner resuming it — never interleave their steps.
 pub async fn lock(room_id: &str) -> OwnedMutexGuard<()> {
+    lock_of(room_id).lock_owned().await
+}
+
+/// [`lock`], if no one holds it: the retry owner skips a room a request is retiring this
+/// pass rather than stall every other room's sweep behind it.
+pub fn try_lock(room_id: &str) -> Option<OwnedMutexGuard<()>> {
+    lock_of(room_id).try_lock_owned().ok()
+}
+
+fn lock_of(room_id: &str) -> Arc<AsyncMutex<()>> {
     static LOCKS: LazyLock<Mutex<HashMap<String, Weak<AsyncMutex<()>>>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
-    let lock = {
-        let mut locks = LOCKS.lock().unwrap_or_else(|p| p.into_inner());
-        match locks.get(room_id).and_then(Weak::upgrade) {
-            Some(l) => l,
-            None => {
-                if locks.len() >= 1024 {
-                    locks.retain(|_, w| w.strong_count() > 0);
-                }
-                let l = Arc::new(AsyncMutex::new(()));
-                locks.insert(room_id.to_string(), Arc::downgrade(&l));
-                l
+    let mut locks = LOCKS.lock().unwrap_or_else(|p| p.into_inner());
+    match locks.get(room_id).and_then(Weak::upgrade) {
+        Some(l) => l,
+        None => {
+            if locks.len() >= 1024 {
+                locks.retain(|_, w| w.strong_count() > 0);
             }
+            let l = Arc::new(AsyncMutex::new(()));
+            locks.insert(room_id.to_string(), Arc::downgrade(&l));
+            l
         }
-    };
-    lock.lock_owned().await
+    }
 }
 
 /// Retire every key this VTA holds for the room (`rooms/owner/retire/0.1` item 8): the

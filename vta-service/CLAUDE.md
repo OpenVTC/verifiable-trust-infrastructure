@@ -1275,13 +1275,25 @@ When adding a flow, add it here and a line to the root index.
   keeps the request's `hosts` (`#[serde(default)]`; a record from before has none and
   waits for a repeat) and `handed_off` (hosts whose delivery is retained or settled),
   and both the request and the sweep run items 4 – 8 through one implementation,
-  `room_owner_retire::carry_on`, under `room_retirement::lock` and the pass from
-  `resume` — never copy those steps. The sweep signs the list as an admin of exactly
-  the record's `key_context` (`key_authority`) and delivers as the record's `persona`
-  (`acting_as`); never widen either. One it cannot sign (`Resumed::Unsignable`) backs
-  off with a `security_alert` warn and is never dropped. A delivery whose
-  `retain_delivery` fails is **not sent** (R2.1) and is answered `unreachable`; the
-  host stays undelivered for the sweep — never send without a retained record. A final
+  `room_owner_retire::carry_on`, under `room_retirement::lock` (the sweep takes
+  `try_lock` and skips a busy room, `Resumed::Busy`) and the pass from `resume` — never
+  copy those steps. The final list is signed with `signing_key_record`, the stored id,
+  never `signing_key_id` (a name resolves against whoever asks: a later bare record of
+  that name, or the caller's namespace the sweep lacks), and `method_of_record` is
+  re-checked against the kept `verification_method` just before signing. The sweep signs
+  as an admin of exactly the **stored key record's** own context (`key_authority`, as
+  `acting_as` reads a persona's — never the record's `key_context` copy) and delivers as
+  the record's `persona`; never widen either. One it cannot sign (`Resumed::Unsignable`)
+  backs off with a `security_alert` warn and is never dropped; store hiccups are
+  `Pending`, no alert; `rooms.owner.retire.resumed` is audited only on a pass that moved
+  the record. A repeat delivers to its hosts plus every kept undelivered host
+  (`with_undelivered`), answering for its own. A delivery whose `retain_delivery` fails
+  is **not sent** (R2.1), and `carry_on` stops before item 6 (`Stopped::Undelivered`: the
+  request answers `taskFailed` with the deliveries in `details`, the sweep `Pending`) —
+  never send without a retained record, never deactivate before every kept host is
+  handed off. A host past `MAX_HOSTS` is not attempted. Downgrade limit: `hosts` and
+  `handed_off` are skipped when empty, but a record holding them does not read in a
+  build before them (`deny_unknown_fields`). A final
   list that fails to sign after the record is `taskFailed` saying the retirement is
   recorded, never `noSigningKey`; every `noSigningKey` is one message, never saying
   a retirement exists. Keys: the signing key's record and every record under the

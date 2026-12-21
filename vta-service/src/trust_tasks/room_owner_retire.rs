@@ -207,7 +207,11 @@ pub(super) async fn handle_retire(
         let Some(list) = kept_list(&r) else {
             return app_error_to_reject(&doc, unreadable_list(&room_id));
         };
-        let deliveries = deliver(state, &host_call, &hosts, &list, &presentation, &mut r).await;
+        // The request's hosts, and any a part-finished delivery left for the retry owner.
+        let targets = with_undelivered(&hosts, &r);
+        let mut deliveries =
+            deliver(state, &host_call, &targets, &list, &presentation, &mut r).await;
+        deliveries.truncate(hosts.len());
         record(state, "rooms.owner.retire.repeat", auth, &room_id).await;
         return answer(&doc, &r, &list, deliveries);
     }
@@ -303,35 +307,53 @@ pub(super) async fn handle_retire(
     // are written, before the record is kept or anything signed, so a retirement that fails
     // part way leaves none open (item 7 does it again, idempotently).
 
-    // Items 4 – 8, as the retry owner carries on a retirement that stopped part way.
+    // Items 4 – 8, as the retry owner carries on a retirement that stopped part way: the
+    // request's hosts, then every kept host a part-finished delivery left undelivered, so a
+    // repeat brings them all up to date. The answer reports the request's hosts alone.
+    let targets = with_undelivered(&hosts, &rec);
     let carried = carry_on(
         state,
-        auth,
+        Some(auth),
+        &auth.did,
         &resolver,
         Some((&host_call, &presentation)),
-        &hosts,
+        &targets,
         &mut rec,
         &pass,
     )
     .await;
-    let (list, deliveries) = match carried {
+    // The retirement is recorded and the room's keys refuse every other use: a failure from
+    // here says so, and that this agent carries it on — never a code meaning nothing happened.
+    let carried_on = |what: String, details: Option<Value>| {
+        super::helpers::reject_with(
+            &doc,
+            trust_tasks_rs::RejectReason::TaskFailed {
+                reason: format!(
+                    "{what}. The retirement of room `{room_id}` is recorded and the room acts \
+                     for nothing more; this agent carries it on, and a repeat resumes it too"
+                ),
+                details,
+            },
+        )
+    };
+    let (list, mut deliveries) = match carried {
         Ok(done) => done,
         Err(Stopped::List(e)) => {
-            // The retirement is recorded and the room's keys refuse every other use: say
-            // so, and that it is carried on — never a code meaning nothing happened.
             tracing::warn!(room = %room_id, error = %e,
                 "the room's final revocation list could not be signed; the retirement is \
                  recorded and this agent carries it on");
-            return super::helpers::reject_with(
-                &doc,
-                trust_tasks_rs::RejectReason::TaskFailed {
-                    reason: format!(
-                        "this agent could not sign the final revocation list of room \
-                         `{room_id}`. The retirement is recorded and the room acts for \
-                         nothing more; this agent carries it on, and a repeat resumes it too"
-                    ),
-                    details: None,
-                },
+            return carried_on(
+                "this agent could not sign the room's final revocation list".into(),
+                None,
+            );
+        }
+        Err(Stopped::Undelivered { mut deliveries }) => {
+            deliveries.truncate(hosts.len());
+            return carried_on(
+                "the final list's delivery to a host could not be retained, so it was not sent \
+                 and the room is not deactivated before that host has it"
+                    .into(),
+                Some(serde_json::json!({ "deliveries": deliveries })),
             );
         }
         Err(Stopped::Deactivation(why)) => {
@@ -348,8 +370,16 @@ pub(super) async fn handle_retire(
                 None,
             );
         }
-        Err(Stopped::Store(e)) => return app_error_to_reject(&doc, e),
+        Err(Stopped::Store(e)) => {
+            tracing::warn!(room = %room_id, error = %e,
+                "a retirement step could not be read or kept; this agent carries it on");
+            return carried_on(
+                "a step of the retirement could not be read or kept".into(),
+                None,
+            );
+        }
     };
+    deliveries.truncate(hosts.len());
 
     // Item 9.
     record(state, "rooms.owner.retire", auth, &room_id).await;
@@ -358,12 +388,30 @@ pub(super) async fn handle_retire(
 
 /// Why carrying a retirement on ([`carry_on`]) stopped. The record keeps what was done.
 pub(super) enum Stopped {
-    /// Item 4: the final list could not be signed (the key unreadable, or not the room's).
+    /// Item 4: the final list could not be signed — the stored key record gone, unreadable,
+    /// or no longer one of the room's signing keys under the method kept, or the signature
+    /// refused. No retry on a timer is known to end it.
     List(AppError),
+    /// Item 5: a kept host's delivery could not be retained, so it was not sent, and the
+    /// deactivation waits: a host verifies the list against the room's document, and one
+    /// given it only after the deactivation may refuse it — never to be asked again. One
+    /// outcome per host delivered to.
+    Undelivered { deliveries: Vec<Value> },
     /// Item 6: the deactivating entry could not be signed.
     Deactivation(String),
-    /// A read or a write that failed.
+    /// A read or a write that failed: transient.
     Store(AppError),
+}
+
+/// `hosts`, then every host `rec` keeps undelivered that `hosts` does not name.
+fn with_undelivered(hosts: &[String], rec: &Retirement) -> Vec<String> {
+    let mut out = hosts.to_vec();
+    for h in rec.undelivered() {
+        if !out.contains(&h) {
+            out.push(h);
+        }
+    }
+    out
 }
 
 /// Items 4 – 8 of a recorded retirement, from wherever its record says it stopped — the one
@@ -374,16 +422,19 @@ pub(super) enum Stopped {
 /// [`retirement::resume`]. Nothing kept is signed again: the list and the deactivating entry
 /// are each signed only while the record lacks them, and kept before anything uses them.
 ///
-/// - `signer` is the authority the final list is signed under, and the actor the
-///   deactivation is recorded as;
+/// - `signer` is the authority the final list is signed under, needed only while the
+///   record lacks the list; `actor` is who the deactivation is recorded as;
 /// - `hosts` are delivered to (item 5), each delivery retained first, through `deliverer` —
 ///   the owner persona's host call and its `admin` presentation — which only an empty
-///   `hosts` may go without;
+///   `hosts` may go without. A kept host whose delivery could not be retained stops it
+///   before item 6 ([`Stopped::Undelivered`]).
 ///
 /// Returns the kept list and one delivery outcome per host in `hosts`.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn carry_on(
     state: &AppState,
-    signer: &AuthClaims,
+    signer: Option<&AuthClaims>,
+    actor: &str,
     resolver: &affinidi_did_resolver_cache_sdk::DIDCacheClient,
     deliverer: Option<(&HostCall<'_>, &Value)>,
     hosts: &[String],
@@ -408,8 +459,16 @@ pub(super) async fn carry_on(
         }
     };
 
+    // Every kept host handed its delivery before the deactivation (item 5's order).
+    if hosts
+        .iter()
+        .any(|h| rec.hosts.contains(h) && !rec.handed_off.contains(h))
+    {
+        return Err(Stopped::Undelivered { deliveries });
+    }
+
     // Item 6: the deactivating entry, kept before it is published.
-    deactivate_and_publish(state, resolver, &signer.did, rec, pass).await?;
+    deactivate_and_publish(state, resolver, actor, rec, pass).await?;
 
     // Items 7 and 8.
     stop_and_retire_keys(state, rec)
@@ -422,15 +481,18 @@ pub(super) async fn carry_on(
 /// record before it goes anywhere. Returns the kept list.
 pub(super) async fn sign_final_list(
     state: &AppState,
-    signer: &AuthClaims,
+    signer: Option<&AuthClaims>,
     rec: &mut Retirement,
     pass: &retirement::RetirementPass,
 ) -> Result<RevocationList, Stopped> {
     if rec.list.is_none() {
-        let list = pass
-            .run(final_list(state, signer, rec))
-            .await
-            .map_err(Stopped::List)?;
+        let Some(signer) = signer else {
+            return Err(Stopped::List(AppError::Internal(format!(
+                "no authority to sign room `{}`'s final list under",
+                rec.room_id
+            ))));
+        };
+        let list = pass.run(final_list(state, signer, rec)).await?;
         rec.list = Some(list.raw().clone());
         retirement::keep(&state.room_groups_ks, rec)
             .await
@@ -454,7 +516,13 @@ pub(super) async fn deactivate_and_publish(
         let d = pass
             .run(deactivate(state, resolver, &room_id, actor))
             .await
-            .map_err(Stopped::Deactivation)?;
+            .map_err(|why| {
+                if deactivation_failure_is_transient(&why) {
+                    Stopped::Store(AppError::Internal(why))
+                } else {
+                    Stopped::Deactivation(why)
+                }
+            })?;
         rec.deactivation = Some(KeptDeactivation {
             method: did_method(&room_id),
             log_entry: Some(d.log_entry),
@@ -486,6 +554,21 @@ pub(super) async fn deactivate_and_publish(
         }
     }
     Ok(())
+}
+
+/// Whether `deactivate`'s refusal is a read or a write of this agent's own store that failed
+/// — retried on the backoff, never reported as a key that cannot sign. Read off the messages
+/// `did_webvh::update::deactivate` gives its store reads (`load`) and its writes after the
+/// entry is signed (which a retry finds kept: a deactivated log returns its last entry).
+fn deactivation_failure_is_transient(why: &str) -> bool {
+    [
+        "read ",
+        "keep the deactivation ",
+        "supersede the handles ",
+        "record the deactivation ",
+    ]
+    .iter()
+    .any(|p| why.starts_with(p))
 }
 
 /// Items 7 and 8, once the list and the deactivation are kept: stop acting for the room, then
@@ -539,19 +622,25 @@ fn did_method(room_id: &str) -> String {
 /// Item 4: the room's final list — every live entry of the list held, at the next sequence,
 /// and one `room` withdrawal stamped with the time it is signed — signed under the room's
 /// signing lock through the gated oracle, and kept as the room's list. Signed under `auth`'s
-/// authority: the caller's, or the retry owner's confined to the key's own context. A list this agent
+/// authority — the caller's, or the retry owner's confined to the key record's own context —
+/// with the retirement's stored key record, checked again just before it signs. A list this agent
 /// already signed for this retirement (kept, then the process stopped before the record
 /// said so) is taken as it is: never a second final list.
 async fn final_list(
     state: &AppState,
     auth: &AuthClaims,
     rec: &Retirement,
-) -> Result<RevocationList, AppError> {
+) -> Result<RevocationList, Stopped> {
     let room_id = rec.room_id.as_str();
     let _lock = revocation::signing_lock(room_id).await;
-    let held = revocation::held(&state.room_groups_ks, room_id).await?;
-    let retired_at = affinidi_time::parse_rfc3339(&rec.retired_at)
-        .map_err(|e| AppError::Internal(format!("the retirement's own time: {e}")))?;
+    let held = revocation::held(&state.room_groups_ks, room_id)
+        .await
+        .map_err(Stopped::Store)?;
+    let retired_at = affinidi_time::parse_rfc3339(&rec.retired_at).map_err(|e| {
+        Stopped::List(AppError::Internal(format!(
+            "the retirement's own time: {e}"
+        )))
+    })?;
     if let Some(h) = &held
         && h.entries().iter().any(
             |e| matches!(e, Entry::Room { revoked_at, until: None } if *revoked_at >= retired_at),
@@ -564,15 +653,36 @@ async fn final_list(
     // any other method is a list every host refuses — and the room is then deactivated and
     // its keys destroyed with nothing withdrawn.
     let Some(method) = rec.verification_method.as_deref() else {
-        return Err(AppError::Internal(format!(
+        return Err(Stopped::List(AppError::Internal(format!(
             "the retirement of room `{room_id}` names no verification method of the room's own \
              document for its signing key; its final list is not signed"
-        )));
+        ))));
     };
+    // Signed with the key record the retirement began with, by its storage id — never by the
+    // name the request gave, which resolves against whoever asks (a bare record of that name
+    // made later, or the caller's own namespace) — and only while that record is still one
+    // of the room's signing keys under that method.
+    match retirement::method_of_record(
+        PersonaStores::from_state(state),
+        room_id,
+        &rec.signing_key_record,
+    )
+    .await
+    {
+        Ok(Some(m)) if m == method => {}
+        Ok(_) => {
+            return Err(Stopped::List(AppError::Internal(format!(
+                "key record `{}` is no longer room `{room_id}`'s signing key under `{method}`; \
+                 its final list is not signed",
+                rec.signing_key_record
+            ))));
+        }
+        Err(e) => return Err(Stopped::Store(e)),
+    }
     let signed_at = crate::clock::now();
     let list = revocation::sign_next_as(
         signing_context(state, auth),
-        &rec.signing_key_id,
+        &rec.signing_key_record,
         method,
         room_id,
         held.as_ref(),
@@ -582,8 +692,11 @@ async fn final_list(
         }],
         signed_at,
     )
-    .await?;
-    revocation::keep(&state.room_groups_ks, &list).await?;
+    .await
+    .map_err(Stopped::List)?;
+    revocation::keep(&state.room_groups_ks, &list)
+        .await
+        .map_err(Stopped::Store)?;
     Ok(list)
 }
 
@@ -613,6 +726,21 @@ pub(super) async fn deliver(
             sequence: list.sequence(),
             persona: host_call.persona().to_string(),
         };
+        // A host the retirement does not keep (past `MAX_HOSTS`) is not attempted: a delivery
+        // whose retain then failed would be carried by no one.
+        if !rec.hosts.contains(host) {
+            if !rec.add_hosts(std::slice::from_ref(host)) {
+                tracing::warn!(room = %room_id, %host,
+                    "the retirement keeps no more hosts, so the final list is not delivered \
+                     to this one");
+                out.push(serde_json::json!({ "host": host, "outcome": "unreachable" }));
+                continue;
+            }
+            if let Err(e) = retirement::keep(&state.room_groups_ks, rec).await {
+                tracing::warn!(room = %room_id, %host, error = %e,
+                    "could not keep a host the final list goes to in the retirement");
+            }
+        }
         if let Err(e) = revocation::retain_delivery(&state.room_groups_ks, &outstanding).await {
             tracing::warn!(room = %room_id, %host, error = %e,
                 "could not retain the final list's delivery, so it is not attempted; this \
@@ -623,7 +751,6 @@ pub(super) async fn deliver(
         // Retained: the retry owner carries it from here. Recording that in the retirement
         // only spares a second delivery; one that fails to write is retained again and
         // delivered once more, which a host answers as a repeat.
-        rec.add_hosts(std::slice::from_ref(host));
         if !rec.handed_off.contains(host) {
             rec.handed_off.push(host.clone());
             if let Err(e) = retirement::keep(&state.room_groups_ks, rec).await {
