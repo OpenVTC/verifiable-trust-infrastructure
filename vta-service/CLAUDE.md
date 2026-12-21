@@ -1273,8 +1273,52 @@ When adding a flow, add it here and a line to the root index.
   `retiredAt`, list, head, deactivation; nothing signed) after re-checking the caller
   against the record's key name and trust context, and redelivers the kept list; a
   part-finished retirement resumes from the record and never signs a second final list
-  or entry (`RetrySafe`). `room_list_delivery` is the one retry owner for both the
-  list's deliveries and a hosted deactivation's publish (`republish_due`). A final
+  or entry (`RetrySafe`). `room_list_delivery` is the one retry owner for the list's
+  deliveries, a hosted deactivation's publish (`republish_due`) **and a part-finished
+  retirement** (`resume_due`, at boot and every sweep — no repeat needed): the record
+  keeps the request's `hosts` (`#[serde(default)]`; a record from before has none and
+  waits for a repeat) and `handed_off` (hosts whose delivery is retained or settled),
+  and both the request and the sweep run items 4 – 8 through one implementation,
+  `room_owner_retire::carry_on`, under `room_retirement::lock` (the sweep takes
+  `try_lock` and skips a busy room, `Resumed::Busy`) and the pass from `resume` — never
+  copy those steps. The final list is signed with `signing_key_record`, the stored id,
+  never `signing_key_id` (a name resolves against whoever asks: a later bare record of
+  that name, or the caller's namespace the sweep lacks), and `method_of_record` is
+  re-checked against the kept `verification_method` just before signing. The sweep signs
+  as an admin of exactly the **stored key record's** own context (`key_authority`, as
+  `acting_as` reads a persona's — never the record's `key_context` copy) and delivers as
+  the record's `persona`; never widen either. One it cannot sign (`Resumed::Unsignable`)
+  backs off with a `security_alert` warn and is never dropped; store hiccups are
+  `Pending`, no alert; `rooms.owner.retire.resumed` is audited only on a pass that moved
+  the record. A repeat delivers to its hosts plus every kept undelivered host
+  (`with_undelivered`), answering for its own. A delivery whose `retain_delivery` fails
+  is **not sent** (R2.1), and `carry_on` stops before item 6 (`Stopped::Undelivered`: the
+  request answers `taskFailed` with the deliveries in `details`, the sweep `Pending`) —
+  never send without a retained record, never deactivate before every kept host is
+  handed off. A host past `MAX_HOSTS` — or one whose `keep` failed, so not durably kept —
+  is not kept but is still attempted whenever its `retain_delivery` succeeds (that
+  delivery is its own retry owner); if the retain fails it is not sent, is answered
+  `unreachable` with a warning that nothing carries it on (repeat naming it), and never
+  holds the retirement back — waiting for a host no one carries on would protect nothing.
+  Such a host retained but not answered is redelivered by the sweeper after the
+  deactivation, and that host may refuse it. A repeat of a complete record answers from
+  the record (success, `unreachable` for such a host) and is audited as a repeat.
+  `details.deliveries` of a stopped item 5 holds the request's hosts, then every other
+  host delivered to whose outcome is `unreachable`. A deactivating entry that fails to
+  sign after the record is `taskFailed` (recorded, list signed and retained for every
+  host), never `notDeactivatable`, which says nothing was signed. Deactivation failures
+  are typed (`did_webvh::deactivation::deactivate_classified` →
+  `DeactivateFailure::{Store, Refused}`, classified at each `map_err`) — never classify by
+  message: only true reads and writes (the key store, the seed store, a KMS: an
+  `AppError::Internal` from derivation, `update::keys::derivation_failure`) are `Store` →
+  `Pending`; deterministic key failures — a seed generation whose archive no longer
+  decrypts (`vta_keys::seeds::UndecryptableSeedGeneration`, a key derivation error), a
+  refused path, a public-key hash — are `Refused` → parked with `security_alert`. A failure
+  inside `sign_next_as` cannot be told apart (the proof library wraps the oracle's error
+  into a string), so it stays `Unsignable`. `Pending` escalates from `info` to `warn` after
+  `PENDING_WARN_AFTER` (5) consecutive failures. Downgrade limit: `hosts` and
+  `handed_off` are skipped when empty, but a record holding them does not read in a
+  build before them (`deny_unknown_fields`). A final
   list that fails to sign after the record is `taskFailed` saying the retirement is
   recorded, never `noSigningKey`; every `noSigningKey` is one message, never saying
   a retirement exists. Keys: the signing key's record and every record under the

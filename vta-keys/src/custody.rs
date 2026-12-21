@@ -719,7 +719,7 @@ pub async fn derive_secret_in_base(
     let seed = engine
         .load_seed(keys_ks, seed_id)
         .await
-        .map_err(|e| AppError::Internal(format!("{e}")))?;
+        .map_err(crate::engine::seed_load_error)?;
     let root = ExtendedSigningKey::from_seed(&seed)
         .map_err(|e| key_derivation_error(format!("failed to create BIP-32 root key: {e}")))?;
     match key_type {
@@ -1494,5 +1494,61 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, AppError::Forbidden(_)), "{err}");
+    }
+    /// A retired seed generation whose archive no longer decrypts is a key derivation error —
+    /// deterministic — never `Internal`, which a caller reads as a read that may succeed if
+    /// retried.
+    #[tokio::test]
+    async fn an_undecryptable_seed_generation_is_a_derivation_error() {
+        type Fut<'a, T> =
+            std::pin::Pin<Box<dyn std::future::Future<Output = Result<T, AppError>> + Send + 'a>>;
+        struct Mem(Vec<u8>);
+        impl crate::seed_store::SeedStore for Mem {
+            fn get(&self) -> Fut<'_, Option<Vec<u8>>> {
+                let s = self.0.clone();
+                Box::pin(async move { Ok(Some(s)) })
+            }
+            fn set(&self, _: &[u8]) -> Fut<'_, ()> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = vti_common::store::Store::open(&vti_common::config::StoreConfig {
+            data_dir: dir.path().to_path_buf(),
+        })
+        .unwrap()
+        .with_layouts(vta_keyspaces::layouts::LAYOUTS);
+        let keys = store.keyspace("keys").unwrap();
+        let engine = KeyEngine::new(std::sync::Arc::new(Mem(vec![7u8; 32])));
+        // Generation 1 active; generation 0 retired, archived under some other seed's KEK.
+        crate::seeds::set_active_seed_id(&keys, 1).await.unwrap();
+        let salt = crate::imported::get_or_create_salt(&keys).await.unwrap();
+        crate::seeds::save_seed_record(
+            &keys,
+            &crate::seeds::SeedRecord {
+                id: 0,
+                seed_hex: None,
+                seed_enc: Some(
+                    crate::seeds::encrypt_archived_seed(&[0xEEu8; 32], &salt, 0, &[0u8; 32])
+                        .unwrap(),
+                ),
+                created_at: affinidi_time::now(),
+                retired_at: Some(affinidi_time::now()),
+            },
+        )
+        .await
+        .unwrap();
+        let err = derive_secret_in_base(
+            &keys,
+            &engine,
+            Some(0),
+            "m/26'/2'/1'",
+            "m/26'/2'/1'/4'",
+            &KeyType::Ed25519,
+        )
+        .await
+        .unwrap_err();
+        assert!(!matches!(err, AppError::Internal(_)), "{err}");
+        assert!(err.to_string().contains("key derivation error"), "{err}");
     }
 }
