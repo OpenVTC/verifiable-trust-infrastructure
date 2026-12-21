@@ -1567,6 +1567,20 @@ async fn respond_0_5_carries_only_a_grant_0_5_signed_for_authentication() {
     )
     .await;
     assert_eq!(rs["payload"]["status"], "approved", "{rs}");
+
+    // respond/0.4 carries only grant/0.4: a grant 0.5 in it is refused, even
+    // signed for `authentication` as 0.5 requires.
+    let (_, rs, _) = respond_with(
+        &h,
+        alice,
+        (59, 60),
+        &t2("respond"),
+        GRANT_0_5,
+        "authentication",
+        &vm,
+    )
+    .await;
+    assert_ne!(rs["payload"]["status"], "approved", "{rs}");
 }
 
 /// VTI-KEY-235: a grant whose signer the service records as acting for an

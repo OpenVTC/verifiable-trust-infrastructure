@@ -116,17 +116,19 @@ pub async fn sign_envelope(
     }
     // The proof purpose is decided by the document type alone (VTI-KEY-022,
     // VTI-KEY-106): an operational document is signed for `authentication`,
-    // and only the approver/attestation types the registry names for
-    // `assertionMethod`. The requester has no say, so a relying party that
+    // and only the approval versions the registry names for `assertionMethod`
+    // are signed for it. The requester has no say, so a relying party that
     // refuses `assertionMethod` on operational tasks accepts what the vault
     // signs, and an operational document can never be passed off as an
-    // attestation.
-    let proof_purpose = envelope_obj
+    // attestation. A version of an approval task neither list names is
+    // refused rather than signed under a guessed relationship.
+    let document_type = envelope_obj
         .get("type")
         .and_then(|v| v.as_str())
         .and_then(|t| t.parse::<trust_tasks_rs::TypeUri>().ok())
-        .map(|t| vti_common::auth::purpose_for_document_type(&t))
         .ok_or(SignTrustTaskError::TypeNotTypeUri)?;
+    let proof_purpose = vti_common::auth::required_proof_purpose(&document_type)
+        .map_err(|e| AppError::Forbidden(format!("not signed: {e}")))?;
 
     if envelope_obj.contains_key("proof") {
         return Err(SignTrustTaskError::AlreadyProofed);
@@ -159,6 +161,51 @@ pub async fn sign_envelope(
                     value: exp_str.to_string(),
                 });
             }
+        }
+    }
+
+    // VTI-KEY-089: an approval by an identity at key level 2 or 3 is signed
+    // with its `operational` key, for `authentication`, in the versions that
+    // say so (grant 0.5, approve-response 0.8, decision 0.3), and only after a
+    // user-verification decision bound to that document — which this path
+    // (`vault/sign-trust-task` 0.1 / 0.2) cannot take; 0.4's item 7a does.
+    // Its older versions are signed for `assertionMethod`, which such an
+    // identity lists only for its attestation key, and an attestation key
+    // never signs a Trust Task document (VTI-KEY-081). So until 0.4 is served
+    // a key-role principal's approval is refused here in every version, and a
+    // level-1 principal signs only the `assertionMethod` versions (0.7, 0.2,
+    // grant 0.4) — never the level-2 versions without the decision 0.4 adds.
+    if vti_common::auth::is_approval_document_type(&document_type) {
+        let key_role = crate::operations::persona::role_key_id_for(
+            persona,
+            &principal_did,
+            crate::operations::persona::Relationship::Authentication,
+        )
+        .await?
+        .is_some()
+            || crate::operations::persona::role_key_id_for(
+                persona,
+                &principal_did,
+                crate::operations::persona::Relationship::AssertionMethod,
+            )
+            .await?
+            .is_some();
+        if key_role {
+            return Err(AppError::Forbidden(format!(
+                "not signed: {principal_did} separates its keys by role (key level 2 or 3), and \
+                 its approvals need a user-verification decision bound to the document \
+                 (VTI-KEY-089) that vault/sign-trust-task 0.1 and 0.2 cannot take"
+            ))
+            .into());
+        }
+        if proof_purpose != ProofPurpose::AssertionMethod {
+            return Err(AppError::Forbidden(format!(
+                "not signed: {document_type} is the approval version an identity at key level \
+                 2 or 3 signs after a user-verification decision (VTI-KEY-089), which \
+                 vault/sign-trust-task 0.1 and 0.2 cannot take; a level-1 identity signs \
+                 the version before it"
+            ))
+            .into());
         }
     }
 

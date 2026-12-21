@@ -248,7 +248,13 @@ pub(crate) fn is_approval_type(type_uri: &str) -> bool {
 /// `approve-response/0.8` and `decision/0.3` the approver signs for
 /// `authentication`, as a delegated key does, so only this record tells them
 /// apart. Any recorded key counts, whether or not its delegation is still
-/// live: a key that ever acted for someone is never an approver here.
+/// live. A console key's row is kept after revocation or expiry, so such a
+/// key stays refused for good; a portal sign-in key's row is deleted once its
+/// session is gone (`delegation::armed` removes it on the next lookup), after
+/// which the key is no longer known here. That is safe:
+/// `K_b` is a browser's ephemeral key, which publishes no DID document that
+/// could list it as anyone's verification method, so a proof by it can claim
+/// only its own `did:key` — never the member it signed as.
 pub(crate) async fn acts_for_approver(state: &AppState, signer: &str) -> Result<bool, AppError> {
     if crate::acl::console_key::get_delegation(&state.console_keys_ks, signer)
         .await?

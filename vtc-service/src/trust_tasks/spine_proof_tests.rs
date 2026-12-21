@@ -1485,3 +1485,89 @@ async fn vti_key_235_a_delegated_key_is_refused_on_every_approval_version() {
         }
     }
 }
+
+/// VTI-KEY-234 end to end, through the production verifier: an approver whose
+/// resolved DID document separates its keys by role (key level 2) is accepted
+/// only under its `operational` key. Its `attestation` key — the only key its
+/// `assertionMethod` lists — is refused on 0.7 and 0.2 though the signature
+/// and relationship check out, and a key bound to `authenticator` is refused
+/// on 0.8 and 0.3 though `authentication` lists it.
+#[tokio::test]
+async fn vti_key_234_a_key_role_approver_is_accepted_only_under_its_operational_key() {
+    use affinidi_secrets_resolver::secrets::Secret;
+    let tv = crate::test_support::TestVtc::builder()
+        .with_did_resolver(true)
+        .build()
+        .await;
+    let did = "did:web:level2-approver.example";
+    let key = |fragment: &str, seed: u8| {
+        let id = format!("{did}#{fragment}");
+        let secret = Secret::generate_ed25519(Some(&id), Some(&[seed; 32]));
+        let mb = secret.get_public_keymultibase().expect("public key");
+        (id, mb, secret)
+    };
+    let (op_id, op_mb, op) = key("op-0", 0x81);
+    let (att_id, att_mb, att) = key("att-0", 0x82);
+    let (pk_id, pk_mb, passkey) = key("pk-0", 0x83);
+    let vm = |id: &str, mb: &str| json!({ "id": id, "type": "Multikey", "controller": did, "publicKeyMultibase": mb });
+    let document = json!({
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "id": did,
+        "verificationMethod": [vm(&op_id, &op_mb), vm(&att_id, &att_mb), vm(&pk_id, &pk_mb)],
+        "authentication": [op_id, pk_id],
+        "assertionMethod": [att_id],
+        "keyAssurance": { "level": 2 },
+        "keyRoles": {
+            "operational": [op_id],
+            "attestation": [att_id],
+            "authenticator": [pk_id],
+        },
+    });
+    let mut resolver = tv.state.did_resolver.clone().expect("resolver attached");
+    resolver
+        .add_did_document(
+            did,
+            serde_json::from_value(document).expect("a DID document"),
+        )
+        .await;
+
+    let payload = |uri: &str| {
+        if uri.contains("approve-response") {
+            approve_response_payload(did)
+        } else {
+            decision_payload()
+        }
+    };
+    for uri in [
+        crate::acl::admin_consent::DECISION_V0_3_TYPE,
+        STEP_UP_APPROVE_RESPONSE_V0_8_TYPE,
+    ] {
+        let doc = approval(uri, payload(uri), did, &op, "authentication").await;
+        let out = dispatch(&tv.state, &doc).await;
+        let body = String::from_utf8_lossy(&out.body);
+        assert!(
+            !body.contains("proof"),
+            "{uri} under the operational key passes the proof: {body}"
+        );
+
+        let doc = approval(uri, payload(uri), did, &passkey, "authentication").await;
+        let out = dispatch(&tv.state, &doc).await;
+        assert!(
+            refused_at_the_proof(&out),
+            "{uri} under an authenticator key: {}",
+            String::from_utf8_lossy(&out.body)
+        );
+    }
+    for uri in [
+        crate::acl::admin_consent::DECISION_TYPE,
+        STEP_UP_APPROVE_RESPONSE_TYPE,
+    ] {
+        let doc = approval(uri, payload(uri), did, &att, "assertionMethod").await;
+        let out = dispatch(&tv.state, &doc).await;
+        assert!(
+            refused_at_the_proof(&out),
+            "{uri} under the attestation key: {}",
+            String::from_utf8_lossy(&out.body)
+        );
+    }
+}
