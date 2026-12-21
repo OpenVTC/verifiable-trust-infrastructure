@@ -103,7 +103,7 @@ ways to get there:
    needs no exception there. What blocks it is elsewhere:
    `vta_keys::internal::generate` mints only signing keys and refuses
    `x25519` ("internal keys are signing keys; X25519 is key-agreement only"),
-   and the internal-key surface's only use is `keys/sign`. Option 2 means
+   and its only use is signing, through the signing oracle. Option 2 means
    extending internal keys to key agreement (`x25519`, `mlkem1024p384`), and
    accepting that a lost keyspace makes the identity unable to read anything
    encrypted to that key until its document publishes a new one.
@@ -517,19 +517,28 @@ caller. So:
 
 ### 2. Key state, checked on every call
 
-- A key **revoked for compromise** is refused immediately. VTI-KEY-123 removes
-  it from every relationship with no overlap; the VTA stops unwrapping with it
-  in the same step that records the revocation.
-- A **retired or retiring** key is served only for VTI-KEY-122's in-transit
-  allowance: it "MAY remain listed for as long as messages encrypted to it can
-  still be in transit, and MUST NOT be used to encrypt". That covers every way
-  a key stops being current: `vta/dids/keys/retire`, a revoke that is not for
-  compromise (`vta/dids/keys/revoke`), the keys a level raise or rotation
-  replaces with `previousKeys: retire` or `revoke`, and a method listed with
-  CID `revoked`. The overlap is bounded by an end the VTA **records** when the
-  key stops being current, checked on every call; past it the key is refused. A `revoke` for
-  compromise falls under the first bullet. (The sender-side wrap task never
-  uses a retired or retiring key.)
+Key states are those of `vta/dids/_shared/0.6` CONVENTIONS §8: a key moves
+`active` → `retiring` → `retired` on a planned rotation, or to `revoked` on
+compromise, and `retired` and `revoked` are terminal. Only `retiring` has an
+in-transit allowance.
+
+- **Retiring:** a `messaging` key still listed during a planned rotation is
+  served, for VTI-KEY-122's in-transit allowance ("MAY remain listed for as
+  long as messages encrypted to it can still be in transit, and MUST NOT be
+  used to encrypt"), until the overlap end the VTA recorded when the rotation
+  began, checked on every call. Past that end it is refused.
+- **Retired:** a key retired by `vta/dids/keys/retire` or by
+  `previousKeys: retire` is refused. A retired `messaging` key is destroyed
+  when the change is published (`vta/dids/keys/retire` 1.5, VTI-KEY-125: it
+  "can never sign or decrypt again"), so there is nothing to serve in any case.
+- **Revoked:** a key revoked by `vta/dids/keys/revoke` (which is for
+  compromise only), by `previousKeys: revoke`, or listed with CID `revoked`
+  (set only for compromise, CONVENTIONS §9.1) is refused immediately, with no
+  overlap (VTI-KEY-123); the VTA stops unwrapping with it in the same step that
+  records the revocation.
+- Both refusals are logged with `security_alert = true`.
+- The sender-side wrap task uses neither a retired nor a revoked key, and never
+  a retiring one either.
 - The capability, the identity scope and the key state are checked **on every
   call**, against the live ACL entry and key record. Nothing is cached in the
   persistent session (see [Latency and availability](#latency-and-availability)):
@@ -593,7 +602,7 @@ caller. So:
 | Another caller with `key-agree` in the same context | n/a (it would need the key) | refused by the new identity check (the key must belong to an identity that entry operates); `require_referenced_key_in_scope` alone would not refuse it, since it checks only the context subtree |
 | Any caller naming the VTA's own key-agreement key | n/a | refused outright, so the VTA's own inbound traffic is never decryptable through the task |
 | Key revoked for compromise | copies keep decrypting | refused from the revocation (VTI-KEY-123) |
-| Key rotation | copies persist | nothing persists outside the VTA; the retiring key is served only for in-transit messages (VTI-KEY-122) |
+| Key rotation | copies persist | nothing persists outside the VTA; the retiring key is served only until its recorded overlap end (VTI-KEY-122); once retired it is refused and destroyed (VTI-KEY-125) |
 | Sender-side wrap (1PU) | the service authenticates as the identity with its copy | the service can authenticate as the identity, to one recipient, repudiably, while it holds the wrap capability; audited per call |
 | Wrap with a crafted recipient point | n/a | recipient resolved from its DID by the VTA and point-checked, so no invalid-curve oracle on the sender's static key; recipients the same VTA operates refused in v1 |
 | Invalid-curve / probing | n/a | points validated; one uniform error; `security_alert` |
@@ -715,8 +724,9 @@ with a new key the service never held.
 Key state during and after migration:
 
 - During the overlap the retiring key is served by `unwrap-cek` for messages
-  still in transit (VTI-KEY-122), and never by the sender-side wrap task. Past
-  the overlap it is refused.
+  still in transit (VTI-KEY-122), until the recorded overlap end, and never by
+  the sender-side wrap task. Once retired it is refused, and destroyed
+  (VTI-KEY-125).
 - A key revoked for compromise is refused at once, with no overlap
   (VTI-KEY-123), even mid-migration. Messages encrypted to it and not yet
   received are lost; that is the point of revocation.
@@ -752,8 +762,9 @@ needs one, at least:
 - a capability to request key agreement MUST be distinct from a capability to
   export the key (VTI-VTA-003) and from one to authenticate as the identity
   (the VTI-VTA-007 distinction);
-- refusal of a key revoked for compromise and of a retiring key past its
-  overlap, at unwrap (tying VTI-KEY-122 and VTI-KEY-123 to the operation);
+- refusal at unwrap of every retired or revoked key, and of a retiring key
+  past its recorded overlap end (tying VTI-KEY-122, VTI-KEY-123 and
+  VTI-KEY-125 to the operation);
 - a decision on the sender-side 1PU wrap task, as an authentication oracle
   (VTI-VTA-004's spirit), and on sign-then-anoncrypt for `HPKE-10-KE` against
   VTI-KEY-152 (a divergence until decided, recorded in Appendix F).
