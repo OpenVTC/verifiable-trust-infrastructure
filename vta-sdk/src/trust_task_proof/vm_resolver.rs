@@ -252,6 +252,26 @@ impl TrustTaskVmResolver {
         ))
     }
 
+    /// The signer's current DID document as JSON, members outside the core
+    /// model (`keyRoles`, `keyAssurance`) included: `None` for a `did:key`.
+    /// Read by the approval verifier to judge the approver's method by role
+    /// (VTI-KEY-101, VTI-KEY-234). Fails closed, as [`Self::declares_pq`].
+    pub(crate) async fn signer_document_value(
+        &self,
+        did: &str,
+    ) -> Result<Option<serde_json::Value>, DataIntegrityError> {
+        self.signer_document(did)
+            .await?
+            .map(|doc| {
+                serde_json::to_value(doc).map_err(|e| {
+                    DataIntegrityError::Resolver(format!(
+                        "the signer's DID document could not be read: {e}"
+                    ))
+                })
+            })
+            .transpose()
+    }
+
     /// Whether `did`'s current document declares the `pq` cryptographic
     /// posture, capped at what it publishes (`vta/dids/_shared/0.5` §21.1). Such
     /// a signer must carry a proof under every algorithm it publishes for the

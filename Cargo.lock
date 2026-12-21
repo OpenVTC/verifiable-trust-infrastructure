@@ -12808,6 +12808,7 @@ dependencies = [
  "tracing",
  "trust-tasks-rs",
  "url",
+ "vta-sdk",
  "vti-common",
  "vti-specs-core",
  "vti-trust-task-server",

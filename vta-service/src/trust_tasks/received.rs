@@ -231,7 +231,17 @@ fn carries_ml_dsa_proof(doc: &Value) -> bool {
 }
 
 /// [`verify_trust_task_proof`] for a human approver's own decision: the proof
-/// must be made for `assertionMethod`.
+/// must be made for the relationship the document's version names —
+/// `assertionMethod` for approve-response 0.7 and decision 0.2,
+/// `authentication` for approve-response 0.8 and decision 0.3 (VTI-KEY-089) —
+/// and, from an approver that separates its keys by role, by its
+/// `operational` key (VTI-KEY-234). A version neither list names is refused.
+///
+/// VTI-KEY-235 (a key acting for an approver never signs an approval) holds
+/// here structurally: this VTA records no key as acting for another identity —
+/// every ACL entry is its own DID, and the step-up and consent gates match the
+/// proven signer to the identity they await — so there is no delegated key to
+/// refuse.
 pub(crate) async fn verify_approval_proof(
     doc: &TrustTask<Value>,
     resolver: &TrustTaskVmResolver,

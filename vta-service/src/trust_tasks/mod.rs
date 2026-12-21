@@ -3082,6 +3082,13 @@ dispatch_table! {
     vta_sdk::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7
         => step_up::handle_approve_response
         [ Mutating None false ],
+    // 0.7 with the approver's proof made for `authentication` (VTI-KEY-089):
+    // served beside 0.7 so an approver at key level 2 or 3 can answer
+    // (VTI-KEY-234). Same handler; the verifier picks the relationship by
+    // version.
+    vta_sdk::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8
+        => step_up::handle_approve_response
+        [ Mutating None false ],
     // ─── Policy slice (runtime PDP management) ────────────────────
     // Deliberately NOT exempt from the gate: an operator who wants two-person
     // control over changes to the gate itself writes a consent rule for
@@ -3113,6 +3120,9 @@ dispatch_table! {
     // signatures; the gate exempts it from re-gating (see policy_gate) so
     // approving a task can't itself require consent.
     vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2 => task_consent::handle_decision
+        [ Mutating None false ],
+    // 0.2 signed for `authentication` (VTI-KEY-089, VTI-KEY-234).
+    vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_3 => task_consent::handle_decision
         [ Mutating None false ],
     // ─── ACL slice ────────────────────────────────────────────────
     vta_sdk::trust_tasks::TASK_ACL_LIST_0_4 => acl::handle_list

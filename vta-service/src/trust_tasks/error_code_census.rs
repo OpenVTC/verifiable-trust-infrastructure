@@ -224,6 +224,11 @@ fn unwitnessed() -> Vec<DeclaredErrorCode> {
         // (`evidenceRequired`); and it offers no `approverSigned` gate, so the
         // two approver-statement codes above are unreachable here.
         s::task_consent::decision::v0_2::error_codes::EVIDENCE_REQUIRED,
+        // decision/0.3's `evidenceLocked` answers a `pin` refused under a
+        // locked PIN verifier. This consent gate holds no PIN verifier — it
+        // refuses `pin`, like every kind, as `evidenceInvalid` — so it can
+        // never be locked. The vault follow-up that verifies PINs witnesses it.
+        s::task_consent::decision::v0_3::error_codes::EVIDENCE_LOCKED,
         s::task_consent::decision::v0_2::error_codes::NO_PENDING,
         s::task_consent::decision::v0_2::error_codes::NOT_AN_APPROVER,
         s::task_consent::decision::v0_2::error_codes::REQUESTER_EXCLUDED,

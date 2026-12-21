@@ -122,6 +122,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // No looser for being answerable with `recorded`: a bound approval is
     // still a one-shot, and a lost reply still spends it.
     (trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7, Keyed),
+    // 0.7 signed for `authentication` (VTI-KEY-089): the same one-shot.
+    (trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8, Keyed),
     // ── Device ──────────────────────────────────────────────────────────
     // Registration is keyed by a caller-supplied device identity, so a repeat
     // lands on the same record — but it also mints device credentials, and
@@ -616,6 +618,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_CONSENT_REQUEST_1_0, RetrySafe),
     (trust_tasks::TASK_CONSENT_DECISION_1_0, RetrySafe),
     (trust_tasks::TASK_TASK_CONSENT_DECISION_0_2, RetrySafe),
+    // 0.2 signed for `authentication` (VTI-KEY-089): the same decision.
+    (trust_tasks::TASK_TASK_CONSENT_DECISION_0_3, RetrySafe),
     (trust_tasks::TASK_CONSENT_REVOKE_1_0, RetrySafe),
     (trust_tasks::TASK_CONSENT_LIST_1_1, ReadOnly),
     (trust_tasks::TASK_CONSENT_APPROVER_SET_1_0, RetrySafe),

@@ -30,6 +30,7 @@ use std::collections::BTreeSet;
 
 use serde_json::Value;
 
+pub mod approver;
 pub mod persona;
 mod policy;
 #[cfg(feature = "key-assurance-webvh")]

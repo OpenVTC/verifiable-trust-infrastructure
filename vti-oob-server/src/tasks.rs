@@ -86,12 +86,14 @@ use crate::record::{
 };
 use crate::types::{
     CANCEL_TYPE, CLAIM_TYPE, CLAIM_V0_4_TYPE, CancelPayload, CancelResponse, ClaimPayload,
-    ClaimPayloadV0_4, GRANT_TYPE, GRANT_V0_4_TYPE, GrantDecision, GrantDecisionV0_4, GrantPayload,
-    GrantPayloadV0_4, GrantPurposeV0_4, IDENTIFY_TYPE, IDENTIFY_V0_2_TYPE, IdentifyPayload,
+    ClaimPayloadV0_4, GRANT_TYPE, GRANT_V0_4_TYPE, GRANT_V0_5_TYPE, GrantDecision,
+    GrantDecisionV0_4, GrantDecisionV0_5, GrantPayload, GrantPayloadV0_4, GrantPayloadV0_5,
+    GrantPurposeV0_4, GrantPurposeV0_5, IDENTIFY_TYPE, IDENTIFY_V0_2_TYPE, IdentifyPayload,
     IdentifyPayloadV0_2, PROVE_TYPE, PROVE_V0_6_TYPE, ProvePayload, ProvePayloadV0_6, REDEEM_TYPE,
-    REQUEST_TYPE, RESPOND_TYPE, RESPOND_V0_4_TYPE, RedeemPayload, RedeemResponse, RequestPayload,
-    RequestResponse, RespondPayload, RespondPayloadV0_4, RespondResponse, RespondResponseV0_4,
-    Step1, Step1V0_4, Step2, Step2V0_6, StepProof,
+    REQUEST_TYPE, RESPOND_TYPE, RESPOND_V0_4_TYPE, RESPOND_V0_5_TYPE, RedeemPayload,
+    RedeemResponse, RequestPayload, RequestResponse, RespondPayload, RespondPayloadV0_4,
+    RespondPayloadV0_5, RespondResponse, RespondResponseV0_4, RespondResponseV0_5, Step1,
+    Step1V0_4, Step2, Step2V0_6, StepProof,
 };
 use crate::util;
 
@@ -106,6 +108,7 @@ pub const URIS: &[&str] = &[
     PROVE_V0_6_TYPE,
     RESPOND_TYPE,
     RESPOND_V0_4_TYPE,
+    RESPOND_V0_5_TYPE,
     REDEEM_TYPE,
     CANCEL_TYPE,
 ];
@@ -118,14 +121,17 @@ enum Exchange {
     /// (carrying `grant/0.3`): steps signed for `assertionMethod`.
     Attested,
     /// `claim/0.4`, `prove/0.6` (carrying `identify/0.2`), `respond/0.4`
-    /// (carrying `grant/0.4`): steps signed for `authentication`.
+    /// (carrying `grant/0.4`) or `respond/0.5` (carrying `grant/0.5`, signed
+    /// for `authentication` — VTI-KEY-089): steps signed for `authentication`.
     Operational,
 }
 
 impl Exchange {
     fn of(type_uri: &str) -> Self {
         match type_uri {
-            CLAIM_V0_4_TYPE | PROVE_V0_6_TYPE | RESPOND_V0_4_TYPE => Exchange::Operational,
+            CLAIM_V0_4_TYPE | PROVE_V0_6_TYPE | RESPOND_V0_4_TYPE | RESPOND_V0_5_TYPE => {
+                Exchange::Operational
+            }
             _ => Exchange::Attested,
         }
     }
@@ -146,12 +152,57 @@ impl Exchange {
         }
     }
 
-    /// The `grant` this exchange's step 2 is offered towards, and its
-    /// `respond` carries.
+    /// The `grant` this exchange's step 2 is offered towards, recorded on the
+    /// request ([`OobRequest::grant_type`]). The operational exchange's step 2
+    /// is answered by `grant/0.4` or `grant/0.5` ([`GrantVersion::answers`]).
     fn grant_type(self) -> &'static str {
         match self {
             Exchange::Attested => GRANT_TYPE,
             Exchange::Operational => GRANT_V0_4_TYPE,
+        }
+    }
+}
+
+/// The version of the `grant` a `respond` carries, fixed by the `respond`'s
+/// own version: `respond/0.3` carries `grant/0.3`, `respond/0.4` `grant/0.4`,
+/// `respond/0.5` `grant/0.5`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrantVersion {
+    V0_3,
+    V0_4,
+    V0_5,
+}
+
+impl GrantVersion {
+    fn of_respond(respond_type: &str) -> Self {
+        match respond_type {
+            RESPOND_V0_4_TYPE => GrantVersion::V0_4,
+            RESPOND_V0_5_TYPE => GrantVersion::V0_5,
+            _ => GrantVersion::V0_3,
+        }
+    }
+
+    fn type_uri(self) -> &'static str {
+        match self {
+            GrantVersion::V0_3 => GRANT_TYPE,
+            GrantVersion::V0_4 => GRANT_V0_4_TYPE,
+            GrantVersion::V0_5 => GRANT_V0_5_TYPE,
+        }
+    }
+
+    /// Whether this grant answers a request whose step 2 was offered towards
+    /// `expected` ([`OobRequest::expected_grant_type`]). Prove, grant and
+    /// respond are versioned together (CONVENTIONS 0.2 §5 rules 3a, 3b):
+    /// `grant/0.3` follows `prove/0.3`, and `prove/0.6`'s step 2 — recorded as
+    /// offered towards `grant/0.4` — is answered by `grant/0.4` or by
+    /// `grant/0.5`, whose payload is 0.4's and which only changes the
+    /// relationship the approver signs it under (`respond/0.5`, Changes from
+    /// 0.4). Serving both lets an approver at key level 1 still answer with
+    /// 0.4, and one at level 2 or 3 answer at all (VTI-KEY-234).
+    fn answers(self, expected: &str) -> bool {
+        match self {
+            GrantVersion::V0_5 => expected == GRANT_V0_4_TYPE,
+            other => other.type_uri() == expected,
         }
     }
 }
@@ -186,7 +237,7 @@ fn task_of(type_uri: &str) -> &'static str {
         REQUEST_TYPE => "request",
         CLAIM_TYPE | CLAIM_V0_4_TYPE => "claim",
         PROVE_TYPE | PROVE_V0_6_TYPE => "prove",
-        RESPOND_TYPE | RESPOND_V0_4_TYPE => "respond",
+        RESPOND_TYPE | RESPOND_V0_4_TYPE | RESPOND_V0_5_TYPE => "respond",
         REDEEM_TYPE => "redeem",
         _ => "cancel",
     }
@@ -231,8 +282,15 @@ pub async fn dispatch<H: OobHost>(
         PROVE_TYPE | PROVE_V0_6_TYPE => {
             handle_prove(host, doc, signer, Exchange::of(type_uri)).await
         }
-        RESPOND_TYPE | RESPOND_V0_4_TYPE => {
-            handle_respond(host, doc, signer, Exchange::of(type_uri)).await
+        RESPOND_TYPE | RESPOND_V0_4_TYPE | RESPOND_V0_5_TYPE => {
+            handle_respond(
+                host,
+                doc,
+                signer,
+                Exchange::of(type_uri),
+                GrantVersion::of_respond(type_uri),
+            )
+            .await
         }
         REDEEM_TYPE => handle_redeem(host, doc, signer).await,
         CANCEL_TYPE => handle_cancel(host, doc, signer).await,
@@ -360,7 +418,8 @@ fn unsupported_version(doc: &TrustTask<Value>) -> TrustTaskOutcome {
         TrustTaskCode::Standard(StandardCode::UnsupportedVersion),
         format!(
             "this service signs its sign-in responses for authentication and answers only \
-             {CLAIM_V0_4_TYPE}, {PROVE_V0_6_TYPE} and {RESPOND_V0_4_TYPE}; the version sent \
+             {CLAIM_V0_4_TYPE}, {PROVE_V0_6_TYPE}, {RESPOND_V0_4_TYPE} and {RESPOND_V0_5_TYPE}; \
+             the version sent \
              belongs to the exchange whose responses are signed for assertionMethod (VTI-KEY-087)"
         ),
         None,
@@ -378,7 +437,8 @@ fn unsupported_for_request(doc: &TrustTask<Value>) -> TrustTaskOutcome {
         TrustTaskCode::Standard(StandardCode::UnsupportedVersion),
         format!(
             "this sign-in request was identified with {PROVE_V0_6_TYPE}, so it is answered only \
-             by {RESPOND_V0_4_TYPE} carrying {GRANT_V0_4_TYPE}; {RESPOND_TYPE} carries \
+             by {RESPOND_V0_4_TYPE} carrying {GRANT_V0_4_TYPE} or {RESPOND_V0_5_TYPE} carrying \
+             {GRANT_V0_5_TYPE}; {RESPOND_TYPE} carries \
              {GRANT_TYPE}, which follows {PROVE_TYPE}"
         ),
         None,
@@ -526,8 +586,20 @@ async fn verify_carried<H: OobHost>(
     received: &Value,
     expected_type: &str,
     issuer: &str,
-    purpose: vti_common::auth::ProofPurpose,
+    carried: Carried,
 ) -> Result<TrustTask<Value>, &'static str> {
+    // The relationship the proof must name: `authentication` for `identify`;
+    // for a grant, the one its version names — `assertionMethod` to 0.4,
+    // `authentication` from 0.5 (VTI-KEY-089) — and none for a version whose
+    // purpose is not known (refused, never guessed).
+    let purpose = match carried {
+        Carried::Identify => vti_common::auth::ProofPurpose::Authentication,
+        Carried::Grant => expected_type
+            .parse::<trust_tasks_rs::TypeUri>()
+            .ok()
+            .and_then(|t| vti_common::auth::required_proof_purpose(&t).ok())
+            .ok_or("carried grant of a version whose proof purpose is not known")?,
+    };
     let inner: TrustTask<Value> =
         serde_json::from_value(received.clone()).map_err(|_| "not a Trust Task document")?;
     if inner.type_uri.to_string() != expected_type {
@@ -552,15 +624,23 @@ async fn verify_carried<H: OobHost>(
     if proof.iter().any(|p| p.proof_purpose != purpose.as_str()) {
         return Err("carried document signed for the wrong purpose");
     }
-    let signer = match purpose {
-        vti_common::auth::ProofPurpose::AssertionMethod => {
-            host.verify_assertion(received, expected_type).await
-        }
-        _ => host.verify_authentication(received).await,
+    let signer = match carried {
+        Carried::Grant => host.verify_grant(received, expected_type).await,
+        Carried::Identify => host.verify_authentication(received).await,
     }
     .map_err(|_| "carried document proof does not verify")?;
     if signer != issuer {
         return Err("carried document signed by another DID");
+    }
+    // VTI-KEY-235: a key the service records as acting for an approver never
+    // signs an approver's decision, in any version of the grant and whatever
+    // relationship its proof names.
+    if carried == Carried::Grant {
+        match host.acts_for_approver(&signer).await {
+            Ok(false) => {}
+            Ok(true) => return Err("grant signed by a key that acts for an approver"),
+            Err(_) => return Err("could not read whether the signer acts for an approver"),
+        }
     }
     // Replay of the carried document's own `id` (T7), in the same record the
     // spine keeps for outer documents.
@@ -579,6 +659,16 @@ async fn verify_carried<H: OobHost>(
         }
         _ => Err("carried document replayed"),
     }
+}
+
+/// Which carried document [`verify_carried`] is checking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Carried {
+    /// The `identify` inside `prove`: signed for `authentication`.
+    Identify,
+    /// The `grant` inside `respond`: the approver's decision, verified by
+    /// [`OobHost::verify_grant`] under the relationship its version names.
+    Grant,
 }
 
 // ── request ─────────────────────────────────────────────────────────────────
@@ -982,7 +1072,7 @@ async fn handle_prove<H: OobHost>(
         &identify,
         exchange.identify_type(),
         &member,
-        vti_common::auth::ProofPurpose::Authentication,
+        Carried::Identify,
     )
     .await
     {
@@ -1129,6 +1219,7 @@ async fn handle_respond<H: OobHost>(
     doc: TrustTask<Value>,
     approver: String,
     exchange: Exchange,
+    version: GrantVersion,
 ) -> TrustTaskOutcome {
     // respond/0.3 belongs to the attested exchange: refused, like claim/0.2
     // and prove/0.3, where that exchange is not served — including on a
@@ -1137,15 +1228,16 @@ async fn handle_respond<H: OobHost>(
     if let Some(refused) = refuse_unserved(host, &doc, exchange).await {
         return refused;
     }
-    let grant_doc = match exchange {
-        Exchange::Attested => parse_payload::<RespondPayload>(&doc).map(|p| p.grant),
-        Exchange::Operational => parse_payload::<RespondPayloadV0_4>(&doc).map(|p| p.grant),
+    let grant_doc = match version {
+        GrantVersion::V0_3 => parse_payload::<RespondPayload>(&doc).map(|p| p.grant),
+        GrantVersion::V0_4 => parse_payload::<RespondPayloadV0_4>(&doc).map(|p| p.grant),
+        GrantVersion::V0_5 => parse_payload::<RespondPayloadV0_5>(&doc).map(|p| p.grant),
     };
     let grant_doc = match grant_doc {
         Ok(p) => Value::Object(p),
         Err(e) => return e,
     };
-    let grant_type = exchange.grant_type();
+    let grant_type = version.type_uri();
     let Some(request_id) = request_id_hint(&doc, &grant_doc) else {
         return not_found(&doc, "respond");
     };
@@ -1194,16 +1286,19 @@ async fn handle_respond<H: OobHost>(
         }
     };
 
-    // 2. The grant is the identified DID's, signed for `assertionMethod`,
-    //    fresh, and new.
+    // 2. The grant is the identified DID's, signed as its version requires
+    //    (`assertionMethod` to 0.4, `authentication` from 0.5; an `operational`
+    //    method from an approver at key level 2 or 3 — VTI-KEY-234), by no key
+    //    that acts for an approver (VTI-KEY-235), addressed to this service,
+    //    fresh, and new (VTI-KEY-107, notwithstanding its last sentence).
     if grant_doc.get("issuer").and_then(Value::as_str) != Some(member.as_str()) {
         fail("grant from another identity".into()).await;
         return not_authorized(&doc, "respond");
     }
     // Prove, grant and respond are versioned together (CONVENTIONS 0.2 §5
-    // rules 3a, 3b): the grant this respond carries must be the version step 2
-    // was offered towards — grant/0.3 after prove/0.3, grant/0.4 after
-    // prove/0.6.
+    // rules 3a, 3b): the grant this respond carries must answer the version
+    // step 2 was offered towards — grant/0.3 after prove/0.3, grant/0.4 or
+    // grant/0.5 after prove/0.6 ([`GrantVersion::answers`]).
     // A respond/0.3 on a request whose step 2 came from prove/0.6 is a version
     // of the other exchange: refused as such, the request left as it was.
     // (Reached only where respond/0.3 is served; elsewhere it was refused
@@ -1211,7 +1306,7 @@ async fn handle_respond<H: OobHost>(
     if exchange == Exchange::Attested && rec.expected_grant_type() == GRANT_V0_4_TYPE {
         return unsupported_for_request(&doc);
     }
-    if grant_type != rec.expected_grant_type() {
+    if !version.answers(rec.expected_grant_type()) {
         fail(format!(
             "respond carries {grant_type}, but step 2 was offered towards {}",
             rec.expected_grant_type()
@@ -1219,20 +1314,13 @@ async fn handle_respond<H: OobHost>(
         .await;
         return not_authorized(&doc, "respond");
     }
-    if let Err(reason) = verify_carried(
-        host,
-        &grant_doc,
-        grant_type,
-        &member,
-        vti_common::auth::ProofPurpose::AssertionMethod,
-    )
-    .await
+    if let Err(reason) = verify_carried(host, &grant_doc, grant_type, &member, Carried::Grant).await
     {
         tracing::info!(reason, "auth/oob/respond: grant refused");
         fail(reason.into()).await;
         return not_authorized(&doc, "respond");
     }
-    let Some(grant) = GrantView::read(exchange, &grant_doc) else {
+    let Some(grant) = GrantView::read(version, &grant_doc) else {
         fail("grant payload is malformed".into()).await;
         return not_authorized(&doc, "respond");
     };
@@ -1343,15 +1431,21 @@ async fn handle_respond<H: OobHost>(
                 }
             };
             let body = serde_json::json!({ "status": stage });
-            let answered = match exchange {
-                Exchange::Attested => {
+            let answered = match version {
+                GrantVersion::V0_3 => {
                     match wire::<RespondResponse>(&doc, "the respond response", body) {
                         Ok(r) => signed(host, &doc, &r, proof).await,
                         Err(e) => return e,
                     }
                 }
-                Exchange::Operational => {
+                GrantVersion::V0_4 => {
                     match wire::<RespondResponseV0_4>(&doc, "the respond response", body) {
+                        Ok(r) => signed(host, &doc, &r, proof).await,
+                        Err(e) => return e,
+                    }
+                }
+                GrantVersion::V0_5 => {
+                    match wire::<RespondResponseV0_5>(&doc, "the respond response", body) {
                         Ok(r) => signed(host, &doc, &r, proof).await,
                         Err(e) => return e,
                     }
@@ -1405,9 +1499,11 @@ impl IdentifyView {
 }
 
 /// What a grant says, read from its generated payload: `auth/oob/grant/0.3`
-/// in the attested exchange, `grant/0.4` in the operational one.
+/// in the attested exchange, `grant/0.4` or `grant/0.5` in the operational
+/// one.
 struct GrantView {
-    /// `grant/0.4`'s `purpose`; `None` for a `grant/0.3`, which has none.
+    /// `grant/0.4`'s and `0.5`'s `purpose`; `None` for a `grant/0.3`, which
+    /// has none.
     purpose: Option<String>,
     request_id: String,
     approver_key: String,
@@ -1431,10 +1527,10 @@ fn epoch_secs(t: &affinidi_time::Rfc3339Timestamp) -> u64 {
 
 impl GrantView {
     /// `None` for a payload the schema does not admit, or an unknown decision.
-    fn read(exchange: Exchange, grant_doc: &Value) -> Option<Self> {
+    fn read(version: GrantVersion, grant_doc: &Value) -> Option<Self> {
         let payload = grant_doc.get("payload")?.clone();
-        match exchange {
-            Exchange::Attested => {
+        match version {
+            GrantVersion::V0_3 => {
                 let g: GrantPayload = serde_json::from_value(payload).ok()?;
                 let approve = match g.decision {
                     GrantDecision::Approve => true,
@@ -1456,7 +1552,7 @@ impl GrantView {
                         .map(|s| s.iter().map(|f| f.to_string()).collect()),
                 })
             }
-            Exchange::Operational => {
+            GrantVersion::V0_4 => {
                 let g: GrantPayloadV0_4 = serde_json::from_value(payload).ok()?;
                 let approve = match g.decision {
                     GrantDecisionV0_4::Approve => true,
@@ -1468,6 +1564,35 @@ impl GrantView {
                 // (grant/0.4: "the schema says so"); read it as the schema
                 // does, whatever the generated type let through.
                 if g.purpose == GrantPurposeV0_4::Login
+                    && (g.session_ends_at.is_none() || g.acl_scope.is_some())
+                {
+                    return None;
+                }
+                Some(Self {
+                    purpose: Some(g.purpose.to_string()),
+                    request_id: g.request_id.to_string(),
+                    approver_key: g.approver_key.to_string(),
+                    session_key: g.session_key.to_string(),
+                    origin: g.origin.to_string(),
+                    context_digest: g.context_digest.to_string(),
+                    approve,
+                    not_after: g.session_ends_at.as_ref().map_or(0, epoch_secs),
+                    signing_scope: g
+                        .signing_scope
+                        .map(|s| s.iter().map(|f| f.to_string()).collect()),
+                })
+            }
+            // The payload is 0.4's (respond/0.5, Changes from 0.4): only the
+            // relationship its proof is checked against differs.
+            GrantVersion::V0_5 => {
+                let g: GrantPayloadV0_5 = serde_json::from_value(payload).ok()?;
+                let approve = match g.decision {
+                    GrantDecisionV0_5::Approve => true,
+                    GrantDecisionV0_5::Decline => false,
+                    #[allow(unreachable_patterns)]
+                    _ => return None,
+                };
+                if g.purpose == GrantPurposeV0_5::Login
                     && (g.session_ends_at.is_none() || g.acl_scope.is_some())
                 {
                     return None;

@@ -11,7 +11,7 @@ Used by:
 1. `request`: the browser opens a request under `K_b`, over HTTPS, from the service's own origin (T19).
 2. `claim`: a wallet claims it with a throwaway `K_a`. The service answers with step 1, signed as the version requires (below).
 3. `prove`: the wallet carries the approver's `identify`, signed for `authentication`, and the number shown on the screen. The service answers with step 2, signed like step 1.
-4. `respond`: the wallet carries the approver's `grant`, signed for `assertionMethod`, bound to step 2 by `contextDigest`.
+4. `respond`: the wallet carries the approver's `grant`, signed for `assertionMethod` (grant 0.3, 0.4) or for `authentication` (grant 0.5), bound to step 2 by `contextDigest`.
 5. `redeem`: the browser long-polls under `K_b`. On approval the request is consumed once and the host issues its result.
 6. `cancel`: either party ends the request.
 
@@ -19,10 +19,10 @@ Used by:
 
 | Exchange | Wallet's tasks | Step 1 and step 2 signed |
 |---|---|---|
-| Operational | `claim/0.4`, `prove/0.6` (carrying `identify/0.2`), `respond/0.4` (carrying `grant/0.4`) | with a key the service lists under `authentication`, for `authentication`, addressed to `K_a` |
+| Operational | `claim/0.4`, `prove/0.6` (carrying `identify/0.2`), `respond/0.4` (carrying `grant/0.4`) or `respond/0.5` (carrying `grant/0.5`) | with a key the service lists under `authentication`, for `authentication`, addressed to `K_a` |
 | Attested | `claim/0.2`, `prove/0.3` (carrying `identify/0.1`), `respond/0.3` (carrying `grant/0.3`) | for `assertionMethod` |
 
-`request/0.2`, `redeem/0.2` and `cancel/0.1` serve both, for `purpose: login` only. A service at key assurance level 2 or 3 must not serve the attested exchange (VTI-KEY-087): its `OobHost::serves_attested_steps` answers `false`, and `claim/0.2`, `prove/0.3` and `respond/0.3` are refused as `unsupportedVersion` before anything is read or changed. The exchange is fixed at the claim: a `prove` of the other exchange is refused (`notAuthorized`) and declines the request. `respond` and `cancel` replies are signed as the request's last step was, or for `authentication` once the attested exchange is not served (VTI-KEY-081). `respond` accepts only the grant version its `prove` offered towards (CONVENTIONS 0.2 §5 rules 3a, 3b).
+`request/0.2`, `redeem/0.2` and `cancel/0.1` serve both, for `purpose: login` only. A service at key assurance level 2 or 3 must not serve the attested exchange (VTI-KEY-087): its `OobHost::serves_attested_steps` answers `false`, and `claim/0.2`, `prove/0.3` and `respond/0.3` are refused as `unsupportedVersion` before anything is read or changed. The exchange is fixed at the claim: a `prove` of the other exchange is refused (`notAuthorized`) and declines the request. `respond` and `cancel` replies are signed as the request's last step was, or for `authentication` once the attested exchange is not served (VTI-KEY-081). `respond` accepts only the grant version its `prove` offered towards (CONVENTIONS 0.2 §5 rules 3a, 3b). `respond/0.5` carries `grant/0.5`, the version an approver at key level 2 or 3 signs with its `operational` key for `authentication` (VTI-KEY-089); it answers a `prove/0.6` offered towards grant 0.4 as well as 0.4 does.
 
 The crate owns the request store and its compare-and-set, the claim and decision clocks, the long poll and its caps, the `did:key` precheck (T21), the carried-document checks (type, issuer, recipient, freshness, purpose, proof, replay of the carried `id`, T7), the context binding, and every refusal the family defines, in the order of `design-docs/vtc-qr-login-design.md` §7.3 to §7.6.
 
@@ -37,7 +37,9 @@ The crate owns the request store and its compare-and-set, the claim and decision
 | `locate` | Optional: the starter's location from a local database |
 | `serves_attested_steps` | Whether the service may answer the attested exchange: `false` at key assurance level 2 or 3 (VTI-KEY-087) |
 | `sign_step` | Signs steps 1 and 2 and the `respond` and `cancel` answers, as the `StepProof` asked for says: `Attestation` (`assertionMethod`) or `Authentication` (a key listed under `authentication`) |
-| `verify_authentication`, `verify_assertion` | Verify a carried document's proof as received |
+| `verify_authentication` | Verify a carried `identify` document's proof as received, for `authentication` |
+| `verify_grant` | Verify a carried grant's proof as received, under the relationship its version names (`assertionMethod` for grant 0.3 and 0.4, `authentication` for 0.5 — `vta_sdk::trust_task_proof::required_proof_purpose`), and from an approver at key level 2 or 3 only under its `operational` key (VTI-KEY-089, VTI-KEY-234; `vta_sdk::key_assurance::approver::require_approver_method`) |
+| `acts_for_approver` | Whether the signer is a key the host records as acting for someone (a delegated or sign-in key); such a key's grant is refused in every version (VTI-KEY-235) |
 | `freshness_policy`, `accepted_ids` | The acceptance window and the accepted-id record carried documents are held to |
 | `gate` | Who may approve, per audience, at three fixed points (`Gate::Known` before resolution, `Gate::Proved`, `Gate::Decided`), and how a refusal reads |
 | `told_message` | The message `redeem` carries for a reason the starter is told |

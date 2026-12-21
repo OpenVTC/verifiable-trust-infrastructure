@@ -17,7 +17,7 @@ use vti_trust_task_server::{AcceptedIdStore, TrustTaskOutcome};
 use crate::audience::Audience;
 use crate::http::HttpContext;
 use crate::record::OobRequest;
-use crate::types::{GRANT_TYPE, GRANT_V0_4_TYPE, StepProof};
+use crate::types::{GRANT_TYPE, GRANT_V0_4_TYPE, GRANT_V0_5_TYPE, StepProof};
 
 /// Where in the flow [`OobHost::gate`] is asked about the identity that is
 /// signing in.
@@ -109,7 +109,10 @@ impl<A: Audience> Approved<'_, A> {
     pub fn signing_scope(&self) -> Option<Vec<String>> {
         let grant = self.record.grant.as_ref()?;
         let grant_type = grant.get("type").and_then(Value::as_str);
-        if grant_type != Some(GRANT_TYPE) && grant_type != Some(GRANT_V0_4_TYPE) {
+        if grant_type != Some(GRANT_TYPE)
+            && grant_type != Some(GRANT_V0_4_TYPE)
+            && grant_type != Some(GRANT_V0_5_TYPE)
+        {
             return None;
         }
         let scope: Vec<String> = grant
@@ -248,10 +251,33 @@ pub trait OobHost: Send + Sync {
     /// C5). Returns the proven signer DID.
     async fn verify_authentication(&self, received: &Value) -> Result<String, AppError>;
 
-    /// Verify a carried document's proof **as received**, made for
-    /// `assertionMethod` by a key its issuer lists there (the `grant` inside
-    /// `respond`). Returns the proven signer DID.
-    async fn verify_assertion(&self, received: &Value, type_uri: &str) -> Result<String, AppError>;
+    /// Verify the `grant` carried inside `respond` **as received**, as the
+    /// approval verifier verifies it (`vta_sdk::trust_task_proof::
+    /// verify_approval_proof_value`), and return the proven signer DID:
+    ///
+    /// - under the relationship its version names — `assertionMethod` for
+    ///   `grant/0.3` and `0.4`, `authentication` for `grant/0.5`
+    ///   (VTI-KEY-089) — by a key the issuer lists there (VTI-KEY-022);
+    /// - from an approver that separates its keys by role (key level 2 or 3),
+    ///   only under a method bound to `operational`, whatever the version, and
+    ///   never under one bound to `authenticator` (VTI-KEY-101, VTI-KEY-234).
+    ///
+    /// The crate has already checked the proof names the version's purpose,
+    /// and checks the grant's recipient, acceptance window and single-use `id`
+    /// itself (VTI-KEY-107, which VTI-KEY-234 applies to the carried grant).
+    async fn verify_grant(&self, received: &Value, type_uri: &str) -> Result<String, AppError>;
+
+    /// Whether `signer` is a key this service records as acting for an
+    /// approver — a sign-in starter key armed to sign as a member, a console
+    /// signing key, a session key — rather than an approver's own identity.
+    ///
+    /// Asked of the signer of every carried grant, in every version, after its
+    /// proof verified: a `true` refuses the grant (VTI-KEY-235). From
+    /// `grant/0.5` such a key signs for `authentication`, as the grant does, so
+    /// the proof purpose no longer tells a member's own decision from a
+    /// document signed under a delegation, and only the service's own record
+    /// does. `Err` is refused too (fails closed).
+    async fn acts_for_approver(&self, signer: &str) -> Result<bool, AppError>;
 
     /// The acceptance window carried documents are held to. The spine's
     /// default unless the host's own differs.
