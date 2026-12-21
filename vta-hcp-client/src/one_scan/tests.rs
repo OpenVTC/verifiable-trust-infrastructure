@@ -12,7 +12,7 @@ use vta_sdk::trust_task_sign::HolderKey;
 
 const SITE: &str = "did:peer:2.Vz6Mksite.Ez6LSsite.SeyJ0IjoidHNwIiwicyI6ImRpZDp3ZWI6bWVkaWF0b3IifQ";
 /// The fixture's request id: 43 base64url characters, as a new code's.
-const REQUEST_ID: &str = "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3e";
+const REQUEST_ID: &str = "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3cE";
 const VECTOR: &str = include_str!("../../tests/fixtures/hcp-fetch.json");
 
 fn at(secs: i64) -> SystemTime {
@@ -97,6 +97,71 @@ fn a_code_reads_back_and_anything_else_is_refused() {
         format!("{good}{}", "x".repeat(MAX_LINK_CHARS)),
     ] {
         assert!(FetchCode::parse(&bad).is_err(), "{bad}");
+    }
+}
+
+/// VTI-LNK-033: the unused bits of the id's last character are zero, worked
+/// out from the length, so each id has one spelling.
+#[test]
+fn a_request_id_must_be_canonical_base64url() {
+    let code = |id: &str| FetchCode::with_request_id(SITE, id, "", t(0), Duration::from_secs(60));
+    let link = |id: &str| {
+        format!(
+            "https://link.trustoverip.org/t#_from={SITE}&_id={id}&_exp=1800000060&_type=/vti/flow/hcp-fetch/0.1"
+        )
+    };
+    // 43 characters (32 bytes, 2 unused bits): `E`, `A`, `I`, `g` and `w` end in 00, `F`, `G` and `H` do not.
+    assert_eq!(REQUEST_ID.len(), 43);
+    assert!(REQUEST_ID.ends_with("cD3cE"));
+    let stem = &REQUEST_ID[..42];
+    for ok in ["E", "A", "I", "g", "w"] {
+        let id = format!("{stem}{ok}");
+        assert!(code(&id).is_ok(), "{id}");
+        assert!(FetchCode::parse(&link(&id)).is_ok(), "{id}");
+    }
+    for bad in ["F", "G", "H", "B", "Z", "_"] {
+        let id = format!("{stem}{bad}");
+        assert!(code(&id).is_err(), "{id}");
+        assert!(FetchCode::parse(&link(&id)).is_err(), "{id}");
+    }
+    // The ids the vector had before: 42 characters (4 unused bits), neither canonical.
+    for old in [
+        "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3e",
+        "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3c",
+    ] {
+        assert!(code(old).is_err() && FetchCode::parse(&link(old)).is_err());
+    }
+    // 22 characters (16 bytes, 4 unused bits): the last is 0, 16, 32 or 48 in the alphabet.
+    let short = "u3Zq7Xb1Kc9VmT2pNw4Lr8";
+    for (last, ok) in [
+        ("A", true),
+        ("Q", true),
+        ("g", true),
+        ("w", true),
+        ("B", false),
+        ("R", false),
+        ("h", false),
+        ("-", false),
+    ] {
+        let id = format!("{}{last}", &short[..21]);
+        assert_eq!(code(&id).is_ok(), ok, "{id}");
+    }
+    // 24 characters (18 bytes): no unused bits, any last character.
+    assert!(code("u3Zq7Xb1Kc9VmT2pNw4Lr8Hs").is_ok());
+    assert!(code("u3Zq7Xb1Kc9VmT2pNw4Lr8H_").is_ok());
+    // 23 characters (17 bytes, 2 unused bits).
+    assert!(code("u3Zq7Xb1Kc9VmT2pNw4Lr8A").is_ok());
+    assert!(code("u3Zq7Xb1Kc9VmT2pNw4Lr8B").is_err());
+    // A length no whole number of bytes produces (25, 29, 33, 37, 41).
+    for n in [25, 29, 33, 37, 41] {
+        assert!(code(&"A".repeat(n)).is_err(), "{n}");
+    }
+    // VTI-LNK-033 caps `_id` at 32 bytes: 44 characters and more are refused,
+    // though the Trust Task schema would take them.
+    assert!(code(&"A".repeat(43)).is_ok());
+    for n in [44, 48, 64, 256] {
+        assert!(code(&"A".repeat(n)).is_err(), "{n}");
+        assert!(FetchCode::parse(&link(&"A".repeat(n))).is_err(), "{n}");
     }
 }
 
