@@ -207,16 +207,21 @@ pub(crate) struct ResumeSchedule {
     parked: HashSet<String>,
 }
 
+/// Consecutive failed attempts after which a still-pending retirement is reported at `warn`.
+const PENDING_WARN_AFTER: u32 = 5;
+
 impl ResumeSchedule {
-    fn failed(&mut self, room_id: &str, now: Instant) {
+    /// Backed off once more; how many consecutive attempts have now failed.
+    fn failed(&mut self, room_id: &str, now: Instant) -> u32 {
         let entry = self.due.entry(room_id.to_string()).or_insert((0, now));
         entry.0 = entry.0.saturating_add(1);
         entry.1 = now + jittered(ceiling(entry.0));
+        entry.0
     }
 
     /// Backed off as [`failed`](Self::failed); true when the park begins here.
     fn park(&mut self, room_id: &str, now: Instant) -> bool {
-        self.failed(room_id, now);
+        let _ = self.failed(room_id, now);
         self.parked.insert(room_id.to_string())
     }
 
@@ -277,10 +282,16 @@ pub(crate) async fn resume_due(
                     "a room retirement that stopped part way was carried on to its end");
             }
             Resumed::Pending { why } => {
-                schedule.failed(room_id, now);
-                tracing::info!(room = %room_id, reason = %why,
-                    "a room retirement that stopped part way is not yet carried on; retrying \
-                     later");
+                let failures = schedule.failed(room_id, now);
+                if failures >= PENDING_WARN_AFTER {
+                    tracing::warn!(room = %room_id, reason = %why, failures,
+                        "a room retirement that stopped part way has still not been carried \
+                         on after repeated attempts; retrying later");
+                } else {
+                    tracing::info!(room = %room_id, reason = %why, failures,
+                        "a room retirement that stopped part way is not yet carried on; \
+                         retrying later");
+                }
             }
             Resumed::Unsignable { why } => {
                 if schedule.park(room_id, now) {

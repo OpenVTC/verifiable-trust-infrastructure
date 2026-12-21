@@ -209,8 +209,11 @@ pub(super) async fn handle_retire(
         };
         // The request's hosts, and any a part-finished delivery left for the retry owner.
         let targets = with_undelivered(&hosts, &r);
-        let mut deliveries =
-            deliver(state, &host_call, &targets, &list, &presentation, &mut r).await;
+        let delivered = deliver(state, &host_call, &targets, &list, &presentation, &mut r).await;
+        if !delivered.lost.is_empty() {
+            return undelivered_answer(&doc, &room_id, hosts.len(), delivered.outcomes);
+        }
+        let mut deliveries = delivered.outcomes;
         deliveries.truncate(hosts.len());
         record(state, "rooms.owner.retire.repeat", auth, &room_id).await;
         return answer(&doc, &r, &list, deliveries);
@@ -347,25 +350,20 @@ pub(super) async fn handle_retire(
                 None,
             );
         }
-        Err(Stopped::Undelivered { mut deliveries }) => {
-            deliveries.truncate(hosts.len());
-            return carried_on(
-                "the final list's delivery to a host could not be retained, so it was not sent \
-                 and the room is not deactivated before that host has it"
-                    .into(),
-                Some(serde_json::json!({ "deliveries": deliveries })),
-            );
+        Err(Stopped::Undelivered { deliveries }) => {
+            return undelivered_answer(&doc, &room_id, hosts.len(), deliveries);
         }
         Err(Stopped::Deactivation(why)) => {
-            // Checked before the retirement was recorded; a failure now leaves the record
-            // for the retry owner, or a repeat, to resume from.
-            return reject_with_code(
-                &doc,
-                declared(codes::NOT_DEACTIVATABLE),
+            // Checked before the retirement was recorded, so not `notDeactivatable`, which
+            // says nothing was signed and is not retried: the final list is signed and
+            // delivered, and the retry owner, or a repeat, resumes from the record.
+            tracing::warn!(room = %room_id, reason = %why,
+                "the room's deactivating entry could not be signed; the retirement is \
+                 recorded and this agent carries it on");
+            return carried_on(
                 format!(
-                    "this agent could not deactivate room `{room_id}`: {why}. The retirement \
-                     is recorded and the final list kept; this agent carries it on, and a \
-                     repeat resumes it too"
+                    "this agent could not deactivate the room's identifier ({why}); its final \
+                     list is signed and delivered"
                 ),
                 None,
             );
@@ -401,6 +399,36 @@ pub(super) enum Stopped {
     Deactivation(String),
     /// A read or a write that failed: transient.
     Store(AppError),
+}
+
+/// The answer to a retirement stopped at item 5 ([`Stopped::Undelivered`], or a repeat with
+/// a host it could not retain): `taskFailed`, the retirement recorded and carried on, with
+/// `details.deliveries` — one outcome per host the request named, then the `unreachable`
+/// outcome of every other host whose delivery could not be retained.
+fn undelivered_answer(
+    doc: &TrustTask<Value>,
+    room_id: &str,
+    named: usize,
+    deliveries: Vec<Value>,
+) -> TrustTaskOutcome {
+    let details: Vec<Value> = deliveries
+        .into_iter()
+        .enumerate()
+        .filter(|(i, d)| *i < named || d["outcome"] == "unreachable")
+        .map(|(_, d)| d)
+        .collect();
+    super::helpers::reject_with(
+        doc,
+        trust_tasks_rs::RejectReason::TaskFailed {
+            reason: format!(
+                "the final list's delivery to a host could not be retained, so it was not sent \
+                 to that host (see `deliveries`) and room `{room_id}` is not deactivated before \
+                 that host has it. The retirement is recorded and the room acts for nothing \
+                 more; this agent carries it on, and a repeat resumes it too"
+            ),
+            details: Some(serde_json::json!({ "deliveries": details })),
+        },
+    )
 }
 
 /// `hosts`, then every host `rec` keeps undelivered that `hosts` does not name.
@@ -447,8 +475,8 @@ pub(super) async fn carry_on(
     let list = sign_final_list(state, signer, rec, pass).await?;
 
     // Item 5: every host, before the deactivation is published.
-    let deliveries = match (deliverer, hosts.is_empty()) {
-        (_, true) => Vec::new(),
+    let delivered = match (deliverer, hosts.is_empty()) {
+        (_, true) => Delivered::default(),
         (Some((host_call, presentation)), false) => {
             deliver(state, host_call, hosts, &list, presentation, rec).await
         }
@@ -460,9 +488,11 @@ pub(super) async fn carry_on(
     };
 
     // Every kept host handed its delivery before the deactivation (item 5's order).
-    if hosts
-        .iter()
-        .any(|h| rec.hosts.contains(h) && !rec.handed_off.contains(h))
+    let deliveries = delivered.outcomes;
+    if !delivered.lost.is_empty()
+        || hosts
+            .iter()
+            .any(|h| rec.hosts.contains(h) && !rec.handed_off.contains(h))
     {
         return Err(Stopped::Undelivered { deliveries });
     }
@@ -515,14 +545,7 @@ pub(super) async fn deactivate_and_publish(
     if rec.deactivation.is_none() {
         let d = pass
             .run(deactivate(state, resolver, &room_id, actor))
-            .await
-            .map_err(|why| {
-                if deactivation_failure_is_transient(&why) {
-                    Stopped::Store(AppError::Internal(why))
-                } else {
-                    Stopped::Deactivation(why)
-                }
-            })?;
+            .await?;
         rec.deactivation = Some(KeptDeactivation {
             method: did_method(&room_id),
             log_entry: Some(d.log_entry),
@@ -554,21 +577,6 @@ pub(super) async fn deactivate_and_publish(
         }
     }
     Ok(())
-}
-
-/// Whether `deactivate`'s refusal is a read or a write of this agent's own store that failed
-/// — retried on the backoff, never reported as a key that cannot sign. Read off the messages
-/// `did_webvh::update::deactivate` gives its store reads (`load`) and its writes after the
-/// entry is signed (which a retry finds kept: a deactivated log returns its last entry).
-fn deactivation_failure_is_transient(why: &str) -> bool {
-    [
-        "read ",
-        "keep the deactivation ",
-        "supersede the handles ",
-        "record the deactivation ",
-    ]
-    .iter()
-    .any(|p| why.starts_with(p))
 }
 
 /// Items 7 and 8, once the list and the deactivation are kept: stop acting for the room, then
@@ -716,9 +724,10 @@ pub(super) async fn deliver(
     list: &RevocationList,
     presentation: &Value,
     rec: &mut Retirement,
-) -> Vec<Value> {
+) -> Delivered {
     let room_id = list.room_id().to_string();
     let mut out = Vec::with_capacity(hosts.len());
+    let mut lost = Vec::new();
     for host in hosts {
         let outstanding = revocation::OutstandingDelivery {
             room_id: room_id.clone(),
@@ -726,32 +735,37 @@ pub(super) async fn deliver(
             sequence: list.sequence(),
             persona: host_call.persona().to_string(),
         };
-        // A host the retirement does not keep (past `MAX_HOSTS`) is not attempted: a delivery
-        // whose retain then failed would be carried by no one.
-        if !rec.hosts.contains(host) {
-            if !rec.add_hosts(std::slice::from_ref(host)) {
-                tracing::warn!(room = %room_id, %host,
-                    "the retirement keeps no more hosts, so the final list is not delivered \
-                     to this one");
-                out.push(serde_json::json!({ "host": host, "outcome": "unreachable" }));
-                continue;
-            }
-            if let Err(e) = retirement::keep(&state.room_groups_ks, rec).await {
-                tracing::warn!(room = %room_id, %host, error = %e,
-                    "could not keep a host the final list goes to in the retirement");
-            }
+        // A host the retirement keeps is carried on by it if its retain fails. One past
+        // `MAX_HOSTS` is not kept: its retained delivery is its own retry owner, so it is
+        // attempted whenever that retain succeeds — and when it fails, nothing would carry it
+        // on, so it is reported `lost` for the caller to answer.
+        let kept = rec.hosts.contains(host) || rec.add_hosts(std::slice::from_ref(host));
+        if kept
+            && !rec.handed_off.contains(host)
+            && let Err(e) = retirement::keep(&state.room_groups_ks, rec).await
+        {
+            tracing::warn!(room = %room_id, %host, error = %e,
+                "could not keep a host the final list goes to in the retirement");
         }
         if let Err(e) = revocation::retain_delivery(&state.room_groups_ks, &outstanding).await {
-            tracing::warn!(room = %room_id, %host, error = %e,
-                "could not retain the final list's delivery, so it is not attempted; this \
-                 agent retains and delivers it when it next carries the retirement on");
+            if kept {
+                tracing::warn!(room = %room_id, %host, error = %e,
+                    "could not retain the final list's delivery, so it is not attempted; this \
+                     agent retains and delivers it when it next carries the retirement on");
+            } else {
+                tracing::warn!(room = %room_id, %host, error = %e,
+                    "could not retain the final list's delivery to a host past the \
+                     retirement's host limit, so it is not attempted; only a repeat naming it \
+                     delivers it");
+                lost.push(host.clone());
+            }
             out.push(serde_json::json!({ "host": host, "outcome": "unreachable" }));
             continue;
         }
         // Retained: the retry owner carries it from here. Recording that in the retirement
         // only spares a second delivery; one that fails to write is retained again and
         // delivered once more, which a host answers as a repeat.
-        if !rec.handed_off.contains(host) {
+        if kept && !rec.handed_off.contains(host) {
             rec.handed_off.push(host.clone());
             if let Err(e) = retirement::keep(&state.room_groups_ks, rec).await {
                 tracing::warn!(room = %room_id, %host, error = %e,
@@ -781,7 +795,20 @@ pub(super) async fn deliver(
             },
         );
     }
-    out
+    Delivered {
+        outcomes: out,
+        lost,
+    }
+}
+
+/// What [`deliver`] came to.
+#[derive(Debug, Default)]
+pub(super) struct Delivered {
+    /// One outcome per host, in order.
+    pub(super) outcomes: Vec<Value>,
+    /// Hosts past the retirement's host limit whose delivery could not be retained: not
+    /// attempted, and carried on by no one.
+    pub(super) lost: Vec<String>,
 }
 
 /// The success response, from the record: the same `retiredAt`, list, head and deactivation
@@ -880,12 +907,18 @@ async fn deactivate(
     resolver: &affinidi_did_resolver_cache_sdk::DIDCacheClient,
     room_id: &str,
     actor: &str,
-) -> Result<crate::operations::did_webvh::deactivation::Deactivated, String> {
-    use crate::operations::did_webvh::{WebvhDeps, deactivation};
+) -> Result<crate::operations::did_webvh::deactivation::Deactivated, Stopped> {
+    use crate::operations::did_webvh::WebvhDeps;
+    use crate::operations::did_webvh::deactivation::{self, DeactivateFailure};
     let deps = WebvhDeps::from_app_state(state, resolver);
-    deactivation::deactivate(&deps, room_id, actor, super::helpers::TRANSPORT_TRUST_TASK)
+    // A store, seed or derivation that failed is retried on the backoff; an identifier
+    // refused as it stands is a deactivation that cannot be signed.
+    deactivation::deactivate_classified(&deps, room_id, actor, super::helpers::TRANSPORT_TRUST_TASK)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| match e {
+            DeactivateFailure::Store(m) => Stopped::Store(AppError::Internal(m)),
+            DeactivateFailure::Refused(m) => Stopped::Deactivation(m),
+        })
 }
 
 /// What [`deactivate`] returns, in a build without `did:webvh`.
@@ -901,10 +934,10 @@ async fn deactivate(
     _resolver: &affinidi_did_resolver_cache_sdk::DIDCacheClient,
     room_id: &str,
     _actor: &str,
-) -> Result<Unbuilt, String> {
-    Err(format!(
+) -> Result<Unbuilt, Stopped> {
+    Err(Stopped::Deactivation(format!(
         "this build does not hold did:webvh identifiers, so it cannot deactivate `{room_id}`"
-    ))
+    )))
 }
 
 /// Publish the room's deactivated log to the hosting service that serves it — one attempt.

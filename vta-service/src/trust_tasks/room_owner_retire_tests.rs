@@ -1331,7 +1331,8 @@ async fn rooms_owner_retire_0_1_vti_vta_021_the_sweep_resumes_a_retirement_stopp
         &mut rec,
     )
     .await;
-    assert_eq!(delivered[0]["outcome"], "accepted", "{delivered:?}");
+    assert!(delivered.lost.is_empty(), "{delivered:?}");
+    assert_eq!(delivered.outcomes[0]["outcome"], "accepted", "{delivered:?}");
     drop(pass);
     let rec = record(&r).await.unwrap();
     assert!(rec.deactivation.is_none());
@@ -1636,4 +1637,99 @@ async fn rooms_owner_retire_0_1_vti_vta_021_a_repeat_racing_the_sweep_is_seriali
     let sequence = assert_retired_once(&r).await;
     assert_eq!(out["payload"]["list"]["sequence"], sequence);
     assert_sweep_is_idle(&r).await;
+}
+
+/// #3447 re-review, L1: a host past the retirement's host limit is still delivered to when its
+/// delivery is retained — that retained delivery is its own retry owner — and when the retain
+/// fails it is not sent, and the repeat answers `taskFailed` naming it, never a quiet
+/// `unreachable` no one retries.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_vti_vta_021_a_host_past_the_cap_is_delivered_when_retained() {
+    let mut r = retiring(0, true).await;
+    let vta_did = r.state.config.read().await.vta_did.clone().unwrap();
+    let (mirror, mirror_doc) = start_host(vta_did).await;
+    r.state
+        .did_resolver
+        .as_mut()
+        .unwrap()
+        .add_did_document(&mirror.did, serde_json::from_value(mirror_doc).unwrap())
+        .await;
+    let out = retire(&r).await;
+    assert!(out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    // The retirement keeps as many hosts as it may, every one handed its delivery.
+    let mut rec = record(&r).await.unwrap();
+    for i in rec.hosts.len()..room_retirement::MAX_HOSTS {
+        let h = format!("did:example:kept-host-{i}");
+        rec.hosts.push(h.clone());
+        rec.handed_off.push(h);
+    }
+    room_retirement::keep(&r.state.room_groups_ks, &rec)
+        .await
+        .unwrap();
+    let repeat = || async {
+        body(
+            crate::trust_tasks::room_owner_retire::handle_retire(
+                &r.state,
+                &crate::test_support::super_admin_claims(),
+                request(
+                    vta_sdk::trust_tasks::TASK_ROOMS_OWNER_RETIRE_0_1,
+                    serde_json::json!({
+                        "roomId": r.room, "signingKeyId": r.room_key, "hosts": [mirror.did],
+                    }),
+                ),
+            )
+            .await,
+        )
+    };
+
+    // The retain fails: not sent, and answered as such.
+    crate::operations::room_revocation::test_faults::fail_retain(&r.room, true);
+    let failed = repeat().await;
+    assert!(
+        !failed["type"].as_str().unwrap().ends_with("#response"),
+        "{failed}"
+    );
+    assert_eq!(failed["payload"]["details"]["deliveries"][0]["host"], mirror.did);
+    assert_eq!(
+        failed["payload"]["details"]["deliveries"][0]["outcome"], "unreachable",
+        "{failed}"
+    );
+    assert!(mirror.state.lock().unwrap().lists.is_empty());
+
+    // The retain succeeds: delivered, though the retirement keeps no more hosts.
+    crate::operations::room_revocation::test_faults::fail_retain(&r.room, false);
+    let ok = repeat().await;
+    assert!(ok["type"].as_str().unwrap().ends_with("#response"), "{ok}");
+    assert_eq!(ok["payload"]["deliveries"][0]["outcome"], "accepted", "{ok}");
+    assert_eq!(mirror.state.lock().unwrap().lists.len(), 1);
+    let rec = record(&r).await.unwrap();
+    assert_eq!(rec.hosts.len(), room_retirement::MAX_HOSTS);
+    assert!(!rec.hosts.contains(&mirror.did));
+    assert!(rec.handed_off.iter().all(|h| rec.hosts.contains(h)));
+}
+
+/// #3447 re-review, L2: a stopped item 5 reports, beyond the hosts the request named, the
+/// `unreachable` outcome of a host kept from an earlier request whose retain failed.
+#[tokio::test]
+async fn rooms_owner_retire_0_1_r2_1_details_name_an_earlier_host_left_undelivered() {
+    let mut r = retiring(0, true).await;
+    let vta_did = r.state.config.read().await.vta_did.clone().unwrap();
+    let (mirror, mirror_doc) = start_host(vta_did).await;
+    r.state
+        .did_resolver
+        .as_mut()
+        .unwrap()
+        .add_did_document(&mirror.did, serde_json::from_value(mirror_doc).unwrap())
+        .await;
+    let (_, pass) = begun_with(&r, vec![r.host.did.clone(), mirror.did.clone()]).await;
+    drop(pass);
+    crate::operations::room_revocation::test_faults::fail_retain(&r.room, true);
+    let out = retire(&r).await;
+    assert!(!out["type"].as_str().unwrap().ends_with("#response"), "{out}");
+    let details = out["payload"]["details"]["deliveries"].as_array().unwrap();
+    assert_eq!(details.len(), 2, "{out}");
+    assert_eq!(details[0]["host"], r.host.did);
+    assert_eq!(details[1]["host"], mirror.did);
+    assert!(details.iter().all(|d| d["outcome"] == "unreachable"));
+    crate::operations::room_revocation::test_faults::fail_retain(&r.room, false);
 }

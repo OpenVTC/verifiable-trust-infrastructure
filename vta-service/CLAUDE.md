@@ -1291,7 +1291,18 @@ When adding a flow, add it here and a line to the root index.
   is **not sent** (R2.1), and `carry_on` stops before item 6 (`Stopped::Undelivered`: the
   request answers `taskFailed` with the deliveries in `details`, the sweep `Pending`) —
   never send without a retained record, never deactivate before every kept host is
-  handed off. A host past `MAX_HOSTS` is not attempted. Downgrade limit: `hosts` and
+  handed off. A host past `MAX_HOSTS` is not kept but is still attempted whenever its
+  `retain_delivery` succeeds (that delivery is its own retry owner); if the retain fails
+  it is `Delivered::lost` and the answer is `taskFailed`. `details.deliveries` of a stopped
+  item 5 extends past the request's hosts with the `unreachable` of earlier kept hosts. A
+  deactivating entry that fails to sign after the record is `taskFailed` (recorded, list
+  delivered), never `notDeactivatable`, which says nothing was signed. Deactivation
+  failures are typed (`did_webvh::deactivation::deactivate_classified` →
+  `DeactivateFailure::{Store, Refused}`, classified at each `map_err`; store, seed and
+  derivation failures are `Store` → `Pending`) — never classify by message. A failure
+  inside `sign_next_as` cannot be told apart (the proof library wraps the oracle's error
+  into a string), so it stays `Unsignable`. `Pending` escalates from `info` to `warn` after
+  `PENDING_WARN_AFTER` (5) consecutive failures. Downgrade limit: `hosts` and
   `handed_off` are skipped when empty, but a record holding them does not read in a
   build before them (`deny_unknown_fields`). A final
   list that fails to sign after the record is `taskFailed` saying the retirement is
