@@ -371,6 +371,16 @@ pub async fn sweep(state: &AppState, now: SystemTime) -> Result<(usize, usize), 
     for ev in super::events(ks).await? {
         let cancelled = ev.status == Lifecycle::Cancelled;
         let live = ev.status == Lifecycle::Published && !ev.ended(now);
+        // Read once per event: which held tickets' bits are already set.
+        let list = if ev.tickets && live {
+            status_list::get_state(
+                &state.status_lists_ks,
+                affinidi_status_list::StatusPurpose::Revocation,
+            )
+            .await?
+        } else {
+            None
+        };
         for mut reg in super::registrations_of(ks, &ev.event_id).await? {
             let going = reg.status == RegStatus::Going;
             let owed = ev.tickets && live && going;
@@ -380,13 +390,29 @@ pub async fn sweep(state: &AppState, now: SystemTime) -> Result<(usize, usize), 
                     settle_unowed_slot(state, &reg, ev.tickets && live).await?;
                 }
             }
+            // A held ticket whose bit is set reads as revoked to every verifier, whatever the
+            // record says: a flip landed and the write recording it did not (a crash, a
+            // failed put). Recorded as revoked, so an owed one is replaced below — every
+            // flip-then-write window heals here.
+            if owed
+                && let (Some(t), Some(list)) = (reg.ticket.as_ref(), list.as_ref())
+                && !t.revoked
+                && (t.status_list_index as usize) < list.assigned.len()
+                && list.is_set(t.status_list_index as usize)
+                && record_revoked(state, &reg).await?
+            {
+                reg.ticket = reg.ticket.take().map(|mut t| {
+                    t.revoked = true;
+                    t
+                });
+            }
             // A ticket revoked once is replaced when its registrant is going again.
             if reg.ticket.as_ref().is_some_and(|t| t.revoked) && owed {
                 reg.ticket = None;
             }
             match reg.ticket.as_ref() {
                 Some(t) if !t.revoked && (cancelled || !going) => {
-                    if revoke_held(state, &reg, !cancelled, now).await? {
+                    if revoke_held(state, &reg, going_keeps(&ev), now).await? {
                         revoked += 1;
                     }
                 }
@@ -425,6 +451,43 @@ pub async fn sweep(state: &AppState, now: SystemTime) -> Result<(usize, usize), 
         );
     }
     Ok((issued, revoked))
+}
+
+/// Whether a registrant going again keeps the ticket they hold: on any event not cancelled,
+/// whether or not it is live or still issues tickets.
+fn going_keeps(ev: &super::EventRecord) -> bool {
+    ev.status != Lifecycle::Cancelled
+}
+
+/// Record as revoked the ticket `reg` holds whose bit is already set, re-read under the
+/// events' write lock: only if the registration still holds that same ticket, unrevoked.
+/// Returns whether it was recorded.
+async fn record_revoked(state: &AppState, reg: &Registration) -> Result<bool, AppError> {
+    let ks = &state.events_ks;
+    let Some(slot) = reg.ticket.as_ref().map(|t| t.status_list_index) else {
+        return Ok(false);
+    };
+    let _guard = super::WRITE_LOCK.lock().await;
+    let Some(mut fresh) = super::get_registration(ks, &reg.event_id, &reg.slot()).await? else {
+        return Ok(false);
+    };
+    let Some(t) = fresh
+        .ticket
+        .as_mut()
+        .filter(|t| !t.revoked && t.status_list_index == slot)
+    else {
+        return Ok(false);
+    };
+    t.revoked = true;
+    tracing::warn!(
+        event = %reg.event_id,
+        registration = %reg.registration_id,
+        slot,
+        "a held ticket's status-list bit was set without the record saying so; it is recorded \
+         revoked and a new ticket is issued"
+    );
+    super::put_registration(ks, &fresh).await?;
+    Ok(true)
 }
 
 /// Revoke the live ticket `reg` holds, as the registration is now: re-read under the
@@ -571,6 +634,39 @@ mod tests {
             .await
             .unwrap();
         assert!(revoked);
+    }
+
+    /// LOW: on an event not cancelled — ended, or with tickets turned off — a registrant
+    /// going again since the pass read the registration keeps the ticket they hold; on a
+    /// cancelled one it is revoked.
+    #[tokio::test]
+    async fn going_again_keeps_the_ticket_on_any_event_not_cancelled() {
+        let tv = community().await;
+        let ks = &tv.state.events_ks;
+        let mut ev = ce::tests::event_with(serde_json::json!({ "mode": "open" }));
+        ev.tickets = false;
+        assert!(going_keeps(&ev), "tickets off, published");
+        ev.status = Lifecycle::Draft;
+        assert!(going_keeps(&ev), "not live");
+        ev.status = Lifecycle::Cancelled;
+        assert!(!going_keeps(&ev));
+
+        let mut reg = ce::tests::reg("r1", RegStatus::Going, 0, 0);
+        reg.ticket = Some(held(3));
+        ce::put_registration(ks, &reg).await.unwrap();
+        let mut stale = reg.clone();
+        stale.status = RegStatus::Withdrawn;
+        ev.status = Lifecycle::Published;
+        assert!(
+            !revoke_held(&tv.state, &stale, going_keeps(&ev), SystemTime::now())
+                .await
+                .unwrap()
+        );
+        let fresh = ce::get_registration(ks, &reg.event_id, &reg.slot())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!fresh.ticket.unwrap().revoked);
     }
 
     /// R2.1: a recorded slot no longer owed is cleared only once its bit is set. A flip that

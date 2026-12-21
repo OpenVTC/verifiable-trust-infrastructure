@@ -1258,6 +1258,54 @@ async fn a_recorded_slot_already_revoked_is_not_reused() {
     assert_eq!(reg.ticket_slot, None);
 }
 
+/// R2.1, VTI-EVT-172: a held ticket whose bit is set while its record says live (a flip that
+/// landed before a write that did not) is recorded revoked, and an owed one is reissued live in
+/// a fresh slot — once, not every pass.
+#[tokio::test]
+async fn a_held_ticket_whose_bit_is_set_is_reissued_live() {
+    let vta = FakeVta::default();
+    let tv = community_with(Some(&vta)).await;
+    let chair = admin(&tv).await;
+    let alice = member(&tv).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Gala", "when": when_in(7), "tickets": true }),
+    )
+    .await;
+    going(&tv, &alice, &id).await;
+    let now = SystemTime::now();
+    assert_eq!(ce::tickets::sweep(&tv.state, now).await.unwrap(), (1, 0));
+    let dead = registrations(&tv, &id).await[0]
+        .ticket
+        .as_ref()
+        .unwrap()
+        .status_list_index;
+    vtc_service::status_list::with_locked(
+        &tv.state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+        move |row| {
+            vtc_service::status_list::flip(row, dead, true).unwrap();
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(ce::tickets::sweep(&tv.state, now).await.unwrap(), (1, 0));
+    let ticket = registrations(&tv, &id).await.remove(0).ticket.unwrap();
+    assert_ne!(ticket.status_list_index, dead, "a fresh slot");
+    assert!(!ticket.revoked);
+    assert!(
+        !revocation_list(&tv)
+            .await
+            .is_set(ticket.status_list_index as usize)
+    );
+    for _ in 0..2 {
+        assert_eq!(ce::tickets::sweep(&tv.state, now).await.unwrap(), (0, 0));
+    }
+}
+
 // ─── guests (VTI-EVT-150 – 154) ──────────────────────────────────────────
 
 /// VTI-EVT-150 – 153: a guest is a party who is not a member, admitted by the event's guest
