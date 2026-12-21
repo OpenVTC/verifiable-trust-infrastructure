@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# Boot the Nitro enclave image in plain Docker against an NSM emulator and an attested KMS fake:
-# /health on first boot (attested GenerateDataKey), an attested admin claim with a test-patched
-# pnm, admin access after a restart (attested Decrypt), and a KMS that refuses a wrong PCR0 keeps
-# the VTA down.
+# Boot the Nitro enclave image in plain Docker against NSM and KMS fakes; see README.md.
 #   run.sh
 # Env: ENCLAVE_IMAGE (default vta-nitro:ci, Dockerfile.nitro with BAKE_CONFIG=true),
 #      OUT_DIR (rendered config and logs; default a new temporary directory). It stays outside

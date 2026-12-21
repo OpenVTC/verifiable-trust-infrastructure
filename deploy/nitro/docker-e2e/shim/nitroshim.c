@@ -1,7 +1,6 @@
 // LD_PRELOAD shim (test only): AF_VSOCK over TCP, and the NSM ioctl over TCP. Transport only.
 //   NITROSHIM_CID_MAP   "3=parent,16=enclave"  CID -> host for connect()
 //   NITROSHIM_PEER_CID  CID reported for accepted/peer sockets (default 3)
-//   NITROSHIM_LOCAL_CID CID reported by getsockname (default VMADDR_CID_ANY)
 //   NITROSHIM_NSM_ADDR  host:port of the NSM emulator
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -11,7 +10,6 @@
 #include <netinet/in.h>
 #include <stdarg.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -127,7 +125,7 @@ int getsockname(int fd, struct sockaddr *addr, socklen_t *len) {
   struct sockaddr_in in;
   socklen_t inlen = sizeof in;
   int r = real_getsockname(fd, (struct sockaddr *)&in, &inlen);
-  if (r == 0) to_vm(&in, env_uint("NITROSHIM_LOCAL_CID", VMADDR_CID_ANY), addr, len);
+  if (r == 0) to_vm(&in, VMADDR_CID_ANY, addr, len);
   return r;
 }
 
