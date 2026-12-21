@@ -529,14 +529,20 @@ in-transit allowance.
   began, checked on every call. Past that end it is refused.
 - **Retired:** a key retired by `vta/dids/keys/retire` or by
   `previousKeys: retire` is refused. A retired `messaging` key is destroyed
-  when the change is published (`vta/dids/keys/retire` 1.5, VTI-KEY-125: it
-  "can never sign or decrypt again"), so there is nothing to serve in any case.
+  when the change is published (`vta/dids/keys/retire` 1.5, summary, rationale
+  and behaviour item 4: it "can never sign or decrypt again"), so there is
+  nothing to serve in any case. That task cites VTI-KEY-125, but VTI-KEY-125
+  binds only `attestation` keys; destroying a retired `messaging` key is not
+  yet a VTI requirement (see [Specification first](#specification-first)).
 - **Revoked:** a key revoked by `vta/dids/keys/revoke` (which is for
   compromise only), by `previousKeys: revoke`, or listed with CID `revoked`
   (set only for compromise, CONVENTIONS §9.1) is refused immediately, with no
   overlap (VTI-KEY-123); the VTA stops unwrapping with it in the same step that
   records the revocation.
-- Both refusals are logged with `security_alert = true`.
+- **Revoked by `keys/revoke`:** a key record not bound to a key-role identity,
+  revoked by the generic `keys/revoke` (status `revoked`), is refused too.
+- Every refusal (a retiring key past its overlap end, a retired key, a revoked
+  key) is logged with `security_alert = true`.
 - The sender-side wrap task uses neither a retired nor a revoked key, and never
   a retiring one either.
 - The capability, the identity scope and the key state are checked **on every
@@ -602,7 +608,7 @@ in-transit allowance.
 | Another caller with `key-agree` in the same context | n/a (it would need the key) | refused by the new identity check (the key must belong to an identity that entry operates); `require_referenced_key_in_scope` alone would not refuse it, since it checks only the context subtree |
 | Any caller naming the VTA's own key-agreement key | n/a | refused outright, so the VTA's own inbound traffic is never decryptable through the task |
 | Key revoked for compromise | copies keep decrypting | refused from the revocation (VTI-KEY-123) |
-| Key rotation | copies persist | nothing persists outside the VTA; the retiring key is served only until its recorded overlap end (VTI-KEY-122); once retired it is refused and destroyed (VTI-KEY-125) |
+| Key rotation | copies persist | nothing persists outside the VTA; the retiring key is served only until its recorded overlap end (VTI-KEY-122); once retired it is refused and destroyed (`vta/dids/keys/retire` 1.5) |
 | Sender-side wrap (1PU) | the service authenticates as the identity with its copy | the service can authenticate as the identity, to one recipient, repudiably, while it holds the wrap capability; audited per call |
 | Wrap with a crafted recipient point | n/a | recipient resolved from its DID by the VTA and point-checked, so no invalid-curve oracle on the sender's static key; recipients the same VTA operates refused in v1 |
 | Invalid-curve / probing | n/a | points validated; one uniform error; `security_alert` |
@@ -726,11 +732,11 @@ Key state during and after migration:
 - During the overlap the retiring key is served by `unwrap-cek` for messages
   still in transit (VTI-KEY-122), until the recorded overlap end, and never by
   the sender-side wrap task. Once retired it is refused, and destroyed
-  (VTI-KEY-125).
+  (`vta/dids/keys/retire` 1.5).
 - A key revoked for compromise is refused at once, with no overlap
   (VTI-KEY-123), even mid-migration. Messages encrypted to it and not yet
   received are lost; that is the point of revocation.
-- Both refusals are audited with `security_alert = true`.
+- Every refusal is audited with `security_alert = true`.
 
 `did:peer` identities hold their keys in the DID string, so adding a key means
 a new DID, i.e. re-pairing. That is out of scope for the first cut.
@@ -763,8 +769,11 @@ needs one, at least:
   export the key (VTI-VTA-003) and from one to authenticate as the identity
   (the VTI-VTA-007 distinction);
 - refusal at unwrap of every retired or revoked key, and of a retiring key
-  past its recorded overlap end (tying VTI-KEY-122, VTI-KEY-123 and
-  VTI-KEY-125 to the operation);
+  past its recorded overlap end (tying VTI-KEY-122 and VTI-KEY-123 to the
+  operation);
+- destruction of a retired `messaging` key: `vta/dids/keys/retire` 1.5 requires
+  it but cites VTI-KEY-125, which binds only `attestation` keys, so the VTI
+  requirement is still to be added;
 - a decision on the sender-side 1PU wrap task, as an authentication oracle
   (VTI-VTA-004's spirit), and on sign-then-anoncrypt for `HPKE-10-KE` against
   VTI-KEY-152 (a divergence until decided, recorded in Appendix F).
