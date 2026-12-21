@@ -318,6 +318,31 @@ When adding a flow, add it here and a line to the root index.
   `docs/03-vtc/getting-started.md`,
   `docs/03-vtc/examples/vtc-setup.example.toml`.
 
+### VTC link to its VTA: health (`vta_link::health`)
+- **What**: Whether the community's VTA answers, for a community whose
+  credentials it signs (slice 5, decision D2). `VtaLinkHealth` on `AppState`
+  is fed by every `VtaLink::exchange` outcome (each under one total deadline,
+  `health::within`, VTI-TRN-050) and by a prober (`spawn_prober`:
+  `trust-task-discovery/0.3`, also confirming `vta/dids/attest/0.1`; 5 s
+  doubling to 60 s while down, 5 min while healthy). States `unknown` /
+  `reachable` / `unreachable` / `refusing` (a refusal of authority; the fix
+  names `--attestation-grant`). Reported in diagnostics
+  (`ext.org.openvtc.vtaLink`), the action list's `ext["org.openvtc"].vtaLink`
+  (`critical` at level ≥ 2) and the console dashboard.
+- **Invariants to preserve**: never latched (R6.2, VTI-TRN-052/053) — a
+  reading decays to `unknown` after `DECAY`, and a probe never clears a fresh
+  refusal; the prober retries **no work** — on recovery it only wakes the
+  owners (`Publication::retry_now`, `community_events::kick`,
+  `groups::bindings::kick`), each still the one retry owner of its own work;
+  one `security_alert` per transition, never per failure; readiness is
+  unchanged (reads and the last signed lists keep being served).
+- **Code**: `vtc-service/src/vta_link/health.rs` (+ `health_tests.rs`),
+  `vtc-service/src/vta_link.rs`, `vtc-service/src/routes/health.rs`,
+  `vtc-service/src/admin_actions/mod.rs`, `admin-ui/src/plugins/dashboard.tsx`;
+  `MockVta::{suspend_messaging, resume_messaging}` (vta-test-support) makes a
+  VTA go quiet for tests.
+- **Docs**: `docs/03-vtc/credentials.md` (*Watching the link to the VTA*).
+
 ### VTC community-owned rooms (`vtc/rooms/community/*`, `vtc/rooms/offers/*`)
 - **What**: Data rooms the community itself owns (design §8.4). The VTC is the
   owner (`ownerDid` = its DID) and host; **its own VTA is the key holder**,

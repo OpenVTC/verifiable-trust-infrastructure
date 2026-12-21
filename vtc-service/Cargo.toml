@@ -504,6 +504,11 @@ ciborium = { workspace = true }
 # shared client's redirect-none / timeout / body-cap behaviour against a real
 # socket. Same version the rest of the workspace pins.
 wiremock = { workspace = true }
+# `test-util` for `#[tokio::test(start_paused = true)]`: the VTA link prober
+# (`vta_link::health`) waits seconds to a minute between probes, and paused time
+# lets its tests run the schedule at once. Dev-only, as in vta-support,
+# vta-sdk, vti-common and vti-secrets.
+tokio = { workspace = true, features = ["test-util"] }
 
 # jemalloc for the binary (see the `jemalloc` feature). Not available on MSVC;
 # the cfg gate in src/main.rs falls back to the system allocator there.

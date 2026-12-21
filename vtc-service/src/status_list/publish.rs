@@ -410,6 +410,22 @@ impl Publication {
             .collect()
     }
 
+    /// The community's VTA answers again (`crate::vta_link::health`): drop
+    /// every list's backoff and wake the publisher, so a list that fell behind
+    /// is signed now rather than at the end of a backoff of up to 5 minutes.
+    /// What it reports (`failingSince`, the last error) stays until a
+    /// signature lands.
+    pub fn retry_now(&self) {
+        {
+            let mut map = self.inner.by_purpose.lock().expect("publication lock");
+            for s in map.values_mut() {
+                s.next_attempt = None;
+                s.consecutive_failures = 0;
+            }
+        }
+        changed();
+    }
+
     fn with<T>(&self, purpose: &str, f: impl FnOnce(&mut PurposeState) -> T) -> T {
         let mut map = self.inner.by_purpose.lock().expect("publication lock");
         f(map.entry(purpose.to_string()).or_default())

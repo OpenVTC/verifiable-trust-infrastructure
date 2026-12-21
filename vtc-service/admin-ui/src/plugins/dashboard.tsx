@@ -188,6 +188,35 @@ export function Dashboard() {
     diagnostics.data?.ext?.["org.openvtc"]?.transportFindings ?? [];
   const hasBrokenAdvertisement = findings.some((f) => f.severity === "error");
 
+  // The link to the community's VTA (slice 5): a reading that decays to
+  // `unknown`, never latched (R6.2), and the status lists it signs.
+  const vtaLink = diagnostics.data?.ext?.["org.openvtc"]?.vtaLink;
+  const statusLists = diagnostics.data?.ext?.["org.openvtc"]?.statusLists ?? [];
+  const listsBehind = statusLists.filter((l) => !l.current).length;
+  const linkValue: Record<string, string> = {
+    unknown: "Not checked yet",
+    reachable: "Reachable",
+    unreachable: "Unreachable",
+    refusing: "Refusing",
+  };
+  const linkTone: Tone =
+    vtaLink?.state === "reachable"
+      ? "ok"
+      : vtaLink?.state === "unreachable" || vtaLink?.state === "refusing"
+        ? "warn"
+        : "neutral";
+  const linkDetail = vtaLink
+    ? vtaLink.state === "unreachable"
+      ? `${vtaLink.consecutiveFailures} unanswered${vtaLink.since ? ` since ${new Date(vtaLink.since).toLocaleString()}` : ""}${vtaLink.fix ? ` — ${vtaLink.fix}` : ""}`
+      : vtaLink.state === "refusing"
+        ? `${vtaLink.refusalCode ?? "refused"}${vtaLink.fix ? ` — ${vtaLink.fix}` : ""}`
+        : vtaLink.state === "reachable" && vtaLink.attestServed === false
+          ? (vtaLink.fix ?? "The VTA does not serve vta/dids/attest")
+          : vtaLink.state === "reachable"
+            ? "Answering"
+            : undefined
+    : undefined;
+
   const mediatorFoot = !mediatorDid
     ? "REST-only deployment"
     : live.length
@@ -380,6 +409,26 @@ export function Dashboard() {
               }
               tone={vtaDid ? "ok" : diagnostics.data ? "warn" : "neutral"}
             />
+            {vtaLink?.vtaDid && (
+              <HealthRow
+                label="VTA link"
+                value={linkValue[vtaLink.state] ?? vtaLink.state}
+                detail={linkDetail}
+                tone={linkTone}
+              />
+            )}
+            {statusLists.length > 0 && (
+              <HealthRow
+                label="Status lists"
+                value={listsBehind ? `${listsBehind} behind` : "Current"}
+                detail={
+                  listsBehind
+                    ? "Served as last signed; a revocation shows once the VTA signs again"
+                    : "Signed as they stand"
+                }
+                tone={listsBehind ? "warn" : "ok"}
+              />
+            )}
             <HealthRow
               label="Mediator"
               value={

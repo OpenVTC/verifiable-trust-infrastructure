@@ -280,6 +280,43 @@ again, and it would fetch the same stale copy. The time a list fell behind is
 stored beside it (`status_list_unpublished:<purpose>`), so a restart does not
 restart the 15 minutes.
 
+### Watching the link to the VTA
+
+A community whose credentials its VTA signs (level 2 or 3) cannot sign while
+that VTA is unreachable, so it watches the link and says so. Every exchange
+with the VTA — a signature, a room operation, a presigned storage request —
+is recorded in the link's health, and runs under one total deadline
+(VTI-TRN-050). A prober also asks the VTA `trust-task-discovery/0.3` (every 5
+seconds, doubling to a minute, while it is down; every 5 minutes while it
+answers) and checks that it lists `vta/dids/attest/0.1`. The prober retries
+no work: when the link comes back it wakes the status-list publisher (its
+backoff reset), the events sweeper and the group-binding reconciler, which
+each own their own retries.
+
+The link is in one of four states:
+
+| State | Meaning |
+|---|---|
+| `unknown` | Not checked yet, or no reading for 10 minutes: a reading decays, it is never latched (R6.2, VTI-TRN-052/053) |
+| `reachable` | The VTA answered the last exchange |
+| `unreachable` | The last exchange got no answer: not delivered, or no reply within its deadline. `consecutiveFailures` and `lastError` say how long and why |
+| `refusing` | The VTA answered with a refusal of authority (`permissionDenied`, `unauthorized`, `forbidden`). The fix is the community's entry at the VTA: `pnm acl … --attestation-grant <community DID>` |
+
+It is reported in three places, none of them a wire change:
+
+- the diagnostics' `ext.org.openvtc.vtaLink`, beside `statusLists`;
+- the action list's `ext["org.openvtc"].vtaLink`, beside `singleAdminMode`:
+  `severity` is `critical` when the link is down at level 2 or 3 (nothing can
+  be signed, and the status lists fall behind), `warning` at level 1, with
+  the lists behind (`statusListsBehind`) and how many;
+- the console's dashboard, as a *VTA link* and a *Status lists* row under
+  *Service health*.
+
+Each change of state is logged once as a `security_alert`
+(`vta_link_unreachable`, `vta_link_refusing`, `vta_link_recovered`), never
+once per failed request. Readiness does not change: a VTC whose VTA is down
+still serves its reads and its last signed lists.
+
 The route answers `Cache-Control: public, no-cache, must-revalidate` with a
 strong `ETag` (`"sha256-<hex>"` of the served credential), and `If-None-Match`
 gets a `304`. A cache must revalidate every time, since a revocation takes

@@ -789,6 +789,9 @@ struct MockVtaTransports {
     mediator_did: String,
     /// Cancels [`run_inbound_loop`](vta_service::messaging::service::run_inbound_loop).
     shutdown: tokio_util::sync::CancellationToken,
+    /// A child of `shutdown` the inbound loop alone runs under, so
+    /// [`MockVta::suspend_messaging`] can stop it and leave the rest running.
+    loop_token: tokio_util::sync::CancellationToken,
     loop_handle: Option<tokio::task::JoinHandle<()>>,
     /// Shared production messaging object. Retained outside the inbound task so
     /// tests can inspect dynamically-added candidate transports.
@@ -1164,32 +1167,15 @@ impl MockVta {
             Arc::new(ctx.state.clone()),
             shutdown.clone(),
         );
-        let loop_handle = tokio::spawn({
-            let (messaging, state, vta_did, shutdown) = (
-                Arc::clone(&messaging),
-                ctx.state.clone(),
-                vta_did.clone(),
-                shutdown.clone(),
-            );
-            async move {
-                vta_service::messaging::service::run_inbound_loop(
-                    messaging,
-                    state,
-                    vta_did,
-                    shutdown,
-                    Arc::new(vti_common::inbox::ReconnectGovernor::new(
-                        vti_common::inbox::Escalation::EndSession,
-                    )),
-                )
-                .await;
-            }
-        });
+        let loop_token = shutdown.child_token();
+        let loop_handle = spawn_inbound_loop(&messaging, &ctx.state, &vta_did, &loop_token);
 
         let mut mock = Self::serve((router, ctx)).await;
         mock.transports = Some(MockVtaTransports {
             mediator,
             mediator_did,
             shutdown,
+            loop_token,
             loop_handle: Some(loop_handle),
             messaging,
             atm,
@@ -1197,6 +1183,46 @@ impl MockVta {
             watch_addresses: None,
         });
         mock
+    }
+
+    /// Stop the VTA answering anything sent to it over the mediator, as a VTA that
+    /// is down looks to its peers: the inbound loop ends, so requests go
+    /// unanswered (a sender times out), while the mediator, the VTA's socket and
+    /// its REST surface stay up. [`resume_messaging`](Self::resume_messaging)
+    /// starts it again. Idempotent.
+    #[cfg(feature = "transport-harness")]
+    pub async fn suspend_messaging(&mut self) {
+        let t = self
+            .transports
+            .as_mut()
+            .expect("suspend_messaging() requires start_with_transports()");
+        t.loop_token.cancel();
+        if let Some(handle) = t.loop_handle.take() {
+            let _ = handle.await;
+        }
+    }
+
+    /// Start the inbound loop [`suspend_messaging`](Self::suspend_messaging)
+    /// stopped. Messages sent while it was stopped are not answered (nobody was
+    /// listening); new ones are. Idempotent.
+    #[cfg(feature = "transport-harness")]
+    pub fn resume_messaging(&mut self) {
+        let state = self.ctx.state.clone();
+        let vta_did = self.ctx.vta_did.clone();
+        let t = self
+            .transports
+            .as_mut()
+            .expect("resume_messaging() requires start_with_transports()");
+        if t.loop_handle.is_some() {
+            return;
+        }
+        t.loop_token = t.shutdown.child_token();
+        t.loop_handle = Some(spawn_inbound_loop(
+            &t.messaging,
+            &state,
+            &vta_did,
+            &t.loop_token,
+        ));
     }
 
     /// Give the VTA the `[messaging]` section a deployed VTA on this mediator
@@ -2986,4 +3012,33 @@ mod transport_harness_tests {
 
         topology.shutdown().await.expect("shutdown the topology");
     }
+}
+
+/// Run the production inbound loop over the mock's messaging until `token` is
+/// cancelled.
+#[cfg(feature = "transport-harness")]
+fn spawn_inbound_loop(
+    messaging: &Arc<vta_service::messaging::service::VtaMessaging>,
+    state: &vta_service::server::AppState,
+    vta_did: &str,
+    token: &tokio_util::sync::CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    let (messaging, state, vta_did, token) = (
+        Arc::clone(messaging),
+        state.clone(),
+        vta_did.to_string(),
+        token.clone(),
+    );
+    tokio::spawn(async move {
+        vta_service::messaging::service::run_inbound_loop(
+            messaging,
+            state,
+            vta_did,
+            token,
+            Arc::new(vti_common::inbox::ReconnectGovernor::new(
+                vti_common::inbox::Escalation::EndSession,
+            )),
+        )
+        .await;
+    })
 }

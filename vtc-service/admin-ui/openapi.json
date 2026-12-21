@@ -3858,6 +3858,16 @@
           "deferred"
         ]
       },
+      "LinkState": {
+        "type": "string",
+        "description": "The link's state, as reported.",
+        "enum": [
+          "unknown",
+          "reachable",
+          "unreachable",
+          "refusing"
+        ]
+      },
       "ListInvitesResponse": {
         "type": "object",
         "required": [
@@ -4057,7 +4067,8 @@
           "transportFindings",
           "failedJobs",
           "backingOff",
-          "statusLists"
+          "statusLists",
+          "vtaLink"
         ],
         "properties": {
           "backingOff": {
@@ -4095,6 +4106,10 @@
               "$ref": "#/components/schemas/Finding"
             },
             "description": "What the document-versus-binary comparison actually *means*, from\n[`transport_capability::findings_for_build`](crate::transport_capability::findings_for_build)\n— the same list `vtc status` prints and the daemon logs at messaging\nstart.\n\nServed rather than re-derived in the console because two of the four\nfindings cannot be reconstructed from\n[`DiagnosticsResponse::transports`] at all. \"advertises TSP with no\nDIDComm fallback\" and \"advertises no messaging at all\" are statements\nabout the *shape* of the advertised set, not about any one protocol's\ntwo booleans, so a console deriving its own view necessarily dropped\nthem — and the first of those is the finding that explains why an\noperator should care about the informational line it *could* render.\nRe-deriving also conflated \"this build cannot serve it\" with \"the\nmediator socket is down\", because `serviceable` is the conjunction,\nwhich turned a transient disconnect into a document-is-broken banner.\n\nAdmin-gated, which is what lets it carry the full remediation prose:\nthat text names build feature flags, and the unauthenticated community\nprofile deliberately excludes it (see\n[`TransportStatus`](crate::transport_capability::TransportStatus)).\n\nEmpty means either \"document and binary agree\" or \"the DID did not\nresolve\" — [`DiagnosticsResponse::transports`] being empty\ndistinguishes them."
+          },
+          "vtaLink": {
+            "$ref": "#/components/schemas/VtaLinkReport",
+            "description": "Whether the community's VTA is answering (decision D2): fed by every\nexchange with it and by a prober, reported `unknown` once its last\nreading is older than ten minutes (R6.2). At key assurance level 2 a\nVTA that does not answer means nothing can be signed and the status\nlists fall behind."
           }
         }
       },
@@ -5926,6 +5941,76 @@
           "statementId": {
             "type": "string",
             "description": "The statement's `id`."
+          }
+        }
+      },
+      "VtaLinkReport": {
+        "type": "object",
+        "description": "The link's health, as diagnostics and the action list report it\n(`ext[\"org.openvtc\"].vtaLink`).",
+        "required": [
+          "state",
+          "consecutiveFailures"
+        ],
+        "properties": {
+          "attestServed": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the VTA's last discovery answer listed `vta/dids/attest/0.1`,\nwhich a community at key assurance level 2 or 3 signs through. Absent\nbefore a probe has been answered."
+          },
+          "consecutiveFailures": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Exchanges in a row the VTA did not answer.",
+            "minimum": 0
+          },
+          "fix": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What an operator does about it, when something can be done."
+          },
+          "lastError": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the last exchange the VTA did not answer failed."
+          },
+          "observedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the reading behind `state` was taken (absent while `unknown`)."
+          },
+          "refusalCode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The VTA's refusal code, while `refusing`."
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "Since when the link has been in `state` (absent while `unknown`)."
+          },
+          "state": {
+            "$ref": "#/components/schemas/LinkState"
+          },
+          "vtaDid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The VTA this community is linked to; absent when none is configured."
           }
         }
       },

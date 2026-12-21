@@ -2119,6 +2119,11 @@ export interface components {
          * @enum {string}
          */
         JoinStatus: "pending" | "approved" | "rejected" | "withdrawn" | "deferred";
+        /**
+         * @description The link's state, as reported.
+         * @enum {string}
+         */
+        LinkState: "unknown" | "reachable" | "unreachable" | "refusing";
         ListInvitesResponse: {
             invites: components["schemas"]["InviteSummary"][];
         };
@@ -2297,6 +2302,14 @@ export interface components {
              *     distinguishes them.
              */
             transportFindings: components["schemas"]["Finding"][];
+            /**
+             * @description Whether the community's VTA is answering (decision D2): fed by every
+             *     exchange with it and by a prober, reported `unknown` once its last
+             *     reading is older than ten minutes (R6.2). At key assurance level 2 a
+             *     VTA that does not answer means nothing can be signed and the status
+             *     lists fall behind.
+             */
+            vtaLink: components["schemas"]["VtaLinkReport"];
         };
         /**
          * @description Standard response wrapper for list endpoints. Carries the
@@ -3445,6 +3458,42 @@ export interface components {
             statementDigestMultibase: string;
             /** @description The statement's `id`. */
             statementId: string;
+        };
+        /**
+         * @description The link's health, as diagnostics and the action list report it
+         *     (`ext["org.openvtc"].vtaLink`).
+         */
+        VtaLinkReport: {
+            /**
+             * @description Whether the VTA's last discovery answer listed `vta/dids/attest/0.1`,
+             *     which a community at key assurance level 2 or 3 signs through. Absent
+             *     before a probe has been answered.
+             */
+            attestServed?: boolean | null;
+            /**
+             * Format: int32
+             * @description Exchanges in a row the VTA did not answer.
+             */
+            consecutiveFailures: number;
+            /** @description What an operator does about it, when something can be done. */
+            fix?: string | null;
+            /** @description Why the last exchange the VTA did not answer failed. */
+            lastError?: string | null;
+            /**
+             * Format: date-time
+             * @description When the reading behind `state` was taken (absent while `unknown`).
+             */
+            observedAt?: string | null;
+            /** @description The VTA's refusal code, while `refusing`. */
+            refusalCode?: string | null;
+            /**
+             * Format: date-time
+             * @description Since when the link has been in `state` (absent while `unknown`).
+             */
+            since?: string | null;
+            state: components["schemas"]["LinkState"];
+            /** @description The VTA this community is linked to; absent when none is configured. */
+            vtaDid?: string | null;
         };
         /** @description One giving of a badge to one member. `givenBy` is the giver's directory entry, absent for an award a dynamic badge group's rule made. `note` is shown to the recipient, the giver, the badge's owners and administrators, never to other members. `credentialId` is present on an accepted award of a community badge: the badge credential that evidences it, renewed or re-issued as the badge's regime requires. `shared` is present on an accepted award of a badge its holders may show outside while its holder shares it (vtc/badges/awards/share). */
         VtcBadgesAwardsListV0_1Award: {
