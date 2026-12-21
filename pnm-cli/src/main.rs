@@ -373,7 +373,7 @@ async fn main() {
                     vta_cli_common::render::OutputFormat::Human,
                 );
             }
-            commands::health::run(effective_url_override, &keyring_key, fresh).await
+            commands::health::run(effective_url_override, &keyring_key, fresh, cli.verbose).await
         }
         Commands::Auth { command } => commands::auth::run(&keyring_key, command).await,
         Commands::Config { command } => commands::config::run(&client, command).await,
