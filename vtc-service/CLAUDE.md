@@ -346,8 +346,12 @@ When adding a flow, add it here and a line to the root index.
   (`Publication::wake`, which keeps the backoff; `community_events::kick`,
   `groups::bindings::kick`), each still the one retry owner of its own work;
   hooks run outside the lock and a panicking one is contained. One
-  `security_alert` per transition (none for a good first reading); readiness
-  is unchanged.
+  `security_alert` per transition of the **reported** state (freshness
+  included, `state_of`) — never of the raw reading, or a decayed refusal
+  alerts `refusing` with no code and a fresh one after decay stays silent;
+  `recovered` only on evidence; none for a good first reading. A send cut
+  off at the deadline returns at once, without the D4 reset. Readiness is
+  unchanged.
 - **Code**: `vtc-service/src/vta_link/health.rs` (+ `health_tests.rs`),
   `vtc-service/src/vta_link.rs`, `vtc-service/src/routes/health.rs`,
   `vtc-service/src/admin_actions/mod.rs`, `admin-ui/src/plugins/dashboard.tsx`;

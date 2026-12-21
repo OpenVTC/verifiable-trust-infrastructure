@@ -303,16 +303,24 @@ impl PeerTasks {
     ///
     /// Every stage is held to the deadline. Choosing the transport and signing
     /// first: a deadline spent there sends nothing ("not sent"). Then the
-    /// send: a TSP post retries and may re-form the relationship, and a
-    /// DIDComm send has no bound of its own, so a half-dead mediator would
-    /// otherwise hold the caller far past it. A send cut off at the deadline
-    /// may have been handed over, so it is [`PeerError::Transient`] like a
-    /// lost reply. Then the reply wait gets whatever is left — none, if the
-    /// send used it all — so its timeout path always runs once the frame is
-    /// out: the waiter is abandoned and the D4 relationship repair is made.
-    /// That repair is local bookkeeping and may finish a moment past the
-    /// deadline. Every timeout after signing is [`PeerError::Transient`],
-    /// which callers read as "the peer may have acted"
+    /// send. A DIDComm send is bounded by the SDK's own 30 s
+    /// `SEND_CONFIRM_TIMEOUT`, longer than most deadlines, and is built to be
+    /// cut off; what has no bound of its own is the TSP leg's `authenticate`
+    /// and `post_tsp_inbound` retries, and the peer resolution
+    /// `pack_encrypted` does — so a half-dead mediator or a slow resolver
+    /// would otherwise hold the caller far past the deadline. A send cut off
+    /// at the deadline may have been handed over, so it is
+    /// [`PeerError::Transient`] like a lost reply, and it returns at once:
+    /// the reply wait and its D4 relationship reset do not run. That is
+    /// harmless: the reset answers a frame the peer silently dropped, and a
+    /// send that never finished says nothing about the peer's half — the
+    /// stall was ours or the mediator's. If the peer did lose it, the next
+    /// exchange whose frame goes out and meets silence makes the reset. Once
+    /// the frame is out, the reply wait gets whatever is left, so its timeout
+    /// path always runs: the waiter is abandoned and, over TSP, the
+    /// relationship is reset. That reset is local bookkeeping and may finish
+    /// a moment past the deadline. Every timeout after signing is
+    /// [`PeerError::Transient`], which callers read as "the peer may have acted"
     /// (`AttestFailure::may_have_signed`); the "not sent" case is too, which
     /// over-reports and never under-reports.
     ///
@@ -770,15 +778,20 @@ mod tests {
     async fn a_hung_send_returns_at_the_deadline() {
         let (peers, peer, sent) = peer_over(true).await;
         let started = std::time::Instant::now();
-        let err = peers
-            .exchange(
+        // The outer bound makes a missing deadline fail the test rather than
+        // hang it.
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            peers.exchange(
                 &peer,
                 PROBE,
                 &serde_json::json!({}),
                 std::time::Duration::from_millis(1500),
-            )
-            .await
-            .expect_err("the send never finishes");
+            ),
+        )
+        .await
+        .expect("the exchange is held to its deadline, not the send's")
+        .expect_err("the send never finishes");
         assert!(
             matches!(&err, PeerError::Transient(m) if m.contains("did not finish")),
             "{err}"

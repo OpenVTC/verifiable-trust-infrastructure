@@ -40,6 +40,11 @@
 //! (unconfirmed) rather than a stale `refusing` — and still raises no
 //! recovery until an attestation succeeds.
 //!
+//! The action list follows the same report, so where attestations are rare
+//! a refusal that has decayed drops off it, and comes back with the next
+//! refused attestation: an item that comes and goes between attempts is
+//! the refusal being re-confirmed, not the VTA changing its mind.
+//!
 //! # Nothing latches (R6.2, VTI-TRN-052, VTI-TRN-053)
 //!
 //! A reading older than [`DECAY`] is reported as `unknown`, so a link nobody
@@ -57,8 +62,12 @@
 //! sweeper; the room-binding reconciler), which then try on their own
 //! schedules.
 //!
-//! Each change of state is logged once as a `security_alert`, never once per
-//! failure, and never for the first reading after boot when it is good news.
+//! Each change of the *reported* state is logged once as a `security_alert`,
+//! never once per failure, and never for the first reading after boot when it
+//! is good news. Alerts follow the report, freshness included, so the two
+//! never disagree: a refusal that decayed to `unknown` raises no `refusing`
+//! alert when an answer comes, and a fresh refusal after the decay raises one.
+//! `recovered` is raised only on positive evidence (a recovery, above).
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -299,6 +308,9 @@ pub struct VtaLinkHealth {
     /// Woken on every change of state, so the prober recomputes its wait.
     changed: Notify,
     on_recovery: Mutex<Vec<RecoveryHook>>,
+    /// The alerts raised, for tests: (event, refusal code, fix).
+    #[cfg(test)]
+    alerts: Mutex<Vec<(&'static str, String, String)>>,
 }
 
 impl std::fmt::Debug for VtaLinkHealth {
@@ -335,6 +347,8 @@ impl VtaLinkHealth {
             }),
             changed: Notify::new(),
             on_recovery: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            alerts: Mutex::new(Vec::new()),
         }
     }
 
@@ -367,8 +381,9 @@ impl VtaLinkHealth {
 
     /// Record `reading`, taken at `now`.
     pub(crate) fn record(&self, reading: Reading, now: Instant, wall: SystemTime) {
-        let (transition, recovered) = {
+        let (alert, changed, recovered) = {
             let mut s = self.inner();
+            let shown_before = state_of(&s, now).0;
             if let Some(a) = reading.attest_served {
                 s.attest_served = Some(a);
             }
@@ -408,15 +423,34 @@ impl VtaLinkHealth {
                     }
                 }
             };
-            if next != before {
-                s.since = Some(wall);
-            }
             s.raw = next;
             s.observed = Some((now, wall));
-            ((next != before).then_some((before, next)), recovered)
+            let shown = state_of(&s, now).0;
+            let changed = next != before || shown != shown_before;
+            if changed {
+                s.since = Some(wall);
+            }
+            // Alerts follow what is reported, freshness included (#3450
+            // third review): never the raw reading, which a decayed refusal
+            // would turn into a stale `refusing` alert, or keep silent
+            // through a fresh one.
+            let event = match shown {
+                LinkState::Reachable if recovered => Some("vta_link_recovered"),
+                LinkState::Unreachable if shown_before != LinkState::Unreachable => {
+                    Some("vta_link_unreachable")
+                }
+                LinkState::Refusing if shown_before != LinkState::Refusing => {
+                    Some("vta_link_refusing")
+                }
+                _ => None,
+            };
+            let alert = event.map(|e| (e, shown_before, self.report_of(&s, now)));
+            (alert, changed, recovered)
         };
-        if let Some((before, next)) = transition {
-            self.alert(before, next);
+        if let Some((event, from, report)) = alert {
+            self.alert(event, from, &report);
+        }
+        if changed {
             self.changed.notify_waiters();
         }
         if recovered {
@@ -440,43 +474,53 @@ impl VtaLinkHealth {
         }
     }
 
-    fn alert(&self, before: Raw, next: Raw) {
-        // The first reading after boot is no change worth an alert when it
-        // is good news.
-        if before == Raw::None && next == Raw::Reachable {
-            return;
-        }
-        let report = self.report_at(Instant::now());
-        let from = raw_name(before);
-        match next {
-            Raw::Reachable => tracing::warn!(
+    fn alert(&self, event: &'static str, from: LinkState, report: &VtaLinkReport) {
+        let vta = self.vta_did.as_deref().unwrap_or_default();
+        let from = from.as_str();
+        let code = report.refusal_code.as_deref().unwrap_or_default();
+        let fix = report.fix.as_deref().unwrap_or_default();
+        #[cfg(test)]
+        self.alerts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((event, code.to_string(), fix.to_string()));
+        match event {
+            "vta_link_recovered" => tracing::warn!(
                 security_alert = true,
-                event = "vta_link_recovered",
-                vta = self.vta_did.as_deref().unwrap_or_default(),
+                event,
+                vta,
                 from,
                 "the community's VTA answers again; work that waited for it is woken"
             ),
-            Raw::Unreachable => tracing::warn!(
+            "vta_link_unreachable" => tracing::warn!(
                 security_alert = true,
-                event = "vta_link_unreachable",
-                vta = self.vta_did.as_deref().unwrap_or_default(),
+                event,
+                vta,
                 from,
                 error = report.last_error.as_deref().unwrap_or_default(),
                 "the community's VTA does not answer: at key assurance level 2 nothing can be \
                  signed and status lists fall behind until it does"
             ),
-            Raw::Refusing => tracing::warn!(
+            _ => tracing::warn!(
                 security_alert = true,
-                event = "vta_link_refusing",
-                vta = self.vta_did.as_deref().unwrap_or_default(),
+                event,
+                vta,
                 from,
-                code = report.refusal_code.as_deref().unwrap_or_default(),
-                fix = report.fix.as_deref().unwrap_or_default(),
+                code,
+                fix,
                 "the community's VTA refuses it: this community holds no entry or attestation \
                  grant there"
             ),
-            Raw::None => {}
         }
+    }
+
+    /// The alerts raised so far: (event, refusal code, fix).
+    #[cfg(test)]
+    pub(crate) fn alerts(&self) -> Vec<(&'static str, String, String)> {
+        self.alerts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The link's health now.
@@ -487,20 +531,12 @@ impl VtaLinkHealth {
     /// The link's health at `now`: a reading older than [`DECAY`] is `unknown`.
     pub(crate) fn report_at(&self, now: Instant) -> VtaLinkReport {
         let s = self.inner();
-        // A refusal is reported on its own evidence, the last refusal; every
-        // other state on the last reading.
-        let evidence = if s.raw == Raw::Refusing {
-            s.refused_at
-        } else {
-            s.observed
-        };
-        let fresh = evidence.is_some_and(|(at, _)| now.saturating_duration_since(at) < DECAY);
-        let state = match (fresh, s.raw) {
-            (false, _) | (_, Raw::None) => LinkState::Unknown,
-            (true, Raw::Reachable) => LinkState::Reachable,
-            (true, Raw::Unreachable) => LinkState::Unreachable,
-            (true, Raw::Refusing) => LinkState::Refusing,
-        };
+        self.report_of(&s, now)
+    }
+
+    /// The report of `s` at `now`; the caller holds the lock.
+    fn report_of(&self, s: &Inner, now: Instant) -> VtaLinkReport {
+        let (state, evidence) = state_of(s, now);
         let known = state != LinkState::Unknown;
         let refusal = (state == LinkState::Refusing)
             .then(|| s.refusal.clone())
@@ -594,13 +630,23 @@ impl VtaLinkHealth {
     }
 }
 
-fn raw_name(r: Raw) -> &'static str {
-    match r {
-        Raw::None => LinkState::Unknown.as_str(),
-        Raw::Reachable => LinkState::Reachable.as_str(),
-        Raw::Unreachable => LinkState::Unreachable.as_str(),
-        Raw::Refusing => LinkState::Refusing.as_str(),
-    }
+/// The state `s` reports at `now`, and the evidence it rests on: a refusal on
+/// its own evidence, the last refusal; every other state on the last reading.
+/// A state whose evidence is older than [`DECAY`] is `unknown`.
+fn state_of(s: &Inner, now: Instant) -> (LinkState, Option<(Instant, SystemTime)>) {
+    let evidence = if s.raw == Raw::Refusing {
+        s.refused_at
+    } else {
+        s.observed
+    };
+    let fresh = evidence.is_some_and(|(at, _)| now.saturating_duration_since(at) < DECAY);
+    let state = match (fresh, s.raw) {
+        (false, _) | (_, Raw::None) => LinkState::Unknown,
+        (true, Raw::Reachable) => LinkState::Reachable,
+        (true, Raw::Unreachable) => LinkState::Unreachable,
+        (true, Raw::Refusing) => LinkState::Refusing,
+    };
+    (state, evidence)
 }
 
 /// [`DOWN_FIRST`] doubling per failed probe, capped at [`DOWN_CAP`].

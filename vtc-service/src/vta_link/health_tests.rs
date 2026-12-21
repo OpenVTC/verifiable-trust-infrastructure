@@ -248,6 +248,67 @@ fn an_attest_refusal_ends_only_on_an_accepted_attestation() {
     );
 }
 
+/// Alerts follow the reported state, freshness included (#3450 third
+/// review). Case A: once a refusal has decayed to `unknown`, a timeout and
+/// then an answer raise `unreachable` and nothing else — never a `refusing`
+/// alert for a refusal over `DECAY` old, with no code and no fix.
+#[test]
+fn a_decayed_refusal_raises_no_refusing_alert_on_an_answer() {
+    let h = health();
+    let t0 = Instant::now();
+    up(&h, t0);
+    at(&h, ATTEST, denied(), t0);
+    assert_eq!(
+        h.alerts().iter().map(|a| a.0).collect::<Vec<_>>(),
+        ["vta_link_refusing"]
+    );
+
+    let aged = t0 + DECAY + Duration::from_secs(1);
+    down(&h, aged);
+    at(
+        &h,
+        DISCOVERY,
+        discovery(true),
+        aged + Duration::from_secs(5),
+    );
+    assert_eq!(
+        h.report_at(aged + Duration::from_secs(5)).state,
+        LinkState::Unknown
+    );
+    let alerts = h.alerts();
+    assert_eq!(
+        alerts.iter().map(|a| a.0).collect::<Vec<_>>(),
+        ["vta_link_refusing", "vta_link_unreachable"],
+        "no stale refusing alert: {alerts:?}"
+    );
+}
+
+/// Case B: after the decay, a fresh refusal is reported `refusing` again,
+/// and raises exactly one `refusing` alert, with its code and fix.
+#[test]
+fn a_fresh_refusal_after_the_decay_alerts_once() {
+    let h = health();
+    let t0 = Instant::now();
+    up(&h, t0);
+    at(&h, ATTEST, denied(), t0);
+    let aged = t0 + DECAY + Duration::from_secs(1);
+    up(&h, aged);
+    assert_eq!(h.report_at(aged).state, LinkState::Unknown);
+    assert_eq!(h.alerts().len(), 1);
+
+    at(&h, ATTEST, denied(), aged);
+    at(&h, ATTEST, denied(), aged + Duration::from_secs(1));
+    let alerts = h.alerts();
+    assert_eq!(alerts.len(), 2, "exactly one more: {alerts:?}");
+    let (event, code, fix) = &alerts[1];
+    assert_eq!(*event, "vta_link_refusing");
+    assert_eq!(code, "permissionDenied");
+    assert!(fix.contains("attestation grant"), "{fix}");
+
+    at(&h, ATTEST, answered(ATTEST), aged + Duration::from_secs(2));
+    assert_eq!(h.alerts()[2].0, "vta_link_recovered");
+}
+
 /// A refusal of the probe itself (no entry at the VTA) also ends when
 /// discovery lists `vta/dids/attest/0.1`, which a VTA lists only to a caller
 /// it holds an entry for; one that does not list it leaves the refusal.
