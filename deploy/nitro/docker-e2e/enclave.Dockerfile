@@ -8,6 +8,6 @@ RUN gcc -O2 -Wall -Wextra -Werror -shared -fPIC -o /libnitroshim.so /src/nitrosh
 
 FROM ${ENCLAVE_IMAGE}
 COPY --from=shim /libnitroshim.so /usr/lib/libnitroshim.so
-COPY .out/config.toml /etc/vta/config.toml
+COPY --from=out config.toml /etc/vta/config.toml
 # One musl shim serves socat and vta-enclave (glibc under gcompat) alike.
 ENV LD_PRELOAD="/usr/lib/libnitroshim.so /usr/lib/libresolv_compat.so"

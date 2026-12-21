@@ -1,5 +1,5 @@
 # The Nitro enclave image in plain Docker. Driven by run.sh; see README.md.
-# Files reach containers through build contexts, not bind mounts.
+# Files reach containers through build contexts, not bind mounts; run.sh's output is `out`.
 name: nitro-docker-e2e
 
 x-fakes: &fakes
@@ -50,6 +50,8 @@ services:
     build:
       context: ..
       dockerfile: docker-e2e/parent.Dockerfile
+      additional_contexts: &out
+        out: ${OUT_DIR:?run.sh sets OUT_DIR}
     image: nitro-docker-e2e-parent
     init: true
     command: [--config, /etc/vta/config.toml, --enclave-cid, "16", --storage-data-dir, /data]
@@ -64,6 +66,7 @@ services:
     build:
       context: .
       dockerfile: enclave.Dockerfile
+      additional_contexts: *out
       args:
         ENCLAVE_IMAGE: ${ENCLAVE_IMAGE:-vta-nitro:ci}
     image: nitro-docker-e2e-enclave

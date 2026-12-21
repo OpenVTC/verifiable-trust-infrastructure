@@ -15,6 +15,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /enclave-proxy /usr/local/bin/enclave-proxy
 COPY --from=build /libnitroshim.so /usr/local/lib/libnitroshim.so
-COPY docker-e2e/.out/config.toml /etc/vta/config.toml
+COPY --from=out config.toml /etc/vta/config.toml
 ENV LD_PRELOAD=/usr/local/lib/libnitroshim.so
 ENTRYPOINT ["enclave-proxy"]

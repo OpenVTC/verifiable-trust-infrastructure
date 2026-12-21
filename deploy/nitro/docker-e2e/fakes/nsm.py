@@ -83,7 +83,10 @@ def main():
 
     class Handler(socketserver.StreamRequestHandler):
         def handle(self):
-            (n,) = struct.unpack(">I", self.rfile.read(4))
+            header = self.rfile.read(4)
+            if len(header) < 4:  # a healthcheck connect, no request
+                return
+            (n,) = struct.unpack(">I", header)
             if n > 16384:  # NSM requests are small; refuse rather than buffer
                 return
             req = cbor2.loads(self.rfile.read(n))

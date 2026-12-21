@@ -5,16 +5,18 @@
 # the VTA down.
 #   run.sh
 # Env: ENCLAVE_IMAGE (default vta-nitro:ci, Dockerfile.nitro with BAKE_CONFIG=true),
-#      LOG_DIR (default .out/logs).
+#      OUT_DIR (rendered config and logs; default a new temporary directory). It stays outside
+#      the repository: a file in it would change pnm's build context and recreate its container,
+#      losing the claim key.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 export ENCLAVE_IMAGE="${ENCLAVE_IMAGE:-vta-nitro:ci}"
-LOG_DIR="${LOG_DIR:-$PWD/.out/logs}"
+export OUT_DIR="${OUT_DIR:-$(mktemp -d)}"
 HEALTH=http://127.0.0.1:18443/health
 HOST=vta.nitro-docker-e2e.test
 KEY_ARN=arn:aws:kms:us-east-1:111122223333:key/00000000-0000-4000-8000-000000000000
-mkdir -p .out "$LOG_DIR"
+mkdir -p "$OUT_DIR"
 
 step() { echo "== $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
@@ -33,8 +35,9 @@ DEC="KMS Decrypt succeeded with Nitro attestation"
 seen_ge() { for ((i = 0; i < 20; i++)); do (($(seen "$1") >= $2)) && return 0; sleep 1; done; return 1; }
 
 collect() {
-  docker compose logs --no-color >"$LOG_DIR/compose.log" 2>&1 || true
+  docker compose logs --no-color >"$OUT_DIR/compose.log" 2>&1 || true
   docker compose down -v >/dev/null 2>&1 || true
+  echo "logs: $OUT_DIR/compose.log"
 }
 
 # No EIF here, so nothing measures the image: PCR0 stands in as the SHA-384 of its image ID.
@@ -52,7 +55,7 @@ CLAIM_DID=$(pnm bootstrap claim-did create)
 [[ "$CLAIM_DID" =~ ^did:key:z[1-9A-HJ-NP-Za-km-z]+$ ]] || fail "not a did:key: $CLAIM_DID"
 
 # The baked config, as a self-host operator writes it: REST only, no mediator.
-cat >.out/config.toml <<EOF
+cat >"$OUT_DIR/config.toml" <<EOF
 vta_name = "nitro-docker-e2e"
 public_url = "https://$HOST"
 resolver_url = "ws://127.0.0.1:4445/did/v1/ws"

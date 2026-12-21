@@ -232,7 +232,7 @@ jobs:
           # the daemon's own builder sees and the buildx container builder
           # above does not.
           BUILDX_BUILDER: default
-          LOG_DIR: ${{ runner.temp }}/nitro-docker-e2e
+          OUT_DIR: ${{ runner.temp }}/nitro-docker-e2e
         run: bash deploy/nitro/docker-e2e/run.sh
 
       - name: Upload logs

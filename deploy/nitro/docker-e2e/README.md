@@ -32,7 +32,8 @@ docker build -f Dockerfile.nitro -t vta-nitro:ci .   # from the repository root
 deploy/nitro/docker-e2e/run.sh
 ```
 
-`ENCLAVE_IMAGE` names another image; logs land in `LOG_DIR` (default `.out/logs`). CI runs it
+`ENCLAVE_IMAGE` names another image. The rendered config and the logs go to `OUT_DIR` (default
+a new temporary directory), outside the repository. CI runs it
 as the `nitro-docker-e2e` job of `.github/workflows/docker.yml`.
 
 First boot logs `KMS GenerateDataKey succeeded with Nitro attestation` and `external anchor
