@@ -35,7 +35,7 @@ pub enum MintFailure {
 pub(crate) fn holder_message(h: &crate::rooms::community::HolderError) -> String {
     use crate::rooms::community::HolderError;
     match h {
-        HolderError::Unavailable(why) => why.clone(),
+        HolderError::Unavailable(why) | HolderError::NoAnswer(why) => why.clone(),
         HolderError::Refused { code, message } => format!("{code}: {message}"),
     }
 }

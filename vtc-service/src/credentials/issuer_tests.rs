@@ -675,7 +675,7 @@ async fn held_identities_sign_by_their_level() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, HolderError::Unavailable(_)), "{err:?}");
+    assert!(matches!(err, HolderError::NoAnswer(_)), "{err:?}");
     assert_eq!(vta.calls_to("keys/sign-document"), 0);
 }
 
@@ -1292,4 +1292,26 @@ async fn seeded_and_restored_floors_only_go_up() {
             .map(|l| l.number()),
         Some(3)
     );
+}
+
+/// L-A, invariant 2: a request the VTA's transport gave no answer to may still have been
+/// signed, so the slot it named is kept, never handed out again; only a refusal, or a
+/// request never sent, is definitive.
+#[test]
+fn no_answer_may_have_signed() {
+    assert!(HolderError::NoAnswer("timeout".into()).may_have_signed());
+    assert!(HolderError::Unavailable("unreadable".into()).may_have_signed());
+    assert!(
+        !HolderError::Refused {
+            code: "forbidden".into(),
+            message: String::new()
+        }
+        .may_have_signed()
+    );
+    assert!(AttestFailure::NoAnswer("timeout".into()).may_have_signed());
+    assert!(!AttestFailure::NotAsked("bad".into()).may_have_signed());
+    assert!(matches!(
+        HolderError::from(AttestFailure::NoAnswer("timeout".into())),
+        HolderError::NoAnswer(_)
+    ));
 }

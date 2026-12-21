@@ -528,7 +528,7 @@ async fn drive_one(
                         withdrawn_at_host = r.revocation.is_some();
                         None
                     }
-                    Err(HolderError::Unavailable(why)) => {
+                    Err(HolderError::Unavailable(why) | HolderError::NoAnswer(why)) => {
                         *vta_down = true;
                         Some(why)
                     }
