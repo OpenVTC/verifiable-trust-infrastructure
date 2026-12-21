@@ -2950,22 +2950,26 @@ mod own_identity {
         }
     }
 
-    /// `vault/sign-trust-task`'s signature as `entry`: the proof's
-    /// verification method and purpose.
-    async fn vault_signs(
+    /// `vault/sign-trust-task`'s signature as `entry` of a document of
+    /// `type_uri`.
+    async fn vault_signs_type(
         h: &H,
         entry: &vti_common::vault::StoredVaultEntry,
         did: &str,
-    ) -> Result<(String, String), String> {
+        type_uri: &str,
+    ) -> Result<
+        crate::operations::vault::sign_trust_task::SignedEnvelope,
+        crate::operations::vault::sign_trust_task::SignTrustTaskError,
+    > {
         let envelope = json!({
             "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-            "type": "https://trusttasks.org/spec/auth/authenticate/0.3",
+            "type": type_uri,
             "issuer": did,
             "recipient": "did:web:rp.example",
             "issuedAt": vta_sdk::tt_time::now_rfc3339_offset(),
             "payload": {},
         });
-        let signed = crate::operations::vault::sign_trust_task::sign_envelope(
+        crate::operations::vault::sign_trust_task::sign_envelope(
             &h.state.keys_ks,
             &h.state.imported_ks,
             &h.state.contexts_ks,
@@ -2977,8 +2981,22 @@ mod own_identity {
             &envelope,
         )
         .await
-        .map_err(|e| match e {
-            crate::operations::vault::sign_trust_task::SignTrustTaskError::App(e) => e.to_string(),
+    }
+
+    const AUTHENTICATE: &str = "https://trusttasks.org/spec/auth/authenticate/0.3";
+    const OOB_GRANT: &str = "https://trusttasks.org/spec/auth/oob/grant/0.4";
+
+    /// The proof's verification method and purpose of a signed envelope.
+    fn proof_of(
+        r: Result<
+            crate::operations::vault::sign_trust_task::SignedEnvelope,
+            crate::operations::vault::sign_trust_task::SignTrustTaskError,
+        >,
+    ) -> Result<(String, String), String> {
+        use crate::operations::vault::sign_trust_task::SignTrustTaskError as E;
+        let signed = r.map_err(|e| match e {
+            E::App(e) => format!("app: {e:?}"),
+            E::AssertionMethodNeedsAttestationKey { .. } => "attestation key".to_string(),
             _ => "refused".to_string(),
         })?;
         let proof = &signed.signed["proof"];
@@ -2986,6 +3004,32 @@ mod own_identity {
             proof["verificationMethod"].as_str().unwrap().to_string(),
             proof["proofPurpose"].as_str().unwrap().to_string(),
         ))
+    }
+
+    /// `vault/sign-trust-task`'s signature as `entry` of an operational
+    /// document: the proof's verification method and purpose.
+    async fn vault_signs(
+        h: &H,
+        entry: &vti_common::vault::StoredVaultEntry,
+        did: &str,
+    ) -> Result<(String, String), String> {
+        proof_of(vault_signs_type(h, entry, did, AUTHENTICATE).await)
+    }
+
+    /// How many audit rows name `action` with `outcome`.
+    async fn rows(h: &H, action: &str, outcome: &str) -> usize {
+        h.state
+            .audit_ks
+            .prefix_iter_raw("")
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|(_, v)| serde_json::from_slice::<Value>(v).ok())
+            .filter(|r| {
+                let d = &r["event"]["data"];
+                d["action"] == action && d["outcome"] == outcome
+            })
+            .count()
     }
 
     /// `vault/proxy-login`'s SIOP id_token as `entry`: its header's `kid`.
@@ -3088,6 +3132,133 @@ mod own_identity {
             matches!(&err, crate::error::AppError::Forbidden(m) if m.contains("retired or revoked")),
             "{err:?}"
         );
+    }
+
+    /// VTI-KEY-081 / VTI-VTA-009: `auth/oob/grant` is signed for
+    /// `assertionMethod`. At level 1 the entry's one key signs it; once the
+    /// identity is raised, `assertionMethod` lists only `attestation` keys,
+    /// which a vault entry never signs with, so the grant is refused up front
+    /// with a typed answer — no custody alert, no key loaded.
+    #[tokio::test]
+    async fn an_oob_grant_as_a_level_two_identity_is_refused_without_an_alert() {
+        let h = H::new().await;
+        let did = own_level_one(&h, true, None).await;
+        let old = format!("{did}#key-0");
+        let entry = self_issued_entry(&did, &old);
+        assert_eq!(
+            proof_of(vault_signs_type(&h, &entry, &did, OOB_GRANT).await).unwrap(),
+            (old.clone(), "assertionMethod".to_string())
+        );
+
+        let (_, b) = raise_own(
+            &h,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+        )
+        .await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+        let refused_before = rows(
+            &h,
+            crate::operations::key_custody::KEY_ROLE_USE_REFUSED_ACTION,
+            "denied",
+        )
+        .await;
+        assert_eq!(
+            proof_of(vault_signs_type(&h, &entry, &did, OOB_GRANT).await),
+            Err("attestation key".to_string())
+        );
+        assert_eq!(
+            rows(
+                &h,
+                crate::operations::key_custody::KEY_ROLE_USE_REFUSED_ACTION,
+                "denied"
+            )
+            .await,
+            refused_before,
+            "the typed refusal raises no key-role alert"
+        );
+        // The identify step, an operational document, still signs.
+        assert_eq!(
+            vault_signs(&h, &entry, &did).await.unwrap().1,
+            "authentication"
+        );
+    }
+
+    /// VTI-KEY-161 / VTI-KEY-125: a VTA whose DID is its log's `did:scid`. An
+    /// entry acting as the `did:scid` and naming the log DID's `#key-0`
+    /// record signs, at level 1 and after the raise, with the key its
+    /// document lists — named under the `did:scid`, the proof's method and
+    /// the SIOP `kid` alike.
+    #[tokio::test]
+    async fn a_vault_entry_as_a_did_scid_follows_its_raise() {
+        let h = H::new().await;
+        let (did, scid) = own_level_one_as(&h, true, None, true).await;
+        let entry = self_issued_entry(&scid, &format!("{did}#key-0"));
+        assert_eq!(
+            vault_signs(&h, &entry, &scid).await.unwrap(),
+            (format!("{scid}#key-0"), "authentication".to_string())
+        );
+        assert_eq!(
+            vault_logs_in(&h, &entry, &scid).await.unwrap(),
+            format!("{scid}#key-0")
+        );
+
+        let (_, b) = raise_own(
+            &h,
+            json!({ "did": scid, "toLevel": 2, "previousKeys": "retire" }),
+        )
+        .await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+        let doc = h.document(&did).await;
+        let fragment = auth_id(&did, &doc)
+            .rsplit_once('#')
+            .map(|(_, f)| f.to_string())
+            .unwrap();
+        let method = format!("{scid}#{fragment}");
+        assert_eq!(
+            vault_signs(&h, &entry, &scid).await.unwrap(),
+            (method.clone(), "authentication".to_string())
+        );
+        assert_eq!(vault_logs_in(&h, &entry, &scid).await.unwrap(), method);
+        assert!(
+            h.audit_text()
+                .await
+                .contains(crate::operations::vault::ENTRY_KEY_FOLLOWED_ACTION),
+            "the replaced key is audited"
+        );
+    }
+
+    /// Custody rule 7 holds through the resolution: an entry in another
+    /// context acting as this VTA's own DID, or as another tenant's
+    /// did:webvh, is refused by both doors, each refusal audited as a
+    /// custody violation.
+    #[tokio::test]
+    async fn a_vault_entry_in_another_context_is_refused_its_identitys_key() {
+        let h = H::new().await;
+        crate::contexts::create_context(&h.state.contexts_ks, "tenant-b", "B")
+            .await
+            .unwrap();
+        let own_did = own_level_one(&h, true, None).await;
+        let tenant_did = h.level_one(0).await;
+        let violation = crate::operations::key_custody::CUSTODY_VIOLATION_ACTION;
+        for did in [own_did, tenant_did] {
+            let mut entry = self_issued_entry(&did, &format!("{did}#key-0"));
+            entry.entry.context_id = "tenant-b".into();
+
+            let before = rows(&h, violation, "denied").await;
+            let refused = vault_signs(&h, &entry, &did).await;
+            assert!(
+                refused.as_ref().is_err_and(|e| e.contains("Forbidden")),
+                "{did}: {refused:?}"
+            );
+            assert_eq!(rows(&h, violation, "denied").await, before + 1, "{did}");
+
+            let err = vault_logs_in(&h, &entry, &did).await.unwrap_err();
+            assert!(
+                matches!(err, crate::error::AppError::Forbidden(_)),
+                "{did}: {err:?}"
+            );
+            assert_eq!(rows(&h, violation, "denied").await, before + 2, "{did}");
+        }
     }
 
     /// The length of every `proof` array in `v`.

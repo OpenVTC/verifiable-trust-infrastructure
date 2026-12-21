@@ -2275,6 +2275,28 @@ pub(super) async fn handle_sign_trust_task(
                 },
             );
         }
+        Err(SignTrustTaskError::AssertionMethodNeedsAttestationKey {
+            envelope_type,
+            principal_did,
+        }) => {
+            return reject_with(
+                &doc,
+                RejectReason::TaskFailed {
+                    reason: format!(
+                        "vault/sign-trust-task:policyDeny — {principal_did} is a key-role identity \
+                         (key assurance level 2 or higher): a `{envelope_type}` document is signed \
+                         for assertionMethod, which lists only its attestation keys, and a vault \
+                         entry never signs with an attestation key (VTI-VTA-009, VTI-KEY-081). \
+                         Approve with an identity at level 1, or with a client that holds its own key"
+                    ),
+                    details: Some(serde_json::json!({
+                        "envelopeType": envelope_type,
+                        "principalDid": principal_did,
+                        "proofPurpose": "assertionMethod",
+                    })),
+                },
+            );
+        }
         Err(SignTrustTaskError::App(e)) => return app_error_to_reject(&doc, e),
     };
 
@@ -2315,6 +2337,19 @@ pub(super) async fn handle_sign_trust_task(
         "vault/sign-trust-task: signed"
     );
 
+    // The method the proof names, beside the key the entry names: they differ
+    // where the identity signs with another key now
+    // (`operations::vault::entry_signing_key`, which also writes a
+    // `vault.entry_key_followed` row then).
+    let signing_method = signed.signed["proof"]["verificationMethod"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let entry_key = match &stored.secret {
+        VaultSecret::DidSelfIssued { signing_key_id, .. }
+        | VaultSecret::DidcommPeer { signing_key_id, .. } => Some(signing_key_id.as_str()),
+        _ => None,
+    };
     // The durable row, before the signature leaves (VTI-VTA-006: what was
     // signed, for which caller, under which authority). The dispatch spine
     // writes every other vault row after the handler returns, best effort; by
@@ -2331,12 +2366,14 @@ pub(super) async fn handle_sign_trust_task(
         Some(super::helpers::TRANSPORT_TRUST_TASK),
         Some(&stored.entry.context_id),
         Some(&format!(
-            "envelope id={} type={} recipient={} principal={} purpose={}",
+            "envelope id={} type={} recipient={} principal={} purpose={} key={} entry_key={}",
             str_field("id"),
             str_field("type"),
             str_field("recipient"),
             signed.principal_did,
             signed.proof_purpose.as_str(),
+            signing_method,
+            entry_key.unwrap_or_default(),
         )),
     )
     .await

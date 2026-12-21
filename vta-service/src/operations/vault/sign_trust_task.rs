@@ -60,6 +60,19 @@ pub enum SignTrustTaskError {
     ExpiresAtNotRfc3339 { value: String },
     /// `expiresAt` is in the past.
     Expired { value: String },
+    /// The envelope's type is signed for `assertionMethod`, and the principal
+    /// is a key-role identity, whose `assertionMethod` lists only its
+    /// `attestation` keys. This door may not sign with one: an `attestation`
+    /// key signs only material parsed as an attestation artefact under a
+    /// capability gating that (VTI-VTA-009), and a Trust Task document is
+    /// `operational` material (VTI-KEY-081). Refused before any key is
+    /// loaded, as a policy answer rather than a custody alert.
+    AssertionMethodNeedsAttestationKey {
+        /// The envelope's `type`.
+        envelope_type: String,
+        /// The principal DID.
+        principal_did: String,
+    },
     /// Internal failure (key load, sign, serialise).
     App(AppError),
 }
@@ -178,22 +191,60 @@ pub async fn sign_envelope(
         ProofPurpose::AssertionMethod => crate::operations::persona::Relationship::AssertionMethod,
         _ => crate::operations::persona::Relationship::Authentication,
     };
-    let signing_key_id =
-        super::entry_signing_key_id(persona, &principal_did, &signing_key_id, relationship).await?;
+    let chosen =
+        super::entry_signing_key(persona, &principal_did, &signing_key_id, relationship).await?;
 
-    // Sign with the key in custody. The proof's verificationMethod kid IS the
-    // key record's id.
+    // Custody first (rule 7): a key outside the entry's context is refused,
+    // audited, whatever the purpose.
+    crate::operations::key_custody::require_referenced_key_in_scope(
+        keys_ks,
+        &chosen.key_id,
+        entry_context_id,
+        audit,
+        "internal:vault-sign-trust-task",
+        "vault-sign-trust-task",
+    )
+    .await?;
+    // A key-role identity's `assertionMethod` key is an `attestation` key,
+    // which this door never signs with (VTI-VTA-009, VTI-KEY-081). Say so
+    // before the role gate refuses it as a custody alert.
+    if relationship == crate::operations::persona::Relationship::AssertionMethod
+        && crate::operations::dids::role_keys::binding(keys_ks, &chosen.key_id)
+            .await?
+            .is_some_and(|b| b.role == "attestation")
+    {
+        return Err(SignTrustTaskError::AssertionMethodNeedsAttestationKey {
+            envelope_type: envelope_obj
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            principal_did,
+        });
+    }
+
+    // Sign with the key in custody. The proof names the method the
+    // principal's document lists the key under.
     let signer = super::load_entry_signer(
         keys_ks,
         imported_ks,
         contexts_ks,
         engine,
         audit,
-        &signing_key_id,
+        &chosen.key_id,
         entry_context_id,
         super::EntrySigningPurpose::SignTrustTask,
     )
-    .await?;
+    .await?
+    .with_verification_method(chosen.verification_method.clone());
+    super::audit_entry_key_followed(
+        audit,
+        entry_context_id,
+        &signing_key_id,
+        &chosen,
+        super::EntrySigningPurpose::SignTrustTask,
+    )
+    .await;
     let proof = affinidi_data_integrity::DataIntegrityProof::sign(
         unsigned_envelope,
         &signer,
