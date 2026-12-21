@@ -774,7 +774,7 @@ async fn an_own_pq_posture_accepts_a_request_with_a_verifying_ml_dsa_proof_set()
     let (did, _) = h.create(&sa).await;
     h.state.config.write().await.crypto.posture =
         Some(vti_common::config::CryptoPostureSetting::Pq);
-    let peer = vta_sdk::did_peer::mint_pq_client_peer().unwrap();
+    let peer = vta_sdk::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
     let auth = auth_as(&peer.did, Role::Admin, &[]);
     let payload = json!({ "did": did, "posture": "hybrid", "dryRun": true });
 
