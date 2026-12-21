@@ -58,6 +58,11 @@ pub(crate) struct PartyCrypto {
     pub posture_gaps: Vec<String>,
     /// One line for an operator, naming the fix when there is one.
     pub verdict: String,
+    /// Whether this pnm has `pnm did-mgmt dids upgrade`, so the human
+    /// rendering's next steps name it only when it parses. Not part of the
+    /// `--json` document.
+    #[serde(skip)]
+    pub upgrade_command_available: bool,
 }
 
 /// [`affinidi_did_common::posture::PqCapabilities`], serializable.
@@ -71,7 +76,7 @@ pub(crate) struct PqOffer {
 }
 
 impl PqOffer {
-    fn channels(&self) -> Vec<&'static str> {
+    pub(crate) fn channels(&self) -> Vec<&'static str> {
         [
             (self.tsp, "TSP"),
             (self.didcomm, "DIDComm"),
@@ -83,7 +88,7 @@ impl PqOffer {
         .collect()
     }
 
-    fn any(&self) -> bool {
+    pub(crate) fn any(&self) -> bool {
         self.didcomm || self.tsp || self.signing || self.attestation
     }
 }
@@ -103,7 +108,7 @@ pub(crate) enum Protection {
 }
 
 impl Protection {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Protection::Hybrid => "hybrid",
             Protection::Classical => "classical",
@@ -121,6 +126,10 @@ pub(crate) struct Leg {
     pub leg: &'static str,
     pub protection: Protection,
     pub reason: String,
+    /// The reason in a few words, for the human rendering's "This run" rows.
+    /// Not part of the `--json` document, whose `reason` is the full one.
+    #[serde(skip)]
+    pub summary: String,
 }
 
 /// pnm's own session identity.
@@ -290,6 +299,7 @@ pub(crate) fn summarize_party(doc: &Document, upgrade_command_available: bool) -
         pq,
         posture_gaps,
         verdict: String::new(),
+        upgrade_command_available,
     };
     party.verdict = party_verdict(&party, upgrade_command_available);
     party
@@ -361,10 +371,11 @@ pub(crate) fn didcomm_leg(
 ) -> Leg {
     let s = sender.map(opts_into_hybrid_didcomm);
     let r = recipient.map(opts_into_hybrid_didcomm);
-    let (protection, reason) = match (s, r) {
+    let (protection, reason, summary) = match (s, r) {
         (Some(true), Some(true)) => (
             Protection::Hybrid,
             "both ends publish ML-KEM with didcomm/v2;env=pq-hybrid".to_string(),
+            "both ends publish ML-KEM".to_string(),
         ),
         (_, Some(false)) => (
             Protection::Classical,
@@ -372,6 +383,7 @@ pub(crate) fn didcomm_leg(
                 "the {recipient_name} publishes no hybrid DIDComm key \
                  (ML-KEM-1024 + didcomm/v2;env=pq-hybrid)"
             ),
+            format!("{recipient_name} publishes no hybrid DIDComm key"),
         ),
         (Some(false), Some(true)) => (
             Protection::Classical,
@@ -380,20 +392,24 @@ pub(crate) fn didcomm_leg(
                  key with a pq-hybrid DIDComm service (raise: pnm auth upgrade-pq, which mints \
                  an identity with ML-DSA-65 and ML-KEM-1024)"
             ),
+            "your pnm identity has no ML-KEM key".to_string(),
         ),
         (None, _) => (
             Protection::Unknown,
+            "your pnm identity's DID did not resolve".to_string(),
             "your pnm identity's DID did not resolve".to_string(),
         ),
         (_, None) => (
             Protection::Unknown,
             format!("the {recipient_name}'s DID did not resolve"),
+            format!("{recipient_name}'s DID did not resolve"),
         ),
     };
     Leg {
         leg,
         protection,
         reason,
+        summary,
     }
 }
 
@@ -423,15 +439,17 @@ pub(crate) fn tsp_leg(vta: Option<&Document>, client: Option<&Document>) -> Leg 
     use affinidi_tsp::message::direct::SignatureScheme;
     use affinidi_tsp::vid::{sender_signing_scheme, vid_keys};
 
-    let leg = |protection, reason: String| Leg {
+    let leg = |protection, reason: String, summary: &str| Leg {
         leg: "tsp-vta",
         protection,
         reason,
+        summary: summary.to_string(),
     };
     let Some(doc) = vta else {
         return leg(
             Protection::Unknown,
             "the VTA's DID did not resolve".to_string(),
+            "VTA's DID did not resolve",
         );
     };
     let keys = match vid_keys(doc.id.as_ref(), doc) {
@@ -440,6 +458,7 @@ pub(crate) fn tsp_leg(vta: Option<&Document>, client: Option<&Document>) -> Leg 
             return leg(
                 Protection::Refused,
                 format!("the VTA's TSP keys could not be read: {e}"),
+                "VTA's TSP keys could not be read",
             );
         }
     };
@@ -451,6 +470,7 @@ pub(crate) fn tsp_leg(vta: Option<&Document>, client: Option<&Document>) -> Leg 
         return leg(
             Protection::Refused,
             "the VTA publishes no TSP encryption key".to_string(),
+            "VTA publishes no TSP encryption key",
         );
     };
     if require_pq && !seal.is_post_quantum() {
@@ -459,6 +479,7 @@ pub(crate) fn tsp_leg(vta: Option<&Document>, client: Option<&Document>) -> Leg 
             "post-quantum TSP is required (posture pq), but the VTA offers no \
              MLKEM768-X25519 key to seal to"
                 .to_string(),
+            "posture pq, but VTA has no MLKEM768-X25519 key",
         );
     }
     let receiver_posture = if own == CryptoPosture::Pq {
@@ -476,6 +497,7 @@ pub(crate) fn tsp_leg(vta: Option<&Document>, client: Option<&Document>) -> Leg 
                     "{e}: pnm's TSP sender signs Ed25519 only (its ML-DSA-65 key signs Trust \
                      Task proofs, not messages)"
                 ),
+                "posture pq, but pnm's TSP sender signs Ed25519 only",
             );
         }
     };
@@ -483,6 +505,7 @@ pub(crate) fn tsp_leg(vta: Option<&Document>, client: Option<&Document>) -> Leg 
         leg(
             Protection::Hybrid,
             format!("sealed to the VTA's MLKEM768-X25519 key, signed {signature}"),
+            &format!("sealed to MLKEM768-X25519, signed {signature}"),
         )
     } else {
         leg(
@@ -491,6 +514,7 @@ pub(crate) fn tsp_leg(vta: Option<&Document>, client: Option<&Document>) -> Leg 
                 "the VTA's TSP encryption key is X25519 (it publishes no MLKEM768-X25519 key, or \
                  its TSP service names the X25519 one); signed {signature}"
             ),
+            "VTA's TSP key is X25519",
         )
     }
 }
@@ -530,112 +554,6 @@ pub(crate) fn client_crypto(
         pq_hybrid_didcomm,
         verdict,
     }
-}
-
-fn join_or_none(v: &[String]) -> String {
-    if v.is_empty() {
-        "none".to_string()
-    } else {
-        v.join(", ")
-    }
-}
-
-/// The human rendering of the section (without its heading), as lines.
-pub(crate) fn render_lines(s: &CryptoSummary) -> Vec<String> {
-    let mut out = Vec::new();
-    let parties: Vec<(&str, &PartyCrypto)> =
-        [("VTA", s.vta.as_ref()), ("Mediator", s.mediator.as_ref())]
-            .into_iter()
-            .filter_map(|(n, p)| p.map(|p| (n, p)))
-            .collect();
-    if !parties.is_empty() {
-        let row = |label: &str, cells: Vec<String>| {
-            let mut line = format!("  {label:<13}");
-            for c in cells {
-                line.push_str(&format!(" {c:<34}"));
-            }
-            line.trim_end().to_string()
-        };
-        out.push(row(
-            "",
-            parties.iter().map(|(n, _)| n.to_string()).collect(),
-        ));
-        out.push(row(
-            "Level",
-            parties
-                .iter()
-                .map(|(_, p)| match p.key_assurance_level {
-                    Some(1) => "1 (single key)".to_string(),
-                    Some(n) => format!("{n} (key roles)"),
-                    None => "unreadable".to_string(),
-                })
-                .collect(),
-        ));
-        out.push(row(
-            "Posture",
-            parties
-                .iter()
-                .map(|(_, p)| match p.declared_posture {
-                    Some(d) if d != p.effective_posture => {
-                        format!("{} (declares {d})", p.effective_posture)
-                    }
-                    Some(_) => p.effective_posture.to_string(),
-                    None => format!("{} (undeclared)", p.effective_posture),
-                })
-                .collect(),
-        ));
-        out.push(row(
-            "Key agreement",
-            parties
-                .iter()
-                .map(|(_, p)| join_or_none(&p.key_agreement))
-                .collect(),
-        ));
-        out.push(row(
-            "Signing",
-            parties
-                .iter()
-                .map(|(_, p)| join_or_none(&p.signing))
-                .collect(),
-        ));
-        out.push(row(
-            "PQ offered",
-            parties
-                .iter()
-                .map(|(_, p)| {
-                    let c = p.pq.channels();
-                    if c.is_empty() {
-                        "none".to_string()
-                    } else {
-                        c.join(", ")
-                    }
-                })
-                .collect(),
-        ));
-        for (name, p) in &parties {
-            out.push(format!("  {name:<13} {}", p.verdict));
-        }
-    }
-    if !s.legs.is_empty() {
-        out.push("  Legs used by this run:".to_string());
-        for l in &s.legs {
-            let name = match l.leg {
-                "tsp-vta" => "TSP → VTA",
-                "didcomm-vta" => "DIDComm → VTA",
-                "didcomm-mediator" => "DIDComm → mediator",
-                other => other,
-            };
-            out.push(format!(
-                "    {name:<20} {:<9} {}",
-                l.protection.as_str(),
-                l.reason
-            ));
-        }
-    }
-    if let Some(c) = &s.client {
-        out.push(format!("  {:<13} {}", "pnm identity", c.verdict));
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1034,6 +952,7 @@ mod tests {
                 leg: "tsp-vta",
                 protection: Protection::Classical,
                 reason: "X25519 HPKE, Ed25519".to_string(),
+                summary: String::new(),
             }],
             client: Some(client_crypto("did:key:z6Mk", false, None)),
         };
@@ -1044,8 +963,10 @@ mod tests {
         assert_eq!(v["mediator"]["keyAgreement"], json!(["X25519"]));
         assert_eq!(v["legs"][0]["protection"], "classical");
         assert_eq!(v["client"]["postQuantum"], false);
-        let text = render_lines(&s).join("\n");
-        assert!(text.contains("ML-KEM-1024"), "{text}");
-        assert!(text.contains("TSP → VTA"), "{text}");
+        assert!(
+            v["vta"].get("upgradeCommandAvailable").is_none()
+                && v["legs"][0].get("summary").is_none(),
+            "the human-only fields stay out of the JSON document: {v}"
+        );
     }
 }
