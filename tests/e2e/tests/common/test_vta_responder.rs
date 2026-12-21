@@ -451,7 +451,8 @@ async fn run_dispatch_loop<F>(
                 &reply_msg,
                 &sender,
                 Some(&responder_did),
-                Some(&responder_did),
+                // Authcrypt only, as the VTA replies (`vti_common::didcomm_pack`).
+                None,
             )
             .await
         {

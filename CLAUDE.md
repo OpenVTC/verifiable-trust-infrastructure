@@ -562,7 +562,7 @@ before changing the flow.** When adding a flow, add its entry there and a
 line here.
 
 - **`vta-service/CLAUDE.md`**: VTA first-boot setup; Mediator connection; Delivery receipts and waking a device through its mediator; Admin credential cold-start; Deferred VTA-DID setup; TEE Mode B bootstrap; DIDComm challenge-response auth; Context + context-admin bootstrap; Provision-integration; Runtime service management; Sealed-transfer envelope format; Signing oracle; Cryptographic posture (`vta/dids/posture/set`); Held-key guard; Approvals + task consent; External accounts; Room revocation; Room retirement (`rooms/owner/retire`); Hidden-vetting PCS engine; Witnessed party; Vault archival lifecycle; Backup / restore; Promote a serverless DID to a server-managed one; Provision a DID into a specific hosting domain; DID template management; A room's own profile; Room records: provenance, retention and prune, the epoch floor; Post-quantum member DIDs in `rooms/*`; Watching rooms for a client (`rooms/keys/watch`); Room scope on an ACL entry (`ext["org.openvtc.rooms"]`); A member's read marker (`rooms/keys/read-marker`); Held notifications (and deposit); Collection for the principal's identifiers (claims, per-context setting, operator suspension); The member's calendar (`vta/calendar/*`: sync, reminders, feeds, receipts); Calendar connectors (`vta/calendar/connectors/*`: Google, Microsoft by a redirect or a device code, CalDAV, busy time from a private iCal address); Events hosted by a person (`vta/events/*`); Finding a time with contacts (`vta/findtime/*`); HCP provider (`hcp/*`, feature `hcp`).
-- **`vtc-service/CLAUDE.md`**: first-boot setup; community-owned rooms; room file migration; member directory; community groups; administrator action list; member portal; direct admission; trusted witnesses; step-up: passkeys and approver devices; role-based administration; admin console live channel; git namespaces; capability modules; community elections; community boards; member badges; community events; booking pages; bookable resources; notifications: the election notice, receiving, the administrators' view and relay decisions.
+- **`vtc-service/CLAUDE.md`**: first-boot setup; the link to its VTA (health); community-owned rooms; room file migration; member directory; community groups; administrator action list; member portal; direct admission; trusted witnesses; step-up: passkeys and approver devices; role-based administration; admin console live channel; git namespaces; capability modules; community elections; community boards; member badges; community events; booking pages; bookable resources; notifications: the election notice, receiving, the administrators' view and relay decisions.
 - **`vti-witness/CLAUDE.md`**: Witness host service.
 
 ## Runtime guards to preserve
@@ -578,6 +578,16 @@ These are load-bearing — know they exist before adjusting nearby code.
   yet moved (certificate requests, Trust Task and holder proofs, rooms, voting,
   `did:webvh` updates) are listed in `vta-signing/README.md`.
 
+- **DIDComm is sent authcrypt only, never sign-then-encrypt.** Pack through
+  `vti_common::didcomm_pack::pack_authcrypt`, never `pack_encrypted(.., Some(from),
+  Some(signer))`: DIDComm v2.1 says `authcrypt(sign(plaintext))` "SHOULD NOT be
+  emitted", and its plaintext is a JWS with no `from`, which a receiver binding
+  `from` to the authcrypt `skid` refuses — the browser wallet's JS library did,
+  after the messaging SDK began honouring `sign_by` (0.57, #3377). Authcrypt
+  already authenticates the sender. A flow that needs third-party provable
+  origin uses `anoncrypt(sign(plaintext))` (no sender, a signer).
+  `vta-service/tests/it/authcrypt_only_census.rs` enforces it workspace-wide,
+  in both test binaries (`vtc-service` includes it by path).
 - **Never test `allowed_contexts.is_empty()`.** An empty context list on
   an ACL entry means *unrestricted* for `Role::Admin` and *authorized
   nowhere* for every other role, so any check that omits the role gets

@@ -161,6 +161,11 @@ pub struct DIDCommBridge {
     /// [`Self::end_session`]): the supervisor's inbound loop ends when it is
     /// cancelled, tears the session down and reconnects.
     session_end: RwLock<Option<tokio_util::sync::CancellationToken>>,
+    /// Replies to requests whose session ended before they were sent — a
+    /// request that replaced this VTA's own keys ends the session it arrived
+    /// on (VTI-KEY-125) — held for the next session to send
+    /// ([`crate::held_replies`]).
+    held_replies: crate::held_replies::HeldReplies,
 }
 
 impl DIDCommBridge {
@@ -174,7 +179,14 @@ impl DIDCommBridge {
             #[cfg(test)]
             pretend_sender: RwLock::new(None),
             session_end: RwLock::new(None),
+            held_replies: crate::held_replies::HeldReplies::default(),
         }
+    }
+
+    /// The replies held for the next mediator session
+    /// ([`crate::held_replies`]).
+    pub fn held_replies(&self) -> &crate::held_replies::HeldReplies {
+        &self.held_replies
     }
 
     /// Start the end signal of the session just published
@@ -685,11 +697,10 @@ impl DIDCommBridge {
             builder = builder.expires_time(now + secs);
         }
         let msg = builder.finalize();
-        let (packed, _meta) = inner
-            .atm
-            .pack_encrypted(&msg, recipient, Some(&inner.vta_did), Some(&inner.vta_did))
-            .await
-            .map_err(|e| bad_gateway_error(format!("failed to pack message: {e}")))?;
+        let packed =
+            vti_common::didcomm_pack::pack_authcrypt(&inner.atm, &msg, recipient, &inner.vta_did)
+                .await
+                .map_err(|e| bad_gateway_error(format!("failed to pack message: {e}")))?;
         Ok((msg_id, packed.into_bytes()))
     }
 

@@ -69,8 +69,17 @@ impl VtaClient {
 const DIDS_TT_TIMEOUT: u64 = 30;
 
 /// Round-trip timeout (seconds) for a posture change, which mints keys and
-/// may publish an entry.
-const POSTURE_TT_TIMEOUT: u64 = 120;
+/// may publish an entry. Long enough for a change to the VTA's own DID: that
+/// ends the VTA's mediator session (VTI-KEY-125), and the answer, held by the
+/// VTA, arrives once it has reconnected with its new keys — which the
+/// mediator may hold off for its DID cache's lifetime (five minutes by
+/// default).
+const POSTURE_TT_TIMEOUT: u64 = OWN_KEY_CHANGE_TT_TIMEOUT;
+
+/// Round-trip timeout (seconds) for a change that may replace the VTA's own
+/// keys: the mediator's default DID cache lifetime (300 s) and a minute for
+/// the VTA's reconnect.
+const OWN_KEY_CHANGE_TT_TIMEOUT: u64 = 360;
 
 /// What [`VtaClient::set_did_posture`] asks for
 /// (`vta/dids/posture/set/1.1`, or 1.0 of a VTA without it; CONVENTIONS §21).
@@ -136,8 +145,9 @@ impl PostureRequest {
 }
 
 /// Round-trip timeout (seconds) for a level raise, which mints a key for
-/// every role and may publish an entry.
-const UPGRADE_TT_TIMEOUT: u64 = 120;
+/// every role and may publish an entry; as [`POSTURE_TT_TIMEOUT`], long
+/// enough for the answer to a raise of the VTA's own identity.
+const UPGRADE_TT_TIMEOUT: u64 = OWN_KEY_CHANGE_TT_TIMEOUT;
 
 /// What [`VtaClient::upgrade_did`] asks for (`vta/dids/upgrade/1.5`, or 1.3
 /// of a VTA without it; CONVENTIONS §3.5): raise an identity's key assurance

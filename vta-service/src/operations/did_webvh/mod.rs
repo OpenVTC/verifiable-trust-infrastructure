@@ -71,6 +71,7 @@ pub use update::{
 pub(crate) use update::{ml_kem_1024_report, publishes_xwing_key_agreement};
 /// Deactivating a single-key identity (VTI-KEY-064), for `rooms/owner/retire`.
 pub mod deactivation {
+    pub(crate) use super::update::{DeactivateFailure, deactivate_classified};
     pub use super::update::{
         Deactivated, NotDeactivatable, check_deactivatable, deactivate, publish_deactivation,
     };

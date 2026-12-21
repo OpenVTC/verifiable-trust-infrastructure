@@ -1778,7 +1778,16 @@ async fn make_draft(
             Err(ce::identity::MintFailure::Local(e)) => return Err(DraftRefusal::App(e)),
         }
     }
-    ce::put_event(&state.events_ks, &ev).await?;
+    if let Err(e) = ce::put_event(&state.events_ks, &ev).await {
+        crate::groups::identity::abandon_authority(
+            state,
+            ev.identity.as_ref().map(|i| &i.authority),
+        )
+        .await;
+        return Err(e.into());
+    }
+    crate::groups::identity::confirm_authority(state, ev.identity.as_ref().map(|i| &i.authority))
+        .await;
     // VTI-EVT-070: the creator is the first host. A member is appointed, so they keep hosting
     // whatever happens to their calendar authority; a creator who is no member (an
     // administrator) hosts through that authority alone, since an appointment granted by
@@ -3200,6 +3209,7 @@ async fn register_as(
         persona: partner && who.persona && !who.guest && who.partner.is_none(),
         checked_in: prior.as_ref().and_then(|r| r.checked_in.clone()),
         ticket: prior.as_ref().and_then(|r| r.ticket.clone()),
+        ticket_slot: prior.as_ref().and_then(|r| r.ticket_slot),
         occurrence: original.map(str::to_string),
         occurrence_check_ins: prior
             .as_ref()
@@ -4988,7 +4998,29 @@ async fn handle_split(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         copy.registration_id = ce::new_registration_id();
         copy.event_id = next.event_id.clone();
         copy.occurrence = target;
+        // The copy holds no ticket and no recorded slot: it is issued one of its own.
+        // A ticket slot has one owner and never passes to another registration (a copied
+        // series-wide registration keeps its own on the original).
         copy.ticket = None;
+        copy.ticket_slot = None;
+        // A moved per-occurrence registration's original goes below, so before anything
+        // is written it gives up what it holds: its live ticket is revoked (else it would
+        // verify until the old event ends beside the copy's), and a recorded slot is set
+        // (the VTA may have signed a ticket naming it). Each bit lands before the record
+        // changes, so an in-flight issue stores nothing live and a failed removal leaves
+        // no second registration naming the slot.
+        if reg.occurrence.is_some()
+            && (reg.ticket_slot.is_some() || reg.ticket.as_ref().is_some_and(|t| !t.revoked))
+        {
+            let mut given_up = reg.clone();
+            if let Some(t) = given_up.ticket.as_mut() {
+                tri!(&doc, ce::tickets::revoke(state, t).await);
+            }
+            if let Some(slot) = given_up.ticket_slot.take() {
+                tri!(&doc, ce::tickets::keep_unowed_slot(state, slot).await);
+            }
+            tri!(&doc, ce::put_registration(ks, &given_up).await);
+        }
         copy.event_sequence = 0;
         copy.updated_at = now;
         copy.occurrence_check_ins = reg
@@ -5496,35 +5528,14 @@ async fn handle_ticket(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTa
             // the sweeper; the sweeper remains the retry owner.
             let now = SystemTime::now();
             match ce::tickets::issue(state, &seen.ev, &reg, now).await {
-                Ok(t) => {
-                    let _guard = ce::WRITE_LOCK.lock().await;
-                    let ks = &state.events_ks;
-                    match tri!(&doc, ce::get_registration(ks, id, &reg.slot()).await) {
-                        Some(mut fresh)
-                            if fresh.status == RegStatus::Going && fresh.ticket.is_none() =>
-                        {
-                            fresh.ticket = Some(t.clone());
-                            fresh.updated_at = now;
-                            tri!(&doc, ce::put_registration(ks, &fresh).await);
-                            t
-                        }
-                        Some(fresh) if fresh.ticket.as_ref().is_some_and(|x| !x.revoked) => {
-                            let mut spare = t;
-                            tri!(&doc, ce::tickets::revoke(state, &mut spare).await);
-                            fresh.ticket.clone().expect("checked")
-                        }
-                        _ => {
-                            let mut spare = t;
-                            tri!(&doc, ce::tickets::revoke(state, &mut spare).await);
-                            return reject_with(
-                                &doc,
-                                RejectReason::Unavailable { retry_after: None },
-                            );
-                        }
+                Ok(t) => match tri!(&doc, ce::tickets::keep(state, &reg, t, now).await) {
+                    ce::tickets::Kept::Stored(t) | ce::tickets::Kept::Existing(t) => t,
+                    _ => {
+                        return reject_with(&doc, RejectReason::Unavailable { retry_after: None });
                     }
-                }
-                Err(why) => {
-                    tracing::warn!(event = %id, why, "a ticket could not be issued on request");
+                },
+                Err(e) => {
+                    tracing::warn!(event = %id, error = %e, "a ticket could not be issued on request");
                     return reject_with(&doc, RejectReason::Unavailable { retry_after: None });
                 }
             }

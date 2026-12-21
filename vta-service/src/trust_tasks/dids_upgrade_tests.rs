@@ -3262,6 +3262,82 @@ mod own_identity {
         }
     }
 
+    /// VTI-KEY-125: a raise of the VTA's own identity ends the mediator
+    /// session its request arrived on, and its answer is not dropped. Sent on
+    /// that session's transport — as the TSP inbound handler sends it — it
+    /// is held; the next session delivers it once, to the caller, as
+    /// dispatched: signed by the new operational key, the key of the version
+    /// the caller resolves, never by a retired one.
+    #[cfg(feature = "tsp")]
+    #[tokio::test]
+    async fn the_answer_to_an_own_raise_over_messaging_reaches_the_caller_on_the_next_session() {
+        use crate::messaging::service::{TspReplySent, send_tsp_reply_or_hold};
+        let h = H::new().await;
+        let did = own_level_one(&h, true, None).await;
+        let bridge = h.state.didcomm_bridge.clone();
+        let (transport, _) = crate::messaging::tsp_transport::tests::offline_transport().await;
+        let first = bridge.begin_session();
+        let session = transport.clone().ending_with(Some(first.clone()));
+
+        let (_, b) = raise_own(
+            &h,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+        )
+        .await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+        assert!(
+            first.is_cancelled(),
+            "the raise ended the session it arrived on"
+        );
+
+        // The reply, signed as the messaging path signs it, sent on the
+        // session the request arrived on: held, not dropped.
+        let reply = crate::trust_tasks::sign_response(
+            &h.state,
+            crate::trust_tasks::TrustTaskOutcome {
+                status: axum::http::StatusCode::OK,
+                body: serde_json::to_vec(&b).unwrap(),
+                restart: false,
+            },
+        )
+        .await;
+        let operator = "did:key:z6MkOperatorOperatorOperatorOperatorOperator";
+        let sent = send_tsp_reply_or_hold(&session, bridge.held_replies(), operator, &reply.body)
+            .await
+            .expect("held, not failed");
+        assert_eq!(sent, TspReplySent::Held);
+        assert_eq!(bridge.held_replies().len(), 1);
+
+        // The next session delivers it, once.
+        let second = bridge.begin_session();
+        let delivered = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = delivered.clone();
+        let n = crate::held_replies::deliver(
+            bridge.held_replies(),
+            || !second.is_cancelled(),
+            move |to, body| {
+                seen.lock().unwrap().push((to, body));
+                async { Ok(()) }
+            },
+            |_, _| async { panic!("the answer was a TSP reply") },
+        )
+        .await;
+        assert_eq!(n, 1);
+        assert!(bridge.held_replies().is_empty());
+        let delivered = delivered.lock().unwrap().clone();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].0, operator);
+        assert_eq!(delivered[0].1, reply.body, "the reply as dispatched");
+        let doc: Value = serde_json::from_slice(&delivered[0].1).unwrap();
+        assert_eq!(doc["payload"]["outcome"], "applied", "{doc}");
+        let new_auth = auth_id(&did, &h.document(&did).await);
+        assert_eq!(
+            doc["proof"]["verificationMethod"].as_str(),
+            Some(new_auth.as_str()),
+            "signed by the key the published version lists: {doc}"
+        );
+    }
+
     /// The length of every `proof` array in `v`.
     fn proof_sets(v: &Value) -> Vec<usize> {
         let mut out = Vec::new();

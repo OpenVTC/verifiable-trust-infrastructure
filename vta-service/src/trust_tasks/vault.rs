@@ -1552,11 +1552,10 @@ pub(super) async fn handle_purge(
 /// 5. Cap TTL at 60 s (the maintainer-policy ceiling; client
 ///    `ttlSecondsHint` is honoured up to that cap).
 /// 6. Build a DIDComm `Message` carrying the `VaultSecret` JSON as
-///    body. Pack via `atm.pack_encrypted(msg, recipient=auth.did,
-///    signer=vta_did, key_holder=vta_did)` — ATM resolves the
-///    consumer's X25519 keyAgreement from their DID document
-///    (cached on `state.did_resolver`) and signs with the VTA's
-///    pre-loaded secrets resolver.
+///    body. Authcrypt it from the VTA to `auth.did`
+///    (`vti_common::didcomm_pack::pack_authcrypt`, never signed first) —
+///    ATM resolves the consumer's X25519 keyAgreement from their DID
+///    document (cached on `state.did_resolver`).
 /// 7. Update the stored entry's `last_used_at` (NOT a version bump
 ///    — that's reserved for user-visible mutations; `last_used_at`
 ///    is server-managed metadata).

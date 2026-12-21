@@ -521,7 +521,7 @@ fn read<R: DeserializeOwned>(task: &str, answer: Value) -> Result<R, String> {
 
 fn holder_error(task: &str, e: HolderError) -> String {
     match e {
-        HolderError::Unavailable(m) => format!("{task}: {m}"),
+        HolderError::Unavailable(m) | HolderError::NoAnswer(m) => format!("{task}: {m}"),
         HolderError::Refused { code, message } => {
             format!("{task}: the community's VTA refused: {code} {message}")
         }

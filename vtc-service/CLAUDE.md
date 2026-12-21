@@ -20,7 +20,7 @@ Rust workspace for **Verifiable Trust Communities (VTC)**. A VTC manages a commu
 
 ## Key Differences from VTA
 
-- **VTC isn't the key authority.** The VTA mints the integration DID + signing keys; the VTC stores the bundle in `secrets`. Every credential it issues goes through `credentials::Issuer` (`sign_held` for an identity the VTA holds), chosen by the DID's own declared key assurance level: level 1 signs locally (cached-locally pattern, bytes unchanged); level 2 or 3 asks the VTA through `vta/dids/attest` (VTI-KEY-080, 110, 111) and never falls back to the local operational key. `tests/it/issuer_census.rs` fails on a site that bypasses it. The level only goes up: the highest read per DID is recorded (`community` keyspace, `key_assurance_floor:`) and never undercut by a later read; a raise calls `IssuanceContext::refresh`. Status lists are signed on change, bound to the issuer's DID, level and attestation keys, and served as stored without signing or waiting (`status_list::publish`); never hold the status-list lock across a signature — reserve the slot (`status_list::reserve`), sign outside, and on failure `status_list::settle_unissued` — release only a definitive refusal, keep (never reuse, bit set, counted in `keptSlots`, alerted) a slot the VTA may have signed for (`Issuer::vta_signatures`, `AttestFailure::may_have_signed`); on success call `status_list::confirm_issued` only after the slot's owner (member `status_list_index`, invitation `slot`) is stored — a reservation left unsettled is kept by the boot sweep (`status_list::pending`). Floors are recorded only for the community's own DID and did:webvh / did:webs / did:scid (`issuer::floor_recordable`, never did:web), seeded at setup and merged up on restore. No BIP-32 here.
+- **VTC isn't the key authority.** The VTA mints the integration DID + signing keys; the VTC stores the bundle in `secrets`. Every credential it issues goes through `credentials::Issuer` (`sign_held` for an identity the VTA holds), chosen by the DID's own declared key assurance level: level 1 signs locally (cached-locally pattern, bytes unchanged); level 2 or 3 asks the VTA through `vta/dids/attest` (VTI-KEY-080, 110, 111) and never falls back to the local operational key. `tests/it/issuer_census.rs` fails on a site that bypasses it. The level only goes up: the highest read per DID is recorded (`community` keyspace, `key_assurance_floor:`) and never undercut by a later read; a raise calls `IssuanceContext::refresh`. Status lists are signed on change, bound to the issuer's DID, level and attestation keys, and served as stored without signing or waiting (`status_list::publish`); never hold the status-list lock across a signature — reserve the slot (`status_list::reserve`), sign outside, and on failure `status_list::settle_unissued` — release only a definitive refusal, keep (never reuse, bit set, counted in `keptSlots`, alerted) a slot the VTA may have signed for (`Issuer::vta_signatures`, `AttestFailure::may_have_signed`); on success call `status_list::confirm_issued` only after the slot's owner is stored — a reservation left unsettled is kept by the boot sweep (`status_list::pending`) unless a record in `SlotOwners` names it (member, invitation, endorsement / vetter-grant row, a registration's `ticket_slot`, group or event-identity authority): a new caller of `reserve` adds its record there. A ticket's slot is reserved and recorded on its registration before signing and reused by every attempt (set its bit once no longer owed, and clear the record only after the flip lands; a recorded slot whose bit is already set is given up, never reused; it never passes to another registration — `series/split` gives a moved one's up and revokes its held ticket first); the boot sweep counts a stored ticket's slot too; the events sweeper records as revoked (and reissues, if owed) a held ticket whose bit is set though its record says live, healing any flip-then-write crash; only a ticket in the slot still recorded is stored (`tickets::keep`). Only `HolderError::NoAnswer` (the transport gave no answer) ends a sweep pass; a ticket's own failure backs off alone. Floors are recorded only for the community's own DID and did:webvh / did:webs / did:scid (`issuer::floor_recordable`, never did:web), seeded at setup and merged up on restore. No BIP-32 here.
 - **Audience-isolated JWTs.** `aud = "VTC"`; cross-audience tokens are rejected.
 - **Default port** 8200 (VTA uses 8100).
 - **Twenty-odd keyspaces**, not the original two: `acl`, `sessions`, `members`, `community`, `policies`, `active_policies`, `audit`, `audit_key`, `install`, `passkey`, `status_lists`, `relationships`, `relationships_by_did`, `endorsement_types`, `endorsements`, `join_requests`, `sync_queue`, `sync_cursor`, `registry_records`, `config`, plus the website filesystem. The full live list is the keyspace fields on `AppState` in `src/server.rs`.
@@ -317,6 +317,47 @@ When adding a flow, add it here and a line to the root index.
 - **Docs**: `docs/03-vtc/non-interactive-setup.md`,
   `docs/03-vtc/getting-started.md`,
   `docs/03-vtc/examples/vtc-setup.example.toml`.
+
+### VTC link to its VTA: health (`vta_link::health`)
+- **What**: Whether the community's VTA answers, for a community whose
+  credentials it signs (slice 5, decision D2). `VtaLinkHealth` on `AppState`
+  is fed by every `VtaLink::exchange` outcome and by a prober (`spawn_prober`:
+  `trust-task-discovery/0.3`, also confirming `vta/dids/attest/0.1`; 5 s
+  doubling to 60 s while down or refusing, 5 min while healthy). States
+  `unknown` / `reachable` / `unreachable` / `refusing`. Reported in
+  diagnostics (`ext.org.openvtc.vtaLink`), the action list's
+  `ext["org.openvtc"].vtaLink` (`critical` at level ≥ 2, or when the level
+  cannot be read) and the console dashboard, with the prober's own state.
+- **Invariants to preserve**: the total deadline (VTI-TRN-050) is the
+  exchange's own — `PeerTasks::exchange_by` holds selection, signing **and
+  the send** to it and gives the reply wait what is left, so once the frame is
+  out its timeout path (waiter abandoned, D4 TSP reset — local, may finish a
+  moment past the deadline) always runs; never wrap an exchange in an outer
+  timer of the same length (`the_vta_link_ends_an_unanswered_exchange_through_the_inner_path`
+  fails if one comes back). A waiter is abandoned on drop
+  (`PendingReplies::register_guarded`). Only a refusal of authority to
+  `vta/dids/attest` or the probe is `refusing`; another task's refusal is an
+  answer. A refusal ends only on evidence (an accepted attestation; for a
+  refused probe, discovery listing attest), never by decay, and is reported
+  only on fresh evidence (`refused_at`, a refusal within `DECAY`): an answer
+  is not evidence, so it decays to `unknown`, raising no recovery. Never latched
+  (R6.2, VTI-TRN-052/053): a reading decays to `unknown` after `DECAY`. The
+  prober retries **no work** — on a fresh recovery it only wakes the owners
+  (`Publication::wake`, which keeps the backoff; `community_events::kick`,
+  `groups::bindings::kick`), each still the one retry owner of its own work;
+  hooks run outside the lock and a panicking one is contained. One
+  `security_alert` per transition of the **reported** state (freshness
+  included, `state_of`) — never of the raw reading, or a decayed refusal
+  alerts `refusing` with no code and a fresh one after decay stays silent;
+  `recovered` only on evidence; none for a good first reading. A send cut
+  off at the deadline returns at once, without the D4 reset. Readiness is
+  unchanged.
+- **Code**: `vtc-service/src/vta_link/health.rs` (+ `health_tests.rs`),
+  `vtc-service/src/vta_link.rs`, `vtc-service/src/routes/health.rs`,
+  `vtc-service/src/admin_actions/mod.rs`, `admin-ui/src/plugins/dashboard.tsx`;
+  `MockVta::{suspend_messaging, resume_messaging}` (vta-test-support) makes a
+  VTA go quiet for tests.
+- **Docs**: `docs/03-vtc/credentials.md` (*Watching the link to the VTA*).
 
 ### VTC community-owned rooms (`vtc/rooms/community/*`, `vtc/rooms/offers/*`)
 - **What**: Data rooms the community itself owns (design §8.4). The VTC is the
