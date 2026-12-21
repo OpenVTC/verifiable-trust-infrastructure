@@ -283,31 +283,40 @@ where
 /// stored (a member's `status_list_index`, an invitation's `slot`), or
 /// [`settle_unissued`] on a failure. A reservation left unsettled — the process
 /// died, or a caller forgot — is kept by the boot sweep
-/// ([`super::pending::sweep`]) unless a member or invitation names the slot:
+/// ([`super::pending::sweep`]) unless a record it knows names the slot
+/// (`status_list::pending::SlotOwners`):
 /// bit set, never handed out again. Never a slot two holders share, and never
 /// one a lost credential reads valid on (L-B).
 pub async fn reserve(
     ks: &KeyspaceHandle,
     purpose: StatusPurpose,
 ) -> Result<(u32, String), AppError> {
+    try_reserve(ks, purpose.clone()).await?.ok_or_else(|| {
+        AppError::Internal(format!("{purpose} status list exhausted (no free slot)"))
+    })
+}
+
+/// [`reserve`], answering `None` when the list has no free slot, for a caller
+/// that refuses a full list with a code of its own.
+pub(crate) async fn try_reserve(
+    ks: &KeyspaceHandle,
+    purpose: StatusPurpose,
+) -> Result<Option<(u32, String)>, AppError> {
     let _guard = lock().await;
     let mut row = get_state(ks, purpose.clone()).await?.ok_or_else(|| {
         AppError::Internal(format!(
             "{purpose} status list not provisioned — set `public_url` + restart"
         ))
     })?;
-    let slot = super::allocate(&mut row).ok_or_else(|| {
-        AppError::Internal(format!(
-            "{purpose} status list exhausted (capacity = {})",
-            row.capacity
-        ))
-    })?;
+    let Some(slot) = super::allocate(&mut row) else {
+        return Ok(None);
+    };
     // Recorded in the same row write that stores the slot as assigned, so no
     // slot is assigned by a reservation the boot sweep cannot see (L-B).
     row.pending.push(slot);
     store_state(ks, &row).await?;
     super::maybe_emit_occupancy_warning(&row);
-    Ok((slot, row.list_credential_id))
+    Ok(Some((slot, row.list_credential_id)))
 }
 
 /// Give back a slot [`reserve`] handed out whose credential was never issued

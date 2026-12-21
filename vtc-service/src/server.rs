@@ -760,14 +760,23 @@ pub async fn run(
     // its bit set, since the VTA may have signed a credential naming it. Run
     // whether or not `public_url` is set (a list stored earlier still issues),
     // and a boot that cannot settle them does not start.
-    let swept = crate::status_list::pending::sweep(&status_lists_ks, &members_ks, &invitations_ks)
-        .await
-        .map_err(|e| {
-            AppError::Internal(format!(
-                "status-list reservations left by a stopped process could not be \
+    let swept = crate::status_list::pending::sweep(
+        &status_lists_ks,
+        crate::status_list::pending::SlotOwners {
+            members: &members_ks,
+            invitations: &invitations_ks,
+            endorsements: &endorsements_ks,
+            directory: &at_rest.keyspace(keyspaces::DIRECTORY)?,
+            events: &events_ks,
+        },
+    )
+    .await
+    .map_err(|e| {
+        AppError::Internal(format!(
+            "status-list reservations left by a stopped process could not be \
                      settled; refusing to start: {e}"
-            ))
-        })?;
+        ))
+    })?;
     if swept != Default::default() {
         info!(
             settled = swept.settled,
