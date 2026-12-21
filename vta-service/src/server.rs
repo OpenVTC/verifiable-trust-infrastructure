@@ -1914,7 +1914,9 @@ pub async fn run_with(
 
         // A room's revocation list that a registration left `pending` at its host is
         // delivered again by one sweeper, its single retry owner (`rooms/owner/register/0.2`
-        // item 4). Off the startup path, and ended with everything else at shutdown.
+        // item 4); the same sweeper carries on every room retirement that stopped part way
+        // (`rooms/owner/retire/0.1`, VTI-VTA-021), first at boot. Off the startup path, and
+        // ended with everything else at shutdown.
         {
             let state = app_state.clone();
             let mut stop = shutdown_rx.clone();

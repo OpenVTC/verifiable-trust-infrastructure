@@ -2686,10 +2686,24 @@ The answer is success whatever the deliveries did; each host is reported
 `accepted`, `refused` or `unreachable`. Running the same command again is safe:
 it answers from your VTA's record — the same `retiredAt`, list and deactivation,
 nothing signed again — and delivers the final list once more to the hosts you
-name, which is how a host the first run missed is brought up to date. A retirement
-cut off part way resumes from where it stopped; one that could not sign its final
-list says so (`taskFailed`, the retirement recorded) rather than answer as if
-nothing happened. `reason` is yours alone: it is never kept, signed or published.
+name, which is how a host the first run missed is brought up to date. A delivery
+whose record your VTA cannot write first is not sent at all — a send nothing would
+retry — and is reported `unreachable`; the redelivery sweep sends it later.
+
+A retirement cut off part way resumes from where it stopped, **without you asking
+again**: the record keeps the hosts you named, and the same sweep that redelivers
+lists carries every unfinished retirement on — when your VTA starts and every 30
+seconds after — signing the final list if it is not yet kept, delivering it to every
+host not yet handed it, signing the deactivating entry if it is not yet kept, then
+stopping and destroying the room's keys, through the very steps the request runs and
+under the same per-room lock, so nothing is signed twice. It acts as the persona the
+retirement recorded, signing within the trust context of the room's key and no wider.
+One it cannot sign is retried on a backoff and logged as a security alert, never
+dropped; until it finishes the room's keys refuse every other use. Running the
+command again resumes it too. A retirement recorded by an earlier release, which did
+not keep its hosts, waits for that repeat. A request that could not sign its final
+list says so (`taskFailed`, the retirement recorded) rather than answer as if nothing
+happened. `reason` is yours alone: it is never kept, signed or published.
 
 ---
 

@@ -32,6 +32,17 @@
 //! a restart every outstanding delivery is due at once, which is the right answer for a host
 //! serving a room without its withdrawals.
 //!
+//! It is the retry owner of a **room retirement** that stopped part way too
+//! (`rooms/owner/retire/0.1`, VTI-VTA-021): at boot and on each sweep it carries every
+//! unfinished retirement on ([`resume_due`]) — the final list signed and kept if it is not,
+//! a delivery retained and attempted for every host with none, the deactivating entry signed
+//! and kept if it is not, then collection, watches and group state ended and the keys
+//! retired — through the very steps the request runs, under the room's retirement lock, so
+//! nothing kept is signed twice. It signs the list under authority confined to the signing
+//! key's own context as the record kept it, and delivers as the record's persona; one it
+//! cannot sign is retried on the backoff with `security_alert`, never dropped. It then
+//! publishes each retired room's deactivation until its hosting service accepts it.
+//!
 //! The deliveries are made as the persona the record names — the identity whose `admin` grant
 //! the first delivery presented — under authority confined to that persona's own context: the
 //! sweeper re-sends a list the room already signed, and signs nothing as the room.
@@ -165,8 +176,15 @@ pub(crate) async fn redelivery_loop(state: AppState) {
     let mut schedule = Schedule::default();
     let mut deactivations = DeactivationSchedule::default();
     let mut tick = tokio::time::interval(SWEEP_INTERVAL);
+    let mut retirements = ResumeSchedule::default();
     loop {
+        // The first tick is immediate: at boot, every unfinished retirement is carried on
+        // before anything else is redelivered.
         tick.tick().await;
+        if let Err(e) = resume_due(&state, &mut retirements, Instant::now()).await {
+            tracing::warn!(error = %e,
+                "could not read the unfinished room retirements; retrying next sweep");
+        }
         if let Err(e) = redeliver_due(&state, &mut schedule, Instant::now()).await {
             tracing::warn!(error = %e,
                 "could not read the outstanding revocation-list deliveries; retrying next sweep");
@@ -175,6 +193,222 @@ pub(crate) async fn redelivery_loop(state: AppState) {
             tracing::warn!(error = %e,
                 "could not read the retired rooms' unpublished deactivations; retrying next sweep");
         }
+    }
+}
+
+/// When each unfinished retirement is next due to be carried on, and how many attempts it
+/// has failed: the same capped, jittered backoff as a list's delivery.
+#[derive(Default)]
+pub(crate) struct ResumeSchedule {
+    due: HashMap<String, (u32, Instant)>,
+    /// The retirements whose attempts are refused for a reason no retry on its own ends, so
+    /// the refusal is audited once, when it begins.
+    parked: HashSet<String>,
+}
+
+impl ResumeSchedule {
+    fn failed(&mut self, room_id: &str, now: Instant) {
+        let entry = self.due.entry(room_id.to_string()).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now + jittered(ceiling(entry.0));
+    }
+
+    /// Backed off as [`failed`](Self::failed); true when the park begins here.
+    fn park(&mut self, room_id: &str, now: Instant) -> bool {
+        self.failed(room_id, now);
+        self.parked.insert(room_id.to_string())
+    }
+
+    fn forget(&mut self, room_id: &str) {
+        self.due.remove(room_id);
+        self.parked.remove(room_id);
+    }
+}
+
+/// What carrying one unfinished retirement on came to.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Resumed {
+    /// Nothing is left to carry on: every step kept and every host handed its delivery.
+    Done,
+    /// A transient failure — a read or a write, no resolver yet, no `admin` grant to present
+    /// yet. Retried on the backoff.
+    Pending { why: String },
+    /// The retirement's own signature cannot be made — the room's key unreadable, or no
+    /// longer matching the room's document — or no request can be signed as the persona the
+    /// record names. Retried on the backoff, reported with `security_alert`: the room's keys
+    /// refuse every other use meanwhile, and the hosts may still honour its credentials.
+    /// Never dropped.
+    Unsignable { why: String },
+    /// A record kept before retirements kept their hosts: only a repeat, which names them,
+    /// carries it on. Parked.
+    NoHosts,
+}
+
+/// `rooms/owner/retire/0.1`, VTI-VTA-021, R2.1: carry on every retirement that stopped part
+/// way — its final list unsigned, a host not handed its delivery, its deactivating entry
+/// unsigned, or its keys not retired — through the same steps a request runs
+/// (`room_owner_retire::carry_on`), with no repeat. Run at boot and on each sweep, so the
+/// hosts stop honouring a retiring room's credentials whether or not its owner asks again.
+/// Each runs under the room's retirement lock, so a request racing it is serialized and
+/// nothing kept is signed twice. Returns what each attempt came to.
+pub(crate) async fn resume_due(
+    state: &AppState,
+    schedule: &mut ResumeSchedule,
+    now: Instant,
+) -> Result<Vec<(String, Resumed)>, vti_common::error::AppError> {
+    let unfinished = crate::operations::room_retirement::unfinished(&state.room_groups_ks).await?;
+    let live: HashSet<&str> = unfinished.iter().map(|r| r.room_id.as_str()).collect();
+    schedule.due.retain(|k, _| live.contains(k.as_str()));
+    schedule.parked.retain(|k| live.contains(k.as_str()));
+    let mut out = Vec::new();
+    for r in &unfinished {
+        let room_id = r.room_id.as_str();
+        if schedule.due.get(room_id).is_some_and(|(_, at)| *at > now) {
+            continue;
+        }
+        let resumed = resume_retirement(state, room_id).await;
+        match &resumed {
+            Resumed::Done => {
+                schedule.forget(room_id);
+                tracing::info!(room = %room_id,
+                    "a room retirement that stopped part way was carried on to its end");
+            }
+            Resumed::Pending { why } => {
+                schedule.failed(room_id, now);
+                tracing::info!(room = %room_id, reason = %why,
+                    "a room retirement that stopped part way is not yet carried on; retrying \
+                     later");
+            }
+            Resumed::Unsignable { why } => {
+                if schedule.park(room_id, now) {
+                    super::room_group::record(
+                        state,
+                        "rooms.owner.retire.resume-parked",
+                        &own_claims(),
+                        room_id,
+                    )
+                    .await;
+                }
+                tracing::warn!(security_alert = true, room = %room_id, reason = %why,
+                    "a room retirement that stopped part way cannot be carried on: the room's \
+                     keys refuse every other use, and a host not yet given its final list \
+                     honours its credentials until it is; kept, retrying later");
+            }
+            Resumed::NoHosts => {
+                if schedule.park(room_id, now) {
+                    tracing::warn!(room = %room_id,
+                        "a room retirement recorded before retirements kept their hosts is \
+                         carried on only by a repeat, which names them");
+                }
+            }
+        }
+        out.push((room_id.to_string(), resumed));
+    }
+    Ok(out)
+}
+
+/// One attempt at carrying the retirement of `room_id` on, under its lock, from the record as
+/// it stands once the lock is held.
+pub(crate) async fn resume_retirement(state: &AppState, room_id: &str) -> Resumed {
+    use super::room_owner_retire::{Stopped, carry_on};
+    use crate::operations::persona::PersonaStores;
+    use crate::operations::room_retirement as retirement;
+    let pending = |why: String| Resumed::Pending { why };
+
+    let _retiring = retirement::lock(room_id).await;
+    let (mut rec, pass) = match retirement::resume(
+        &state.room_groups_ks,
+        PersonaStores::from_state(state),
+        &state.collection,
+        room_id,
+    )
+    .await
+    {
+        Ok(Some(resumed)) => resumed,
+        Ok(None) => return Resumed::Done,
+        // A mark held for another room: no retry on its own ends that.
+        Err(vti_common::error::AppError::Forbidden(why)) => return Resumed::Unsignable { why },
+        Err(e) => return pending(e.to_string()),
+    };
+    // A request may have finished it while this waited for the lock.
+    if !rec.unfinished() {
+        return Resumed::Done;
+    }
+    if rec.hosts.is_empty() {
+        return Resumed::NoHosts;
+    }
+    let Some(resolver) = state.did_resolver.clone() else {
+        return pending("this agent has no DID resolver configured".into());
+    };
+    let room = rec.room_id.clone();
+    let persona = rec.persona.clone();
+    let hosts = rec.undelivered();
+    let signer = key_authority(&rec);
+
+    // The deliveries are made as the persona the record names, under authority confined to
+    // its own context — only when there is a host to deliver to.
+    let delivery_auth = if hosts.is_empty() {
+        None
+    } else {
+        match acting_as(state, &persona).await {
+            Ok(a) => Some(a),
+            Err(Acting::Failed(why)) => return pending(why),
+            Err(Acting::Unheld(why)) => return Resumed::Unsignable { why },
+        }
+    };
+    let host_call = match &delivery_auth {
+        Some(auth) => {
+            match HostCall::for_persona(state, auth, &resolver, &room, Some(&persona)).await {
+                Ok(h) => Some(h),
+                Err(HostCallError::NoRequestKey(why)) => return Resumed::Unsignable { why },
+                Err(HostCallError::Other(e)) => {
+                    return pending(format!("no `admin` grant to deliver with: {e}"));
+                }
+            }
+        }
+        None => None,
+    };
+    let presentation = match &host_call {
+        Some(h) => match h.presentation_as_admin().await {
+            Ok(p) => Some(p),
+            Err(e) => return pending(format!("could not present the `admin` grant: {e}")),
+        },
+        None => None,
+    };
+    let deliverer = host_call.as_ref().zip(presentation.as_ref());
+
+    match carry_on(
+        state, &signer, &resolver, deliverer, &hosts, &mut rec, &pass,
+    )
+    .await
+    {
+        Ok(_) => {
+            super::room_group::record(state, "rooms.owner.retire.resumed", &signer, &room).await;
+            if rec.unfinished() {
+                // A delivery whose record did not write: retained and attempted next time.
+                pending("a host's delivery could not be retained yet".into())
+            } else {
+                Resumed::Done
+            }
+        }
+        Err(Stopped::List(e)) => Resumed::Unsignable {
+            why: format!("the final list could not be signed: {e}"),
+        },
+        Err(Stopped::Deactivation(why)) => Resumed::Unsignable {
+            why: format!("the deactivating entry could not be signed: {why}"),
+        },
+        Err(Stopped::Store(e)) => pending(e.to_string()),
+    }
+}
+
+/// The authority a resumed retirement signs its final list under: an administrator of
+/// exactly the trust context the room's signing key lived in, as the record kept it — no
+/// wider. A key in no context is one only an unrestricted administrator reaches, which is
+/// what this agent's own authority is ([`acting_as`] reads a persona's key the same way).
+fn key_authority(rec: &crate::operations::room_retirement::Retirement) -> AuthClaims {
+    AuthClaims {
+        allowed_contexts: rec.key_context.iter().cloned().collect(),
+        ..own_claims()
     }
 }
 

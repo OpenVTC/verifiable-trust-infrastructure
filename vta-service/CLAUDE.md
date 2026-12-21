@@ -1269,8 +1269,19 @@ When adding a flow, add it here and a line to the root index.
   `retiredAt`, list, head, deactivation; nothing signed) after re-checking the caller
   against the record's key name and trust context, and redelivers the kept list; a
   part-finished retirement resumes from the record and never signs a second final list
-  or entry (`RetrySafe`). `room_list_delivery` is the one retry owner for both the
-  list's deliveries and a hosted deactivation's publish (`republish_due`). A final
+  or entry (`RetrySafe`). `room_list_delivery` is the one retry owner for the list's
+  deliveries, a hosted deactivation's publish (`republish_due`) **and a part-finished
+  retirement** (`resume_due`, at boot and every sweep — no repeat needed): the record
+  keeps the request's `hosts` (`#[serde(default)]`; a record from before has none and
+  waits for a repeat) and `handed_off` (hosts whose delivery is retained or settled),
+  and both the request and the sweep run items 4 – 8 through one implementation,
+  `room_owner_retire::carry_on`, under `room_retirement::lock` and the pass from
+  `resume` — never copy those steps. The sweep signs the list as an admin of exactly
+  the record's `key_context` (`key_authority`) and delivers as the record's `persona`
+  (`acting_as`); never widen either. One it cannot sign (`Resumed::Unsignable`) backs
+  off with a `security_alert` warn and is never dropped. A delivery whose
+  `retain_delivery` fails is **not sent** (R2.1) and is answered `unreachable`; the
+  host stays undelivered for the sweep — never send without a retained record. A final
   list that fails to sign after the record is `taskFailed` saying the retirement is
   recorded, never `noSigningKey`; every `noSigningKey` is one message, never saying
   a retirement exists. Keys: the signing key's record and every record under the
