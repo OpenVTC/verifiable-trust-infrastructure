@@ -929,6 +929,16 @@ const DISPATCHED_WITHOUT_PROOF: &[(&str, &str)] = &[
     ),
     #[cfg(feature = "voting")]
     (
+        election_tasks::SHOW_0_6_TYPE,
+        "a roll-scoped read; `election_tasks::caller` takes the caller from the proof and refuses an unsigned one as `proofRequired`",
+    ),
+    #[cfg(feature = "voting")]
+    (
+        election_tasks::LIST_0_5_TYPE,
+        "a roll-scoped read; `election_tasks::caller` takes the caller from the proof and refuses an unsigned one as `proofRequired`",
+    ),
+    #[cfg(feature = "voting")]
+    (
         election_tasks::LIST_0_3_TYPE,
         "a roll-scoped read; `election_tasks::caller` takes the caller from the proof and refuses an unsigned one as `proofRequired`",
     ),

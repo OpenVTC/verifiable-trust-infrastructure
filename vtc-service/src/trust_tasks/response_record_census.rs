@@ -27,6 +27,11 @@ fn looks_secret(member: &str) -> bool {
 /// fails the census.
 const NOT_SECRET: &[(&str, &str, &str)] = &[
     (
+        "https://trusttasks.org/spec/vtc/elections/show/",
+        "code",
+        "the error code the ballot box refused an election's registration with (`BallotBoxAttention.code`, VTI-VOT-051)",
+    ),
+    (
         "https://trusttasks.org/spec/vtc/rooms/community/",
         "code",
         "the refusal code the community's VTA answered a room's retirement with (`RoomRetirement.refusal`)",
