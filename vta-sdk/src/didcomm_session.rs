@@ -752,7 +752,11 @@ impl DIDCommSession {
                 &msg,
                 &self.vta_did,
                 Some(&self.client_did),
-                Some(&self.client_did),
+                // Authcrypt only, never sign-then-encrypt: DIDComm v2.1 says
+                // `authcrypt(sign(plaintext))` SHOULD NOT be emitted, and a
+                // non-Rust receiver binds the plaintext `from` to the `skid`
+                // (`vti_common::didcomm_pack` has the reasons).
+                None,
             )
             .await
             .map_err(|e| VtaError::DidcommTransport(format!("failed to seal vault secret: {e}")))?;
@@ -822,14 +826,18 @@ impl DIDCommSession {
             .to(recipient_did.to_string())
             .finalize();
 
-        // Pack encrypted (signed + encrypted to recipient)
+        // Authcrypt to the recipient (not signed first).
         let (packed, _) = self
             .atm
             .pack_encrypted(
                 &msg,
                 recipient_did,
                 Some(&self.client_did),
-                Some(&self.client_did),
+                // Authcrypt only, never sign-then-encrypt: DIDComm v2.1 says
+                // `authcrypt(sign(plaintext))` SHOULD NOT be emitted, and a
+                // non-Rust receiver binds the plaintext `from` to the `skid`
+                // (`vti_common::didcomm_pack` has the reasons).
+                None,
             )
             .await
             .map_err(|e| VtaError::DidcommTransport(format!("failed to pack message: {e}")))?;

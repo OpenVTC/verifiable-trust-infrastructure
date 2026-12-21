@@ -1191,18 +1191,16 @@ async fn queue_attempt(
             let envelope =
                 affinidi_tdk::messaging::delivery::request_receipt(envelope, &record.attempt_key)
                     .map_err(|e| AppError::Internal(format!("ask for a receipt: {e}")))?;
-            let (packed, _) = messaging
-                .atm
-                .pack_encrypted(
-                    &envelope,
-                    &record.recipient,
-                    Some(messaging.own_did),
-                    Some(messaging.own_did),
-                )
-                .await
-                .map_err(|e| {
-                    AppError::Internal(format!("DIDComm pack for {} failed: {e}", record.recipient))
-                })?;
+            let packed = crate::didcomm_pack::pack_authcrypt(
+                messaging.atm,
+                &envelope,
+                &record.recipient,
+                messaging.own_did,
+            )
+            .await
+            .map_err(|e| {
+                AppError::Internal(format!("DIDComm pack for {} failed: {e}", record.recipient))
+            })?;
             messaging
                 .service
                 .send(&record.recipient, packed.into_bytes(), delivery)

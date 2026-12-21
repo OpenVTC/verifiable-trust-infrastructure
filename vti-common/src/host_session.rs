@@ -737,12 +737,15 @@ async fn handle_didcomm(frame: &Inbound, live: &Live, identity: &dyn Responder, 
     .to(sender.to_string())
     .thid(thread)
     .finalize();
-    let packed = match live
-        .atm
-        .pack_encrypted(&message, sender, Some(identity.did()), Some(identity.did()))
-        .await
+    let packed = match crate::didcomm_pack::pack_authcrypt(
+        &live.atm,
+        &message,
+        sender,
+        identity.did(),
+    )
+    .await
     {
-        Ok((packed, _)) => packed,
+        Ok(packed) => packed,
         Err(e) => {
             warn!(identity = %identity.name(), %sender, error = %e, "could not pack a DIDComm reply");
             return;
@@ -851,9 +854,7 @@ impl Requester {
             .from(from.clone())
             .to(peer.to_string())
             .finalize();
-        let (packed, _) = live
-            .atm
-            .pack_encrypted(&message, peer, Some(&from), Some(&from))
+        let packed = crate::didcomm_pack::pack_authcrypt(&live.atm, &message, peer, &from)
             .await
             .map_err(|e| RequestError::Send(format!("pack: {e}")))?;
         live.transport

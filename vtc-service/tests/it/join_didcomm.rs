@@ -909,3 +909,26 @@ async fn a_bare_credential_exchange_step_is_refused_naming_the_envelope() {
     }
     mock.shutdown().await;
 }
+
+/// A peer on affinidi-messaging-sdk 0.57 – 0.59 that names a signer sends
+/// `authcrypt(sign(plaintext))`. VTI no longer emits that form
+/// (`vti_common::didcomm_pack`; DIDComm v2.1 says it SHOULD NOT be emitted),
+/// but the spec lets a receiver accept it, and the VTC still does: such a
+/// peer's manifest read is answered.
+#[tokio::test]
+async fn an_older_peers_sign_then_encrypt_request_is_still_answered() {
+    init_tracing();
+    let mock = MockVtcTransport::start().await;
+    seed_join_ceremony(&mock).await;
+    let vtc_did = mock.vtc_did().to_string();
+
+    mock.client.send_sign_then_encrypt(true);
+    let manifest: manifest::v0_4::Response = serde_json::from_value(response_payload(
+        mock.client
+            .request(&vtc_did, JOIN_REQUEST_MANIFEST_TYPE, json!({}))
+            .await,
+    ))
+    .expect("manifest response");
+    assert_eq!(manifest.community_did.as_str(), vtc_did);
+    mock.shutdown().await;
+}

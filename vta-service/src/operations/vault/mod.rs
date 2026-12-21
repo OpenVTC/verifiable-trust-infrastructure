@@ -65,8 +65,10 @@ pub const RELEASE_INNER_MSG_TYPE: &str = "https://openvtc.org/vault/release/secr
 
 /// Authcrypt `body` from the VTA (`vta_did`) to `holder_did`, returning the
 /// JWE. Shared by the release + proxy-login flows — both seal a cleartext body
-/// (a `VaultSecret` / a `SessionBlob`) to the calling holder, signed and
-/// encrypted as the VTA. `inner_type` is the inner DIDComm `Message.typ`.
+/// (a `VaultSecret` / a `SessionBlob`) to the calling holder, authcrypted as
+/// the VTA and never signed first (`vti_common::didcomm_pack`): the holder may
+/// be the browser wallet, whose JS DIDComm library binds the plaintext `from`
+/// to the authcrypt `skid`. `inner_type` is the inner DIDComm `Message.typ`.
 pub async fn authcrypt_to_holder(
     atm: &ATM,
     vta_did: &str,
@@ -78,11 +80,9 @@ pub async fn authcrypt_to_holder(
         .from(vta_did.to_string())
         .to(holder_did.to_string())
         .finalize();
-    let (jwe, _metadata) = atm
-        .pack_encrypted(&msg, holder_did, Some(vta_did), Some(vta_did))
+    vti_common::didcomm_pack::pack_authcrypt(atm, &msg, holder_did, vta_did)
         .await
-        .map_err(|e| AppError::Internal(format!("pack_encrypted failed: {e}")))?;
-    Ok(jwe)
+        .map_err(|e| AppError::Internal(format!("pack_authcrypt failed: {e}")))
 }
 
 /// HTTP-POST driver for vault/proxy-login/0.1 against

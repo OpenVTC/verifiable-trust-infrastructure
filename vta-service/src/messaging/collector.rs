@@ -735,12 +735,8 @@ async fn handle_didcomm(ctx: &SessionCtx, inbound: Inbound) {
         .to(sender.clone())
         .thid(msg.id.clone())
         .finalize();
-    match ctx
-        .atm
-        .pack_encrypted(&reply, &sender, Some(me), Some(me))
-        .await
-    {
-        Ok((packed, _)) => {
+    match vti_common::didcomm_pack::pack_authcrypt(&ctx.atm, &reply, &sender, me).await {
+        Ok(packed) => {
             if let Err(e) = ctx
                 .service
                 .send(&sender, packed.into_bytes(), Delivery::BestEffort)
