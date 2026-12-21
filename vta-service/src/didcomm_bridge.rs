@@ -685,11 +685,10 @@ impl DIDCommBridge {
             builder = builder.expires_time(now + secs);
         }
         let msg = builder.finalize();
-        let (packed, _meta) = inner
-            .atm
-            .pack_encrypted(&msg, recipient, Some(&inner.vta_did), Some(&inner.vta_did))
-            .await
-            .map_err(|e| bad_gateway_error(format!("failed to pack message: {e}")))?;
+        let packed =
+            vti_common::didcomm_pack::pack_authcrypt(&inner.atm, &msg, recipient, &inner.vta_did)
+                .await
+                .map_err(|e| bad_gateway_error(format!("failed to pack message: {e}")))?;
         Ok((msg_id, packed.into_bytes()))
     }
 

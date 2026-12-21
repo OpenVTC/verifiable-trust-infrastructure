@@ -11,6 +11,8 @@ pub use trust_tasks_capability_client as capability_client;
 pub mod config;
 pub mod consent;
 pub mod context_path;
+/// Packing an outbound DIDComm message: authcrypt, never sign-then-encrypt.
+pub mod didcomm_pack;
 pub mod error;
 pub mod guards;
 pub mod health;

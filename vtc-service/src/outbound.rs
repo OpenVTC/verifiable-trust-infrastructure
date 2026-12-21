@@ -94,16 +94,14 @@ pub(crate) async fn send_trust_task_didcomm(
     .thid(doc.id.clone())
     .finalize();
 
-    let (packed, _) = messaging
-        .atm
-        .pack_encrypted(
-            &envelope,
-            recipient_did,
-            Some(&messaging.vtc_did),
-            Some(&messaging.vtc_did),
-        )
-        .await
-        .map_err(|e| OutboundError::Pack(e.to_string()))?;
+    let packed = vti_common::didcomm_pack::pack_authcrypt(
+        &messaging.atm,
+        &envelope,
+        recipient_did,
+        &messaging.vtc_did,
+    )
+    .await
+    .map_err(|e| OutboundError::Pack(e.to_string()))?;
 
     messaging
         .service

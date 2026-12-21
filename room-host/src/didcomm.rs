@@ -794,8 +794,7 @@ async fn send_didcomm(
         .thid(thread.to_string())
         .finalize();
 
-    let (inner, _) = atm
-        .pack_encrypted(&message, sender, Some(host_did), Some(host_did))
+    let inner = vti_common::didcomm_pack::pack_authcrypt(atm, &message, sender, host_did)
         .await
         .map_err(|e| anyhow::anyhow!("pack the answer: {e}"))?;
 

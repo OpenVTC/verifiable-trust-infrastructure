@@ -899,12 +899,8 @@ async fn handle_didcomm(
         .to(to.clone())
         .thid(thid)
         .finalize();
-    match messaging
-        .atm
-        .pack_encrypted(&reply_msg, &to, Some(vta_did), Some(vta_did))
-        .await
-    {
-        Ok((packed, _)) if end.is_cancelled() => {
+    match vti_common::didcomm_pack::pack_authcrypt(&messaging.atm, &reply_msg, &to, vta_did).await {
+        Ok(packed) if end.is_cancelled() => {
             let _ = packed;
             warn!(
                 recipient = %to,
@@ -912,7 +908,7 @@ async fn handle_didcomm(
                  retired (VTI-KEY-125)"
             );
         }
-        Ok((packed, _)) => {
+        Ok(packed) => {
             match messaging
                 .service
                 .send(&to, packed.into_bytes(), Delivery::BestEffort)
