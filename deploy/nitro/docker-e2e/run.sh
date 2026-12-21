@@ -47,7 +47,7 @@ docker compose down -v >/dev/null 2>&1 || true
 
 step "claim DID (pnm from this commit, test root patched in)"
 docker compose build -q pnm
-docker compose up -d pnm
+docker compose up -d --wait pnm
 CLAIM_DID=$(pnm bootstrap claim-did create)
 [[ "$CLAIM_DID" =~ ^did:key:z[1-9A-HJ-NP-Za-km-z]+$ ]] || fail "not a did:key: $CLAIM_DID"
 
@@ -95,7 +95,8 @@ pnm bootstrap connect --vta-url "https://$HOST" --slug e2e --claim-did "$CLAIM_D
 pnm --vta e2e acl list || fail "admin cannot list ACLs"
 
 step "restart"
-docker compose restart
+# The VTA, not pnm: its keyring would have to come up again.
+docker compose restart parent enclave
 wait_health || fail "no /health after restart"
 seen_ge "$DEC" 1 || fail "restart did not use attested Decrypt"
 [[ $(seen "$GDK") == 1 ]] || fail "restart generated a new data key"

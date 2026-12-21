@@ -110,6 +110,10 @@ services:
     environment:
       VTA_ALLOW_PRIVATE_ENDPOINTS: "1"  # the TLS front has a Docker network address
     volumes: [pki:/pki:ro]
+    healthcheck:
+      test: [CMD, test, -e, /run/ready]
+      interval: 1s
+      retries: 30
 
 networks:
   enclave: {internal: true}
