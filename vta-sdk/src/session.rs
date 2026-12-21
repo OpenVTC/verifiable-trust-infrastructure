@@ -3419,6 +3419,15 @@ impl TspPingSession {
                 return Err(msg.into());
             }
         };
+        // A hub shut down since the attach has detached the identity, or will:
+        // refuse rather than hand out a session on it. The socket is an owned
+        // stream and closes with `ws`.
+        if hub.is_shut() {
+            let _ = ws.close().await;
+            identity.detach().await;
+            teardown.disarm();
+            return Err(crate::session_hub::HubError::ShutDown.into());
+        }
 
         teardown.disarm();
         Ok(Self {
@@ -3815,6 +3824,15 @@ impl TspSession {
                 return Err(msg.into());
             }
         };
+        // A hub shut down since the attach has detached the identity, or will:
+        // refuse rather than hand out a session on it. The socket is an owned
+        // stream and closes with `ws`.
+        if hub.is_shut() {
+            let _ = ws.close().await;
+            identity.detach().await;
+            teardown.disarm();
+            return Err(crate::session_hub::HubError::ShutDown.into());
+        }
 
         teardown.disarm();
         Ok(Self {
@@ -4225,6 +4243,10 @@ impl TspSession {
         if guard.is_none() {
             return Err("TSP session was shut down".to_string());
         }
+        // A shut-down hub has detached this identity: never reopen its socket.
+        if self.identity.hub.is_shut() {
+            return Err(crate::session_hub::HubError::ShutDown.to_string());
+        }
         if let Some(expected) = expected_generation
             && self.ws_generation.load(Ordering::Acquire) != expected
         {
@@ -4241,6 +4263,10 @@ impl TspSession {
         .await
         .map_err(|_| "timed out reconnecting the TSP websocket".to_string())?
         .map_err(|e| e.to_string())?;
+        if self.identity.hub.is_shut() {
+            let _ = fresh.close().await;
+            return Err(crate::session_hub::HubError::ShutDown.to_string());
+        }
         // Written under the `ws` lock, like every write of the generation.
         self.ws_generation.fetch_add(1, Ordering::AcqRel);
         if let Some(old) = guard.replace(fresh) {

@@ -639,6 +639,16 @@ impl DIDCommSession {
             }
         }
 
+        #[cfg(test)]
+        crate::session_hub::tests::pause_point(
+            crate::session_hub::tests::Pause::Enabled,
+            client_did,
+        )
+        .await;
+        // A hub shut down since the attach may have detached the identity
+        // before this transport existed; stop it rather than leave it running.
+        hub.refuse_if_shut(identity).await?;
+
         // Set this client's ACL on the mediator to accept all message types.
         // `set_client_acl_on_connection` is itself fire-and-forget (it spawns a
         // background task and returns immediately), so no extra spawn here — the
@@ -646,10 +656,6 @@ impl DIDCommSession {
         // when the `acl-setup` feature is enabled (requires `session` +
         // `trust-tasks-rs`). PNM enables `acl-setup`; SDK consumers that omit it
         // are unaffected.
-        // A hub shut down since the attach may have detached the identity
-        // before this transport existed; stop it rather than leave it running.
-        hub.refuse_if_shut(identity).await?;
-
         #[cfg(feature = "acl-setup")]
         crate::acl_setup::set_client_acl_on_connection(
             atm,

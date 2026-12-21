@@ -395,7 +395,13 @@ impl SessionHub {
             secret_ids,
             generation,
         };
-        teardown.disarm();
+        #[cfg(test)]
+        tests::pause_point(tests::Pause::Registered, did).await;
+        // The teardown stays armed to the end: every await below is a point
+        // the caller may cancel at, and a cancelled attach must still give
+        // the identity back (a teardown fired during a running detach joins
+        // it).
+        //
         // Registered. From here a shutdown that finds the claim detaches it.
         // One that looked while it was still registering left it alone and
         // set `shut` before looking, so the check below sees it: give the
@@ -409,10 +415,12 @@ impl SessionHub {
         }
         if self.is_shut() {
             identity.detach().await;
+            teardown.disarm();
             return Err(HubError::ShutDown);
         }
         #[cfg(test)]
         tests::pause_point(tests::Pause::Returning, did).await;
+        teardown.disarm();
         Ok(identity)
     }
 
@@ -421,21 +429,38 @@ impl SessionHub {
     /// shutdown may have detached the identity before the transport existed,
     /// leaving a transport nothing would stop; so stop it here, wait for it to
     /// exit, detach, and refuse.
+    ///
+    /// The receiver is captured before the stop, and the stop, the wait and
+    /// the detach run as one task recorded with `connect_teardown`: cancelling
+    /// the caller neither cuts the wait short nor hides it from `settle`.
     pub(crate) async fn refuse_if_shut(&self, identity: &AttachedIdentity) -> Result<(), HubError> {
         if !self.is_shut() {
             return Ok(());
         }
-        let state = identity.profile.connection_state().await;
-        if let Err(e) = identity.profile.stop_websocket().await {
-            warn!(did = %identity.did, "could not stop the websocket on a shut-down hub: {e}");
-        }
-        wait_for_transport_exit(&identity.did, state).await;
-        identity.detach().await;
+        let (hub, profile) = (Arc::clone(&identity.hub), Arc::clone(&identity.profile));
+        let (did, ids, generation) = (
+            identity.did.clone(),
+            identity.secret_ids.clone(),
+            identity.generation,
+        );
+        let running = crate::connect_teardown::spawn_recorded(
+            &tokio::runtime::Handle::current(),
+            &identity.did,
+            async move {
+                let state = profile.connection_state().await;
+                if let Err(e) = profile.stop_websocket().await {
+                    warn!(did, "could not stop the websocket on a shut-down hub: {e}");
+                }
+                wait_for_transport_exit(&did, state).await;
+                hub.detach(&did, &ids, generation).await;
+            },
+        );
+        crate::connect_teardown::finished(running).await;
         Err(HubError::ShutDown)
     }
 
     /// Whether [`shutdown`](Self::shutdown) has started.
-    fn is_shut(&self) -> bool {
+    pub(crate) fn is_shut(&self) -> bool {
         self.shut.load(Ordering::Acquire)
     }
 
@@ -640,7 +665,8 @@ async fn detach_attach(
     let did = did.as_str();
     // Taken before the stop: once stopped, the profile no longer hands the
     // receiver out.
-    let state = match atm.find_profile(did).await {
+    let profile = atm.find_profile(did).await;
+    let state = match &profile {
         Some(profile) => profile.connection_state().await,
         None => None,
     };
@@ -656,6 +682,23 @@ async fn detach_attach(
         Ok(false) => warn!(did, "identity was not registered with the ATM at detach"),
         Err(e) => warn!(did, "could not detach identity cleanly: {e}"),
     }
+    // A session enabling the websocket at the same time may have installed
+    // its transport after the read above. If it did so after the stop too,
+    // nothing has stopped it, and the profile still holds its receiver:
+    // stop it now. (Installed between the read and the stop, it is stopped
+    // but cannot be waited for — a window in the messaging SDK's store
+    // order, see `connect_teardown`.)
+    let state = match (state, &profile) {
+        (Some(state), _) => Some(state),
+        (None, Some(profile)) => match profile.connection_state().await {
+            Some(late) => {
+                let _ = profile.stop_websocket().await;
+                Some(late)
+            }
+            None => None,
+        },
+        (None, None) => None,
+    };
     // `Stop` is only queued; a transport part way through a dial sees it when
     // the dial ends, and may open its socket first.
     wait_for_transport_exit(did, state).await;
@@ -782,16 +825,20 @@ pub(crate) enum HubOwnership {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Where [`pause_point`] can hold an attach.
     #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-    pub(super) enum Pause {
+    pub(crate) enum Pause {
         /// Claimed and holding its secrets, before registering the profile.
         Registering,
+        /// Registered, before it marks the claim registered.
+        Registered,
         /// Registered and past its shutdown check, about to return.
         Returning,
+        /// A DIDComm session's transport enabled, before its shutdown check.
+        Enabled,
     }
 
     type Gate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
@@ -813,7 +860,7 @@ mod tests {
     }
 
     /// An attach reaching `at` for `did` waits here if a test holds it.
-    pub(super) async fn pause_point(at: Pause, did: &str) {
+    pub(crate) async fn pause_point(at: Pause, did: &str) {
         let gate = PAUSES
             .lock()
             .expect("pauses")
@@ -1687,6 +1734,97 @@ mod tests {
 
         let refused = connecting.await.expect("connect task");
         assert!(refused.is_err(), "the connect is refused");
+        mediator
+            .until("the socket to close", CLOSE_SEEN, |m| m.ws_open() == 0)
+            .await;
+        let dials = mediator.ws_dials();
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(mediator.ws_dials(), dials, "nothing reconnects");
+        assert!(hub.identities().await.is_empty());
+    }
+
+    /// An attach cancelled once registered, while it waits for the claims
+    /// lock to mark its claim registered, still gives the identity back: no
+    /// claim, profile or secrets remain, and the DID attaches again.
+    #[tokio::test]
+    async fn an_attach_cancelled_after_registering_gives_the_identity_back() {
+        let hub = SessionHub::new().await.expect("build hub");
+        let (did, secrets) = identity(0x3F);
+        let secret_ids: Vec<String> = secrets.iter().map(|s| s.id.clone()).collect();
+        let (reached, go) = hold(Pause::Registered, &did);
+        let attaching = {
+            let (hub, did) = (Arc::clone(&hub), did.clone());
+            tokio::spawn(async move {
+                hub.attach(&did, secrets, &mediator_placeholder())
+                    .await
+                    .map(|_| ())
+            })
+        };
+        reached.notified().await;
+        // Hold the claims lock, let the attach go on to wait for it, then
+        // cancel it there.
+        let held = hub.attached.lock().await;
+        go.notify_one();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        attaching.abort();
+        assert!(attaching.await.is_err(), "the attach was cancelled");
+        drop(held);
+        crate::connect_teardown::settle(&did).await;
+
+        assert!(hub.identities().await.is_empty(), "no claim remains");
+        assert!(
+            hub.atm().find_profile(&did).await.is_none(),
+            "no profile remains"
+        );
+        for id in &secret_ids {
+            assert!(
+                hub.tdk().secrets_resolver().get_secret(id).await.is_none(),
+                "no secret remains"
+            );
+        }
+        let (_, secrets) = identity(0x3F);
+        hub.attach(&did, secrets, &mediator_placeholder())
+            .await
+            .expect("the DID attaches again")
+            .detach()
+            .await;
+        hub.shutdown().await;
+    }
+
+    /// A hub shut down after a DIDComm session enabled its transport but
+    /// before it handed the session over: the connect is refused, not handed
+    /// back on a detached identity, and nothing stays open or reconnects.
+    #[tokio::test]
+    async fn a_connect_overtaken_by_a_shutdown_is_refused() {
+        let mediator = TestMediator::start(Answer::UpgradeOnRelease).await;
+        mediator.release();
+        let hub = SessionHub::new().await.expect("build hub");
+        let (did, secrets) = identity(0x40);
+        let (reached, go) = hold(Pause::Enabled, &did);
+        let connecting = {
+            let (hub, did, mediator_did) = (Arc::clone(&hub), did.clone(), mediator.did.clone());
+            tokio::spawn(async move {
+                crate::didcomm_session::DIDCommSession::connect_with_secrets_on_options(
+                    &hub,
+                    &did,
+                    secrets,
+                    "did:key:zVta",
+                    &mediator_did,
+                    crate::didcomm_session::ConnectOptions::keep_inbox(),
+                )
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string())
+            })
+        };
+        reached.notified().await;
+        assert_eq!(mediator.ws_open(), 1, "the transport is up");
+        hub.shutdown().await;
+        go.notify_one();
+
+        let refused = connecting.await.expect("connect task");
+        let message = refused.expect_err("the connect is refused");
+        assert!(message.contains("shut down"), "{message}");
         mediator
             .until("the socket to close", CLOSE_SEEN, |m| m.ws_open() == 0)
             .await;
