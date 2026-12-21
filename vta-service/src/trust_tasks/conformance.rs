@@ -9855,7 +9855,7 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             (
                 json!({
                     "sitePeerDid": "did:example:site",
-                    "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5Fd",
+                    "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3cE",
                 }),
                 parses::<hcp::grants::fetch_request::v0_1::Payload>,
                 validates::<hcp::grants::fetch_request::v0_1::Payload>,
@@ -9870,7 +9870,7 @@ fn hcp_witnesses() -> Vec<(&'static str, ReqParts, RespParts)> {
             (
                 json!({
                     "sitePeerDid": hcp_pq_did(),
-                    "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5Fd",
+                    "requestId": "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3cE",
                 }),
                 parses::<hcp::grants::fetch_request::v0_2::Payload>,
                 validates::<hcp::grants::fetch_request::v0_2::Payload>,

@@ -578,6 +578,16 @@ These are load-bearing — know they exist before adjusting nearby code.
   yet moved (certificate requests, Trust Task and holder proofs, rooms, voting,
   `did:webvh` updates) are listed in `vta-signing/README.md`.
 
+- **DIDComm is sent authcrypt only, never sign-then-encrypt.** Pack through
+  `vti_common::didcomm_pack::pack_authcrypt`, never `pack_encrypted(.., Some(from),
+  Some(signer))`: DIDComm v2.1 says `authcrypt(sign(plaintext))` "SHOULD NOT be
+  emitted", and its plaintext is a JWS with no `from`, which a receiver binding
+  `from` to the authcrypt `skid` refuses — the browser wallet's JS library did,
+  after the messaging SDK began honouring `sign_by` (0.57, #3377). Authcrypt
+  already authenticates the sender. A flow that needs third-party provable
+  origin uses `anoncrypt(sign(plaintext))` (no sender, a signer).
+  `vta-service/tests/it/authcrypt_only_census.rs` enforces it workspace-wide,
+  in both test binaries (`vtc-service` includes it by path).
 - **Never test `allowed_contexts.is_empty()`.** An empty context list on
   an ACL entry means *unrestricted* for `Role::Admin` and *authorized
   nowhere* for every other role, so any check that omits the role gets

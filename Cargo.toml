@@ -578,7 +578,7 @@ aws-lc-rs = "1.19.0"
 # **Remove this the moment `aws-config` ships a release on json 0.64.** The
 # bound is `< 1.7` rather than `= 1.6.3` so patch releases in the working line
 # are still picked up; it is an exclusion of the break, not a freeze.
-aws-smithy-types = ">=1.6.1, <1.10"
+aws-smithy-types = ">=1.6.1, <1.11"
 
 # Trust-Tasks framework — wire-envelope for the trust-task migration
 # initiative (docs/05-design-notes/trust-task-uri-registry.md). On
@@ -985,7 +985,7 @@ ipnetwork = { version = "0.21", features = ["serde"] }
 # (`vtc-service` `geoip`): reads DB-IP / MaxMind `.mmdb` files from disk, never
 # a network call (base design §12.6). No default features — the file is read
 # into memory, so `mmap` (and its `unsafe`) stays off.
-maxminddb = { version = "0.33", default-features = false }
+maxminddb = { version = "0.34", default-features = false }
 
 # OpenAPI 3.1 generation. `utoipa` derives schemas (ToSchema) + per-handler
 # path metadata; `utoipa-axum` (`OpenApiRouter`) makes the router the single

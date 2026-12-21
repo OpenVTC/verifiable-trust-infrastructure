@@ -389,6 +389,12 @@ pub enum OobError {
     /// The persona's DID document does not authorise the signing key for
     /// `assertionMethod`, so the service could not accept the grant.
     AssertionMethodMissing,
+    /// The principal is a key-role identity: the key its document lists under
+    /// `assertionMethod`, which a grant is signed for, is an `attestation`
+    /// key, and a vault entry never signs with one (VTI-VTA-009, VTI-KEY-081).
+    /// Refused before the UV decision is checked, so no approval is spent and
+    /// no id burned.
+    AssertionMethodNeedsAttestationKey,
     /// Storage or configuration failure.
     App(AppError),
 }
@@ -481,6 +487,17 @@ impl OobError {
                 "the persona's DID document does not list its signing key under \
                  assertionMethod, so no service can accept a grant it signs; add the key to \
                  assertionMethod"
+                    .into(),
+            ),
+            // `policyDeny`, which the pinned sign-trust-task 0.1 and 0.2
+            // declare. The draft 0.4 (trust-tasks-tf #1652) moves this refusal
+            // to `notSignable`; this follows when 0.4 is pinned.
+            OobError::AssertionMethodNeedsAttestationKey => (
+                "policyDeny",
+                "the persona is a key-role identity (key assurance level 2 or higher): a grant \
+                 is signed for assertionMethod, which lists only its attestation keys, and a \
+                 vault entry never signs with an attestation key (VTI-VTA-009, VTI-KEY-081). \
+                 Approve with an identity at level 1, or with a client that holds its own key"
                     .into(),
             ),
             OobError::App(e) => ("internal", e.to_string()),
@@ -654,9 +671,65 @@ fn grant_digest_bytes(unsigned_grant: &Value) -> Result<[u8; 32], AppError> {
 /// On success for a grant, the grant `id` is already recorded as signed: a
 /// grant that passes here is never signed a second time, even if this
 /// signature then fails (the wallet builds a new grant).
+///
+/// A grant's key is checked against the persona's document as the entry
+/// names it. [`authorize_with_key`] takes the key the vault will actually sign
+/// with, which follows the persona's rotations; the vault's own door uses
+/// that.
 #[allow(clippy::too_many_arguments)]
 pub async fn authorize(
     deps: &OobDeps<'_>,
+    device_did: &str,
+    entry: &VaultEntry,
+    secret: &VaultSecret,
+    envelope: &Value,
+    payload_ext: Option<&Value>,
+    now: SystemTime,
+) -> Result<Option<OobAuthorization>, OobError> {
+    authorize_with_key(
+        deps,
+        None,
+        device_did,
+        entry,
+        secret,
+        envelope,
+        payload_ext,
+        now,
+    )
+    .await
+}
+
+/// The key a grant will be signed with, as the vault chose it for
+/// `assertionMethod` (`operations::vault::entry_signing_key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GrantKey {
+    /// The verification method the proof will name.
+    pub verification_method: String,
+    /// Whether the key is bound to the persona's `attestation` role: a grant
+    /// as a key-role identity, which the vault does not sign.
+    pub attestation_role: bool,
+}
+
+impl GrantKey {
+    /// A grant key.
+    pub fn new(verification_method: impl Into<String>, attestation_role: bool) -> Self {
+        Self {
+            verification_method: verification_method.into(),
+            attestation_role,
+        }
+    }
+}
+
+/// [`authorize`], with the key the grant will be signed with. A grant whose
+/// key is an `attestation` key is refused before its UV decision is checked —
+/// no approval spent, no id burned — and the persona's document must list
+/// `grant_key` (not the entry's stored key) under `assertionMethod`. `None`:
+/// the entry's stored key, as [`authorize`].
+#[allow(clippy::too_many_arguments)]
+pub async fn authorize_with_key(
+    deps: &OobDeps<'_>,
+    grant_key: Option<&GrantKey>,
     device_did: &str,
     entry: &VaultEntry,
     secret: &VaultSecret,
@@ -745,6 +818,11 @@ pub async fn authorize(
         OobDocument::Grant => {
             let p = GrantFields::read(payload, minor)?;
             check_grant(&p, now)?;
+            // Before the UV decision: nothing below may be spent or burned for
+            // a grant this door will not sign.
+            if grant_key.is_some_and(|k| k.attestation_role) {
+                return Err(OobError::AssertionMethodNeedsAttestationKey);
+            }
             let grant_ctx = GrantContext {
                 replay_key: grant_replay_key(&envelope_id),
                 persona: &principal,
@@ -762,7 +840,7 @@ pub async fn authorize(
                 now,
             )
             .await?;
-            check_assertion_method(deps, &principal, secret).await?;
+            check_assertion_method(deps, &principal, secret, grant_key).await?;
             spend_remote_approval(deps, device_did, &uv, now).await?;
             // Last, so a refusal above never burns the id. One signature per
             // grant id, ever (base design §11 item 3).
@@ -1748,14 +1826,23 @@ async fn verify_passkey(
 /// (VTI-KEY-022). Checked against the locally hosted `did:webvh` log; a
 /// `did:key` authorises its key for every purpose; any other DID is not ours
 /// to read, and the service checks it.
+///
+/// The key checked is the one the grant will be signed with (`grant_key`),
+/// which follows the persona's rotations; the entry's stored key only where
+/// none is given.
 async fn check_assertion_method(
     #[cfg_attr(not(feature = "webvh"), allow(unused_variables))] deps: &OobDeps<'_>,
     principal: &str,
     secret: &VaultSecret,
+    grant_key: Option<&GrantKey>,
 ) -> Result<(), OobError> {
-    let signing_key_id = match secret {
-        VaultSecret::DidSelfIssued { signing_key_id, .. }
-        | VaultSecret::DidcommPeer { signing_key_id, .. } => signing_key_id,
+    let signing_key_id = match (grant_key, secret) {
+        (Some(k), _) => k.verification_method.as_str(),
+        (
+            None,
+            VaultSecret::DidSelfIssued { signing_key_id, .. }
+            | VaultSecret::DidcommPeer { signing_key_id, .. },
+        ) => signing_key_id.as_str(),
         _ => return Ok(()),
     };
     if principal.starts_with("did:key:") {

@@ -243,17 +243,40 @@ impl FetchCode {
     }
 }
 
-/// The schema's pattern for a request id (`^[A-Za-z0-9_-]+$`, 22–256 characters).
+/// A request id as a link's `_id` (VTI-LNK-033): 16 to 32 bytes written as
+/// canonical unpadded base64url, so 22 to 43 characters of `A-Za-z0-9-_`. The
+/// Trust Task schema admits up to 256, but a code carries the id as `_id`, and
+/// a reader refuses a longer one as `bad-id`. A length no whole number of bytes produces (1 more than a
+/// multiple of 4) is refused, and so is a last character whose unused bits are
+/// not zero, so each id has one spelling.
 fn check_request_id(id: &str) -> Result<(), HcpError> {
-    let ok = (22..=256).contains(&id.len())
+    let shape = (22..=43).contains(&id.len())
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if ok {
+    if !shape {
+        return Err(HcpError::InvalidArguments(
+            "a request id is 22 to 43 characters of base64url".into(),
+        ));
+    }
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let last = ALPHABET
+        .iter()
+        .position(|&c| c == id.as_bytes()[id.len() - 1])
+        .expect("the alphabet was checked") as u8;
+    let canonical = match id.len() % 4 {
+        0 => true,
+        // Two characters carry one byte: the last has 4 unused bits.
+        2 => last & 0b1111 == 0,
+        // Three carry two bytes: the last has 2 unused bits.
+        3 => last & 0b11 == 0,
+        _ => false,
+    };
+    if canonical {
         Ok(())
     } else {
         Err(HcpError::InvalidArguments(
-            "a request id is 22 to 256 characters of base64url".into(),
+            "a request id is not canonical base64url: its length is not a whole number of bytes, or its last character has unused bits set".into(),
         ))
     }
 }

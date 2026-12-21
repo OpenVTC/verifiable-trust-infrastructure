@@ -1552,11 +1552,10 @@ pub(super) async fn handle_purge(
 /// 5. Cap TTL at 60 s (the maintainer-policy ceiling; client
 ///    `ttlSecondsHint` is honoured up to that cap).
 /// 6. Build a DIDComm `Message` carrying the `VaultSecret` JSON as
-///    body. Pack via `atm.pack_encrypted(msg, recipient=auth.did,
-///    signer=vta_did, key_holder=vta_did)` — ATM resolves the
-///    consumer's X25519 keyAgreement from their DID document
-///    (cached on `state.did_resolver`) and signs with the VTA's
-///    pre-loaded secrets resolver.
+///    body. Authcrypt it from the VTA to `auth.did`
+///    (`vti_common::didcomm_pack::pack_authcrypt`, never signed first) —
+///    ATM resolves the consumer's X25519 keyAgreement from their DID
+///    document (cached on `state.did_resolver`).
 /// 7. Update the stored entry's `last_used_at` (NOT a version bump
 ///    — that's reserved for user-visible mutations; `last_used_at`
 ///    is server-managed metadata).
@@ -1808,7 +1807,7 @@ pub(super) async fn handle_proxy_login(
     match crate::operations::vault::proxy_login::proxy_login(
         atm,
         &state.vault_ks,
-        &state.keys_ks,
+        crate::operations::persona::PersonaStores::from_state(state),
         &state.imported_ks,
         &state.contexts_ks,
         &state.audit_sink,
@@ -2118,8 +2117,51 @@ pub(super) async fn handle_sign_trust_task(
             audit: &state.audit_sink,
             remote: Some(&remote),
         };
-        match oob_sign_in::authorize(
+        // The key a grant would be signed with, chosen as the signing path
+        // chooses it: it follows the persona's rotations, and at level 2 it
+        // is an `attestation` key the gate refuses before any UV decision is
+        // spent (VTI-VTA-009, VTI-KEY-081).
+        let grant_key = match &stored.secret {
+            VaultSecret::DidSelfIssued {
+                did,
+                signing_key_id,
+                ..
+            }
+            | VaultSecret::DidcommPeer {
+                peer_did: did,
+                signing_key_id,
+                ..
+            } => {
+                let chosen = match crate::operations::vault::entry_signing_key(
+                    crate::operations::persona::PersonaStores::from_state(state),
+                    did,
+                    signing_key_id,
+                    crate::operations::persona::Relationship::AssertionMethod,
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(e) => return app_error_to_reject(&doc, e),
+                };
+                let attestation_role = match crate::operations::dids::role_keys::binding(
+                    &state.keys_ks,
+                    &chosen.key_id,
+                )
+                .await
+                {
+                    Ok(b) => b.is_some_and(|b| b.role == "attestation"),
+                    Err(e) => return app_error_to_reject(&doc, e),
+                };
+                Some(oob_sign_in::GrantKey::new(
+                    chosen.verification_method,
+                    attestation_role,
+                ))
+            }
+            _ => None,
+        };
+        match oob_sign_in::authorize_with_key(
             &deps,
+            grant_key.as_ref(),
             &auth.did,
             &stored.entry,
             &stored.secret,
@@ -2275,6 +2317,45 @@ pub(super) async fn handle_sign_trust_task(
                 },
             );
         }
+        Err(SignTrustTaskError::AssertionMethodNeedsAttestationKey {
+            envelope_type,
+            principal_did,
+        }) => {
+            tracing::warn!(
+                actor = %auth.did,
+                entry_id = %req.entry_id,
+                envelope_type = %envelope_type,
+                "vault/sign-trust-task: an assertionMethod document as a key-role identity refused"
+            );
+            crate::audit::record_with_detail_best_effort(
+                &state.audit_sink,
+                "vault.sign-trust-task.refused",
+                &auth.did,
+                Some(&req.entry_id),
+                "denied",
+                Some(super::helpers::TRANSPORT_TRUST_TASK),
+                Some(&stored.entry.context_id),
+                Some(&format!("policyDeny attestation-key type={envelope_type}")),
+            )
+            .await;
+            return reject_with(
+                &doc,
+                RejectReason::TaskFailed {
+                    reason: format!(
+                        "vault/sign-trust-task:policyDeny — {principal_did} is a key-role identity \
+                         (key assurance level 2 or higher): a `{envelope_type}` document is signed \
+                         for assertionMethod, which lists only its attestation keys, and a vault \
+                         entry never signs with an attestation key (VTI-VTA-009, VTI-KEY-081). \
+                         Approve with an identity at level 1, or with a client that holds its own key"
+                    ),
+                    details: Some(serde_json::json!({
+                        "envelopeType": envelope_type,
+                        "principalDid": principal_did,
+                        "proofPurpose": "assertionMethod",
+                    })),
+                },
+            );
+        }
         Err(SignTrustTaskError::App(e)) => return app_error_to_reject(&doc, e),
     };
 
@@ -2315,6 +2396,42 @@ pub(super) async fn handle_sign_trust_task(
         "vault/sign-trust-task: signed"
     );
 
+    // The method the proof names, beside the key the entry names: they differ
+    // where the identity signs with another key now
+    // (`operations::vault::entry_signing_key`, which also writes a
+    // `vault.entry_key_followed` row then).
+    let signing_method = signed.signed["proof"]["verificationMethod"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let entry_key = match &stored.secret {
+        VaultSecret::DidSelfIssued { signing_key_id, .. }
+        | VaultSecret::DidcommPeer { signing_key_id, .. } => Some(signing_key_id.as_str()),
+        _ => None,
+    };
+    // The record behind the method, read the way the signer chose it; named
+    // only where it is still the method the proof carries.
+    let signing_record = match entry_key {
+        Some(entry_key) => {
+            let relationship = match signed.proof_purpose {
+                vti_common::auth::ProofPurpose::AssertionMethod => {
+                    crate::operations::persona::Relationship::AssertionMethod
+                }
+                _ => crate::operations::persona::Relationship::Authentication,
+            };
+            crate::operations::vault::entry_signing_key(
+                crate::operations::persona::PersonaStores::from_state(state),
+                &signed.principal_did,
+                entry_key,
+                relationship,
+            )
+            .await
+            .ok()
+            .filter(|c| c.verification_method == signing_method)
+            .map(|c| c.key_id)
+        }
+        None => None,
+    };
     // The durable row, before the signature leaves (VTI-VTA-006: what was
     // signed, for which caller, under which authority). The dispatch spine
     // writes every other vault row after the handler returns, best effort; by
@@ -2331,12 +2448,16 @@ pub(super) async fn handle_sign_trust_task(
         Some(super::helpers::TRANSPORT_TRUST_TASK),
         Some(&stored.entry.context_id),
         Some(&format!(
-            "envelope id={} type={} recipient={} principal={} purpose={}",
+            "envelope id={} type={} recipient={} principal={} purpose={} method={} key={} \
+             entry_key={}",
             str_field("id"),
             str_field("type"),
             str_field("recipient"),
             signed.principal_did,
             signed.proof_purpose.as_str(),
+            signing_method,
+            signing_record.as_deref().unwrap_or("unknown"),
+            entry_key.unwrap_or_default(),
         )),
     )
     .await

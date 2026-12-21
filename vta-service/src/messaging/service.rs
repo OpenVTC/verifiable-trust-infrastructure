@@ -908,16 +908,12 @@ async fn handle_didcomm(
         hold_didcomm_reply(app_state, to, reply_msg);
         return;
     }
-    match messaging
-        .atm
-        .pack_encrypted(&reply_msg, &to, Some(vta_did), Some(vta_did))
-        .await
-    {
-        Ok((packed, _)) if end.is_cancelled() => {
+    match vti_common::didcomm_pack::pack_authcrypt(&messaging.atm, &reply_msg, &to, vta_did).await {
+        Ok(packed) if end.is_cancelled() => {
             drop(packed);
             hold_didcomm_reply(app_state, to, reply_msg);
         }
-        Ok((packed, _)) => {
+        Ok(packed) => {
             match messaging
                 .service
                 .send(&to, packed.into_bytes(), Delivery::BestEffort)
@@ -1145,11 +1141,14 @@ pub(crate) async fn deliver_held_replies(
         |to, message| async move {
             #[cfg(feature = "didcomm")]
             {
-                let (packed, _) = messaging
-                    .atm
-                    .pack_encrypted(&message, &to, Some(vta_did), Some(vta_did))
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let packed = vti_common::didcomm_pack::pack_authcrypt(
+                    &messaging.atm,
+                    &message,
+                    &to,
+                    vta_did,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
                 messaging
                     .service
                     .send(&to, packed.into_bytes(), Delivery::BestEffort)

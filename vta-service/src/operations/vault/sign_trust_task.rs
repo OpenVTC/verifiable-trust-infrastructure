@@ -60,6 +60,22 @@ pub enum SignTrustTaskError {
     ExpiresAtNotRfc3339 { value: String },
     /// `expiresAt` is in the past.
     Expired { value: String },
+    /// The envelope's type is signed for `assertionMethod`, and the principal
+    /// is a key-role identity, whose `assertionMethod` lists only its
+    /// `attestation` keys. This door may not sign with one: an `attestation`
+    /// key signs only material parsed as an attestation artefact under a
+    /// capability gating that (VTI-VTA-009), and a Trust Task document is
+    /// `operational` material (VTI-KEY-081). Refused before any key is
+    /// loaded, as a policy answer rather than a custody alert. Answered as
+    /// `policyDeny`, which the pinned 0.1 and 0.2 declare; the draft
+    /// sign-trust-task/0.4 (trust-tasks-tf #1652) moves it to `notSignable`,
+    /// and this follows when 0.4 is pinned.
+    AssertionMethodNeedsAttestationKey {
+        /// The envelope's `type`.
+        envelope_type: String,
+        /// The principal DID.
+        principal_did: String,
+    },
     /// Internal failure (key load, sign, serialise).
     App(AppError),
 }
@@ -214,32 +230,63 @@ pub async fn sign_envelope(
     // `attestation` key under `assertionMethod`. An entry stores one key id, so
     // signing every document with it leaves one of the two purposes naming a
     // method the principal's document does not list for it, and a verifier
-    // refuses the proof (VTI-KEY-022). Where the principal is such an identity
-    // this agent holds, the purpose decides the key; the entry's own key is
-    // used for every other principal. Either way the key is held to the
-    // entry's context below (custody rule 7).
+    // refuses the proof (VTI-KEY-022). And the identity moves on after the
+    // entry is written: a rotation, a planned switch, a raise to level 2 retire
+    // the key it names (VTI-KEY-122, VTI-KEY-125, VTI-KEY-147). Where the
+    // principal is an identity this agent holds, its current document decides
+    // the key for the purpose; the entry's own key is used for every other
+    // principal. Either way the key is held to the entry's context, to general
+    // signing and to being in force below (custody rule 7, VTI-VTA-009).
     let relationship = match proof_purpose {
         ProofPurpose::AssertionMethod => crate::operations::persona::Relationship::AssertionMethod,
         _ => crate::operations::persona::Relationship::Authentication,
     };
-    let signing_key_id =
-        crate::operations::persona::role_key_id_for(persona, &principal_did, relationship)
-            .await?
-            .unwrap_or(signing_key_id);
+    let chosen =
+        super::entry_signing_key(persona, &principal_did, &signing_key_id, relationship).await?;
 
-    // Sign with the key in custody. The proof's verificationMethod kid IS the
-    // key record's id.
+    // Custody first (rule 7): a key outside the entry's context is refused,
+    // audited, whatever the purpose.
+    crate::operations::key_custody::require_referenced_key_in_scope(
+        keys_ks,
+        &chosen.key_id,
+        entry_context_id,
+        audit,
+        "internal:vault-sign-trust-task",
+        "vault-sign-trust-task",
+    )
+    .await?;
+    // A key-role identity's `assertionMethod` key is an `attestation` key,
+    // which this door never signs with (VTI-VTA-009, VTI-KEY-081). Say so
+    // before the role gate refuses it as a custody alert.
+    if relationship == crate::operations::persona::Relationship::AssertionMethod
+        && crate::operations::dids::role_keys::binding(keys_ks, &chosen.key_id)
+            .await?
+            .is_some_and(|b| b.role == "attestation")
+    {
+        return Err(SignTrustTaskError::AssertionMethodNeedsAttestationKey {
+            envelope_type: envelope_obj
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            principal_did,
+        });
+    }
+
+    // Sign with the key in custody. The proof names the method the
+    // principal's document lists the key under.
     let signer = super::load_entry_signer(
         keys_ks,
         imported_ks,
         contexts_ks,
         engine,
         audit,
-        &signing_key_id,
+        &chosen.key_id,
         entry_context_id,
         super::EntrySigningPurpose::SignTrustTask,
     )
-    .await?;
+    .await?
+    .with_verification_method(chosen.verification_method.clone());
     let proof = affinidi_data_integrity::DataIntegrityProof::sign(
         unsigned_envelope,
         &signer,
@@ -249,6 +296,15 @@ pub async fn sign_envelope(
     .map_err(|e| AppError::Internal(format!("DataIntegrityProof sign failed: {e}")))?;
     let proof_value = serde_json::to_value(&proof)
         .map_err(|e| AppError::Internal(format!("serialize proof: {e}")))?;
+    super::audit_entry_key_followed(
+        audit,
+        None,
+        entry_context_id,
+        &signing_key_id,
+        &chosen,
+        super::EntrySigningPurpose::SignTrustTask,
+    )
+    .await;
 
     // Attach the proof, preserving every other field byte-for-byte.
     let mut signed = unsigned_envelope.clone();

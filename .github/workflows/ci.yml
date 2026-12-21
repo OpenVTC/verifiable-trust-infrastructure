@@ -153,7 +153,7 @@ jobs:
       # version deliberately; install-action knows the versions its own
       # release lists, so bump the action first when a newer one is wanted.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest@0.9.150
 
@@ -237,7 +237,7 @@ jobs:
       # version deliberately; install-action knows the versions its own
       # release lists, so bump the action first when a newer one is wanted.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest@0.9.150
 
@@ -337,7 +337,7 @@ jobs:
       # version deliberately; install-action knows the versions its own
       # release lists, so bump the action first when a newer one is wanted.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest@0.9.150
 
@@ -595,7 +595,7 @@ jobs:
       # every other job (rust-toolchain.toml).
       - name: Install the Rust toolchain
         run: bash scripts/install-rust-toolchain.sh
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-machete
       - name: No unused dependencies
@@ -725,7 +725,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-semver-checks
 
@@ -823,7 +823,7 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           echo "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-semver-checks
 
@@ -1501,7 +1501,7 @@ jobs:
         run: |
           echo "version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)" \
             >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
       - name: vti-rooms-wasm artifact
@@ -1552,7 +1552,7 @@ jobs:
       # The same pinned, checksum-verified release the Test jobs install; see
       # the comment on `Install cargo-nextest` in `test` for why it is pinned.
       - name: Install cargo-nextest
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest@0.9.150
 
@@ -2129,7 +2129,7 @@ jobs:
         run: bash scripts/install-rust-toolchain.sh --target "$TARGETS"
 
       - if: matrix.platform == 'android'
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-ndk
 

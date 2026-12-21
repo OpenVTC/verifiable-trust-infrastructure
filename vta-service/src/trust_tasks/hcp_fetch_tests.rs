@@ -6,7 +6,7 @@ use super::*;
 use crate::trust_tasks::hcp::fetch::{self, test_seam};
 
 /// What the site's code carries.
-const REQUEST_ID: &str = "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5Fd";
+const REQUEST_ID: &str = "u3Zq7Xb1Kc9VmT2pNw4Lr8Hs6Ye0Ja5FdQ1aB2cD3cE";
 const ERROR_TYPE: &str = "https://trusttasks.org/spec/trust-task-error/0.5";
 
 /// Leg A from `seed`, naming `site` (or no site).
