@@ -54,7 +54,7 @@ const CANCEL_ERR_NOT_OPEN: &str = el::cancel::v0_1::error_codes::NOT_OPEN.code;
 const CANCEL_ERR_BALLOT_BOX_UNAVAILABLE: &str =
     el::cancel::v0_1::error_codes::BALLOT_BOX_UNAVAILABLE.code;
 const CANCEL_ERR_BALLOT_BOX_REFUSED: &str = el::cancel::v0_1::error_codes::BALLOT_BOX_REFUSED.code;
-const SHOW_ERR_ELECTION_UNKNOWN: &str = el::show::v0_6::error_codes::ELECTION_UNKNOWN.code;
+const SHOW_ERR_ELECTION_UNKNOWN: &str = el::show::v0_7::error_codes::ELECTION_UNKNOWN.code;
 const ISSUE_ERR_ELECTION_UNKNOWN: &str =
     el::tickets::issue::v0_3::error_codes::ELECTION_UNKNOWN.code;
 const ISSUE_ERR_NOT_OPEN: &str = el::tickets::issue::v0_3::error_codes::NOT_OPEN.code;
@@ -100,13 +100,13 @@ fn ballot_box_accepted_ids() -> (
     (dir, store, ks)
 }
 
-/// The current version of each `vtc/elections/*` task: create at 0.5 and show at 0.6 (the
-/// voting/_shared/0.4 manifest), list at 0.5, tickets/issue at 0.3, the rest at 0.1.
+/// The current version of each `vtc/elections/*` task: create at 0.5 and show at 0.7 (the
+/// voting/_shared/0.4 manifest), list at 0.6, tickets/issue at 0.3, the rest at 0.1.
 fn uri(task: &str) -> String {
     let version = match task {
         "create" => "0.5",
-        "show" => "0.6",
-        "list" => "0.5",
+        "show" => "0.7",
+        "list" => "0.6",
         "tickets/issue" => "0.3",
         _ => "0.1",
     };
@@ -1145,6 +1145,13 @@ async fn vti_vot_051_a_lost_election_with_a_head_kept_is_left_to_an_administrato
     );
 }
 
+/// `quiet-box` as `who` reads it with `task`.
+async fn shown(tv: &TestVtc, who: &Party, task: &str) -> Value {
+    let (status, doc) = call(tv, who, task, json!({ "electionId": "quiet-box" })).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    payload(&doc).clone()
+}
+
 #[tokio::test]
 async fn a_ballot_box_unanswering_for_a_day_is_shown_to_an_administrator_until_it_answers() {
     let bx = InProcessBox::new();
@@ -1171,10 +1178,48 @@ async fn a_ballot_box_unanswering_for_a_day_is_shown_to_an_administrator_until_i
     let items = box_items(&tv, &chair, "waitingForMe").await;
     assert_eq!(items.len(), 1, "{items:?}");
 
+    // show/0.7 and list/0.6 say so to a manager (items 9 – 10; list item 7), and to nobody else.
+    let box_view = shown(&tv, &chair, &uri("show")).await["ballotBox"].clone();
+    assert_eq!(box_view["attention"]["reason"], "unreachable", "{box_view}");
+    assert!(box_view["failures"].as_u64().unwrap() >= 1);
+    assert!(box_view.get("failingSince").is_some() && box_view.get("lastAnsweredAt").is_some());
+    let (_, listed) = call(&tv, &chair, &uri("list"), json!({})).await;
+    assert_eq!(
+        payload(&listed)["elections"][0]["ballotBoxAttention"],
+        "unreachable"
+    );
+    // show/0.6 and list/0.5 carry neither, even to a manager.
+    let old = shown(&tv, &chair, &format!("{SPEC}vtc/elections/show/0.6")).await;
+    assert!(old.get("ballotBox").is_none(), "{old}");
+    let (_, listed) = call(
+        &tv,
+        &chair,
+        &format!("{SPEC}vtc/elections/list/0.5"),
+        json!({}),
+    )
+    .await;
+    assert!(
+        payload(&listed)["elections"][0]
+            .get("ballotBoxAttention")
+            .is_none()
+    );
+    // A member never sees it.
+    let voter = member(&tv).await;
+    let theirs = shown(&tv, &voter, &uri("show")).await;
+    assert!(theirs.get("ballotBox").is_none() && theirs.get("ticketsIssued").is_none());
+    let (_, listed) = call(&tv, &voter, &uri("list"), json!({})).await;
+    assert!(
+        payload(&listed)["elections"][0]
+            .get("ballotBoxAttention")
+            .is_none()
+    );
+
     // The box answers again: the item closes by itself.
     bx.up.store(true, Ordering::SeqCst);
     sweep(&tv, now + clock::hours(7)).await;
     assert!(box_items(&tv, &chair, "waitingForMe").await.is_empty());
+    let box_view = shown(&tv, &chair, &uri("show")).await["ballotBox"].clone();
+    assert!(box_view.get("attention").is_none() && box_view.get("failingSince").is_none());
     assert!(
         record(&tv, "quiet-box")
             .await

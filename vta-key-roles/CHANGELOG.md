@@ -2,6 +2,41 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.10.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-key-roles-v0.9.0...vta-key-roles-v0.10.0) — 2026-12-20
+
+
+### Fixed
+
+- **vta-service**: A key-role raise keeps the ML-KEM-1024 key its pq-hybrid advertisement needs ([#3428](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3428))
+
+`vta/dids/upgrade/1.3` replaced every method of the level-1 document but
+  carried the ML-KEM-1024 key-agreement key across only for the VTA's own
+  identity. Any other identity (the staging mediator's DID, 2026-12-20) lost
+  its ML-KEM-1024 key in the raise while `render` kept the DIDComm service
+  verbatim, so the level-2 document still advertised
+  `didcomm/v2;env=pq-hybrid` with no key a sender could encapsulate to.
+
+  Per the design note did-key-change-lifecycle ("a raise carries the PQ KEM
+  keys across") and `vta/dids/_shared/0.4` CONVENTIONS §14 item 8:
+
+  - under `retire` and `keep`, an ML-KEM-1024 key this VTA holds as a derived
+    key in the identity's context is carried into `messaging` with its
+    recorded derivation path, as the own identity's already is, so the holder
+    keeps the secret it has;
+  - under `revoke`, or where the key is not held so, a fresh ML-KEM-1024
+    `messaging` key is minted with the other role keys and reaches the holder
+    through the same pending-key path;
+  - a layout that names `mlkem1024` in `messaging` is minted as asked and
+    nothing is carried;
+  - as a last guard, the raised document drops the pq-hybrid `accept` profile
+    when it lists no live ML-KEM-1024 `keyAgreement` key
+    (`vta_key_roles::posture::drop_unservable_pq_accept`, new).
+
+  The preview's `retireKey` / `revokeKey` changes now name an ML-KEM key under
+  `messaging`, the role it held, not `operational`.
+
+
+
 ## [0.9.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-key-roles-v0.7.0...vta-key-roles-v0.9.0) — 2026-12-18
 
 

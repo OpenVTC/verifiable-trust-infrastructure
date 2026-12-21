@@ -2,7 +2,7 @@
 name = "vta-sdk"
 description = "SDK for Verifiable Trust Agents operating in Verifiable Trust Communities"
 readme = "README.md"
-version = "0.116.0"
+version = "0.117.0"
 edition.workspace = true
 publish.workspace = true
 authors.workspace = true
@@ -402,7 +402,7 @@ didwebvh-rs = { workspace = true, optional = true }
 trust-tasks-rs = { workspace = true }
 # The families are this crate's `specs-*` features; none is on unless one is
 # asked for (the default asks for all of them).
-vti-specs = { path = "../vti-specs", version = "0.35", default-features = false }
+vti-specs = { path = "../vti-specs", version = "0.36", default-features = false }
 # Not used directly: it holds the floor for `vti-specs`' `rooms` family. The
 # client calls `rooms/owner/retire/0.1` (#3406), new in 0.17.1, and the
 # published `vti-specs` 0.34.0 only asks for `0.17`, so without this a build
