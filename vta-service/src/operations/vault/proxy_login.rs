@@ -104,6 +104,7 @@ pub(crate) async fn proxy_login(
                 contexts_ks,
                 engine,
                 audit,
+                Some(holder_did),
                 &stored.entry.context_id,
                 siop_did,
                 signing_key_id,

@@ -3048,6 +3048,7 @@ mod own_identity {
             &h.state.contexts_ks,
             &h.state.key_engine,
             &h.state.audit_sink,
+            Some("did:key:z6MkCaller"),
             &entry.entry.context_id,
             did,
             signing_key_id,

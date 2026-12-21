@@ -608,6 +608,72 @@ async fn a_grant_approved_by_the_hardware_uv_key_is_signed_once() {
     assert_refused(s, &b, "oobGrantReplayed");
 }
 
+/// VTI-VTA-009 / VTI-KEY-081: a grant as a key-role identity — the key its
+/// document lists under `assertionMethod` is bound to its `attestation`
+/// role — is refused as `policyDeny` before the UV decision is checked: no
+/// grant id is recorded, the refusal is audited, and the same grant with the
+/// same approval signs once the key is no longer an attestation key, so
+/// nothing was spent.
+#[tokio::test]
+async fn a_grant_as_a_key_role_identity_is_refused_before_its_approval_is_spent() {
+    let uv = hardware_key(0x52);
+    let app = app_with_hardware(&uv).await;
+    let stored = vti_common::vault::get_stored_vault_entry(&app.ctx.vault_ks, ENTRY)
+        .await
+        .unwrap()
+        .expect("the entry");
+    let VaultSecret::DidSelfIssued { signing_key_id, .. } = &stored.secret else {
+        panic!("a did-self-issued entry");
+    };
+    let binding_row = format!(
+        "{}{signing_key_id}",
+        vta_service::operations::dids::role_keys::BINDING_PREFIX
+    );
+    app.ctx
+        .keys_ks
+        .insert(
+            binding_row.clone(),
+            &json!({
+                "keyId": signing_key_id,
+                "did": app.principal,
+                "role": "attestation",
+                "slot": "current",
+                "assuranceLevel": 2,
+                "export": { "neverExportable": true, "inBackups": true },
+                "previewId": "test",
+                "boundAt": 0,
+            }),
+        )
+        .await
+        .unwrap();
+
+    let g = grant(&app);
+    let d = hardware_decision(&app, &uv, &g).await;
+    let (s, b) = sign(&app, &g, Some(d.clone())).await;
+    assert_refused(s, &b, "policyDeny");
+    let markers = app
+        .ctx
+        .state
+        .task_consent_ks
+        .prefix_iter_raw("oob-grant:")
+        .await
+        .unwrap();
+    assert!(markers.is_empty(), "no grant id is burned");
+    assert!(
+        audit_text(&app)
+            .await
+            .contains("vault.sign-trust-task.oob-refused")
+    );
+    assert!(
+        !audit_text(&app).await.contains("key.role_use_refused"),
+        "a policy answer, not a key-role alert"
+    );
+
+    app.ctx.keys_ks.remove(binding_row).await.unwrap();
+    let (s, b) = sign(&app, &g, Some(d)).await;
+    assert_signed(s, &b, "assertionMethod");
+}
+
 /// A `grant/0.4` (the operational exchange's, after `prove/0.6`) is a
 /// `grant/0.3` with `purpose` added: a `login` one is signed on the device's
 /// UV approval for `assertionMethod`, once, exactly as a `grant/0.3` is.

@@ -279,7 +279,7 @@ pub async fn entry_signing_key(
     if let Some(record) = &entry_record
         && let Some((fragment, _)) = listed
             .iter()
-            .find(|(_, pk)| same_ed25519(pk, &record.public_key))
+            .find(|(_, pk)| record_is(pk, &record.public_key))
         && key_out_of_force(persona.keys_ks, entry_key).await.is_none()
     {
         return Ok(EntrySigningKey {
@@ -293,7 +293,7 @@ pub async fn entry_signing_key(
         let Some(record) = active_ed25519(persona.keys_ks, &key_id).await? else {
             continue;
         };
-        if !same_ed25519(public_key, &record.public_key)
+        if !record_is(public_key, &record.public_key)
             || key_out_of_force(persona.keys_ks, &key_id).await.is_some()
         {
             continue;
@@ -348,21 +348,54 @@ async fn active_ed25519(
     }))
 }
 
-/// Whether two multibase Ed25519 public keys are the same key, compared as
-/// key bytes (a key published with its multicodec prefix and one recorded
-/// without it are the same key).
-fn same_ed25519(a: &str, b: &str) -> bool {
-    use vta_sdk::did_key::decode_ed25519_public_key_multibase as decode;
-    matches!((decode(a), decode(b)), (Ok(a), Ok(b)) if a == b)
+/// Whether a key record's multibase Ed25519 public key is `key`, compared as
+/// key bytes (a key recorded with its multicodec prefix and one without are
+/// the same key).
+fn record_is(key: &[u8; 32], record_public_key: &str) -> bool {
+    vta_sdk::did_key::decode_ed25519_public_key_multibase(record_public_key)
+        .is_ok_and(|k| &k == key)
+}
+
+/// The Ed25519 public key a verification method publishes, as a
+/// `publicKeyMultibase` or as an OKP / Ed25519 `publicKeyJwk` (`x`,
+/// base64url) — a `did:webs` document carries the latter — and only under a
+/// method type that holds an Ed25519 signing key.
+fn method_ed25519(method: &serde_json::Value) -> Option<[u8; 32]> {
+    use serde_json::Value;
+    const ED25519_TYPES: [&str; 5] = [
+        "Multikey",
+        "Ed25519VerificationKey2018",
+        "Ed25519VerificationKey2020",
+        "JsonWebKey2020",
+        "JsonWebKey",
+    ];
+    if !method
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| ED25519_TYPES.contains(&t))
+    {
+        return None;
+    }
+    if let Some(mb) = method.get("publicKeyMultibase").and_then(Value::as_str) {
+        return vta_sdk::did_key::decode_ed25519_public_key_multibase(mb).ok();
+    }
+    let jwk = method.get("publicKeyJwk")?;
+    if jwk.get("kty").and_then(Value::as_str) != Some("OKP")
+        || jwk.get("crv").and_then(Value::as_str) != Some("Ed25519")
+    {
+        return None;
+    }
+    let x = jwk.get("x").and_then(Value::as_str)?;
+    URL_SAFE_NO_PAD.decode(x).ok()?.as_slice().try_into().ok()
 }
 
 /// The methods `document` lists under `relationship` that are its own
-/// (relative, or under the document's own `id`), in the document's order, as
-/// `(fragment, publicKeyMultibase)`.
+/// (relative, or under the document's own `id`) and hold an Ed25519 key, in
+/// the document's order, as `(fragment, public key)`.
 fn listed_methods(
     document: &serde_json::Value,
     relationship: crate::operations::persona::Relationship,
-) -> Vec<(String, String)> {
+) -> Vec<(String, [u8; 32])> {
     use serde_json::Value;
     let own = document["id"].as_str().map(|id| format!("{id}#"));
     let fragment_of = |id: &str| -> Option<String> {
@@ -372,14 +405,13 @@ fn listed_methods(
         let own = own.as_deref()?;
         id.strip_prefix(own).map(str::to_string)
     };
-    let mut keys: Vec<(String, String)> = Vec::new();
+    let mut keys: Vec<(String, [u8; 32])> = Vec::new();
     let mut add = |m: &Value| {
-        if let (Some(id), Some(pk)) = (
-            m.get("id").and_then(Value::as_str),
-            m.get("publicKeyMultibase").and_then(Value::as_str),
-        ) && let Some(f) = fragment_of(id)
+        if let Some(id) = m.get("id").and_then(Value::as_str)
+            && let Some(f) = fragment_of(id)
+            && let Some(pk) = method_ed25519(m)
         {
-            keys.push((f, pk.to_string()));
+            keys.push((f, pk));
         }
     };
     for m in document["verificationMethod"]
@@ -405,18 +437,16 @@ fn listed_methods(
             other => other.get("id").and_then(Value::as_str),
         })
         .filter_map(fragment_of)
-        .filter_map(|f| {
-            keys.iter()
-                .find(|(k, _)| *k == f)
-                .map(|(_, pk)| (f.clone(), pk.clone()))
-        })
+        .filter_map(|f| keys.iter().find(|(k, _)| *k == f).map(|(_, pk)| (f, *pk)))
         .collect()
 }
 
 /// Audit, best effort, that a vault entry signed with a key other than the
-/// one it names (`entry_key`), and which.
+/// one it names (`entry_key`), and which. Called once the signature is made.
+/// `actor`: the caller the signature was made for, where the door knows it.
 pub async fn audit_entry_key_followed(
     audit: &vta_audit::SharedAuditSink,
+    actor: Option<&str>,
     entry_context_id: &str,
     entry_key: &str,
     chosen: &EntrySigningKey,
@@ -432,7 +462,7 @@ pub async fn audit_entry_key_followed(
     crate::audit::record_with_detail_best_effort(
         audit,
         ENTRY_KEY_FOLLOWED_ACTION,
-        &format!("internal:{tag}"),
+        &actor.map_or_else(|| format!("internal:{tag}"), str::to_string),
         Some(&chosen.key_id),
         "success",
         Some(tag),
@@ -461,6 +491,7 @@ pub async fn entry_siop_id_token(
     contexts_ks: &KeyspaceHandle,
     engine: &crate::keys::engine::KeyEngine,
     audit: &vta_audit::SharedAuditSink,
+    actor: Option<&str>,
     entry_context_id: &str,
     siop_did: &str,
     entry_key: &str,
@@ -487,16 +518,8 @@ pub async fn entry_siop_id_token(
     )
     .await?
     .with_verification_method(chosen.verification_method.clone());
-    audit_entry_key_followed(
-        audit,
-        entry_context_id,
-        entry_key,
-        &chosen,
-        EntrySigningPurpose::ProxyLogin,
-    )
-    .await;
     let iat = crate::clock::now_secs().max(0) as u64;
-    build_siop_id_token(
+    let token = build_siop_id_token(
         siop_did,
         &chosen.verification_method,
         audience,
@@ -505,7 +528,17 @@ pub async fn entry_siop_id_token(
         ttl_secs,
         &signer,
     )
-    .await
+    .await?;
+    audit_entry_key_followed(
+        audit,
+        actor,
+        entry_context_id,
+        entry_key,
+        &chosen,
+        EntrySigningPurpose::ProxyLogin,
+    )
+    .await;
+    Ok(token)
 }
 
 /// Build a SIOPv2 id_token (compact Ed25519 JWS) on behalf of a

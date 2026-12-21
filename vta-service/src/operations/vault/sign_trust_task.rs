@@ -66,7 +66,10 @@ pub enum SignTrustTaskError {
     /// key signs only material parsed as an attestation artefact under a
     /// capability gating that (VTI-VTA-009), and a Trust Task document is
     /// `operational` material (VTI-KEY-081). Refused before any key is
-    /// loaded, as a policy answer rather than a custody alert.
+    /// loaded, as a policy answer rather than a custody alert. Answered as
+    /// `policyDeny`, which the pinned 0.1 and 0.2 declare; the draft
+    /// sign-trust-task/0.4 (trust-tasks-tf #1652) moves it to `notSignable`,
+    /// and this follows when 0.4 is pinned.
     AssertionMethodNeedsAttestationKey {
         /// The envelope's `type`.
         envelope_type: String,
@@ -237,14 +240,6 @@ pub async fn sign_envelope(
     )
     .await?
     .with_verification_method(chosen.verification_method.clone());
-    super::audit_entry_key_followed(
-        audit,
-        entry_context_id,
-        &signing_key_id,
-        &chosen,
-        super::EntrySigningPurpose::SignTrustTask,
-    )
-    .await;
     let proof = affinidi_data_integrity::DataIntegrityProof::sign(
         unsigned_envelope,
         &signer,
@@ -254,6 +249,15 @@ pub async fn sign_envelope(
     .map_err(|e| AppError::Internal(format!("DataIntegrityProof sign failed: {e}")))?;
     let proof_value = serde_json::to_value(&proof)
         .map_err(|e| AppError::Internal(format!("serialize proof: {e}")))?;
+    super::audit_entry_key_followed(
+        audit,
+        None,
+        entry_context_id,
+        &signing_key_id,
+        &chosen,
+        super::EntrySigningPurpose::SignTrustTask,
+    )
+    .await;
 
     // Attach the proof, preserving every other field byte-for-byte.
     let mut signed = unsigned_envelope.clone();
