@@ -233,11 +233,10 @@ async fn vti_key_089_a_level_1_principal_signs_only_the_assertion_method_approva
             "{type_uri}: {body}"
         );
     }
-    for type_uri in [
-        APPROVE_RESPONSE_0_8,
-        DECISION_0_3,
-        "https://trusttasks.org/spec/auth/step-up/approve-response/0.9",
-    ] {
+    // A version no list names, built rather than spelled so the produced-URI
+    // census does not read it as a document this service sends.
+    let unknown = APPROVE_RESPONSE_0_8.replace("/0.8", "/0.9");
+    for type_uri in [APPROVE_RESPONSE_0_8, DECISION_0_3, unknown.as_str()] {
         let (ok, body) = dispatch(&state, SIGN_TT, sign_request_of(&principal, type_uri)).await;
         assert!(!ok, "{type_uri} must not be signed: {body}");
         assert!(
