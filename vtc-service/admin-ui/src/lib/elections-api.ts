@@ -17,8 +17,8 @@ import { postSignedRead } from "./api";
 import { postSignedWithStepUp, type ConfirmGesture } from "./signed-act";
 
 export const ELECTIONS_CREATE_TASK = "https://trusttasks.org/spec/vtc/elections/create/0.5";
-export const ELECTIONS_LIST_TASK = "https://trusttasks.org/spec/vtc/elections/list/0.5";
-export const ELECTIONS_SHOW_TASK = "https://trusttasks.org/spec/vtc/elections/show/0.6";
+export const ELECTIONS_LIST_TASK = "https://trusttasks.org/spec/vtc/elections/list/0.6";
+export const ELECTIONS_SHOW_TASK = "https://trusttasks.org/spec/vtc/elections/show/0.7";
 export const ELECTIONS_CLOSE_TASK = "https://trusttasks.org/spec/vtc/elections/close/0.1";
 export const ELECTIONS_CANCEL_TASK = "https://trusttasks.org/spec/vtc/elections/cancel/0.1";
 export const ELECTIONS_CERTIFY_TASK = "https://trusttasks.org/spec/vtc/elections/certify/0.1";
@@ -62,6 +62,42 @@ export interface ElectionListItem {
   votingClosesAt: string;
   binding: boolean;
   ticketHeld: boolean;
+  /** To an elections manager only: why the ballot box needs an administrator, while it does
+   *  (list/0.6 item 7, VTI-VOT-051). */
+  ballotBoxAttention?: BallotBoxAttentionReason;
+}
+
+/** Why the community holds that an election's ballot box needs an administrator
+ *  (`BallotBoxAttentionReason`, show/0.7 and list/0.6). */
+export type BallotBoxAttentionReason =
+  | "registrationUnanswered"
+  | "registrationRefused"
+  | "unreachable"
+  | "electionUnknown";
+
+/** One line for each reason, as the list and the election's page show it. */
+export const BALLOT_BOX_ATTENTION_TEXT: Record<BallotBoxAttentionReason, string> = {
+  registrationUnanswered: "The ballot box has not answered the registration for a day",
+  registrationRefused: "The ballot box refused the registration",
+  unreachable: "The ballot box has not answered for a day",
+  electionUnknown: "The ballot box no longer holds this election",
+};
+
+/** `BallotBox` (show/0.7): what the community has heard from the election's ballot box, by its
+ *  own clock. To an elections manager only (items 9 – 10, VTI-VOT-051). */
+export interface BallotBox {
+  lastAnsweredAt?: string;
+  failingSince?: string;
+  failures?: number;
+  lastError?: string;
+  electionUnknownSince?: string;
+  probedAt?: string;
+  attention?: {
+    reason: BallotBoxAttentionReason;
+    since?: string;
+    code?: string;
+    message?: string;
+  };
 }
 
 export interface BoardHead {
@@ -111,7 +147,7 @@ export interface RollCredentialDisclosure {
   presenterDisclosed?: true;
 }
 
-/** `vtc/elections/show/0.6`'s answer. The manifest is carried as received. */
+/** `vtc/elections/show/0.7`'s answer. The manifest is carried as received. */
 export interface Election {
   manifest: Record<string, unknown> & {
     electionId: string;
@@ -131,6 +167,8 @@ export interface Election {
   disclosure: Disclosure;
   checkpoints: { head: BoardHead; document: unknown }[];
   ticketsIssued?: number;
+  /** To an elections manager only (items 9 – 10). */
+  ballotBox?: BallotBox;
   certified?: { result: ElectionResult; certifiedAt: string; auditAttestations: unknown[] };
 }
 

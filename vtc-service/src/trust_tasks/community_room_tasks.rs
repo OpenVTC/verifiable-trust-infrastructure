@@ -846,7 +846,10 @@ async fn handle_create(
     let (room_id, signing_key_id, did_path, vault_ids) =
         match mint_and_equip(&setup, &label, visibility, authority_until, state).await {
             Ok(v) => v,
-            Err(CreateFailure::Holder(HolderError::Unavailable(why), minted)) => {
+            Err(CreateFailure::Holder(
+                HolderError::Unavailable(why) | HolderError::NoAnswer(why),
+                minted,
+            )) => {
                 let details = minted.map(|d| json!({ "roomId": d }));
                 return refuse(&doc, c::CREATE_KEY_HOLDER_UNAVAILABLE, why, details);
             }
@@ -1855,7 +1858,7 @@ async fn handle_members_add(
     let issued = issue_offer(&holder, &room, &member, &actions, &valid_until).await;
     let credentials = match issued {
         Ok(c) => c,
-        Err(HolderError::Unavailable(why)) => {
+        Err(HolderError::Unavailable(why) | HolderError::NoAnswer(why)) => {
             return refuse(&doc, c::ADD_KEY_HOLDER_UNAVAILABLE, why, None);
         }
         Err(HolderError::Refused { code, message }) => {
@@ -2076,7 +2079,7 @@ async fn handle_members_remove(
             }
             // Not answered, or the host — this community — did not answer the VTA: the
             // outcome is unknown, and the VTA settles it on the next request.
-            Err(HolderError::Unavailable(why)) => {
+            Err(HolderError::Unavailable(why) | HolderError::NoAnswer(why)) => {
                 return refuse(&doc, c::REMOVE_KEY_HOLDER_UNAVAILABLE, why, None);
             }
             Err(HolderError::Refused { code, message }) => {
@@ -2685,11 +2688,15 @@ async fn handle_offers_accept(
                     });
                     epoch
                 }
-                Err(HolderError::Unavailable(why) | HolderError::Refused { message: why, .. }) => {
+                Err(
+                    HolderError::Unavailable(why)
+                    | HolderError::NoAnswer(why)
+                    | HolderError::Refused { message: why, .. },
+                ) => {
                     return refuse(&doc, c::ACCEPT_ADMISSION_PENDING, why, None);
                 }
             },
-            Err(HolderError::Unavailable(why)) => {
+            Err(HolderError::Unavailable(why) | HolderError::NoAnswer(why)) => {
                 return refuse(&doc, c::ACCEPT_ADMISSION_PENDING, why, None);
             }
             Err(HolderError::Refused { code, message })
@@ -2843,10 +2850,12 @@ async fn lifecycle_refusal(
                 Some(json!({ "state": s.as_str() })),
             )
         }
-        Refusal::Holder(HolderError::Unavailable(why)) => match codes.unavailable {
-            Some(code) => refuse(doc, code, why, None),
-            None => app_error_to_reject(doc, &AppError::Internal(why)),
-        },
+        Refusal::Holder(HolderError::Unavailable(why) | HolderError::NoAnswer(why)) => {
+            match codes.unavailable {
+                Some(code) => refuse(doc, code, why, None),
+                None => app_error_to_reject(doc, &AppError::Internal(why)),
+            }
+        }
         Refusal::Holder(HolderError::Refused { code, message }) => match codes.refused {
             Some(c) => {
                 refuse_logged(

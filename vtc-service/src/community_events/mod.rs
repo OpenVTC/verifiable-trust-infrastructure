@@ -818,6 +818,13 @@ pub struct Registration {
     /// Their ticket, kept exactly as issued (VTI-EVT-170, VTI-EVT-174).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<Ticket>,
+    /// The revocation slot an owed ticket names, recorded **before** the ticket is signed
+    /// and reused by every attempt until a ticket is stored (R2.1): an attempt the VTA
+    /// never answered spends no further slot, and a slot a lost ticket may name always has
+    /// an owner to revoke it ([`tickets::sweep`] sets its bit once the ticket is no longer
+    /// owed). `None` once the ticket is stored, which then holds the slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_slot: Option<u32>,
     /// On a series registered by occurrence: the occurrence, by its original start
     /// (VTI-EVT-194). Part of the registration's key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2229,7 +2236,7 @@ pub fn event_ref_for(ev: &EventRecord, occurrence: Option<&str>) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2302,7 +2309,7 @@ mod tests {
         assert!(w.interval().is_ok());
     }
 
-    fn reg(id: &str, status: RegStatus, guests: u32, at: i64) -> Registration {
+    pub(crate) fn reg(id: &str, status: RegStatus, guests: u32, at: i64) -> Registration {
         let t = clock::from_unix_secs(1_800_000_000 + at).unwrap();
         Registration {
             registration_id: id.into(),
@@ -2321,6 +2328,7 @@ mod tests {
             persona: false,
             checked_in: None,
             ticket: None,
+            ticket_slot: None,
             occurrence: None,
             occurrence_check_ins: Default::default(),
             created_at: t,
@@ -2360,7 +2368,7 @@ mod tests {
         }
     }
 
-    fn event_with(registration: Value) -> EventRecord {
+    pub(crate) fn event_with(registration: Value) -> EventRecord {
         let t = SystemTime::now();
         EventRecord {
             event_id: "evt_x".into(),

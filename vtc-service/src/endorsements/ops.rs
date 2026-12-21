@@ -482,17 +482,18 @@ async fn mint_and_record(
     let subject_did = body.subject_did.as_str();
     let claim = JsonValue::Object(body.claim.clone());
     let community_check = endorsement_type == dtg_credentials::VETTED_V1;
-    // 5. Allocate status-list slot — locked RMW so a concurrent
-    //    allocate/flip can't clobber this allocation (P0.1).
-    let allocated = status_list::with_locked(
+    // 5. Reserve the status-list slot (R2.1): held pending until the row
+    //    naming it is stored, settled on a failure — released if the VTA
+    //    signed nothing, kept (bit set) if it may have.
+    let signed_before = issuer.vta_signatures();
+    let Some(reservation) = status_list::pending::Reservation::try_take(
         &state.status_lists_ks,
         affinidi_status_list::StatusPurpose::Revocation,
-        |row| Ok(status_list::allocate(row).map(|slot| (slot, row.list_credential_id.clone()))),
     )
-    .await?;
-    // `statusListExhausted` (retryable: an operator provisions a new list).
-    // The status stays the 500 it always was.
-    let Some((slot, list_credential_id)) = allocated else {
+    .await?
+    else {
+        // `statusListExhausted` (retryable: an operator provisions a new list).
+        // The status stays the 500 it always was.
         return Err(TaskError::declared(
             ISSUE_ERR_STATUS_LIST_EXHAUSTED,
             AppError::Internal(
@@ -500,7 +501,9 @@ async fn mint_and_record(
             ),
         ));
     };
-    let status_ref = CredentialStatusRef::revocation(list_credential_id, slot);
+    let slot = reservation.slot();
+    let list_credential_id = reservation.list_credential_id().to_string();
+    let status_ref = CredentialStatusRef::revocation(list_credential_id.clone(), slot);
 
     // 6. Build + sign the credential: a VSC under the registered predicate —
     //    for `vetted/1`, citing this request as the exchange the community
@@ -510,30 +513,43 @@ async fn mint_and_record(
         .validity_seconds
         .map(|s| clock::seconds(i64::try_from(s.get()).unwrap_or(i64::MAX)))
         .unwrap_or_else(|| DEFAULT_STATEMENT_VALIDITY);
-    let credential_value = if community_check {
-        crate::credentials::dtg::issue_vetted_statement(
-            issuer,
-            subject_did,
-            claim.clone(),
-            request,
-            &credential_id,
-            &status_ref,
-            validity,
-        )
-        .await?
-    } else {
-        let params = StatementParams::new(subject_did, endorsement_type, claim.clone(), status_ref)
-            .with_id(&credential_id)
-            .with_validity(validity);
-        let vsc = build_statement(issuer, params).await?;
-        serde_json::to_value(&vsc)
-            .map_err(|e| AppError::Internal(format!("serialise statement: {e}")))?
+    let built: Result<JsonValue, TaskError> = async {
+        let credential_value = if community_check {
+            crate::credentials::dtg::issue_vetted_statement(
+                issuer,
+                subject_did,
+                claim.clone(),
+                request,
+                &credential_id,
+                &status_ref,
+                validity,
+            )
+            .await?
+        } else {
+            let params =
+                StatementParams::new(subject_did, endorsement_type, claim.clone(), status_ref)
+                    .with_id(&credential_id)
+                    .with_validity(validity);
+            let vsc = build_statement(issuer, params).await?;
+            serde_json::to_value(&vsc)
+                .map_err(|e| AppError::Internal(format!("serialise statement: {e}")))?
+        };
+        // Issue-time schema validation: enforce a registered credentialSchema for
+        // this credential type, if any (no-op when none is registered).
+        crate::schemas::validate_issued(&state.schemas_ks, &credential_value).await?;
+        Ok(credential_value)
+    }
+    .await;
+    let credential_value = match built {
+        Ok(v) => v,
+        Err(e) => {
+            reservation
+                .settle(issuer.vta_signatures() > signed_before)
+                .await;
+            return Err(e);
+        }
     };
     let credential_type = STATEMENT_CREDENTIAL_TYPE;
-
-    // Issue-time schema validation: enforce a registered credentialSchema for
-    // this credential type, if any (no-op when none is registered).
-    crate::schemas::validate_issued(&state.schemas_ks, &credential_value).await?;
 
     // 7. Persist the Endorsement row.
     let now = SystemTime::now();
@@ -553,7 +569,27 @@ async fn mint_and_record(
         // The community's own check is kept so it can be delivered again.
         credential: community_check.then(|| credential_value.clone()),
     };
-    store_endorsement(&state.endorsements_ks, &end).await?;
+    // From here the row's write settles the slot: it completes even if the
+    // request is cancelled, and the boot sweep finds its owner.
+    reservation.hand_over();
+    if let Err(e) = store_endorsement(&state.endorsements_ks, &end).await {
+        // Signed and not recorded: kept, since the credential names it.
+        status_list::settle_unissued(
+            &state.status_lists_ks,
+            affinidi_status_list::StatusPurpose::Revocation,
+            slot,
+            &list_credential_id,
+            true,
+        )
+        .await;
+        return Err(e.into());
+    }
+    status_list::confirm_issued(
+        &state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+        slot,
+    )
+    .await;
 
     // 8. Audit — two envelopes (the endorsement row + generic
     //    credential issuance accounting).

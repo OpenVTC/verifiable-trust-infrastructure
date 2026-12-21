@@ -259,6 +259,88 @@ pub fn box_trouble(rec: &ElectionRecord, now: SystemTime) -> Option<BoxTrouble> 
     }
 }
 
+impl BoxTrouble {
+    /// The reason `vtc/elections/show/0.7` and `list/0.6` name it by (`BallotBoxAttentionReason`).
+    #[must_use]
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::RegistrationUnanswered { .. } => "registrationUnanswered",
+            Self::RegistrationRefused { .. } => "registrationRefused",
+            Self::Unreachable { .. } => "unreachable",
+            Self::Unknown { .. } => "electionUnknown",
+        }
+    }
+}
+
+/// The longest `lastError` / refusal `message` the `BallotBox` schema admits.
+const BOX_TEXT_MAX: usize = 1024;
+/// The longest refusal `code` it admits.
+const BOX_CODE_MAX: usize = 256;
+
+fn bounded(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((at, _)) => s[..at].to_string(),
+        None => s.to_string(),
+    }
+}
+
+/// `ballotBox` of `vtc/elections/show/0.7` (Conformance items 9 – 10): what the community has
+/// heard from the election's ballot box, and under `attention` the trouble [`box_trouble`] finds,
+/// for a caller holding `vtc.elections.manage` only (VTI-VOT-051). While the registration is
+/// still being delivered the outage is the delivery's.
+#[must_use]
+pub fn ballot_box_view(rec: &ElectionRecord, now: SystemTime) -> Value {
+    let stamp = |t: SystemTime| Value::String(crate::clock::secs(t));
+    let mut out = serde_json::Map::new();
+    let c = rec.box_contact.clone().unwrap_or_default();
+    if let Some(t) = c.last_answered_at {
+        out.insert("lastAnsweredAt".into(), stamp(t));
+    }
+    let delivering = rec.standing == Standing::PendingRegistration;
+    let (since, failures, last_error) = match (&rec.delivery, delivering) {
+        (Some(d), true) if d.attempts > 0 => {
+            (Some(rec.created_at), d.attempts, d.last_error.clone())
+        }
+        (_, true) => (None, 0, None),
+        (_, false) => (c.failing_since, c.failures, c.last_error),
+    };
+    if let Some(t) = since {
+        out.insert("failingSince".into(), stamp(t));
+        out.insert("failures".into(), Value::from(failures));
+        if let Some(e) = last_error {
+            out.insert("lastError".into(), Value::String(bounded(&e, BOX_TEXT_MAX)));
+        }
+    }
+    if let Some(t) = c.unknown_since {
+        out.insert("electionUnknownSince".into(), stamp(t));
+    }
+    if let Some(t) = c.probed_at {
+        out.insert("probedAt".into(), stamp(t));
+    }
+    if let Some(trouble) = box_trouble(rec, now) {
+        let mut a = serde_json::Map::new();
+        a.insert("reason".into(), Value::String(trouble.reason().into()));
+        match &trouble {
+            BoxTrouble::RegistrationUnanswered { since, .. }
+            | BoxTrouble::Unreachable { since, .. }
+            | BoxTrouble::Unknown { since } => {
+                a.insert("since".into(), stamp(*since));
+            }
+            BoxTrouble::RegistrationRefused { code, message } => {
+                if !code.is_empty() {
+                    a.insert("code".into(), Value::String(bounded(code, BOX_CODE_MAX)));
+                }
+                a.insert(
+                    "message".into(),
+                    Value::String(bounded(message, BOX_TEXT_MAX)),
+                );
+            }
+        }
+        out.insert("attention".into(), Value::Object(a));
+    }
+    Value::Object(out)
+}
+
 /// One election.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -767,6 +849,70 @@ mod tests {
         // Over once the election is.
         rec.standing = Standing::Cancelled;
         assert_eq!(box_trouble(&rec, now), None);
+    }
+
+    /// `vtc/elections/show/0.7` Conformance items 9 – 10: the view says only what the community
+    /// heard, the delivery's outage while the registration is pending, and the trouble
+    /// `box_trouble` finds under `attention` — bounded to the schema.
+    #[test]
+    fn the_ballot_box_view_reports_what_the_community_heard_and_why_it_needs_an_administrator() {
+        let now = SystemTime::now();
+        let mut rec = record(now);
+        // Never asked: an empty object.
+        assert_eq!(ballot_box_view(&rec, now), serde_json::json!({}));
+
+        // Answering: when it last answered, nothing else.
+        rec.box_contact = Some(BoxContact {
+            last_answered_at: Some(now - clock::hours(1)),
+            probed_at: Some(now - clock::hours(1)),
+            ..BoxContact::default()
+        });
+        let v = ballot_box_view(&rec, now);
+        assert!(v.get("lastAnsweredAt").is_some() && v.get("probedAt").is_some());
+        assert!(v.get("failingSince").is_none() && v.get("attention").is_none());
+
+        // Unanswering for a day: the outage, and attention naming it.
+        let c = rec.box_contact.as_mut().unwrap();
+        c.failing_since = Some(now - clock::hours(25));
+        c.failures = 7;
+        c.last_error = Some("x".repeat(5000));
+        let v = ballot_box_view(&rec, now);
+        assert_eq!(v["failures"], 7);
+        assert_eq!(
+            v["lastError"].as_str().unwrap().chars().count(),
+            BOX_TEXT_MAX
+        );
+        assert_eq!(v["attention"]["reason"], "unreachable");
+        assert_eq!(v["attention"]["since"], v["failingSince"]);
+
+        // Still being registered: the delivery's attempts, not the contact's.
+        rec.box_contact = None;
+        rec.standing = Standing::PendingRegistration;
+        rec.created_at = now - clock::hours(30);
+        rec.delivery = Some(Delivery {
+            attempts: 4,
+            next_at: now,
+            last_error: Some("timed out".into()),
+        });
+        let v = ballot_box_view(&rec, now);
+        assert_eq!(v["failures"], 4);
+        assert_eq!(v["lastError"], "timed out");
+        assert_eq!(v["attention"]["reason"], "registrationUnanswered");
+
+        // Refused: the box's code and message, no `since`.
+        rec.standing = Standing::RegistrationRefused;
+        rec.refusal = Some(BoxRefusal {
+            code: "voting/election/register:communityUnknown".into(),
+            message: "not served here".into(),
+        });
+        let a = &ballot_box_view(&rec, now)["attention"];
+        assert_eq!(a["reason"], "registrationRefused");
+        assert_eq!(a["code"], "voting/election/register:communityUnknown");
+        assert!(a.get("since").is_none());
+
+        // Never once the election is over.
+        rec.standing = Standing::Cancelled;
+        assert!(ballot_box_view(&rec, now).get("attention").is_none());
     }
 
     #[test]

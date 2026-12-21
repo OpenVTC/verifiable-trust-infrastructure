@@ -589,6 +589,46 @@ pub fn print_ml_kem_key_replacement(did: &str) {
 /// The longest `pnm` waits for an apply's approval before it stops asking.
 const POSTURE_APPROVAL_WAIT: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// The longest one apply of `dids upgrade` or `dids posture` waits for the
+/// VTA's answer. A change to the VTA's own DID moves it to new keys and ends
+/// its mediator session; the VTA holds its answer until it has reconnected,
+/// which the mediator may hold off for its DID cache's lifetime (five minutes
+/// by default), and the SDK waits six minutes for it. Past this — the SDK's
+/// wait, its reconnect to collect a stranded reply, and a margin — the
+/// command stops rather than hang.
+const APPLY_ANSWER_WAIT: std::time::Duration = std::time::Duration::from_secs(450);
+
+/// Await `apply` — one submission of a DID change — for at most `wait`.
+/// `Ok` with the VTA's answer, or `Err` with what the operator should do when
+/// none came: the change may have been published, so they check before
+/// running the command again.
+async fn await_apply<T>(
+    did: &str,
+    wait: std::time::Duration,
+    apply: impl std::future::Future<Output = Result<T, VtaError>>,
+) -> Result<Result<T, VtaError>, Box<dyn std::error::Error>> {
+    let no_answer = |why: String| -> Box<dyn std::error::Error> {
+        format!(
+            "{why}. The change may have been published: a change to the VTA's own DID moves it \
+             to new keys and reconnects it to its mediator, which can take a few minutes. \
+             Check before running the command again:\n  \
+             pnm health\n  \
+             pnm did-mgmt dids get-log {did}"
+        )
+        .into()
+    };
+    match tokio::time::timeout(wait, apply).await {
+        Err(_) => Err(no_answer(format!(
+            "no answer from the VTA within {} seconds",
+            wait.as_secs()
+        ))),
+        Ok(Err(e)) if e.is_reply_timeout() || matches!(e, VtaError::RepliesNotArriving { .. }) => {
+            Err(no_answer(format!("no answer from the VTA ({e})")))
+        }
+        Ok(answer) => Ok(answer),
+    }
+}
+
 /// How many times one apply answers a step-up before giving up: one is the
 /// norm; more means the VTA keeps asking, and asking the human again and again
 /// would not help.
@@ -817,7 +857,7 @@ pub async fn cmd_did_posture(
     request.preview_id = preview["previewId"].as_str().map(str::to_string);
     let mut hold = ApprovalHold::new(approve);
     loop {
-        match client.set_did_posture(&request).await {
+        match await_apply(did, APPLY_ANSWER_WAIT, client.set_did_posture(&request)).await? {
             Ok(applied) => {
                 let version = applied.new_version_id.as_deref().unwrap_or("(unchanged)");
                 let now = applied.posture.to_string();
@@ -889,7 +929,7 @@ pub async fn cmd_did_upgrade(
     request.preview_id = answer["preview"]["previewId"].as_str().map(str::to_string);
     let mut hold = ApprovalHold::new(approve);
     loop {
-        match client.upgrade_did(&request).await {
+        match await_apply(did, APPLY_ANSWER_WAIT, client.upgrade_did(&request)).await? {
             Ok(applied) => {
                 let version = applied["newVersionId"].as_str().unwrap_or("(unchanged)");
                 let level = applied["assuranceLevel"]
@@ -1471,5 +1511,62 @@ mod tests {
         let text =
             super::ml_kem_refusal_hint(rejected("vta/webvh/dids/update:noChange"), did).to_string();
         assert!(!text.contains("Fix:"), "{text}");
+    }
+
+    /// An apply whose answer never comes — a change to the VTA's own DID
+    /// ended its mediator session — stops after the bound with a message
+    /// that says the change may have been published and how to check, never
+    /// hanging.
+    #[tokio::test(start_paused = true)]
+    async fn an_apply_with_no_answer_stops_and_says_how_to_check() {
+        let did = "did:webvh:QmVta:vta.example";
+        let wait = std::time::Duration::from_secs(450);
+        let started = tokio::time::Instant::now();
+        let err = await_apply(did, wait, std::future::pending::<Result<(), VtaError>>())
+            .await
+            .expect_err("no answer is an error, not a hang");
+        assert!(started.elapsed() >= wait);
+        let text = err.to_string();
+        assert!(
+            text.contains("no answer from the VTA within 450 seconds"),
+            "{text}"
+        );
+        assert!(text.contains("may have been published"), "{text}");
+        assert!(text.contains("pnm health"), "{text}");
+        assert!(
+            text.contains(&format!("pnm did-mgmt dids get-log {did}")),
+            "{text}"
+        );
+    }
+
+    /// A reply timeout from the SDK is told the same way; any other answer,
+    /// a refusal included, is the caller's to read.
+    #[tokio::test]
+    async fn a_reply_timeout_is_told_as_no_answer_and_other_answers_pass_through() {
+        let did = "did:webvh:QmVta:vta.example";
+        let wait = std::time::Duration::from_secs(5);
+        let err = await_apply(did, wait, async {
+            Err::<(), _>(VtaError::RepliesNotArriving {
+                consecutive_timeouts: 3,
+            })
+        })
+        .await
+        .expect_err("a reply timeout is no answer");
+        assert!(err.to_string().contains("pnm health"), "{err}");
+
+        let answer = await_apply(did, wait, async { Ok::<_, VtaError>(7) })
+            .await
+            .expect("an answer");
+        assert_eq!(answer.unwrap(), 7);
+        let refused = await_apply(did, wait, async {
+            Err::<(), _>(VtaError::Rejected {
+                code: "vta/dids:previewStale".into(),
+                message: "the DID changed since the preview".into(),
+                details: None,
+            })
+        })
+        .await
+        .expect("a refusal is an answer");
+        assert!(refused.is_err());
     }
 }

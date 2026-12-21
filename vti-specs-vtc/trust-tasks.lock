@@ -768,37 +768,49 @@ digest = "sha256:a44564fae7cf328006721e4d60a80a17afd3f88a06759713144f026b9d658b0
 slug = "vtc/elections/list"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/elections/list/0.3"
-digest = "sha256:2cb5a29ecb320bdab7a3015ccb07aba3e34feede90631cd8be8f75c93b23e97f"
+digest = "sha256:d426a6d924a8236666b8b7f5ce8891f2737a32b60722c72730fad16371b76a1b"
 
 [[task]]
 slug = "vtc/elections/list"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/vtc/elections/list/0.5"
-digest = "sha256:9823069839de52ff94e867dc2a96e816923f9cbd20dbd5531d588cf01288ae76"
+digest = "sha256:6b4dd882d8bb7e3f912cd8dfb2fd39d158144ace0a91384b2936eb1d67f61ca8"
+
+[[task]]
+slug = "vtc/elections/list"
+version = "0.6"
+type_uri = "https://trusttasks.org/spec/vtc/elections/list/0.6"
+digest = "sha256:fe787e851dfbdf0872c98af5ddcd30fd1fd37b640d23e8cb9af127269c642dfb"
 
 [[task]]
 slug = "vtc/elections/show"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.1"
-digest = "sha256:b9007149496d636ed7dc6f3f6d787a9b714617d8d4d5e8dce9db12ffa36e136d"
+digest = "sha256:5043b4b765e5f3277cbd714ecf260e6e00d5a9ca4834b56a207c5de2e2c92435"
 
 [[task]]
 slug = "vtc/elections/show"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.2"
-digest = "sha256:265f284aea2a04f0ac959a7164ebc05bff75e04d5bc6247b14dcabb132d82c33"
+digest = "sha256:68dbdde8bedebdc69dfb61e35ca698dcb22a4d509f0b940751f5506b6f2520b7"
 
 [[task]]
 slug = "vtc/elections/show"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.3"
-digest = "sha256:658787336e859341ef1c4421dc36de5c35242dc0e27db402901df95d24c4e690"
+digest = "sha256:a6f9c1c5fa9a26d0d0f88f0cfbb8f86d7133be45bb4cdf738b40ae83a3577b1e"
 
 [[task]]
 slug = "vtc/elections/show"
 version = "0.6"
 type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.6"
-digest = "sha256:27c7cada9abd68512f6657a0f58d94b2417ea4b37525f03007982404f511db7e"
+digest = "sha256:080d7844d9b6317400f162b41f1d91535f15ce3591b8537d5e28d11ead1b08ff"
+
+[[task]]
+slug = "vtc/elections/show"
+version = "0.7"
+type_uri = "https://trusttasks.org/spec/vtc/elections/show/0.7"
+digest = "sha256:5b79c421757ae16bda42ed8b05cc353abb910e71f019e0f31f92676391927a79"
 
 [[task]]
 slug = "vtc/elections/tickets/issue"

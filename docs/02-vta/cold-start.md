@@ -326,13 +326,18 @@ it onto a post-quantum identity:
 cargo run --package pnm-cli -- auth upgrade-pq
 ```
 
-This mints a `did:peer:2` holding an Ed25519, an X25519 and an ML-DSA-65 key
-(about 2,700 characters), moves the session's ACL entry onto it with the same
+This mints a `did:peer:2` holding an Ed25519, an X25519, an ML-DSA-65 and an
+ML-KEM-1024 key, with a DIDComm service through the VTA's mediator accepting
+`didcomm/v2;env=pq-hybrid` (about 5,100 characters; no service when the VTA
+names no DIDComm mediator), moves the session's ACL entry onto it with the same
 `acl/swap-key/0.1` as step 5 (role, scope, expiry and granter unchanged),
 signs in as it to confirm, and only then replaces the stored session. From
 then on every Trust Task the session sends carries an Ed25519 + ML-DSA-65
-proof set. A post-quantum session rotates to a fresh post-quantum did:peer,
-never back to a did:key. It goes over the VTA's REST endpoint; `pnm rooms`
+proof set, and DIDComm to the session can be sealed in the hybrid envelope
+(`pnm health` reports `pqHybridDidcomm`). Re-run it on a post-quantum session
+minted before the ML-KEM key was added to move onto one that has it. A
+post-quantum session rotates to a fresh post-quantum did:peer, never back to a
+did:key. It goes over the VTA's REST endpoint; `pnm rooms`
 does not sign as a post-quantum session yet.
 
 ## That's it
