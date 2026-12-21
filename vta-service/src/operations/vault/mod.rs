@@ -179,6 +179,154 @@ pub enum EntrySigningPurpose {
     SignTrustTask,
 }
 
+/// The key record a vault entry signs with **as** `did` for `relationship`:
+/// the entry's own `signingKeyId` while `did`'s current document lists it
+/// there and it is in force, otherwise the key `did`'s current document lists
+/// there now.
+///
+/// An entry stores one key id when it is written, but the identity it acts as
+/// moves on: a rotation of its keys, a planned switch to a staged successor
+/// (VTI-KEY-122), a raise to key assurance level 2 that retires every level-1
+/// key (VTI-KEY-147). A retired or revoked key is used for nothing
+/// (VTI-KEY-125), so an entry still naming it would be refused at every use.
+/// The identity decides which key signs as it, not the stored id: for a
+/// key-role identity, its `operational` key signs Trust Task documents and
+/// every other artefact that is no attestation (VTI-KEY-081, VTI-KEY-082),
+/// and the document lists it under `authentication`, and nothing else
+/// (VTI-KEY-072). Read at each use, so no rotation path has to rewrite
+/// entries, a scheduled switch is followed when it happens, and no crash
+/// leaves an entry behind its identity (R2.1).
+///
+/// Only identities this agent holds the history of are followed, from that
+/// history and never from the network (`persona::own_document`): a
+/// `did:webvh`, and a `did:webs`, whose key-role records answer first
+/// (`persona::role_key_id_for`). Every other DID signs with the entry's key.
+/// A candidate must be an active Ed25519 record named by the method's own id
+/// and in force now; when none is, the entry's key is returned, and the gates
+/// refuse it if it is out of force — a retired key is never fallen back to.
+///
+/// This chooses a key and authorises nothing: [`load_entry_signer`] still
+/// holds the answer to the entry's context (custody rule 7), to general
+/// signing (an `attestation` key listed under `assertionMethod` is refused
+/// there, VTI-VTA-009) and to being in force.
+pub async fn entry_signing_key_id(
+    persona: crate::operations::persona::PersonaStores<'_>,
+    did: &str,
+    entry_key: &str,
+    relationship: crate::operations::persona::Relationship,
+) -> Result<String, AppError> {
+    use crate::operations::key_custody::key_out_of_force;
+    if did.contains('#') {
+        return Ok(entry_key.to_string());
+    }
+    if let Some(role_key) =
+        crate::operations::persona::role_key_id_for(persona, did, relationship).await?
+    {
+        return Ok(role_key);
+    }
+    if !(did.starts_with("did:webvh:") || did.starts_with("did:webs:")) {
+        return Ok(entry_key.to_string());
+    }
+    let Some(document) = crate::operations::persona::own_document(persona, did).await? else {
+        return Ok(entry_key.to_string());
+    };
+    let listed = listed_methods(&document, did, relationship);
+    if listed.iter().any(|id| id == entry_key)
+        && key_out_of_force(persona.keys_ks, entry_key).await.is_none()
+    {
+        return Ok(entry_key.to_string());
+    }
+    for id in &listed {
+        let record: Option<vta_sdk::keys::KeyRecord> =
+            persona.keys_ks.get(crate::keys::store_key(id)).await?;
+        let Some(record) = record else { continue };
+        if record.status != vta_sdk::keys::KeyStatus::Active
+            || record.key_type != vta_sdk::keys::KeyType::Ed25519
+            || key_out_of_force(persona.keys_ks, id).await.is_some()
+        {
+            continue;
+        }
+        tracing::info!(
+            did,
+            entry_key,
+            key_id = %id,
+            relationship = relationship.as_str(),
+            "a vault entry names a key its identity no longer signs with for this; signing with \
+             the key the identity's current document lists"
+        );
+        return Ok(id.clone());
+    }
+    Ok(entry_key.to_string())
+}
+
+/// The ids, made absolute, of the methods `document` lists under
+/// `relationship` that are `did`'s own, in the document's order.
+fn listed_methods(
+    document: &serde_json::Value,
+    did: &str,
+    relationship: crate::operations::persona::Relationship,
+) -> Vec<String> {
+    let own = format!("{did}#");
+    document[relationship.as_str()]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| match entry {
+            serde_json::Value::String(s) => Some(s.as_str()),
+            other => other.get("id").and_then(serde_json::Value::as_str),
+        })
+        .map(|id| {
+            if id.starts_with('#') {
+                format!("{did}{id}")
+            } else {
+                id.to_string()
+            }
+        })
+        .filter(|id| id.starts_with(&own))
+        .collect()
+}
+
+/// A SIOP id_token signed as a `did-self-issued` entry's DID `siop_did`: the
+/// key [`entry_signing_key_id`] chooses for `authentication` (an id_token
+/// proves control of the identifier and asserts no decision, so a key-role
+/// identity's `operational` key signs it, VTI-KEY-082), loaded through
+/// [`load_entry_signer`]. The `kid` is the key that signed.
+#[allow(clippy::too_many_arguments)]
+pub async fn entry_siop_id_token(
+    persona: crate::operations::persona::PersonaStores<'_>,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    entry_context_id: &str,
+    siop_did: &str,
+    entry_key: &str,
+    audience: &str,
+    nonce: Option<&str>,
+    ttl_secs: u64,
+) -> Result<String, AppError> {
+    let key_id = entry_signing_key_id(
+        persona,
+        siop_did,
+        entry_key,
+        crate::operations::persona::Relationship::Authentication,
+    )
+    .await?;
+    let signer = load_entry_signer(
+        persona.keys_ks,
+        imported_ks,
+        contexts_ks,
+        engine,
+        audit,
+        &key_id,
+        entry_context_id,
+        EntrySigningPurpose::ProxyLogin,
+    )
+    .await?;
+    let iat = crate::clock::now_secs().max(0) as u64;
+    build_siop_id_token(siop_did, &key_id, audience, nonce, iat, ttl_secs, &signer).await
+}
+
 /// Build a SIOPv2 id_token (compact Ed25519 JWS) on behalf of a
 /// `did-self-issued` vault entry. Header carries the entry's
 /// `signing_key_id` as `kid`; payload follows SIOP shape with

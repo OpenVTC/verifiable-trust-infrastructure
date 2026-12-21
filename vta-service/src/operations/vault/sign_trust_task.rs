@@ -167,18 +167,19 @@ pub async fn sign_envelope(
     // `attestation` key under `assertionMethod`. An entry stores one key id, so
     // signing every document with it leaves one of the two purposes naming a
     // method the principal's document does not list for it, and a verifier
-    // refuses the proof (VTI-KEY-022). Where the principal is such an identity
-    // this agent holds, the purpose decides the key; the entry's own key is
-    // used for every other principal. Either way the key is held to the
-    // entry's context below (custody rule 7).
+    // refuses the proof (VTI-KEY-022). And the identity moves on after the
+    // entry is written: a rotation, a planned switch, a raise to level 2 retire
+    // the key it names (VTI-KEY-122, VTI-KEY-125, VTI-KEY-147). Where the
+    // principal is an identity this agent holds, its current document decides
+    // the key for the purpose; the entry's own key is used for every other
+    // principal. Either way the key is held to the entry's context, to general
+    // signing and to being in force below (custody rule 7, VTI-VTA-009).
     let relationship = match proof_purpose {
         ProofPurpose::AssertionMethod => crate::operations::persona::Relationship::AssertionMethod,
         _ => crate::operations::persona::Relationship::Authentication,
     };
     let signing_key_id =
-        crate::operations::persona::role_key_id_for(persona, &principal_did, relationship)
-            .await?
-            .unwrap_or(signing_key_id);
+        super::entry_signing_key_id(persona, &principal_did, &signing_key_id, relationship).await?;
 
     // Sign with the key in custody. The proof's verificationMethod kid IS the
     // key record's id.

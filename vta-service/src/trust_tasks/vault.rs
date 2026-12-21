@@ -1808,7 +1808,7 @@ pub(super) async fn handle_proxy_login(
     match crate::operations::vault::proxy_login::proxy_login(
         atm,
         &state.vault_ks,
-        &state.keys_ks,
+        crate::operations::persona::PersonaStores::from_state(state),
         &state.imported_ks,
         &state.contexts_ks,
         &state.audit_sink,

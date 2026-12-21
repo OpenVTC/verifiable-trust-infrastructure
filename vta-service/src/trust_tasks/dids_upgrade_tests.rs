@@ -2906,6 +2906,190 @@ mod own_identity {
         assert_eq!(proofs, vec![2], "{b}");
     }
 
+    /// A `did-self-issued` vault entry acting as `did`, naming `key`.
+    fn self_issued_entry(did: &str, key: &str) -> vti_common::vault::StoredVaultEntry {
+        use vti_common::vault::{
+            SecretKind, SiteTarget, StoredVaultEntry, VaultEntry, VaultSecret, VaultStatus,
+        };
+        let stamp = "2026-01-01T00:00:00Z".to_string();
+        StoredVaultEntry {
+            entry: VaultEntry {
+                id: "own-identity-entry".into(),
+                context_id: CONTEXT.into(),
+                targets: vec![SiteTarget::WebOrigin {
+                    origin: "https://rp.example".into(),
+                }],
+                label: "vta".into(),
+                secret_kind: SecretKind::DidSelfIssued,
+                tags: Vec::new(),
+                notes: None,
+                favicon: None,
+                selectors: Vec::new(),
+                custom_field_names: Vec::new(),
+                attachments: Vec::new(),
+                expires_at: None,
+                breached_at: None,
+                password_changed_at: None,
+                created_at: stamp.clone(),
+                created_by: None,
+                updated_at: stamp,
+                updated_by: None,
+                last_used_at: None,
+                version: 1,
+                principal_did: Some(did.into()),
+                status: VaultStatus::Active,
+                archived_at: None,
+                deleted_at: None,
+                grace_until: None,
+            },
+            secret: VaultSecret::DidSelfIssued {
+                did: did.into(),
+                signing_key_id: key.into(),
+                secure_notes: None,
+            },
+        }
+    }
+
+    /// `vault/sign-trust-task`'s signature as `entry`: the proof's
+    /// verification method and purpose.
+    async fn vault_signs(
+        h: &H,
+        entry: &vti_common::vault::StoredVaultEntry,
+        did: &str,
+    ) -> Result<(String, String), String> {
+        let envelope = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": "https://trusttasks.org/spec/auth/authenticate/0.3",
+            "issuer": did,
+            "recipient": "did:web:rp.example",
+            "issuedAt": vta_sdk::tt_time::now_rfc3339_offset(),
+            "payload": {},
+        });
+        let signed = crate::operations::vault::sign_trust_task::sign_envelope(
+            &h.state.keys_ks,
+            &h.state.imported_ks,
+            &h.state.contexts_ks,
+            &h.state.audit_sink,
+            &h.state.key_engine,
+            crate::operations::persona::PersonaStores::from_state(&h.state),
+            &entry.entry.context_id,
+            &entry.secret,
+            &envelope,
+        )
+        .await
+        .map_err(|e| match e {
+            crate::operations::vault::sign_trust_task::SignTrustTaskError::App(e) => e.to_string(),
+            _ => "refused".to_string(),
+        })?;
+        let proof = &signed.signed["proof"];
+        Ok((
+            proof["verificationMethod"].as_str().unwrap().to_string(),
+            proof["proofPurpose"].as_str().unwrap().to_string(),
+        ))
+    }
+
+    /// `vault/proxy-login`'s SIOP id_token as `entry`: its header's `kid`.
+    async fn vault_logs_in(
+        h: &H,
+        entry: &vti_common::vault::StoredVaultEntry,
+        did: &str,
+    ) -> Result<String, crate::error::AppError> {
+        let vti_common::vault::VaultSecret::DidSelfIssued { signing_key_id, .. } = &entry.secret
+        else {
+            unreachable!()
+        };
+        let token = crate::operations::vault::entry_siop_id_token(
+            crate::operations::persona::PersonaStores::from_state(&h.state),
+            &h.state.imported_ks,
+            &h.state.contexts_ks,
+            &h.state.key_engine,
+            &h.state.audit_sink,
+            &entry.entry.context_id,
+            did,
+            signing_key_id,
+            "https://rp.example",
+            Some("n-1"),
+            60,
+        )
+        .await?;
+        use base64::Engine as _;
+        let header = token.split('.').next().unwrap();
+        let header: Value = serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(header)
+                .unwrap(),
+        )
+        .unwrap();
+        Ok(header["kid"].as_str().unwrap().to_string())
+    }
+
+    /// VTI-KEY-125 / VTI-KEY-147 / VTI-KEY-081 / VTI-KEY-082: a vault entry
+    /// acting as this VTA's own identity, written while it was at level 1 and
+    /// naming `#key-0`, signs after the raise with the identity's new
+    /// `operational` key — `vault/sign-trust-task`'s envelope proof and
+    /// `vault/proxy-login`'s SIOP id_token alike — while `#key-0`, named
+    /// directly, is still refused.
+    #[tokio::test]
+    async fn a_vault_entry_follows_the_raise_of_the_identity_it_acts_as() {
+        let h = H::new().await;
+        let did = own_level_one(&h, true, None).await;
+        let old = format!("{did}#key-0");
+        let entry = self_issued_entry(&did, &old);
+        assert_eq!(
+            vault_signs(&h, &entry, &did).await.unwrap(),
+            (old.clone(), "authentication".to_string())
+        );
+        assert_eq!(vault_logs_in(&h, &entry, &did).await.unwrap(), old);
+
+        let (_, b) = raise_own(
+            &h,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+        )
+        .await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+        let operational = h
+            .state
+            .own_keys
+            .snapshot()
+            .signing
+            .clone()
+            .expect("the operational key");
+        assert_ne!(operational, old);
+        let doc = h.document(&did).await;
+        assert!(
+            role_ids(&doc, "operational")
+                .iter()
+                .any(|id| *id == operational || format!("{did}{id}") == operational),
+            "{operational} is not an operational key: {doc}"
+        );
+
+        assert_eq!(
+            vault_signs(&h, &entry, &did).await.unwrap(),
+            (operational.clone(), "authentication".to_string())
+        );
+        assert_eq!(vault_logs_in(&h, &entry, &did).await.unwrap(), operational);
+
+        // The retired key itself is still used for nothing.
+        let Err(err) = crate::operations::vault::load_entry_signer(
+            &h.state.keys_ks,
+            &h.state.imported_ks,
+            &h.state.contexts_ks,
+            &h.state.key_engine,
+            &h.state.audit_sink,
+            &old,
+            CONTEXT,
+            crate::operations::vault::EntrySigningPurpose::SignTrustTask,
+        )
+        .await
+        else {
+            panic!("the retired key must be refused");
+        };
+        assert!(
+            matches!(&err, crate::error::AppError::Forbidden(m) if m.contains("retired or revoked")),
+            "{err:?}"
+        );
+    }
+
     /// The length of every `proof` array in `v`.
     fn proof_sets(v: &Value) -> Vec<usize> {
         let mut out = Vec::new();
