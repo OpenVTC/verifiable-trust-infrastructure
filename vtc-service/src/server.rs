@@ -311,6 +311,9 @@ pub struct AppState {
     pub issuance: crate::credentials::IssuanceContext,
     /// Where publication of the signed status lists stands (decision D7).
     pub status_list_publication: crate::status_list::publish::Publication,
+    /// Whether the community's VTA is answering (`crate::vta_link::health`):
+    /// fed by every exchange over the VTA link and by its prober.
+    pub vta_link_health: Arc<crate::vta_link::health::VtaLinkHealth>,
     /// Wraps `install_ks` with the claim-window state machine. Cheap
     /// to clone; always present once `install_ks` is open.
     pub install_store: InstallTokenStore,
@@ -930,22 +933,39 @@ pub async fn run(
     // verifier identities whose key it keeps sign through it, and `vta-account`
     // room storage asks it for presigned requests. Built when this VTC names
     // its VTA and can sign and resolve.
+    let vta_link_health = Arc::new(crate::vta_link::health::VtaLinkHealth::new(
+        config.vta_did.clone(),
+    ));
+    let status_list_publication = crate::status_list::publish::Publication::default();
     let vta_link = match (
         config.vta_did.clone(),
         credential_signer.clone(),
         did_resolver.clone(),
     ) {
-        (Some(vta_did), Some(signer), Some(resolver)) => {
-            Some(Arc::new(crate::vta_link::VtaLink::new(
+        (Some(vta_did), Some(signer), Some(resolver)) => Some(Arc::new(
+            crate::vta_link::VtaLink::new(
                 vta_did,
                 didcomm_cell.clone(),
                 signer,
                 pending_replies.clone(),
                 resolver,
-            )))
-        }
+            )
+            .with_health(vta_link_health.clone()),
+        )),
         _ => None,
     };
+    // The link's prober, started once the shutdown channel exists below.
+    let vta_link_probe = vta_link.clone();
+    // When the link recovers, the work that waited on it is woken — never
+    // retried from here: each owner tries on its own schedule (D2).
+    {
+        let publication = status_list_publication.clone();
+        vta_link_health.on_recovery(move || {
+            publication.wake();
+            crate::community_events::kick();
+            crate::groups::bindings::kick();
+        });
+    }
 
     // One that cannot be built stops the boot when a verifier identity needs
     // it: those identities would answer every wallet with nothing, and the
@@ -1225,7 +1245,8 @@ pub async fn run(
         install_signer,
         credential_signer: credential_signer.clone(),
         issuance: crate::credentials::IssuanceContext::detect(),
-        status_list_publication: Default::default(),
+        status_list_publication,
+        vta_link_health: vta_link_health.clone(),
         install_store,
         audit_writer,
         shutdown_tx: shutdown_tx.clone(),
@@ -2035,6 +2056,16 @@ pub async fn run(
     // with capped backoff, alerting while the last copy is served.
     if state.credential_signer.is_some() {
         crate::status_list::publish::spawn_publisher(state.clone(), shutdown_rx.clone());
+    }
+
+    // Decision D2: whether the community's VTA answers, kept fresh while
+    // nothing else asks it (`vta_link::health`). Reports only; retries no work.
+    if let Some(link) = vta_link_probe {
+        crate::vta_link::health::spawn_prober(
+            link as Arc<dyn crate::rooms::vta_storage::VtaChannel>,
+            state.vta_link_health.clone(),
+            shutdown_rx.clone(),
+        );
     }
 
     // M0.10, VTI-APV-014 / VTI-APV-016 / VTI-VTC-023: audit every write an

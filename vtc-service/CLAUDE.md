@@ -318,6 +318,47 @@ When adding a flow, add it here and a line to the root index.
   `docs/03-vtc/getting-started.md`,
   `docs/03-vtc/examples/vtc-setup.example.toml`.
 
+### VTC link to its VTA: health (`vta_link::health`)
+- **What**: Whether the community's VTA answers, for a community whose
+  credentials it signs (slice 5, decision D2). `VtaLinkHealth` on `AppState`
+  is fed by every `VtaLink::exchange` outcome and by a prober (`spawn_prober`:
+  `trust-task-discovery/0.3`, also confirming `vta/dids/attest/0.1`; 5 s
+  doubling to 60 s while down or refusing, 5 min while healthy). States
+  `unknown` / `reachable` / `unreachable` / `refusing`. Reported in
+  diagnostics (`ext.org.openvtc.vtaLink`), the action list's
+  `ext["org.openvtc"].vtaLink` (`critical` at level ≥ 2, or when the level
+  cannot be read) and the console dashboard, with the prober's own state.
+- **Invariants to preserve**: the total deadline (VTI-TRN-050) is the
+  exchange's own — `PeerTasks::exchange_by` holds selection, signing **and
+  the send** to it and gives the reply wait what is left, so once the frame is
+  out its timeout path (waiter abandoned, D4 TSP reset — local, may finish a
+  moment past the deadline) always runs; never wrap an exchange in an outer
+  timer of the same length (`the_vta_link_ends_an_unanswered_exchange_through_the_inner_path`
+  fails if one comes back). A waiter is abandoned on drop
+  (`PendingReplies::register_guarded`). Only a refusal of authority to
+  `vta/dids/attest` or the probe is `refusing`; another task's refusal is an
+  answer. A refusal ends only on evidence (an accepted attestation; for a
+  refused probe, discovery listing attest), never by decay, and is reported
+  only on fresh evidence (`refused_at`, a refusal within `DECAY`): an answer
+  is not evidence, so it decays to `unknown`, raising no recovery. Never latched
+  (R6.2, VTI-TRN-052/053): a reading decays to `unknown` after `DECAY`. The
+  prober retries **no work** — on a fresh recovery it only wakes the owners
+  (`Publication::wake`, which keeps the backoff; `community_events::kick`,
+  `groups::bindings::kick`), each still the one retry owner of its own work;
+  hooks run outside the lock and a panicking one is contained. One
+  `security_alert` per transition of the **reported** state (freshness
+  included, `state_of`) — never of the raw reading, or a decayed refusal
+  alerts `refusing` with no code and a fresh one after decay stays silent;
+  `recovered` only on evidence; none for a good first reading. A send cut
+  off at the deadline returns at once, without the D4 reset. Readiness is
+  unchanged.
+- **Code**: `vtc-service/src/vta_link/health.rs` (+ `health_tests.rs`),
+  `vtc-service/src/vta_link.rs`, `vtc-service/src/routes/health.rs`,
+  `vtc-service/src/admin_actions/mod.rs`, `admin-ui/src/plugins/dashboard.tsx`;
+  `MockVta::{suspend_messaging, resume_messaging}` (vta-test-support) makes a
+  VTA go quiet for tests.
+- **Docs**: `docs/03-vtc/credentials.md` (*Watching the link to the VTA*).
+
 ### VTC community-owned rooms (`vtc/rooms/community/*`, `vtc/rooms/offers/*`)
 - **What**: Data rooms the community itself owns (design §8.4). The VTC is the
   owner (`ownerDid` = its DID) and host; **its own VTA is the key holder**,

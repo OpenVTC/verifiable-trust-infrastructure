@@ -148,6 +148,32 @@ fn backoff_is_capped() {
     assert_eq!(backoff(30), BACKOFF_CAP);
 }
 
+/// The VTA link's recovery wakes the publisher without resetting its backoff
+/// (#3450 review, SHOULD 3): the waiting list may try now, and its failure
+/// count — what the next backoff and the report are made from — stays.
+#[test]
+fn a_wake_brings_the_attempt_forward_and_keeps_the_backoff() {
+    let publication = Publication::default();
+    let purpose = PURPOSES[0].to_string();
+    publication.record_failure(&purpose, "the VTA did not answer");
+    publication.record_failure(&purpose, "the VTA did not answer");
+    assert!(!publication.may_attempt(&purpose, Instant::now()));
+    publication.wake();
+    assert!(publication.may_attempt(&purpose, Instant::now()));
+    let status = publication
+        .report()
+        .into_iter()
+        .find(|p| p.purpose == purpose)
+        .unwrap();
+    assert_eq!(status.consecutive_failures, 2);
+    assert!(status.failing_since.is_some());
+    assert_eq!(
+        publication.record_failure(&purpose, "again"),
+        backoff(3),
+        "the next failure backs off from where it was"
+    );
+}
+
 /// **Before any look the publication is not current** (L3): nothing has
 /// compared the stored copy with the list yet.
 #[test]

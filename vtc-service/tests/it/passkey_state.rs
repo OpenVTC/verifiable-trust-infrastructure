@@ -190,6 +190,7 @@ async fn build_state(public_url: Option<&str>) -> (AppState, tempfile::TempDir) 
             vta_sdk::key_assurance::KeyAssuranceLevel::SingleKey,
         ),
         status_list_publication: Default::default(),
+        vta_link_health: Default::default(),
         config: Arc::new(RwLock::new(config)),
         did_resolver: None,
         secrets_resolver: None,
