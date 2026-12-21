@@ -329,13 +329,18 @@ When adding a flow, add it here and a line to the root index.
   `ext["org.openvtc"].vtaLink` (`critical` at level ≥ 2, or when the level
   cannot be read) and the console dashboard, with the prober's own state.
 - **Invariants to preserve**: the total deadline (VTI-TRN-050) is the
-  exchange's own — `PeerTasks::exchange_by` gives the reply wait what is left,
-  so its timeout path (waiter abandoned, D4 TSP reset) always runs; never wrap
-  an exchange in an outer timer of the same length. A waiter is abandoned on
-  drop (`PendingReplies::register_guarded`). Only a refusal of authority to
+  exchange's own — `PeerTasks::exchange_by` holds selection, signing **and
+  the send** to it and gives the reply wait what is left, so once the frame is
+  out its timeout path (waiter abandoned, D4 TSP reset — local, may finish a
+  moment past the deadline) always runs; never wrap an exchange in an outer
+  timer of the same length (`the_vta_link_ends_an_unanswered_exchange_through_the_inner_path`
+  fails if one comes back). A waiter is abandoned on drop
+  (`PendingReplies::register_guarded`). Only a refusal of authority to
   `vta/dids/attest` or the probe is `refusing`; another task's refusal is an
   answer. A refusal ends only on evidence (an accepted attestation; for a
-  refused probe, discovery listing attest), never by decay. Never latched
+  refused probe, discovery listing attest), never by decay, and is reported
+  only on fresh evidence (`refused_at`, a refusal within `DECAY`): an answer
+  is not evidence, so it decays to `unknown`, raising no recovery. Never latched
   (R6.2, VTI-TRN-052/053): a reading decays to `unknown` after `DECAY`. The
   prober retries **no work** — on a fresh recovery it only wakes the owners
   (`Publication::wake`, which keeps the backoff; `community_events::kick`,

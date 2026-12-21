@@ -33,9 +33,12 @@
 //!
 //! A refusal stands until the VTA shows the grant is there: an attestation
 //! it accepts, or — for a refusal of the probe itself — a discovery answer
-//! that lists `vta/dids/attest/0.1`. It never ends by ageing, and an answer
-//! to some other task does not end it. While it stands, every answer the VTA
-//! gives keeps it fresh.
+//! that lists `vta/dids/attest/0.1`; only that is a recovery. It is
+//! *reported* only on fresh evidence, a refusal within [`DECAY`]: a probe
+//! that merely answers is not evidence, so once the operator has added the
+//! grant and nothing has tried to attest since, the link reads `unknown`
+//! (unconfirmed) rather than a stale `refusing` — and still raises no
+//! recovery until an attestation succeeds.
 //!
 //! # Nothing latches (R6.2, VTI-TRN-052, VTI-TRN-053)
 //!
@@ -200,6 +203,9 @@ struct Inner {
     consecutive: u32,
     last_error: Option<String>,
     refusal: Option<Refusal>,
+    /// When the VTA last refused (attest or the probe): the only evidence a
+    /// refusal is reported on, so it decays like any other reading.
+    refused_at: Option<(Instant, SystemTime)>,
     attest_served: Option<bool>,
     /// The link was unreachable or refusing and has not come back since: the
     /// next answer that ends it is a recovery, even after decay.
@@ -321,6 +327,7 @@ impl VtaLinkHealth {
                 consecutive: 0,
                 last_error: None,
                 refusal: None,
+                refused_at: None,
                 attest_served: None,
                 was_down: false,
                 prober: ProberState::NotStarted,
@@ -378,6 +385,7 @@ impl VtaLinkHealth {
                     s.consecutive = 0;
                     s.last_error = None;
                     s.refusal = Some(Refusal { code, of_attest });
+                    s.refused_at = Some((now, wall));
                     s.was_down = true;
                     Raw::Refusing
                 }
@@ -386,10 +394,14 @@ impl VtaLinkHealth {
                     s.last_error = None;
                     match s.refusal.clone() {
                         // The VTA answers, but nothing shows the grant is
-                        // there: the refusal stands, kept fresh.
+                        // there: the refusal stands. An answer is no fresh
+                        // evidence of it either, so `refused_at` is left to
+                        // decay (R6.2): after `DECAY` it reads `unknown`,
+                        // never a stale "refusing", and never a recovery.
                         Some(r) if !reading.ends(&r) => Raw::Refusing,
                         _ => {
                             s.refusal = None;
+                            s.refused_at = None;
                             recovered = std::mem::take(&mut s.was_down);
                             Raw::Reachable
                         }
@@ -475,9 +487,14 @@ impl VtaLinkHealth {
     /// The link's health at `now`: a reading older than [`DECAY`] is `unknown`.
     pub(crate) fn report_at(&self, now: Instant) -> VtaLinkReport {
         let s = self.inner();
-        let fresh = s
-            .observed
-            .is_some_and(|(at, _)| now.saturating_duration_since(at) < DECAY);
+        // A refusal is reported on its own evidence, the last refusal; every
+        // other state on the last reading.
+        let evidence = if s.raw == Raw::Refusing {
+            s.refused_at
+        } else {
+            s.observed
+        };
+        let fresh = evidence.is_some_and(|(at, _)| now.saturating_duration_since(at) < DECAY);
         let state = match (fresh, s.raw) {
             (false, _) | (_, Raw::None) => LinkState::Unknown,
             (true, Raw::Reachable) => LinkState::Reachable,
@@ -516,7 +533,7 @@ impl VtaLinkHealth {
             vta_did: self.vta_did.clone(),
             state,
             since: known.then_some(s.since).flatten(),
-            observed_at: known.then(|| s.observed.map(|(_, w)| w)).flatten(),
+            observed_at: known.then(|| evidence.map(|(_, w)| w)).flatten(),
             consecutive_failures: s.consecutive,
             last_error: (state == LinkState::Unreachable)
                 .then(|| s.last_error.clone())
@@ -674,8 +691,10 @@ pub(crate) async fn probe(link: &dyn crate::rooms::vta_storage::VtaChannel) {
 }
 
 /// A [`VtaChannel`](crate::rooms::vta_storage::VtaChannel) stand-in whose
-/// every exchange is recorded in a [`VtaLinkHealth`], under one total
-/// deadline, as [`super::VtaLink`] records its own.
+/// every exchange is recorded in a [`VtaLinkHealth`], as [`super::VtaLink`]
+/// records its own. No timer of its own: the deadline belongs to the
+/// exchange (`PeerTasks::exchange_by`), and the stand-in answers as it
+/// likes.
 #[cfg(test)]
 pub(crate) struct Monitored<C> {
     pub(crate) inner: C,
@@ -693,16 +712,7 @@ impl<C: crate::rooms::vta_storage::VtaChannel> crate::rooms::vta_storage::VtaCha
         payload: &Value,
         timeout: Duration,
     ) -> Result<TrustTask<Value>, PeerError> {
-        let outcome =
-            match tokio::time::timeout(timeout, self.inner.exchange(type_uri, payload, timeout))
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(_) => Err(PeerError::Transient(format!(
-                    "no answer from the VTA within {}s",
-                    timeout.as_secs()
-                ))),
-            };
+        let outcome = self.inner.exchange(type_uri, payload, timeout).await;
         self.health.observe(type_uri, &outcome);
         outcome
     }

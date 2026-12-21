@@ -286,9 +286,11 @@ A community whose credentials its VTA signs (level 2 or 3) cannot sign while
 that VTA is unreachable, so it watches the link and says so. Every exchange
 with the VTA — a signature, a room operation, a presigned storage request —
 is recorded in the link's health, and runs under one total deadline
-(VTI-TRN-050) that is the exchange's own: when it passes, the exchange stops
-waiting for the reply, forgets it, and (over TSP) resets the relationship so
-the next attempt re-forms it. A prober also asks the VTA
+(VTI-TRN-050) that is the exchange's own and covers the send too: a
+half-dead mediator connection cannot hold a request past it. When it passes
+after the frame went out, the exchange stops waiting for the reply, forgets
+it, and (over TSP) resets the relationship so the next attempt re-forms it —
+a local step that may finish a moment after the deadline. A prober also asks the VTA
 `trust-task-discovery/0.3` (every 5 seconds, doubling to a minute, while the
 link is down or refusing; every 5 minutes while it works) and checks that it
 lists `vta/dids/attest/0.1`. The prober retries no work: when the link comes
@@ -310,7 +312,9 @@ storage account's credential — is that task's own trouble, reported where it
 is used, not here. A refusal ends only on evidence that the grant is there:
 an attestation the VTA accepts, or, for a refused probe, a discovery answer
 listing `vta/dids/attest/0.1`. It never ages into `reachable`, so a missing
-grant raises no false recovery.
+grant raises no false recovery. It is reported only on fresh evidence: with
+no new refusal for 10 minutes (an answer to the probe is not one) it reads
+`unknown`, so a grant added since is not shown as still refused.
 
 Discovery is answered only in part to a caller the VTA holds no entry for (a
 VTA built with `hcp` lists only what such a caller may use), so a VTA that

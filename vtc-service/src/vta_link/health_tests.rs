@@ -191,7 +191,9 @@ fn the_link_recovers_and_fails_again_without_latching() {
 /// A refusal of `vta/dids/attest` names the attestation grant, and ends only
 /// on an attestation the VTA accepts: not on a probe's answer (discovery
 /// lists the task to any entry holder), not on another task's answer, and
-/// not by ageing — so the refusal's decay raises no false recovery.
+/// not by ageing. It is reported only on fresh evidence (R6.2, #3450
+/// re-review SHOULD 2): with no new refusal for `DECAY` it reads `unknown`,
+/// and that decay raises no recovery.
 #[test]
 fn an_attest_refusal_ends_only_on_an_accepted_attestation() {
     let h = health();
@@ -214,15 +216,28 @@ fn an_attest_refusal_ends_only_on_an_accepted_attestation() {
     up(&h, t1);
     assert_eq!(h.report_at(t1).state, LinkState::Refusing, "nor other work");
 
-    let aged = t1 + DECAY + Duration::from_secs(1);
-    assert_eq!(h.report_at(aged).state, LinkState::Unknown);
+    let aged = t0 + DECAY + Duration::from_secs(1);
     up(&h, aged);
+    at(&h, DISCOVERY, discovery(true), aged);
+    let r = h.report_at(aged);
+    assert_eq!(
+        r.state,
+        LinkState::Unknown,
+        "answers are no evidence of the refusal: unconfirmed, never a stale refusing"
+    );
+    assert_eq!((r.refusal_code, r.observed_at), (None, None));
+    assert_eq!(
+        woken.load(Ordering::SeqCst),
+        0,
+        "and no recovery: no evidence of the grant"
+    );
+
+    at(&h, ATTEST, denied(), aged);
     assert_eq!(
         h.report_at(aged).state,
         LinkState::Refusing,
-        "ageing does not turn it into reachable"
+        "a fresh refusal is evidence again"
     );
-    assert_eq!(woken.load(Ordering::SeqCst), 0, "no recovery yet");
 
     at(&h, ATTEST, answered(ATTEST), aged);
     assert_eq!(h.report_at(aged).state, LinkState::Reachable);
@@ -345,38 +360,6 @@ impl crate::rooms::vta_storage::VtaChannel for Shared {
     }
 }
 
-/// VTI-TRN-050: a channel that never answers is cut off at the deadline and
-/// reads as unreachable.
-#[tokio::test(start_paused = true)]
-async fn an_exchange_is_cut_off_at_its_deadline() {
-    struct Hang;
-    #[async_trait::async_trait]
-    impl crate::rooms::vta_storage::VtaChannel for Hang {
-        async fn exchange(
-            &self,
-            _: &str,
-            _: &Value,
-            _: Duration,
-        ) -> Result<TrustTask<Value>, PeerError> {
-            std::future::pending().await
-        }
-    }
-    let health = Arc::new(health());
-    let link = Monitored {
-        inner: Hang,
-        health: health.clone(),
-    };
-    let outcome = crate::rooms::vta_storage::VtaChannel::exchange(
-        &link,
-        DISCOVERY,
-        &json!({}),
-        Duration::from_secs(3),
-    )
-    .await;
-    assert!(matches!(outcome, Err(PeerError::Transient(_))));
-    assert_eq!(health.report().state, LinkState::Unreachable);
-}
-
 /// The prober over a stand-in VTA taken away and brought back: it finds the
 /// link down, keeps probing on its backoff, and finds it up again, waking the
 /// work owners once.
@@ -445,7 +428,11 @@ async fn the_prober_backs_off_while_a_refusal_stands() {
     tokio::time::sleep(Duration::from_secs(10 * 60)).await;
     let calls = stand.calls.load(Ordering::SeqCst);
     assert!(calls <= 15, "{calls} probes in ten minutes");
-    assert_eq!(health.report().state, LinkState::Refusing);
+    assert_ne!(
+        health.report().state,
+        LinkState::Reachable,
+        "the probe's answers end nothing"
+    );
 }
 
 /// A shutdown sender dropped without saying "stop" ends the prober rather

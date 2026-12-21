@@ -301,14 +301,20 @@ impl PeerTasks {
     /// Sign one document of `type_uri` to `peer_did`, send it, and await the
     /// peer's signed reply, finishing by `deadline` (VTI-TRN-050).
     ///
-    /// Choosing the transport and signing are cut off at the deadline (nothing
-    /// has left then). The send itself is not cut off part-way: it is bounded
-    /// by the delivery layer, and a frame half handed over would leave the
-    /// peer unsure what it received. The reply wait gets whatever time is
-    /// left — none, if the send used it all — so its timeout path always runs:
-    /// the waiter is abandoned and the D4 relationship repair is made. A
-    /// timeout after the send is [`PeerError::Transient`], which callers read
-    /// as "the peer may have acted" (`AttestFailure::may_have_signed`).
+    /// Every stage is held to the deadline. Choosing the transport and signing
+    /// first: a deadline spent there sends nothing ("not sent"). Then the
+    /// send: a TSP post retries and may re-form the relationship, and a
+    /// DIDComm send has no bound of its own, so a half-dead mediator would
+    /// otherwise hold the caller far past it. A send cut off at the deadline
+    /// may have been handed over, so it is [`PeerError::Transient`] like a
+    /// lost reply. Then the reply wait gets whatever is left — none, if the
+    /// send used it all — so its timeout path always runs once the frame is
+    /// out: the waiter is abandoned and the D4 relationship repair is made.
+    /// That repair is local bookkeeping and may finish a moment past the
+    /// deadline. Every timeout after signing is [`PeerError::Transient`],
+    /// which callers read as "the peer may have acted"
+    /// (`AttestFailure::may_have_signed`); the "not sent" case is too, which
+    /// over-reports and never under-reports.
     ///
     /// The waiter is also abandoned if this future is dropped mid-wait
     /// ([`crate::hooks::PendingReplies::register_guarded`]).
@@ -323,6 +329,12 @@ impl PeerTasks {
         use vta_sdk::protocol::matching::Protocol;
         let started = tokio::time::Instant::now();
         let budget = deadline.saturating_duration_since(started);
+        let not_sent = || {
+            PeerError::Transient(format!(
+                "not sent to {peer_did}: the {}s deadline was spent before sending",
+                budget.as_secs()
+            ))
+        };
         let unanswered = || {
             PeerError::Transient(format!(
                 "no reply from {peer_did} within {}s",
@@ -345,13 +357,28 @@ impl PeerTasks {
             Ok::<_, PeerError>((matched, doc))
         })
         .await
-        .map_err(|_| unanswered())??;
+        .map_err(|_| not_sent())??;
+        // Selection and signing may finish without yielding, so a timer alone
+        // would not notice a deadline already spent: nothing goes out then.
+        if tokio::time::Instant::now() >= deadline {
+            return Err(not_sent());
+        }
 
         // Registered before sending: a reply can land while the send returns.
         // The guard abandons the waiter on every way out of this function,
         // cancellation included.
         let (receiver, _waiter) = self.replies.register_guarded(&doc.id, peer_did);
-        Self::put_on_wire(messaging, &matched, peer_did, &doc).await?;
+        tokio::time::timeout_at(
+            deadline,
+            Self::put_on_wire(messaging, &matched, peer_did, &doc),
+        )
+        .await
+        .map_err(|_| {
+            PeerError::Transient(format!(
+                "the send to {peer_did} did not finish within {}s",
+                budget.as_secs()
+            ))
+        })??;
         match tokio::time::timeout_at(deadline, receiver).await {
             Ok(Ok(reply)) => Ok(reply),
             Ok(Err(_)) => Err(PeerError::Transient("reply channel closed".into())),
@@ -529,6 +556,8 @@ mod tests {
     struct Sink {
         state: tokio::sync::watch::Sender<affinidi_messaging_core::transport::ConnState>,
         sent: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Never finish a send: a half-dead mediator connection.
+        hang: bool,
     }
 
     #[async_trait::async_trait]
@@ -545,6 +574,9 @@ mod tests {
             affinidi_messaging_core::MessagingError,
         > {
             self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
             Ok(affinidi_messaging_core::transport::SendReceipt {
                 via: affinidi_messaging_core::transport::TransportKind::Didcomm,
                 hop_id: None,
@@ -574,6 +606,17 @@ mod tests {
     /// transport that accepts the frame and delivers nothing back. Returns the
     /// link, the peer's DID and the count of frames handed to the transport.
     async fn silent_peer() -> (
+        PeerTasks,
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        peer_over(false).await
+    }
+
+    /// [`silent_peer`], over a transport whose sends never finish when `hang`.
+    async fn peer_over(
+        hang: bool,
+    ) -> (
         PeerTasks,
         String,
         std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -634,6 +677,7 @@ mod tests {
                 std::sync::Arc::new(Sink {
                     state,
                     sent: sent.clone(),
+                    hang,
                 }),
                 std::sync::Arc::new(affinidi_messaging_delivery::InMemoryOutboxStore::default()),
             )),
@@ -717,6 +761,92 @@ mod tests {
             "it was sent"
         );
         assert_eq!(peers.replies.outstanding(), 0, "the waiter went with it");
+    }
+
+    /// SHOULD 1 of the #3450 re-review, VTI-TRN-050: a send that never
+    /// finishes (a half-dead mediator connection) is held to the deadline
+    /// too, and leaves no waiter.
+    #[tokio::test]
+    async fn a_hung_send_returns_at_the_deadline() {
+        let (peers, peer, sent) = peer_over(true).await;
+        let started = std::time::Instant::now();
+        let err = peers
+            .exchange(
+                &peer,
+                PROBE,
+                &serde_json::json!({}),
+                std::time::Duration::from_millis(1500),
+            )
+            .await
+            .expect_err("the send never finishes");
+        assert!(
+            matches!(&err, PeerError::Transient(m) if m.contains("did not finish")),
+            "{err}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(peers.replies.outstanding(), 0, "the waiter is abandoned");
+    }
+
+    /// A deadline spent before anything is sent says so, rather than "no
+    /// reply within 0s".
+    #[tokio::test]
+    async fn a_deadline_spent_before_sending_says_not_sent() {
+        let (peers, peer, sent) = silent_peer().await;
+        let err = peers
+            .exchange_by(
+                &peer,
+                PROBE,
+                &serde_json::json!({}),
+                tokio::time::Instant::now(),
+            )
+            .await
+            .expect_err("no time to send");
+        assert!(
+            matches!(&err, PeerError::Transient(m) if m.starts_with("not sent")),
+            "{err}"
+        );
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(peers.replies.outstanding(), 0);
+    }
+
+    /// Through the community's [`crate::vta_link::VtaLink`]: an unanswered
+    /// exchange ends through `PeerTasks`' own timeout path (its "no reply"),
+    /// which an outer timer of the same length around it would pre-empt —
+    /// the MUST of the #3450 review — and the link's health reads
+    /// unreachable.
+    #[tokio::test]
+    async fn the_vta_link_ends_an_unanswered_exchange_through_the_inner_path() {
+        let (peers, peer, sent) = silent_peer().await;
+        let health = std::sync::Arc::new(crate::vta_link::health::VtaLinkHealth::new(Some(
+            peer.clone(),
+        )));
+        let link = crate::vta_link::VtaLink::new(
+            peer.clone(),
+            peers.didcomm.clone(),
+            peers.signer.clone().expect("signer"),
+            peers.replies.clone(),
+            peers.resolver.clone().expect("resolver"),
+        )
+        .with_health(health.clone());
+        let err = link
+            .exchange(
+                PROBE,
+                &serde_json::json!({}),
+                std::time::Duration::from_millis(1500),
+            )
+            .await
+            .expect_err("nobody answers");
+        assert!(
+            matches!(&err, PeerError::Transient(m) if m.starts_with("no reply from")),
+            "the inner timeout path ran: {err}"
+        );
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(peers.replies.outstanding(), 0);
+        assert_eq!(
+            health.report().state,
+            crate::vta_link::health::LinkState::Unreachable
+        );
     }
 
     /// The seal is the published binding, read from the crate that defines it.
