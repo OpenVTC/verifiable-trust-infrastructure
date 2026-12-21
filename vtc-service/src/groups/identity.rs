@@ -433,6 +433,32 @@ pub async fn confirm_authority(state: &AppState, authority: Option<&Authority>) 
     }
 }
 
+/// The owner of `authority` could not be stored after it was issued: a slot freshly
+/// reserved for it ([`issue_authority_as`]) is kept as an ambiguous failure keeps one
+/// (`status_list::settle_unissued`: bit set, counted in `keptSlots`, alerted), since a
+/// signed credential names it. A slot the authority reuses (a renewal or an update in
+/// place) is not pending and is left alone: the owner's earlier authority still holds it.
+pub async fn abandon_authority(state: &AppState, authority: Option<&Authority>) {
+    let Some(a) = authority else { return };
+    let purpose = affinidi_status_list::StatusPurpose::Revocation;
+    let row = match status_list::get_state(&state.status_lists_ks, purpose.clone()).await {
+        Ok(Some(row)) => row,
+        // Unreadable: left pending, and the boot sweep keeps it.
+        _ => return,
+    };
+    if !row.pending.contains(&a.status_list_index) {
+        return;
+    }
+    status_list::settle_unissued(
+        &state.status_lists_ks,
+        purpose,
+        a.status_list_index,
+        &row.list_credential_id,
+        true,
+    )
+    .await;
+}
+
 /// Revoke a group's authority credential in the community's revocation list.
 pub async fn revoke_authority(state: &AppState, authority: &Authority) -> Result<(), AppError> {
     let slot = authority.status_list_index;

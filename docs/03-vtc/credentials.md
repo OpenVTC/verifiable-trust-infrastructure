@@ -251,8 +251,9 @@ changes is the same row write as the slot's, so the record can never outlive
 the reservation. If the service stops in between, the next start settles what
 it left before serving anything, whether or not `public_url` is set, and
 refuses to start if it cannot. A slot a record names was issued and is left
-alone: a member's or invitation's, an endorsement or vetter-grant row's, or
-the authority of a group or an event's identity. Any other is kept exactly as an ambiguous failure
+alone: a member's or invitation's, an endorsement or vetter-grant row's, a
+registration's `ticketSlot`, or the authority of a group or an event's
+identity. Any other is kept exactly as an ambiguous failure
 is (bit set, counted, `status_list_slot_kept`), because whether the VTA signed
 a credential naming it cannot be known. A request cancelled while it holds a
 reservation (a timeout, a client gone) keeps the slot at once, the same way.
@@ -263,12 +264,14 @@ Rolling back to a binary older than this drops the record on its next write
 to the list, so roll back only with no admission in flight.
 
 Admissions, invitations, endorsements, vetter grants, personhood and a new
-group's or event identity's authority all reserve this way. Two kinds of
-credential record their slot before signing instead, so they need no
-reservation. A badge shared outside the community records its holder's slot
-first. An event ticket records its slot on the registration
-(`ticketSlot`) and reuses it on every attempt, so while the VTA is not
-answering the events sweeper spends no slot. The sweeper also waits after
+group's or event identity's authority all reserve this way. A badge shared
+outside the community records its holder's slot before signing, under a lock,
+so it needs no reservation. An event ticket reserves its slot and records it
+on the registration (`ticketSlot`) before signing, and reuses it on every
+attempt, so while the VTA is not answering the events sweeper spends no slot.
+One path still signs before recording a fresh slot: renewing a member whose
+record predates status-list slots, a fallback for rows from early releases
+(`members::ops::renew`). The sweeper also waits after
 a failed attempt (5 seconds, doubling to 5 minutes), and the first attempt
 the VTA does not answer ends that pass's issuing, so an outage costs one
 request a pass. Once a ticket is no longer owed (the registrant withdrew, or

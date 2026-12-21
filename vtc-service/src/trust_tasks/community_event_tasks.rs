@@ -1778,7 +1778,14 @@ async fn make_draft(
             Err(ce::identity::MintFailure::Local(e)) => return Err(DraftRefusal::App(e)),
         }
     }
-    ce::put_event(&state.events_ks, &ev).await?;
+    if let Err(e) = ce::put_event(&state.events_ks, &ev).await {
+        crate::groups::identity::abandon_authority(
+            state,
+            ev.identity.as_ref().map(|i| &i.authority),
+        )
+        .await;
+        return Err(e.into());
+    }
     crate::groups::identity::confirm_authority(state, ev.identity.as_ref().map(|i| &i.authority))
         .await;
     // VTI-EVT-070: the creator is the first host. A member is appointed, so they keep hosting
@@ -4992,6 +4999,13 @@ async fn handle_split(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         copy.event_id = next.event_id.clone();
         copy.occurrence = target;
         copy.ticket = None;
+        // A slot recorded for an owed ticket has one owner. A registration moved
+        // takes it with it (the original goes below); one copied leaves it with
+        // the original, or both would issue into it and a revocation of either
+        // would revoke the other's ticket.
+        if reg.occurrence.is_none() {
+            copy.ticket_slot = None;
+        }
         copy.event_sequence = 0;
         copy.updated_at = now;
         copy.occurrence_check_ins = reg

@@ -125,6 +125,8 @@ enum Script {
     /// No answer to any request of the type until cleared.
     Down,
     Refuse(&'static str),
+    /// An answer of the wrong type: this one request's trouble, not an outage.
+    Garble,
 }
 
 #[derive(Default)]
@@ -193,6 +195,9 @@ impl VtaChannel for FakeVta {
         match scripted {
             Some(Script::Silent | Script::Down) => {
                 return Err(PeerError::Transient("no answer within the timeout".into()));
+            }
+            Some(Script::Garble) => {
+                return Ok(reply(&format!("{MINT}#response"), json!({})));
             }
             Some(Script::Refuse(code)) => {
                 return Ok(reply(
@@ -1062,6 +1067,145 @@ async fn a_recorded_ticket_slot_no_longer_owed_is_revoked() {
         revocation_list(&tv).await.is_set(slot as usize),
         "kept: its bit is set"
     );
+}
+
+/// A ticket whose own signing fails (an answer of the wrong shape, here) waits alone: it never
+/// ends the pass, so another event's tickets are still issued. Only the VTA not answering at
+/// all does.
+#[tokio::test]
+async fn a_ticket_failing_on_its_own_never_holds_up_another_events_tickets() {
+    let vta = FakeVta::default();
+    let tv = community_with(Some(&vta)).await;
+    let chair = admin(&tv).await;
+    let alice = member(&tv).await;
+    let bob = member(&tv).await;
+    let first = published(
+        &tv,
+        &chair,
+        json!({ "title": "Gala", "when": when_in(7), "tickets": true }),
+    )
+    .await;
+    let second = published(
+        &tv,
+        &chair,
+        json!({ "title": "Ball", "when": when_in(8), "tickets": true }),
+    )
+    .await;
+    going(&tv, &alice, &first).await;
+    going(&tv, &bob, &second).await;
+    vta.script(SIGN_DOCUMENT, Script::Garble);
+    let (issued, _) = ce::tickets::sweep(&tv.state, SystemTime::now())
+        .await
+        .unwrap();
+    assert_eq!(vta.calls_of(SIGN_DOCUMENT).len(), 2, "both were asked");
+    assert_eq!(issued, 1, "the other event's ticket is issued");
+}
+
+/// A ticket is stored only in the slot its registration still records; issued in one it no
+/// longer owes, it is revoked, never stored as live. A spare in the held ticket's own slot is
+/// dropped, never revoked (that would revoke the ticket held).
+#[tokio::test]
+async fn keep_stores_only_a_ticket_in_the_recorded_slot() {
+    let vta = FakeVta::default();
+    let tv = community_with(Some(&vta)).await;
+    let chair = admin(&tv).await;
+    let alice = member(&tv).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Gala", "when": when_in(7), "tickets": true }),
+    )
+    .await;
+    going(&tv, &alice, &id).await;
+    let ev = ce::get_event(&tv.state.events_ks, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    let now = SystemTime::now();
+    let reg = registrations(&tv, &id).await.remove(0);
+    let ticket = ce::tickets::issue(&tv.state, &ev, &reg, now).await.unwrap();
+    let slot = ticket.status_list_index;
+
+    // The registration moved on to another slot while the VTA signed.
+    let mut moved = registrations(&tv, &id).await.remove(0);
+    assert_eq!(moved.ticket_slot, Some(slot));
+    moved.ticket_slot = Some(slot + 1000);
+    ce::put_registration(&tv.state.events_ks, &moved)
+        .await
+        .unwrap();
+    let kept = ce::tickets::keep(&tv.state, &reg, ticket, now)
+        .await
+        .unwrap();
+    assert!(matches!(kept, ce::tickets::Kept::Revoked), "{kept:?}");
+    assert!(revocation_list(&tv).await.is_set(slot as usize));
+    let after = registrations(&tv, &id).await.remove(0);
+    assert!(after.ticket.is_none());
+    assert_eq!(
+        after.ticket_slot,
+        Some(slot + 1000),
+        "the other slot stands"
+    );
+
+    // Issued and stored in its slot, then a spare in that same slot comes back.
+    let mut owed = after;
+    owed.ticket_slot = None;
+    ce::put_registration(&tv.state.events_ks, &owed)
+        .await
+        .unwrap();
+    let ticket = ce::tickets::issue(&tv.state, &ev, &owed, now)
+        .await
+        .unwrap();
+    let held_slot = ticket.status_list_index;
+    let spare = ticket.clone();
+    assert!(matches!(
+        ce::tickets::keep(&tv.state, &owed, ticket, now)
+            .await
+            .unwrap(),
+        ce::tickets::Kept::Stored(_)
+    ));
+    let kept = ce::tickets::keep(&tv.state, &owed, spare, now)
+        .await
+        .unwrap();
+    assert!(matches!(kept, ce::tickets::Kept::Existing(_)), "{kept:?}");
+    assert!(
+        !revocation_list(&tv).await.is_set(held_slot as usize),
+        "the held ticket is not revoked"
+    );
+}
+
+/// VTI-EVT-172: a registrant going again is issued a new ticket once, and later passes revoke
+/// nothing — the replaced ticket is not revoked again each pass.
+#[tokio::test]
+async fn a_registrant_going_again_is_not_revoked_each_pass() {
+    let vta = FakeVta::default();
+    let tv = community_with(Some(&vta)).await;
+    let chair = admin(&tv).await;
+    let alice = member(&tv).await;
+    let id = published(
+        &tv,
+        &chair,
+        json!({ "title": "Gala", "when": when_in(7), "tickets": true }),
+    )
+    .await;
+    going(&tv, &alice, &id).await;
+    let now = SystemTime::now();
+    assert_eq!(ce::tickets::sweep(&tv.state, now).await.unwrap(), (1, 0));
+    let (status, doc) = call(
+        &tv,
+        &alice,
+        &uri("registrations/withdraw"),
+        json!({ "eventId": id }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(ce::tickets::sweep(&tv.state, now).await.unwrap(), (0, 1));
+    going(&tv, &alice, &id).await;
+    assert_eq!(ce::tickets::sweep(&tv.state, now).await.unwrap(), (1, 0));
+    for _ in 0..3 {
+        assert_eq!(ce::tickets::sweep(&tv.state, now).await.unwrap(), (0, 0));
+    }
+    let reg = registrations(&tv, &id).await.remove(0);
+    assert!(!reg.ticket.expect("held").revoked);
 }
 
 // ─── guests (VTI-EVT-150 – 154) ──────────────────────────────────────────

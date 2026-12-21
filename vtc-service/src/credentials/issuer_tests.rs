@@ -675,7 +675,7 @@ async fn held_identities_sign_by_their_level() {
     )
     .await
     .unwrap_err();
-    assert!(matches!(err, HolderError::Unavailable(_)), "{err:?}");
+    assert!(matches!(err, HolderError::NoAnswer(_)), "{err:?}");
     assert_eq!(vta.calls_to("keys/sign-document"), 0);
 }
 

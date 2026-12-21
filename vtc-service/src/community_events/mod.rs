@@ -2236,7 +2236,7 @@ pub fn event_ref_for(ev: &EventRecord, occurrence: Option<&str>) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2309,7 +2309,7 @@ mod tests {
         assert!(w.interval().is_ok());
     }
 
-    fn reg(id: &str, status: RegStatus, guests: u32, at: i64) -> Registration {
+    pub(crate) fn reg(id: &str, status: RegStatus, guests: u32, at: i64) -> Registration {
         let t = clock::from_unix_secs(1_800_000_000 + at).unwrap();
         Registration {
             registration_id: id.into(),
@@ -2368,7 +2368,7 @@ mod tests {
         }
     }
 
-    fn event_with(registration: Value) -> EventRecord {
+    pub(crate) fn event_with(registration: Value) -> EventRecord {
         let t = SystemTime::now();
         EventRecord {
             event_id: "evt_x".into(),

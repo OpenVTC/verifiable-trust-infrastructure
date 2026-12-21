@@ -198,7 +198,7 @@ pub(crate) struct SlotOwners<'a> {
     pub endorsements: &'a KeyspaceHandle,
     /// Groups' `authority` (the directory keyspace).
     pub directory: &'a KeyspaceHandle,
-    /// Event identities' `authority`.
+    /// Event identities' `authority`, and registrations' `ticket_slot`.
     pub events: &'a KeyspaceHandle,
 }
 
@@ -282,12 +282,19 @@ async fn issued_revocation_slots(owners: SlotOwners<'_>) -> Result<HashSet<u32>,
             .into_iter()
             .filter_map(|g| g.authority.map(|a| a.status_list_index)),
     );
-    slots.extend(
-        crate::community_events::events(owners.events)
-            .await?
-            .into_iter()
-            .filter_map(|e| e.identity.map(|i| i.authority.status_list_index)),
-    );
+    for event in crate::community_events::events(owners.events).await? {
+        if let Some(identity) = &event.identity {
+            slots.insert(identity.authority.status_list_index);
+        }
+        // A ticket's slot is reserved and recorded on its registration before the
+        // ticket is signed.
+        slots.extend(
+            crate::community_events::registrations_of(owners.events, &event.event_id)
+                .await?
+                .into_iter()
+                .filter_map(|r| r.ticket_slot),
+        );
+    }
     Ok(slots)
 }
 
@@ -427,6 +434,47 @@ mod tests {
             assert!(
                 !after.is_set(owned as usize),
                 "an issued slot is not revoked"
+            );
+            assert!(after.assigned[owned as usize]);
+        }
+        assert!(after.pending.is_empty());
+    }
+
+    /// A ticket's slot, reserved and recorded on its registration before signing, and an
+    /// event identity's authority are owned: the boot sweep settles them as issued.
+    #[tokio::test]
+    async fn a_ticket_slot_or_event_identity_owns_its_reserved_slot() {
+        use crate::community_events as ce;
+        let f = fixture().await;
+        let ticket_slot = reserve_one(&f.lists).await;
+        let identity_slot = reserve_one(&f.lists).await;
+        let now = std::time::SystemTime::now();
+        let mut ev = ce::tests::event_with(serde_json::json!({ "mode": "open" }));
+        ev.identity = Some(ce::EventIdentity {
+            did: "did:key:z6MkEvent".into(),
+            signing_key_id: "k".into(),
+            did_log_path: None,
+            authority: serde_json::from_value(serde_json::json!({
+                "credentialId": "urn:uuid:authority",
+                "validUntil": crate::clock::rfc3339(now),
+                "statusListIndex": identity_slot,
+            }))
+            .unwrap(),
+            revoked_at: None,
+        });
+        ce::put_event(&f.events, &ev).await.unwrap();
+        let mut reg = ce::tests::reg("r1", ce::RegStatus::Going, 0, 0);
+        reg.event_id = ev.event_id.clone();
+        reg.ticket_slot = Some(ticket_slot);
+        ce::put_registration(&f.events, &reg).await.unwrap();
+
+        let outcome = sweep_of(&f).await;
+        assert_eq!((outcome.settled, outcome.kept), (2, 0));
+        let after = row(&f.lists).await;
+        for owned in [ticket_slot, identity_slot] {
+            assert!(
+                !after.is_set(owned as usize),
+                "an owned slot is not revoked"
             );
             assert!(after.assigned[owned as usize]);
         }

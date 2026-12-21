@@ -899,6 +899,56 @@ async fn vti_evt_197_this_and_following_carries_registrations() {
     assert_eq!(tt_error_code(&doc), SPLIT_ERR_EVENTS_OFF, "{doc}");
 }
 
+/// R2.1, VTI-EVT-197: a slot recorded for an owed ticket has one owner. Splitting a series
+/// copies a whole-series registration into the continuation without it, so the two never
+/// issue into one slot (and a revocation of either never revokes the other's ticket).
+#[tokio::test]
+async fn a_split_never_shares_a_recorded_ticket_slot() {
+    let tv = community().await;
+    let chair = admin(&tv).await;
+    let alice = member(&tv).await;
+    let id = published(&tv, &chair, weekly(-14, 6, "series")).await;
+    let (status, doc) = call(
+        &tv,
+        &alice,
+        &uri("registrations/register"),
+        json!({ "eventId": id, "status": "going" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let ks = &tv.state.events_ks;
+    let mut reg = vtc_service::community_events::registrations_of(ks, &id)
+        .await
+        .unwrap()
+        .remove(0);
+    reg.ticket_slot = Some(77);
+    vtc_service::community_events::put_registration(ks, &reg)
+        .await
+        .unwrap();
+
+    let (status, doc) = call(
+        &tv,
+        &chair,
+        &uri("series/split"),
+        json!({ "eventId": id, "from": nth(-14, 3) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let next_id = payload(&doc)["continuation"]["eventId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let original = vtc_service::community_events::registrations_of(ks, &id)
+        .await
+        .unwrap();
+    let copied = vtc_service::community_events::registrations_of(ks, &next_id)
+        .await
+        .unwrap();
+    assert_eq!(original[0].ticket_slot, Some(77), "the original keeps it");
+    assert_eq!(copied.len(), 1);
+    assert_eq!(copied[0].ticket_slot, None, "the copy does not share it");
+}
+
 // ─── anonymous registration (experimental) ───────────────────────────────
 
 /// VTI-EVT-210, 211, 216, 217: an `anonymous` event is refused where its audience cannot be

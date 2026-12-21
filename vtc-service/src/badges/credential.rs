@@ -199,14 +199,19 @@ pub fn document(
     doc
 }
 
+/// Held across reading, allocating and recording a holder's slot, so two issues
+/// for one holder never both allocate and leave one slot without its record.
+static HOLDER_SLOT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The holder's slot in the community's revocation list for a badge they may show
-/// outside: the one they hold, else one allocated now and kept. Answers the
-/// `credentialStatus` to write.
+/// outside: the one they hold, else one allocated now and recorded before anything
+/// is signed. Answers the `credentialStatus` to write.
 async fn outside_status(
     state: &AppState,
     badge_id: &str,
     entry_id: &str,
 ) -> Result<Value, AppError> {
+    let _guard = HOLDER_SLOT_LOCK.lock().await;
     let held = super::holder_slot(&state.badges_ks, badge_id, entry_id).await?;
     let slot = status_list::with_locked(
         &state.status_lists_ks,

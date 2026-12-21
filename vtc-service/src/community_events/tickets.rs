@@ -81,9 +81,15 @@ pub fn document(
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IssueError {
-    /// The community's VTA gave no answer this service could read: whether it signed is
-    /// unknown. One ends a sweep pass's issuing ([`sweep`]); the slot stays recorded on the
+    /// The VTA's transport gave no answer at all (not delivered, no reply within the
+    /// deadline): whether it signed is unknown, and the next request would likely fare the
+    /// same, so one ends a sweep pass's issuing ([`sweep`]). The slot stays recorded on the
     /// registration for the next attempt.
+    NoAnswer(String),
+    /// No answer this service could use for this one ticket (its issuer's level could not be
+    /// read, an answer that does not verify, …): whether the VTA signed is unknown, but the
+    /// trouble may be this ticket's own, so only this registration waits before its next
+    /// attempt. The slot stays recorded.
     Unavailable(String),
     /// Anything else: no key holder, a refusal, a full status list, a store failure, an
     /// event that has ended, a registration that no longer owes a ticket.
@@ -93,7 +99,8 @@ pub enum IssueError {
 impl std::fmt::Display for IssueError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unavailable(why) => write!(f, "the community's VTA did not answer: {why}"),
+            Self::NoAnswer(why) => write!(f, "the community's VTA did not answer: {why}"),
+            Self::Unavailable(why) => write!(f, "the ticket could not be signed: {why}"),
             Self::Failed(why) => f.write_str(why),
         }
     }
@@ -147,10 +154,10 @@ pub async fn issue(
             .await
             .map_err(|e| {
                 let why = super::identity::holder_message(&e);
-                if e.may_have_signed() {
-                    IssueError::Unavailable(why)
-                } else {
-                    IssueError::Failed(why)
+                match e {
+                    crate::rooms::community::HolderError::NoAnswer(_) => IssueError::NoAnswer(why),
+                    e if e.may_have_signed() => IssueError::Unavailable(why),
+                    _ => IssueError::Failed(why),
                 }
             })?;
     Ok(Ticket {
@@ -189,19 +196,22 @@ async fn owed_slot(
             .ok_or_else(|| failed("the revocation status list is not initialised"))?;
         return Ok((slot, list.list_credential_id));
     }
+    // Reserved, so a crash before the registration is written leaves the slot to the boot
+    // sweep (kept; nothing was signed, but nothing says so), never assigned to nobody;
+    // confirmed once the registration names it — the boot sweep recognises a registration's
+    // `ticket_slot` as its owner.
     let (slot, list_credential_id) =
-        status_list::with_locked(&state.status_lists_ks, purpose.clone(), move |row| {
-            Ok(status_list::allocate(row).map(|s| (s, row.list_credential_id.clone())))
-        })
-        .await
-        .map_err(failed)?
-        .ok_or_else(|| failed("the revocation status list is full"))?;
+        status_list::try_reserve(&state.status_lists_ks, purpose.clone())
+            .await
+            .map_err(failed)?
+            .ok_or_else(|| failed("the revocation status list is full"))?;
     fresh.ticket_slot = Some(slot);
     if let Err(e) = super::put_registration(ks, &fresh).await {
         // Unrecorded and nothing signed: the slot is nobody's, so it goes back.
         status_list::release(&state.status_lists_ks, purpose, slot).await;
         return Err(failed(e));
     }
+    status_list::confirm_issued(&state.status_lists_ks, purpose, slot).await;
     Ok((slot, list_credential_id))
 }
 
@@ -220,6 +230,12 @@ pub enum Kept {
 /// Store `ticket`, just issued for `reg` by [`issue`], on the registration as it is now —
 /// re-read under the events' write lock, since it may have changed while the VTA signed.
 ///
+/// Stored only while the registration is going, holds no live ticket, and still records the
+/// ticket's slot as the one owed: a ticket issued in a slot the registration no longer owes
+/// (revoked since, or replaced by a later attempt's) is revoked, never stored as live. A
+/// spare that shares the held ticket's slot is dropped, never revoked, or it would revoke
+/// the ticket held.
+///
 /// # Errors
 /// A store failure.
 pub async fn keep(
@@ -229,37 +245,34 @@ pub async fn keep(
     now: SystemTime,
 ) -> Result<Kept, AppError> {
     let ks = &state.events_ks;
+    let slot = ticket.status_list_index;
     let _guard = super::WRITE_LOCK.lock().await;
     let fresh = super::get_registration(ks, &reg.event_id, &reg.slot()).await?;
-    match fresh {
-        Some(mut fresh)
-            if fresh.status == RegStatus::Going
-                && fresh.ticket.as_ref().is_none_or(|t| t.revoked) =>
-        {
-            if fresh.ticket_slot == Some(ticket.status_list_index) {
-                fresh.ticket_slot = None;
-            }
-            fresh.ticket = Some(ticket.clone());
-            fresh.updated_at = now;
-            super::put_registration(ks, &fresh).await?;
-            Ok(Kept::Stored(ticket))
-        }
-        Some(fresh) if fresh.ticket.as_ref().is_some_and(|t| !t.revoked) => {
-            let held = fresh.ticket.clone().expect("checked");
-            // Two issuances in one recorded slot name the same holder and event: the spare
-            // is dropped, never revoked, or it would revoke the ticket held.
-            if held.status_list_index != ticket.status_list_index {
+    let held = fresh
+        .as_ref()
+        .and_then(|f| f.ticket.clone())
+        .filter(|t| !t.revoked);
+    match (fresh, held) {
+        (_, Some(held)) => {
+            if held.status_list_index != slot {
                 let mut spare = ticket;
                 revoke(state, &mut spare).await?;
             }
             Ok(Kept::Existing(held))
         }
-        fresh => {
+        (Some(mut fresh), None)
+            if fresh.status == RegStatus::Going && fresh.ticket_slot == Some(slot) =>
+        {
+            fresh.ticket_slot = None;
+            fresh.ticket = Some(ticket.clone());
+            fresh.updated_at = now;
+            super::put_registration(ks, &fresh).await?;
+            Ok(Kept::Stored(ticket))
+        }
+        (fresh, None) => {
             let mut spare = ticket;
             revoke(state, &mut spare).await?;
-            if let Some(mut fresh) =
-                fresh.filter(|f| f.ticket_slot == Some(spare.status_list_index))
-            {
+            if let Some(mut fresh) = fresh.filter(|f| f.ticket_slot == Some(slot)) {
                 fresh.ticket_slot = None;
                 super::put_registration(ks, &fresh).await?;
             }
@@ -313,6 +326,11 @@ fn may_try(registration_id: &str, now: SystemTime) -> bool {
 
 fn failed_attempt(registration_id: &str, now: SystemTime) -> Duration {
     let mut map = backoff();
+    // A registration deleted while waiting is never seen again by a pass: drop any entry
+    // whose wait ended well over a cap ago, so the map holds only live waits.
+    map.retain(|_, (_, next)| {
+        now.duration_since(*next).is_ok_and(|d| d <= RETRY_CAP * 2) || *next > now
+    });
     let (n, next) = map.entry(registration_id.to_string()).or_insert((0, now));
     *n = n.saturating_add(1);
     let wait = RETRY_FIRST
@@ -332,7 +350,8 @@ fn forget_attempts(registration_id: &str) {
 /// Each ticket is issued in the slot recorded on its registration
 /// ([`Registration::ticket_slot`]), so a failed attempt spends no slot. A registration whose
 /// last attempt failed waits (5 s, doubling to 5 minutes, in memory), and the first
-/// attempt the community's VTA does not answer ends the pass's issuing, so an outage costs
+/// attempt the community's VTA does not answer at all ([`IssueError::NoAnswer`]) ends the
+/// pass's issuing — a failure of one ticket's own only makes that one wait — so an outage costs
 /// one request a pass, not one per registrant; revocations go on. A recorded slot no longer
 /// owed — the registrant stopped going, the event was cancelled or ended — has its bit set:
 /// the VTA may have signed a ticket naming it.
@@ -349,21 +368,21 @@ pub async fn sweep(state: &AppState, now: SystemTime) -> Result<(usize, usize), 
         for mut reg in super::registrations_of(ks, &ev.event_id).await? {
             let going = reg.status == RegStatus::Going;
             let owed = ev.tickets && live && going;
-            if !owed && reg.ticket_slot.is_some() {
-                settle_unowed_slot(state, &reg, ev.tickets && live).await?;
+            if !owed {
                 forget_attempts(&reg.registration_id);
+                if reg.ticket_slot.is_some() {
+                    settle_unowed_slot(state, &reg, ev.tickets && live).await?;
+                }
             }
             // A ticket revoked once is replaced when its registrant is going again.
             if reg.ticket.as_ref().is_some_and(|t| t.revoked) && owed {
                 reg.ticket = None;
             }
-            match reg.ticket.as_mut() {
+            match reg.ticket.as_ref() {
                 Some(t) if !t.revoked && (cancelled || !going) => {
-                    let _guard = super::WRITE_LOCK.lock().await;
-                    revoke(state, t).await?;
-                    reg.updated_at = now;
-                    super::put_registration(ks, &reg).await?;
-                    revoked += 1;
+                    if revoke_held(state, &reg, now).await? {
+                        revoked += 1;
+                    }
                 }
                 None if owed && !vta_down && may_try(&reg.registration_id, now) => {
                     match issue(state, &ev, &reg, now).await {
@@ -375,7 +394,10 @@ pub async fn sweep(state: &AppState, now: SystemTime) -> Result<(usize, usize), 
                         }
                         Err(e) => {
                             let wait = failed_attempt(&reg.registration_id, now);
-                            vta_down = matches!(e, IssueError::Unavailable(_));
+                            // Only the VTA not answering at all ends the pass: a failure of
+                            // this one ticket's own waits alone (its backoff), so it never
+                            // starves another event's tickets.
+                            vta_down = matches!(e, IssueError::NoAnswer(_));
                             tracing::warn!(
                                 event = %ev.event_id,
                                 registration = %reg.registration_id,
@@ -399,14 +421,37 @@ pub async fn sweep(state: &AppState, now: SystemTime) -> Result<(usize, usize), 
     Ok((issued, revoked))
 }
 
-/// `reg` records a slot for a ticket it no longer owes: set its bit and clear the record.
-/// Kept, never released, since the VTA may have signed a ticket naming it.
+/// Revoke the live ticket `reg` holds, as the registration is now: re-read under the
+/// events' write lock, so what another writer changed since the pass read it stands.
+async fn revoke_held(
+    state: &AppState,
+    reg: &Registration,
+    now: SystemTime,
+) -> Result<bool, AppError> {
+    let ks = &state.events_ks;
+    let _guard = super::WRITE_LOCK.lock().await;
+    let Some(mut fresh) = super::get_registration(ks, &reg.event_id, &reg.slot()).await? else {
+        return Ok(false);
+    };
+    let Some(t) = fresh.ticket.as_mut().filter(|t| !t.revoked) else {
+        return Ok(false);
+    };
+    revoke(state, t).await?;
+    fresh.updated_at = now;
+    super::put_registration(ks, &fresh).await?;
+    Ok(true)
+}
+
+/// `reg` records a slot for a ticket it no longer owes: kept as an ambiguous failure keeps
+/// one (`status_list::settle_unissued`: bit set, counted in `keptSlots`, alerted), since the
+/// VTA may have signed a ticket naming it, and the record cleared.
 async fn settle_unowed_slot(
     state: &AppState,
     reg: &Registration,
     event_issues: bool,
 ) -> Result<(), AppError> {
     let ks = &state.events_ks;
+    let purpose = affinidi_status_list::StatusPurpose::Revocation;
     let _guard = super::WRITE_LOCK.lock().await;
     let Some(mut fresh) = super::get_registration(ks, &reg.event_id, &reg.slot()).await? else {
         return Ok(());
@@ -418,14 +463,18 @@ async fn settle_unowed_slot(
     let Some(slot) = fresh.ticket_slot.take() else {
         return Ok(());
     };
-    status_list::with_locked(
+    let Some(list) = status_list::get_state(&state.status_lists_ks, purpose.clone()).await? else {
+        return Err(AppError::Internal(
+            "the revocation status list is not initialised".into(),
+        ));
+    };
+    status_list::settle_unissued(
         &state.status_lists_ks,
-        affinidi_status_list::StatusPurpose::Revocation,
-        move |row| {
-            status_list::flip(row, slot, true)
-                .map_err(|e| AppError::Internal(format!("flip status-list bit {slot}: {e}")))
-        },
+        purpose,
+        slot,
+        &list.list_credential_id,
+        true,
     )
-    .await?;
+    .await;
     super::put_registration(ks, &fresh).await
 }

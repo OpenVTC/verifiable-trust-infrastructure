@@ -463,9 +463,16 @@ struct DidLog {
 
 /// Why the community's VTA did not do what it was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HolderError {
-    /// No answer, or none this service could read: the outcome is unknown.
+    /// No answer this service could read, or it could not ask (no level, no
+    /// resolver, an answer of the wrong shape): the outcome is unknown.
     Unavailable(String),
+    /// The VTA's transport gave no answer at all: not delivered, or no reply
+    /// within the deadline. The outcome is unknown, and the next request to
+    /// the VTA is likely to fare the same — unlike [`Self::Unavailable`],
+    /// which may be this one request's own trouble.
+    NoAnswer(String),
     /// The VTA answered with a refusal — its own code and message.
     Refused { code: String, message: String },
 }
@@ -476,7 +483,16 @@ impl HolderError {
     /// kept, never reused (`status_list::settle_unissued`).
     #[must_use]
     pub fn may_have_signed(&self) -> bool {
-        matches!(self, Self::Unavailable(_))
+        matches!(self, Self::Unavailable(_) | Self::NoAnswer(_))
+    }
+
+    /// The message, whichever way it was not done.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::Unavailable(m) | Self::NoAnswer(m) => m.clone(),
+            Self::Refused { code, message } => format!("{code}: {message}"),
+        }
     }
 
     /// `details` for a `keyHolderRefused`: the VTA's own code and message, bounded as the
@@ -531,9 +547,9 @@ impl KeyHolder {
             .exchange(type_uri, &payload, timeout)
             .await
             .map_err(|e| match e {
-                PeerError::Transient(m) => HolderError::Unavailable(format!(
-                    "the community's VTA could not be reached: {m}"
-                )),
+                PeerError::Transient(m) => {
+                    HolderError::NoAnswer(format!("the community's VTA could not be reached: {m}"))
+                }
                 PeerError::NoMatchingProtocol(m) => HolderError::Unavailable(format!(
                     "the community's VTA shares no transport with this community: {m}"
                 )),

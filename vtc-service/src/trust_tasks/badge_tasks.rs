@@ -381,7 +381,7 @@ fn holder_refusal(
     group_did: Option<String>,
 ) -> TrustTaskOutcome {
     match e {
-        HolderError::Unavailable(why) => match group_did {
+        HolderError::Unavailable(why) | HolderError::NoAnswer(why) => match group_did {
             Some(d) => declared_with(doc, unavailable, why, json!({ "groupDid": d })),
             None => declared(doc, unavailable, why),
         },
@@ -1252,11 +1252,13 @@ async fn handle_create(
     let mut data = changed(&badge.badge_id, "created");
     data.group_id = badge.group_id.clone();
     if let Err(e) = audit(state, &who.did, data).await {
+        identity::abandon_authority(state, group.as_ref().and_then(|g| g.authority.as_ref())).await;
         return app_error_to_reject(&doc, &e);
     }
     if let Some(g) = &group
         && let Err(e) = groups::put(state.directory.ks(), g).await
     {
+        identity::abandon_authority(state, g.authority.as_ref()).await;
         return app_error_to_reject(&doc, &e);
     }
     if let Some(g) = &group {
@@ -1670,9 +1672,11 @@ async fn handle_promote(
     let mut data = changed(&badge.badge_id, "promoted");
     data.group_id = Some(group.group_id.clone());
     if let Err(e) = audit(state, &view.who.did, data).await {
+        identity::abandon_authority(state, group.authority.as_ref()).await;
         return app_error_to_reject(&doc, &e);
     }
     if let Err(e) = groups::put(state.directory.ks(), &group).await {
+        identity::abandon_authority(state, group.authority.as_ref()).await;
         return app_error_to_reject(&doc, &e);
     }
     identity::confirm_authority(state, group.authority.as_ref()).await;

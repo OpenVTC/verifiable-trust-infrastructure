@@ -1138,7 +1138,7 @@ async fn record_failure(
     e: HolderError,
 ) -> Refusal {
     let why = match &e {
-        HolderError::Unavailable(m) => m.clone(),
+        HolderError::Unavailable(m) | HolderError::NoAnswer(m) => m.clone(),
         HolderError::Refused { code, message } => {
             format!("the community's VTA refused: {code} {message}")
         }
@@ -1578,7 +1578,7 @@ async fn retire_room(state: &AppState, room: &OwnedRoom) -> (Retirement, Option<
                 None,
             );
         }
-        Err(HolderError::Unavailable(m)) => return unavailable(m),
+        Err(HolderError::Unavailable(m) | HolderError::NoAnswer(m)) => return unavailable(m),
         Err(HolderError::Refused { code, message }) => {
             return (Retirement::Refused { code, message }, None);
         }
@@ -2133,7 +2133,7 @@ async fn restore_pass(state: &AppState, room_id: &str, now: SystemTime) -> Resul
                 p.failed(
                     now,
                     match e {
-                        HolderError::Unavailable(m) => m,
+                        HolderError::Unavailable(m) | HolderError::NoAnswer(m) => m,
                         HolderError::Refused { code, message } => {
                             format!("the community's VTA refused: {code} {message}")
                         }
