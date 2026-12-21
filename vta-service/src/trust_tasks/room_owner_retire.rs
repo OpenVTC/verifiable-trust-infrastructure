@@ -209,11 +209,11 @@ pub(super) async fn handle_retire(
         };
         // The request's hosts, and any a part-finished delivery left for the retry owner.
         let targets = with_undelivered(&hosts, &r);
-        let delivered = deliver(state, &host_call, &targets, &list, &presentation, &mut r).await;
-        if !delivered.lost.is_empty() {
-            return undelivered_answer(&doc, &room_id, hosts.len(), delivered.outcomes);
-        }
-        let mut deliveries = delivered.outcomes;
+        // A host whose retain failed is answered `unreachable`, as the spec answers a repeat
+        // from the record: nothing here is deactivated or signed, so nothing waits for it.
+        let mut deliveries = deliver(state, &host_call, &targets, &list, &presentation, &mut r)
+            .await
+            .outcomes;
         deliveries.truncate(hosts.len());
         record(state, "rooms.owner.retire.repeat", auth, &room_id).await;
         return answer(&doc, &r, &list, deliveries);
@@ -363,7 +363,7 @@ pub(super) async fn handle_retire(
             return carried_on(
                 format!(
                     "this agent could not deactivate the room's identifier ({why}); its final \
-                     list is signed and delivered"
+                     list is signed, and retained for every host"
                 ),
                 None,
             );
@@ -401,10 +401,11 @@ pub(super) enum Stopped {
     Store(AppError),
 }
 
-/// The answer to a retirement stopped at item 5 ([`Stopped::Undelivered`], or a repeat with
-/// a host it could not retain): `taskFailed`, the retirement recorded and carried on, with
-/// `details.deliveries` — one outcome per host the request named, then the `unreachable`
-/// outcome of every other host whose delivery could not be retained.
+/// The answer to a retirement stopped at item 5 ([`Stopped::Undelivered`]: a host the
+/// retirement keeps whose delivery could not be retained): `taskFailed`, the retirement
+/// recorded and carried on, with `details.deliveries` — one outcome per host the request
+/// named, then every other host delivered to whose outcome is `unreachable` (its retain
+/// failed, or it did not answer).
 fn undelivered_answer(
     doc: &TrustTask<Value>,
     room_id: &str,
@@ -488,11 +489,12 @@ pub(super) async fn carry_on(
     };
 
     // Every kept host handed its delivery before the deactivation (item 5's order).
+    // A host past the cap whose retain failed does not stop it: nothing would carry it on,
+    // so waiting would protect nothing; it is answered `unreachable` with a warning.
     let deliveries = delivered.outcomes;
-    if !delivered.lost.is_empty()
-        || hosts
-            .iter()
-            .any(|h| rec.hosts.contains(h) && !rec.handed_off.contains(h))
+    if hosts
+        .iter()
+        .any(|h| rec.hosts.contains(h) && !rec.handed_off.contains(h))
     {
         return Err(Stopped::Undelivered { deliveries });
     }
@@ -727,7 +729,6 @@ pub(super) async fn deliver(
 ) -> Delivered {
     let room_id = list.room_id().to_string();
     let mut out = Vec::with_capacity(hosts.len());
-    let mut lost = Vec::new();
     for host in hosts {
         let outstanding = revocation::OutstandingDelivery {
             room_id: room_id.clone(),
@@ -737,15 +738,20 @@ pub(super) async fn deliver(
         };
         // A host the retirement keeps is carried on by it if its retain fails. One past
         // `MAX_HOSTS` is not kept: its retained delivery is its own retry owner, so it is
-        // attempted whenever that retain succeeds — and when it fails, nothing would carry it
-        // on, so it is reported `lost` for the caller to answer.
-        let kept = rec.hosts.contains(host) || rec.add_hosts(std::slice::from_ref(host));
-        if kept
-            && !rec.handed_off.contains(host)
-            && let Err(e) = retirement::keep(&state.room_groups_ks, rec).await
-        {
-            tracing::warn!(room = %room_id, %host, error = %e,
-                "could not keep a host the final list goes to in the retirement");
+        // attempted whenever that retain succeeds — and when it fails, nothing carries it on:
+        // it is answered `unreachable` and warned of, and never holds the retirement back.
+        // A host is kept only once durably kept: one added whose record did not write is
+        // treated as one past the cap.
+        let mut kept = rec.hosts.contains(host);
+        if !kept && rec.add_hosts(std::slice::from_ref(host)) {
+            match retirement::keep(&state.room_groups_ks, rec).await {
+                Ok(()) => kept = true,
+                Err(e) => {
+                    tracing::warn!(room = %room_id, %host, error = %e,
+                        "could not keep a host the final list goes to in the retirement");
+                    rec.hosts.retain(|h| h != host);
+                }
+            }
         }
         if let Err(e) = revocation::retain_delivery(&state.room_groups_ks, &outstanding).await {
             if kept {
@@ -754,10 +760,9 @@ pub(super) async fn deliver(
                      agent retains and delivers it when it next carries the retirement on");
             } else {
                 tracing::warn!(room = %room_id, %host, error = %e,
-                    "could not retain the final list's delivery to a host past the \
-                     retirement's host limit, so it is not attempted; only a repeat naming it \
-                     delivers it");
-                lost.push(host.clone());
+                    "the final list's delivery to a host the retirement does not keep was not \
+                     retained, so it was not sent, and this agent does not carry it on; repeat \
+                     the request naming it to deliver it");
             }
             out.push(serde_json::json!({ "host": host, "outcome": "unreachable" }));
             continue;
@@ -795,10 +800,7 @@ pub(super) async fn deliver(
             },
         );
     }
-    Delivered {
-        outcomes: out,
-        lost,
-    }
+    Delivered { outcomes: out }
 }
 
 /// What [`deliver`] came to.
@@ -806,9 +808,6 @@ pub(super) async fn deliver(
 pub(super) struct Delivered {
     /// One outcome per host, in order.
     pub(super) outcomes: Vec<Value>,
-    /// Hosts past the retirement's host limit whose delivery could not be retained: not
-    /// attempted, and carried on by no one.
-    pub(super) lost: Vec<String>,
 }
 
 /// The success response, from the record: the same `retiredAt`, list, head and deactivation

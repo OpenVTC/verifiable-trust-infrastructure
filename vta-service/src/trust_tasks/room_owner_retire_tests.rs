@@ -1331,7 +1331,6 @@ async fn rooms_owner_retire_0_1_vti_vta_021_the_sweep_resumes_a_retirement_stopp
         &mut rec,
     )
     .await;
-    assert!(delivered.lost.is_empty(), "{delivered:?}");
     assert_eq!(delivered.outcomes[0]["outcome"], "accepted", "{delivered:?}");
     drop(pass);
     let rec = record(&r).await.unwrap();
@@ -1639,10 +1638,11 @@ async fn rooms_owner_retire_0_1_vti_vta_021_a_repeat_racing_the_sweep_is_seriali
     assert_sweep_is_idle(&r).await;
 }
 
-/// #3447 re-review, L1: a host past the retirement's host limit is still delivered to when its
-/// delivery is retained — that retained delivery is its own retry owner — and when the retain
-/// fails it is not sent, and the repeat answers `taskFailed` naming it, never a quiet
-/// `unreachable` no one retries.
+/// #3447 re-reviews: a host past the retirement's host limit is still delivered to when its
+/// delivery is retained — that retained delivery is its own retry owner. When the retain fails
+/// it is not sent, and the repeat of the complete retirement answers from the record as the
+/// spec does — success, that host `unreachable` — and is audited as a repeat: nothing waits
+/// for a host no one carries on.
 #[tokio::test]
 async fn rooms_owner_retire_0_1_vti_vta_021_a_host_past_the_cap_is_delivered_when_retained() {
     let mut r = retiring(0, true).await;
@@ -1682,19 +1682,34 @@ async fn rooms_owner_retire_0_1_vti_vta_021_a_host_past_the_cap_is_delivered_whe
         )
     };
 
-    // The retain fails: not sent, and answered as such.
+    // The retain fails: not sent, answered `unreachable` from the record, audited.
+    let repeats = |r: &Retiring| {
+        let ks = r.state.audit_ks.clone();
+        async move {
+            ks.prefix_iter_raw("log:")
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|(_, v)| String::from_utf8_lossy(v).contains("rooms.owner.retire.repeat"))
+                .count()
+        }
+    };
+    let audited_before = repeats(&r).await;
     crate::operations::room_revocation::test_faults::fail_retain(&r.room, true);
+    let before = record(&r).await.unwrap();
     let failed = repeat().await;
     assert!(
-        !failed["type"].as_str().unwrap().ends_with("#response"),
+        failed["type"].as_str().unwrap().ends_with("#response"),
         "{failed}"
     );
-    assert_eq!(failed["payload"]["details"]["deliveries"][0]["host"], mirror.did);
+    assert_eq!(failed["payload"]["deliveries"][0]["host"], mirror.did);
     assert_eq!(
-        failed["payload"]["details"]["deliveries"][0]["outcome"], "unreachable",
+        failed["payload"]["deliveries"][0]["outcome"], "unreachable",
         "{failed}"
     );
     assert!(mirror.state.lock().unwrap().lists.is_empty());
+    assert_eq!(record(&r).await.unwrap(), before, "the record changed");
+    assert_eq!(repeats(&r).await, audited_before + 1, "the repeat was not audited");
 
     // The retain succeeds: delivered, though the retirement keeps no more hosts.
     crate::operations::room_revocation::test_faults::fail_retain(&r.room, false);
