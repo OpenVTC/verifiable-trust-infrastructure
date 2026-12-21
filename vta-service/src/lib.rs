@@ -65,6 +65,9 @@ pub mod didcomm_bridge;
 /// A VTA run inside another application's process ([`embedded::EmbeddedVta`]).
 pub mod embedded;
 pub mod error;
+/// Replies held for the next mediator session after the one they arrived on
+/// ended for a replacement of this VTA's own keys (VTI-KEY-125).
+pub mod held_replies;
 /// Key management (master seed, BIP-32 derivation, wrapping, seed-store
 /// backends), extracted to the `vta-keys` crate. Re-exported as `crate::keys`
 /// so every `crate::keys::…` path stays unchanged and `vta_service::keys` keeps
