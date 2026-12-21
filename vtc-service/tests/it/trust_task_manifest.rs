@@ -847,11 +847,11 @@ const FEATURE_GATED_DOCUMENT_TYPES: &[(&str, bool)] = &[
         cfg!(feature = "voting"),
     ),
     (
-        "https://trusttasks.org/spec/vtc/elections/list/0.5",
+        "https://trusttasks.org/spec/vtc/elections/list/0.6",
         cfg!(feature = "voting"),
     ),
     (
-        "https://trusttasks.org/spec/vtc/elections/show/0.6",
+        "https://trusttasks.org/spec/vtc/elections/show/0.7",
         cfg!(feature = "voting"),
     ),
     (

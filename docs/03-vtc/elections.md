@@ -353,6 +353,16 @@ Declining dismisses the item for that trouble. A new outage or refusal raises a 
 item names the usual causes: the voting service not running with its configuration, not
 connected to its mediator, or not listing this community.
 
+The same is shown on the election itself, to holders of `vtc.elections.manage` only
+(`vtc/elections/show/0.7` `ballotBox`, `vtc/elections/list/0.6` `ballotBoxAttention`): when the
+box last answered, the outage it is in (since when, how many requests, the last error), when it
+said it no longer holds the election, when the community last checked before voting opened, and
+under `attention` the trouble above, with its reason. `attention` stays while the trouble does,
+even after an administrator dismissed the item, and is never shown for a cancelled or tallied
+election. Members are never shown any of it. The console shows it as the election's *Ballot box*
+card and as a warning in the list; `cnm elections show` and `list` print it. `show/0.6` and
+`list/0.5` are still served, without it.
+
 ### Certification
 
 `certify` reads the result, the head and every entry from the ballot box itself — never from

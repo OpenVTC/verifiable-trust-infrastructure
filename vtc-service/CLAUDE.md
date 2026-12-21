@@ -1168,7 +1168,9 @@ When adding a flow, add it here and a line to the root index.
   action list raises `elections.ballotBox.review` (`Act::ElectionBallotBoxReview`,
   `vtc.elections.manage`): a registration unanswered for a day or refused, a box unanswering for
   a day, or a lost election. Approving asks the box again; the item closes by itself once the
-  trouble clears; cancel stops issuance durably **before** it asks. Tickets: one per party per
+  trouble clears; `show/0.7` (`ballotBox`, `store::ballot_box_view`) and `list/0.6`
+  (`ballotBoxAttention`) show the same to `vtc.elections.manage` holders only, `attention` from
+  `box_trouble` itself (never the item's state), so the two cannot disagree; cancel stops issuance durably **before** it asks. Tickets: one per party per
   election, recorded before answering, one critical section (`Elections::issue_lock`); the
   audit row never carries the request's identifier, commitment or pre-credential. Unknown and
   unseen are the same `electionUnknown`. A binding election parks as
@@ -1185,7 +1187,7 @@ When adding a flow, add it here and a line to the root index.
   `roll.memberOf` is classified at create (community, group, or an active member party holding an
   unrevoked VMC of ours; else `rollUntrusted`) and **recorded** (`ElectionRecord::roll_party`) —
   never re-derived, so a deleted group's DID is never read as a member party. A claim's (and a
-  `show/0.6` read's) presentation is checked **before** the election is looked up and without
+  `show/0.6` / `0.7` read's) presentation is checked **before** the election is looked up and without
   reference to it; an unobtainable DID document or status list is the standard `indeterminate`,
   identical whatever the election, recording nothing. Never move that check after the lookup,
   and never read anything but the community's own records after it (own status lists, the

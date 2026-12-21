@@ -25,7 +25,7 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 use trust_tasks_rs::validate::ValidatedPayload;
 use vta_cli_common::render::{
-    BOLD, DIM, GREEN, RESET, YELLOW, bin_name, is_json_output, print_json,
+    BOLD, DIM, GREEN, RED, RESET, YELLOW, bin_name, is_json_output, print_json,
 };
 use vta_sdk::session::TransportChoice;
 use vtc_client::VtcError;
@@ -444,8 +444,14 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
             }
             for e in &all {
                 let title = e.title.as_ref().map(|t| t.to_string()).unwrap_or_default();
+                // To an elections manager only (list/0.6 item 7).
+                let attention = e
+                    .ballot_box_attention
+                    .as_ref()
+                    .map(|r| format!("  {RED}ballot box: {r}{RESET}"))
+                    .unwrap_or_default();
                 println!(
-                    "{BOLD}{}{RESET}  {}  {} → {}{}  {DIM}{title}{RESET}",
+                    "{BOLD}{}{RESET}  {}  {} → {}{}{attention}  {DIM}{title}{RESET}",
                     e.election_id.as_str(),
                     e.state,
                     e.voting_opens_at,
@@ -546,6 +552,10 @@ async fn run_command(command: ElectionsCommands, vtc: &Connected, keyring_key: &
                 "  checkpoints  {}",
                 v["checkpoints"].as_array().map_or(0, Vec::len)
             );
+            // To an elections manager only (show/0.7 items 9 – 10, VTI-VOT-051).
+            if let Some(b) = v.get("ballotBox") {
+                print_ballot_box(b);
+            }
             if v.get("certified").is_some() {
                 println!(
                     "  {GREEN}certified{RESET} {}",
@@ -694,6 +704,56 @@ fn refusal(
         .into();
     }
     format!("the VTC refused {}: {text}", vtc.client_did).into()
+}
+
+/// What the community has heard from an election's ballot box (`vtc/elections/show/0.7`
+/// `ballotBox`), and what an administrator might do when it needs one.
+fn print_ballot_box(b: &Value) {
+    let at = |k: &str| b[k].as_str().map(str::to_string);
+    match at("lastAnsweredAt") {
+        Some(t) => println!("  box answered {t}"),
+        None => println!("  box answered {DIM}never{RESET}"),
+    }
+    if let Some(since) = at("failingSince") {
+        println!(
+            "  {YELLOW}unanswered{RESET}   since {since}, {} request(s){}",
+            b["failures"].as_u64().unwrap_or_default(),
+            at("lastError")
+                .map(|e| format!(" — {e}"))
+                .unwrap_or_default()
+        );
+    }
+    if let Some(since) = at("electionUnknownSince") {
+        println!("  {RED}box lost it{RESET}  answers electionUnknown since {since}");
+    }
+    if let Some(t) = at("probedAt") {
+        println!("  box probed   {t}");
+    }
+    let Some(a) = b.get("attention") else {
+        return;
+    };
+    let reason = a["reason"].as_str().unwrap_or_default();
+    println!("  {RED}needs an administrator{RESET}: {reason}");
+    let hint = match reason {
+        "registrationRefused" => format!(
+            "the ballot box refused the registration ({}{}); fix its configuration for this \
+             community, then approve the action item to deliver it again",
+            a["code"].as_str().unwrap_or_default(),
+            a["message"]
+                .as_str()
+                .map(|m| format!(": {m}"))
+                .unwrap_or_default()
+        ),
+        "electionUnknown" => "the ballot box no longer holds this election and it cannot be \
+             registered again without forking the board the community checkpointed; restore \
+             the ballot box's journal, then approve the action item"
+            .into(),
+        _ => "check the ballot box is running with its configuration and reachable through its \
+              mediator; approve the action item to ask it again now"
+            .into(),
+    };
+    println!("    {DIM}{hint}{RESET}");
+    println!("    {DIM}cnm actions list{RESET}");
 }
 
 #[cfg(test)]
