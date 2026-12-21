@@ -3191,6 +3191,12 @@ impl TrustPingSession {
             teardown.disarm();
             return Err(msg.into());
         }
+        // A hub shut down since the attach may have detached the identity
+        // before this transport existed; stop it rather than leave it running.
+        if let Err(e) = hub.refuse_if_shut(&identity).await {
+            teardown.disarm();
+            return Err(e.into());
+        }
 
         teardown.disarm();
         Ok(Self {

@@ -115,6 +115,10 @@ struct Claim {
     /// The secrets the attach inserted, so a detach can be started again for
     /// it if the first one died without releasing the claim.
     secret_ids: Vec<String>,
+    /// The attach that made it has not returned yet. A hub shutdown leaves
+    /// such a claim to its attach, which checks for the shutdown once it has
+    /// registered the profile and gives the identity back itself.
+    registering: bool,
 }
 
 impl Claim {
@@ -313,6 +317,11 @@ impl SessionHub {
     ) -> Result<AttachedIdentity, HubError> {
         let secret_ids: Vec<String> = secrets.iter().map(|s| s.id.clone()).collect();
 
+        // Refused before anything waits: a shut-down hub never attaches.
+        if self.is_shut() {
+            return Err(HubError::ShutDown);
+        }
+
         // A cancelled connect for this DID may still be tearing down on this
         // hub (or on a private one, holding the mediator's socket for the DID):
         // let it finish before claiming (see `connect_teardown`).
@@ -324,9 +333,6 @@ impl SessionHub {
         // would serialise every unrelated identity's attach behind one DID
         // document fetch (R1.3 — never hold a lock across an await).
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-        if self.is_shut() {
-            return Err(HubError::ShutDown);
-        }
         // A claim whose detach died is not held by anyone: finish its detach
         // before deciding (once; a second death leaves the DID refused).
         let died = {
@@ -353,6 +359,7 @@ impl SessionHub {
                     generation,
                     detaching: None,
                     secret_ids: secret_ids.clone(),
+                    registering: true,
                 },
             );
         }
@@ -363,6 +370,9 @@ impl SessionHub {
         for secret in secrets {
             self.tdk().secrets_resolver().insert(secret).await;
         }
+
+        #[cfg(test)]
+        tests::pause_point(tests::Pause::Registering, did).await;
 
         let profile = match self.register_profile(did, mediator_did).await {
             Ok(profile) => profile,
@@ -386,14 +396,42 @@ impl SessionHub {
             generation,
         };
         teardown.disarm();
-        // A shutdown that started while this attach was registering may have
-        // missed the profile: give it back rather than hand out a session on
-        // a stopped ATM.
+        // Registered. From here a shutdown that finds the claim detaches it.
+        // One that looked while it was still registering left it alone and
+        // set `shut` before looking, so the check below sees it: give the
+        // identity back rather than hand out a session on a stopped ATM. The
+        // claim is still this attach's, so the detach removes the profile and
+        // the secrets and releases it.
+        if let Some(claim) = self.attached.lock().await.get_mut(did)
+            && claim.generation == generation
+        {
+            claim.registering = false;
+        }
         if self.is_shut() {
             identity.detach().await;
             return Err(HubError::ShutDown);
         }
+        #[cfg(test)]
+        tests::pause_point(tests::Pause::Returning, did).await;
         Ok(identity)
+    }
+
+    /// Called by a session once it has started `identity`'s DIDComm websocket
+    /// transport. If the hub has begun shutting down since the attach, the
+    /// shutdown may have detached the identity before the transport existed,
+    /// leaving a transport nothing would stop; so stop it here, wait for it to
+    /// exit, detach, and refuse.
+    pub(crate) async fn refuse_if_shut(&self, identity: &AttachedIdentity) -> Result<(), HubError> {
+        if !self.is_shut() {
+            return Ok(());
+        }
+        let state = identity.profile.connection_state().await;
+        if let Err(e) = identity.profile.stop_websocket().await {
+            warn!(did = %identity.did, "could not stop the websocket on a shut-down hub: {e}");
+        }
+        wait_for_transport_exit(&identity.did, state).await;
+        identity.detach().await;
+        Err(HubError::ShutDown)
     }
 
     /// Whether [`shutdown`](Self::shutdown) has started.
@@ -473,27 +511,15 @@ impl SessionHub {
         secret_ids: &[String],
         generation: u64,
     ) -> tokio::sync::watch::Receiver<()> {
-        if claim.detaching.is_some() {
-            warn!(
-                did,
-                "a detach ended without releasing its claim (its task panicked or its runtime \
-                 went away); detaching again"
-            );
-        }
-        let running = crate::connect_teardown::spawn_recorded(
-            &tokio::runtime::Handle::current(),
+        start_detach(
+            &self.atm,
+            &self.tdk,
+            &self.attached,
+            claim,
             did,
-            detach_attach(
-                Arc::clone(&self.atm),
-                Arc::clone(&self.tdk),
-                Arc::clone(&self.attached),
-                did.to_string(),
-                secret_ids.to_vec(),
-                generation,
-            ),
-        );
-        claim.detaching = Some(running.clone());
-        running
+            secret_ids,
+            generation,
+        )
     }
 
     /// A [`Teardown`](crate::connect_teardown::Teardown) that detaches the
@@ -530,14 +556,17 @@ impl SessionHub {
     /// only they can drain in-flight waiters. This is the backstop for whatever
     /// is left, and it is bounded (see `ATM::graceful_shutdown`).
     ///
-    /// Returns once every transport it stopped has exited, not merely been
-    /// told to stop. The transports are waited for together, so the whole wait
-    /// is bounded at 75s however many there are. Runs once: the first call
-    /// spawns it, and every call awaits that, so cancelling a caller does not
-    /// cancel it and a second call does not return early.
+    /// Detaches every identity still attached, then stops the ATM. Returns
+    /// once every transport it stopped has exited, not merely been told to
+    /// stop. The identities are detached together, so the whole shutdown takes
+    /// about 80s at most however many there are (75s for the transports, a
+    /// few seconds for the ATM's own drain), inside the 90s a later connect
+    /// waits for it. Runs once: the first call spawns it, and every call
+    /// awaits that, so cancelling a caller does not cancel it and a second
+    /// call does not return early.
     ///
     /// Terminal: once started, the hub refuses further attaches with
-    /// [`HubError::ShutDown`].
+    /// [`HubError::ShutDown`]; a hub cannot be reused after it.
     pub async fn shutdown(&self) {
         let running = {
             let mut shutting_down = self.shutting_down.lock().await;
@@ -549,7 +578,11 @@ impl SessionHub {
                     let running = crate::connect_teardown::spawn_recorded_under(
                         &tokio::runtime::Handle::current(),
                         &dids,
-                        shut_down_hub(Arc::clone(&self.atm), Arc::clone(&self.attached)),
+                        shut_down_hub(
+                            Arc::clone(&self.atm),
+                            Arc::clone(&self.tdk),
+                            Arc::clone(&self.attached),
+                        ),
                     );
                     *shutting_down = Some(running.clone());
                     running
@@ -558,6 +591,41 @@ impl SessionHub {
         };
         crate::connect_teardown::finished(running).await;
     }
+}
+
+/// Spawn the detach of `claim` (for `did`, made as `generation`) and record it
+/// in the claim. Called with the claim locked; also restarts a detach that
+/// died, which it logs.
+fn start_detach(
+    atm: &Arc<ATM>,
+    tdk: &Arc<TDKSharedState>,
+    attached: &Arc<Mutex<HashMap<String, Claim>>>,
+    claim: &mut Claim,
+    did: &str,
+    secret_ids: &[String],
+    generation: u64,
+) -> tokio::sync::watch::Receiver<()> {
+    if claim.detaching.is_some() {
+        warn!(
+            did,
+            "a detach ended without releasing its claim (its task panicked or its runtime \
+             went away); detaching again"
+        );
+    }
+    let running = crate::connect_teardown::spawn_recorded(
+        &tokio::runtime::Handle::current(),
+        did,
+        detach_attach(
+            Arc::clone(atm),
+            Arc::clone(tdk),
+            Arc::clone(attached),
+            did.to_string(),
+            secret_ids.to_vec(),
+            generation,
+        ),
+    );
+    claim.detaching = Some(running.clone());
+    running
 }
 
 /// The body of [`SessionHub::detach`], run once per attach as its own task.
@@ -597,54 +665,42 @@ async fn detach_attach(
 }
 
 /// The body of [`SessionHub::shutdown`], run once as its own task.
-async fn shut_down_hub(atm: Arc<ATM>, attached: Arc<Mutex<HashMap<String, Claim>>>) {
-    let (remaining, detaching): (Vec<String>, Vec<tokio::sync::watch::Receiver<()>>) = {
-        let attached = attached.lock().await;
-        (
-            attached.keys().cloned().collect(),
-            attached
-                .values()
-                .filter_map(|c| c.detaching.clone())
-                .collect(),
-        )
-    };
-    if !remaining.is_empty() {
-        debug!(
-            remaining = remaining.len(),
-            "hub shutdown with identities still attached — stopping their transports"
-        );
-    }
-    let mut states = Vec::with_capacity(remaining.len());
-    for did in remaining {
-        if let Some(profile) = atm.find_profile(&did).await {
-            states.push((did, profile.connection_state().await));
+///
+/// Detaches every identity attached when it starts, joining any detach
+/// already running, all at once; then stops the ATM. A claim whose attach is
+/// still registering belongs to that attach, which sees the hub shut and
+/// gives its identity back itself; the shutdown leaves it alone rather than
+/// detach a profile that is not registered yet.
+async fn shut_down_hub(
+    atm: Arc<ATM>,
+    tdk: Arc<TDKSharedState>,
+    attached: Arc<Mutex<HashMap<String, Claim>>>,
+) {
+    let detaching: Vec<tokio::sync::watch::Receiver<()>> = {
+        let mut claims = attached.lock().await;
+        if !claims.is_empty() {
+            debug!(
+                remaining = claims.len(),
+                "hub shutdown with identities still attached — detaching them"
+            );
         }
-    }
-    atm.graceful_shutdown().await;
-    // Together: one bound for the lot, not one per identity.
-    futures_util::future::join_all(
-        states
-            .iter()
-            .map(|(did, state)| wait_for_transport_exit(did, state.clone())),
-    )
-    .await;
-    // A detach already running holds the receiver of the transport it stopped.
+        claims
+            .iter_mut()
+            .filter(|(_, claim)| !claim.registering || claim.detaching.is_some())
+            .map(|(did, claim)| match &claim.detaching {
+                Some(running) if !claim.detach_died() => running.clone(),
+                _ => {
+                    let (ids, generation) = (claim.secret_ids.clone(), claim.generation);
+                    start_detach(&atm, &tdk, &attached, claim, did, &ids, generation)
+                }
+            })
+            .collect()
+    };
+    // Together: one bound (`TRANSPORT_EXIT_BOUND`) for the lot, not one per
+    // identity.
     futures_util::future::join_all(detaching.into_iter().map(crate::connect_teardown::finished))
         .await;
-    // Release what is left, except claims a detach started since the snapshot
-    // is still working on: that detach releases its own, and every caller of
-    // it waits until it has.
-    let late: Vec<tokio::sync::watch::Receiver<()>> = {
-        let mut attached = attached.lock().await;
-        let late = attached
-            .values()
-            .filter(|c| !c.detach_died())
-            .filter_map(|c| c.detaching.clone())
-            .collect();
-        attached.retain(|_, c| c.detaching.is_some() && !c.detach_died());
-        late
-    };
-    futures_util::future::join_all(late.into_iter().map(crate::connect_teardown::finished)).await;
+    atm.graceful_shutdown().await;
 }
 
 /// Release the claim on `did` if `generation` still holds it.
@@ -728,6 +784,45 @@ pub(crate) enum HubOwnership {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Where [`pause_point`] can hold an attach.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub(super) enum Pause {
+        /// Claimed and holding its secrets, before registering the profile.
+        Registering,
+        /// Registered and past its shutdown check, about to return.
+        Returning,
+    }
+
+    type Gate = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+    static PAUSES: std::sync::LazyLock<std::sync::Mutex<HashMap<(Pause, String), Gate>>> =
+        std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+    /// Hold the next attach of `did` at `at`. Returns (reached, go).
+    fn hold(at: Pause, did: &str) -> Gate {
+        let gate = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        PAUSES
+            .lock()
+            .expect("pauses")
+            .insert((at, did.to_string()), gate.clone());
+        gate
+    }
+
+    /// An attach reaching `at` for `did` waits here if a test holds it.
+    pub(super) async fn pause_point(at: Pause, did: &str) {
+        let gate = PAUSES
+            .lock()
+            .expect("pauses")
+            .remove(&(at, did.to_string()));
+        if let Some((reached, go)) = gate {
+            reached.notify_one();
+            go.notified().await;
+        }
+    }
 
     /// A deterministic `did:key` + its DIDComm secrets, for attaching identities
     /// without a network.
@@ -1520,6 +1615,115 @@ mod tests {
             refused.err()
         );
         assert!(hub.identities().await.is_empty());
+    }
+
+    /// A hub shut down while an attach is registering its profile leaves the
+    /// claim to that attach, which then gives the identity back: no profile,
+    /// no secrets and no claim remain.
+    #[tokio::test]
+    async fn an_attach_registering_through_a_shutdown_leaves_nothing_behind() {
+        let hub = SessionHub::new().await.expect("build hub");
+        let (did, secrets) = identity(0x3C);
+        let secret_ids: Vec<String> = secrets.iter().map(|s| s.id.clone()).collect();
+        let (reached, go) = hold(Pause::Registering, &did);
+        let attaching = {
+            let (hub, did) = (Arc::clone(&hub), did.clone());
+            tokio::spawn(async move {
+                hub.attach(&did, secrets, &mediator_placeholder())
+                    .await
+                    .map(|_| ())
+            })
+        };
+        reached.notified().await;
+        hub.shutdown().await;
+        go.notify_one();
+
+        let refused = attaching.await.expect("attach task");
+        assert!(matches!(refused, Err(HubError::ShutDown)), "{refused:?}");
+        assert!(hub.identities().await.is_empty(), "no claim remains");
+        assert!(
+            hub.atm().find_profile(&did).await.is_none(),
+            "no profile remains"
+        );
+        for id in &secret_ids {
+            assert!(
+                hub.tdk().secrets_resolver().get_secret(id).await.is_none(),
+                "no secret remains"
+            );
+        }
+    }
+
+    /// A hub shut down after an attach returned but before the session
+    /// started its transport: the connect is refused and nothing stays open
+    /// or reconnects. In messaging-sdk 0.59 the shutdown's detach has already
+    /// evicted the secrets, so the transport fails its first dial and the ATM
+    /// stops it; `refuse_if_shut` is the guard for a dial that gets through.
+    #[tokio::test]
+    async fn a_transport_started_after_a_shutdown_is_stopped() {
+        let mediator = TestMediator::start(Answer::UpgradeOnRelease).await;
+        mediator.release();
+        let hub = SessionHub::new().await.expect("build hub");
+        let (did, secrets) = identity(0x3D);
+        let (reached, go) = hold(Pause::Returning, &did);
+        let connecting = {
+            let (hub, did, mediator_did) = (Arc::clone(&hub), did.clone(), mediator.did.clone());
+            tokio::spawn(async move {
+                crate::didcomm_session::DIDCommSession::connect_with_secrets_on_options(
+                    &hub,
+                    &did,
+                    secrets,
+                    "did:key:zVta",
+                    &mediator_did,
+                    crate::didcomm_session::ConnectOptions::keep_inbox(),
+                )
+                .await
+                .map(drop)
+                .map_err(|e| e.to_string())
+            })
+        };
+        reached.notified().await;
+        hub.shutdown().await;
+        go.notify_one();
+
+        let refused = connecting.await.expect("connect task");
+        assert!(refused.is_err(), "the connect is refused");
+        mediator
+            .until("the socket to close", CLOSE_SEEN, |m| m.ws_open() == 0)
+            .await;
+        let dials = mediator.ws_dials();
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        assert_eq!(mediator.ws_dials(), dials, "nothing reconnects");
+        assert!(hub.identities().await.is_empty());
+    }
+
+    /// A detach that died is run again by the next `detach()` of that attach,
+    /// which then releases the claim.
+    #[tokio::test]
+    async fn detach_reruns_a_detach_that_died() {
+        let hub = SessionHub::new().await.expect("build hub");
+        let (did, secrets) = identity(0x3E);
+        let secret_ids: Vec<String> = secrets.iter().map(|s| s.id.clone()).collect();
+        let attached = hub
+            .attach(&did, secrets, &mediator_placeholder())
+            .await
+            .expect("attach");
+        {
+            let (dead, running) = tokio::sync::watch::channel(());
+            drop(dead);
+            hub.attached
+                .lock()
+                .await
+                .get_mut(&did)
+                .expect("claimed")
+                .detaching = Some(running);
+        }
+        attached.detach().await;
+        assert!(hub.identities().await.is_empty(), "the claim is released");
+        assert!(hub.atm().find_profile(&did).await.is_none());
+        for id in &secret_ids {
+            assert!(hub.tdk().secrets_resolver().get_secret(id).await.is_none());
+        }
+        hub.shutdown().await;
     }
 
     /// A TSP connect cancelled after it dialled the mediator releases the
