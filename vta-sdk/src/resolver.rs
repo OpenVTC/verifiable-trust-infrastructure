@@ -99,14 +99,19 @@ pub fn allow_private_did_hosts() -> bool {
 }
 
 /// The longest DID, in bytes, a resolver this helper builds will resolve: the
-/// Trust Task suite's bound on a DID URL (8,192 characters; a DID itself is
-/// bounded at 4,096, trust-tasks-tf #1541).
+/// Trust Task suite's bound on a DID URL
+/// ([`crate::identifier::MAX_DID_URL_LEN`]; a DID itself is bounded at
+/// [`crate::identifier::MAX_DID_LEN`], trust-tasks-tf #1648).
 ///
-/// The cache SDK's own default is 1,000 bytes, which refuses every
-/// post-quantum `did:key` before parsing it — an ML-DSA-44 key's is 1,804
-/// characters, ML-DSA-65's 2,678 and ML-DSA-87's 3,552 — and a verification
-/// method URL under one of them. Every DID or DID URL a workspace resolver is
-/// handed must fit the suite's bound, so the resolver's bound is that one.
+/// The cache SDK's own default is 1,000 bytes. Since 0.11.4 it leaves one
+/// ML-DSA key and one ML-KEM / X-Wing key of a `did:peer:2` uncounted, so a
+/// single-key post-quantum `did:key` and the `pnm` post-quantum client
+/// `did:peer:2` resolve on it. The bound here is still needed for the rest:
+/// a verification method URL, a `did:webvh` / `did:scid` with long path
+/// segments, a `did:peer:2` naming a `did:peer` mediator in its services, or
+/// any DID with more than one post-quantum key of a kind. Every DID or DID URL
+/// a workspace resolver is handed must fit the suite's bound, so the
+/// resolver's bound is that one.
 pub const MAX_RESOLVABLE_DID_BYTES: usize = crate::identifier::MAX_DID_URL_LEN;
 
 /// The [`HostPolicy`] every resolver this helper builds is configured with.

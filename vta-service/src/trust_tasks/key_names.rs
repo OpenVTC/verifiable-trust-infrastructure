@@ -63,6 +63,7 @@ const OWNER_AWARE: &[&str] = &[
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5,
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_6,
     vta_sdk::trust_tasks::TASK_KEYS_LIST_0_5,
     vta_sdk::trust_tasks::TASK_KEYS_CREATE_0_4,
     vta_sdk::trust_tasks::TASK_KEYS_IMPORT_0_5,
@@ -87,6 +88,7 @@ const KEYS_SHARED_0_3: &[&str] = &[
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5,
+    vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_6,
     vta_sdk::trust_tasks::TASK_KEYS_SIGN_HTTP_MESSAGE_0_1,
 ];
 

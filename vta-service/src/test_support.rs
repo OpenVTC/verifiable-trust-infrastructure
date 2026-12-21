@@ -2412,3 +2412,35 @@ pub async fn give_key_to(state: &crate::server::AppState, key_id: &str, did: &st
         .await
         .expect("write the key record");
 }
+
+/// A `did:peer:2` of about 6,200 characters: an ML-DSA-87 and an ML-DSA-65
+/// verification key. Over the 4,096 characters a DID member admitted before
+/// trust-tasks-tf #1648 and within the 8,192 it admits since, and resolvable
+/// with no I/O — the shape of a post-quantum identity the earlier versions of
+/// a task refuse and the later ones read.
+pub fn did_over_4096() -> String {
+    use affinidi_did_common::{DID, PeerCreateKey, PeerKeyPurpose};
+    use vta_signing::Signer as _;
+    static DID_OVER_4096: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DID_OVER_4096
+        .get_or_init(|| {
+            let key = |alg, seed| {
+                PeerCreateKey::from_multibase(
+                    PeerKeyPurpose::Verification,
+                    vta_signing::SigningSecret::ml_dsa_from_seed(alg, &[seed; 32])
+                        .expect("an ML-DSA key")
+                        .public_key()
+                        .to_multibase(),
+                )
+            };
+            let keys = [
+                key(vta_signing::Algorithm::MlDsa87, 0x87),
+                key(vta_signing::Algorithm::MlDsa65, 0x65),
+            ];
+            let (did, _) = DID::generate_peer(&keys, None).expect("a did:peer:2");
+            let did = did.to_string();
+            assert!((4097..=8192).contains(&did.len()), "{}", did.len());
+            did
+        })
+        .clone()
+}

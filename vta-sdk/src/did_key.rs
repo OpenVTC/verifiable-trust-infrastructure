@@ -122,18 +122,25 @@ pub fn secrets_from_did_key(did: &str, seed: &[u8; 32]) -> Result<DidKeySecrets,
 /// the multicodec prefix in `private_key_multibase` is authoritative for the
 /// actual decode, so the declared `key_type` is used only for an up-front
 /// sanity check that the bundle is well-formed.
+///
+/// Post-quantum key-agreement keys load too, each by its own rule
+/// ([`secret_from_entry`]): an ML-KEM-1024 key (the hybrid DIDComm envelope)
+/// from its multicodec-prefixed 64-byte seed, and an `mlkem768x25519` key
+/// (the hybrid TSP key a `hybrid` or `pq` posture publishes, `keys/_shared/0.5`
+/// §10) from its unprefixed 32-byte seed. Without the latter a host could not
+/// open TSP a peer seals to the key its DID publishes.
+/// An entry declared ML-KEM-1024 must load as ML-KEM-1024, or the bundle
+/// is refused. ML-DSA entries are skipped: they sign Trust Task proofs, not
+/// messages.
 #[cfg(feature = "didcomm")]
 pub fn secrets_from_bundle(
     bundle: &crate::did_secrets::DidSecretsBundle,
 ) -> Result<Vec<affinidi_tdk::secrets_resolver::secrets::Secret>, DidKeyError> {
-    use affinidi_tdk::secrets_resolver::secrets::Secret;
-
     let mut secrets = Vec::with_capacity(bundle.secrets.len());
     for entry in &bundle.secrets {
         // A post-quantum signature key signs Trust Task proofs through the
         // holder key ([`crate::client::ClientIdentity::from_bundle`]); it is
-        // never a messaging secret, and its seed is not a key this loader
-        // reads.
+        // not a key this loader hands a messaging session.
         if matches!(
             entry.key_type,
             crate::keys::KeyType::MlDsa44
@@ -142,20 +149,66 @@ pub fn secrets_from_bundle(
         ) {
             continue;
         }
-        // Validate the multibase decodes to a 32-byte key before handing it to
-        // the resolver, so a malformed entry yields our typed error (and the
-        // round-trip is exercised) rather than an opaque resolver string.
-        decode_private_key_multibase(&entry.private_key_multibase)?;
-
-        // `from_multibase` reads the multicodec prefix to pick the secret type
-        // (Ed25519 → generate_ed25519, X25519 → generate_x25519) and sets the
-        // verification-method id to the entry's key_id. This is the same call
-        // the VTA uses to load its own secrets.
-        let secret = Secret::from_multibase(&entry.private_key_multibase, Some(&entry.key_id))
-            .map_err(|e| DidKeyError::SecretConstruction(e.to_string()))?;
-        secrets.push(secret);
+        secrets.push(secret_from_entry(entry)?);
     }
     Ok(secrets)
+}
+
+/// The [`Secret`](affinidi_tdk::secrets_resolver::secrets::Secret) of one
+/// [`SecretEntry`](crate::did_secrets::SecretEntry), under the entry's
+/// `key_id`, decoded by the rule its `key_type` names:
+///
+/// - **`mlkem768x25519`** — the TSP hybrid KEM key — from its 32-byte seed
+///   (`u` + base64url, no multicodec:
+///   [`SecretEntry::mlkem768_x25519_seed`](crate::did_secrets::SecretEntry::mlkem768_x25519_seed)),
+///   chosen by `key_type`, never by prefix.
+/// - **ML-KEM-1024 and ML-DSA-44/65/87** — from their multicodec-prefixed
+///   seeds, which `Secret::from_multibase` reads (64 bytes for ML-KEM-1024,
+///   so not through the 32-byte check below).
+/// - **Ed25519 / X25519 / P-256** — validated as a 32-byte key first, so a
+///   malformed entry yields a typed error rather than an opaque resolver
+///   string, then built by `Secret::from_multibase` from its prefix.
+///
+/// The one place a released bundle entry becomes a resolver secret, so every
+/// host that loads one ([`secrets_from_bundle`], `room-host`'s VTA identity)
+/// reads the hybrid TSP key the same way.
+#[cfg(feature = "didcomm")]
+pub fn secret_from_entry(
+    entry: &crate::did_secrets::SecretEntry,
+) -> Result<affinidi_tdk::secrets_resolver::secrets::Secret, DidKeyError> {
+    use crate::keys::KeyType;
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+
+    let built = match entry.key_type {
+        KeyType::MlKem768X25519 => {
+            let seed = entry
+                .mlkem768_x25519_seed()
+                .map_err(DidKeyError::SecretConstruction)?
+                .map(zeroize::Zeroizing::new)
+                .ok_or(DidKeyError::InvalidSeedLength)?;
+            Secret::from_mlkem768_x25519_seed(Some(&entry.key_id), seed.as_slice())
+        }
+        KeyType::MlKem1024 | KeyType::MlDsa44 | KeyType::MlDsa65 | KeyType::MlDsa87 => {
+            Secret::from_multibase(&entry.private_key_multibase, Some(&entry.key_id))
+        }
+        KeyType::Ed25519 | KeyType::X25519 | KeyType::P256 => {
+            decode_private_key_multibase(&entry.private_key_multibase)?;
+            Secret::from_multibase(&entry.private_key_multibase, Some(&entry.key_id))
+        }
+    };
+    let secret = built.map_err(|e| DidKeyError::SecretConstruction(e.to_string()))?;
+    // The key type the entry declares is the one its codec names: an entry
+    // that says ML-KEM-1024 and carries another key is refused, not loaded as
+    // whatever its bytes are.
+    if entry.key_type == KeyType::MlKem1024
+        && secret.get_key_type() != affinidi_tdk::secrets_resolver::secrets::KeyType::MlKem1024
+    {
+        return Err(DidKeyError::SecretConstruction(format!(
+            "{} is declared ML-KEM-1024 but carries another key",
+            entry.key_id
+        )));
+    }
+    Ok(secret)
 }
 
 #[derive(Debug)]
@@ -213,16 +266,31 @@ pub fn generate_did_key() -> Result<(String, String, ed25519_dalek::SigningKey),
 ///
 /// The response's `private_key_multibase` is a multicodec-prefixed multibase
 /// string (e.g. ed25519-priv `0x8026`). `Secret::from_multibase` handles the
-/// decoding for all supported key types.
+/// decoding for every key type but `mlkem768x25519`, the hybrid TSP key, whose
+/// seed has no multicodec (`keys/_shared/0.5` §10.4): that one is chosen by the
+/// response's `key_type` and loaded from its 32-byte seed.
 #[cfg(feature = "client")]
 pub fn secret_from_key_response(
     resp: &crate::client::GetKeySecretResponse,
 ) -> Result<affinidi_tdk::secrets_resolver::secrets::Secret, DidKeyError> {
-    affinidi_tdk::secrets_resolver::secrets::Secret::from_multibase(
-        &resp.private_key_multibase,
-        None,
-    )
-    .map_err(|e| DidKeyError::Multibase(e.to_string()))
+    use affinidi_tdk::secrets_resolver::secrets::Secret;
+
+    if resp.key_type == crate::keys::KeyType::MlKem768X25519 {
+        let entry = crate::did_secrets::SecretEntry {
+            key_id: resp.key_id.clone(),
+            key_type: resp.key_type.clone(),
+            private_key_multibase: resp.private_key_multibase.clone(),
+        };
+        let seed = entry
+            .mlkem768_x25519_seed()
+            .map_err(DidKeyError::Multibase)?
+            .map(zeroize::Zeroizing::new)
+            .ok_or(DidKeyError::InvalidSeedLength)?;
+        return Secret::from_mlkem768_x25519_seed(None, seed.as_slice())
+            .map_err(|e| DidKeyError::Multibase(e.to_string()));
+    }
+    Secret::from_multibase(&resp.private_key_multibase, None)
+        .map_err(|e| DidKeyError::Multibase(e.to_string()))
 }
 
 #[cfg(test)]
@@ -488,5 +556,175 @@ mod tests {
             secrets_from_bundle(&bundle),
             Err(DidKeyError::Multibase(_))
         ));
+    }
+
+    /// A bundle released for a `hybrid` identity carries its `mlkem768x25519`
+    /// TSP key as a bare 32-byte seed and its ML-KEM-1024 key as a prefixed
+    /// 64-byte seed: both load under their entry ids, as the key the DID
+    /// publishes, and the ML-DSA signing key is left out. Before, the 32-byte
+    /// check refused both, so a host could not open hybrid TSP sealed to it.
+    #[cfg(feature = "didcomm")]
+    #[test]
+    fn secrets_from_bundle_loads_the_xwing_tsp_key_and_ml_kem_1024() {
+        use crate::did_secrets::{DidSecretsBundle, SecretEntry};
+        use crate::keys::KeyType;
+        use affinidi_tdk::secrets_resolver::secrets::{KeyType as ResolverKeyType, Secret};
+
+        let did = "did:webvh:QmAbc:example.com:host";
+        let xwing_seed = [5u8; 32];
+        let published = Secret::generate_mlkem768_x25519(None, Some(&xwing_seed))
+            .get_public_keymultibase()
+            .unwrap();
+        let kem = Secret::generate_ml_kem_1024(None, Some(&[9u8; 64]));
+        let mut kem_prefixed = KeyType::MlKem1024.multicodec_private().to_vec();
+        kem_prefixed.extend_from_slice(&[9u8; 64]);
+
+        let bundle = DidSecretsBundle {
+            did: did.to_string(),
+            secrets: vec![
+                SecretEntry {
+                    key_id: format!("{did}#tsp-kem-0"),
+                    key_type: KeyType::MlKem768X25519,
+                    private_key_multibase: multibase::encode(
+                        KeyType::MlKem768X25519.private_multibase_base(),
+                        xwing_seed,
+                    ),
+                },
+                SecretEntry {
+                    key_id: format!("{did}#key-pq"),
+                    key_type: KeyType::MlKem1024,
+                    private_key_multibase: multibase::encode(
+                        multibase::Base::Base58Btc,
+                        &kem_prefixed,
+                    ),
+                },
+                SecretEntry {
+                    key_id: format!("{did}#operational-pq"),
+                    key_type: KeyType::MlDsa65,
+                    private_key_multibase: "unread".to_string(),
+                },
+            ],
+        };
+
+        let secrets = secrets_from_bundle(&bundle).expect("bundle secrets");
+        assert_eq!(secrets.len(), 2, "the ML-DSA key is not a messaging secret");
+        assert_eq!(secrets[0].id, format!("{did}#tsp-kem-0"));
+        assert_eq!(secrets[0].get_key_type(), ResolverKeyType::MlKem768X25519);
+        assert_eq!(secrets[0].get_public_keymultibase().unwrap(), published);
+        assert_eq!(secrets[1].id, format!("{did}#key-pq"));
+        assert_eq!(secrets[1].get_key_type(), ResolverKeyType::MlKem1024);
+        assert_eq!(
+            secrets[1].get_public_keymultibase().unwrap(),
+            kem.get_public_keymultibase().unwrap()
+        );
+    }
+
+    /// An ML-KEM-1024 key-agreement entry — its expanded 3,168-byte
+    /// decapsulation key, not a 32-byte one — loads as the ML-KEM secret the
+    /// hybrid DIDComm envelope is opened with, under the entry's id, and its
+    /// public key is the one the generator gave.
+    #[cfg(feature = "didcomm")]
+    #[test]
+    fn test_secrets_from_bundle_loads_an_ml_kem_1024_key() {
+        use crate::did_secrets::{DidSecretsBundle, SecretEntry};
+        use crate::keys::KeyType;
+        use affinidi_tdk::secrets_resolver::secrets::{KeyType as ResolverKeyType, Secret};
+
+        let did = "did:webvh:QmAbc:example.com:agent";
+        let kem = Secret::generate_ml_kem_1024(None, None);
+        let x = Secret::generate_x25519(None, None).unwrap();
+        let bundle = DidSecretsBundle {
+            did: did.to_string(),
+            secrets: vec![
+                SecretEntry {
+                    key_id: format!("{did}#key-1"),
+                    key_type: KeyType::X25519,
+                    private_key_multibase: x.get_private_keymultibase().unwrap(),
+                },
+                SecretEntry {
+                    key_id: format!("{did}#key-2"),
+                    key_type: KeyType::MlKem1024,
+                    private_key_multibase: kem.get_private_keymultibase().unwrap(),
+                },
+            ],
+        };
+        let secrets = secrets_from_bundle(&bundle).expect("bundle secrets");
+        assert_eq!(secrets.len(), 2);
+        assert_eq!(secrets[1].id, format!("{did}#key-2"));
+        assert_eq!(secrets[1].get_key_type(), ResolverKeyType::MlKem1024);
+        assert_eq!(
+            secrets[1].get_public_keymultibase().unwrap(),
+            kem.get_public_keymultibase().unwrap()
+        );
+    }
+
+    /// An entry declared ML-KEM-1024 whose bytes are another key is refused,
+    /// not loaded as whatever its codec says.
+    #[cfg(feature = "didcomm")]
+    #[test]
+    fn test_secrets_from_bundle_refuses_an_ml_kem_entry_carrying_another_key() {
+        use crate::did_secrets::{DidSecretsBundle, SecretEntry};
+        use crate::keys::KeyType;
+        use affinidi_tdk::secrets_resolver::secrets::Secret;
+
+        let x = Secret::generate_x25519(None, None).unwrap();
+        let bundle = DidSecretsBundle {
+            did: "did:webvh:x:example.com:a".to_string(),
+            secrets: vec![SecretEntry {
+                key_id: "did:webvh:x:example.com:a#key-2".to_string(),
+                key_type: KeyType::MlKem1024,
+                private_key_multibase: x.get_private_keymultibase().unwrap(),
+            }],
+        };
+        assert!(matches!(
+            secrets_from_bundle(&bundle),
+            Err(DidKeyError::SecretConstruction(_))
+        ));
+    }
+
+    /// An `mlkem768x25519` entry whose seed is not base64url over 32 bytes is
+    /// refused by name — never read by prefix as some other key.
+    #[cfg(feature = "didcomm")]
+    #[test]
+    fn a_malformed_xwing_seed_is_refused() {
+        use crate::did_secrets::SecretEntry;
+        use crate::keys::KeyType;
+
+        for bad in [
+            multibase::encode(multibase::Base::Base58Btc, [5u8; 32]),
+            multibase::encode(multibase::Base::Base64Url, [5u8; 31]),
+        ] {
+            let entry = SecretEntry {
+                key_id: "did:webvh:x:example.com:a#tsp-kem-0".to_string(),
+                key_type: KeyType::MlKem768X25519,
+                private_key_multibase: bad,
+            };
+            assert!(matches!(
+                secret_from_entry(&entry),
+                Err(DidKeyError::SecretConstruction(_))
+            ));
+        }
+    }
+
+    /// `keys/export-secret` answers an `mlkem768x25519` key with its bare seed;
+    /// the key response loader picks it by `key_type` and builds the key the
+    /// record publishes, where `from_multibase` refused it.
+    #[cfg(feature = "client")]
+    #[test]
+    fn secret_from_key_response_loads_an_xwing_seed() {
+        use crate::keys::KeyType;
+        use affinidi_tdk::secrets_resolver::secrets::Secret;
+
+        let published = Secret::generate_mlkem768_x25519(None, Some(&[6u8; 32]))
+            .get_public_keymultibase()
+            .unwrap();
+        let resp = crate::client::GetKeySecretResponse {
+            key_id: "did:webvh:x:example.com:a#tsp-kem-0".to_string(),
+            key_type: KeyType::MlKem768X25519,
+            public_key_multibase: published.clone(),
+            private_key_multibase: multibase::encode(multibase::Base::Base64Url, [6u8; 32]),
+        };
+        let secret = secret_from_key_response(&resp).expect("loads");
+        assert_eq!(secret.get_public_keymultibase().unwrap(), published);
     }
 }

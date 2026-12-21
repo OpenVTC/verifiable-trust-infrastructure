@@ -45,6 +45,11 @@
 //! build/parse the JSON.
 
 use trust_tasks_rs::{Payload, TrustTask};
+// authenticate 0.4 and revoke-session 0.3 are superseded by 0.5 and 0.4
+// (trust-tasks-tf #1648), which only admit longer DIDs: a device's own
+// `did:key` fits these, and every VTA that serves the newer versions serves
+// these too, so the builders keep signing them.
+#[allow(deprecated)]
 use vti_specs::auth::{
     authenticate::v0_4 as authenticate, challenge::v0_1 as challenge, refresh::v0_2 as refresh,
     revoke_session::v0_3 as revoke_session, whoami::v0_1 as whoami,
@@ -227,6 +232,7 @@ fn reread<T: serde::de::DeserializeOwned>(payload: &impl serde::Serialize) -> Re
         .map_err(conv)
 }
 
+#[allow(deprecated)] // authenticate 0.4 / revoke-session 0.3, still what a device signs
 fn authenticate_payload(
     challenge: String,
     session_id: String,
@@ -251,6 +257,7 @@ fn authenticate_payload(
 /// Parse an `auth/authenticate/0.4#response` (or `0.3#response`: the same
 /// shape) — the issued tokens + session.
 #[uniffi::export]
+#[allow(deprecated)] // authenticate 0.4 / revoke-session 0.3, still what a device signs
 pub fn parse_authenticate_response(json: String) -> Result<AuthTokens, FfiError> {
     let doc: TrustTask<authenticate::Response> = serde_json::from_str(&json).map_err(decode)?;
     let tokens = doc.payload.tokens;
@@ -411,6 +418,7 @@ pub fn build_revoke_session_v0_2(
     serialize(&doc)
 }
 
+#[allow(deprecated)] // authenticate 0.4 / revoke-session 0.3, still what a device signs
 fn revoke_session_payload(
     session_id: String,
     reason: Option<String>,
@@ -473,6 +481,7 @@ pub fn build_revoke_all_sessions_v0_2(
     serialize(&doc)
 }
 
+#[allow(deprecated)] // authenticate 0.4 / revoke-session 0.3, still what a device signs
 fn revoke_all_payload(reason: Option<String>) -> Result<revoke_session::Payload, FfiError> {
     // See the comment in `revoke_session_payload`: 0.24's `Payload` is one
     // flat, `#[non_exhaustive]` permissive struct now, not an enum of variants.
@@ -492,6 +501,7 @@ fn revoke_all_payload(reason: Option<String>) -> Result<revoke_session::Payload,
 /// shape) — the number of sessions invalidated. Zero is a valid outcome (e.g.
 /// the session was already revoked).
 #[uniffi::export]
+#[allow(deprecated)] // authenticate 0.4 / revoke-session 0.3, still what a device signs
 pub fn parse_revoke_session_response(json: String) -> Result<u64, FfiError> {
     let doc: TrustTask<revoke_session::Response> = serde_json::from_str(&json).map_err(decode)?;
     Ok(doc.payload.revoked_count)
@@ -543,6 +553,7 @@ fn decode<E: ::std::fmt::Display>(e: E) -> FfiError {
 }
 
 #[cfg(test)]
+#[allow(deprecated)] // reads what the builders sign: authenticate 0.4, revoke-session 0.3
 mod tests {
     use super::*;
 

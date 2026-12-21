@@ -1160,7 +1160,15 @@ When adding a flow, add it here and a line to the root index.
   reached over TSP > DIDComm as the community (`elections::link`, `PeerTasks`), never HTTPS
   (VTI-VOT-005). Remote first: `registered` / `closed` / `cancelled` only after the ballot box
   answered; a registration it has not answered is redelivered by `elections::sweeper`, the one
-  retry owner; cancel stops issuance durably **before** it asks. Tickets: one per party per
+  retry owner. What each request heard from the box is kept (`ElectionRecord::box_contact`; a
+  probe before voting opens, when no head is read). A box answering `electionUnknown` is sent the
+  registration again only under `ops::may_register_again` (voting not open, no head kept, no
+  trustee key formed): anything later would fork the board heads the community kept
+  (VTI-VOT-051), so it goes to an administrator instead. `store::box_trouble` decides when the
+  action list raises `elections.ballotBox.review` (`Act::ElectionBallotBoxReview`,
+  `vtc.elections.manage`): a registration unanswered for a day or refused, a box unanswering for
+  a day, or a lost election. Approving asks the box again; the item closes by itself once the
+  trouble clears; cancel stops issuance durably **before** it asks. Tickets: one per party per
   election, recorded before answering, one critical section (`Elections::issue_lock`); the
   audit row never carries the request's identifier, commitment or pre-credential. Unknown and
   unseen are the same `electionUnknown`. A binding election parks as

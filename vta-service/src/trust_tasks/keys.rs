@@ -1176,17 +1176,21 @@ pub(super) async fn handle_sign_document(
     // key of either type is refused `keyTypeUnsupported` there. 0.5 extends
     // 0.4 and only raises `signerDid`'s bound from 2,048 characters to 4,096,
     // so an ML-DSA-65 or -87 key's own `did:key` signs at 0.5 and is still
-    // `failedPrecondition` at 0.4 and before.
+    // `failedPrecondition` at 0.4 and before. 0.6 extends 0.5 and raises the
+    // bound again, to 8,192 (trust-tasks-tf #1648).
     let type_uri = doc.type_uri.to_string();
+    let at_0_6 = type_uri == vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_6;
     let at_0_5 = type_uri == vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5;
     let at_0_4 = type_uri == vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4;
-    let suites = if at_0_5 || at_0_4 {
+    let suites = if at_0_6 || at_0_5 || at_0_4 {
         vta_signing::di::DocumentSuites::From0_4
     } else {
         vta_signing::di::DocumentSuites::Through0_3
     };
-    let signer_did_max_chars = if at_0_5 {
+    let signer_did_max_chars = if at_0_6 {
         operations::keys::SIGNER_DID_MAX_CHARS
+    } else if at_0_5 {
+        operations::keys::SIGNER_DID_MAX_CHARS_0_5
     } else {
         operations::keys::SIGNER_DID_MAX_CHARS_THROUGH_0_4
     };
@@ -1229,11 +1233,19 @@ pub(super) async fn handle_sign_document(
             let base = || {
                 vta_signing::di::check_proof_value_base(&body["proof"]).map_err(|e| e.to_string())
             };
-            let checked = if at_0_5 {
+            let checked = if at_0_6 {
                 serde_json::from_value::<SignDocumentResponse>(body.clone())
                     .map(|_| ())
                     .map_err(|e| e.to_string())
                     .and_then(|()| base())
+            } else if at_0_5 {
+                #[allow(deprecated)] // 0.5, superseded by 0.6, still served
+                serde_json::from_value::<vti_specs::keys::sign_document::v0_5::Response>(
+                    body.clone(),
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+                .and_then(|()| base())
             } else if at_0_4 {
                 #[allow(deprecated)] // 0.4, superseded by 0.5, still served
                 serde_json::from_value::<vti_specs::keys::sign_document::v0_4::Response>(

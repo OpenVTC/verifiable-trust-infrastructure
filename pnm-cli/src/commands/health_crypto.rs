@@ -130,6 +130,10 @@ pub(crate) struct ClientCrypto {
     pub did_method: String,
     /// A post-quantum `did:peer:2` (Ed25519 + X25519 + ML-DSA-65).
     pub post_quantum: bool,
+    /// Its document opts in to the hybrid DIDComm envelope, as the messaging
+    /// SDK decides it: an ML-KEM key under `keyAgreement` and a DIDComm
+    /// service accepting `didcomm/v2;env=pq-hybrid`.
+    pub pq_hybrid_didcomm: bool,
     pub verdict: String,
 }
 
@@ -373,8 +377,8 @@ pub(crate) fn didcomm_leg(
             Protection::Classical,
             format!(
                 "the {recipient_name} offers hybrid, but your pnm identity publishes no ML-KEM \
-                 key (no pnm client identity does yet; `pnm auth upgrade-pq` adds ML-DSA-65 \
-                 signing, not ML-KEM)"
+                 key with a pq-hybrid DIDComm service (raise: pnm auth upgrade-pq, which mints \
+                 an identity with ML-DSA-65 and ML-KEM-1024)"
             ),
         ),
         (None, _) => (
@@ -491,17 +495,28 @@ pub(crate) fn tsp_leg(vta: Option<&Document>, client: Option<&Document>) -> Leg 
     }
 }
 
-/// pnm's own identity.
-pub(crate) fn client_crypto(client_did: &str, post_quantum: bool) -> ClientCrypto {
+/// pnm's own identity. `document` is its resolved DID document, which says
+/// whether DIDComm to it is sealed in the hybrid envelope.
+pub(crate) fn client_crypto(
+    client_did: &str,
+    post_quantum: bool,
+    document: Option<&Document>,
+) -> ClientCrypto {
     let did_method = client_did
         .strip_prefix("did:")
         .and_then(|s| s.split(':').next())
         .unwrap_or("?")
         .to_string();
-    let verdict = if post_quantum {
+    let pq_hybrid_didcomm = document.is_some_and(opts_into_hybrid_didcomm);
+    let verdict = if post_quantum && pq_hybrid_didcomm {
+        format!(
+            "PQC: yes — did:{did_method} with Ed25519 + ML-DSA-65 Trust Task proofs; \
+             DIDComm pq-hybrid (X25519 + ML-KEM-1024)"
+        )
+    } else if post_quantum {
         format!(
             "PQC: signing — did:{did_method} with Ed25519 + ML-DSA-65 Trust Task proofs; \
-             key agreement X25519 only"
+             key agreement X25519 only (raise: pnm auth upgrade-pq)"
         )
     } else {
         format!(
@@ -512,6 +527,7 @@ pub(crate) fn client_crypto(client_did: &str, post_quantum: bool) -> ClientCrypt
     ClientCrypto {
         did_method,
         post_quantum,
+        pq_hybrid_didcomm,
         verdict,
     }
 }
@@ -942,15 +958,71 @@ mod tests {
     }
 
     #[test]
-    fn client_verdicts_name_upgrade_pq_only_for_a_classical_identity() {
-        let c = client_crypto("did:key:z6Mk", false);
+    fn client_verdicts_name_upgrade_pq_until_the_identity_is_pq_hybrid() {
+        let c = client_crypto("did:key:z6Mk", false, None);
         assert_eq!(
             c.verdict,
             "PQC: no — classical did:key, Ed25519 Trust Task proofs (raise: pnm auth upgrade-pq)"
         );
-        let c = client_crypto("did:peer:2.Vz", true);
+        assert!(!c.pq_hybrid_didcomm);
+        // A post-quantum identity minted before the ML-KEM key: signing only,
+        // and re-running `pnm auth upgrade-pq` moves it onto one that has it.
+        let c = client_crypto("did:peer:2.Vz", true, Some(&level1_classical()));
         assert!(c.post_quantum);
-        assert!(!c.verdict.contains("upgrade-pq"), "{}", c.verdict);
+        assert!(!c.pq_hybrid_didcomm);
+        assert!(c.verdict.starts_with("PQC: signing"), "{}", c.verdict);
+        assert!(c.verdict.contains("upgrade-pq"), "{}", c.verdict);
+    }
+
+    /// A post-quantum identity whose document holds ML-KEM-1024 under
+    /// `keyAgreement` and a DIDComm service accepting the hybrid envelope
+    /// reports DIDComm pq-hybrid, as the messaging SDK decides it, and a
+    /// DIDComm leg to a hybrid VTA is hybrid.
+    #[test]
+    fn a_pq_identity_with_ml_kem_reports_didcomm_pq_hybrid() {
+        let doc = level2(Some("hybrid"), true);
+        assert!(opts_into_hybrid_didcomm(&doc));
+        let c = client_crypto("did:peer:2.Vz", true, Some(&doc));
+        assert!(c.post_quantum && c.pq_hybrid_didcomm);
+        assert_eq!(
+            c.verdict,
+            "PQC: yes — did:peer with Ed25519 + ML-DSA-65 Trust Task proofs; \
+             DIDComm pq-hybrid (X25519 + ML-KEM-1024)"
+        );
+        let l = didcomm_leg("didcomm-vta", "VTA", Some(&doc), Some(&doc));
+        assert_eq!(l.protection, Protection::Hybrid, "{}", l.reason);
+        // A classical identity is never reported pq-hybrid, whatever its
+        // document holds: the verdict is about the signing identity.
+        let c = client_crypto("did:key:z6Mk", false, Some(&doc));
+        assert!(c.verdict.starts_with("PQC: no"), "{}", c.verdict);
+    }
+
+    /// The identity `pnm auth upgrade-pq` mints now — resolved as `pnm health`
+    /// resolves it, through a `DIDCacheClient`, here on the default
+    /// configuration with no size override — reports DIDComm pq-hybrid: its
+    /// document holds ML-KEM-1024 under `keyAgreement` and a DIDComm service
+    /// accepting `didcomm/v2;env=pq-hybrid`. One minted without a mediator
+    /// names no service, so it does not.
+    #[tokio::test]
+    async fn the_upgrade_pq_identity_reports_didcomm_pq_hybrid() {
+        use affinidi_did_resolver_cache_sdk::{DIDCacheClient, config::DIDCacheConfigBuilder};
+
+        let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
+            .await
+            .unwrap();
+        let bundle =
+            vta_sdk::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
+        let doc = resolver.resolve(&bundle.did).await.unwrap().doc;
+        let c = client_crypto(&bundle.did, true, Some(&doc));
+        assert!(c.post_quantum && c.pq_hybrid_didcomm, "{}", c.verdict);
+        assert!(c.verdict.starts_with("PQC: yes"), "{}", c.verdict);
+        let json = serde_json::to_value(&c).unwrap();
+        assert_eq!(json["pqHybridDidcomm"], json!(true));
+
+        let bundle = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap();
+        let doc = resolver.resolve(&bundle.did).await.unwrap().doc;
+        let c = client_crypto(&bundle.did, true, Some(&doc));
+        assert!(!c.pq_hybrid_didcomm, "{}", c.verdict);
     }
 
     #[test]
@@ -963,7 +1035,7 @@ mod tests {
                 protection: Protection::Classical,
                 reason: "X25519 HPKE, Ed25519".to_string(),
             }],
-            client: Some(client_crypto("did:key:z6Mk", false)),
+            client: Some(client_crypto("did:key:z6Mk", false, None)),
         };
         let v = serde_json::to_value(&s).unwrap();
         assert_eq!(v["vta"]["keyAssuranceLevel"], 2);

@@ -2,6 +2,77 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.84.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.83.0...cnm-cli-v0.84.0) — 2026-12-20
+
+
+### Added
+
+- **vta-sdk**: 8,192-character DID task versions (trust-tasks-tf #1648) ([#3439](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3439))
+
+* feat(vti-specs): pin the 8,192-character DID versions (trust-tasks-tf #1648)
+
+  Pins auth/authenticate 0.5, auth/revoke-session 0.4 and keys/sign-document
+  0.6 in vti-specs-core, and vta/dids/get 0.3 and vta/dids/resolve 0.3 in
+  vti-specs-vta. Each raises its DID members to 8,192 characters;
+  authenticate 0.5 keeps sessionKey at 4,096. The older bundles gain only
+  their 'superseded by' deprecation notes.
+
+- **vta-cli-common**: Pnm vta tasks and cnm community tasks list and check served Trust Tasks ([#3421](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3421))
+
+Operators had no way to confirm what a node supports before relying on a task such as `rooms/owner/retire/0.1` or `vta/dids/attest/0.1`. This adds a discovery command to both CLIs, implemented once in `vta-cli-common`.
+
+  ## What it does
+
+  - `pnm vta tasks` lists every Trust Task the VTA serves, grouped by family (the slug's parent, e.g. `rooms/owner`), with the versions served for each slug.
+  - `pnm vta tasks --check <type>` can be repeated. A versioned query (`rooms/owner/retire/0.1`) reports served or missing. A bare slug (`rooms/owner/retire`) lists the versions served, and counts as missing only when no version is served. Any missing check exits `3` (`NOT_FOUND`); a malformed check exits `4` (`CONFIG`). Both CLIs validate checks before connecting, so the session state does not matter. A host without its scheme, or a bare version, counts as malformed.
+  - Queries can be the short form or the full Type URI. A `#response` fragment and a leading `spec/` are ignored.
+  - `--json`, or a stdout that is not a terminal (the existing global convention), prints `{"node","frameworkVersion","tasks":[{slug,family,versions}],"other":[]}` or `{"node","frameworkVersion","checks":[{query,typeUri,version,served,servedVersions}]}`. `other` is always present.
+  - `cnm community tasks [--check …]` does the same for the community's VTC. Like `cnm audit` and `cnm access`, it signs as the profile's identity, addresses the VTC (`--vtc-did`, else the profile's), and uses the transport `--transport` picks.
+
+  ## Discovery and authorization
+
+  - **VTA:** the command reuses `VtaClient::supported_trust_tasks` (`trust-task-discovery/0.3`). The VTA answers any authenticated caller from its dispatch table, so `pnm vta tasks` uses the normal authenticated connection (`requires_auth` now includes it). With the HCP provider on, the VTA tells an identity its ACL does not know only the tasks that identity may invoke.
+  - **VTC:** the command reuses `VtcClient::discover` (`trust-task-discovery/0.4`) and `vtc_client::supported_type_uris`. The VTC answers callers it can identify.
+  - No wire types were written by hand.
+
+  ## Operator-error pointers
+
+  - When `pnm` gets a `VtaError::UnsupportedTaskType` (the VTA's `unsupportedType`/`unsupportedVersion`), it now prints `See which versions this VTA serves: pnm vta tasks --check <slug>`. `cnm` is unchanged, because it has no VTA-side command.
+  - The refusal in `cnm rooms` for a task the VTC does not serve now points at `cnm community tasks`.
+
+  ## Compatibility
+
+  Additive only. The new module in `vta-cli-common` is public. The new enum variants are in the binaries' private CLI enums, so no published public enum changed.
+
+  ## Tests
+
+  - `vta-cli-common` `commands::tasks` (10 tests): query normalisation and refusal, catalog ordering (`0.10` after `0.9`), family grouping, list rendering, served/missing/bare-slug checks, JSON shapes, and exit codes. Plus `render` (hint wording) and `exit` (the new typed errors).
+  - `vta-test-support/tests/cli_tasks.rs`: `cmd_vta_tasks` against a real `MockVta`. It lists, checks served queries in both URI forms and as a bare slug, and checks that missing queries fail with exit `3`.
+  - Parse and auth tests for `pnm vta tasks` and `cnm community tasks`.
+
+  ## Docs
+
+  - `pnm-cli/README.md` (VTA Management)
+  - `cnm-cli/README.md` (Communities)
+
+
+
+### Fixed
+
+- **vta-cli-common**: Stable frameworkVersion in tasks --json; refuse a bare spec check ([#3429](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3429))
+
+Follow-up to the LOW review items on #3421 (`pnm vta tasks` / `cnm community tasks`, `vta-cli-common/src/commands/tasks.rs`).
+
+  - **`frameworkVersion` always present in `--json`.** It is optional in trust-task-discovery, so a node may omit it; `list_json` / `checks_json` dropped the key in that case, while the READMEs showed it as always there. It is now emitted as `null` when the node states none, so the shape is stable. `pnm-cli/README.md` and `cnm-cli/README.md` say what `null` means. Test: `the_json_forms_carry_a_null_framework_version_when_none_is_stated`.
+  - **`--check spec` / `spec/` / `/spec/`** normalised to a slug `spec` and exited 3 (missing). They name the namespace with no task, so they are now malformed and exit 4 before connecting. Tests: extended `a_query_outside_the_spec_namespace_is_refused`, new `a_bare_spec_check_is_a_configuration_error_not_missing`.
+  - **Misplaced `use`** in `pnm-cli/src/commands/vta.rs` `mod tests` moved to the top of the module.
+
+  No public API change (signatures unchanged; the JSON gains a key only where it was missing).
+
+  Checked locally: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo nextest run -p vta-cli-common -p pnm-cli -p cnm-cli -p vta-test-support` (668 passed), `cargo test -p vta-cli-common --doc`, `python3 scripts/check-docs.py`.
+
+
+
 ## [0.83.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/cnm-cli-v0.82.0...cnm-cli-v0.83.0) — 2026-12-19
 
 

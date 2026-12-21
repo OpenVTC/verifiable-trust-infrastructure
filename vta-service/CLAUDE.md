@@ -470,11 +470,13 @@ When adding a flow, add it here and a line to the root index.
 - **Wire** (`POST /auth/` content-negotiates on the body shape; all paths
   converge on `vti_common::auth::handlers::handle_authenticate`):
   - **DI-signed Trust Task (canonical REST)** — a plain JSON
-    `auth/authenticate/0.4` document (or `0.3`, still served under its own
-    2,048-character `principal` bound; 0.4 admits 4,096, a post-quantum
-    `did:key` — trust-tasks-tf #1552; each version is parsed by its own
-    generated type, `trust_tasks::auth::AuthenticateRequest`; the SDK sends
-    0.4 and falls back to 0.3 on a 401 or unsupported answer) whose holder `eddsa-jcs-2022`
+    `auth/authenticate/0.5` document (or `0.4` / `0.3`, still served under
+    their own 4,096- and 2,048-character `principal` bounds; 0.4 admitted a
+    post-quantum `did:key` — trust-tasks-tf #1552 — and 0.5 admits 8,192, a
+    post-quantum `did:peer` — trust-tasks-tf #1648; `sessionKey` stays at
+    4,096; each version is parsed by its own generated type,
+    `trust_tasks::auth::AuthenticateRequest`; the SDK sends 0.5 and falls back
+    to 0.4, then 0.3, on a 401 or unsupported answer) whose holder `eddsa-jcs-2022`
     Data-Integrity proof *is* the authentication. No DIDComm packing /
     mediator needed, so a REST-only VTA (no `atm`) can authenticate. The
     proof's `verificationMethod` DID is the proven signer; `did:key`
@@ -857,8 +859,9 @@ When adding a flow, add it here and a line to the root index.
   base is refused (custodian, SDK producer and verifier alike). A signer
   DID longer than the version's response admits is `failedPrecondition` before
   anything is signed: 2,048 characters through 0.4 (an ML-DSA-65 or -87
-  `did:key` exceeds it), 4,096 at 0.5 (which every `did:key` that signs fits;
-  `operations::keys::SIGNER_DID_MAX_CHARS{,_THROUGH_0_4}`). Gated on `sign-document`
+  `did:key` exceeds it), 4,096 at 0.5 (which every `did:key` that signs fits),
+  8,192 at 0.6 (a post-quantum `did:peer`, trust-tasks-tf #1648;
+  `operations::keys::SIGNER_DID_MAX_CHARS{,_0_5,_THROUGH_0_4}`). Gated on `sign-document`
   **only**; never sign a document that names no signer or already has a proof,
   nor one that carries the member's authority — `auth/oob/{identify,grant}` or
   `auth/signing-key/authorize`, any version or host

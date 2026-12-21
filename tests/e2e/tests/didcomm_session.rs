@@ -374,22 +374,29 @@ async fn keep_inbox_delivers_what_was_queued_before_connect() {
     )
     .await
     .expect("the recipient connects");
-    // Turning live delivery on may first yield a `messagepickup/3.0/status`
-    // frame, racing the queued message; that frame is not the message
-    // under test, so skip it rather than judge on the first frame.
+    // Turning live delivery on may first yield other frames, racing the
+    // queued message: a `messagepickup/3.0/status`, or a Trust Tasks
+    // envelope the mediator sends a newly connected session. None is the
+    // message under test, so skip any other type (a bounded number of
+    // frames) rather than judge on the first frame.
     let mut msg = serde_json::Value::Null;
-    for _ in 0..4 {
+    let mut skipped = Vec::new();
+    for _ in 0..8 {
         let got = session
             .receive_next(10)
             .await
             .expect("receive")
             .expect("the queued message is delivered");
         msg = serde_json::from_str(&got).unwrap();
-        if msg["type"] != PICKUP_STATUS {
+        if msg["type"] == QUEUED {
             break;
         }
+        skipped.push(msg["type"].clone());
     }
-    assert_eq!(msg["type"], QUEUED);
+    assert_eq!(
+        msg["type"], QUEUED,
+        "the queued message never arrived; skipped {skipped:?} (first was usually {PICKUP_STATUS})"
+    );
     assert_eq!(msg["body"]["queued"], true);
     session.shutdown().await;
 

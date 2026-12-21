@@ -2,6 +2,49 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.27.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-audit-v0.26.0...vtc-audit-v0.27.0) — 2026-12-20
+
+
+### Added
+
+- **vtc-service**: Watch each election's ballot box and raise an action item when it needs an administrator (VTI-VOT-051) ([#3441](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3441))
+
+A ballot box that stopped answering, or that lost its journal, was
+  invisible to the community. A registration still pending was retried in
+  silence. A failed or `electionUnknown` board-head read was thrown away. No
+  request was sent at all before voting opened. Nothing reached an
+  administrator.
+
+  - Each election records what its ballot box last answered
+    (`ElectionRecord::box_contact`): the last answer, when the current outage
+    started, the failures and last error, and whether the box answered
+    `electionUnknown`. Every head request writes it, and so does a new probe
+    before voting opens (every 6 h, hourly while failing).
+  - Logs: a WARN for each unanswered registration delivery and for the first
+    unanswered request of an outage, an INFO when the box answers again, and
+    a `security_alert` WARN when the box lost an election that cannot be
+    registered again.
+  - `electionUnknown` for a registered election: the community registers it
+    again by itself only while nothing can have been cast or kept (voting not
+    open, no head kept, no trustee key formed or decryption authorized). After
+    that, a new board would not be consistent with the heads the community
+    kept (VTI-VOT-050, VTI-VOT-051), so an administrator decides. Audited as
+    `registeringAgain` / `ballotBoxLostElection`.
+  - A new action-list queue item, `elections.ballotBox.review`
+    (`vtc.elections.manage`), raised when a registration has gone unanswered
+    for a day or was refused, when the box has not answered for a registered
+    election for a day, or when it lost an election that cannot be registered
+    again. Approving asks the box again; a refused registration is delivered
+    again, where until now only a cancellation cleared it. Declining dismisses
+    that trouble only, so a new outage raises a new item. The item closes by
+    itself once the trouble clears, and names the usual causes. The admin
+    console labels it.
+
+  Not yet in `vtc/elections/show` or `list`: their response schemas forbid new
+  fields, so exposing the record there needs a new task version upstream first.
+
+
+
 ## [0.26.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-audit-v0.25.0...vtc-audit-v0.26.0) — 2026-12-19
 
 

@@ -322,6 +322,37 @@ The community reads and keeps the ballot box's signed board head when voting ope
 hours while it is open, and at close. Certification proves the final board consistent with
 every one, so a ballot box that rewrote its board after a checkpoint is caught.
 
+### When the ballot box stops answering
+
+The community keeps what it hears from each election's ballot box. Every head request is
+recorded, and so is a probe sent every 6 hours before voting opens, when no head is read yet
+(hourly while the box is failing): when it last answered, when it stopped answering, and why.
+The log shows a warning for each unanswered registration, on the first unanswered request for a
+registered election, and when the box says it no longer holds an election. It shows an info line
+when the box answers again.
+
+When a ballot box answers `electionUnknown` for a registered election (for example, its
+journal was lost), the community registers the election again **by itself** only while nothing
+can have been cast or kept: voting has not opened, no board head was kept, and no trustee key
+was formed. The manifest is unchanged, so tickets already issued still hold. Once voting has
+opened or a head was kept, a new board would not be the one voters cast on, and would not be
+consistent with the heads the community kept (VTI-VOT-050, VTI-VOT-051). So it is left to an
+administrator.
+
+An administrator holding `vtc.elections.manage` is asked through the action list
+(`elections.ballotBox.review`):
+
+| Raised when | Approve | Closes by itself when |
+|---|---|---|
+| a registration has gone unanswered for a day | deliver it now | the box registers it |
+| the box refused a registration on a later delivery | deliver it again (after fixing what it refused, such as the community's DID in the service's `[communities] allowed`) | it is registered, or cancelled |
+| the box has not answered for a registered election for a day | ask it now | it answers |
+| the box no longer holds an election the community cannot register again | ask it now (after restoring its `journal/`) | it answers for the election |
+
+Declining dismisses the item for that trouble. A new outage or refusal raises a new item. The
+item names the usual causes: the voting service not running with its configuration, not
+connected to its mediator, or not listing this community.
+
 ### Certification
 
 `certify` reads the result, the head and every entry from the ballot box itself — never from

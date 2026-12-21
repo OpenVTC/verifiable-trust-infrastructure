@@ -44,7 +44,7 @@ pub const SHA1_CERTIFICATION_CUTOFF: u64 = 1_547_856_000;
 /// The line prefix a link statement carries.
 pub const LINK_PREFIX: &str = "openvtc-link:";
 
-/// Longest DID a link may name: the convention's 4,096 (trust-tasks-tf #1541).
+/// Longest DID a link may name: the convention's 8,192 (trust-tasks-tf #1648).
 const MAX_DID_CHARS: usize = vta_sdk::identifier::MAX_DID_LEN;
 
 /// Why the keyring or the roots could not be used at all.
