@@ -278,7 +278,8 @@ impl PeerTasks {
     }
 
     /// Sign one document of `type_uri` to `peer_did`, send it, and await the
-    /// peer's signed reply for up to `timeout`.
+    /// peer's signed reply: all of it within `timeout` (VTI-TRN-050). See
+    /// [`Self::exchange_by`].
     pub(crate) async fn exchange(
         &self,
         peer_did: &str,
@@ -286,8 +287,66 @@ impl PeerTasks {
         payload: &Value,
         timeout: std::time::Duration,
     ) -> Result<TrustTask<Value>, PeerError> {
+        self.exchange_by(
+            peer_did,
+            type_uri,
+            payload,
+            tokio::time::Instant::now() + timeout,
+        )
+        .await
+    }
+
+    /// Sign one document of `type_uri` to `peer_did`, send it, and await the
+    /// peer's signed reply, finishing by `deadline` (VTI-TRN-050).
+    ///
+    /// Every stage is held to the deadline. Choosing the transport and signing
+    /// first: a deadline spent there sends nothing ("not sent"). Then the
+    /// send. A DIDComm send is bounded by the SDK's own 30 s
+    /// `SEND_CONFIRM_TIMEOUT`, longer than most deadlines, and is built to be
+    /// cut off; what has no bound of its own is the TSP leg's `authenticate`
+    /// and `post_tsp_inbound` retries, and the peer resolution
+    /// `pack_encrypted` does — so a half-dead mediator or a slow resolver
+    /// would otherwise hold the caller far past the deadline. A send cut off
+    /// at the deadline may have been handed over, so it is
+    /// [`PeerError::Transient`] like a lost reply, and it returns at once:
+    /// the reply wait and its D4 relationship reset do not run. That is
+    /// harmless: the reset answers a frame the peer silently dropped, and a
+    /// send that never finished says nothing about the peer's half — the
+    /// stall was ours or the mediator's. If the peer did lose it, the next
+    /// exchange whose frame goes out and meets silence makes the reset. Once
+    /// the frame is out, the reply wait gets whatever is left, so its timeout
+    /// path always runs: the waiter is abandoned and, over TSP, the
+    /// relationship is reset. That reset is local bookkeeping and may finish
+    /// a moment past the deadline. Every timeout after signing is
+    /// [`PeerError::Transient`], which callers read as "the peer may have acted"
+    /// (`AttestFailure::may_have_signed`); the "not sent" case is too, which
+    /// over-reports and never under-reports.
+    ///
+    /// The waiter is also abandoned if this future is dropped mid-wait
+    /// ([`crate::hooks::PendingReplies::register_guarded`]).
+    pub(crate) async fn exchange_by(
+        &self,
+        peer_did: &str,
+        type_uri: &str,
+        payload: &Value,
+        deadline: tokio::time::Instant,
+    ) -> Result<TrustTask<Value>, PeerError> {
         #[cfg(feature = "tsp")]
         use vta_sdk::protocol::matching::Protocol;
+        let started = tokio::time::Instant::now();
+        let budget = deadline.saturating_duration_since(started);
+        let not_sent = || {
+            PeerError::Transient(format!(
+                "not sent to {peer_did}: the {}s deadline was spent before sending",
+                budget.as_secs()
+            ))
+        };
+        let unanswered = || {
+            PeerError::Transient(format!(
+                "no reply from {peer_did} within {}s",
+                budget.as_secs()
+            ))
+        };
         let messaging = self
             .didcomm
             .get()
@@ -296,27 +355,40 @@ impl PeerTasks {
             .signer
             .as_ref()
             .ok_or_else(|| PeerError::Transient("this VTC has no signing key yet".into()))?;
-        let matched = self.select(peer_did).await?;
-
-        let doc = self
-            .signed_document(messaging, signer, peer_did, type_uri, payload)
-            .await?;
+        let (matched, doc) = tokio::time::timeout_at(deadline, async {
+            let matched = self.select(peer_did).await?;
+            let doc = self
+                .signed_document(messaging, signer, peer_did, type_uri, payload)
+                .await?;
+            Ok::<_, PeerError>((matched, doc))
+        })
+        .await
+        .map_err(|_| not_sent())??;
+        // Selection and signing may finish without yielding, so a timer alone
+        // would not notice a deadline already spent: nothing goes out then.
+        if tokio::time::Instant::now() >= deadline {
+            return Err(not_sent());
+        }
 
         // Registered before sending: a reply can land while the send returns.
-        let receiver = self.replies.register(&doc.id, peer_did);
-        let sent = Self::put_on_wire(messaging, &matched, peer_did, &doc).await;
-        if let Err(e) = sent {
-            self.replies.abandon(&doc.id);
-            return Err(e);
-        }
-        match tokio::time::timeout(timeout, receiver).await {
+        // The guard abandons the waiter on every way out of this function,
+        // cancellation included.
+        let (receiver, _waiter) = self.replies.register_guarded(&doc.id, peer_did);
+        tokio::time::timeout_at(
+            deadline,
+            Self::put_on_wire(messaging, &matched, peer_did, &doc),
+        )
+        .await
+        .map_err(|_| {
+            PeerError::Transient(format!(
+                "the send to {peer_did} did not finish within {}s",
+                budget.as_secs()
+            ))
+        })??;
+        match tokio::time::timeout_at(deadline, receiver).await {
             Ok(Ok(reply)) => Ok(reply),
-            Ok(Err(_)) => {
-                self.replies.abandon(&doc.id);
-                Err(PeerError::Transient("reply channel closed".into()))
-            }
+            Ok(Err(_)) => Err(PeerError::Transient("reply channel closed".into())),
             Err(_) => {
-                self.replies.abandon(&doc.id);
                 // D4 (`tsp-relationship-recovery.md`): a peer that holds no
                 // relationship with us — a fresh or reset store after a
                 // restart — drops our frame silently (TSP §7.2.2), which looks
@@ -342,10 +414,7 @@ impl PeerTasks {
                         "could not reset the TSP relationship after a reply timeout",
                     );
                 }
-                Err(PeerError::Transient(format!(
-                    "no reply from {peer_did} within {}s",
-                    timeout.as_secs()
-                )))
+                Err(unanswered())
             }
         }
     }
@@ -486,6 +555,309 @@ mod tests {
             .await
             .expect("a did:webs VTC reaches a peer that declares nothing");
         assert_eq!(matched.protocol, Protocol::Didcomm);
+    }
+
+    /// A transport that accepts every frame and delivers none: a peer that
+    /// never answers.
+    struct Sink {
+        state: tokio::sync::watch::Sender<affinidi_messaging_core::transport::ConnState>,
+        sent: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        /// Never finish a send: a half-dead mediator connection.
+        hang: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl affinidi_messaging_core::transport::MessageTransport for Sink {
+        fn kind(&self) -> affinidi_messaging_core::transport::TransportKind {
+            affinidi_messaging_core::transport::TransportKind::Didcomm
+        }
+        async fn send(
+            &self,
+            _dest: &str,
+            _packed: Vec<u8>,
+        ) -> Result<
+            affinidi_messaging_core::transport::SendReceipt,
+            affinidi_messaging_core::MessagingError,
+        > {
+            self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
+            Ok(affinidi_messaging_core::transport::SendReceipt {
+                via: affinidi_messaging_core::transport::TransportKind::Didcomm,
+                hop_id: None,
+            })
+        }
+        fn connection_state(
+            &self,
+        ) -> tokio::sync::watch::Receiver<affinidi_messaging_core::transport::ConnState> {
+            self.state.subscribe()
+        }
+        fn inbound(
+            &self,
+        ) -> futures_util::stream::BoxStream<'static, affinidi_messaging_core::transport::Inbound>
+        {
+            Box::pin(futures_util::stream::empty())
+        }
+        async fn ack(
+            &self,
+            _ack: affinidi_messaging_core::transport::InboundAck,
+        ) -> Result<(), affinidi_messaging_core::MessagingError> {
+            Ok(())
+        }
+    }
+
+    /// A real [`PeerTasks`] — selection, signing, authcrypt packing, the
+    /// delivery layer — towards a `did:peer` advertising DIDComm, over a
+    /// transport that accepts the frame and delivers nothing back. Returns the
+    /// link, the peer's DID and the count of frames handed to the transport.
+    async fn silent_peer() -> (
+        PeerTasks,
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        peer_over(false).await
+    }
+
+    /// [`silent_peer`], over a transport whose sends never finish when `hang`.
+    async fn peer_over(
+        hang: bool,
+    ) -> (
+        PeerTasks,
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use affinidi_tdk::dids::{
+            DID, KeyType, OneOrMany, PeerKeyRole, PeerService, PeerServiceEndpoint,
+            PeerServiceEndpointLong,
+        };
+        let roles = || {
+            vec![
+                (PeerKeyRole::Verification, KeyType::Ed25519),
+                (PeerKeyRole::Encryption, KeyType::X25519),
+            ]
+        };
+        let service = || {
+            Some(vec![PeerService {
+                type_: "DIDCommMessaging".into(),
+                endpoint: PeerServiceEndpoint::Long(OneOrMany::One(PeerServiceEndpointLong {
+                    uri: "did:web:mediator.example".into(),
+                    accept: vec![],
+                    routing_keys: vec![],
+                })),
+                id: None,
+            }])
+        };
+        let (peer, _) = DID::generate_did_peer_with_services(roles(), service()).expect("peer");
+        let (vtc, vtc_secrets) =
+            DID::generate_did_peer_with_services(roles(), service()).expect("vtc");
+
+        let tdk = affinidi_tdk::common::TDKSharedState::new(
+            affinidi_tdk::common::config::TDKConfig::builder()
+                .build()
+                .expect("TDK config"),
+        )
+        .await
+        .expect("TDK");
+        use affinidi_tdk::secrets_resolver::SecretsResolver;
+        for secret in &vtc_secrets {
+            tdk.secrets_resolver().insert(secret.clone()).await;
+        }
+        let atm = affinidi_tdk::messaging::ATM::new(
+            affinidi_tdk::messaging::config::ATMConfig::builder()
+                .build()
+                .expect("ATM config"),
+            std::sync::Arc::new(tdk),
+        )
+        .await
+        .expect("ATM");
+        let profile =
+            affinidi_tdk::messaging::profiles::ATMProfile::new(&atm, None, vtc.clone(), None)
+                .await
+                .expect("profile");
+        let (state, _) =
+            tokio::sync::watch::channel(affinidi_messaging_core::transport::ConnState::Connected);
+        let sent = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let messaging = std::sync::Arc::new(VtcMessaging {
+            service: std::sync::Arc::new(affinidi_messaging_delivery::MessagingService::new(
+                std::sync::Arc::new(Sink {
+                    state,
+                    sent: sent.clone(),
+                    hang,
+                }),
+                std::sync::Arc::new(affinidi_messaging_delivery::InMemoryOutboxStore::default()),
+            )),
+            atm: std::sync::Arc::new(atm),
+            vtc_did: vtc.clone(),
+            profile: std::sync::Arc::new(profile),
+            mediator_did: "did:web:mediator.example".into(),
+            inbox: vti_common::inbox::InboxWatch::new(),
+            uncollected: std::sync::Arc::new(vti_common::inbox::UncollectedPeers::new()),
+        });
+        let cell = std::sync::Arc::new(tokio::sync::OnceCell::new());
+        assert!(cell.set(messaging).is_ok());
+        let resolver = affinidi_did_resolver_cache_sdk::DIDCacheClient::new(
+            affinidi_did_resolver_cache_sdk::config::DIDCacheConfigBuilder::default().build(),
+        )
+        .await
+        .expect("resolver");
+        let peers = PeerTasks {
+            didcomm: cell,
+            signer: Some(std::sync::Arc::new(
+                crate::credentials::LocalSigner::from_ed25519_seed(vtc, &[0x42; 32]),
+            )),
+            replies: crate::hooks::PendingReplies::new(),
+            resolver: Some(resolver),
+        };
+        (peers, peer, sent)
+    }
+
+    const PROBE: &str = "https://trusttasks.org/spec/trust-task-discovery/0.3";
+
+    /// MUST 1 of the #3450 review, VTI-TRN-050: an exchange with a peer that
+    /// never answers ends at its own deadline through its own timeout path —
+    /// the frame was sent, the waiter is abandoned (the D4 relationship
+    /// repair sits on the same path, for TSP), and the error is the transient
+    /// "no reply" callers read as "may have acted".
+    #[tokio::test]
+    async fn an_unanswered_exchange_ends_through_its_own_timeout_path() {
+        let (peers, peer, sent) = silent_peer().await;
+        let started = std::time::Instant::now();
+        let outcome = peers
+            .exchange(
+                &peer,
+                PROBE,
+                &serde_json::json!({}),
+                std::time::Duration::from_millis(1500),
+            )
+            .await;
+        let err = outcome.expect_err("nobody answers");
+        assert!(
+            matches!(&err, PeerError::Transient(m) if m.starts_with("no reply from")),
+            "{err}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(
+            sent.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "it was sent"
+        );
+        assert_eq!(peers.replies.outstanding(), 0, "the waiter is abandoned");
+    }
+
+    /// An exchange whose caller stops waiting (a `select!`, an outer timeout,
+    /// a dropped task) leaves no waiter behind.
+    #[tokio::test]
+    async fn a_cancelled_exchange_leaves_no_waiter() {
+        let (peers, peer, sent) = silent_peer().await;
+        let cut = tokio::time::timeout(
+            std::time::Duration::from_millis(1500),
+            peers.exchange(
+                &peer,
+                PROBE,
+                &serde_json::json!({}),
+                std::time::Duration::from_secs(60),
+            ),
+        )
+        .await;
+        assert!(cut.is_err(), "the caller gave up first");
+        assert_eq!(
+            sent.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "it was sent"
+        );
+        assert_eq!(peers.replies.outstanding(), 0, "the waiter went with it");
+    }
+
+    /// SHOULD 1 of the #3450 re-review, VTI-TRN-050: a send that never
+    /// finishes (a half-dead mediator connection) is held to the deadline
+    /// too, and leaves no waiter.
+    #[tokio::test]
+    async fn a_hung_send_returns_at_the_deadline() {
+        let (peers, peer, sent) = peer_over(true).await;
+        let started = std::time::Instant::now();
+        // The outer bound makes a missing deadline fail the test rather than
+        // hang it.
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            peers.exchange(
+                &peer,
+                PROBE,
+                &serde_json::json!({}),
+                std::time::Duration::from_millis(1500),
+            ),
+        )
+        .await
+        .expect("the exchange is held to its deadline, not the send's")
+        .expect_err("the send never finishes");
+        assert!(
+            matches!(&err, PeerError::Transient(m) if m.contains("did not finish")),
+            "{err}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(peers.replies.outstanding(), 0, "the waiter is abandoned");
+    }
+
+    /// A deadline spent before anything is sent says so, rather than "no
+    /// reply within 0s".
+    #[tokio::test]
+    async fn a_deadline_spent_before_sending_says_not_sent() {
+        let (peers, peer, sent) = silent_peer().await;
+        let err = peers
+            .exchange_by(
+                &peer,
+                PROBE,
+                &serde_json::json!({}),
+                tokio::time::Instant::now(),
+            )
+            .await
+            .expect_err("no time to send");
+        assert!(
+            matches!(&err, PeerError::Transient(m) if m.starts_with("not sent")),
+            "{err}"
+        );
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(peers.replies.outstanding(), 0);
+    }
+
+    /// Through the community's [`crate::vta_link::VtaLink`]: an unanswered
+    /// exchange ends through `PeerTasks`' own timeout path (its "no reply"),
+    /// which an outer timer of the same length around it would pre-empt —
+    /// the MUST of the #3450 review — and the link's health reads
+    /// unreachable.
+    #[tokio::test]
+    async fn the_vta_link_ends_an_unanswered_exchange_through_the_inner_path() {
+        let (peers, peer, sent) = silent_peer().await;
+        let health = std::sync::Arc::new(crate::vta_link::health::VtaLinkHealth::new(Some(
+            peer.clone(),
+        )));
+        let link = crate::vta_link::VtaLink::new(
+            peer.clone(),
+            peers.didcomm.clone(),
+            peers.signer.clone().expect("signer"),
+            peers.replies.clone(),
+            peers.resolver.clone().expect("resolver"),
+        )
+        .with_health(health.clone());
+        let err = link
+            .exchange(
+                PROBE,
+                &serde_json::json!({}),
+                std::time::Duration::from_millis(1500),
+            )
+            .await
+            .expect_err("nobody answers");
+        assert!(
+            matches!(&err, PeerError::Transient(m) if m.starts_with("no reply from")),
+            "the inner timeout path ran: {err}"
+        );
+        assert_eq!(sent.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(peers.replies.outstanding(), 0);
+        assert_eq!(
+            health.report().state,
+            crate::vta_link::health::LinkState::Unreachable
+        );
     }
 
     /// The seal is the published binding, read from the crate that defines it.

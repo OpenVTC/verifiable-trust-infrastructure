@@ -250,8 +250,10 @@ the member record or invitation naming the slot is stored. Every one of those
 changes is the same row write as the slot's, so the record can never outlive
 the reservation. If the service stops in between, the next start settles what
 it left before serving anything, whether or not `public_url` is set, and
-refuses to start if it cannot. A slot a member or invitation records was
-issued and is left alone. Any other is kept exactly as an ambiguous failure
+refuses to start if it cannot. A slot a record names was issued and is left
+alone: a member's or invitation's, an endorsement or vetter-grant row's, a
+registration's `ticketSlot`, or the authority of a group or an event's
+identity. Any other is kept exactly as an ambiguous failure
 is (bit set, counted, `status_list_slot_kept`), because whether the VTA signed
 a credential naming it cannot be known. A request cancelled while it holds a
 reservation (a timeout, a client gone) keeps the slot at once, the same way.
@@ -261,10 +263,20 @@ any, and they are settled at the next start, so restart after restoring.
 Rolling back to a binary older than this drops the record on its next write
 to the list, so roll back only with no admission in flight.
 
-Only admissions and invitations reserve this way. Badges, event tickets,
-endorsements, group authority and vetter grants still allocate their slot
-directly and sign before recording it, so a crash in between leaves that slot
-assigned with its bit clear.
+Admissions, invitations, endorsements, vetter grants, personhood and a new
+group's or event identity's authority all reserve this way. A badge shared
+outside the community records its holder's slot before signing, under a lock,
+so it needs no reservation. An event ticket reserves its slot and records it
+on the registration (`ticketSlot`) before signing, and reuses it on every
+attempt, so while the VTA is not answering the events sweeper spends no slot.
+One path still signs before recording a fresh slot: renewing a member whose
+record predates status-list slots, a fallback for rows from early releases
+(`members::ops::renew`). The sweeper also waits after
+a failed attempt (5 seconds, doubling to 5 minutes), and the first attempt
+the VTA does not answer ends that pass's issuing, so an outage costs one
+request a pass. Once a ticket is no longer owed (the registrant withdrew, or
+the event was cancelled or ended), a recorded slot that never got its ticket
+has its bit set.
 
 When signing fails — at level 2, the community's VTA unreachable or refusing
 — the last signed copy keeps being served, the failure is logged as a
@@ -279,6 +291,73 @@ list's `ttl` would not help here: it only says when a verifier should fetch
 again, and it would fetch the same stale copy. The time a list fell behind is
 stored beside it (`status_list_unpublished:<purpose>`), so a restart does not
 restart the 15 minutes.
+
+### Watching the link to the VTA
+
+A community whose credentials its VTA signs (level 2 or 3) cannot sign while
+that VTA is unreachable, so it watches the link and says so. Every exchange
+with the VTA — a signature, a room operation, a presigned storage request —
+is recorded in the link's health, and runs under one total deadline
+(VTI-TRN-050) that is the exchange's own and covers the send too: a
+half-dead mediator connection or a slow resolver cannot hold a request past
+it. A send cut off at the deadline ends the exchange there, with no reset
+(it says nothing about the VTA's side). When the deadline passes after the
+frame went out, the exchange stops waiting for the reply, forgets it, and
+(over TSP) resets the relationship so the next attempt re-forms it — a local
+step that may finish a moment after the deadline. A prober also asks the VTA
+`trust-task-discovery/0.3` (every 5 seconds, doubling to a minute, while the
+link is down or refusing; every 5 minutes while it works) and checks that it
+lists `vta/dids/attest/0.1`. The prober retries no work: when the link comes
+back it wakes the status-list publisher (bringing its next attempt forward,
+its backoff kept), the events sweeper and the group-binding reconciler, which
+each own their own retries.
+
+The link is in one of four states:
+
+| State | Meaning |
+|---|---|
+| `unknown` | Not checked yet, or no reading for 10 minutes: a reading decays, it is never latched (R6.2, VTI-TRN-052/053) |
+| `reachable` | The VTA answered the last exchange |
+| `unreachable` | The last exchange got no answer: not delivered, or no reply within its deadline. `consecutiveFailures` and `lastError` say how long and why |
+| `refusing` | The VTA refused `vta/dids/attest` or the probe with a refusal of authority (`permissionDenied`, `unauthorized`, `forbidden`): the community holds no entry, or no attestation grant, there. The fix is the community's entry at the VTA: `pnm acl … --attestation-grant <community DID>` |
+
+A refusal of any other task — a verifier identity's `keys/sign-jws`, a
+storage account's credential — is that task's own trouble, reported where it
+is used, not here. A refusal ends only on evidence that the grant is there:
+an attestation the VTA accepts, or, for a refused probe, a discovery answer
+listing `vta/dids/attest/0.1`. It never ages into `reachable`, so a missing
+grant raises no false recovery. It is reported only on fresh evidence: with
+no new refusal for 10 minutes (an answer to the probe is not one) it reads
+`unknown`, so a grant added since is not shown as still refused. Where
+attestations are rare, the action list's item therefore comes and goes: it
+drops off as the refusal decays and returns with the next refused
+attestation.
+
+Discovery is answered only in part to a caller the VTA holds no entry for (a
+VTA built with `hcp` lists only what such a caller may use), so a VTA that
+does not list `vta/dids/attest/0.1` either predates it or holds no entry for
+the community; the fix names both. `prober` reports whether the prober is
+running (`notStarted`, `running`, `stopped`); a stopped one is said, never
+shown as "not checked yet".
+
+It is reported in three places, none of them a wire change:
+
+- the diagnostics' `ext.org.openvtc.vtaLink`, beside `statusLists`;
+- the action list's `ext["org.openvtc"].vtaLink`, beside `singleAdminMode`:
+  `severity` is `critical` when the link is down at level 2 or 3 (nothing can
+  be signed, and the status lists fall behind), `warning` at level 1, with
+  the lists behind (`statusListsBehind`) and how many. A level that cannot be
+  read counts as 2 or 3 and is shown as `keyAssuranceLevel: "unknown"`;
+- the console's dashboard, as a *VTA link* and a *Status lists* row under
+  *Service health*.
+
+Each change of the reported state is logged once as a `security_alert`
+(`vta_link_unreachable`, `vta_link_refusing`, `vta_link_recovered`), never
+once per failed request, and not for a good first reading after boot. Alerts
+follow the report, freshness included: a refusal that has decayed raises no
+`refusing` alert when the VTA next answers, a fresh one raises one, and
+`recovered` needs the evidence above. Readiness does not change: a VTC whose VTA is down
+still serves its reads and its last signed lists.
 
 The route answers `Cache-Control: public, no-cache, must-revalidate` with a
 strong `ETag` (`"sha256-<hex>"` of the served credential), and `If-None-Match`

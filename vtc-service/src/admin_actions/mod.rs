@@ -3109,6 +3109,9 @@ pub(crate) async fn list(
             // session, for as long as it is in effect — this is the signed
             // read every console page makes.
             "singleAdminMode": admin_consent::single_admin_mode(state).await,
+            // Decision D2: whether the community's VTA answers, and how far the
+            // status lists are behind — `critical` at key assurance level 2.
+            "vtaLink": crate::vta_link::health::attention(state).await,
         }),
     })
 }

@@ -161,6 +161,11 @@ pub struct DIDCommBridge {
     /// [`Self::end_session`]): the supervisor's inbound loop ends when it is
     /// cancelled, tears the session down and reconnects.
     session_end: RwLock<Option<tokio_util::sync::CancellationToken>>,
+    /// Replies to requests whose session ended before they were sent — a
+    /// request that replaced this VTA's own keys ends the session it arrived
+    /// on (VTI-KEY-125) — held for the next session to send
+    /// ([`crate::held_replies`]).
+    held_replies: crate::held_replies::HeldReplies,
 }
 
 impl DIDCommBridge {
@@ -174,7 +179,14 @@ impl DIDCommBridge {
             #[cfg(test)]
             pretend_sender: RwLock::new(None),
             session_end: RwLock::new(None),
+            held_replies: crate::held_replies::HeldReplies::default(),
         }
+    }
+
+    /// The replies held for the next mediator session
+    /// ([`crate::held_replies`]).
+    pub fn held_replies(&self) -> &crate::held_replies::HeldReplies {
+        &self.held_replies
     }
 
     /// Start the end signal of the session just published

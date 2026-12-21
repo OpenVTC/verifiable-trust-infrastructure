@@ -444,3 +444,75 @@ async fn the_reply_threads_to_the_request_that_asked_for_it() {
          frame would look like this: {doc:#}"
     );
 }
+
+/// `MockVta::suspend_messaging` makes the VTA look down to its peers — a request
+/// goes unanswered — and `resume_messaging` brings it back: the next request is
+/// answered on its own thread. What a peer's link health (the VTC's
+/// `vta_link::health`) is tested against.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_suspended_vta_answers_nothing_until_resumed() {
+    common::init_tracing();
+
+    let mut mock = MockVta::start_with_transports().await;
+    let (client_did, client_priv) = did_key_from_seed(0x74);
+    mock.register_mediator_account(&client_did).await;
+    let session = TspSession::connect(&client_did, &client_priv, mock.mediator_did())
+        .await
+        .expect("client TSP session connects");
+    session
+        .relate(mock.vta_did())
+        .await
+        .expect("client forms a TSP relationship with the VTA");
+    let (vta_did, mediator_did) = (mock.vta_did().to_string(), mock.mediator_did().to_string());
+    let probe = |id: &'static str| {
+        upsert_with_tsp_secret(
+            id,
+            &client_did,
+            &client_priv,
+            &vta_did,
+            "e2e-ctx",
+            "not-a-tsp-message",
+        )
+    };
+
+    mock.suspend_messaging().await;
+    let doc = probe("urn:uuid:tsp-suspended").await;
+    session
+        .send_document(&vta_did, &mediator_did, &doc)
+        .await
+        .expect("accepted for delivery");
+    let silent = session
+        .receive_next(5)
+        .await
+        .expect("receive_next must not error");
+    assert!(silent.is_none(), "a suspended VTA answered: {silent:?}");
+
+    mock.resume_messaging();
+    let id = "urn:uuid:tsp-resumed";
+    let doc = probe(id).await;
+    session
+        .send_document(&vta_did, &mediator_did, &doc)
+        .await
+        .expect("accepted for delivery");
+    // The request sent while suspended may be collected on the resumed loop's
+    // catch-up too: read until this request's own answer.
+    let mut answered = false;
+    for _ in 0..4 {
+        let Some(frame) = session
+            .receive_next(REPLY_TIMEOUT_SECS)
+            .await
+            .expect("receive_next must not error")
+        else {
+            break;
+        };
+        let doc = reply_document(&frame);
+        if doc.get("threadId").and_then(Value::as_str) == Some(id) {
+            answered = true;
+            break;
+        }
+    }
+
+    session.shutdown().await;
+    mock.shutdown().await;
+    assert!(answered, "the resumed VTA did not answer the next request");
+}

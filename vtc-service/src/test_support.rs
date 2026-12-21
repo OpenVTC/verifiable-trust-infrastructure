@@ -967,6 +967,7 @@ impl TestVtcBuilder {
             credential_signer,
             issuance: self.issuance.clone(),
             status_list_publication: Default::default(),
+            vta_link_health: Default::default(),
             install_store,
             audit_writer,
             shutdown_tx: watch::channel(false).0,

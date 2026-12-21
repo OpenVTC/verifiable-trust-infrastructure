@@ -127,7 +127,9 @@ fn backoff(attempts: u32) -> Duration {
 fn failure_text(f: &Failure) -> String {
     match f {
         Failure::Local(e) => e.to_string(),
-        Failure::Holder(HolderError::Unavailable(why), _) => format!("no answer: {why}"),
+        Failure::Holder(HolderError::Unavailable(why) | HolderError::NoAnswer(why), _) => {
+            format!("no answer: {why}")
+        }
         Failure::Holder(HolderError::Refused { code, .. }, _) => format!("refused: {code}"),
     }
 }

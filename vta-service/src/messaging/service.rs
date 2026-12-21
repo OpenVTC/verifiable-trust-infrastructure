@@ -899,14 +899,19 @@ async fn handle_didcomm(
         .to(to.clone())
         .thid(thid)
         .finalize();
+    // An ended session — a request that replaced this VTA's own keys ends
+    // the one it arrived on — packs and sends nothing: the key that
+    // authenticated it was retired (VTI-KEY-125). The reply is held, unpacked,
+    // for the next session to pack with the keys it holds
+    // (`deliver_held_replies`), so the caller still learns the outcome.
+    if end.is_cancelled() {
+        hold_didcomm_reply(app_state, to, reply_msg);
+        return;
+    }
     match vti_common::didcomm_pack::pack_authcrypt(&messaging.atm, &reply_msg, &to, vta_did).await {
         Ok(packed) if end.is_cancelled() => {
-            let _ = packed;
-            warn!(
-                recipient = %to,
-                "not replying on an ended mediator session: the key that authenticated it was \
-                 retired (VTI-KEY-125)"
-            );
+            drop(packed);
+            hold_didcomm_reply(app_state, to, reply_msg);
         }
         Ok(packed) => {
             match messaging
@@ -994,10 +999,19 @@ async fn handle_tsp(
     // Routed through the sender's mediator when it is not ours — see
     // `vti_common::tsp_route::send_reply`. `send_to` routes `[ours, sender]`,
     // which a sender on another mediator never receives.
-    // Gated by the session's end signal: refused once it is ended.
+    // Gated by the session's end signal: refused once it is ended, and then
+    // held for the next session rather than dropped (VTI-KEY-125).
     let tsp = messaging.tsp.clone().ending_with(Some(end.clone()));
-    match tsp.send_reply(&sender_vid, &reply.body).await {
-        Ok(()) => messaging.uncollected.observe_delivered(&sender_vid),
+    match send_tsp_reply_or_hold(
+        &tsp,
+        app_state.didcomm_bridge.held_replies(),
+        &sender_vid,
+        &reply.body,
+    )
+    .await
+    {
+        Ok(TspReplySent::Sent) => messaging.uncollected.observe_delivered(&sender_vid),
+        Ok(TspReplySent::Held) => {}
         Err(e) => {
             // A per-peer refusal is the client not collecting its own inbox —
             // its replies queue at the mediator until the cap refuses more.
@@ -1011,6 +1025,151 @@ async fn handle_tsp(
                 warn!(recipient = %sender_vid, error = %e, "failed to send TSP reply");
             }
         }
+    }
+}
+
+/// Hold a DIDComm reply its session could not send: the session ended — a
+/// request that replaced this VTA's own keys ends the one it arrived on
+/// (VTI-KEY-125) — so the next session packs and sends it
+/// ([`deliver_held_replies`]).
+#[cfg(feature = "didcomm")]
+fn hold_didcomm_reply(app_state: &AppState, to: String, message: Message) {
+    warn!(
+        recipient = %to,
+        "not replying on an ended mediator session: the key that authenticated it was retired \
+         (VTI-KEY-125); the reply is held for the next session"
+    );
+    app_state
+        .didcomm_bridge
+        .held_replies()
+        .hold(crate::held_replies::HeldReply::DIDComm {
+            to,
+            message: Box::new(message),
+        });
+}
+
+/// What [`send_tsp_reply_or_hold`] did with a reply.
+#[cfg(feature = "tsp")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TspReplySent {
+    /// Sent on the session it was answered on.
+    Sent,
+    /// Held for the next session: this one has ended.
+    Held,
+}
+
+/// Send a TSP reply on `tsp`'s session, or — when that session has ended,
+/// before or during the send — hold it in `held` for the next session
+/// ([`deliver_held_replies`]) rather than drop it.
+///
+/// A request that replaces this VTA's own keys (a raise of its own identity,
+/// a posture change, a rotation or retirement of its own keys) ends the
+/// session it arrived on before its answer is sent, because a retired key is
+/// used for nothing, a session it opened included (VTI-KEY-125). Sending the
+/// answer there first would be such a use; dropping it left the caller
+/// waiting for the outcome of a change already published. The body is the
+/// Trust Task reply as dispatched, signed by the keys in force after the
+/// change; the next session seals it with them too.
+#[cfg(feature = "tsp")]
+pub(crate) async fn send_tsp_reply_or_hold(
+    tsp: &crate::messaging::tsp_transport::TspTransport,
+    held: &crate::held_replies::HeldReplies,
+    recipient: &str,
+    body: &[u8],
+) -> Result<TspReplySent, affinidi_messaging_sdk::errors::ATMError> {
+    let hold = || {
+        warn!(
+            recipient = %recipient,
+            "not replying on an ended mediator session: the key that authenticated it was \
+             retired (VTI-KEY-125); the reply is held for the next session"
+        );
+        held.hold(crate::held_replies::HeldReply::Tsp {
+            recipient: recipient.to_string(),
+            body: body.to_vec(),
+        });
+        Ok(TspReplySent::Held)
+    };
+    if !tsp.is_live() {
+        return hold();
+    }
+    match tsp.send_reply(recipient, body).await {
+        Ok(()) => Ok(TspReplySent::Sent),
+        Err(_) if !tsp.is_live() => hold(),
+        Err(e) => Err(e),
+    }
+}
+
+/// Send the replies held for this session ([`crate::held_replies`]): those
+/// an earlier session could not send because it ended — a request that
+/// replaced this VTA's own keys ends the session it arrived on
+/// (VTI-KEY-125). Each is sealed or packed and signed here, by the keys this
+/// session holds: those of the version the caller resolves. Called by the
+/// mediator supervisor once a session is up; a reply this session cannot send
+/// because it ends too is held again for the next.
+pub(crate) async fn deliver_held_replies(
+    messaging: &Arc<VtaMessaging>,
+    app_state: &AppState,
+    vta_did: &str,
+    end: &CancellationToken,
+) {
+    let held = app_state.didcomm_bridge.held_replies();
+    if held.is_empty() {
+        return;
+    }
+    #[cfg(feature = "tsp")]
+    let tsp = messaging.tsp.clone().ending_with(Some(end.clone()));
+    let sent = crate::held_replies::deliver(
+        held,
+        || !end.is_cancelled(),
+        |recipient, body| {
+            #[cfg(feature = "tsp")]
+            let tsp = tsp.clone();
+            async move {
+                #[cfg(feature = "tsp")]
+                {
+                    tsp.send_reply(&recipient, &body)
+                        .await
+                        .map_err(|e| e.to_string())
+                }
+                #[cfg(not(feature = "tsp"))]
+                {
+                    let _ = (recipient, body);
+                    Err("this build has no TSP".to_string())
+                }
+            }
+        },
+        |to, message| async move {
+            #[cfg(feature = "didcomm")]
+            {
+                let packed = vti_common::didcomm_pack::pack_authcrypt(
+                    &messaging.atm,
+                    &message,
+                    &to,
+                    vta_did,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                messaging
+                    .service
+                    .send(&to, packed.into_bytes(), Delivery::BestEffort)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            #[cfg(not(feature = "didcomm"))]
+            {
+                let _ = (to, message, vta_did);
+                Err("this build has no DIDComm".to_string())
+            }
+        },
+    )
+    .await;
+    if sent > 0 {
+        info!(
+            sent,
+            "sent the replies held for this mediator session: their requests replaced this \
+             VTA's own keys and ended the session they arrived on"
+        );
     }
 }
 
