@@ -81,6 +81,11 @@ pub enum DiProofError {
         /// The method-name component of the signer's DID.
         method: String,
     },
+    /// The document is a version of an approval task whose proof purpose
+    /// this party does not know
+    /// ([`super::purpose::UnclassifiedVersion`]), so it is refused rather
+    /// than verified under a guessed relationship (VTI-KEY-089, VTI-KEY-234).
+    UnclassifiedVersion(String),
 }
 
 impl DiProofError {
@@ -92,7 +97,9 @@ impl DiProofError {
     #[must_use]
     pub fn cause(&self) -> Option<&str> {
         match self {
-            Self::ResolverFailed(e) | Self::VerifyFailed(e) => Some(e),
+            Self::ResolverFailed(e) | Self::VerifyFailed(e) | Self::UnclassifiedVersion(e) => {
+                Some(e)
+            }
             _ => None,
         }
     }
@@ -133,6 +140,10 @@ impl std::fmt::Display for DiProofError {
             Self::UnsupportedDidMethod { method } => write!(
                 f,
                 "proof verification failed: did:{method} is not a method this party resolves"
+            ),
+            Self::UnclassifiedVersion(_) => write!(
+                f,
+                "this version of the approval task is not one this party verifies"
             ),
         }
     }
@@ -422,37 +433,108 @@ async fn verify_one_proof(
     Ok(signer_did)
 }
 
-/// The `proofPurpose` of a human approver's own decision: a
-/// `task-consent/decision` or a step-up `approve-response`.
+/// The `proofPurpose` of a human approver's own decision — a
+/// `task-consent/decision` or a step-up `approve-response` — in the versions
+/// that require `assertionMethod` (before `task-consent/decision/0.3` and
+/// `auth/step-up/approve-response/0.8`). Later versions are verified under
+/// `authentication` (VTI-KEY-089); [`verify_approval_proof_value`] picks the
+/// purpose by the document's version
+/// ([`super::purpose::required_proof_purpose`]).
 pub const APPROVAL_PROOF_PURPOSE: &str = "assertionMethod";
 
-/// Refuse a proof not made for [`APPROVAL_PROOF_PURPOSE`].
-fn require_approval_purpose(di: &DataIntegrityProof) -> Result<(), DiProofError> {
-    if ProofPurpose::parse(&di.proof_purpose).ok() != Some(ProofPurpose::AssertionMethod) {
+/// The purpose an approval document whose `type` is `type_value` is verified
+/// under.
+///
+/// A version of an approval task ([`super::purpose::is_approval_document_type`])
+/// is verified under the purpose its specification names, and a version this
+/// build does not know is refused ([`DiProofError::UnclassifiedVersion`]). Any
+/// other type a caller holds to the approval verifier keeps
+/// [`APPROVAL_PROOF_PURPOSE`], as before the purpose was chosen by version.
+fn approval_purpose(type_value: Option<&Value>) -> Result<ProofPurpose, DiProofError> {
+    let type_uri = type_value
+        .and_then(Value::as_str)
+        .and_then(|t| t.parse::<trust_tasks_rs::TypeUri>().ok())
+        .ok_or_else(|| {
+            DiProofError::VerifyFailed("the approval's `type` is not a Type URI".to_string())
+        })?;
+    if !super::purpose::is_approval_document_type(&type_uri) {
+        return Ok(ProofPurpose::AssertionMethod);
+    }
+    super::purpose::required_proof_purpose(&type_uri)
+        .map_err(|e| DiProofError::UnclassifiedVersion(e.to_string()))
+}
+
+/// Refuse a proof not made for `purpose`.
+fn require_purpose(di: &DataIntegrityProof, purpose: ProofPurpose) -> Result<(), DiProofError> {
+    if ProofPurpose::parse(&di.proof_purpose).ok() != Some(purpose) {
         return Err(DiProofError::WrongPurpose {
-            expected: APPROVAL_PROOF_PURPOSE,
+            expected: purpose.as_str(),
         });
     }
     Ok(())
 }
 
+/// The one approval verification both forms run: the purpose the version
+/// names, everything [`verify_core`] checks, and then the approver's method
+/// by role (VTI-KEY-101, VTI-KEY-234): from an approver that separates its
+/// keys by role, only a method bound to `operational` signs its decision, and
+/// a method bound to `authenticator` never does
+/// ([`crate::key_assurance::approver::require_approver_method`]).
+async fn verify_approval_core(
+    unsigned: &Value,
+    proofs: &[DataIntegrityProof],
+    resolver: &TrustTaskVmResolver,
+) -> Result<String, DiProofError> {
+    let purpose = approval_purpose(unsigned.get("type"))?;
+    proofs
+        .iter()
+        .try_for_each(|di| require_purpose(di, purpose))?;
+    // The declared purpose is now the one the version names, so the general
+    // verifier binds the resolver to exactly that relationship.
+    let signer = verify_core(unsigned, proofs, resolver).await?;
+    if let Some(document) = resolver
+        .signer_document_value(&signer)
+        .await
+        .map_err(classify)?
+    {
+        for di in proofs {
+            crate::key_assurance::approver::require_approver_method(
+                &document,
+                &di.verification_method,
+            )
+            .map_err(|e| DiProofError::VerifyFailed(e.to_string()))?;
+        }
+    }
+    Ok(signer)
+}
+
 /// Verify a human approver's decision (`task-consent/decision`, step-up
-/// `approve-response`) and return the proven signer DID.
+/// `approve-response`, the sign-in `auth/oob/grant`) and return the proven
+/// signer DID.
 ///
-/// Everything [`verify_trust_task_proof_with`] checks, plus: the proof is made
-/// for [`APPROVAL_PROOF_PURPOSE`]. A decision is the approver's attestation,
-/// not an operational message, and a proof made for `authentication` is
-/// refused. This matches the did-hosting RP's `verify_approval`
-/// (affinidi-webvh-service #213), which is where a wallet's decisions are also
-/// sent.
+/// Everything [`verify_trust_task_proof_with`] checks, plus:
 ///
-/// That the key is listed under the signer's `assertionMethod` relationship is
-/// not a second check here: it is VTI-KEY-022's purpose binding, which every
-/// proof gets — the verification runs through a [`PurposeBound`] resolver
-/// fixed to `assertionMethod`, including the retry after a DID-cache refresh.
+/// - the proof is made for the purpose the document's version names —
+///   `assertionMethod` for the versions in
+///   [`super::purpose::ASSERTION_METHOD_VERSIONS`], `authentication` for
+///   `auth/oob/grant/0.5`, `auth/step-up/approve-response/0.8` and
+///   `task-consent/decision/0.3` (VTI-KEY-089) — and a version this build does
+///   not know is refused ([`DiProofError::UnclassifiedVersion`]);
+/// - from an approver that separates its keys by role (key level 2 or 3), the
+///   proof is made by a method bound to `operational`, whatever version
+///   (VTI-KEY-234); a method bound to `authenticator` (a passkey) never signs.
 ///
-/// Binding the signer to the approver the caller expects remains the caller's
-/// job, as with [`verify_trust_task_proof_with`].
+/// That the key is listed under the relationship the proof names is not a
+/// separate check here: it is VTI-KEY-022's purpose binding, which every proof
+/// gets — the verification runs through a [`PurposeBound`] resolver fixed to
+/// that relationship, including the retry after a DID-cache refresh.
+///
+/// Not checked here, and the caller's job: binding the signer to the approver
+/// the caller expects, the document's recipient, acceptance window and
+/// single-use identifier (VTI-KEY-107, which an `authentication` proof without
+/// challenge or domain rests on), and refusing a key the caller records as
+/// acting for the approver — a starter key, a console signing key, a session
+/// key (VTI-KEY-235), which this verifier cannot see.
 ///
 /// Typed, so for a document this process built; a received decision goes
 /// through [`verify_approval_proof_value`] (VTI-45).
@@ -461,10 +543,7 @@ pub async fn verify_approval_proof_with<P: Serialize + Clone + Sync>(
     resolver: &TrustTaskVmResolver,
 ) -> Result<String, DiProofError> {
     let (unsigned, proofs) = split_typed(doc)?;
-    proofs.iter().try_for_each(require_approval_purpose)?;
-    // The declared purpose is now `assertionMethod`, so the general verifier
-    // binds the resolver to exactly that relationship.
-    verify_core(&unsigned, &proofs, resolver).await
+    verify_approval_core(&unsigned, &proofs, resolver).await
 }
 
 /// [`verify_approval_proof_with`] over the document **as received** — the form
@@ -475,8 +554,7 @@ pub async fn verify_approval_proof_value(
     resolver: &TrustTaskVmResolver,
 ) -> Result<String, DiProofError> {
     let (unsigned, proofs) = split_received(received)?;
-    proofs.iter().try_for_each(require_approval_purpose)?;
-    verify_core(&unsigned, &proofs, resolver).await
+    verify_approval_core(&unsigned, &proofs, resolver).await
 }
 
 /// [`verify_approval_proof_with`] against `did:key` only, with no network I/O.

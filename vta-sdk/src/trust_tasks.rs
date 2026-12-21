@@ -282,6 +282,17 @@ pub const TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7: &str = spec_uri!(
     "https://trusttasks.org/spec/auth/step-up/approve-response/0.7"
 );
 
+/// `auth/step-up/approve-response/0.8` — 0.7's payload, with the approver's
+/// proof (`didSigned`, `approverSigned`, every denial) made for
+/// `authentication` rather than `assertionMethod`: the version an approver at
+/// key level 2 or 3 signs with its `operational` key (VTI-KEY-089). Served
+/// beside 0.7, which a level-1 approver may still send (VTI-KEY-234).
+pub const TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8: &str = spec_uri!(
+    core,
+    vti_specs::auth::step_up::approve_response::v0_8::Payload,
+    "https://trusttasks.org/spec/auth/step-up/approve-response/0.8"
+);
+
 // ─── Device slice (spec/device/*) ────────────────────────────────────────
 // Canonical Trust Task registry shapes (dtgwg `device/*`). Companion/Service
 // lifecycle on the VTA: register a device, heartbeat, list, disable, wipe, and
@@ -3820,6 +3831,19 @@ pub const TASK_TASK_CONSENT_DECISION_0_2: &str = spec_uri!(
     "https://trusttasks.org/spec/task-consent/decision/0.2"
 );
 
+/// `task-consent/decision/0.3` — the approver's decision signed for
+/// `authentication` rather than `assertionMethod`: the version an approver at
+/// key level 2 or 3 signs with its `operational` key (VTI-KEY-089). Served
+/// beside 0.2 (VTI-KEY-234). Its new `pin` evidence kind is a user
+/// verification the VTA checks for `vault/sign-trust-task/0.4`; as for every
+/// other kind, this VTA verifies none on a decision it executes, so a
+/// decision carrying one is refused (`evidenceInvalid`).
+pub const TASK_TASK_CONSENT_DECISION_0_3: &str = spec_uri!(
+    core,
+    vti_specs::task_consent::decision::v0_3::Payload,
+    "https://trusttasks.org/spec/task-consent/decision/0.3"
+);
+
 /// `consent/revoke/1.0` — an operator withdraws a standing grant, reverting the
 /// conversation to default-deny.
 pub const TASK_CONSENT_REVOKE_1_0: &str = "https://trusttasks.org/spec/consent/revoke/1.0";
@@ -5676,6 +5700,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_AUTH_PASSKEY_LOGIN_START_0_2,
     TASK_AUTH_PASSKEY_LOGIN_FINISH_0_2,
     TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7,
+    TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8,
     // Device slice
     TASK_DEVICE_REGISTER_0_2,
     TASK_DEVICE_HEARTBEAT_0_3,
@@ -5947,6 +5972,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_CONSENT_REQUEST_1_0,
     TASK_CONSENT_DECISION_1_0,
     TASK_TASK_CONSENT_DECISION_0_2,
+    TASK_TASK_CONSENT_DECISION_0_3,
     TASK_CONSENT_REVOKE_1_0,
     TASK_CONSENT_LIST_1_1,
     TASK_CONSENT_APPROVER_SET_1_0,

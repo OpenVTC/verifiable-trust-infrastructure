@@ -153,6 +153,12 @@ type_uri = "https://trusttasks.org/spec/auth/oob/grant/0.4"
 digest = "sha256:25685b2387763531fca3e2abcfbbdd5bb12ee7dbaf75f3a5311a92812909c25c"
 
 [[task]]
+slug = "auth/oob/grant"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/auth/oob/grant/0.5"
+digest = "sha256:458dd30edb8081e63552e8970313b862d57125066008a917fb17b44cd808748b"
+
+[[task]]
 slug = "auth/oob/identify"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/auth/oob/identify/0.1"
@@ -229,6 +235,12 @@ slug = "auth/oob/respond"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/auth/oob/respond/0.4"
 digest = "sha256:f5358e66ddd363b261f62e28c25b80fc9cfe93c5df9efd76ec2877adb65b74af"
+
+[[task]]
+slug = "auth/oob/respond"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/auth/oob/respond/0.5"
+digest = "sha256:1393dca48639f8b0348ccfe9e6b045f7acdcda3c2e505600eddbb7834e0eba57"
 
 [[task]]
 slug = "auth/passkey/admin-list"
@@ -385,6 +397,12 @@ slug = "auth/step-up/approve-response"
 version = "0.7"
 type_uri = "https://trusttasks.org/spec/auth/step-up/approve-response/0.7"
 digest = "sha256:943b7d993ef1599ded1e939169efaa9d8c212f7f4547f6d61f64dca9cc10eff2"
+
+[[task]]
+slug = "auth/step-up/approve-response"
+version = "0.8"
+type_uri = "https://trusttasks.org/spec/auth/step-up/approve-response/0.8"
+digest = "sha256:f7ea472e3ba5f5b2c0ba865f0f5d1c131bb076c59cc03f0aed5f8cc0ead37174"
 
 [[task]]
 slug = "auth/step-up/approver/attest"
@@ -2073,6 +2091,12 @@ type_uri = "https://trusttasks.org/spec/task-consent/decision/0.2"
 digest = "sha256:d1b365601c48c1552ef3791c07225a23297c1f0b8f240b1102b8808c659d1740"
 
 [[task]]
+slug = "task-consent/decision"
+version = "0.3"
+type_uri = "https://trusttasks.org/spec/task-consent/decision/0.3"
+digest = "sha256:7b57803587f67a7b3db7f94adce6fdf1f48bd4ff59d31b7adc3a04e4f8093c6d"
+
+[[task]]
 slug = "task-consent/granted"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/task-consent/granted/0.1"
@@ -2209,6 +2233,12 @@ slug = "vault/sign-trust-task"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/vault/sign-trust-task/0.2"
 digest = "sha256:c8b8c45faee1afd9cdbe61ee1f26cc734c81e741caaacb57df0f6f0f50bc8acd"
+
+[[task]]
+slug = "vault/sign-trust-task"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/vault/sign-trust-task/0.4"
+digest = "sha256:49537cfcfadd7b9af5a0c2d0c4a44d2b64c51e4b1a37e52e6a055c26b9998617"
 
 [[task]]
 slug = "vault/upsert"

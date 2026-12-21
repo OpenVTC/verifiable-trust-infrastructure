@@ -762,13 +762,17 @@ When adding a flow, add it here and a line to the root index.
   1 and 2 responses are signed for `assertionMethod` in the attested exchange
   (`claim/0.2`, `prove/0.3`, `respond/0.3`, level 1 only) and for
   `authentication` by the key the community lists there in the operational
-  exchange (`claim/0.4`, `prove/0.6`, `respond/0.4`, every level); at key
+  exchange (`claim/0.4`, `prove/0.6`, `respond/0.4` or `0.5`, every level); at key
   assurance level 2 or 3 the attested exchange is refused as
   `unsupportedVersion` before anything changes (VTI-KEY-087) — never sign a
   sign-in reply through the VTA, and never serve the attested exchange at
-  level 2; `identify` is verified for `authentication`, `grant` for
-  `assertionMethod`, and `respond` takes only the grant version its `prove`
-  offered towards.
+  level 2; `identify` is verified for `authentication`, `grant` 0.3 / 0.4 for
+  `assertionMethod` and `grant` 0.5 for `authentication` — from an approver at
+  key level 2 or 3 only under its `operational` key (VTI-KEY-089, 234) — and
+  `respond` takes only the grant version its `prove` offered towards. A key
+  acting for someone (a console key, a portal sign-in key) is refused on every
+  grant, `approve-response` and `task-consent/decision`, in every version
+  (VTI-KEY-235, `helpers::acts_for_approver`).
 - **Invariants to preserve**: only an **active member** (live ACL entry, not
   expired/suspended/`application`, member record not removed) signs in, and
   that is re-read on every request and refresh — never trusted from the
