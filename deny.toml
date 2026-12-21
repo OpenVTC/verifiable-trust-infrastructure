@@ -469,6 +469,7 @@ skip = [
   { crate = "lock_api:<0.5", reason = "via dashmap, parking_lot, spin, spinning_top" },
   { crate = "redox_syscall:<0.9", reason = "via parking_lot_core" },
   { crate = "windows-sys:<0.61", reason = "via ring" },
+  { crate = "windows-link:<0.101", reason = "via chrono, jiff, parking_lot_core, windows-core, windows-sys, …; tokio 1.55 moved to 0.101 ahead of them" },
   { crate = "core-foundation:<0.10", reason = "via system-configuration" },
   { crate = "spin:<0.12", reason = "via flume, lazy_static, crc-fast" },
   { crate = "lru:<0.19", reason = "via ratatui-core" },
@@ -477,7 +478,6 @@ skip = [
   { crate = "num-bigint:<0.5", reason = "via ark-ec, ark-ff, ark-ff-macros, ark-serialize, …" },
   { crate = "ordered-float:<5", reason = "via serde-value" },
   { crate = "half:<2", reason = "via serde_cbor" },
-  { crate = "quick-xml:<0.42", reason = "via object_store" },
   { crate = "untrusted:<0.9", reason = "via aws-lc-rs" },
 
 ]
