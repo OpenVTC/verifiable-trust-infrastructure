@@ -891,12 +891,12 @@ async fn handle_update(
     )
     .await
     {
-        identity::abandon_authority(state, next.authority.as_ref()).await;
+        identity::abandon_authority(state, issued_now(&before, &next)).await;
         return app_error_to_reject(&doc, &e);
     }
     // Item 4: a narrowing applies at once — every read decides from the record.
     if let Err(e) = groups::put(state.directory.ks(), &next).await {
-        identity::abandon_authority(state, next.authority.as_ref()).await;
+        identity::abandon_authority(state, issued_now(&before, &next)).await;
         return app_error_to_reject(&doc, &e);
     }
     identity::confirm_authority(state, next.authority.as_ref()).await;
@@ -3120,4 +3120,15 @@ async fn handle_bindings_list(
         ),
         Err(e) => app_error_to_reject(&doc, &e),
     }
+}
+
+/// The authority an update issued, if it issued one: only that may be abandoned when the
+/// update is not stored. An authority carried over unchanged is the group's in force.
+fn issued_now<'a>(
+    before: &groups::Group,
+    next: &'a groups::Group,
+) -> Option<&'a groups::Authority> {
+    next.authority
+        .as_ref()
+        .filter(|a| before.authority.as_ref() != Some(*a))
 }

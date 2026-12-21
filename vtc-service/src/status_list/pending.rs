@@ -287,13 +287,13 @@ async fn issued_revocation_slots(owners: SlotOwners<'_>) -> Result<HashSet<u32>,
             slots.insert(identity.authority.status_list_index);
         }
         // A ticket's slot is reserved and recorded on its registration before the
-        // ticket is signed.
-        slots.extend(
-            crate::community_events::registrations_of(owners.events, &event.event_id)
-                .await?
-                .into_iter()
-                .filter_map(|r| r.ticket_slot),
-        );
+        // ticket is signed, and its owner moves to the stored ticket once the ticket
+        // is kept (`tickets::keep` clears `ticket_slot`): either names it. Every
+        // other owner keeps its slot in the one field it was stored in.
+        for r in crate::community_events::registrations_of(owners.events, &event.event_id).await? {
+            slots.extend(r.ticket_slot);
+            slots.extend(r.ticket.map(|t| t.status_list_index));
+        }
     }
     Ok(slots)
 }
@@ -467,11 +467,23 @@ mod tests {
         reg.event_id = ev.event_id.clone();
         reg.ticket_slot = Some(ticket_slot);
         ce::put_registration(&f.events, &reg).await.unwrap();
+        // A ticket stored before its slot was confirmed: the owner moved from
+        // `ticketSlot` to the ticket.
+        let stored_slot = reserve_one(&f.lists).await;
+        let mut stored = ce::tests::reg("r2", ce::RegStatus::Going, 0, 0);
+        stored.event_id = ev.event_id.clone();
+        stored.ticket = Some(ce::Ticket {
+            credential: serde_json::json!({}),
+            valid_until: now,
+            status_list_index: stored_slot,
+            revoked: false,
+        });
+        ce::put_registration(&f.events, &stored).await.unwrap();
 
         let outcome = sweep_of(&f).await;
-        assert_eq!((outcome.settled, outcome.kept), (2, 0));
+        assert_eq!((outcome.settled, outcome.kept), (3, 0));
         let after = row(&f.lists).await;
-        for owned in [ticket_slot, identity_slot] {
+        for owned in [ticket_slot, identity_slot, stored_slot] {
             assert!(
                 !after.is_set(owned as usize),
                 "an owned slot is not revoked"

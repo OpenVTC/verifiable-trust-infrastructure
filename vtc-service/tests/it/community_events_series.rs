@@ -949,6 +949,74 @@ async fn a_split_never_shares_a_recorded_ticket_slot() {
     assert_eq!(copied[0].ticket_slot, None, "the copy does not share it");
 }
 
+/// R2.1: a registration moved by a split (registered for one occurrence) never takes its
+/// recorded ticket slot along: the original gives it up as no longer owed — its bit set, since
+/// the VTA may have signed a ticket naming it — and the moved one is issued in a slot of its own.
+#[tokio::test]
+async fn a_split_moving_a_registration_gives_up_its_recorded_slot() {
+    let tv = community().await;
+    vtc_service::status_list::ensure_initial(
+        &tv.state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+        "https://vtc.example.com/v1/status-lists/revocation".to_string(),
+    )
+    .await
+    .unwrap();
+    let chair = admin(&tv).await;
+    let alice = member(&tv).await;
+    let id = published(&tv, &chair, weekly(-14, 6, "occurrence")).await;
+    let (status, doc) = call(
+        &tv,
+        &alice,
+        &uri("registrations/register"),
+        json!({ "eventId": id, "occurrence": nth(-14, 4), "status": "going" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let ks = &tv.state.events_ks;
+    let mut reg = vtc_service::community_events::registrations_of(ks, &id)
+        .await
+        .unwrap()
+        .remove(0);
+    reg.ticket_slot = Some(77);
+    vtc_service::community_events::put_registration(ks, &reg)
+        .await
+        .unwrap();
+
+    let (status, doc) = call(
+        &tv,
+        &chair,
+        &uri("series/split"),
+        json!({ "eventId": id, "from": nth(-14, 3) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let next_id = payload(&doc)["continuation"]["eventId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        vtc_service::community_events::registrations_of(ks, &id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "moved"
+    );
+    let moved = vtc_service::community_events::registrations_of(ks, &next_id)
+        .await
+        .unwrap();
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].ticket_slot, None, "the slot does not move with it");
+    let list = vtc_service::status_list::get_state(
+        &tv.state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(list.is_set(77), "given up: its bit is set");
+}
+
 // ─── anonymous registration (experimental) ───────────────────────────────
 
 /// VTI-EVT-210, 211, 216, 217: an `anonymous` event is refused where its audience cannot be

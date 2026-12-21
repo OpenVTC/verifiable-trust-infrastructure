@@ -4999,12 +4999,21 @@ async fn handle_split(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTas
         copy.event_id = next.event_id.clone();
         copy.occurrence = target;
         copy.ticket = None;
-        // A slot recorded for an owed ticket has one owner. A registration moved
-        // takes it with it (the original goes below); one copied leaves it with
-        // the original, or both would issue into it and a revocation of either
-        // would revoke the other's ticket.
-        if reg.occurrence.is_none() {
-            copy.ticket_slot = None;
+        // A slot recorded for an owed ticket has one owner, and never passes to
+        // another registration: one copied leaves it with the original, and a moved
+        // one's original gives it up as no longer owed (bit set, since the VTA may
+        // have signed a ticket naming it) before anything is written — an issue in
+        // flight for the original then stores nothing live in it, and a failed
+        // removal below leaves no second registration recording it. The copy is
+        // issued in a slot of its own.
+        copy.ticket_slot = None;
+        if reg.occurrence.is_some()
+            && let Some(slot) = reg.ticket_slot
+        {
+            tri!(&doc, ce::tickets::keep_unowed_slot(state, slot).await);
+            let mut given_up = reg.clone();
+            given_up.ticket_slot = None;
+            tri!(&doc, ce::put_registration(ks, &given_up).await);
         }
         copy.event_sequence = 0;
         copy.updated_at = now;

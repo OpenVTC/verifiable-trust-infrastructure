@@ -380,7 +380,7 @@ pub async fn sweep(state: &AppState, now: SystemTime) -> Result<(usize, usize), 
             }
             match reg.ticket.as_ref() {
                 Some(t) if !t.revoked && (cancelled || !going) => {
-                    if revoke_held(state, &reg, now).await? {
+                    if revoke_held(state, &reg, ev.tickets && live, now).await? {
                         revoked += 1;
                     }
                 }
@@ -423,9 +423,13 @@ pub async fn sweep(state: &AppState, now: SystemTime) -> Result<(usize, usize), 
 
 /// Revoke the live ticket `reg` holds, as the registration is now: re-read under the
 /// events' write lock, so what another writer changed since the pass read it stands.
+///
+/// Only while it is still not owed: a registrant going again since the pass read the
+/// registration keeps the ticket they hold.
 async fn revoke_held(
     state: &AppState,
     reg: &Registration,
+    event_issues: bool,
     now: SystemTime,
 ) -> Result<bool, AppError> {
     let ks = &state.events_ks;
@@ -433,6 +437,9 @@ async fn revoke_held(
     let Some(mut fresh) = super::get_registration(ks, &reg.event_id, &reg.slot()).await? else {
         return Ok(false);
     };
+    if event_issues && fresh.status == RegStatus::Going {
+        return Ok(false);
+    }
     let Some(t) = fresh.ticket.as_mut().filter(|t| !t.revoked) else {
         return Ok(false);
     };
@@ -443,15 +450,16 @@ async fn revoke_held(
 }
 
 /// `reg` records a slot for a ticket it no longer owes: kept as an ambiguous failure keeps
-/// one (`status_list::settle_unissued`: bit set, counted in `keptSlots`, alerted), since the
-/// VTA may have signed a ticket naming it, and the record cleared.
+/// one (bit set, never handed out again, counted in `keptSlots`, alerted), since the VTA may
+/// have signed a ticket naming it, and only then is the record cleared. A flip that fails
+/// leaves the record, so the next pass tries again: the slot was confirmed when it was
+/// recorded, so nothing else would ever revoke it.
 async fn settle_unowed_slot(
     state: &AppState,
     reg: &Registration,
     event_issues: bool,
 ) -> Result<(), AppError> {
     let ks = &state.events_ks;
-    let purpose = affinidi_status_list::StatusPurpose::Revocation;
     let _guard = super::WRITE_LOCK.lock().await;
     let Some(mut fresh) = super::get_registration(ks, &reg.event_id, &reg.slot()).await? else {
         return Ok(());
@@ -460,21 +468,139 @@ async fn settle_unowed_slot(
         // Going again since the pass read it: still owed.
         return Ok(());
     }
-    let Some(slot) = fresh.ticket_slot.take() else {
+    let Some(slot) = fresh.ticket_slot else {
         return Ok(());
     };
-    let Some(list) = status_list::get_state(&state.status_lists_ks, purpose.clone()).await? else {
-        return Err(AppError::Internal(
-            "the revocation status list is not initialised".into(),
-        ));
-    };
-    status_list::settle_unissued(
-        &state.status_lists_ks,
-        purpose,
-        slot,
-        &list.list_credential_id,
-        true,
-    )
-    .await;
+    keep_unowed_slot(state, slot).await?;
+    fresh.ticket_slot = None;
     super::put_registration(ks, &fresh).await
+}
+
+/// Set `slot`'s bit and mark it kept, in one write under the list's lock. A failure is
+/// returned, never only logged: the caller keeps its record of the slot until it lands.
+pub(crate) async fn keep_unowed_slot(state: &AppState, slot: u32) -> Result<(), AppError> {
+    let purpose = affinidi_status_list::StatusPurpose::Revocation;
+    let kept_slots =
+        status_list::with_locked(&state.status_lists_ks, purpose.clone(), move |row| {
+            if slot as usize >= row.assigned.len() {
+                return Err(AppError::Internal(format!(
+                    "status-list slot {slot} is outside the list"
+                )));
+            }
+            let was_set = row.is_set(slot as usize);
+            status_list::flip(row, slot, true)
+                .map_err(|e| AppError::Internal(format!("flip status-list bit {slot}: {e}")))?;
+            row.assigned[slot as usize] = true;
+            if !was_set {
+                row.kept_slots += 1;
+            }
+            row.pending.retain(|p| *p != slot);
+            Ok(row.kept_slots)
+        })
+        .await?;
+    tracing::warn!(
+        security_alert = true,
+        event = "status_list_slot_kept",
+        purpose = %purpose,
+        slot,
+        kept_slots,
+        "a ticket's recorded status-list slot is no longer owed and the VTA may have signed a \
+         ticket naming it: its bit is set, so any such ticket reads as revoked, and the slot \
+         is never handed out again"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::community_events as ce;
+
+    async fn community() -> crate::test_support::TestVtc {
+        let tv = crate::test_support::TestVtc::builder().build().await;
+        status_list::ensure_initial(
+            &tv.state.status_lists_ks,
+            affinidi_status_list::StatusPurpose::Revocation,
+            "https://vtc.example.com/v1/status-lists/revocation".to_string(),
+        )
+        .await
+        .unwrap();
+        tv
+    }
+
+    fn held(slot: u32) -> Ticket {
+        Ticket {
+            credential: serde_json::json!({}),
+            valid_until: SystemTime::now(),
+            status_list_index: slot,
+            revoked: false,
+        }
+    }
+
+    /// VTI-EVT-172: the revoke arm re-reads the registration under the lock, and a registrant
+    /// going again since the pass read it keeps the ticket they hold.
+    #[tokio::test]
+    async fn a_registrant_going_again_before_the_revoke_keeps_the_ticket() {
+        let tv = community().await;
+        let ks = &tv.state.events_ks;
+        let mut reg = ce::tests::reg("r1", RegStatus::Going, 0, 0);
+        reg.ticket = Some(held(3));
+        ce::put_registration(ks, &reg).await.unwrap();
+        // What the pass read: not going.
+        let mut stale = reg.clone();
+        stale.status = RegStatus::Withdrawn;
+
+        let revoked = revoke_held(&tv.state, &stale, true, SystemTime::now())
+            .await
+            .unwrap();
+        assert!(!revoked);
+        let fresh = ce::get_registration(ks, &reg.event_id, &reg.slot())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!fresh.ticket.unwrap().revoked);
+
+        // Once it is not owed, it is revoked.
+        let revoked = revoke_held(&tv.state, &stale, false, SystemTime::now())
+            .await
+            .unwrap();
+        assert!(revoked);
+    }
+
+    /// R2.1: a recorded slot no longer owed is cleared only once its bit is set. A flip that
+    /// fails (here a slot the list cannot hold) leaves the record for the next pass.
+    #[tokio::test]
+    async fn an_unowed_slot_whose_flip_fails_stays_recorded() {
+        let tv = community().await;
+        let ks = &tv.state.events_ks;
+        let mut reg = ce::tests::reg("r1", RegStatus::Withdrawn, 0, 0);
+        reg.ticket_slot = Some(u32::MAX);
+        ce::put_registration(ks, &reg).await.unwrap();
+
+        assert!(settle_unowed_slot(&tv.state, &reg, true).await.is_err());
+        let fresh = ce::get_registration(ks, &reg.event_id, &reg.slot())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.ticket_slot, Some(u32::MAX), "kept for the next pass");
+
+        let mut ok = fresh;
+        ok.ticket_slot = Some(5);
+        ce::put_registration(ks, &ok).await.unwrap();
+        settle_unowed_slot(&tv.state, &ok, true).await.unwrap();
+        let fresh = ce::get_registration(ks, &ok.event_id, &ok.slot())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.ticket_slot, None);
+        let row = status_list::get_state(
+            &tv.state.status_lists_ks,
+            affinidi_status_list::StatusPurpose::Revocation,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(row.is_set(5));
+        assert!(row.assigned[5]);
+    }
 }
