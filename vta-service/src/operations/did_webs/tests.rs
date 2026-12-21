@@ -501,6 +501,12 @@ async fn a_key_role_did_webs_has_distinct_role_keys_found_by_role() {
     let keys = crate::self_keys::self_keys(&created.did, None, Some(&f.ts.webs_ks)).await;
     assert_eq!(keys.signing.record_id, attestation);
     assert_eq!(keys.authentication.record_id, operational);
+    // Its summary's level is the key-role identity's, read off its document
+    // (VTI-KEY-194), not level 1.
+    assert_eq!(
+        super::bindings::assurance_level(&stored).unwrap(),
+        vta_sdk::key_assurance::KeyAssuranceLevel::RoleSeparated
+    );
 }
 
 /// S6 decision 3: setup mints a VTA's did:webs without its host, and the
@@ -1167,6 +1173,10 @@ async fn a_did_webs_without_key_roles_has_no_role_keys() {
     let published = host.published.lock().unwrap().clone();
     let doc = document(&created.did, &published[0].1);
     assert!(doc.get("keyRoles").is_none(), "{doc}");
+    assert_eq!(
+        super::bindings::assurance_level(&record(&f, &created.did).await).unwrap(),
+        vta_sdk::key_assurance::KeyAssuranceLevel::SingleKey
+    );
 }
 
 // ── Update, rotate, delete ────────────────────────────────────────────────

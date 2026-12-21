@@ -1310,6 +1310,7 @@ async fn handle_book(state: &AppState, ctx: &JoinAuthCtx, doc: Doc) -> TrustTask
             persona: false,
             checked_in: None,
             ticket: None,
+            ticket_slot: None,
             occurrence: None,
             occurrence_check_ins: Default::default(),
             status,

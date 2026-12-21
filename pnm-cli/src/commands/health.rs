@@ -4,6 +4,9 @@
 //!   - VTA: DID, resolution, advertised mode (REST / DIDComm / both)
 //!   - Authentication: token freshness against the resolved REST URL
 //!   - Mediator + DIDComm pings: trust-ping over the configured mediator
+//!   - Crypto: key assurance, posture and post-quantum protection of the VTA
+//!     and mediator DIDs, and of each leg this run used (informational — it
+//!     never makes the run unhealthy; see `health_crypto`)
 //!
 //! Sections are intentionally individually fault-tolerant — a failure
 //! in one row never aborts the rest, since the operator's most common
@@ -13,6 +16,7 @@ use vta_cli_common::render::{CYAN, DIM, GREEN, RED, RESET, YELLOW, print_section
 use vta_sdk::client::VtaClient;
 
 use crate::auth;
+use crate::commands::health_crypto::{self, CryptoSummary};
 
 /// `println!` that stays quiet when the caller asked for JSON — the
 /// document is emitted once at the end instead.
@@ -93,6 +97,13 @@ pub(crate) async fn run(
     // `~/.config/pnm/config.toml`'s `resolver_url` at startup).
     let did_resolver = vta_sdk::resolver::shared_did_resolver_from_env().await.ok();
 
+    // The documents resolved below, kept for the Crypto section so it adds no
+    // resolution of its own.
+    let mut vta_doc: Option<affinidi_did_common::Document> = None;
+    let mut mediator_doc: Option<affinidi_did_common::Document> = None;
+    let mut crypto = CryptoSummary::default();
+    let upgrade_available = dids_upgrade_command_available();
+
     // ── VTA ────────────────────────────────────────────────────────
     report.section("vta", "VTA");
 
@@ -118,6 +129,7 @@ pub(crate) async fn run(
                                     "                {DIM}claims (unverified): {claim}{RESET}"
                                 );
                             }
+                            vta_doc = Some(resolved.doc);
                         }
                         Err(e) => {
                             report.record("resolution", false, Some(e.to_string()));
@@ -146,18 +158,13 @@ pub(crate) async fn run(
     // `[vta] url = "..."` in pnm config) is still the only thing that can light
     // up the REST rows when the DID document doesn't advertise REST itself.
     // Uses the shared cached resolver rather than spinning up its own.
-    let caps = match (
-        session.as_ref().and_then(|s| s.vta_did.as_deref()),
-        did_resolver.as_ref(),
-    ) {
-        (Some(vta_did), Some(resolver)) => resolver
-            .resolve(vta_did)
-            .await
-            .ok()
-            .and_then(|r| serde_json::to_value(&r.doc).ok())
-            .map(|doc| vta_sdk::protocol::matching::ServiceCapabilities::from_did_document(&doc)),
-        _ => None,
-    };
+    let caps = vta_doc
+        .as_ref()
+        .and_then(|doc| serde_json::to_value(doc).ok())
+        .map(|doc| vta_sdk::protocol::matching::ServiceCapabilities::from_did_document(&doc));
+    crypto.vta = vta_doc
+        .as_ref()
+        .map(|doc| health_crypto::summarize_party(doc, upgrade_available));
 
     let has_vta_did = session
         .as_ref()
@@ -298,6 +305,21 @@ pub(crate) async fn run(
     // `vta_sdk::acl_setup`'s module docs say the SDK avoids.
     let session = auth::loaded_session(keyring_key).or(session);
 
+    // pnm's own identity, and its document for the DIDComm envelope decision.
+    // A did:key or did:peer resolves locally — no network.
+    let client_doc = match (session.as_ref(), did_resolver.as_ref()) {
+        (Some(info), Some(resolver)) => {
+            let doc = resolver.resolve(&info.client_did).await.ok().map(|r| r.doc);
+            crypto.client = Some(health_crypto::client_crypto(
+                &info.client_did,
+                auth::store().is_post_quantum(keyring_key),
+                doc.as_ref(),
+            ));
+            doc
+        }
+        _ => None,
+    };
+
     // ── Deployment ─────────────────────────────────────────────────
     // The VTA's own report on itself, over whichever transport it speaks:
     // `vta/health/details` (the public flags) and `vta/restore/status` (version
@@ -305,7 +327,10 @@ pub(crate) async fn run(
     // `GET /health/details`. The client is shut down before the mediator probe
     // below, which opens its own socket for the same DID — the mediator allows
     // one per DID.
-    if session.is_some() && (effective_rest_url.is_some() || advertises_messaging) {
+    if session.is_some()
+        && (effective_rest_url.is_some() || advertises_messaging)
+        && !vta_cli_common::render::is_json_output()
+    {
         print_section("Deployment");
         match auth::connect(
             url_override,
@@ -384,7 +409,12 @@ pub(crate) async fn run(
                 // Resolve mediator DID document (uses cached resolver)
                 if let Some(ref resolver) = did_resolver {
                     match resolver.resolve(&mediator_did).await {
-                        Ok(_) => {
+                        Ok(resolved) => {
+                            crypto.mediator = Some(health_crypto::summarize_party(
+                                &resolved.doc,
+                                upgrade_available,
+                            ));
+                            mediator_doc = Some(resolved.doc);
                             let method = mediator_did
                                 .strip_prefix("did:")
                                 .and_then(|s| s.split(':').next())
@@ -402,15 +432,23 @@ pub(crate) async fn run(
                 // Set up a single DIDComm session and reuse for both pings
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(15),
-                    vta_sdk::session::TrustPingSession::new(
-                        &info.client_did,
-                        &info.private_key_multibase,
-                        &mediator_did,
-                    ),
+                    auth::store().trust_ping_session(keyring_key, &mediator_did),
                 )
                 .await
                 {
                     Ok(Ok(session)) => {
+                        crypto.legs.push(health_crypto::didcomm_leg(
+                            "didcomm-mediator",
+                            "mediator",
+                            client_doc.as_ref(),
+                            mediator_doc.as_ref(),
+                        ));
+                        crypto.legs.push(health_crypto::didcomm_leg(
+                            "didcomm-vta",
+                            "VTA",
+                            client_doc.as_ref(),
+                            vta_doc.as_ref(),
+                        ));
                         // Open this client's own mediator account (allow-all)
                         // over the session's live socket before the forwarded
                         // VTA trust-ping. A freshly bootstrapped or rotated
@@ -510,6 +548,11 @@ pub(crate) async fn run(
         && let Some(vta_did) = info.vta_did.as_deref()
     {
         report.section("vta-tsp", "VTA TSP");
+        #[cfg(feature = "tsp")]
+        crypto.legs.push(health_crypto::tsp_leg(
+            vta_doc.as_ref(),
+            client_doc.as_ref(),
+        ));
         // `--fresh`: probe from a throwaway `did:key` minted right here. A DID
         // that did not exist until this instant can hold no pre-existing TSP
         // relationship, so a successful cold *send* is an unambiguous
@@ -526,8 +569,10 @@ pub(crate) async fn run(
             );
             hprintln!("  {CYAN}{:<13}{RESET} {fresh_did}", "Probe DID");
             tsp_probe(
-                &fresh_did,
-                &fresh_key,
+                ProbeIdentity::Fresh {
+                    did: &fresh_did,
+                    private_key_multibase: &fresh_key,
+                },
                 tsp_mediator,
                 vta_did,
                 true,
@@ -536,8 +581,7 @@ pub(crate) async fn run(
             .await;
         } else {
             tsp_probe(
-                &info.client_did,
-                &info.private_key_multibase,
+                ProbeIdentity::Session { keyring_key },
                 tsp_mediator,
                 vta_did,
                 false,
@@ -556,11 +600,30 @@ pub(crate) async fn run(
         hprintln!("  {RED}✗{RESET} no checks ran — is a VTA configured? (`pnm vta list`)");
     }
 
+    // ── Crypto ─────────────────────────────────────────────────────
+    // Informational: nothing here is recorded as a check, so a classical
+    // deployment never turns `healthy` false.
+    if !crypto.is_empty() && !vta_cli_common::render::is_json_output() {
+        print_section("Crypto");
+        for line in health_crypto::render_lines(&crypto) {
+            println!("{line}");
+        }
+    }
+
     if vta_cli_common::render::is_json_output() {
-        vta_cli_common::render::print_json(&serde_json::json!({
+        let mut doc = serde_json::json!({
             "healthy": report.healthy(),
             "checks": report.checks,
-        }))?;
+        });
+        if !crypto.is_empty() {
+            doc["crypto"] = serde_json::to_value(&crypto)?;
+        }
+        vta_cli_common::render::print_json(&doc)?;
+    } else if !report.checks.is_empty() {
+        print_section("Checks");
+        for line in checks_table(&report.checks) {
+            println!("{line}");
+        }
     }
 
     // The rows above are printed whether they passed or not; without this
@@ -579,6 +642,53 @@ pub(crate) async fn run(
     }
 
     Ok(())
+}
+
+/// Whether this build of pnm has `pnm did-mgmt dids upgrade` (the
+/// `vta/dids/upgrade` task). Read from the clap tree, so a hint never names a
+/// command this binary would refuse.
+fn dids_upgrade_command_available() -> bool {
+    use clap::CommandFactory;
+    crate::cli::Cli::command()
+        .find_subcommand("did-mgmt")
+        .and_then(|c| c.find_subcommand("dids"))
+        .and_then(|c| c.find_subcommand("upgrade"))
+        .is_some()
+}
+
+/// The checks as a table: section, check, ok, detail.
+fn checks_table(checks: &[Check]) -> Vec<String> {
+    let w_section = checks
+        .iter()
+        .map(|c| c.section.len())
+        .chain(["section".len()])
+        .max()
+        .unwrap_or(0);
+    let w_name = checks
+        .iter()
+        .map(|c| c.name.len())
+        .chain(["check".len()])
+        .max()
+        .unwrap_or(0);
+    let mut out = vec![format!(
+        "  {DIM}{:<w_section$}  {:<w_name$}  {:<2}  detail{RESET}",
+        "section", "check", "ok"
+    )];
+    for c in checks {
+        let mark = if c.ok {
+            format!("{GREEN}✓{RESET} ")
+        } else {
+            format!("{RED}✗{RESET} ")
+        };
+        let line = format!(
+            "  {:<w_section$}  {:<w_name$}  {mark}  {}",
+            c.section,
+            c.name,
+            c.detail.as_deref().unwrap_or("")
+        );
+        out.push(line.trim_end().to_string());
+    }
+    out
 }
 
 /// Ping `target` twice through `session`, discarding the first and returning the
@@ -605,19 +715,30 @@ async fn steady_ping(
 /// routed send). Compiled only with the `tsp` feature.
 #[cfg(feature = "tsp")]
 async fn tsp_probe(
-    client_did: &str,
-    private_key_multibase: &str,
+    identity: ProbeIdentity<'_>,
     mediator_did: &str,
     vta_did: &str,
     cold: bool,
     report: &mut Report,
 ) {
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(15),
-        vta_sdk::session::TspPingSession::new(client_did, private_key_multibase, mediator_did),
-    )
-    .await
-    {
+    let open = async {
+        match identity {
+            ProbeIdentity::Fresh {
+                did,
+                private_key_multibase,
+            } => {
+                vta_sdk::session::TspPingSession::new(did, private_key_multibase, mediator_did)
+                    .await
+            }
+            // The session's own identity, did:key or post-quantum did:peer.
+            ProbeIdentity::Session { keyring_key } => {
+                auth::store()
+                    .tsp_ping_session(keyring_key, mediator_did)
+                    .await
+            }
+        }
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(15), open).await {
         Ok(Ok(mut session)) => {
             if cold {
                 // The cold routed SEND is the whole §3 test here — no reply wait,
@@ -694,13 +815,24 @@ async fn tsp_probe(
     }
 }
 
+/// Whose identity a TSP probe speaks as: a throwaway `did:key` (`--fresh`),
+/// or the stored session's own, which may be a post-quantum did:peer.
+enum ProbeIdentity<'a> {
+    Fresh {
+        did: &'a str,
+        private_key_multibase: &'a str,
+    },
+    Session {
+        keyring_key: &'a str,
+    },
+}
+
 /// Without the `tsp` feature the probe machinery isn't compiled in; note that
 /// TSP is advertised but not exercised so the operator isn't misled into
 /// thinking the transport was tested.
 #[cfg(not(feature = "tsp"))]
 async fn tsp_probe(
-    _client_did: &str,
-    _private_key_multibase: &str,
+    _identity: ProbeIdentity<'_>,
     _mediator_did: &str,
     _vta_did: &str,
     _cold: bool,

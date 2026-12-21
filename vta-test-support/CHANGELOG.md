@@ -2,6 +2,54 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.29.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.28.0...vta-test-support-v0.29.0) — 2026-12-20
+
+
+### Added
+
+- **vta-cli-common**: Pnm vta tasks and cnm community tasks list and check served Trust Tasks ([#3421](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3421))
+
+Operators had no way to confirm what a node supports before relying on a task such as `rooms/owner/retire/0.1` or `vta/dids/attest/0.1`. This adds a discovery command to both CLIs, implemented once in `vta-cli-common`.
+
+  ## What it does
+
+  - `pnm vta tasks` lists every Trust Task the VTA serves, grouped by family (the slug's parent, e.g. `rooms/owner`), with the versions served for each slug.
+  - `pnm vta tasks --check <type>` can be repeated. A versioned query (`rooms/owner/retire/0.1`) reports served or missing. A bare slug (`rooms/owner/retire`) lists the versions served, and counts as missing only when no version is served. Any missing check exits `3` (`NOT_FOUND`); a malformed check exits `4` (`CONFIG`). Both CLIs validate checks before connecting, so the session state does not matter. A host without its scheme, or a bare version, counts as malformed.
+  - Queries can be the short form or the full Type URI. A `#response` fragment and a leading `spec/` are ignored.
+  - `--json`, or a stdout that is not a terminal (the existing global convention), prints `{"node","frameworkVersion","tasks":[{slug,family,versions}],"other":[]}` or `{"node","frameworkVersion","checks":[{query,typeUri,version,served,servedVersions}]}`. `other` is always present.
+  - `cnm community tasks [--check …]` does the same for the community's VTC. Like `cnm audit` and `cnm access`, it signs as the profile's identity, addresses the VTC (`--vtc-did`, else the profile's), and uses the transport `--transport` picks.
+
+  ## Discovery and authorization
+
+  - **VTA:** the command reuses `VtaClient::supported_trust_tasks` (`trust-task-discovery/0.3`). The VTA answers any authenticated caller from its dispatch table, so `pnm vta tasks` uses the normal authenticated connection (`requires_auth` now includes it). With the HCP provider on, the VTA tells an identity its ACL does not know only the tasks that identity may invoke.
+  - **VTC:** the command reuses `VtcClient::discover` (`trust-task-discovery/0.4`) and `vtc_client::supported_type_uris`. The VTC answers callers it can identify.
+  - No wire types were written by hand.
+
+  ## Operator-error pointers
+
+  - When `pnm` gets a `VtaError::UnsupportedTaskType` (the VTA's `unsupportedType`/`unsupportedVersion`), it now prints `See which versions this VTA serves: pnm vta tasks --check <slug>`. `cnm` is unchanged, because it has no VTA-side command.
+  - The refusal in `cnm rooms` for a task the VTC does not serve now points at `cnm community tasks`.
+
+  ## Compatibility
+
+  Additive only. The new module in `vta-cli-common` is public. The new enum variants are in the binaries' private CLI enums, so no published public enum changed.
+
+  ## Tests
+
+  - `vta-cli-common` `commands::tasks` (10 tests): query normalisation and refusal, catalog ordering (`0.10` after `0.9`), family grouping, list rendering, served/missing/bare-slug checks, JSON shapes, and exit codes. Plus `render` (hint wording) and `exit` (the new typed errors).
+  - `vta-test-support/tests/cli_tasks.rs`: `cmd_vta_tasks` against a real `MockVta`. It lists, checks served queries in both URI forms and as a bare slug, and checks that missing queries fail with exit `3`.
+  - Parse and auth tests for `pnm vta tasks` and `cnm community tasks`.
+
+  ## Docs
+
+  - `pnm-cli/README.md` (VTA Management)
+  - `cnm-cli/README.md` (Communities)
+
+
+
+## [0.28.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.26.0...vta-test-support-v0.28.0) — 2026-12-18
+
+
 ## [0.26.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vta-test-support-v0.25.0...vta-test-support-v0.26.0) — 2026-12-17
 
 

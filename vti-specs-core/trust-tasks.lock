@@ -96,13 +96,19 @@ digest = "sha256:782704134b987d5a77e6e5cad2ff1e530e598b88e88e8bc75632bf7b7b1970a
 slug = "auth/authenticate"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/authenticate/0.3"
-digest = "sha256:98bc93f224f38b7312b664209fab979cc59d7dafa40fd97632e0ad9e57f01da6"
+digest = "sha256:8f619d3d2e9af0756a59a18867e8eb04098dde04749df26d037fd674668ac014"
 
 [[task]]
 slug = "auth/authenticate"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/auth/authenticate/0.4"
-digest = "sha256:46c3605a7f0ba0824168c5a523471fae496eeb03cb002b69fe3926aeffef8b37"
+digest = "sha256:1425d3b2e49ae56f73a8bdbee934c0677300b546d367890ac7463a2901165c10"
+
+[[task]]
+slug = "auth/authenticate"
+version = "0.5"
+type_uri = "https://trusttasks.org/spec/auth/authenticate/0.5"
+digest = "sha256:f83614d7c5fd73ae0fc01820ceb9d42940e1113844b4caa33b3dc011f04b8d34"
 
 [[task]]
 slug = "auth/challenge"
@@ -127,6 +133,12 @@ slug = "auth/oob/claim"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/oob/claim/0.3"
 digest = "sha256:9a413738e01f1868e5ed34526c157a284ce7aa8ff88847c145b00cbff0b92036"
+
+[[task]]
+slug = "auth/oob/claim"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/auth/oob/claim/0.4"
+digest = "sha256:f0d6375bff90a183851bc7b702f2f4112487ce8beb695b6be53c7e2722cd6230"
 
 [[task]]
 slug = "auth/oob/grant"
@@ -169,6 +181,12 @@ slug = "auth/oob/prove"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/auth/oob/prove/0.5"
 digest = "sha256:2319d38ddaa0d2a176997132c794f4317a4b73d3f9aa89305fc182b23caa20ca"
+
+[[task]]
+slug = "auth/oob/prove"
+version = "0.6"
+type_uri = "https://trusttasks.org/spec/auth/oob/prove/0.6"
+digest = "sha256:633dae63f1d599dfb0efdf82f525a68f9398eb01903a2a3ae8c4f1562ddf288c"
 
 [[task]]
 slug = "auth/oob/redeem"
@@ -288,13 +306,19 @@ digest = "sha256:eed9dc0142dcadafe56e256db4532c946a6e3c7f032c97832b619db1f295434
 slug = "auth/revoke-session"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/auth/revoke-session/0.2"
-digest = "sha256:7875818a79abf7131188e90bb40864e4dc0d3fc6c0f6b7e7b6d0c70cf097098c"
+digest = "sha256:177fbbddaddbdf7b542f2a7968ba3c2a582967d0152c4488db0e4c63f3b2b9ec"
 
 [[task]]
 slug = "auth/revoke-session"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/auth/revoke-session/0.3"
-digest = "sha256:2f534a41ca967f0d20d1e1cec6fe0b040a8d86326b4472081ef253350d3053e8"
+digest = "sha256:60aa4fe74b701ea9f6fb5a4b4b1c15a56845c5b24d475b2fc3968a6d58993d8a"
+
+[[task]]
+slug = "auth/revoke-session"
+version = "0.4"
+type_uri = "https://trusttasks.org/spec/auth/revoke-session/0.4"
+digest = "sha256:5d2caf515cbf72b1513ac19b668a508e95fb1ab5b6e07da505820c40dcc631bd"
 
 [[task]]
 slug = "auth/sessions/list"
@@ -1518,31 +1542,37 @@ digest = "sha256:27a79d6f46b76f4effcef7d92d55c7ecda52f77a0b1fce9d34d33bdc72af224
 slug = "keys/sign-document"
 version = "0.1"
 type_uri = "https://trusttasks.org/spec/keys/sign-document/0.1"
-digest = "sha256:bc51185dff8b5a18c4d9578134e703e1135fb28e7e1404930c241facaca35be5"
+digest = "sha256:e3c22e21fb661794e77d53b41046b5c0513982519d4094155ce7a213791fafda"
 
 [[task]]
 slug = "keys/sign-document"
 version = "0.2"
 type_uri = "https://trusttasks.org/spec/keys/sign-document/0.2"
-digest = "sha256:ed5d7bd5407070abdb745b2c48d8ac6c118cc3a55efbd9c1641da2ebdee4020d"
+digest = "sha256:395d5e62b6334c0fe2df7b59e8e18c2d0912cb652d4f5f44c88ffe6758bac6d7"
 
 [[task]]
 slug = "keys/sign-document"
 version = "0.3"
 type_uri = "https://trusttasks.org/spec/keys/sign-document/0.3"
-digest = "sha256:64721024f0f9ae73f153a811061980ba5b905a31791ea3a8fdb20cea75cb0c03"
+digest = "sha256:1507328a0bb65c172731732e7d5da8c6242e092d2a0594adbe1704f4c47f2e7c"
 
 [[task]]
 slug = "keys/sign-document"
 version = "0.4"
 type_uri = "https://trusttasks.org/spec/keys/sign-document/0.4"
-digest = "sha256:35f4d02506b0db4c9b8c723fa41fcfdcaed1bdd8b2ba1d81a8b5d7f0ab78dc75"
+digest = "sha256:0c05d6ddf7820cea6e1c2e029e0e25bdd7bf6ccf7a0fd447ee9b1b22055eb1eb"
 
 [[task]]
 slug = "keys/sign-document"
 version = "0.5"
 type_uri = "https://trusttasks.org/spec/keys/sign-document/0.5"
-digest = "sha256:e9ff4f15c1c431d6ec2977c7ae60b9291c2dd6f41d361c8b9ee469b411154429"
+digest = "sha256:966a26462bc067d920c3339cec283e0e037a79574c8b9cd27f160f3917e6ee4b"
+
+[[task]]
+slug = "keys/sign-document"
+version = "0.6"
+type_uri = "https://trusttasks.org/spec/keys/sign-document/0.6"
+digest = "sha256:85afc437a8459327e020bd72d9a60db950fdc093f4ce4ef4947a1ab99bb8f603"
 
 [[task]]
 slug = "keys/sign-http-message"

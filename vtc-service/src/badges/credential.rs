@@ -33,7 +33,7 @@ use super::{Award, Badge};
 use crate::credentials::vmc::CredentialStatusRef;
 use crate::groups::Group;
 use crate::groups::identity::{self, Failure};
-use crate::rooms::community::{HolderError, SIGN_TIMEOUT};
+use crate::rooms::community::HolderError;
 use crate::server::AppState;
 use crate::status_list;
 
@@ -199,14 +199,19 @@ pub fn document(
     doc
 }
 
+/// Held across reading, allocating and recording a holder's slot, so two issues
+/// for one holder never both allocate and leave one slot without its record.
+static HOLDER_SLOT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// The holder's slot in the community's revocation list for a badge they may show
-/// outside: the one they hold, else one allocated now and kept. Answers the
-/// `credentialStatus` to write.
+/// outside: the one they hold, else one allocated now and recorded before anything
+/// is signed. Answers the `credentialStatus` to write.
 async fn outside_status(
     state: &AppState,
     badge_id: &str,
     entry_id: &str,
 ) -> Result<Value, AppError> {
+    let _guard = HOLDER_SLOT_LOCK.lock().await;
     let held = super::holder_slot(&state.badges_ks, badge_id, entry_id).await?;
     let slot = status_list::with_locked(
         &state.status_lists_ks,
@@ -352,25 +357,16 @@ pub async fn issue(
     );
     let credential_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     document["id"] = json!(credential_id);
-    let answer = setup
-        .holder
-        .ask(
-            vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1,
-            json!({ "keyId": setup.community_key_id, "document": document }),
-            SIGN_TIMEOUT,
-        )
-        .await
-        .map_err(|e| Failure::Holder(e, None))?;
-    let signed: vta_sdk::protocols::key_management::sign_document::SignDocumentResponse =
-        serde_json::from_value(answer).map_err(|e| {
-            Failure::Holder(
-                HolderError::Unavailable(format!(
-                    "keys/sign-document answered a shape not its own: {e}"
-                )),
-                None,
-            )
-        })?;
-    let credential = Value::Object(signed.document);
+    // As the community, by its level (VTI-KEY-080, VTI-KEY-110).
+    let credential = crate::credentials::issuer::sign_held(
+        state,
+        &setup.holder,
+        &setup.community_did,
+        &setup.community_key_id,
+        document,
+    )
+    .await
+    .map_err(|e| Failure::Holder(e, None))?;
     // The one its holder's shares serve from now on, at the same locations
     // (`vtc/badges/awards/share` item 10).
     if let Some(entry) = &outside_entry {

@@ -337,6 +337,7 @@ pub(crate) async fn grant_locked(
         .credential_signer
         .as_ref()
         .ok_or_else(|| AppError::Internal("credential signer not configured".into()))?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
 
     let Some(member) = get_member(&state.members_ks, member_did)
         .await?
@@ -370,22 +371,6 @@ pub(crate) async fn grant_locked(
         });
     }
 
-    let (slot, list_credential_id) = status_list::with_locked(
-        &state.status_lists_ks,
-        affinidi_status_list::StatusPurpose::Revocation,
-        |row| {
-            let slot = status_list::allocate(row).ok_or_else(|| {
-                AppError::Internal(
-                    "revocation status list is full — cannot allocate a slot for a vetter grant"
-                        .into(),
-                )
-            })?;
-            Ok((slot, row.list_credential_id.clone()))
-        },
-    )
-    .await?;
-    let status_ref = CredentialStatusRef::revocation(list_credential_id, slot);
-
     let id = Uuid::new_v4();
     let credential_id = format!("urn:uuid:{id}");
     let seconds = validity_seconds.unwrap_or(DEFAULT_VETTER_GRANT_VALIDITY_SECONDS);
@@ -393,21 +378,54 @@ pub(crate) async fn grant_locked(
         return Err(AppError::Validation("validitySeconds is out of range".into()).into());
     }
     let validity = Duration::from_secs(seconds);
+
+    // The slot is reserved (R2.1): pending until the row naming it is stored,
+    // settled on a failure — released if the VTA signed nothing, kept (bit
+    // set) if it may have.
+    let signed_before = issuer.vta_signatures();
+    let Some(reservation) = status_list::pending::Reservation::try_take(
+        &state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+    )
+    .await?
+    else {
+        return Err(AppError::Internal(
+            "revocation status list is full — cannot allocate a slot for a vetter grant".into(),
+        )
+        .into());
+    };
+    let slot = reservation.slot();
+    let list_credential_id = reservation.list_credential_id().to_string();
+    let status_ref = CredentialStatusRef::revocation(list_credential_id.clone(), slot);
+
     // `role:vetter` at the community, `maxAttenuation` 0: who may vet is the
     // community's to decide personally (vtc/vetting/vetters/grant/0.1 step 4).
-    let credential = issue_role_action(
-        signer,
-        member_did,
-        VETTER_ROLE,
-        Some(&credential_id),
-        Some(&status_ref),
-        validity,
-    )
-    .await?;
-    // The row carries the credential's own window, so what the community
-    // counts against and what the member presents cannot disagree.
-    let valid_from = timestamp(&credential, "validFrom")?;
-    let valid_until = timestamp(&credential, "validUntil")?;
+    let issued: Result<_, TaskError> = async {
+        let credential = issue_role_action(
+            &issuer,
+            member_did,
+            VETTER_ROLE,
+            Some(&credential_id),
+            Some(&status_ref),
+            validity,
+        )
+        .await?;
+        // The row carries the credential's own window, so what the community
+        // counts against and what the member presents cannot disagree.
+        let valid_from = timestamp(&credential, "validFrom")?;
+        let valid_until = timestamp(&credential, "validUntil")?;
+        Ok((credential, valid_from, valid_until))
+    }
+    .await;
+    let (credential, valid_from, valid_until) = match issued {
+        Ok(x) => x,
+        Err(e) => {
+            reservation
+                .settle(issuer.vta_signatures() > signed_before)
+                .await;
+            return Err(e);
+        }
+    };
 
     let row = Endorsement {
         id,
@@ -423,7 +441,27 @@ pub(crate) async fn grant_locked(
         auto_granted: origin == GrantOrigin::Auto,
         credential: Some(credential.clone()),
     };
-    store_endorsement(&state.endorsements_ks, &row).await?;
+    // From here the row's write settles the slot: it completes even if the
+    // request is cancelled, and the boot sweep finds its owner.
+    reservation.hand_over();
+    if let Err(e) = store_endorsement(&state.endorsements_ks, &row).await {
+        // Signed and not recorded: kept, since the credential names it.
+        status_list::settle_unissued(
+            &state.status_lists_ks,
+            affinidi_status_list::StatusPurpose::Revocation,
+            slot,
+            &list_credential_id,
+            true,
+        )
+        .await;
+        return Err(e.into());
+    }
+    status_list::confirm_issued(
+        &state.status_lists_ks,
+        affinidi_status_list::StatusPurpose::Revocation,
+        slot,
+    )
+    .await;
 
     let granted = VetterGrantedData {
         endorsement_id: id.to_string(),
@@ -618,16 +656,17 @@ async fn reissue_if_stale(
     if current != *row {
         return Ok(Reissue::Raced);
     }
-    let signer = state
+    state
         .credential_signer
         .as_ref()
         .ok_or_else(|| AppError::Internal("credential signer not configured".into()))?;
+    let issuer = crate::credentials::Issuer::of(state).await?;
     let valid_until = row
         .valid_until
         .ok_or_else(|| AppError::Internal("vetter grant row has no validUntil".into()))?;
     let status_ref = CredentialStatusRef::revocation(served.clone(), row.status_list_index);
     let reissued = issue_role_action_in(
-        signer,
+        &issuer,
         &row.subject_did,
         VETTER_ROLE,
         Some(&row.credential_id),

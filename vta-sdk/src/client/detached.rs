@@ -1,0 +1,298 @@
+//! Trust Tasks whose transport the caller carries itself.
+//!
+//! [`DetachedTrustTasks`] signs a request document and verifies the reply
+//! document exactly as a connected [`VtaClient`] does, and does nothing in
+//! between: no socket, no HTTP, no session. It is for a caller that already
+//! holds a confidential path to the VTA of its own — a mediator the VTA is
+//! self-mediated through, which can place a packed request in the VTA's inbox
+//! and read the reply from its own store without dialling itself
+//! (affinidi-messaging-mediator#438).
+//!
+//! The documents are the ones every transport sends: the VTA's REST, DIDComm
+//! and TSP bindings all hand them to the same Trust Task dispatcher. Wrapping a
+//! request for the wire (DIDComm authcrypt, a TSP message) and unwrapping the
+//! reply is the caller's job; so is choosing a channel that is confidential end
+//! to end when the task releases private keys, as `vta/contexts/secrets` does —
+//! the VTA refuses that task on a hop-by-hop channel.
+
+use super::{ClientIdentity, VtaClient};
+use crate::error::VtaError;
+
+/// A signed request document, ready for the caller's transport.
+#[derive(Clone, Debug)]
+pub struct DetachedRequest {
+    document: serde_json::Value,
+    id: String,
+    type_uri: String,
+}
+
+impl DetachedRequest {
+    /// The signed document. Send it unchanged: its proof covers every member.
+    pub fn document(&self) -> &serde_json::Value {
+        &self.document
+    }
+
+    /// The document's `id`. A reply answers it with the same `threadId`
+    /// (SPEC §4.9), which is how [`DetachedTrustTasks::open_reply`] knows a
+    /// reply is to this request.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The request's Trust Task type URI.
+    pub fn type_uri(&self) -> &str {
+        &self.type_uri
+    }
+
+    /// The document as JSON bytes.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, VtaError> {
+        serde_json::to_vec(&self.document)
+            .map_err(|e| VtaError::Protocol(format!("trust-task encode: {e}")))
+    }
+}
+
+/// Signs Trust Task requests as one identity and verifies the VTA's replies,
+/// for a caller that carries the documents itself. See the [module
+/// docs](self).
+#[derive(Clone)]
+pub struct DetachedTrustTasks {
+    /// Never used to send: it holds the identity, the signing path and the
+    /// reply verification a connected client uses, so the documents and the
+    /// checks are the same ones. A reply is required to be signed by the
+    /// identity's `vta_did`.
+    client: VtaClient,
+}
+
+impl DetachedTrustTasks {
+    /// Sign as `identity.client_did`, addressed to `identity.vta_did`.
+    pub fn new(identity: ClientIdentity) -> Self {
+        Self {
+            client: VtaClient::new("").with_identity(identity),
+        }
+    }
+
+    fn identity(&self) -> &ClientIdentity {
+        self.client
+            .identity
+            .as_deref()
+            .expect("DetachedTrustTasks::new always sets the identity")
+    }
+
+    /// The requester's DID: the documents' `issuer`.
+    pub fn client_did(&self) -> &str {
+        &self.identity().client_did
+    }
+
+    /// The VTA's DID: the documents' `recipient`, and the only signer a reply
+    /// is accepted from.
+    pub fn vta_did(&self) -> &str {
+        &self.identity().vta_did
+    }
+
+    /// A signed `type_uri` request carrying `payload`, checked against the
+    /// task's published schema first, as a connected client checks it.
+    pub async fn request(
+        &self,
+        type_uri: &str,
+        payload: serde_json::Value,
+    ) -> Result<DetachedRequest, VtaError> {
+        VtaClient::check_payload_conforms(type_uri, &payload)?;
+        let document = self
+            .client
+            .signed_task_document(type_uri, payload, None)
+            .await?;
+        let id = document
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| VtaError::Protocol("the signed document has no id".into()))?
+            .to_string();
+        Ok(DetachedRequest {
+            document,
+            id,
+            type_uri: type_uri.to_string(),
+        })
+    }
+
+    /// The payload of `reply` to `request`, once it is shown to answer that
+    /// request and to come from the VTA.
+    ///
+    /// Refused unless the reply's `threadId` is the request's `id`, its type is
+    /// the request's `#response`, a `trust-task-error` or a next step, and its
+    /// proof verifies as the VTA's. A `trust-task-error` comes back as the
+    /// typed [`VtaError`] a connected client would return.
+    pub async fn open_reply(
+        &self,
+        request: &DetachedRequest,
+        reply: serde_json::Value,
+    ) -> Result<serde_json::Value, VtaError> {
+        let thread = reply.get("threadId").and_then(serde_json::Value::as_str);
+        if thread != Some(request.id()) {
+            return Err(VtaError::Protocol(format!(
+                "the reply is not to this request: its threadId is {thread:?}, the request's \
+                 id is `{}`",
+                request.id()
+            )));
+        }
+        let reply_type = reply
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let expected = format!("{}#response", request.type_uri());
+        if reply_type != expected
+            && !reply_type.starts_with(super::TRUST_TASK_ERROR_TYPE_PREFIX)
+            && !crate::next_step::NextStep::is_next_step(&reply)
+        {
+            return Err(VtaError::Protocol(format!(
+                "the reply's type `{reply_type}` does not answer `{}`",
+                request.type_uri()
+            )));
+        }
+        self.client.verify_reply(&reply).await?;
+        VtaClient::extract_trust_task_payload(reply)
+    }
+
+    /// A signed `vta/contexts/secrets` request for `context_id`: the bundle
+    /// of the context's DID secrets an integration boots from
+    /// ([`crate::integration::startup`] fetches the same one).
+    pub async fn context_secrets_request(
+        &self,
+        context_id: &str,
+    ) -> Result<DetachedRequest, VtaError> {
+        self.request(
+            crate::trust_tasks::TASK_CONTEXTS_SECRETS_1_0,
+            serde_json::json!({ "id": context_id }),
+        )
+        .await
+    }
+
+    /// The secrets bundle in `reply` to a
+    /// [`context_secrets_request`](Self::context_secrets_request), verified as
+    /// [`open_reply`](Self::open_reply) verifies any reply.
+    pub async fn open_context_secrets_reply(
+        &self,
+        request: &DetachedRequest,
+        reply: serde_json::Value,
+    ) -> Result<crate::did_secrets::DidSecretsBundle, VtaError> {
+        if request.type_uri() != crate::trust_tasks::TASK_CONTEXTS_SECRETS_1_0 {
+            return Err(VtaError::Protocol(format!(
+                "`{}` is not a contexts/secrets request",
+                request.type_uri()
+            )));
+        }
+        let payload = self.open_reply(request, reply).await?;
+        let body: crate::protocols::context_management::secrets::ContextSecretsResultBody =
+            serde_json::from_value(payload)
+                .map_err(|e| VtaError::Protocol(format!("trust-task response decode: {e}")))?;
+        Ok(body.into())
+    }
+}
+
+#[cfg(all(test, feature = "session"))]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    struct Party {
+        did: String,
+        seed: String,
+    }
+
+    fn party() -> Party {
+        let (did, seed, _) = crate::did_key::generate_did_key().unwrap();
+        Party { did, seed }
+    }
+
+    fn tasks(client: &Party, vta: &Party) -> DetachedTrustTasks {
+        DetachedTrustTasks::new(ClientIdentity {
+            client_did: client.did.clone(),
+            private_key_multibase: client.seed.clone(),
+            vta_did: vta.did.clone(),
+            verification_method: None,
+            ml_dsa_65: None,
+        })
+    }
+
+    /// The VTA's reply to `request`, signed by `signer`, with `edit` applied
+    /// before signing.
+    async fn reply(
+        request: &DetachedRequest,
+        signer: &Party,
+        payload: Value,
+        edit: impl FnOnce(&mut trust_tasks_rs::TrustTask<Value>),
+    ) -> Value {
+        let req: trust_tasks_rs::TrustTask<Value> =
+            serde_json::from_value(request.document().clone()).unwrap();
+        let mut resp = req.respond_with(format!("urn:uuid:{}", uuid::Uuid::new_v4()), payload);
+        resp.issuer = Some(signer.did.clone());
+        resp.recipient = req.issuer.clone();
+        edit(&mut resp);
+        let fragment = signer.did.trim_start_matches("did:key:");
+        let key = crate::trust_task_sign::HolderKey::new(
+            format!("{}#{fragment}", signer.did),
+            signer.seed.clone(),
+        )
+        .unwrap();
+        crate::trust_task_sign::sign_in_place_with(&mut resp, &key)
+            .await
+            .unwrap();
+        serde_json::to_value(&resp).unwrap()
+    }
+
+    fn bundle_payload(did: &str) -> Value {
+        json!({ "did": did, "secrets": [] })
+    }
+
+    /// A signed request addressed to the VTA, and the VTA's signed reply read
+    /// back into the bundle.
+    #[tokio::test]
+    async fn a_context_secrets_exchange_round_trips() {
+        let (client, vta) = (party(), party());
+        let t = tasks(&client, &vta);
+        let request = t.context_secrets_request("mediator").await.unwrap();
+        let doc = request.document();
+        assert_eq!(doc["issuer"], json!(client.did));
+        assert_eq!(doc["recipient"], json!(vta.did));
+        assert_eq!(doc["payload"], json!({ "id": "mediator" }));
+        assert!(doc.get("proof").is_some(), "the request is signed");
+
+        let answer = reply(
+            &request,
+            &vta,
+            bundle_payload("did:example:mediator"),
+            |_| {},
+        )
+        .await;
+        let bundle = t
+            .open_context_secrets_reply(&request, answer)
+            .await
+            .unwrap();
+        assert_eq!(bundle.did, "did:example:mediator");
+    }
+
+    /// A reply to another request, one signed by anyone but the VTA, and one
+    /// of the wrong type are all refused.
+    #[tokio::test]
+    async fn a_reply_that_does_not_answer_this_request_from_the_vta_is_refused() {
+        let (client, vta, stranger) = (party(), party(), party());
+        let t = tasks(&client, &vta);
+        let request = t.context_secrets_request("mediator").await.unwrap();
+        let payload = bundle_payload("did:example:mediator");
+
+        let other_thread = reply(&request, &vta, payload.clone(), |r| {
+            r.thread_id = Some("urn:uuid:another-request".into());
+        })
+        .await;
+        assert!(t.open_reply(&request, other_thread).await.is_err());
+
+        let forged = reply(&request, &stranger, payload.clone(), |_| {}).await;
+        assert!(t.open_reply(&request, forged).await.is_err());
+
+        let mut unsigned = reply(&request, &vta, payload.clone(), |_| {}).await;
+        unsigned.as_object_mut().unwrap().remove("proof");
+        assert!(t.open_reply(&request, unsigned).await.is_err());
+
+        let mut tampered = reply(&request, &vta, payload, |_| {}).await;
+        tampered["payload"]["did"] = json!("did:example:someone-else");
+        assert!(t.open_reply(&request, tampered).await.is_err());
+    }
+}

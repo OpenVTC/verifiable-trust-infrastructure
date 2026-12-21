@@ -457,3 +457,36 @@ fn a_new_identity_mints_the_suite_beside_its_layout_and_renders_its_lists() {
     assert!(reaches_pq_hybrid(&doc));
     assert_eq!(doc.get("cryptoPosture").is_some(), PLAN_OPERATIONAL_ML_DSA);
 }
+
+fn pq_didcomm() -> Value {
+    json!([{ "id": "#didcomm", "type": "DIDCommMessaging",
+             "serviceEndpoint": [{ "uri": "did:example:m", "accept": ["didcomm/v2", PQ_HYBRID_ACCEPT] }] }])
+}
+
+/// CONVENTIONS §14 item 8: a document whose keys include no ML-KEM-1024
+/// `keyAgreement` key does not keep advertising `didcomm/v2;env=pq-hybrid`;
+/// plain `didcomm/v2` and the rest of the service stay.
+#[test]
+fn an_unservable_pq_hybrid_advertisement_is_dropped() {
+    let mut doc = level_two(&classical_keys(), pq_didcomm());
+    assert!(!reaches_pq_hybrid(&doc));
+    assert!(drop_unservable_pq_accept(&mut doc));
+    assert_eq!(
+        doc["service"][0]["serviceEndpoint"][0]["accept"],
+        json!(["didcomm/v2"]),
+        "{doc}"
+    );
+    assert!(!drop_unservable_pq_accept(&mut doc), "nothing left to drop");
+}
+
+/// A document holding an ML-KEM-1024 `messaging` key keeps the advertisement.
+#[test]
+fn a_servable_pq_hybrid_advertisement_is_kept() {
+    let mut keys = classical_keys();
+    keys.push(key(IdentityKeyRole::Messaging, KeyType::Mlkem1024, 9));
+    let mut doc = level_two(&keys, pq_didcomm());
+    assert!(reaches_pq_hybrid(&doc));
+    let before = doc.clone();
+    assert!(!drop_unservable_pq_accept(&mut doc));
+    assert_eq!(doc, before);
+}

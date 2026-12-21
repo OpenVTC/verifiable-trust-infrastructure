@@ -1749,6 +1749,90 @@ fn table() -> Vec<Conformance> {
                 "changedAt": "2026-11-03T10:00:00Z", "changedBy": "did:key:z6MkAdmin",
             })) })
         ),
+        // ─── removal under the community's stated minimum (VTI-APV-025) ───
+        checked!(
+            s::rooms::community::list::v0_5::Payload,
+            s::rooms::community::list::v0_5::Response,
+            json!({ "limit": 10, "states": ["removalScheduled"] }),
+            json!({ "items": [sample_community_room_v3(json!({
+                "state": "removalScheduled", "access": "noAccess",
+                "changedAt": "2026-11-02T10:00:02Z", "changedBy": "did:key:z6MkAdmin",
+                "purgeAt": "2026-11-09T10:00:02Z",
+                "removal": {
+                    "requestedAt": "2026-11-02T10:00:02Z", "requestedBy": "did:key:z6MkAdmin",
+                    "minimumGraceDays": 7, "minimumPurgeAt": "2026-11-09T10:00:02Z",
+                    "expediteActionId": "act-3f2a9c41d0b74e2a9c6f1b8e5d3a7c20", "requestedPurgeAt": "2026-11-02T10:00:02Z",
+                    "noticeActionId": "act-9e1b77c2a4f04d1e8b3c6a9f2d5e7b10",
+                },
+            }))] })
+        ),
+        checked!(
+            s::rooms::community::get::v0_7::Payload,
+            s::rooms::community::get::v0_7::Response,
+            json!({ "roomId": "did:key:z6MkRoom" }),
+            json!({
+                "room": sample_community_room_v3(json!({
+                    "state": "removed", "changedAt": "2026-11-02T10:00:02Z",
+                    "changedBy": "did:key:z6MkAdmin", "purgeAt": "2026-11-02T10:00:02Z",
+                    "removedAt": "2026-11-02T10:01:00Z",
+                    "removal": {
+                        "requestedAt": "2026-11-02T09:00:00Z", "requestedBy": "did:key:z6MkAdmin",
+                        "minimumGraceDays": 7, "minimumPurgeAt": "2026-11-09T09:00:00Z",
+                        "expedited": true, "expeditedUnder": "agreement",
+                    },
+                    "retirement": { "state": "refused", "attempts": 1,
+                        "nextAttemptAt": "2026-11-03T10:01:00Z",
+                        "lastError": "the community's VTA refused: noAuthority",
+                        "refusal": { "code": "noAuthority", "message": "the authority lapsed" } },
+                })),
+                "signalDelay": "randomised",
+            })
+        ),
+        checked!(
+            s::rooms::community::remove::v0_2::Payload,
+            s::rooms::community::remove::v0_2::Response,
+            json!({ "roomId": "did:key:z6MkRoom", "graceDays": 0, "reason": "unlawful content" }),
+            json!({ "room": sample_community_room_v3(json!({
+                "state": "purging", "changedAt": "2026-11-02T10:00:02Z",
+                "changedBy": "did:key:z6MkAdmin", "purgeAt": "2026-11-02T10:00:02Z",
+                "purge": { "attempts": 0 },
+                "removal": {
+                    "requestedAt": "2026-11-02T10:00:02Z", "requestedBy": "did:key:z6MkAdmin",
+                    "minimumGraceDays": 0, "minimumPurgeAt": "2026-11-02T10:00:02Z",
+                },
+                "retirement": { "state": "retired", "retiredAt": "2026-11-02T10:00:03Z",
+                    "deactivated": true, "published": true },
+            })) })
+        ),
+        checked!(
+            s::rooms::community::removal::cancel::v0_2::Payload,
+            s::rooms::community::removal::cancel::v0_2::Response,
+            json!({ "roomId": "did:key:z6MkRoom", "reason": "removed by mistake" }),
+            json!({ "room": sample_community_room_v3(json!({
+                "state": "archived", "access": "noAccess",
+                "changedAt": "2026-11-03T10:00:00Z", "changedBy": "did:key:z6MkAdmin",
+            })) })
+        ),
+        checked!(
+            s::rooms::community::removal::settings::show::v0_1::Payload,
+            s::rooms::community::removal::settings::show::v0_1::Response,
+            json!({}),
+            json!({
+                "settings": { "minimumGraceDays": 7, "defaultGraceDays": 30,
+                    "pendingMinimum": { "minimumGraceDays": 0,
+                        "effectiveAt": "2026-11-09T10:00:00Z",
+                        "requestedBy": "did:key:z6MkAdmin" },
+                    "updatedAt": "2026-11-02T10:00:00Z", "updatedBy": "did:key:z6MkAdmin" },
+                "singleAdministratorMode": true,
+            })
+        ),
+        checked!(
+            s::rooms::community::removal::settings::update::v0_1::Payload,
+            s::rooms::community::removal::settings::update::v0_1::Response,
+            json!({ "minimumGraceDays": 14, "defaultGraceDays": 30, "reason": "more care" }),
+            json!({ "settings": { "minimumGraceDays": 14, "defaultGraceDays": 30,
+                "updatedAt": "2026-11-02T10:00:00Z", "updatedBy": "did:key:z6MkAdmin" } })
+        ),
         checked!(
             s::rooms::community::members::list::v0_2::Payload,
             s::rooms::community::members::list::v0_2::Response,
@@ -5055,6 +5139,18 @@ fn election_witnesses() -> Vec<Conformance> {
             s::elections::show::v0_6::Response,
             serde_json::from_str::<Value>(r#"{"electionId": "eng-offsite-2026", "presentation": {"@context": ["https://www.w3.org/ns/credentials/v2"], "type": ["VerifiablePresentation"], "holder": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "nonce": "urn:uuid:9e0f1a2b-3c4d-45e6-8f70-8192a3b4c5d6", "domain": "did:webvh:QmCommunity:community.example", "verifiableCredential": [{"@context": ["https://www.w3.org/ns/credentials/v2"], "type": ["VerifiableCredential", "MembershipCredential"], "issuer": "did:webvh:QmGroupEng:community.example:groups:g7", "validFrom": "2026-10-25T00:00:00Z", "validUntil": "2026-11-24T00:00:00Z", "credentialSubject": {"id": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}, "proof": {"type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022", "proofValue": "z5vExampleCredentialProof"}}], "proof": {"type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022", "verificationMethod": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK#z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "proofPurpose": "authentication", "proofValue": "z2pExamplePresentationProof"}}}"#).unwrap(),
             serde_json::from_str::<Value>(r#"{"manifest": {"electionId": "eng-offsite-2026", "community": "did:webvh:QmCommunity:community.example", "title": "Engineering offsite 2026", "questions": [{"key": "venue", "type": "choice", "text": "Where should we meet?", "options": [{"key": "lisbon"}, {"key": "berlin"}], "minSelections": 1, "maxSelections": 1, "optional": true}], "secrecy": "open", "roll": {"rule": "credential", "memberOf": "did:webvh:QmGroupEng:community.example:groups:g7"}, "registrationOpensAt": "2026-11-01T00:00:00Z", "votingOpensAt": "2026-11-08T00:00:00Z", "votingClosesAt": "2026-11-15T00:00:00Z", "revote": "replace", "board": {"visibility": "public", "auditors": ["did:web:audit.example"]}, "ballotBox": "did:web:ballots.example", "binding": false, "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}, "manifestDigest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR", "state": "registration", "parameters": {"suite": "ps-ddh-bls12381", "votingKey": "z3Xef1JY2x1s2vY6yKWfLu8Ap2vKuoZGwaQLZ2tjq8QkEZbGeZyaNgtznZ8B7N1yf14"}, "disclosure": {"ballotBox": "did:web:ballots.example", "ballotBoxOperator": "Ballots Example Ltd", "sameOperator": false, "boardVisibility": "public", "auditors": ["did:web:audit.example"], "revote": "replace", "coercionResistance": false, "rollCredential": {"memberOf": "did:webvh:QmGroupEng:community.example:groups:g7", "memberOfKind": "communityGroup", "memberOfName": "Engineering", "presenterDisclosed": true}}, "checkpoints": []}"#).unwrap()
+        ),
+        checked!(
+            s::elections::list::v0_6::Payload,
+            s::elections::list::v0_6::Response,
+            serde_json::from_str::<Value>(r#"{"state": "voting", "limit": 20}"#).unwrap(),
+            serde_json::from_str::<Value>(r#"{"elections": [{"electionId": "eng-offsite-2026", "title": "Engineering offsite 2026", "state": "voting", "votingOpensAt": "2026-11-08T00:00:00Z", "votingClosesAt": "2026-11-15T00:00:00Z", "binding": false, "ticketHeld": false, "ballotBoxAttention": "unreachable"}]}"#).unwrap()
+        ),
+        checked!(
+            s::elections::show::v0_7::Payload,
+            s::elections::show::v0_7::Response,
+            serde_json::from_str::<Value>(r#"{"electionId": "eng-offsite-2026", "presentation": {"@context": ["https://www.w3.org/ns/credentials/v2"], "type": ["VerifiablePresentation"], "holder": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "nonce": "urn:uuid:9e0f1a2b-3c4d-45e6-8f70-8192a3b4c5d6", "domain": "did:webvh:QmCommunity:community.example", "verifiableCredential": [{"@context": ["https://www.w3.org/ns/credentials/v2"], "type": ["VerifiableCredential", "MembershipCredential"], "issuer": "did:webvh:QmGroupEng:community.example:groups:g7", "validFrom": "2026-10-25T00:00:00Z", "validUntil": "2026-11-24T00:00:00Z", "credentialSubject": {"id": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"}, "proof": {"type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022", "proofValue": "z5vExampleCredentialProof"}}], "proof": {"type": "DataIntegrityProof", "cryptosuite": "eddsa-jcs-2022", "verificationMethod": "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK#z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK", "proofPurpose": "authentication", "proofValue": "z2pExamplePresentationProof"}}}"#).unwrap(),
+            serde_json::from_str::<Value>(r#"{"manifest": {"electionId": "eng-offsite-2026", "community": "did:webvh:QmCommunity:community.example", "title": "Engineering offsite 2026", "questions": [{"key": "venue", "type": "choice", "text": "Where should we meet?", "options": [{"key": "lisbon"}, {"key": "berlin"}], "minSelections": 1, "maxSelections": 1, "optional": true}], "secrecy": "open", "roll": {"rule": "credential", "memberOf": "did:webvh:QmGroupEng:community.example:groups:g7"}, "registrationOpensAt": "2026-11-01T00:00:00Z", "votingOpensAt": "2026-11-08T00:00:00Z", "votingClosesAt": "2026-11-15T00:00:00Z", "revote": "replace", "board": {"visibility": "public", "auditors": ["did:web:audit.example"]}, "ballotBox": "did:web:ballots.example", "binding": false, "allowEarlyClose": false, "resultsBeforeClose": false, "textReleaseThreshold": 10}, "manifestDigest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR", "state": "registration", "parameters": {"suite": "ps-ddh-bls12381", "votingKey": "z3Xef1JY2x1s2vY6yKWfLu8Ap2vKuoZGwaQLZ2tjq8QkEZbGeZyaNgtznZ8B7N1yf14"}, "disclosure": {"ballotBox": "did:web:ballots.example", "ballotBoxOperator": "Ballots Example Ltd", "sameOperator": false, "boardVisibility": "public", "auditors": ["did:web:audit.example"], "revote": "replace", "coercionResistance": false, "rollCredential": {"memberOf": "did:webvh:QmGroupEng:community.example:groups:g7", "memberOfKind": "communityGroup", "memberOfName": "Engineering", "presenterDisclosed": true}}, "checkpoints": [], "ticketsIssued": 12, "ballotBox": {"lastAnsweredAt": "2026-11-08T06:00:02Z", "failingSince": "2026-11-08T12:00:00Z", "failures": 12, "lastError": "no answer within 30s", "attention": {"reason": "unreachable", "since": "2026-11-08T12:00:00Z"}}}"#).unwrap()
         ),
         checked!(
             s::elections::tickets::issue::v0_3::Payload,

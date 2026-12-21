@@ -490,6 +490,7 @@ mod descriptor_envelope_tests {
             private_key_multibase,
             vta_did: VTA_DID.to_string(),
             verification_method: None,
+            ml_dsa_65: None,
         }
     }
 

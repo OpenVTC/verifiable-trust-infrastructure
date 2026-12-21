@@ -12,6 +12,11 @@
 //!
 //! One item may be starred. While the search is empty the starred item is
 //! pinned to the top and preselected; the caller persists the star.
+//!
+//! Items may carry text the search matches but the row does not show (a long
+//! DID the row shortens), and a section: a dim header line is drawn above the
+//! first visible row of each section. Headers are drawn, never items, so they
+//! cannot be selected.
 
 use std::io::IsTerminal;
 
@@ -56,18 +61,47 @@ impl From<std::io::Error> for PickError {
     }
 }
 
+/// One row of the picker.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Item {
+    /// What the row shows.
+    pub text: String,
+    /// What the search also matches without it being shown, such as the full
+    /// form of something `text` shortens.
+    pub hidden: String,
+    /// The section the row belongs to, drawn as a dim header line. Rows of one
+    /// section are expected to be adjacent.
+    pub section: Option<String>,
+}
+
+impl Item {
+    /// A row that shows all it is searched by, in no section.
+    #[cfg(test)]
+    pub fn plain(text: impl Into<String>) -> Self {
+        Item {
+            text: text.into(),
+            ..Item::default()
+        }
+    }
+
+    fn matches(&self, terms: &[String]) -> bool {
+        let text = self.text.to_lowercase();
+        let hidden = self.hidden.to_lowercase();
+        terms
+            .iter()
+            .all(|t| text.contains(t.as_str()) || hidden.contains(t.as_str()))
+    }
+}
+
 /// The indices of `items` that match `query`: every whitespace-separated term
-/// of the query is a case-insensitive substring of the item. An empty query
-/// matches everything. Order is kept.
-pub fn filter(items: &[String], query: &str) -> Vec<usize> {
+/// of the query is a case-insensitive substring of the item's text or its
+/// hidden text. An empty query matches everything. Order is kept.
+pub fn filter(items: &[Item], query: &str) -> Vec<usize> {
     let terms: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     items
         .iter()
         .enumerate()
-        .filter(|(_, item)| {
-            let item = item.to_lowercase();
-            terms.iter().all(|t| item.contains(t.as_str()))
-        })
+        .filter(|(_, item)| item.matches(&terms))
         .map(|(i, _)| i)
         .collect()
 }
@@ -140,7 +174,7 @@ fn highlighted(item: &str, query: &str) -> Line<'static> {
 
 /// The picker's state, apart from the terminal.
 struct Picker<'a> {
-    items: &'a [String],
+    items: &'a [Item],
     query: String,
     matches: Vec<usize>,
     state: ListState,
@@ -157,7 +191,7 @@ enum Step {
 }
 
 impl<'a> Picker<'a> {
-    fn new(items: &'a [String], default: usize, starred: Option<usize>) -> Self {
+    fn new(items: &'a [Item], default: usize, starred: Option<usize>) -> Self {
         let starred = starred.filter(|&s| s < items.len());
         let matches = order((0..items.len()).collect(), "", starred);
         let mut state = ListState::default();
@@ -246,6 +280,45 @@ impl<'a> Picker<'a> {
         Step::Continue
     }
 
+    /// The section of the row at position `at` of the matches: the pinned
+    /// star is its own section, so its usual one is not split around it.
+    fn section_at(&self, at: usize) -> Option<&str> {
+        let i = *self.matches.get(at)?;
+        if at == 0 && self.query.trim().is_empty() && self.starred == Some(i) {
+            return Some("starred");
+        }
+        self.items[i].section.as_deref()
+    }
+
+    /// The header drawn above the row at `at` when the window starts at
+    /// `offset`: the first visible row always names its section, and a row
+    /// whose section differs from the one above starts a new one. None when
+    /// the window has fewer than two rows, where a header would leave no room.
+    fn header_at(&self, at: usize, offset: usize, rows: usize) -> Option<&str> {
+        let section = self.section_at(at)?;
+        (rows >= 2 && (at == offset || self.section_at(at - 1) != Some(section))).then_some(section)
+    }
+
+    /// How many matches, from `offset`, fit in `rows` lines with their
+    /// headers; at least one while there is a match and a line.
+    fn fit(&self, offset: usize, rows: usize) -> usize {
+        let mut used = 0;
+        let mut count = 0;
+        for at in offset..self.matches.len() {
+            let need = 1 + usize::from(self.header_at(at, offset, rows).is_some());
+            if used + need > rows {
+                break;
+            }
+            used += need;
+            count += 1;
+        }
+        if count == 0 && rows > 0 && offset < self.matches.len() {
+            1
+        } else {
+            count
+        }
+    }
+
     fn draw(&mut self, prompt: &str, frame: &mut Frame) {
         let [search, list, help] = Layout::vertical([
             Constraint::Length(3),
@@ -271,36 +344,35 @@ impl<'a> Picker<'a> {
             search,
         );
 
-        // Only the visible window becomes ListItems: ListState keeps the
-        // offset, and we hand List just the slice it can show.
+        // Only the visible window becomes ListItems: the offset is ours, and
+        // List gets just the rows that fit, section headers included.
         let rows = list.height.saturating_sub(2) as usize;
         self.page = rows;
         let selected = self.state.selected().unwrap_or(0);
-        let mut offset = self.state.offset();
-        if selected < offset {
-            offset = selected;
-        } else if rows > 0 && selected >= offset + rows {
-            offset = selected + 1 - rows;
+        let mut offset = self.state.offset().min(selected);
+        while offset < selected && selected >= offset + self.fit(offset, rows) {
+            offset += 1;
         }
         *self.state.offset_mut() = offset;
-        let end = (offset + rows).min(self.matches.len());
-        let items: Vec<ListItem> = self.matches[offset..end]
-            .iter()
-            .map(|&i| {
-                let mut line = highlighted(&self.items[i], &self.query);
-                let mark = if self.starred == Some(i) {
-                    "★ "
-                } else {
-                    "  "
-                };
-                line.spans
-                    .insert(0, Span::styled(mark, Style::new().yellow()));
-                ListItem::new(line)
-            })
-            .collect();
+        let mut items: Vec<ListItem> = Vec::new();
         let mut window = ListState::default();
-        if !self.matches.is_empty() {
-            window.select(Some(selected - offset));
+        for at in offset..offset + self.fit(offset, rows) {
+            if let Some(section) = self.header_at(at, offset, rows) {
+                items.push(ListItem::new(Line::from(format!("── {section}")).dim()));
+            }
+            if at == selected {
+                window.select(Some(items.len()));
+            }
+            let i = self.matches[at];
+            let mut line = highlighted(&self.items[i].text, &self.query);
+            let mark = if self.starred == Some(i) {
+                "★ "
+            } else {
+                "  "
+            };
+            line.spans
+                .insert(0, Span::styled(mark, Style::new().yellow()));
+            items.push(ListItem::new(line));
         }
         let body = if self.matches.is_empty() {
             List::new(vec![ListItem::new(Line::from("no match").dim())])
@@ -360,37 +432,84 @@ pub struct Picked {
 /// Ask the user to pick one of `items`, starting on `default` (or on
 /// `starred`, pinned to the top). Refuses with [`PickError::NotATerminal`] off
 /// a terminal.
-pub fn pick(prompt: &str, items: &[String], default: usize, starred: Option<usize>) -> Picked {
+pub fn pick(prompt: &str, items: &[Item], default: usize, starred: Option<usize>) -> Picked {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         return Picked {
             choice: Err(PickError::NotATerminal),
             starred,
         };
     }
+    let mut terminal = ratatui::init();
+    let _restore = Restore;
+    if let Err(e) = clear_screen(&mut terminal) {
+        return Picked {
+            choice: Err(PickError::Io(e)),
+            starred,
+        };
+    }
+    pick_on(&mut terminal, prompt, items, default, starred)
+}
+
+/// [`pick`] on a terminal the caller already holds in raw mode on the
+/// alternate screen (see [`clear_screen`]), and leaves it there: a caller that
+/// goes on to another full-screen view keeps one screen throughout.
+pub fn pick_on(
+    terminal: &mut DefaultTerminal,
+    prompt: &str,
+    items: &[Item],
+    default: usize,
+    starred: Option<usize>,
+) -> Picked {
     let mut picker = Picker::new(items, default, starred);
-    let choice = {
-        let mut terminal = ratatui::init();
-        let _restore = Restore;
-        picker.run(prompt, &mut terminal)
-    };
+    let choice = picker.run(prompt, terminal);
     Picked {
         choice,
         starred: picker.starred,
     }
 }
 
+/// Erase the alternate screen in the terminal's own background. ratatui
+/// writes only the cells that differ from a blank one, so spaces, and rows a
+/// narrowed list no longer covers, are never drawn: without this they keep
+/// whatever the alternate screen started as (black in some terminals), beside
+/// text drawn in the theme's background. Call it once after `ratatui::init`.
+pub fn clear_screen(terminal: &mut DefaultTerminal) -> std::io::Result<()> {
+    terminal.clear()
+}
+
+/// One centred line of status, such as "connecting …", on a full screen.
+pub fn show_status(terminal: &mut DefaultTerminal, title: &str, message: &str) {
+    let _ = terminal.draw(|frame| {
+        let area = frame.area();
+        let [_, middle, _] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(3),
+            Constraint::Fill(1),
+        ])
+        .areas(area);
+        frame.render_widget(
+            Paragraph::new(Line::from(message.to_string()).centered()).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" {title} ")),
+            ),
+            middle,
+        );
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn items() -> Vec<String> {
+    fn items() -> Vec<Item> {
         [
             "Admin context  (did:webvh:abc:example.com:admin)",
             "Payments  (did:key:z6MkPay — context payments)",
             "this pnm session  (did:key:z6MkSession)",
             "ADMIN backup  (did:web:backup.example.com)",
         ]
-        .map(String::from)
+        .map(Item::plain)
         .to_vec()
     }
 
@@ -491,5 +610,54 @@ mod tests {
         assert_eq!(p.starred, None);
         // A star out of range is ignored.
         assert_eq!(Picker::new(&items, 1, Some(99)).starred, None);
+    }
+
+    #[test]
+    fn hidden_text_is_searched_but_not_highlighted() {
+        let items = vec![Item {
+            text: "Rooms · did:webvh:Qm…:room-dids:1".into(),
+            hidden: "did:webvh:QmLongScid:rooms.example.com:room-dids:1".into(),
+            section: None,
+        }];
+        assert_eq!(filter(&items, "longscid"), vec![0]);
+        assert_eq!(filter(&items, "rooms longscid"), vec![0]);
+        assert!(highlights(&items[0].text, "longscid").is_empty());
+    }
+
+    #[test]
+    fn section_headers_take_a_line_but_are_never_rows() {
+        let item = |text: &str, section: &str| Item {
+            section: Some(section.into()),
+            ..Item::plain(text)
+        };
+        let items = vec![
+            item("a1", "admins"),
+            item("a2", "admins"),
+            item("r1", "rooms"),
+            item("r2", "rooms"),
+        ];
+        let mut p = Picker::new(&items, 0, None);
+        // A header above the first row and above the first room.
+        assert_eq!(p.header_at(0, 0, 10), Some("admins"));
+        assert_eq!(p.header_at(1, 0, 10), None);
+        assert_eq!(p.header_at(2, 0, 10), Some("rooms"));
+        // Six lines for four rows and two headers; three lines hold two rows.
+        assert_eq!(p.fit(0, 6), 4);
+        assert_eq!(p.fit(0, 3), 2);
+        // Scrolled, the first visible row names its section again.
+        assert_eq!(p.header_at(3, 3, 10), Some("rooms"));
+        // One line: no headers, one row.
+        assert_eq!(p.header_at(0, 0, 1), None);
+        assert_eq!(p.fit(0, 1), 1);
+        // Moving goes row to row: headers are not in the matches.
+        let press = |c| KeyEvent::new(c, KeyModifiers::NONE);
+        p.key(press(KeyCode::Down));
+        p.key(press(KeyCode::Down));
+        assert!(matches!(p.key(press(KeyCode::Enter)), Step::Chosen(2)));
+        // The pinned star is its own section, so the next row starts its own.
+        let p = Picker::new(&items, 0, Some(3));
+        assert_eq!(p.header_at(0, 0, 10), Some("starred"));
+        assert_eq!(p.header_at(1, 0, 10), Some("admins"));
+        assert_eq!(p.header_at(3, 0, 10), Some("rooms"));
     }
 }

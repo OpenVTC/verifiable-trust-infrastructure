@@ -362,6 +362,7 @@ async fn keep_inbox_delivers_what_was_queued_before_connect() {
         .await
         .expect("spawn test mediator");
     const QUEUED: &str = "https://example.org/test/queued-while-away";
+    const PICKUP_STATUS: &str = "https://didcomm.org/messagepickup/3.0/status";
     queue_for(&mediator, &sender, &recipient_did, QUEUED).await;
 
     let session = DIDCommSession::connect_with_options(
@@ -373,13 +374,29 @@ async fn keep_inbox_delivers_what_was_queued_before_connect() {
     )
     .await
     .expect("the recipient connects");
-    let got = session
-        .receive_next(10)
-        .await
-        .expect("receive")
-        .expect("the queued message is delivered");
-    let msg: serde_json::Value = serde_json::from_str(&got).unwrap();
-    assert_eq!(msg["type"], QUEUED);
+    // Turning live delivery on may first yield other frames, racing the
+    // queued message: a `messagepickup/3.0/status`, or a Trust Tasks
+    // envelope the mediator sends a newly connected session. None is the
+    // message under test, so skip any other type (a bounded number of
+    // frames) rather than judge on the first frame.
+    let mut msg = serde_json::Value::Null;
+    let mut skipped = Vec::new();
+    for _ in 0..8 {
+        let got = session
+            .receive_next(10)
+            .await
+            .expect("receive")
+            .expect("the queued message is delivered");
+        msg = serde_json::from_str(&got).unwrap();
+        if msg["type"] == QUEUED {
+            break;
+        }
+        skipped.push(msg["type"].clone());
+    }
+    assert_eq!(
+        msg["type"], QUEUED,
+        "the queued message never arrived; skipped {skipped:?} (first was usually {PICKUP_STATUS})"
+    );
     assert_eq!(msg["body"]["queued"], true);
     session.shutdown().await;
 

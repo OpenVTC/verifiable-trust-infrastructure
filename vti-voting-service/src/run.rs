@@ -176,6 +176,8 @@ pub async fn run(config: VotingConfig) -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(&config.listen).await?;
     info!(
+        did = %state.identity.did,
+        mediator = config.identity.as_ref().map_or("none (HTTPS only)", |i| i.mediator_did.as_str()),
         listen = %config.listen,
         data_dir = %config.data_dir.display(),
         elections,

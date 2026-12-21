@@ -1410,7 +1410,7 @@ pub(super) async fn handle_entries_query(
         .categories
         .as_ref()
         .map(|cs| cs.iter().map(|c| c.to_string()).collect());
-    let demand = Demand::read(categories, payload.purpose.0.clone());
+    let demand = Demand::read(categories, payload.purpose.as_str().to_owned());
     let grant = match verify_grant(&ctx, &token, &demand).await {
         Ok(g) => g,
         Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
@@ -1509,7 +1509,7 @@ pub(super) async fn handle_entries_create_0_2(
         &doc,
         payload.access_token.as_ref().map(|t| t.as_str()),
         &categories,
-        Some(payload.purpose.0.as_str()),
+        Some(payload.purpose.as_str()),
     )
     .await
     {
@@ -3473,11 +3473,16 @@ async fn entries_get_with_token(
         Ok(None) => {}
         Err(e) => return refuse_token(state, &ctx, doc, &token, e).await,
     }
-    let grant =
-        match verify_grant(&ctx, &token, &Demand::read(None, payload.purpose.0.clone())).await {
-            Ok(g) => g,
-            Err(e) => return refuse_token(state, &ctx, doc, &token, e).await,
-        };
+    let grant = match verify_grant(
+        &ctx,
+        &token,
+        &Demand::read(None, payload.purpose.as_str().to_owned()),
+    )
+    .await
+    {
+        Ok(g) => g,
+        Err(e) => return refuse_token(state, &ctx, doc, &token, e).await,
+    };
     match state.hcp.provider.get_entry(&ctx, &grant, &payload).await {
         Ok(response) => success_response(doc, response),
         Err(e) => to_wire(doc, &e),
@@ -3637,7 +3642,7 @@ pub(super) async fn handle_entries_revise_0_3(
         Ok(None) => {}
         Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
     }
-    let demand = Demand::write_any_for(payload.purpose.0.as_str());
+    let demand = Demand::write_any_for(payload.purpose.as_str());
     let grant = match verify_grant(&ctx, &token, &demand).await {
         Ok(g) => g,
         Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
@@ -3806,7 +3811,7 @@ pub(super) async fn handle_entries_withdraw_0_3(
         Ok(None) => {}
         Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,
     }
-    let demand = Demand::write_any_for(payload.purpose.0.as_str());
+    let demand = Demand::write_any_for(payload.purpose.as_str());
     let grant = match verify_grant(&ctx, &token, &demand).await {
         Ok(g) => g,
         Err(e) => return refuse_token(state, &ctx, &doc, &token, e).await,

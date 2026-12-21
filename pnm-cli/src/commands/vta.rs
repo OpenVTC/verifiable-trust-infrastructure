@@ -2,8 +2,9 @@
 //!
 //! Most subcommands are pure config-store operations and run without
 //! VTA connectivity ([`run_offline`] returns `true` when it handled
-//! them). `Restart` needs an authenticated client and falls through
-//! to [`run_restart`] in the post-auth main-loop pass.
+//! them). `Restart` and `Tasks` need an authenticated client and fall
+//! through to the post-auth main-loop pass ([`run_restart`],
+//! `vta_cli_common::commands::tasks::cmd_vta_tasks`).
 
 use vta_sdk::client::VtaClient;
 
@@ -16,7 +17,7 @@ use crate::config::{self, PnmConfig};
 
 /// Handle the offline VTA subcommands. Returns `true` if the command
 /// was handled (caller should `return`); `false` if it needs the
-/// authenticated dispatch path (currently only `Restart`).
+/// authenticated dispatch path (`Restart`, `Tasks`).
 /// The JSON shape of a configured VTA.
 ///
 /// Shared by `vta list` and `vta info` so the same record cannot be
@@ -203,6 +204,15 @@ pub(crate) async fn run_offline(
             true
         }
         VtaCommands::Restart => false,
+        VtaCommands::Tasks { .. } => {
+            // Validated here, before `auth::connect`, so a malformed check
+            // exits CONFIG whatever the state of the session; the command
+            // itself runs in the authenticated pass.
+            if let Err(e) = precheck(command) {
+                vta_cli_common::exit::fail(&e);
+            }
+            false
+        }
         VtaCommands::Mnemonic { command } => {
             if let Err(e) = crate::commands::mnemonic::run(command).await {
                 eprintln!("Error: {e}");
@@ -210,6 +220,15 @@ pub(crate) async fn run_offline(
             }
             true
         }
+    }
+}
+
+/// What `run_offline` checks of a command before the authenticated pass
+/// connects: that every `vta tasks --check` is a Trust Task type.
+fn precheck(command: &VtaCommands) -> Result<(), vta_cli_common::commands::tasks::BadTaskQuery> {
+    match command {
+        VtaCommands::Tasks { check } => vta_cli_common::commands::tasks::validate_checks(check),
+        _ => Ok(()),
     }
 }
 
@@ -319,6 +338,27 @@ fn print_local_only_notice(slug: &str, client_did: Option<&str>) {
 mod tests {
     use super::*;
     use crate::config::VtaConfig;
+
+    /// A malformed `--check` is refused by the validation `run_offline` runs
+    /// before any connection, as a configuration error (exit 4) — never as an
+    /// authentication failure from a session it never needed.
+    #[test]
+    fn a_malformed_tasks_check_is_config_before_connecting() {
+        let err = precheck(&VtaCommands::Tasks {
+            check: vec!["acl/list/0.4".into(), "https://example.com/x/0.1".into()],
+        })
+        .unwrap_err();
+        assert!(
+            precheck(&VtaCommands::Tasks {
+                check: vec!["rooms/owner/retire".into()],
+            })
+            .is_ok()
+        );
+        assert_eq!(
+            vta_cli_common::exit::exit_code_for(&err),
+            crate::exit::CONFIG
+        );
+    }
 
     fn config_with(vta_did: Option<&str>) -> PnmConfig {
         let mut config = PnmConfig::default();

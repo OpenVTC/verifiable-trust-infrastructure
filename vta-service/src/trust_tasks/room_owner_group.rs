@@ -1528,18 +1528,31 @@ pub(super) async fn handle_remove_v0_4(
     }
     // A named key is checked whatever the tier: one the caller may not name is refused
     // before anything else.
-    if let Some(key) = signing_key_id.as_deref()
-        && let Err(e) =
-            crate::operations::keys::require_key_nameable(&state.keys_ks, &state.acl_ks, auth, key)
-                .await
-    {
-        return reject_with_code(
-            &doc,
-            declared(codes::NO_SIGNING_KEY),
-            format!("this agent will not sign as room `{room_id}` with key `{key}`: {e}"),
-            None,
-        );
-    }
+    let signing_key = match signing_key_id.as_deref() {
+        Some(key) => {
+            match crate::operations::keys::require_key_nameable(
+                &state.keys_ks,
+                &state.acl_ks,
+                auth,
+                key,
+            )
+            .await
+            {
+                Ok(k) => Some(k),
+                Err(e) => {
+                    return reject_with_code(
+                        &doc,
+                        declared(codes::NO_SIGNING_KEY),
+                        format!(
+                            "this agent will not sign as room `{room_id}` with key `{key}`: {e}"
+                        ),
+                        None,
+                    );
+                }
+            }
+        }
+        None => None,
+    };
     let (_, resolver) = match outbound_identity(state, &doc).await {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1690,9 +1703,34 @@ pub(super) async fn handle_remove_v0_4(
             revoked_at: signed_at,
             until: req.until.as_ref().map(|t| t.system_time()),
         };
-        let signed = match revocation::sign_next(
+        // The method the room's document lists the key under, so a host verifying the list
+        // against that document finds it.
+        let method = match signing_key.as_ref() {
+            Some(k) => {
+                revocation::list_method(
+                    crate::operations::persona::PersonaStores::from_state(state),
+                    &room_id,
+                    k,
+                )
+                .await
+            }
+            None => Ok(format!("{room_id}#key-1")),
+        };
+        let method = match method {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = room_groups::discard_pending_advance(
+                    &state.room_groups_ks,
+                    &host_call.owner_member,
+                )
+                .await;
+                return app_error_to_reject(&doc, e);
+            }
+        };
+        let signed = match revocation::sign_next_as(
             signing_context(state, auth),
             &signing_key_id,
+            &method,
             &room_id,
             held.as_ref(),
             std::slice::from_ref(&entry),
@@ -5154,9 +5192,10 @@ mod tests {
     async fn retain_list_for(o: &Owner, persona: &str) {
         use crate::operations::room_revocation as revocation;
         let auth = crate::test_support::super_admin_claims();
-        let list = revocation::sign_next(
+        let list = revocation::sign_next_as(
             super::super::room_group::signing_context(&o.state, &auth),
             &o.room_key,
+            &format!("{}#key-1", o.room.did),
             &o.room.did,
             None,
             &[vti_rooms::revocation::Entry::Room {
@@ -6303,5 +6342,11 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// `rooms/owner/retire/0.1`, on this module's owner fixtures and stub host.
+    #[cfg(feature = "webvh")]
+    mod retire_tests {
+        include!("room_owner_retire_tests.rs");
     }
 }

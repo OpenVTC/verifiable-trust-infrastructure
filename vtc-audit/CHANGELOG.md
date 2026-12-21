@@ -2,6 +2,116 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.27.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-audit-v0.26.0...vtc-audit-v0.27.0) — 2026-12-20
+
+
+### Added
+
+- **vtc-service**: Watch each election's ballot box and raise an action item when it needs an administrator (VTI-VOT-051) ([#3441](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3441))
+
+A ballot box that stopped answering, or that lost its journal, was
+  invisible to the community. A registration still pending was retried in
+  silence. A failed or `electionUnknown` board-head read was thrown away. No
+  request was sent at all before voting opened. Nothing reached an
+  administrator.
+
+  - Each election records what its ballot box last answered
+    (`ElectionRecord::box_contact`): the last answer, when the current outage
+    started, the failures and last error, and whether the box answered
+    `electionUnknown`. Every head request writes it, and so does a new probe
+    before voting opens (every 6 h, hourly while failing).
+  - Logs: a WARN for each unanswered registration delivery and for the first
+    unanswered request of an outage, an INFO when the box answers again, and
+    a `security_alert` WARN when the box lost an election that cannot be
+    registered again.
+  - `electionUnknown` for a registered election: the community registers it
+    again by itself only while nothing can have been cast or kept (voting not
+    open, no head kept, no trustee key formed or decryption authorized). After
+    that, a new board would not be consistent with the heads the community
+    kept (VTI-VOT-050, VTI-VOT-051), so an administrator decides. Audited as
+    `registeringAgain` / `ballotBoxLostElection`.
+  - A new action-list queue item, `elections.ballotBox.review`
+    (`vtc.elections.manage`), raised when a registration has gone unanswered
+    for a day or was refused, when the box has not answered for a registered
+    election for a day, or when it lost an election that cannot be registered
+    again. Approving asks the box again; a refused registration is delivered
+    again, where until now only a cancellation cleared it. Declining dismisses
+    that trouble only, so a new outage raises a new item. The item closes by
+    itself once the trouble clears, and names the usual causes. The admin
+    console labels it.
+
+  Not yet in `vtc/elections/show` or `list`: their response schemas forbid new
+  fields, so exposing the record there needs a new task version upstream first.
+
+
+
+## [0.26.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-audit-v0.25.0...vtc-audit-v0.26.0) — 2026-12-19
+
+
+### Added
+
+- **vtc-service**: Retire removed community rooms through rooms/owner/retire, with purge guardrails (remove/0.2, VTI-APV-025) ([#3410](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3410))
+
+Purging a removed community room now has the community's VTA retire it as
+  its owner through rooms/owner/retire/0.1 (VTI-VTA-021, VTI-KEY-064) instead of
+  deleting its DID. The community verifies the deactivating did:webvh entry
+  (did_log_install::check) before appending it to the log it keeps serving,
+  idempotently. There is no fallback to DID delete for a VTA that lacks retire.
+  Authority over the room is renewed until the retirement is recorded.
+
+  Removal guardrails (vtc/rooms/community/remove/0.2, removal/cancel/0.2,
+  removal/settings/{show,update}/0.1, get/0.7, list/0.5; VTI-APV-025):
+  - A stored, backed-up removal minimum (default 7 days, 0 allowed for instant
+    removal) and default grace (30 days). The minimum is stamped at a removal's
+    first request; rescheduling later is free, earlier only down to it.
+  - Sooner than the minimum takes another vtc.rooms.manage holder's agreement
+    (a parked approval, tied to the removal by expediteActionId), or in
+    single-administrator mode the requester's operation-bound step-up, audited
+    Critical. With nobody else it is refused graceBelowMinimum. remove/0.1 is
+    held to the minimum.
+  - Lowering the minimum takes agreement, step-up in single-administrator mode,
+    or waits out the old minimum (pendingMinimum). A change judged on a stale
+    minimum is refused.
+  - Every other holder is told of a removal scheduled, moved, cancelled or
+    expedited, and any holder may cancel. An expedite is credited to its own
+    requester.
+  - Consent is spent only with the write it authorises, after the re-check under
+    the room lock; the purge worker re-checks the removal before beginning a
+    purge.
+
+  Console and cnm (cancel-removal, removal-settings show|update) follow.
+
+
+
+## [0.25.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-audit-v0.24.0...vtc-audit-v0.25.0) — 2026-12-18
+
+
+### Fixed
+
+- Park unresolvable room DIDs at the VTA, retry and surface their retirement at the VTC ([#3179](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3179)) ([#3405](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3405))
+
+A community room's DID stayed at the community's VTA after a purge: the VTA deletes a DID only for an administrator of its context, and the community's entry there is not one. With the served log gone, the VTA's collector retried a DID that 404s without limit, loading its keys and writing audit rows each attempt. On one staging stack that filled the volume and poisoned the store ([#3179](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3179)).
+
+  VTA collector (vta-service/src/messaging/collector.rs):
+  - an identifier is resolved before its keys are loaded, so one that does not resolve loads nothing;
+  - after 6 failures to resolve in a row it is parked: tried every 6 hours, with one warning naming the delete command;
+  - a pass where nothing resolves (two or more tried) counts as an outage, which counts only towards parking after 36 such passes;
+  - a held session closes after 3 failed resolutions (or 36 outage passes), counted at most once per retry interval;
+  - nothing deletes an identifier for not resolving.
+
+  VTA delete: vta/webvh/dids/delete now answers its declared notFound code for a DID it does not hold. It keeps details.reason not_found.
+
+  VTC room purge (vtc-service/src/rooms/community_lifecycle.rs):
+  - the retirement of the room's DID is asked before the served log goes, and the outcome is recorded first; it never holds the purge;
+  - notFound, in either the declared or the older form, counts as retired;
+  - a pending retirement is retried by the lifecycle worker (5 minutes doubling to a day; daily after a refusal);
+  - rooms removed earlier are picked up;
+  - a new action-list item, rooms.didRetirement.review (vtc.rooms.manage), is raised on a refusal or a day without an answer. It carries the fix command; approve retries, decline dismisses, and it closes by itself on success.
+
+  How a room's owner retires its identity in the end (rooms/owner/retire/0.1, VTI-KEY-064, VTI-VTA-021) follows separately.
+
+
+
 ## [0.24.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vtc-audit-v0.21.0...vtc-audit-v0.24.0) — 2026-12-16
 
 

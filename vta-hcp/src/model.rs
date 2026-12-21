@@ -740,7 +740,7 @@ impl EntryRecord {
             .assertion
             .permitted_purposes
             .as_ref()
-            .is_none_or(|p| p.iter().any(|q| q.0 == purpose));
+            .is_none_or(|p| p.iter().any(|q| **q == purpose));
         let person = self
             .restricted_purposes
             .as_ref()

@@ -1,8 +1,9 @@
 // Elections — the community's polls, surveys and elections, as their registrar
 // runs them (`lib/elections-api.ts`, docs/03-vtc/elections.md).
 //
-// The list, one election's page (its disclosure, tickets issued, board
-// checkpoints and, once certified, the result), and the administrator's four
+// The list, one election's page (its disclosure, tickets issued, whether its
+// ballot box is answering, board checkpoints and, once certified, the result),
+// and the administrator's four
 // acts: create from a manifest (`ElectionBuilder.tsx`), close early, cancel, and certify. Certifying
 // is the VTC re-verifying the ballot box's whole board from its own voting key,
 // so a refusal there names what the board got wrong.
@@ -19,6 +20,7 @@ import { DataTable } from "@/components/DataTable";
 import { EmptyState } from "@/components/EmptyState";
 import { Field } from "@/components/Field";
 import {
+  BALLOT_BOX_ATTENTION_TEXT,
   ELECTIONS_KEY,
   STATE_LABEL,
   cancelElection,
@@ -27,6 +29,7 @@ import {
   fetchElection,
   fetchElections,
   fetchElectionsServed,
+  type BallotBox,
   type Election,
   type ElectionListItem,
   type ElectionResult,
@@ -190,7 +193,12 @@ function ElectionsTable({ items, fromBoard = false }: { items: ElectionListItem[
               </div>
             )}
           </td>
-          <td>{STATE_LABEL[e.state] ?? e.state}</td>
+          <td>
+            {STATE_LABEL[e.state] ?? e.state}
+            {e.ballotBoxAttention && (
+              <div className="warning-text">{BALLOT_BOX_ATTENTION_TEXT[e.ballotBoxAttention]}</div>
+            )}
+          </td>
           <td>
             {formatIso(e.votingOpensAt)}
             <div className="muted rooms-sub">to {formatIso(e.votingClosesAt)}</div>
@@ -261,6 +269,7 @@ function ElectionDetail({ electionId, e }: { electionId: string; e: Election }) 
           </dd>
         </dl>
       </section>
+      {e.ballotBox && <BallotBoxCard box={e.ballotBox} />}
       <section className="card">
         <h2>What members are told</h2>
         <p className="muted">
@@ -368,6 +377,74 @@ function ElectionDetail({ electionId, e }: { electionId: string; e: Election }) 
       </section>
       <ElectionActions electionId={electionId} e={e} />
     </>
+  );
+}
+
+/** What an administrator can do about each reason. The action list holds the item that asks
+ *  the ballot box again; this only says where to look. */
+const BALLOT_BOX_REMEDY: Record<NonNullable<BallotBox["attention"]>["reason"], string> = {
+  registrationUnanswered:
+    "Check the voting service is running with its configuration and can reach its mediator, then approve the item in Actions to deliver the registration again.",
+  registrationRefused:
+    "Correct the voting service's configuration for this community, then approve the item in Actions to deliver the registration again. Cancelling the election also clears it.",
+  unreachable:
+    "Check the voting service is running with its configuration and can reach its mediator. The community keeps asking; approve the item in Actions to ask again now.",
+  electionUnknown:
+    "Ballots may already be on the lost board, or the community kept a fingerprint of it, so registering the election again would start a board that does not match. Restore the voting service's journal, then approve the item in Actions to ask again.",
+};
+
+/** Whether the ballot box is answering for this election (show/0.7 `ballotBox`): what this
+ *  community heard from it, by its own clock. Managers only; members never see it. */
+function BallotBoxCard({ box }: { box: BallotBox }) {
+  const a = box.attention;
+  return (
+    <section className={a ? "card storage-attention" : "card"}>
+      <h2>Ballot box</h2>
+      {a && (
+        <div className="warning-text">
+          <strong>{BALLOT_BOX_ATTENTION_TEXT[a.reason]}</strong>
+          {a.since && <> — since {formatIso(a.since)}</>}
+          {a.code && (
+            <>
+              {" "}
+              (<code>{a.code}</code>
+              {a.message && `: ${a.message}`})
+            </>
+          )}
+          . {BALLOT_BOX_REMEDY[a.reason]}
+        </div>
+      )}
+      <dl className="kv">
+        <dt>Last answered</dt>
+        <dd>{box.lastAnsweredAt ? formatIso(box.lastAnsweredAt) : "Never"}</dd>
+        {box.failingSince && (
+          <>
+            <dt>Not answering</dt>
+            <dd>
+              Since {formatIso(box.failingSince)}, {box.failures ?? 0}{" "}
+              {box.failures === 1 ? "request" : "requests"} unanswered
+              {box.lastError && (
+                <div className="muted">
+                  Last error: <code>{box.lastError}</code>
+                </div>
+              )}
+            </dd>
+          </>
+        )}
+        {box.electionUnknownSince && (
+          <>
+            <dt>Election lost</dt>
+            <dd>The ballot box has said it holds no such election since {formatIso(box.electionUnknownSince)}</dd>
+          </>
+        )}
+        {box.probedAt && (
+          <>
+            <dt>Last checked</dt>
+            <dd>{formatIso(box.probedAt)} (before voting opened)</dd>
+          </>
+        )}
+      </dl>
+    </section>
   );
 }
 

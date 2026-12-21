@@ -509,12 +509,177 @@ async fn a_tsp_service_gets_the_mlkem768x25519_key_and_its_secret_is_provisioned
         "{wire}"
     );
 
-    // Down: retired for good, and the member that named it goes.
-    h.set(&sa, json!({ "did": did, "posture": "classical" }))
-        .await;
+    // Down: retired for good, and the member that named it goes. The secrets
+    // were just released, so the DID is held elsewhere and the break is
+    // acknowledged (VTI-KEY-233).
+    h.set(
+        &sa,
+        json!({
+            "did": did,
+            "posture": "classical",
+            "ext": { "org.openvtc.holder-break": { "acknowledge": true } },
+        }),
+    )
+    .await;
     let doc = h.document(&did).await;
     assert!(vta_key_roles::posture::tsp_key_id(&doc).is_none(), "{doc}");
     assert!(doc["service"][0].get("encryptionKey").is_none(), "{doc}");
+}
+
+/// keys/_shared/0.5 §10 end to end: a managed identity raised to `hybrid`
+/// publishes an `mlkem768x25519` TSP key; the holder loads the secrets
+/// `vta/contexts/secrets` releases through `vta_sdk::did_key::
+/// secrets_from_bundle` (what `vti-witness`, `vti-voting-service`, the SDK's
+/// bundle sessions and `vta-hcp-client` run), and a peer on the messaging SDK
+/// seals TSP to it — hybrid, since the document names the key — which the
+/// holder's session opens. Before, the holder could not load the seed, and a
+/// message a 0.59 peer sealed to it could not be opened.
+#[cfg(feature = "tsp")]
+#[tokio::test]
+async fn a_peer_seals_hybrid_tsp_to_a_raised_identity_and_its_holder_opens_it() {
+    use affinidi_tdk::common::TDKSharedState;
+    use affinidi_tdk::common::config::TDKConfig;
+    use affinidi_tdk::messaging::ATM;
+    use affinidi_tdk::messaging::config::ATMConfig;
+    use affinidi_tdk::messaging::profiles::ATMProfile;
+    use affinidi_tdk::secrets_resolver::SecretsResolver as _;
+    use affinidi_tdk::secrets_resolver::secrets::KeyType as ResolverKeyType;
+    use affinidi_tdk::tsp::message::direct::{self, DecryptionKey, VerifyingKey};
+
+    const MEDIATOR: &str = "did:key:z6MkiToqovww7vYtxm1xNM15u9JzqzUFZ1k7s7MazYJUyAxv";
+
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    let mut doc = h.document(&did).await;
+    doc["service"] = json!([{
+        "id": format!("{did}#tsp"),
+        "type": "TSPTransport",
+        "serviceEndpoint": "did:web:mediator.example",
+    }]);
+    assert_eq!(h.update(&sa, &did, doc).await["outcome"], "applied");
+    h.set(&sa, json!({ "did": did, "posture": "hybrid" })).await;
+    let doc = h.document(&did).await;
+    let tsp_key = vta_key_roles::posture::tsp_key_id(&doc).expect("a TSP key");
+
+    // What the holder fetches: the context's secrets.
+    let mut ctx = crate::contexts::get_context(&h.state.contexts_ks, CONTEXT)
+        .await
+        .unwrap()
+        .unwrap();
+    ctx.did = Some(did.clone());
+    crate::contexts::store_context(&h.state.contexts_ks, &ctx)
+        .await
+        .unwrap();
+    let deps = crate::operations::export::ExportDeps {
+        keys_ks: &h.state.keys_ks,
+        contexts_ks: &h.state.contexts_ks,
+        imported_ks: &h.state.imported_ks,
+        audit: &h.state.audit_sink,
+        acl_ks: &h.state.acl_ks,
+        #[cfg(feature = "webvh")]
+        webvh_ks: &h.state.webvh_ks,
+        webs_ks: &h.state.webs_ks,
+        engine: &h.state.key_engine,
+    };
+    let bundle = crate::operations::export::build_did_secrets_bundle(
+        &deps,
+        &sa.auth,
+        CONTEXT,
+        crate::operations::keys::ExportChannel::EndToEnd("didcomm"),
+    )
+    .await
+    .unwrap();
+
+    // The holder's load path.
+    let secrets = vta_sdk::did_key::secrets_from_bundle(&bundle).expect("the bundle loads");
+    let hybrid = secrets
+        .iter()
+        .find(|s| s.id == tsp_key)
+        .expect("the TSP key is loaded under the id the document names")
+        .clone();
+    assert_eq!(hybrid.get_key_type(), ResolverKeyType::MlKem768X25519);
+    let hybrid_seed: [u8; 32] = hybrid.get_private_bytes().try_into().unwrap();
+
+    // A party whose resolver knows the raised document and resolves did:key
+    // locally; its session holds `secrets`.
+    let host_doc: affinidi_tdk::did_common::Document = serde_json::from_value(doc).unwrap();
+    let session = |own: String, secrets: Vec<affinidi_tdk::secrets_resolver::secrets::Secret>| {
+        let did = did.clone();
+        let host_doc = host_doc.clone();
+        async move {
+            let mut resolver = DIDCacheClient::new(
+                DIDCacheConfigBuilder::default()
+                    .with_max_did_size_in_bytes(vta_sdk::resolver::MAX_RESOLVABLE_DID_BYTES)
+                    .build(),
+            )
+            .await
+            .unwrap();
+            resolver.add_did_document(&did, host_doc).await;
+            let tdk = TDKSharedState::new(
+                TDKConfig::builder()
+                    .with_load_environment(false)
+                    .with_did_resolver(resolver)
+                    .build()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            for secret in secrets {
+                tdk.secrets_resolver().insert(secret).await;
+            }
+            // Opening is under test here, not the §7.2.2 relationship gate.
+            let atm = ATM::new(
+                ATMConfig::builder()
+                    .with_tsp_relationship_gating(false)
+                    .build()
+                    .unwrap(),
+                std::sync::Arc::new(tdk),
+            )
+            .await
+            .unwrap();
+            let profile = std::sync::Arc::new(
+                ATMProfile::new(&atm, None, own, Some(MEDIATOR.to_string()))
+                    .await
+                    .unwrap(),
+            );
+            (atm, profile)
+        }
+    };
+
+    let peer_sk = SigningKey::from_bytes(&[42u8; 32]);
+    let (peer_did, _) = did_key(&peer_sk);
+    let peer_secrets = vta_sdk::did_key::secrets_from_did_key(&peer_did, &[42u8; 32]).unwrap();
+    let (peer_atm, peer) = session(
+        peer_did.clone(),
+        vec![peer_secrets.signing, peer_secrets.key_agreement],
+    )
+    .await;
+    let (host_atm, host) = session(did.clone(), secrets).await;
+
+    let wire = peer_atm
+        .tsp()
+        .pack(&peer, &did, b"sealed to the hybrid key")
+        .await
+        .expect("the peer seals");
+    let (payload, sender) = host_atm
+        .tsp()
+        .unpack_bytes(&host, &wire)
+        .await
+        .expect("the holder opens it");
+    assert_eq!(payload, b"sealed to the hybrid key");
+    assert_eq!(sender, peer_did);
+
+    // Sealed to the hybrid KEM: the X-Wing seed alone opens it.
+    let peer_public = peer_sk.verifying_key().to_bytes();
+    let (_, opened) = direct::unpack_trying(
+        &wire,
+        &[DecryptionKey::MlKem768X25519(&hybrid_seed)],
+        VerifyingKey::Ed25519(&peer_public),
+        false,
+    )
+    .expect("the X-Wing key opens it");
+    assert!(opened.is_post_quantum());
 }
 
 /// Conformance item 3: a single-key (level-1) identity asked for `hybrid` is
@@ -596,6 +761,60 @@ async fn an_own_pq_posture_refuses_a_classical_request_pq_required() {
         )
         .await;
     assert_eq!(code(&b), "vta/dids:pqRequired", "{b}");
+}
+
+/// CONVENTIONS §21.5: a `pq` VTA accepts a request that carries a proof set
+/// with an ML-DSA member that verifies — here from a post-quantum did:peer
+/// operator (`pnm auth upgrade-pq`) — and still refuses that same operator's
+/// request signed with its Ed25519 key alone.
+#[tokio::test]
+async fn an_own_pq_posture_accepts_a_request_with_a_verifying_ml_dsa_proof_set() {
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let (did, _) = h.create(&sa).await;
+    h.state.config.write().await.crypto.posture =
+        Some(vti_common::config::CryptoPostureSetting::Pq);
+    let peer = vta_sdk::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
+    let auth = auth_as(&peer.did, Role::Admin, &[]);
+    let payload = json!({ "did": did, "posture": "hybrid", "dryRun": true });
+
+    let send = |key: vta_sdk::trust_task_sign::HolderKey| {
+        let state = h.state.clone();
+        let auth = auth.clone();
+        let mut doc = doc_with(&peer.did, POSTURE, payload.clone());
+        async move {
+            vta_sdk::trust_task_sign::sign_in_place_with(&mut doc, &key)
+                .await
+                .unwrap();
+            let received = std::sync::Arc::new(serde_json::to_value(&doc).unwrap());
+            body(
+                &crate::trust_tasks::received::scope(
+                    received,
+                    handle_posture_set(&state, &auth, doc),
+                )
+                .await,
+            )
+        }
+    };
+
+    let hybrid = send(vta_sdk::did_peer::pq_client_holder_key(&peer).unwrap()).await;
+    assert_ne!(code(&hybrid), "vta/dids:pqRequired", "{hybrid}");
+    assert!(
+        hybrid.pointer("/payload/preview").is_some()
+            || hybrid.pointer("/payload/expects/0/hint/preview").is_some(),
+        "a dry run answers its preview: {hybrid}"
+    );
+
+    let ed = peer
+        .trust_task_signing_key()
+        .expect("the peer's Ed25519 key");
+    let classical = vta_sdk::trust_task_sign::HolderKey::new(
+        ed.key_id.clone(),
+        ed.private_key_multibase.clone(),
+    )
+    .unwrap();
+    let refused = send(classical).await;
+    assert_eq!(code(&refused), "vta/dids:pqRequired", "{refused}");
 }
 
 /// Only a super-admin sets a posture.
@@ -824,5 +1043,50 @@ async fn a_hybrid_dids_ed25519_trust_task_requests_are_accepted_and_replies_unch
     assert_eq!(
         before["proof"]["verificationMethod"], after["proof"]["verificationMethod"],
         "the same signing key"
+    );
+}
+
+/// VTI-KEY-233, VTI-KEY-231 (`operations::did_webvh::holder_guard`):
+/// lowering the posture of a DID held outside this VTA retires the key its
+/// holder decrypts with, so it is refused unless acknowledged
+/// (`ext["org.openvtc.holder-break"]`), audited when it is; on the mediator's
+/// DID it is refused whatever the acknowledgement. Raising one retires
+/// nothing and is not held up.
+#[tokio::test]
+async fn vti_key_233_lowering_a_held_dids_posture_needs_the_acknowledgement() {
+    use crate::operations::did_webvh::holder_guard::Family;
+    let h = H::new().await;
+    let sa = Caller::super_admin();
+    let did = h.with_didcomm(&sa).await;
+    crate::operations::collection::mark_provisioned(&h.state.collection_ks, &did)
+        .await
+        .unwrap();
+    h.set(&sa, json!({ "did": did, "posture": "hybrid" })).await;
+
+    let lower = json!({ "did": did, "posture": "classical", "dryRun": true });
+    let b = h.call(&sa, lower.clone()).await;
+    assert_eq!(code(&b), "taskFailed", "{b}");
+    assert_eq!(b["payload"]["details"]["reason"], "conflict", "{b}");
+    let message = b["payload"]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("{}:", Family::Dids.held_elsewhere())),
+        "{b}"
+    );
+
+    let mut acknowledged = lower.clone();
+    acknowledged["ext"] = json!({ "org.openvtc.holder-break": { "acknowledge": true } });
+    let b = h.call(&sa, acknowledged.clone()).await;
+    assert!(b["payload"]["preview"].is_object(), "{b}");
+    assert!(h.audit_text().await.contains("did.keys.holder_break"));
+
+    h.state.config.write().await.messaging =
+        Some(serde_json::from_value(json!({ "mediator_did": did })).unwrap());
+    let b = h.call(&sa, acknowledged).await;
+    assert!(
+        b["payload"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(&format!("{}:", Family::Dids.would_strand_transport())),
+        "{b}"
     );
 }

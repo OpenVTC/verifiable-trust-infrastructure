@@ -393,13 +393,17 @@ fn write_private(path: &std::path::Path, text: &str) -> CliResult {
 
 /// This profile's key, as the signer of `acl/*` documents.
 pub(crate) fn signing_key(keyring_key: &str) -> CliResult<HolderKey> {
-    let session = auth::loaded_session(keyring_key).ok_or_else(|| {
+    auth::loaded_session(keyring_key).ok_or_else(|| {
         format!(
             "no stored identity for this community profile. Run `{} setup` first.",
             bin_name()
         )
     })?;
-    HolderKey::from_did_key(&session.client_did, &session.private_key_multibase)
+    // The stored identity's holder key: a did:key's, or a post-quantum
+    // did:peer's proof-set key.
+    auth::store()
+        .holder_key(keyring_key)
+        .ok_or("no stored identity for this community profile")?
         .map_err(|e| format!("this profile's key cannot sign: {e}").into())
 }
 

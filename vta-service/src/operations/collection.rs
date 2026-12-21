@@ -654,8 +654,24 @@ pub async fn candidates(
             else {
                 continue;
             };
+            // A deactivated identifier, or a room being retired (its keys out of force from
+            // the retirement's first write, `rooms/owner/retire/0.1`). A mark that cannot be
+            // read counts as marked — that identifier is skipped, failing closed — rather than
+            // failing the whole pass, which would close no held session and open none.
             if log_deactivated(&log) {
                 continue;
+            }
+            match crate::operations::room_retirement::did_marked_retiring(&state.keys_ks, &rec.did)
+                .await
+            {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(e) => {
+                    tracing::warn!(identifier = %rec.did, error = %e, security_alert = true,
+                        "whether this identifier's room is being retired cannot be read; it is \
+                         not collected for while that stands");
+                    continue;
+                }
             }
             let Ok(document) =
                 crate::operations::protocol::document::current_document_from_log(&log)
@@ -781,6 +797,13 @@ pub async fn find_candidate(
 /// itself (VTI-NTF-080 item 2). Called by provision-integration.
 pub async fn mark_provisioned(ks: &KeyspaceHandle, did: &str) -> Result<(), AppError> {
     ks.insert(provisioned_key(did), &true).await
+}
+
+/// Whether [`mark_provisioned`] recorded `did` as minted for another party —
+/// evidence, for the held-key guard, that the DID's keys have a holder
+/// outside this VTA (VTI-KEY-227; `did_webvh::holder_guard`).
+pub async fn is_provisioned(ks: &KeyspaceHandle, did: &str) -> Result<bool, AppError> {
+    Ok(ks.get_raw(provisioned_key(did)).await?.is_some())
 }
 
 // ── Reading the store ──────────────────────────────────────────────────────

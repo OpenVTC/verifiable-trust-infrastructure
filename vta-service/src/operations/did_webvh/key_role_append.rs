@@ -156,6 +156,10 @@ pub struct AppendDeps<'a> {
     pub acl_ks: &'a KeyspaceHandle,
     pub webvh_ks: &'a KeyspaceHandle,
     pub plans_ks: &'a KeyspaceHandle,
+    /// The `provisioned:` markers and the audit trail: what the held-key
+    /// guard reads (`holder_guard`, VTI-KEY-227).
+    pub collection_ks: &'a KeyspaceHandle,
+    pub audit_ks: &'a KeyspaceHandle,
     pub audit: &'a vta_audit::SharedAuditSink,
     pub key_engine: &'a crate::keys::engine::KeyEngine,
     pub config: &'a crate::config::AppConfig,
@@ -166,6 +170,17 @@ pub struct AppendDeps<'a> {
 }
 
 impl<'a> AppendDeps<'a> {
+    /// What the held-key guard reads (`holder_guard`).
+    pub fn guard_stores(&self) -> super::holder_guard::GuardStores<'_> {
+        super::holder_guard::GuardStores {
+            webvh_ks: self.webvh_ks,
+            collection_ks: self.collection_ks,
+            audit_ks: self.audit_ks,
+            audit: self.audit,
+            mediator_did: super::holder_guard::mediator_did(self.config),
+        }
+    }
+
     /// Borrow from an [`AppState`](crate::server::AppState); `config` (the
     /// read-guard snapshot) and the unwrapped `did_resolver` are threaded
     /// separately, as for [`super::CreateDidWebvhDeps`].
@@ -182,6 +197,8 @@ impl<'a> AppendDeps<'a> {
             acl_ks: &s.acl_ks,
             webvh_ks: &s.webvh_ks,
             plans_ks: &s.dids_plans_ks,
+            collection_ks: &s.collection_ks,
+            audit_ks: &s.audit_ks,
             audit: &s.audit_sink,
             key_engine: &s.key_engine,
             config,
@@ -1778,7 +1795,7 @@ pub(super) async fn slot_reading_at(
 ) -> Result<crate::webvh_host::SlotReading, AppError> {
     host_client_for(deps, server_id, did)
         .await?
-        .slot_reading(path_label, domain)
+        .slot_reading(path_label, domain, did)
         .await
 }
 

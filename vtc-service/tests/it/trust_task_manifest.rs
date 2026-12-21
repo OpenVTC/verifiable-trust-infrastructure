@@ -847,11 +847,11 @@ const FEATURE_GATED_DOCUMENT_TYPES: &[(&str, bool)] = &[
         cfg!(feature = "voting"),
     ),
     (
-        "https://trusttasks.org/spec/vtc/elections/list/0.5",
+        "https://trusttasks.org/spec/vtc/elections/list/0.6",
         cfg!(feature = "voting"),
     ),
     (
-        "https://trusttasks.org/spec/vtc/elections/show/0.6",
+        "https://trusttasks.org/spec/vtc/elections/show/0.7",
         cfg!(feature = "voting"),
     ),
     (
@@ -1270,18 +1270,21 @@ const SPINE_DOCUMENT_TYPES: &[&str] = &[
     // also writes the label and description into the room as its profile, and states or
     // changes the room's signal delay and record members (create 0.6, update 0.5, get 0.6).
     "https://trusttasks.org/spec/vtc/rooms/community/create/0.6",
-    // Each room's state in its owner's lifecycle, and archiving and removing it
-    // (`rooms::community_lifecycle`).
-    "https://trusttasks.org/spec/vtc/rooms/community/get/0.6",
-    "https://trusttasks.org/spec/vtc/rooms/community/list/0.4",
+    // Each room's state in its owner's lifecycle — with the removal it is under and its
+    // retirement — and archiving and removing it (`rooms::community_lifecycle`).
+    "https://trusttasks.org/spec/vtc/rooms/community/get/0.7",
+    "https://trusttasks.org/spec/vtc/rooms/community/list/0.5",
     "https://trusttasks.org/spec/vtc/rooms/community/update/0.5",
     "https://trusttasks.org/spec/vtc/rooms/community/members/add/0.2",
     "https://trusttasks.org/spec/vtc/rooms/community/members/list/0.2",
     "https://trusttasks.org/spec/vtc/rooms/community/members/remove/0.2",
     "https://trusttasks.org/spec/vtc/rooms/community/archive/0.1",
     "https://trusttasks.org/spec/vtc/rooms/community/unarchive/0.1",
-    "https://trusttasks.org/spec/vtc/rooms/community/remove/0.1",
-    "https://trusttasks.org/spec/vtc/rooms/community/removal/cancel/0.1",
+    // Removal under the community's stated minimum (VTI-APV-025, `rooms::community_removal`).
+    "https://trusttasks.org/spec/vtc/rooms/community/remove/0.2",
+    "https://trusttasks.org/spec/vtc/rooms/community/removal/cancel/0.2",
+    "https://trusttasks.org/spec/vtc/rooms/community/removal/settings/show/0.1",
+    "https://trusttasks.org/spec/vtc/rooms/community/removal/settings/update/0.1",
     // The console's signing keys (`trust_tasks::signing_key_tasks`).
     "https://trusttasks.org/spec/auth/signing-key/enroll/0.2",
     "https://trusttasks.org/spec/auth/signing-key/list/0.1",

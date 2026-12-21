@@ -360,8 +360,19 @@ async fn main() {
         Commands::Vta {
             command: VtaCommands::Restart,
         } => commands::vta::run_restart(&client).await,
-        Commands::Vta { .. } => unreachable!("VTA non-restart handled in pre-auth dispatch"),
+        Commands::Vta {
+            command: VtaCommands::Tasks { check },
+        } => vta_cli_common::commands::tasks::cmd_vta_tasks(&client, &check).await,
+        Commands::Vta { .. } => unreachable!("other VTA commands handled in pre-auth dispatch"),
         Commands::Health { fresh } => {
+            // Health is read by people far more often than by pipelines, and
+            // is often piped (`| less`, an agent's shell): JSON only when
+            // `--json` asks for it, not because stdout is not a terminal.
+            if !cli.json {
+                vta_cli_common::render::set_output_format(
+                    vta_cli_common::render::OutputFormat::Human,
+                );
+            }
             commands::health::run(effective_url_override, &keyring_key, fresh).await
         }
         Commands::Auth { command } => commands::auth::run(&keyring_key, command).await,
@@ -526,6 +537,77 @@ mod tests {
 
     fn parse(args: &[&str]) -> Cli {
         Cli::try_parse_from(args).expect("should parse")
+    }
+
+    /// `pnm did-mgmt dids upgrade` defaults to level 2 and `previousKeys:
+    /// keep`, and `revoke` needs its compromise time.
+    #[test]
+    fn dids_upgrade_parses_with_non_destructive_defaults() {
+        use crate::cli::{DidMgmtCommands, DidMgmtDidCommands};
+        let cli = parse(&[
+            "pnm",
+            "did-mgmt",
+            "dids",
+            "upgrade",
+            "--did",
+            "did:webvh:x:h.example",
+        ]);
+        let Commands::DidMgmt {
+            command:
+                DidMgmtCommands::Dids {
+                    command:
+                        DidMgmtDidCommands::Upgrade {
+                            level,
+                            previous_keys,
+                            compromised_since,
+                            no_confirm,
+                            ..
+                        },
+                },
+        } = cli.command
+        else {
+            panic!("not `did-mgmt dids upgrade`");
+        };
+        assert_eq!(level, "2");
+        assert_eq!(previous_keys, "keep");
+        assert!(compromised_since.is_none());
+        assert!(!no_confirm);
+
+        let base = [
+            "pnm",
+            "did-mgmt",
+            "dids",
+            "upgrade",
+            "--did",
+            "did:webvh:x:h.example",
+        ];
+        let with = |extra: &[&'static str]| -> Vec<&'static str> {
+            base.iter().chain(extra).copied().collect()
+        };
+        for ok in [
+            with(&["--previous-keys", "retire", "--yes", "--reason", "split"]),
+            with(&[
+                "--previous-keys",
+                "revoke",
+                "--compromised-since",
+                "2026-12-01T00:00:00Z",
+            ]),
+            with(&["--level", "2", "--no-confirm"]),
+            with(&["--yes", "--approve"]),
+        ] {
+            Cli::try_parse_from(&ok).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+        }
+        for bad in [
+            with(&["--previous-keys", "revoke"]),
+            with(&["--previous-keys", "destroy"]),
+            with(&["--level", "3"]),
+            with(&["--level", "1"]),
+        ] {
+            assert!(
+                Cli::try_parse_from(&bad).is_err(),
+                "{bad:?} should not parse"
+            );
+        }
     }
 
     /// Every `pnm hcp` governance command parses, `--json` included, and
@@ -752,6 +834,16 @@ mod tests {
                 "did-mgmt",
                 "dids",
                 "get-log",
+                "did:webvh:x:h.example",
+            ],
+            // vta-service/src/operations/did_webvh/key_roles_posture.rs
+            // (`postureUnsupported` for a level-1 identity)
+            &[
+                "pnm",
+                "did-mgmt",
+                "dids",
+                "upgrade",
+                "--did",
                 "did:webvh:x:h.example",
             ],
         ];

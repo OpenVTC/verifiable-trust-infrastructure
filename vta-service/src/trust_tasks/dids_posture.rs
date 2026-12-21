@@ -1,4 +1,6 @@
-//! `vta/dids/posture/set/1.0` — move an identity to a cryptographic posture
+//! `vta/dids/posture/set/1.0` and `1.1` (1.0 with `acknowledgeHolderBreak`
+//! and the declared held-key codes, `vta/dids/_shared/0.6` §22) — move an
+//! identity to a cryptographic posture
 //! (`vta/dids/_shared/0.5` CONVENTIONS §21.7). The operation is
 //! `operations::did_webvh::key_roles_posture`; this module is its wire: the
 //! payload checked against its generated type, the dry run's `#response`, the
@@ -24,17 +26,31 @@ use crate::operations::dids::DidStores;
 const OWN_IDENTITY_SLUG: &str = "vta/dids";
 const OWN_IDENTITY_LOCAL: &str = "ownIdentityPostureUnsupported";
 
+/// `vta/dids/_shared/0.6` §22: 1.0 with `acknowledgeHolderBreak` and the
+/// declared held-key codes (`holder_guard`).
+fn is_1_1(doc: &TrustTask<Value>) -> bool {
+    doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_POSTURE_SET_1_1
+}
+
+/// `response` through `doc`'s version's generated response type (1.1's is
+/// 1.0's), which checks it against the schema on the way out.
 fn conform(doc: &TrustTask<Value>, response: Value) -> Result<Value, TrustTaskOutcome> {
-    serde_json::from_value::<vti_specs::vta::dids::posture::set::v1_0::Response>(response)
-        .and_then(serde_json::to_value)
-        .map_err(|e| {
-            reject_with(
-                doc,
-                RejectReason::InternalError {
-                    reason: format!("{} response does not match its schema: {e}", doc.type_uri),
-                },
-            )
-        })
+    let checked = if is_1_1(doc) {
+        serde_json::from_value::<vti_specs::vta::dids::posture::set::v1_1::Response>(response)
+            .and_then(serde_json::to_value)
+    } else {
+        #[allow(deprecated)] // 1.0, superseded by 1.1, still served
+        serde_json::from_value::<vti_specs::vta::dids::posture::set::v1_0::Response>(response)
+            .and_then(serde_json::to_value)
+    };
+    checked.map_err(|e| {
+        reject_with(
+            doc,
+            RejectReason::InternalError {
+                reason: format!("{} response does not match its schema: {e}", doc.type_uri),
+            },
+        )
+    })
 }
 
 /// What the step-up asks a human to approve, in words (CONVENTIONS §6.2;
@@ -59,15 +75,21 @@ fn step_up_reason(doc: &TrustTask<Value>, base: &str) -> String {
     })
 }
 
-/// `vta/dids/posture/set/1.0`.
+/// `vta/dids/posture/set/1.0` and `1.1`.
 pub(super) async fn handle_posture_set(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    if let Err(r) =
+    let parsed = if is_1_1(&doc) {
+        super::helpers::parse_payload::<vti_specs::vta::dids::posture::set::v1_1::Payload>(&doc)
+            .map(|_| ())
+    } else {
+        #[allow(deprecated)] // 1.0, superseded by 1.1, still served
         super::helpers::parse_payload::<vti_specs::vta::dids::posture::set::v1_0::Payload>(&doc)
-    {
+            .map(|_| ())
+    };
+    if let Err(r) = parsed {
         return r;
     }
     let config = state.config.read().await;

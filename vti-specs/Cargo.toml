@@ -2,7 +2,7 @@
 name = "vti-specs"
 description = "VTI's generated Trust Task wire types, one module per spec family, and a Type URI index over exactly the versions VTI pins"
 readme = "README.md"
-version = "0.33.0"
+version = "0.36.0"
 edition.workspace = true
 # Published, because `vta-sdk` is and re-exports this crate as `vta_sdk::specs`.
 publish.workspace = true
@@ -28,12 +28,14 @@ rooms = ["dep:vti-specs-rooms"]
 
 [dependencies]
 trust-tasks-rs = { workspace = true }
-vti-specs-core = { path = "../vti-specs-core", version = "0.15", optional = true }
-vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.16", optional = true }
-vti-specs-vta = { path = "../vti-specs-vta", version = "0.24", optional = true }
-vti-specs-vtc = { path = "../vti-specs-vtc", version = "0.16", optional = true }
-vti-specs-vtn = { path = "../vti-specs-vtn", version = "0.7", optional = true }
-vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.7", optional = true }
+vti-specs-core = { path = "../vti-specs-core", version = "0.17", optional = true }
+# 0.17.1: `rooms/owner/retire/0.1` (#3406), which vta-sdk 0.115.1 calls. A
+# `0.17` floor let a published build resolve 0.17.0 and fail to compile.
+vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.17.1", optional = true }
+vti-specs-vta = { path = "../vti-specs-vta", version = "0.26", optional = true }
+vti-specs-vtc = { path = "../vti-specs-vtc", version = "0.18", optional = true }
+vti-specs-vtn = { path = "../vti-specs-vtn", version = "0.8", optional = true }
+vti-specs-hcp = { path = "../vti-specs-hcp", version = "0.8", optional = true }
 
 [lints]
 workspace = true

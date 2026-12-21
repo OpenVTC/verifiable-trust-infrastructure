@@ -272,17 +272,19 @@ pub async fn create_key_role_identity(
         type_uri: type_uri.to_string(),
         posture,
     };
-    // Defence in depth: `pq` is refused at config load while
-    // `PQ_POSTURE_AVAILABLE` is off (`key_roles_posture`'s assertion holds
-    // this to the switch).
+    // §21.5: a `pq` VTA creates identities only for a request that carries a
+    // verifying ML-DSA proof (`pqRequired`).
     if request.type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_CREATE_1_5
         && deps.config.crypto.posture == Some(vti_common::config::CryptoPostureSetting::Pq)
+        && !crate::trust_tasks::received::pq_protected(&vti_common::auth::TrustTaskVmResolver::new(
+            deps.did_resolver.clone(),
+        ))
+        .await
     {
         return Err(refused(
             vta_key_roles::posture::PQ_REQUIRED,
             "this VTA's own identity is `pq`, and the request carries no verifying ML-DSA \
-             proof: this build verifies none on a Trust Task yet. Set [crypto] posture = \
-             \"hybrid\" to create identities",
+             proof: sign it with a proof set that includes the signer's ML-DSA-65 key",
         ));
     }
     // §21.5: a `pq` identity accepts only the hybrid envelope, which the
@@ -1994,8 +1996,26 @@ fn provision_key(holder: &str, request_id: &str) -> String {
 
 /// Serialises the preview, record and claim of a provisioning's creation
 /// (`create_provisioned_identity`), so racing copies of one request never
-/// supersede each other's plan.
-static PROVISION_CREATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// supersede each other's plan. Keyed, as [`super::concurrency::DID_UPDATE_LOCKS`]
+/// is per identity, by [`provision_lock_key`]: the preview may wait on a
+/// hosting service (`request_uri`, up to the transport's timeout), and one
+/// slow host must not stall every other holder's provisioning (#3388 review,
+/// S1).
+static PROVISION_CREATION_LOCKS: std::sync::LazyLock<super::concurrency::DidUpdateLocks> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The key of [`PROVISION_CREATION_LOCKS`]: the holder and the context it
+/// provisions into. That is the scope a creation's plan supersedes within
+/// (`PlanStore`'s open index: `create:<context>` and the caller, who is the
+/// holder here), so it covers every copy of one request (same holder, same
+/// context) and, as the single lock did, two requests of one holder in one
+/// context, whose previews would otherwise supersede each other's plan.
+/// Copies of one request id naming different contexts take different locks;
+/// the record's compare-and-set settles those (one records, the other is
+/// refused).
+pub(crate) fn provision_lock_key(holder: &str, context_id: &str) -> String {
+    format!("{holder}\0{context_id}")
+}
 
 /// `rollover:<holder>\0<request id>` in `dids_plans`: the admin rollover a
 /// key-role provisioning still owes once its answer is recorded — the
@@ -2244,10 +2264,14 @@ pub(crate) async fn create_provisioned_identity(
     // Copies of one request racing would each preview, and a later preview
     // supersedes the earlier one (CONVENTIONS §6.1): the copy whose record
     // won would then claim a superseded plan and both be refused. Reading
-    // the record, previewing, recording and claiming are serialised, so a
-    // second copy reads the first one's record and resumes it. Held only to
-    // the claim: the publish runs outside it.
-    let creation_guard = PROVISION_CREATION_LOCK.lock().await;
+    // the record, previewing, recording and claiming are serialised per
+    // holder and context (the scope a preview supersedes within), so a
+    // second copy reads the first one's record and resumes it, and nobody
+    // else waits on this holder's host. Held only to the claim: the publish
+    // runs outside it.
+    let creation_guard = PROVISION_CREATION_LOCKS
+        .acquire(&provision_lock_key(&auth.did, context_id))
+        .await;
     // What an earlier submission of this request recorded, if anything.
     let key = provision_key(&auth.did, &req.request_id);
     let held = plans_ks.get_raw(key.clone()).await?;
@@ -2627,6 +2651,18 @@ pub(crate) async fn forget_provisioned_identity(
     request_id: &str,
 ) -> Result<(), AppError> {
     plans_ks.remove(provision_key(holder, request_id)).await
+}
+
+/// Hold the creation lock of `holder`'s provisionings into `context_id`, as a
+/// preview waiting on a slow host holds it (#3388 review, S1).
+#[cfg(test)]
+pub(crate) async fn hold_provision_lock(
+    holder: &str,
+    context_id: &str,
+) -> tokio::sync::OwnedMutexGuard<()> {
+    PROVISION_CREATION_LOCKS
+        .acquire(&provision_lock_key(holder, context_id))
+        .await
 }
 
 /// Fault injection for the resume tests: `create_provisioned_identity` stops

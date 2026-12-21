@@ -467,6 +467,11 @@ async fn verify_checkpoint_state(state: &AppState) -> CheckpointReport {
     // map lookup.
     let resolver = crate::credentials::vm_resolver::DidVmResolver::new(state.did_resolver.clone());
     let signer_vm = signer.assertion_method_id().to_string();
+    // At key assurance level 2 or 3 checkpoints are signed with the
+    // `operational` key (VTI-KEY-081), which is this signer's authentication
+    // key: that one is held locally too.
+    let auth_vm = signer.authentication_method_id().to_string();
+    let auth_public = signer.authentication_public_bytes().to_vec();
     let mut keys: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut unresolvable: Vec<String> = Vec::new();
     for vm in checkpoints
@@ -478,11 +483,25 @@ async fn verify_checkpoint_state(state: &AppState) -> CheckpointReport {
             keys.insert(vm, public.clone());
             continue;
         }
-        // A checkpoint attests the log's head: an assertionMethod key.
-        match resolver
+        if vm == auth_vm {
+            keys.insert(vm, auth_public.clone());
+            continue;
+        }
+        // A level-1 checkpoint was signed by the one key, listed under
+        // `assertionMethod`; a level-2 one by the `operational` key, listed
+        // under `authentication` only (VTI-KEY-081).
+        let resolved = match resolver
             .resolve_ed25519(&vm, vti_common::auth::ProofPurpose::AssertionMethod)
             .await
         {
+            Ok(bytes) => Ok(bytes),
+            Err(_) => {
+                resolver
+                    .resolve_ed25519(&vm, vti_common::auth::ProofPurpose::Authentication)
+                    .await
+            }
+        };
+        match resolved {
             Ok(bytes) => {
                 keys.insert(vm, bytes);
             }

@@ -717,6 +717,10 @@ const DESTRUCTIVE_VERBS: &[&str] = &[
 /// to `Mutating` without consulting it, so a runtime miss is safe and a
 /// census miss is loud.
 const MUTATING_VERBS: &[&str] = &[
+    // `vta/contexts/secrets/adopted`: the holder of record reports it now uses the
+    // keys a change staged (VTI-KEY-226), which advances their state; nothing is
+    // destroyed by it, retirement stays a separate request.
+    "adopted",
     // `vta/calendar/sync`: reads the principal's communities now and rewrites the calendar.
     "sync",
     // `vtc/booking/bookings/book` / `reschedule`: book a slot on a member's booking page, or

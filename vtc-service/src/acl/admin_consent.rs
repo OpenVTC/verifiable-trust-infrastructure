@@ -228,6 +228,20 @@ pub enum Act {
     /// VTI-EVT-081), for a holder of `vtc.events.manage` (unqualified) to uphold — which
     /// cancels the event as `vtc/events/cancel` would — or dismiss. The subject is the event.
     EventReportReview,
+    /// A **queue** item: a community room was removed and the community's VTA has not
+    /// retired it — it refused `rooms/owner/retire/0.1` or could not be asked for a day
+    /// (#3179). Decided by a holder of `vtc.rooms.manage`: approving asks the VTA again,
+    /// declining dismisses it. The subject is the room's DID. (The serde name is stored:
+    /// never rename the variant.)
+    RoomDidRetirementReview,
+    /// A **queue** item: an election's ballot box needs an administrator — its registration has
+    /// gone unanswered for a day or was refused, it has not answered for the registered election
+    /// for a day, or it no longer holds the election and the community cannot register it again
+    /// by itself (voting has opened, or a board head was kept: VTI-VOT-050, VTI-VOT-051).
+    /// Decided by a holder of `vtc.elections.manage`: approving asks the ballot box again (a
+    /// refused registration is delivered again), declining dismisses it. The subject is the
+    /// election. (The serde name is stored: never rename the variant.)
+    ElectionBallotBoxReview,
     /// A **direct admission** the community's `admission` policy referred for
     /// approval: adding a member without a join request
     /// (`vtc/members/admit/0.1`), or making an existing ACL entry a
@@ -299,6 +313,27 @@ pub enum Act {
     /// every member who loses something is a party to it, so none of them
     /// approves; the stake is what they lose.
     ReduceGroupAuthority,
+    /// **VTI-APV-025** — an **expedited removal** of a community room
+    /// (`vtc/rooms/community/remove/0.2` item 6): a purge asked for before the
+    /// community's stated minimum. Held, with the room scheduled at its minimum,
+    /// for one other holder of `vtc.rooms.manage` to agree (threshold one,
+    /// whatever the community's consent threshold). The subject is the room's
+    /// identifier; the consent is pinned to the room's state and the removal it
+    /// would bring forward (its `requestedAt` and requester).
+    ExpediteRoomRemoval,
+    /// **VTI-APV-025** — lowering the community's minimum grace period for room
+    /// removals (`vtc/rooms/community/removal/settings/update/0.1`): one other
+    /// holder of `vtc.rooms.manage` over every room agrees (threshold one). The
+    /// subject is the settings record; the consent is pinned to the minimum in
+    /// force.
+    LowerRoomRemovalMinimum,
+    /// **VTI-APV-025** item 1 — telling every other holder of `vtc.rooms.manage`
+    /// that a room is scheduled for removal (`remove/0.2` item 8,
+    /// `removal/cancel/0.2`), or that the removal settings changed
+    /// (`removal/settings/update/0.1`). An `acknowledge` item: nothing is
+    /// consented to, never executed. The subject is the room, or the settings
+    /// record.
+    RoomRemovalNotice,
 }
 
 /// The subject a group-wide act names: `group:<groupId>`.
@@ -323,6 +358,8 @@ impl Act {
             Self::JoinReview => "vtc/join-requests/decide",
             Self::VettingReview => "vtc/vetting/revocations",
             Self::EventReportReview => "VTI-EVT-081",
+            Self::RoomDidRetirementReview => "rooms/owner/retire",
+            Self::ElectionBallotBoxReview => "VTI-VOT-012",
             // The community's own rule, not a fixed requirement: the
             // `admission` policy referred it.
             Self::DirectAdmission => "the admission policy",
@@ -334,7 +371,20 @@ impl Act {
             | Self::ChangeHiddenVetting
             | Self::ChangeRecognitionPolicy(_) => "VTI-APV-023",
             Self::GroupAuthority | Self::ReduceGroupAuthority => "VTI-DIR-104",
+            Self::ExpediteRoomRemoval | Self::LowerRoomRemovalMinimum | Self::RoomRemovalNotice => {
+                "VTI-APV-025"
+            }
         }
+    }
+
+    /// Whether the approvals this act needs are always one, whatever the
+    /// community's consent threshold: VTI-APV-025's agreement of *a* party other
+    /// than the requester.
+    pub(crate) fn threshold_one(self) -> bool {
+        matches!(
+            self,
+            Self::ExpediteRoomRemoval | Self::LowerRoomRemovalMinimum
+        )
     }
 
     pub(crate) fn approver_set(self) -> &'static str {
@@ -345,6 +395,11 @@ impl Act {
             Self::JoinReview => "join-deciders",
             Self::VettingReview => "vetting-managers-except-subject",
             Self::EventReportReview => "event-managers",
+            Self::RoomDidRetirementReview
+            | Self::ExpediteRoomRemoval
+            | Self::LowerRoomRemovalMinimum
+            | Self::RoomRemovalNotice => "room-managers",
+            Self::ElectionBallotBoxReview => "election-managers",
             Self::DirectAdmission => "member-managers-except-subject",
             // The member a change names, or every member of a group a
             // group-wide change reaches.
@@ -383,6 +438,8 @@ impl Act {
                 | Self::JoinReview
                 | Self::VettingReview
                 | Self::EventReportReview
+                | Self::RoomDidRetirementReview
+                | Self::ElectionBallotBoxReview
         )
     }
 
@@ -415,6 +472,11 @@ impl Act {
             Self::JoinReview => vec![CapRef::all(Capability::JoinDecide)],
             Self::VettingReview => vec![CapRef::all(Capability::VettingManage)],
             Self::EventReportReview => vec![CapRef::all(Capability::EventsManage)],
+            Self::RoomDidRetirementReview
+            | Self::ExpediteRoomRemoval
+            | Self::LowerRoomRemovalMinimum
+            | Self::RoomRemovalNotice => vec![CapRef::all(Capability::RoomsManage)],
+            Self::ElectionBallotBoxReview => vec![CapRef::all(Capability::ElectionsManage)],
             Self::DirectAdmission => vec![CapRef::all(Capability::MembersManage)],
             Self::ChangeStorage => vec![CapRef::all(Capability::RoomsAdmin)],
             Self::ChangeTrustedWitnesses => vec![CapRef::all(Capability::ConfigAdmin)],
@@ -463,6 +525,8 @@ impl Act {
             Self::JoinReview => s::KIND_JOIN_REVIEW,
             Self::VettingReview => s::KIND_VETTING_REVIEW,
             Self::EventReportReview => s::KIND_EVENT_REPORT_REVIEW,
+            Self::RoomDidRetirementReview => s::KIND_ROOM_DID_RETIREMENT_REVIEW,
+            Self::ElectionBallotBoxReview => s::KIND_ELECTION_BALLOT_BOX_REVIEW,
             Self::DirectAdmission
                 if type_uri == crate::trust_tasks::admission_tasks::MAKE_MEMBERSHIP_TYPE =>
             {
@@ -487,6 +551,12 @@ impl Act {
             Self::ChangeRecognitionPolicy(_) => s::KIND_POLICY_RECOGNITION,
             Self::GroupAuthority => s::KIND_GRANT_AUTHORITY,
             Self::ReduceGroupAuthority => s::KIND_REDUCE_AUTHORITY,
+            Self::ExpediteRoomRemoval => s::KIND_ROOM_REMOVAL_EXPEDITE,
+            Self::LowerRoomRemovalMinimum => s::KIND_ROOM_REMOVAL_SETTINGS,
+            Self::RoomRemovalNotice if type_uri == s::ROOM_REMOVAL_SETTINGS_UPDATE => {
+                s::KIND_ROOM_REMOVAL_SETTINGS
+            }
+            Self::RoomRemovalNotice => s::KIND_ROOM_REMOVAL_NOTICE,
         }
     }
 }
@@ -571,6 +641,15 @@ pub fn may_approve(entry: &VtcAclEntry, stake: &[CapRef], now: u64) -> bool {
 /// that decision decides it here (`vtc-action-list.md` §8.2).
 #[must_use]
 pub fn may_decide(entry: &VtcAclEntry, act: Act, stake: &[CapRef], now: u64) -> bool {
+    // VTI-APV-025: the parties who may agree to an expedited removal, or to
+    // lowering the minimum, are the holders of what the request needs — those
+    // eligible to make it — not a separate approve authority; and those told of
+    // a removal, any of whom may cancel it, are every such holder too.
+    if act.threshold_one() || act == Act::RoomRemovalNotice {
+        return !entry.is_expired(now)
+            && !entry.is_suspended()
+            && stake.iter().all(|c| entry.holds(c));
+    }
     if !act.is_queue() {
         return may_approve(entry, stake, now);
     }
@@ -720,6 +799,33 @@ impl ReadyGrant {
     pub(crate) fn approved(action_id: String) -> Self {
         Self {
             ready: Ready::Approved { action_id },
+        }
+    }
+
+    /// A consent waived in single-administrator mode, for tests of where it is spent:
+    /// spending it writes the `consentWaived` row.
+    #[cfg(test)]
+    pub(crate) fn waived_for_test(act: Act, requester: &str, subject: &str) -> Self {
+        let payload = serde_json::json!({ "test": true });
+        let waiver = crate::admin_actions::Waiver::new(
+            act,
+            act.default_stake(),
+            requester,
+            subject,
+            Operation {
+                type_uri: "https://trusttasks.org/spec/vtc/rooms/community/removal/settings/update/0.1",
+                payload: &payload,
+            },
+            "a test",
+            crate::acl::bound_step_up::StepUpEvidence {
+                kind: "webauthn".into(),
+                credential_id: "00".into(),
+                bound_to: "00".into(),
+            },
+        )
+        .expect("a waiver");
+        Self {
+            ready: Ready::Waived(Box::new(waiver)),
         }
     }
 
@@ -914,6 +1020,156 @@ pub async fn gesture_then_consent_for(
     )
     .await?;
     Err(crate::admin_actions::parked_error(state, &action).await)
+}
+
+/// What [`gesture_then_one_agreement`] settled to.
+#[derive(Debug)]
+pub enum OneAgreement {
+    /// An approved action is executing this operation and its agreement still holds, or
+    /// single-administrator mode waived it on the requester's bound step-up. Spend it
+    /// with the write.
+    Ready(ReadyGrant),
+    /// No gesture yet; refuse with it inline. Nothing changed.
+    StepUpRequired(Box<crate::acl::bound_step_up::ApproveRequest>),
+    /// The gesture is spent and another party's agreement is needed: the caller does
+    /// what it does while the request waits, then [`HoldTicket::park`]s it.
+    Hold(Box<HoldTicket>),
+    /// Outside single-administrator mode, nobody but the requester could agree. Asked
+    /// before the gesture, so nothing changed.
+    NobodyToAgree,
+}
+
+/// A request whose gesture is spent, to be parked for one agreement.
+#[derive(Debug)]
+pub struct HoldTicket {
+    act: Act,
+    stake: Vec<CapRef>,
+    requester: String,
+    subject: String,
+    type_uri: String,
+    payload: Value,
+    summary: String,
+    evidence: crate::acl::bound_step_up::StepUpEvidence,
+    approvers: Vec<String>,
+}
+
+impl HoldTicket {
+    /// Park the request for one of its approvers, pinned to the state as it is now
+    /// (after whatever the caller wrote while it waits).
+    pub async fn park(
+        self,
+        state: &AppState,
+    ) -> Result<crate::admin_actions::ActionRecord, AppError> {
+        let pin = pin_for(state, self.act, &self.subject).await?;
+        crate::admin_actions::park(
+            state,
+            crate::admin_actions::Parking {
+                act: self.act,
+                stake: self.stake,
+                requester: &self.requester,
+                subject: &self.subject,
+                op: Operation {
+                    type_uri: &self.type_uri,
+                    payload: &self.payload,
+                },
+                summary: &self.summary,
+                evidence: self.evidence,
+                approvers: self.approvers,
+                threshold: 1,
+                pin,
+                cooling_off: None,
+            },
+        )
+        .await
+    }
+}
+
+impl ReadyGrant {
+    /// The approved action executing, when this is one (not a waiver).
+    pub fn action_id(&self) -> Option<&str> {
+        match &self.ready {
+            Ready::Approved { action_id } => Some(action_id),
+            _ => None,
+        }
+    }
+}
+
+/// **VTI-APV-025**: the gate for an act that needs the agreement of **one** party
+/// eligible to make the request other than its requester ([`Act::threshold_one`]) —
+/// an expedited room removal, a lowered removal minimum.
+///
+/// On execution of the approved action, the agreement is re-checked against the
+/// community now (VTI-APV-017). On submission: the same request already held answers
+/// with its action; outside single-administrator mode, a request nobody else could
+/// agree to is [`OneAgreement::NobodyToAgree`] before any gesture; then the requester's
+/// gesture bound to this operation (VTI-APV-015). In single-administrator mode the
+/// gesture stands in for the agreement (VTI-APV-022, VTI-APV-025 item 4), audited at
+/// `Critical` when spent; otherwise the request is to be held ([`OneAgreement::Hold`]).
+pub async fn gesture_then_one_agreement(
+    state: &AppState,
+    act: Act,
+    requester: &str,
+    subject: &str,
+    op: Operation<'_>,
+    gesture_reason: &str,
+    consent_summary: &str,
+) -> Result<OneAgreement, AppError> {
+    use super::bound_step_up::{self, EvidencedGate};
+    debug_assert!(act.threshold_one());
+    let stake = act.default_stake();
+
+    if let Some(exec) = crate::admin_actions::executing() {
+        let action_id =
+            crate::admin_actions::recheck(state, &exec, act, requester, subject, op).await?;
+        return Ok(OneAgreement::Ready(ReadyGrant::approved(action_id)));
+    }
+    if let Some(open) = crate::admin_actions::open_for(state, requester, op).await? {
+        return Err(crate::admin_actions::parked_error(state, &open).await);
+    }
+    let approvers = approvers_for(state, act, &stake, requester, subject, now_epoch()).await?;
+    let waive = single_admin_mode(state).await;
+    if !waive {
+        if approvers.is_empty() {
+            return Ok(OneAgreement::NobodyToAgree);
+        }
+        crate::admin_actions::check_limits(state, act, requester, subject).await?;
+    }
+    let evidence = match bound_step_up::redeem_or_request_with_evidence(
+        state,
+        requester,
+        op.type_uri,
+        op.payload,
+        gesture_reason,
+    )
+    .await?
+    {
+        EvidencedGate::Required(request) => return Ok(OneAgreement::StepUpRequired(request)),
+        EvidencedGate::Satisfied(evidence) => evidence,
+    };
+    if waive {
+        return Ok(OneAgreement::Ready(ReadyGrant {
+            ready: Ready::Waived(Box::new(crate::admin_actions::Waiver::new(
+                act,
+                stake,
+                requester,
+                subject,
+                op,
+                consent_summary,
+                evidence,
+            )?)),
+        }));
+    }
+    Ok(OneAgreement::Hold(Box::new(HoldTicket {
+        act,
+        stake,
+        requester: requester.to_string(),
+        subject: subject.to_string(),
+        type_uri: op.type_uri.to_string(),
+        payload: op.payload.clone(),
+        summary: consent_summary.to_string(),
+        evidence,
+        approvers,
+    })))
 }
 
 /// What the requester's side of a reduction has settled to, once the gesture is
@@ -1680,9 +1936,12 @@ pub(crate) fn requester_still_authorized(
         Act::GrantsReview => true,
         // Queue items are raised by the community about a record; their
         // requester is the party the record is about, and is never asked this.
-        Act::BreakGlassReview | Act::JoinReview | Act::VettingReview | Act::EventReportReview => {
-            true
-        }
+        Act::BreakGlassReview
+        | Act::JoinReview
+        | Act::VettingReview
+        | Act::EventReportReview
+        | Act::RoomDidRetirementReview
+        | Act::ElectionBallotBoxReview => true,
         // Admitting is `vtc.members.manage`'s; a role beyond `member` is
         // re-bounded by the handler when the action executes.
         Act::DirectAdmission => entry.admin.can(Capability::MembersManage, None),
@@ -1699,6 +1958,12 @@ pub(crate) fn requester_still_authorized(
         // re-reads which, and every other bound, when the action executes
         // (VTI-APV-017).
         Act::GroupAuthority | Act::ReduceGroupAuthority => true,
+        // VTI-APV-025: the requester must still be eligible to make the request.
+        Act::ExpediteRoomRemoval | Act::LowerRoomRemovalMinimum => {
+            entry.admin.can(Capability::RoomsManage, None)
+        }
+        // A notice has no requester authority to lose: it is acknowledged.
+        Act::RoomRemovalNotice => true,
     }
 }
 
@@ -1752,9 +2017,12 @@ pub(crate) async fn pin_for(
         Act::GrantsReview => json!(subject),
         // A queue item is settled against its record, never a pin
         // (`crate::admin_actions::queues::resolution`).
-        Act::BreakGlassReview | Act::JoinReview | Act::VettingReview | Act::EventReportReview => {
-            json!(subject)
-        }
+        Act::BreakGlassReview
+        | Act::JoinReview
+        | Act::VettingReview
+        | Act::EventReportReview
+        | Act::RoomDidRetirementReview
+        | Act::ElectionBallotBoxReview => json!(subject),
         // What the approvers were shown is a DID with this ACL entry (none, for
         // an add) and no live membership. Either moving — the entry granted,
         // changed or revoked, a member record written — means the admission
@@ -1802,6 +2070,23 @@ pub(crate) async fn pin_for(
             }
             json!(f)
         }
+        // VTI-APV-025 / remove/0.2 item 7: the approver agrees to bringing
+        // forward *this* removal of the room. A cancellation or a new removal
+        // (another `requestedAt`) voids it; a reschedule within the minimum, or
+        // the notice and action ids the community records, do not.
+        Act::ExpediteRoomRemoval => {
+            crate::rooms::community_removal::expedite_pin(state, subject).await?
+        }
+        // The approver agrees to lowering *this* minimum: once it moves, what
+        // they agreed to is not what would happen.
+        Act::LowerRoomRemovalMinimum => {
+            json!(
+                crate::rooms::community_removal::load(state)
+                    .await?
+                    .minimum_grace_days
+            )
+        }
+        Act::RoomRemovalNotice => json!(subject),
     };
     Ok(StatePin {
         resource: subject.to_string(),

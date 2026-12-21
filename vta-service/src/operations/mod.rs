@@ -11,6 +11,7 @@ pub mod acl_v0_3;
 pub mod app_state;
 #[cfg(feature = "tee")]
 pub mod attestation;
+pub mod attestation_grants;
 pub mod audit;
 pub mod audit_checkpoint;
 /// Backup/restore export/import operations, extracted to the `vta-backup`
@@ -141,6 +142,7 @@ pub mod room_oracle;
 /// A room's own profile (`rooms/keys/profile/{read,write}`): the statement a member holding
 /// `curate` or `admin` signs, and every check a reader applies before showing one.
 pub mod room_profile;
+pub(crate) mod room_retirement;
 pub mod room_revocation;
 pub mod seeds;
 /// Sending a document as one of the principal's identifiers (VTI-TRN-023, 024).

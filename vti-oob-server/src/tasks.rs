@@ -1,6 +1,9 @@
-//! The handlers: `auth/oob/request/0.2`, `claim/0.2`, `prove/0.3`,
-//! `respond/0.3` (carrying a `grant/0.3`), `redeem/0.2` and `cancel/0.1` on
-//! the signed-document spine. Earlier versions are not served.
+//! The handlers: `auth/oob/request/0.2`, `redeem/0.2` and `cancel/0.1`, and
+//! the approver's tasks in two exchanges ([`crate::types`]) — the attested
+//! one, `claim/0.2`, `prove/0.3` and `respond/0.3` (carrying a `grant/0.3`),
+//! and the operational one, `claim/0.4`, `prove/0.6` and `respond/0.4`
+//! (carrying a `grant/0.4`) — on the signed-document spine. Other versions
+//! are not served.
 //!
 //! This module is the check order of base design §7.3–7.6
 //! (`design-docs/vtc-qr-login-design.md`), with the trigger link contract's
@@ -11,7 +14,28 @@
 //! - `identify` is verified against the approver's `authentication`
 //!   relationship, `grant` against `assertionMethod`;
 //! - the step 1 and step 2 responses are signed with the service's
-//!   `assertionMethod` key ([`OobHost::sign_step`]).
+//!   `assertionMethod` key in the attested exchange, and with a key it lists
+//!   under `authentication`, for `authentication`, in the operational one
+//!   ([`OobHost::sign_step`], [`StepProof`]).
+//!
+//! # Key assurance level 2 or 3
+//!
+//! A service whose identity separates its keys by role holds no
+//! `assertionMethod` key in the process that answers sign-in, and must serve
+//! no version whose specification requires step 1 or step 2 to verify under
+//! it (VTI-KEY-087). `claim/0.2`, `prove/0.3` and `respond/0.3` therefore
+//! ask [`OobHost::serves_attested_steps`] before anything else, and refuse as
+//! `unsupportedVersion` when it is `false`, changing nothing. The exchange is
+//! fixed at the claim: a `prove` of the other one declines the request.
+//! `claim/0.4`, `prove/0.6` and `respond/0.4` are served at every level. A
+//! request claimed with `claim/0.2` at level 1 cannot finish once the service
+//! answers that it is at level 2 or 3 — its next attested step is refused, a
+//! `prove/0.6` or `respond/0.4` as its next step declines it, anything else
+//! is refused, and it expires — so it fails closed and the wallet starts
+//! sign-in again (`refuse_unserved`). The `respond` and `cancel` replies,
+//! whose specifications name no proof, are signed as the request's last step
+//! was — or for `authentication` once the attested exchange is not served,
+//! since every Trust Task response is operational material (VTI-KEY-081).
 //!
 //! # No ACL pre-filter, and why that is safe
 //!
@@ -39,10 +63,8 @@
 //! travel on any transport the spine serves; `sameNetwork` is `"unknown"` off
 //! HTTPS.
 
-// The versions served here were superseded by auth/oob request 0.3, claim 0.3,
-// identify 0.2, prove 0.4, respond 0.4, grant 0.4 and redeem 0.3, which add device
-// enrolment (`purpose: deviceEnrol`) and 4-digit match numbers. Serving them is new
-// behaviour shared with the wallet and the VTC portal, so these stay until then.
+// The attested exchange's versions are superseded; they stay served beside the
+// operational exchange so a wallet that predates it still signs in at level 1.
 #![allow(deprecated)]
 
 use serde::Serialize;
@@ -63,10 +85,13 @@ use crate::record::{
     RequesterDetails, TransitionError,
 };
 use crate::types::{
-    CANCEL_TYPE, CLAIM_TYPE, CancelPayload, CancelResponse, ClaimPayload, GRANT_TYPE,
-    GrantDecision, GrantPayload, IDENTIFY_TYPE, IdentifyPayload, PROVE_TYPE, ProvePayload,
-    REDEEM_TYPE, REQUEST_TYPE, RESPOND_TYPE, RedeemPayload, RedeemResponse, RequestPayload,
-    RequestResponse, RespondPayload, RespondResponse, Step1, Step2,
+    CANCEL_TYPE, CLAIM_TYPE, CLAIM_V0_4_TYPE, CancelPayload, CancelResponse, ClaimPayload,
+    ClaimPayloadV0_4, GRANT_TYPE, GRANT_V0_4_TYPE, GrantDecision, GrantDecisionV0_4, GrantPayload,
+    GrantPayloadV0_4, GrantPurposeV0_4, IDENTIFY_TYPE, IDENTIFY_V0_2_TYPE, IdentifyPayload,
+    IdentifyPayloadV0_2, PROVE_TYPE, PROVE_V0_6_TYPE, ProvePayload, ProvePayloadV0_6, REDEEM_TYPE,
+    REQUEST_TYPE, RESPOND_TYPE, RESPOND_V0_4_TYPE, RedeemPayload, RedeemResponse, RequestPayload,
+    RequestResponse, RespondPayload, RespondPayloadV0_4, RespondResponse, RespondResponseV0_4,
+    Step1, Step1V0_4, Step2, Step2V0_6, StepProof,
 };
 use crate::util;
 
@@ -76,11 +101,60 @@ use crate::util;
 pub const URIS: &[&str] = &[
     REQUEST_TYPE,
     CLAIM_TYPE,
+    CLAIM_V0_4_TYPE,
     PROVE_TYPE,
+    PROVE_V0_6_TYPE,
     RESPOND_TYPE,
+    RESPOND_V0_4_TYPE,
     REDEEM_TYPE,
     CANCEL_TYPE,
 ];
+
+/// Which of the two approver exchanges a `claim`, `prove` or `respond`
+/// belongs to ([`crate::types`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exchange {
+    /// `claim/0.2`, `prove/0.3` (carrying `identify/0.1`), `respond/0.3`
+    /// (carrying `grant/0.3`): steps signed for `assertionMethod`.
+    Attested,
+    /// `claim/0.4`, `prove/0.6` (carrying `identify/0.2`), `respond/0.4`
+    /// (carrying `grant/0.4`): steps signed for `authentication`.
+    Operational,
+}
+
+impl Exchange {
+    fn of(type_uri: &str) -> Self {
+        match type_uri {
+            CLAIM_V0_4_TYPE | PROVE_V0_6_TYPE | RESPOND_V0_4_TYPE => Exchange::Operational,
+            _ => Exchange::Attested,
+        }
+    }
+
+    /// How this exchange's step 1 and step 2 are signed.
+    fn step_proof(self) -> StepProof {
+        match self {
+            Exchange::Attested => StepProof::Attestation,
+            Exchange::Operational => StepProof::Authentication,
+        }
+    }
+
+    /// The `identify` this exchange's `prove` carries.
+    fn identify_type(self) -> &'static str {
+        match self {
+            Exchange::Attested => IDENTIFY_TYPE,
+            Exchange::Operational => IDENTIFY_V0_2_TYPE,
+        }
+    }
+
+    /// The `grant` this exchange's step 2 is offered towards, and its
+    /// `respond` carries.
+    fn grant_type(self) -> &'static str {
+        match self {
+            Exchange::Attested => GRANT_TYPE,
+            Exchange::Operational => GRANT_V0_4_TYPE,
+        }
+    }
+}
 
 /// The `amr` a redeemed sign-in reports: a DID, out of band, with user
 /// verification.
@@ -110,9 +184,9 @@ fn code(task: &str, local: &str) -> TrustTaskCode {
 fn task_of(type_uri: &str) -> &'static str {
     match type_uri {
         REQUEST_TYPE => "request",
-        CLAIM_TYPE => "claim",
-        PROVE_TYPE => "prove",
-        RESPOND_TYPE => "respond",
+        CLAIM_TYPE | CLAIM_V0_4_TYPE => "claim",
+        PROVE_TYPE | PROVE_V0_6_TYPE => "prove",
+        RESPOND_TYPE | RESPOND_V0_4_TYPE => "respond",
         REDEEM_TYPE => "redeem",
         _ => "cancel",
     }
@@ -151,9 +225,15 @@ pub async fn dispatch<H: OobHost>(
 ) -> Option<TrustTaskOutcome> {
     Some(match type_uri {
         REQUEST_TYPE => handle_request(host, doc, signer).await,
-        CLAIM_TYPE => handle_claim(host, doc, signer).await,
-        PROVE_TYPE => handle_prove(host, doc, signer).await,
-        RESPOND_TYPE => handle_respond(host, doc, signer).await,
+        CLAIM_TYPE | CLAIM_V0_4_TYPE => {
+            handle_claim(host, doc, signer, Exchange::of(type_uri)).await
+        }
+        PROVE_TYPE | PROVE_V0_6_TYPE => {
+            handle_prove(host, doc, signer, Exchange::of(type_uri)).await
+        }
+        RESPOND_TYPE | RESPOND_V0_4_TYPE => {
+            handle_respond(host, doc, signer, Exchange::of(type_uri)).await
+        }
         REDEEM_TYPE => handle_redeem(host, doc, signer).await,
         CANCEL_TYPE => handle_cancel(host, doc, signer).await,
         _ => return None,
@@ -215,18 +295,21 @@ fn wire<T: serde::de::DeserializeOwned>(
     })
 }
 
-/// Sign a success payload as this service's attestation (`assertionMethod`),
-/// and return the signed document with the outcome carrying it.
-async fn attested<H: OobHost, R: Serialize>(
+/// Sign a success payload as `proof` says ([`OobHost::sign_step`]), and
+/// return the signed document with the outcome carrying it. The response is
+/// addressed to the request's issuer (`recipient`) and answers its `id`
+/// (`threadId`), which the operational exchange's wallet checks.
+async fn signed<H: OobHost, R: Serialize>(
     host: &H,
     doc: &TrustTask<Value>,
     payload: R,
+    proof: StepProof,
 ) -> Result<(Value, TrustTaskOutcome), TrustTaskOutcome> {
     let internal = |reason: String| reject_with(doc, RejectReason::InternalError { reason });
     let unsigned = success_response(doc, payload);
     let mut value: Value =
         serde_json::from_slice(&unsigned.body).map_err(|e| internal(e.to_string()))?;
-    host.sign_step(&mut value).await.map_err(internal)?;
+    host.sign_step(&mut value, proof).await.map_err(internal)?;
     let body = serde_json::to_vec(&value).map_err(|e| internal(e.to_string()))?;
     Ok((
         value,
@@ -235,6 +318,90 @@ async fn attested<H: OobHost, R: Serialize>(
             body,
         },
     ))
+}
+
+/// Refuse the attested exchange's `claim/0.2`, `prove/0.3` or `respond/0.3`
+/// when this service does not serve it (VTI-KEY-087,
+/// [`OobHost::serves_attested_steps`]), before anything is read or changed.
+/// `None` lets the task through.
+///
+/// This is asked on every attested task, not once per request, so a request
+/// claimed with `claim/0.2` while the service was at level 1 cannot finish
+/// once [`OobHost::serves_attested_steps`] answers `false` (a host may cache
+/// its level, so not necessarily at the moment it changes): its `prove/0.3`
+/// or `respond/0.3` is refused here and the request left as it was. Only the
+/// next step of the other exchange declines it — a `prove/0.6` while it is
+/// claimed, a `respond/0.4` while it is identified (`notAuthorized`); a
+/// `claim/0.4` is `alreadyClaimed`, and a `respond/0.4` on a claimed request
+/// or a `prove/0.6` on an identified one is refused (`notAuthorized`), each
+/// leaving it to expire. It fails closed, never accepted; the wallet starts
+/// sign-in again, with the operational exchange.
+async fn refuse_unserved<H: OobHost>(
+    host: &H,
+    doc: &TrustTask<Value>,
+    exchange: Exchange,
+) -> Option<TrustTaskOutcome> {
+    if exchange != Exchange::Attested {
+        return None;
+    }
+    match host.serves_attested_steps().await {
+        Ok(true) => None,
+        Ok(false) => Some(unsupported_version(doc)),
+        Err(reason) => Some(reject_with(doc, RejectReason::InternalError { reason })),
+    }
+}
+
+/// The refusal of an attested-exchange task this service does not answer at
+/// all (key assurance level 2 or 3): `unsupportedVersion`, naming the
+/// versions it does.
+fn unsupported_version(doc: &TrustTask<Value>) -> TrustTaskOutcome {
+    reject_with_code(
+        doc,
+        TrustTaskCode::Standard(StandardCode::UnsupportedVersion),
+        format!(
+            "this service signs its sign-in responses for authentication and answers only \
+             {CLAIM_V0_4_TYPE}, {PROVE_V0_6_TYPE} and {RESPOND_V0_4_TYPE}; the version sent \
+             belongs to the exchange whose responses are signed for assertionMethod (VTI-KEY-087)"
+        ),
+        None,
+    )
+}
+
+/// The refusal of a `respond/0.3` on a request whose step 2 came from
+/// `prove/0.6`, by a service that does serve `respond/0.3` (level 1):
+/// `unsupportedVersion`, naming the one version this request is answered by.
+/// Prove, grant and respond are versioned together (CONVENTIONS 0.2 §5 rules
+/// 3a, 3b).
+fn unsupported_for_request(doc: &TrustTask<Value>) -> TrustTaskOutcome {
+    reject_with_code(
+        doc,
+        TrustTaskCode::Standard(StandardCode::UnsupportedVersion),
+        format!(
+            "this sign-in request was identified with {PROVE_V0_6_TYPE}, so it is answered only \
+             by {RESPOND_V0_4_TYPE} carrying {GRANT_V0_4_TYPE}; {RESPOND_TYPE} carries \
+             {GRANT_TYPE}, which follows {PROVE_TYPE}"
+        ),
+        None,
+    )
+}
+
+/// How a `respond` or `cancel` reply to `rec` is signed: as its last step
+/// was, unless that was [`StepProof::Attestation`] (or nothing yet) and the
+/// service no longer serves it — then for `authentication`, since every
+/// Trust Task response is operational material (VTI-KEY-081). A level-1
+/// service answering the attested exchange signs as it always has.
+async fn reply_proof<H: OobHost>(
+    host: &H,
+    rec: &OobRequest<H::Audience>,
+) -> Result<StepProof, String> {
+    match rec.step_proof {
+        Some(StepProof::Authentication) => Ok(StepProof::Authentication),
+        _ => Ok(if host.serves_attested_steps().await? {
+            StepProof::Attestation
+        } else {
+            StepProof::Authentication
+        }),
+    }
 }
 
 fn not_found(doc: &TrustTask<Value>, task: &str) -> TrustTaskOutcome {
@@ -547,6 +714,8 @@ async fn handle_request<H: OobHost>(
         audience,
         decline_reason: None,
         signing_scope: None,
+        step_proof: None,
+        grant_type: None,
     };
     if let Err(e) = record::create(ks, &rec).await {
         return host.reject_app_error(&doc, &e);
@@ -574,13 +743,23 @@ async fn handle_claim<H: OobHost>(
     host: &H,
     doc: TrustTask<Value>,
     approver: String,
+    exchange: Exchange,
 ) -> TrustTaskOutcome {
-    let payload: ClaimPayload = match parse_payload(&doc) {
-        Ok(p) => p,
+    if let Some(refused) = refuse_unserved(host, &doc, exchange).await {
+        return refused;
+    }
+    let request_id = match exchange {
+        Exchange::Attested => parse_payload::<ClaimPayload>(&doc).map(|p| p.request_id.to_string()),
+        Exchange::Operational => {
+            parse_payload::<ClaimPayloadV0_4>(&doc).map(|p| p.request_id.to_string())
+        }
+    };
+    let request_id = match request_id {
+        Ok(id) => id,
         Err(e) => return e,
     };
     // VTI-LNK-054: the first request carries the handle as `parentThreadId`.
-    if doc.parent_thread_id.as_deref() != Some(payload.request_id.as_str()) {
+    if doc.parent_thread_id.as_deref() != Some(request_id.as_str()) {
         return reject_with_code(
             &doc,
             TrustTaskCode::Standard(StandardCode::MalformedRequest),
@@ -589,7 +768,7 @@ async fn handle_claim<H: OobHost>(
         );
     }
     let ks = host.records();
-    let rec: OobRequest<H::Audience> = match record::load(ks, &payload.request_id).await {
+    let rec: OobRequest<H::Audience> = match record::load(ks, &request_id).await {
         Ok(Some(r)) => r,
         Ok(None) => return not_found(&doc, "claim"),
         Err(e) => return host.reject_app_error(&doc, &e),
@@ -636,13 +815,22 @@ async fn handle_claim<H: OobHost>(
     if let Some(ext) = rec.audience.to_ext() {
         step1_json["ext"] = ext;
     }
-    let step1: Step1 = match wire(&doc, "step 1", step1_json.clone()) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
+    // The two versions' step 1 have the same members; each is checked
+    // against its own specification.
+    let step_proof = exchange.step_proof();
     // Signed before the lock is taken, so a request is never claimed with no
     // response to show for it.
-    let (_, outcome) = match attested(host, &doc, &step1).await {
+    let signed_step1 = match exchange {
+        Exchange::Attested => match wire::<Step1>(&doc, "step 1", step1_json.clone()) {
+            Ok(s) => signed(host, &doc, &s, step_proof).await,
+            Err(e) => return e,
+        },
+        Exchange::Operational => match wire::<Step1V0_4>(&doc, "step 1", step1_json.clone()) {
+            Ok(s) => signed(host, &doc, &s, step_proof).await,
+            Err(e) => return e,
+        },
+    };
+    let (_, outcome) = match signed_step1 {
         Ok(signed) => signed,
         Err(e) => return e,
     };
@@ -656,6 +844,7 @@ async fn handle_claim<H: OobHost>(
         r.match_number = Some(number.clone());
         r.decision_deadline = Some(decision_deadline);
         r.step1 = Some(step1_json.clone());
+        r.step_proof = Some(step_proof);
         Ok(())
     })
     .await;
@@ -681,9 +870,17 @@ async fn handle_prove<H: OobHost>(
     host: &H,
     doc: TrustTask<Value>,
     approver: String,
+    exchange: Exchange,
 ) -> TrustTaskOutcome {
-    let identify = match parse_payload::<ProvePayload>(&doc) {
-        Ok(p) => Value::Object(p.identify),
+    if let Some(refused) = refuse_unserved(host, &doc, exchange).await {
+        return refused;
+    }
+    let identify = match exchange {
+        Exchange::Attested => parse_payload::<ProvePayload>(&doc).map(|p| p.identify),
+        Exchange::Operational => parse_payload::<ProvePayloadV0_6>(&doc).map(|p| p.identify),
+    };
+    let identify = match identify {
+        Ok(p) => Value::Object(p),
         Err(e) => return e,
     };
     let Some(request_id) = request_id_hint(&doc, &identify) else {
@@ -726,22 +923,38 @@ async fn handle_prove<H: OobHost>(
         }
     };
 
+    // 1a. The exchange is fixed at the claim: a prove of the other exchange
+    //     (claim/0.2 then prove/0.6, or claim/0.4 then prove/0.3) is refused,
+    //     so one request never mixes step proofs. A row claimed before the
+    //     field existed was claimed with claim/0.2.
+    let claimed_with = rec.step_proof.unwrap_or(StepProof::Attestation);
+    if claimed_with != exchange.step_proof() {
+        fail(
+            None,
+            format!(
+                "prove of the {} exchange on a request claimed in the {} exchange",
+                exchange.step_proof().proof_purpose(),
+                claimed_with.proof_purpose()
+            ),
+        )
+        .await;
+        return not_authorized(&doc, "prove");
+    }
+
     // 2. The carried identify names this request and this lock.
     let identify_issuer = identify
         .get("issuer")
         .and_then(Value::as_str)
         .map(str::to_string);
-    let identify_payload: Option<IdentifyPayload> = identify
+    let identify_payload = identify
         .get("payload")
         .cloned()
-        .and_then(|p| serde_json::from_value(p).ok());
+        .and_then(|p| IdentifyView::read(exchange, p));
     let (Some(member), Some(identify_payload)) = (identify_issuer, identify_payload) else {
         fail(None, "identify is malformed".into()).await;
         return not_authorized(&doc, "prove");
     };
-    if identify_payload.request_id.as_str() != rec.request_id
-        || identify_payload.approver_key.as_str() != approver
-    {
+    if identify_payload.request_id != rec.request_id || identify_payload.approver_key != approver {
         fail(
             Some(member),
             "identify names another request or lock".into(),
@@ -767,7 +980,7 @@ async fn handle_prove<H: OobHost>(
     if let Err(reason) = verify_carried(
         host,
         &identify,
-        IDENTIFY_TYPE,
+        exchange.identify_type(),
         &member,
         vti_common::auth::ProofPurpose::Authentication,
     )
@@ -854,15 +1067,24 @@ async fn handle_prove<H: OobHost>(
     if let Some(scope) = &offered {
         step2_json.insert("signingScope".into(), serde_json::json!(scope));
     }
-    let attested_step2 = match wire::<Step2>(&doc, "step 2", Value::Object(step2_json)) {
-        Ok(s) => attested(host, &doc, &s).await,
-        Err(e) => return e,
+    let step_proof = exchange.step_proof();
+    let signed_step2 = match exchange {
+        Exchange::Attested => match wire::<Step2>(&doc, "step 2", Value::Object(step2_json)) {
+            Ok(s) => signed(host, &doc, &s, step_proof).await,
+            Err(e) => return e,
+        },
+        Exchange::Operational => {
+            match wire::<Step2V0_6>(&doc, "step 2", Value::Object(step2_json)) {
+                Ok(s) => signed(host, &doc, &s, step_proof).await,
+                Err(e) => return e,
+            }
+        }
     };
-    let (signed, outcome) = match attested_step2 {
+    let (signed_step2, outcome) = match signed_step2 {
         Ok(s) => s,
         Err(e) => return e,
     };
-    let digest = match util::context_digest(&signed) {
+    let digest = match util::context_digest(&signed_step2) {
         Ok(d) => d,
         Err(e) => return host.reject_app_error(&doc, &e),
     };
@@ -876,6 +1098,8 @@ async fn handle_prove<H: OobHost>(
         r.identified_did = Some(member.clone());
         r.step2_digest = Some(digest.clone());
         r.signing_scope = offered.clone();
+        r.step_proof = Some(step_proof);
+        r.grant_type = Some(exchange.grant_type().to_string());
         Ok(())
     })
     .await;
@@ -904,12 +1128,24 @@ async fn handle_respond<H: OobHost>(
     host: &H,
     doc: TrustTask<Value>,
     approver: String,
+    exchange: Exchange,
 ) -> TrustTaskOutcome {
-    let grant_doc = match parse_payload::<RespondPayload>(&doc) {
-        Ok(p) => Value::Object(p.grant),
+    // respond/0.3 belongs to the attested exchange: refused, like claim/0.2
+    // and prove/0.3, where that exchange is not served — including on a
+    // request identified with prove/0.3 before the service moved to level 2
+    // (fails closed; the wallet starts again).
+    if let Some(refused) = refuse_unserved(host, &doc, exchange).await {
+        return refused;
+    }
+    let grant_doc = match exchange {
+        Exchange::Attested => parse_payload::<RespondPayload>(&doc).map(|p| p.grant),
+        Exchange::Operational => parse_payload::<RespondPayloadV0_4>(&doc).map(|p| p.grant),
+    };
+    let grant_doc = match grant_doc {
+        Ok(p) => Value::Object(p),
         Err(e) => return e,
     };
-    let grant_type = GRANT_TYPE;
+    let grant_type = exchange.grant_type();
     let Some(request_id) = request_id_hint(&doc, &grant_doc) else {
         return not_found(&doc, "respond");
     };
@@ -964,6 +1200,25 @@ async fn handle_respond<H: OobHost>(
         fail("grant from another identity".into()).await;
         return not_authorized(&doc, "respond");
     }
+    // Prove, grant and respond are versioned together (CONVENTIONS 0.2 §5
+    // rules 3a, 3b): the grant this respond carries must be the version step 2
+    // was offered towards — grant/0.3 after prove/0.3, grant/0.4 after
+    // prove/0.6.
+    // A respond/0.3 on a request whose step 2 came from prove/0.6 is a version
+    // of the other exchange: refused as such, the request left as it was.
+    // (Reached only where respond/0.3 is served; elsewhere it was refused
+    // above.)
+    if exchange == Exchange::Attested && rec.expected_grant_type() == GRANT_V0_4_TYPE {
+        return unsupported_for_request(&doc);
+    }
+    if grant_type != rec.expected_grant_type() {
+        fail(format!(
+            "respond carries {grant_type}, but step 2 was offered towards {}",
+            rec.expected_grant_type()
+        ))
+        .await;
+        return not_authorized(&doc, "respond");
+    }
     if let Err(reason) = verify_carried(
         host,
         &grant_doc,
@@ -977,7 +1232,7 @@ async fn handle_respond<H: OobHost>(
         fail(reason.into()).await;
         return not_authorized(&doc, "respond");
     }
-    let Some(grant) = GrantView::read(&grant_doc) else {
+    let Some(grant) = GrantView::read(exchange, &grant_doc) else {
         fail("grant payload is malformed".into()).await;
         return not_authorized(&doc, "respond");
     };
@@ -985,7 +1240,9 @@ async fn handle_respond<H: OobHost>(
     // 3–4. The lock, the browser key, the origin and the context it was shown.
     // Item 3: the grant's `signingScope` is step 2's, both absent or the same
     // families in the same order.
-    let context_ok = grant.request_id == rec.request_id
+    // Item 3 of respond/0.4: the grant's `purpose` is the request's.
+    let context_ok = grant.purpose.as_deref().is_none_or(|p| p == rec.purpose)
+        && grant.request_id == rec.request_id
         && grant.approver_key == approver
         && grant.session_key == rec.start_key
         && grant.origin == rec.origin
@@ -1076,12 +1333,29 @@ async fn handle_respond<H: OobHost>(
                 Some(signed_grant),
             )
             .await;
-            // Signed like steps 1 and 2: every reply to the wallet is this
-            // service's attestation, and the wallet refuses one that is not.
+            // Signed like the request's steps (or for `authentication` once
+            // the attested exchange is not served): the wallet refuses an
+            // unsigned reply.
+            let proof = match reply_proof(host, &decided).await {
+                Ok(p) => p,
+                Err(reason) => {
+                    return reject_with(&doc, RejectReason::InternalError { reason });
+                }
+            };
             let body = serde_json::json!({ "status": stage });
-            let answered = match wire::<RespondResponse>(&doc, "the respond response", body) {
-                Ok(r) => attested(host, &doc, &r).await,
-                Err(e) => return e,
+            let answered = match exchange {
+                Exchange::Attested => {
+                    match wire::<RespondResponse>(&doc, "the respond response", body) {
+                        Ok(r) => signed(host, &doc, &r, proof).await,
+                        Err(e) => return e,
+                    }
+                }
+                Exchange::Operational => {
+                    match wire::<RespondResponseV0_4>(&doc, "the respond response", body) {
+                        Ok(r) => signed(host, &doc, &r, proof).await,
+                        Err(e) => return e,
+                    }
+                }
             };
             match answered {
                 Ok((_, outcome)) => outcome,
@@ -1098,8 +1372,43 @@ async fn handle_respond<H: OobHost>(
     }
 }
 
-/// What a grant says, read from its `auth/oob/grant/0.3` generated payload.
+/// What an `identify` says, read from its generated payload: `identify/0.1`
+/// in the attested exchange, `identify/0.2` in the operational one.
+struct IdentifyView {
+    request_id: String,
+    approver_key: String,
+    entered_number: String,
+}
+
+impl IdentifyView {
+    /// `None` for a payload the schema does not admit.
+    fn read(exchange: Exchange, payload: Value) -> Option<Self> {
+        Some(match exchange {
+            Exchange::Attested => {
+                let p: IdentifyPayload = serde_json::from_value(payload).ok()?;
+                Self {
+                    request_id: p.request_id.to_string(),
+                    approver_key: p.approver_key.to_string(),
+                    entered_number: p.entered_number.to_string(),
+                }
+            }
+            Exchange::Operational => {
+                let p: IdentifyPayloadV0_2 = serde_json::from_value(payload).ok()?;
+                Self {
+                    request_id: p.request_id.to_string(),
+                    approver_key: p.approver_key.to_string(),
+                    entered_number: p.entered_number.to_string(),
+                }
+            }
+        })
+    }
+}
+
+/// What a grant says, read from its generated payload: `auth/oob/grant/0.3`
+/// in the attested exchange, `grant/0.4` in the operational one.
 struct GrantView {
+    /// `grant/0.4`'s `purpose`; `None` for a `grant/0.3`, which has none.
+    purpose: Option<String>,
     request_id: String,
     approver_key: String,
     session_key: String,
@@ -1112,35 +1421,72 @@ struct GrantView {
     signing_scope: Option<Vec<String>>,
 }
 
+/// Whole seconds since the epoch of an instant, whatever its offset; 0 before
+/// the epoch, as before.
+fn epoch_secs(t: &affinidi_time::Rfc3339Timestamp) -> u64 {
+    t.system_time()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 impl GrantView {
     /// `None` for a payload the schema does not admit, or an unknown decision.
-    fn read(grant_doc: &Value) -> Option<Self> {
+    fn read(exchange: Exchange, grant_doc: &Value) -> Option<Self> {
         let payload = grant_doc.get("payload")?.clone();
-        let g: GrantPayload = serde_json::from_value(payload).ok()?;
-        let approve = match g.decision {
-            GrantDecision::Approve => true,
-            GrantDecision::Decline => false,
-            #[allow(unreachable_patterns)]
-            _ => return None,
-        };
-        Some(Self {
-            request_id: g.request_id.to_string(),
-            approver_key: g.approver_key.to_string(),
-            session_key: g.session_key.to_string(),
-            origin: g.origin.to_string(),
-            context_digest: g.context_digest.to_string(),
-            approve,
-            // Whole seconds since the epoch of the instant, whatever its offset;
-            // 0 before the epoch, as before.
-            not_after: g
-                .session_ends_at
-                .system_time()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-            signing_scope: g
-                .signing_scope
-                .map(|s| s.iter().map(|f| f.to_string()).collect()),
-        })
+        match exchange {
+            Exchange::Attested => {
+                let g: GrantPayload = serde_json::from_value(payload).ok()?;
+                let approve = match g.decision {
+                    GrantDecision::Approve => true,
+                    GrantDecision::Decline => false,
+                    #[allow(unreachable_patterns)]
+                    _ => return None,
+                };
+                Some(Self {
+                    purpose: None,
+                    request_id: g.request_id.to_string(),
+                    approver_key: g.approver_key.to_string(),
+                    session_key: g.session_key.to_string(),
+                    origin: g.origin.to_string(),
+                    context_digest: g.context_digest.to_string(),
+                    approve,
+                    not_after: epoch_secs(&g.session_ends_at),
+                    signing_scope: g
+                        .signing_scope
+                        .map(|s| s.iter().map(|f| f.to_string()).collect()),
+                })
+            }
+            Exchange::Operational => {
+                let g: GrantPayloadV0_4 = serde_json::from_value(payload).ok()?;
+                let approve = match g.decision {
+                    GrantDecisionV0_4::Approve => true,
+                    GrantDecisionV0_4::Decline => false,
+                    #[allow(unreachable_patterns)]
+                    _ => return None,
+                };
+                // A `login` grant carries `sessionEndsAt` and no `aclScope`
+                // (grant/0.4: "the schema says so"); read it as the schema
+                // does, whatever the generated type let through.
+                if g.purpose == GrantPurposeV0_4::Login
+                    && (g.session_ends_at.is_none() || g.acl_scope.is_some())
+                {
+                    return None;
+                }
+                Some(Self {
+                    purpose: Some(g.purpose.to_string()),
+                    request_id: g.request_id.to_string(),
+                    approver_key: g.approver_key.to_string(),
+                    session_key: g.session_key.to_string(),
+                    origin: g.origin.to_string(),
+                    context_digest: g.context_digest.to_string(),
+                    approve,
+                    not_after: g.session_ends_at.as_ref().map_or(0, epoch_secs),
+                    signing_scope: g
+                        .signing_scope
+                        .map(|s| s.iter().map(|f| f.to_string()).collect()),
+                })
+            }
+        }
     }
 }
 
@@ -1184,8 +1530,15 @@ async fn handle_cancel<H: OobHost>(
                 None,
             )
             .await;
-            // Signed like steps 1 and 2: every reply to the wallet is this
-            // service's attestation, and the wallet refuses one that is not.
+            // Signed like the request's steps (or for `authentication` once
+            // the attested exchange is not served): the wallet refuses an
+            // unsigned reply.
+            let proof = match reply_proof(host, &rec).await {
+                Ok(p) => p,
+                Err(reason) => {
+                    return reject_with(&doc, RejectReason::InternalError { reason });
+                }
+            };
             let r: CancelResponse = match wire(
                 &doc,
                 "the cancel response",
@@ -1194,7 +1547,7 @@ async fn handle_cancel<H: OobHost>(
                 Ok(r) => r,
                 Err(e) => return e,
             };
-            match attested(host, &doc, &r).await {
+            match signed(host, &doc, &r, proof).await {
                 Ok((_, outcome)) => outcome,
                 Err(e) => e,
             }

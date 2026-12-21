@@ -634,9 +634,16 @@ pub async fn bootstrap_test_vta(ts: &TestStore) -> (String, ProvisionIntegration
     config.vta_did = Some(vta_did.clone());
     config.public_url = Some("https://vta.test".into());
 
-    let resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
-        .await
-        .expect("DID resolver");
+    let resolver = DIDCacheClient::new(
+        // The size bound the running VTA resolves with
+        // (`build_verifier_did_cache_config`), not the SDK's 1,000-byte
+        // default: a post-quantum client did:peer is ~2,700 characters.
+        DIDCacheConfigBuilder::default()
+            .with_max_did_size_in_bytes(vta_sdk::resolver::MAX_RESOLVABLE_DID_BYTES)
+            .build(),
+    )
+    .await
+    .expect("DID resolver");
 
     let deps = ProvisionIntegrationDeps {
         keys_ks: ts.keys_ks.clone(),
@@ -973,6 +980,7 @@ impl TestAppContext {
                 private_key_multibase,
                 vta_did: vta_did.to_string(),
                 verification_method: None,
+                ml_dsa_65: None,
             },
             token,
         )
@@ -1500,9 +1508,16 @@ pub async fn build_test_app_with(opts: TestAppOptions) -> (axum::Router, TestApp
     // cache. Without the chain entry, that forced re-resolution of a stub DID
     // has nothing to answer it.
     let did_resolver = {
-        let mut resolver = DIDCacheClient::new(DIDCacheConfigBuilder::default().build())
-            .await
-            .ok();
+        let mut resolver = DIDCacheClient::new(
+            // The size bound the running VTA resolves with
+            // (`build_verifier_did_cache_config`), not the SDK's 1,000-byte
+            // default: a post-quantum client did:peer is ~2,700 characters.
+            DIDCacheConfigBuilder::default()
+                .with_max_did_size_in_bytes(vta_sdk::resolver::MAX_RESOLVABLE_DID_BYTES)
+                .build(),
+        )
+        .await
+        .ok();
         if let Some(client) = resolver.as_mut() {
             let mut preseeded_docs = std::collections::HashMap::new();
             for (did, doc_json) in &opts.preseed_did_docs {
@@ -2396,4 +2411,36 @@ pub async fn give_key_to(state: &crate::server::AppState, key_id: &str, did: &st
         .insert(crate::keys::store_key(key_id), &record)
         .await
         .expect("write the key record");
+}
+
+/// A `did:peer:2` of about 6,200 characters: an ML-DSA-87 and an ML-DSA-65
+/// verification key. Over the 4,096 characters a DID member admitted before
+/// trust-tasks-tf #1648 and within the 8,192 it admits since, and resolvable
+/// with no I/O — the shape of a post-quantum identity the earlier versions of
+/// a task refuse and the later ones read.
+pub fn did_over_4096() -> String {
+    use affinidi_did_common::{DID, PeerCreateKey, PeerKeyPurpose};
+    use vta_signing::Signer as _;
+    static DID_OVER_4096: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    DID_OVER_4096
+        .get_or_init(|| {
+            let key = |alg, seed| {
+                PeerCreateKey::from_multibase(
+                    PeerKeyPurpose::Verification,
+                    vta_signing::SigningSecret::ml_dsa_from_seed(alg, &[seed; 32])
+                        .expect("an ML-DSA key")
+                        .public_key()
+                        .to_multibase(),
+                )
+            };
+            let keys = [
+                key(vta_signing::Algorithm::MlDsa87, 0x87),
+                key(vta_signing::Algorithm::MlDsa65, 0x65),
+            ];
+            let (did, _) = DID::generate_peer(&keys, None).expect("a did:peer:2");
+            let did = did.to_string();
+            assert!((4097..=8192).contains(&did.len()), "{}", did.len());
+            did
+        })
+        .clone()
 }

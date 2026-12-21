@@ -73,6 +73,24 @@ pub(crate) async fn run(
         RoomCommands::File {
             command: RoomFileCommands::Open { dir, room_id, out },
         } => return rooms::cmd_rooms_file_open(client, &room_id, &dir, &out).await,
+        // Retiring is a call to this VTA alone, like the owner's group verbs.
+        RoomCommands::Retire {
+            room_id,
+            signing_key_id,
+            hosts,
+            reason,
+            yes,
+        } => {
+            return rooms::cmd_rooms_owner_retire(
+                client,
+                &room_id,
+                &signing_key_id,
+                &hosts,
+                reason.as_deref(),
+                yes,
+            )
+            .await;
+        }
         // The owner's group verbs are calls to this VTA alone: it reaches the host
         // itself, as its principal, so they need no session key of their own.
         RoomCommands::Owner { command } => {
@@ -520,6 +538,18 @@ pub(crate) async fn run(
     };
 
     let session = signer(keyring_key)?;
+    // Room hosts are addressed through `vtc-client`, which signs as a did:key
+    // alone; a post-quantum session's did:peer would sign there with its
+    // Ed25519 key under a did:key that is not its DID. Refuse, rather than
+    // send what the host refuses.
+    if crate::auth::store().is_post_quantum(keyring_key) {
+        return Err(format!(
+            "`pnm rooms` cannot yet sign as a post-quantum session ({}): room hosts are \
+             reached through a did:key signer. Use a did:key session for rooms for now.",
+            session.client_did
+        )
+        .into());
+    }
     let signer = RoomSigner {
         did: &session.client_did,
         key_multibase: &session.private_key_multibase,
@@ -1009,6 +1039,9 @@ pub(crate) async fn run(
             }
             _ => unreachable!("the key holder's local verbs are answered above"),
         },
+        RoomCommands::Retire { .. } => {
+            unreachable!("retiring a room is answered above, before the session is read")
+        }
         RoomCommands::Owner { .. } => {
             unreachable!("the owner's group verbs are answered above, before the session is read")
         }

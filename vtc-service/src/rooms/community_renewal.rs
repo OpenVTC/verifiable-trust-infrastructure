@@ -187,6 +187,13 @@ pub async fn record(
     rooms.keyspace().get(record_key(room_id)).await
 }
 
+/// Forget `room_id`'s renewal record: its authority is no longer renewed.
+async fn forget(rooms: &CommunityRooms, room_id: &str) -> Result<(), AppError> {
+    rooms.keyspace().remove(record_key(room_id)).await?;
+    super::community::changed();
+    Ok(())
+}
+
 async fn put_record(rooms: &CommunityRooms, rec: &RenewalRecord) -> Result<(), AppError> {
     rooms
         .keyspace()
@@ -303,6 +310,17 @@ pub async fn sweep(state: &AppState, now: SystemTime) -> Result<SweepReport, App
     let window = community.authority_renew_within();
 
     for room in state.community_rooms.rooms().await? {
+        // `remove/0.2` item 14: a purged room's authority is renewed only until its
+        // retirement is settled; then its renewal record goes too.
+        if room.status.state.purged_or_purging() && !room.status.retirement_needs_authority() {
+            if record(&state.community_rooms, &room.room_id)
+                .await?
+                .is_some()
+            {
+                forget(&state.community_rooms, &room.room_id).await?;
+            }
+            continue;
+        }
         let Some(until) = parse_time(&room.owner_authority_valid_until) else {
             tracing::warn!(room = %room.room_id, until = %room.owner_authority_valid_until,
                 "a community room's authority expiry is unreadable; not renewing it");
@@ -439,9 +457,12 @@ pub(crate) async fn reissue_after_reset(
 /// Whether `room` is still one this community hosts and owns, and not past its retention.
 async fn renewable(state: &AppState, room: &OwnedRoom, vtc_did: &str, now: SystemTime) -> bool {
     // An archived room, and one scheduled for removal, keep the community's authority: it is
-    // what unarchives, removes members and cancels. A room being purged needs none.
+    // what unarchives, removes members and cancels. A room being purged or removed keeps it
+    // until its retirement is settled (`vtc/rooms/community/remove/0.2` item 14): the VTA
+    // refuses a retirement with `noAuthority` once it lapses. Its host record may be gone
+    // by then, so it is not asked for.
     if room.status.state.purged_or_purging() {
-        return false;
+        return room.status.retirement_needs_authority();
     }
     match vti_rooms::storage::get_room(&state.rooms_ks, &room.room_id).await {
         Ok(hosted) => {
@@ -500,7 +521,7 @@ fn read<R: DeserializeOwned>(task: &str, answer: Value) -> Result<R, String> {
 
 fn holder_error(task: &str, e: HolderError) -> String {
     match e {
-        HolderError::Unavailable(m) => format!("{task}: {m}"),
+        HolderError::Unavailable(m) | HolderError::NoAnswer(m) => format!("{task}: {m}"),
         HolderError::Refused { code, message } => {
             format!("{task}: the community's VTA refused: {code} {message}")
         }
@@ -762,6 +783,7 @@ mod tests {
             authority_valid_days: None,
             authority_renew_within_days: None,
             removal_grace_days: None,
+            removal_minimum_grace_days: None,
         };
         assert_eq!(c.authority_renew_within(), crate::clock::days(30));
         c.authority_renew_within_days = Some(400);

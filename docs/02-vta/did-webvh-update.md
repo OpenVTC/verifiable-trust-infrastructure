@@ -228,6 +228,51 @@ holds; a refusal prints the command that fixes it.
 `VtaClient::update_did_webvh_by_did` sends 1.4 when
 `UpdateDidWebvhBody::ml_kem_1024_key_agreement` or `pq_hybrid_didcomm` is set.
 
+### Raising a level-1 identity to level 2 (`vta/dids/upgrade/1.3`)
+
+A single-key (level-1) DID has no key roles, so `dids posture` cannot give it
+`hybrid` or `pq`: the VTA refuses with `vta/dids:postureUnsupported` and names
+the raise to run first. `vta/dids/upgrade/1.3` (CONVENTIONS §3.5) raises it in
+place, keeping its identifier: the VTA mints an `attestation`, an
+`operational` and an `x25519` `messaging` key, settles the single key as
+`previousKeys` says, moves the update authority to a level-2 key and declares
+`keyAssurance: 2`, in one log entry, which also rotates the update key. A level
+is never lowered.
+
+```sh
+pnm did-mgmt dids upgrade --did <did>          # level 2, previous keys kept
+pnm did-mgmt dids posture --did <did> hybrid   # then the posture
+```
+
+`--previous-keys` is `keep` (default: the single key stays, bound as the
+`operational` key only, so what it signed keeps verifying), `retire` (removed
+from the document; what it signed stays valid) or `revoke` (it may have been
+exposed: kept with `revoked` set to `--compromised-since`, which it then
+requires, and everything it signed must be re-issued). Only level 2 is offered:
+level 3 needs a recovery commitment the command does not take. `--reason` goes
+to the audit trail; `--yes` skips the "Publish?" prompt.
+
+Like `dids posture`, the command asks for the preview first (`dryRun`), prints
+every change of the plan (`addKey`, `retireKey`, `rotateUpdateKey`,
+`declareAssuranceLevel`, …) and its warnings, then applies that plan by its
+`previewId`, resubmitting while the VTA holds it for approval and step-up (up
+to ten minutes). A refusal is printed with its code. SDK:
+`VtaClient::upgrade_did(&UpgradeRequest)`.
+
+**The step-up, answered in pnm.** The apply is held for a step-up bound to
+the plan (`auth/step-up/approve-request/0.6` in the next step's hint). When it
+asks this client's own DID and accepts `didSigned`, `dids upgrade` and `dids
+posture` answer it inline: pnm checks that `boundTo` is the binding of the plan
+it showed (`vta_key_roles::plan::step_up_binding`), prints the step-up's
+reason, asks `Approve this change as <did>? [y/N]`, sends
+`auth/step-up/approve-response/0.7` (`decision: approved`, signed by the
+client's key for `assertionMethod`) and resubmits the apply. `--yes` skips only
+"Publish?"; `--approve` answers the step-up without asking. When the identity
+has a passkey (`accepts: ["webauthn"]`), pnm says so and waits for the passkey
+approval. SDK: `VtaClient::approve_step_up(&hint)`, the hint from
+`NextStep::approve_request`. The VTA verifies a DID-signed approval against a
+`did:key` signer.
+
 ### Rotate-keys payload
 
 ```json

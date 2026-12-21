@@ -442,54 +442,102 @@ pub enum Capability {
     /// - [`Role::Admin`] **implies** it, for the identities within the entry's
     ///   act scope — and for the VTA's own identity only with unrestricted act
     ///   scope. So it is in the admin role's derived set.
-    /// - [`Role::Application`] holds it **only** by an explicit grant qualified
-    ///   by the DID of one identity (VTI-ACL-035), stored as an
-    ///   [`AttestationGrant`] on [`AclEntry::attestation_grants`], never in
-    ///   [`AclEntry::capabilities`]. It is therefore **not** in the application
-    ///   role's derived set: an unqualified grant to an application entry is
-    ///   outside its ceiling and refused when written (VTI-ACL-031), and an
-    ///   application entry holding the role's whole ceiling holds it for no
-    ///   identity.
+    /// - [`Role::Initiator`] and [`Role::Application`] hold it **only** by an
+    ///   explicit grant qualified by the DID of one identity (VTI-ACL-035,
+    ///   VTI-ACL-111), stored as an [`AttestationGrant`] on
+    ///   [`AclEntry::attestation_grants`], never in [`AclEntry::capabilities`].
+    ///   It is therefore in neither role's derived set: an unqualified grant is
+    ///   outside the ceiling and refused when written (VTI-ACL-031), and an
+    ///   entry holding either role's whole ceiling holds it for no identity.
+    ///   [`Role::Reader`] and [`Role::Monitor`] cannot hold it at all.
     ///
     /// Appended last for the reason [`Capability::PcsTrustee`] gives.
     SignAttestation,
 }
 
 /// An explicit grant of [`Capability::SignAttestation`] to an
-/// [`Role::Application`] entry, qualified by the DID of the one identity it
-/// covers (VTI-ACL-035; Appendix C.2; `vta/dids/attest/0.1` *Authorization*).
+/// [`Role::Initiator`] or [`Role::Application`] entry, qualified by the DID of
+/// the one identity it covers (VTI-ACL-035, VTI-ACL-111; Appendix C.2;
+/// `vta/dids/attest/0.1` *Authorization*).
 ///
 /// A grant does not make its identity reachable: the grantee's act scope must
-/// still reach the context the identity belongs to. For the VTA's own
-/// identity a grant counts only when its writer had unrestricted act authority
-/// when it was written **and still has it at each use** — so the writer is
-/// recorded here, and the gate reads the writer's live entry every time.
+/// still reach the context the identity belongs to. It is delegated authority
+/// bounded by its **writer** (VTI-ACL-112): the *entry* that wrote it, named by
+/// [`AclEntry::entry_id`] in [`Self::writer_entry`] and followed through that
+/// entry's rotation and hand-off rollover — never the writer's subject. Each use
+/// re-reads the writing entry and honours the grant only while it is live and
+/// still holds `sign-attestation` for the identity. A grant with no writing
+/// entry ([`Self::writer_entry`] `None`) is never honoured.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct AttestationGrant {
     /// The identity the grant covers, exactly as written (a DID, never a DID
     /// URL).
     pub did: String,
-    /// The DID of the entry that wrote the grant.
+    /// The subject DID the writing entry had when it wrote the grant. A record
+    /// of who wrote it, and a hint for finding the writing entry: never the
+    /// writer itself, which is [`Self::writer_entry`] (VTI-ACL-112).
     pub granted_by: String,
     /// Unix-epoch seconds at which it was written.
     pub granted_at: u64,
+    /// The [`AclEntry::entry_id`] of the entry that wrote the grant
+    /// (VTI-ACL-112). `None` on a grant with no writing entry — an offline
+    /// writer's, or a row written before writers were recorded as entries that
+    /// the boot migration could not bind ([`bind_attestation_grant_writers`]):
+    /// such a grant is never honoured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer_entry: Option<String>,
+    /// Whether the grant's writer is settled as *no entry*. `false` only on a
+    /// row written before writers were recorded as entries and not yet seen by
+    /// the boot migration, which binds it or settles it here, once — so a
+    /// writer's subject enrolled again later can never bind it (VTI-ACL-112).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub writer_unbound: bool,
 }
 
 impl AttestationGrant {
-    /// A grant covering `did`, written now by `granted_by`.
+    /// A grant covering `did`, written now by `granted_by`, with **no writing
+    /// entry**: never honoured until it names one ([`Self::written_by_entry`]).
     pub fn new(did: impl Into<String>, granted_by: impl Into<String>) -> Self {
         Self {
             did: did.into(),
             granted_by: granted_by.into(),
             granted_at: crate::auth::session::now_epoch(),
+            writer_entry: None,
+            writer_unbound: true,
         }
+    }
+
+    /// A grant covering `did`, written now by the stored entry `writer`
+    /// (VTI-ACL-112). A writer whose row carries no [`AclEntry::entry_id`]
+    /// yields a grant with no writing entry, never honoured.
+    pub fn written_by_entry(did: impl Into<String>, writer: &AclEntry) -> Self {
+        let mut grant = Self::new(did, writer.did.clone());
+        if let Some(id) = &writer.entry_id {
+            grant.writer_entry = Some(id.clone());
+            grant.writer_unbound = false;
+        }
+        grant
     }
 
     /// Override `granted_at` (tests, replay).
     pub fn with_granted_at(mut self, granted_at: u64) -> Self {
         self.granted_at = granted_at;
         self
+    }
+
+    /// A grant as a row written before writers were recorded as entries reads:
+    /// a writer's subject and no writing entry, not yet settled by the boot
+    /// migration (tests).
+    #[cfg(test)]
+    pub fn legacy(did: impl Into<String>, granted_by: impl Into<String>, granted_at: u64) -> Self {
+        Self {
+            did: did.into(),
+            granted_by: granted_by.into(),
+            granted_at,
+            writer_entry: None,
+            writer_unbound: false,
+        }
     }
 }
 
@@ -1152,12 +1200,40 @@ pub struct AclEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presentation_lifetime_secs: Option<u64>,
     /// The explicit, DID-qualified grants of [`Capability::SignAttestation`]
-    /// this entry holds — an [`Role::Application`] entry's only way to hold it
-    /// (Appendix C.2, VTI-ACL-035). Empty on every other role. Carried on the
-    /// wire as `{ "capability": "sign-attestation", "resource": "<did>" }`
-    /// grants. Rows written before this field existed hold none.
+    /// this entry holds — an [`Role::Initiator`] or [`Role::Application`]
+    /// entry's only way to hold it (Appendix C.2, VTI-ACL-035, VTI-ACL-111).
+    /// Empty on every other role. Carried on the wire as
+    /// `{ "capability": "sign-attestation", "resource": "<did>" }` grants. Rows
+    /// written before this field existed hold none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attestation_grants: Vec<AttestationGrant>,
+    /// This entry's identity as a **writer** (VTI-ACL-112): assigned when the
+    /// entry is created, carried unchanged through its rotation (VTI-ACL-052
+    /// item 1) and to the successor a hand-off rollover writes (VTI-ACL-054 –
+    /// 056), and never given to any other entry. A grant names its writer by
+    /// this, never by subject, so an entry removed and its subject enrolled
+    /// again is a different writer, and the removed entry's grants stay dead.
+    /// An entry renewed after it expired takes a new one for the same reason.
+    ///
+    /// Not on the wire. `None` only on a row written before this field existed,
+    /// until the boot migration ([`bind_attestation_grant_writers`]) assigns it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    /// The authority recorded with each hand-off marker this entry's line has
+    /// rolled over through (VTI-ACL-055), oldest first. A rollover's successor
+    /// carries its predecessor's bounds and the marker's own; a rotation
+    /// carries them unchanged. A grant this entry wrote, or its predecessor
+    /// wrote, is honoured only while every bound would itself hold
+    /// `sign-attestation` for the identity (VTI-ACL-112): the successor never
+    /// confers more than the authority that wrote the grant. Empty on an entry
+    /// no rollover wrote.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handoff_bounds: Vec<HandOffBound>,
+}
+
+/// A fresh, never-reused [`AclEntry::entry_id`].
+pub fn new_entry_id() -> String {
+    uuid::Uuid::new_v4().to_string()
 }
 
 /// A granter's one-time hand-off decision, recorded on the entry it marks
@@ -1226,13 +1302,15 @@ impl AclEntry {
             presentation_room_until: BTreeMap::new(),
             presentation_lifetime_secs: None,
             attestation_grants: Vec::new(),
+            entry_id: Some(new_entry_id()),
+            handoff_bounds: Vec::new(),
         }
     }
 
     /// The explicit grant of [`Capability::SignAttestation`] this entry holds
     /// for `did`, if any. A grant read here is not yet authority: the gate also
-    /// checks the entry's role, its act scope's reach, and — for the VTA's own
-    /// identity — its writer's live, unrestricted authority.
+    /// checks the entry's role, its act scope's reach, and its writing entry's
+    /// live authority (VTI-ACL-112).
     pub fn attestation_grant_for(&self, did: &str) -> Option<&AttestationGrant> {
         self.attestation_grants.iter().find(|g| g.did == did)
     }
@@ -1911,6 +1989,149 @@ pub async fn state_purposes_on_every_entry(acl: &KeyspaceHandle) -> Result<usize
         crate::integrity::reseal_if_active().await?;
     }
     Ok(rewritten)
+}
+
+/// A legacy `sign-attestation` grant the boot migration could not bind to a
+/// writing entry: never honoured until a party holding the capability states
+/// it anew (VTI-ACL-112).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct UnboundGrant {
+    /// The grantee's subject.
+    pub grantee: String,
+    /// The identity the grant names.
+    pub did: String,
+    /// The writer's subject as the row recorded it.
+    pub granted_by: String,
+    /// Why no entry could be taken as its writer.
+    pub reason: &'static str,
+}
+
+/// What [`bind_attestation_grant_writers`] changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GrantWriterMigration {
+    /// Entries that had no [`AclEntry::entry_id`] and were given one.
+    pub entry_ids_assigned: usize,
+    /// Legacy grants bound to their writing entry, as `(grantee, identity)`.
+    pub bound: Vec<(String, String)>,
+    /// Legacy grants settled as having no writing entry.
+    pub unbound: Vec<UnboundGrant>,
+}
+
+/// Move every stored entry and `sign-attestation` grant to writers recorded as
+/// entries (VTI-ACL-112), at boot, before the node serves anything.
+///
+/// 1. Every entry without an [`AclEntry::entry_id`] is given a fresh one.
+/// 2. Every grant a row written before writers were entries carries — its
+///    writer recorded by subject alone, and not yet settled — is **bound** to
+///    the entry stored under that subject only when that entry can be the one
+///    that wrote it: it is live, it is not the grantee itself, and it was
+///    created strictly before the grant was written. Anything else — no entry
+///    under that subject (a writer since removed, rotated, rolled over, or an
+///    offline writer), an expired one, or one created at or after the grant
+///    (the subject removed and enrolled again, a different entry) — settles the
+///    grant as having **no writing entry**, and it is never honoured until a
+///    party holding the capability states it anew.
+///
+/// It fails closed for what a row can show: a subject maps to at most one
+/// stored entry, and the creation-time test refuses an entry enrolled under the
+/// writer's subject after the grant, and the use-time check still re-reads the
+/// bound writer every time. What a legacy row cannot show stays a residual
+/// risk, bounded by the writer's live authority at each use: an entry renewed
+/// by an update after it expired, before this migration (it keeps its
+/// `created_at`); another entry rotated onto the writer's former subject (a
+/// rotation keeps `created_at`); and clock skew between the grant's and the
+/// entry's time stamps. Settling is recorded on the grant
+/// ([`AttestationGrant::writer_unbound`]), so a later boot never binds it to an
+/// entry enrolled afterwards. Each write is conditional on the row being
+/// exactly what was read.
+pub async fn bind_attestation_grant_writers(
+    acl: &KeyspaceHandle,
+    now: u64,
+) -> Result<GrantWriterMigration, AppError> {
+    let mut report = GrantWriterMigration::default();
+    let mut rewritten = false;
+    for (key, raw) in acl.prefix_iter_raw("acl:").await? {
+        let Ok(mut entry) = serde_json::from_slice::<AclEntry>(&raw) else {
+            continue; // `list_acl_entries` warns about an unreadable row
+        };
+        if entry.entry_id.is_some() {
+            continue;
+        }
+        entry.entry_id = Some(new_entry_id());
+        let mut batch = Batch::new();
+        batch.require_unchanged(key.clone(), raw);
+        batch.insert(key, &entry)?;
+        if acl.apply_batch(batch).await?.is_applied() {
+            report.entry_ids_assigned += 1;
+            rewritten = true;
+        }
+    }
+
+    let rows = acl.prefix_iter_raw("acl:").await?;
+    let mut by_subject: BTreeMap<String, AclEntry> = BTreeMap::new();
+    for (_, raw) in &rows {
+        if let Ok(entry) = serde_json::from_slice::<AclEntry>(raw) {
+            by_subject.insert(entry.did.clone(), entry);
+        }
+    }
+    for (key, raw) in rows {
+        let Ok(mut entry) = serde_json::from_slice::<AclEntry>(&raw) else {
+            continue;
+        };
+        let mut bound = Vec::new();
+        let mut unbound = Vec::new();
+        for grant in entry.attestation_grants.iter_mut() {
+            if grant.writer_entry.is_some() || grant.writer_unbound {
+                continue;
+            }
+            let writer = by_subject.get(&grant.granted_by);
+            let refusal = match writer {
+                None => Some("no stored entry has the writer's subject"),
+                Some(_) if grant.granted_by == entry.did => {
+                    Some("the grant names its own grantee as its writer")
+                }
+                Some(w) if w.is_expired(now) => Some("the writer's entry has expired"),
+                Some(w) if w.created_at >= grant.granted_at => Some(
+                    "the entry with the writer's subject was created at or after the grant, so \
+                     it is not the entry that wrote it",
+                ),
+                Some(w) if w.entry_id.is_none() => Some("the writer's entry has no entry id"),
+                Some(_) => None,
+            };
+            match (refusal, writer) {
+                (None, Some(w)) => {
+                    grant.writer_entry = w.entry_id.clone();
+                    bound.push((entry.did.clone(), grant.did.clone()));
+                }
+                (reason, _) => {
+                    grant.writer_unbound = true;
+                    unbound.push(UnboundGrant {
+                        grantee: entry.did.clone(),
+                        did: grant.did.clone(),
+                        granted_by: grant.granted_by.clone(),
+                        reason: reason.unwrap_or("no writing entry"),
+                    });
+                }
+            }
+        }
+        if bound.is_empty() && unbound.is_empty() {
+            continue;
+        }
+        let mut batch = Batch::new();
+        batch.require_unchanged(key.clone(), raw);
+        batch.insert(key, &entry)?;
+        if acl.apply_batch(batch).await?.is_applied() {
+            report.bound.extend(bound);
+            report.unbound.extend(unbound);
+            rewritten = true;
+        }
+    }
+    if rewritten {
+        crate::integrity::reseal_if_active().await?;
+    }
+    Ok(report)
 }
 
 /// Delete an ACL entry by DID.
@@ -3639,6 +3860,118 @@ mod tests {
             narrowed.purposes
         );
         assert_eq!(state_purposes_on_every_entry(&ks).await.unwrap(), 0);
+    }
+
+    /// VTI-ACL-112 migration: every entry is given an entry id, and a legacy
+    /// grant is bound to the entry stored under its writer's subject only when
+    /// that entry is live and was created before the grant. A writer removed and
+    /// enrolled again, an expired writer, a writer no longer stored (removed,
+    /// rotated, offline) and a self-written grant are settled as unbound, and a
+    /// second run, even after the writer's subject is enrolled again, changes
+    /// nothing.
+    #[tokio::test]
+    async fn vti_acl_112_legacy_grants_bind_only_to_the_entry_that_wrote_them() {
+        let (store, _dir) = temp_store();
+        let ks = store.keyspace("acl").unwrap();
+        let legacy_row = |e: &AclEntry| {
+            let mut v = serde_json::to_value(e).unwrap();
+            v.as_object_mut().unwrap().remove("entry_id");
+            serde_json::to_vec(&v).unwrap()
+        };
+        let mut writer = sample_entry("did:key:zWriter", Role::Admin);
+        writer.created_at = 100;
+        let mut reenrolled = sample_entry("did:key:zReenrolled", Role::Admin);
+        reenrolled.created_at = 500;
+        let mut expired = sample_entry("did:key:zExpired", Role::Admin).with_expires_at(Some(50));
+        expired.created_at = 10;
+        for e in [&writer, &reenrolled, &expired] {
+            ks.insert_raw(format!("acl:{}", e.did), legacy_row(e))
+                .await
+                .unwrap();
+        }
+        let mut grantee = sample_entry("did:key:zGrantee", Role::Application);
+        grantee.attestation_grants = vec![
+            AttestationGrant::legacy("did:webvh:Qm:bound.example", "did:key:zWriter", 200),
+            AttestationGrant::legacy("did:webvh:Qm:again.example", "did:key:zReenrolled", 200),
+            AttestationGrant::legacy("did:webvh:Qm:expired.example", "did:key:zExpired", 20),
+            AttestationGrant::legacy("did:webvh:Qm:gone.example", "did:key:zGone", 200),
+            AttestationGrant::legacy("did:webvh:Qm:self.example", "did:key:zGrantee", 200),
+        ];
+        ks.insert_raw("acl:did:key:zGrantee", legacy_row(&grantee))
+            .await
+            .unwrap();
+
+        let report = bind_attestation_grant_writers(&ks, 1_000).await.unwrap();
+        assert_eq!(report.entry_ids_assigned, 4);
+        assert_eq!(
+            report.bound,
+            vec![(
+                "did:key:zGrantee".to_string(),
+                "did:webvh:Qm:bound.example".to_string()
+            )]
+        );
+        let unbound: Vec<&str> = report.unbound.iter().map(|u| u.did.as_str()).collect();
+        assert_eq!(
+            unbound,
+            [
+                "did:webvh:Qm:again.example",
+                "did:webvh:Qm:expired.example",
+                "did:webvh:Qm:gone.example",
+                "did:webvh:Qm:self.example",
+            ]
+        );
+
+        let stored_writer = get_acl_entry(&ks, "did:key:zWriter")
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = get_acl_entry(&ks, "did:key:zGrantee")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(stored.entry_id.is_some());
+        let bound = stored
+            .attestation_grant_for("did:webvh:Qm:bound.example")
+            .unwrap();
+        assert_eq!(bound.writer_entry, stored_writer.entry_id);
+        assert!(!bound.writer_unbound);
+        for did in [
+            "did:webvh:Qm:again.example",
+            "did:webvh:Qm:expired.example",
+            "did:webvh:Qm:gone.example",
+            "did:webvh:Qm:self.example",
+        ] {
+            let g = stored.attestation_grant_for(did).unwrap();
+            assert_eq!(g.writer_entry, None, "{did}");
+            assert!(g.writer_unbound, "{did}");
+        }
+
+        // The missing writer's subject enrolled now, before the grant's time
+        // stamp could ever be beaten: a second run still binds nothing.
+        let mut late = sample_entry("did:key:zGone", Role::Admin);
+        late.created_at = 1;
+        store_acl_entry(&ks, &late).await.unwrap();
+        let again = bind_attestation_grant_writers(&ks, 1_000).await.unwrap();
+        assert_eq!(again, GrantWriterMigration::default());
+    }
+
+    /// VTI-ACL-112: a grant made without a writing entry settles as unbound
+    /// at once, so no migration ever binds it; one made by a stored entry names
+    /// that entry.
+    #[test]
+    fn vti_acl_112_a_grant_names_its_writing_entry_or_none() {
+        let writer = sample_entry("did:key:zWriter", Role::Admin);
+        let g = AttestationGrant::written_by_entry("did:webvh:Qm:a.example", &writer);
+        assert_eq!(g.writer_entry, writer.entry_id);
+        assert!(!g.writer_unbound);
+        let offline = AttestationGrant::new("did:webvh:Qm:a.example", "did:key:zCli");
+        assert_eq!(offline.writer_entry, None);
+        assert!(offline.writer_unbound);
+        // A fresh entry never shares an id with another.
+        assert_ne!(
+            sample_entry("did:key:zA", Role::Admin).entry_id,
+            sample_entry("did:key:zA", Role::Admin).entry_id
+        );
     }
 
     fn scoped_entry(did: &str, role: Role, contexts: &[&str]) -> AclEntry {

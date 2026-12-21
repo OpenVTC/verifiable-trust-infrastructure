@@ -820,6 +820,33 @@ pub(crate) enum GrantRole {
 #[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 pub(crate) enum RoomCommands {
+    /// Retire a room you own, for good (`rooms/owner/retire`, VTI-VTA-021).
+    /// IRREVERSIBLE.
+    ///
+    /// Your VTA, which holds the room's keys, signs the room's final revocation
+    /// list — everything it issued, withdrawn — and delivers it to every host you
+    /// name, deactivates the room's DID, stops acting for the room, and destroys
+    /// its keys. Every member loses access at every host that takes the list; the
+    /// room can never issue, sign or be updated again. Asks first; without a
+    /// terminal it refuses unless `--yes` is given. Running it again is safe: it
+    /// answers from your VTA's record and delivers the final list once more.
+    Retire {
+        /// The room's DID.
+        room_id: String,
+        /// The room's signing key id, as printed when its DID was minted.
+        #[arg(long = "signing-key")]
+        signing_key_id: String,
+        /// Every host serving the room. Repeatable; one to eight.
+        #[arg(long = "host", required = true)]
+        hosts: Vec<String>,
+        /// Why, for your own record. Never kept, signed or published.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Retire without asking. Required when there is no terminal to ask.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
     /// Remember a room's host, host DID and signing key, and make it the room
     /// every `pnm rooms …` command means when it names none (#2590).
     ///
@@ -3897,6 +3924,26 @@ pub(crate) enum VtaCommands {
     },
     /// Restart the VTA service (soft restart — reloads config and reconnects)
     Restart,
+    /// List the Trust Tasks this VTA serves, grouped by family, with the
+    /// versions served for each — or check for specific ones.
+    ///
+    /// Asks the VTA (`trust-task-discovery`), which answers from its own
+    /// dispatch table. Needs an authenticated connection, like any other
+    /// task.
+    ///
+    ///   pnm vta tasks
+    ///   pnm vta tasks --check rooms/owner/retire/0.1
+    ///   pnm vta tasks --check vta/dids/attest --check acl/list/0.4
+    ///
+    /// Exits 3 if any check is not served.
+    Tasks {
+        /// A Trust Task to check for; repeatable. With a version
+        /// (`rooms/owner/retire/0.1`) it is served or missing; a bare slug
+        /// (`rooms/owner/retire`) reports every version served. The full
+        /// Type URI (`https://trusttasks.org/spec/…`) is accepted too.
+        #[arg(long = "check", value_name = "TYPE")]
+        check: Vec<String>,
+    },
     /// Open a sealed `vta/attestation/mnemonic-export` (1.1 – 1.3) backup bundle.
     Mnemonic {
         #[command(subcommand)]
@@ -4152,6 +4199,49 @@ pub(crate) enum WebvhCommands {
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
     },
+    /// Raise a single-key (level-1) identity to a key-role identity at key
+    /// assurance level 2 (`vta/dids/upgrade/1.3`, CONVENTIONS §3.5), in place
+    /// and without changing its identifier.
+    ///
+    /// The VTA mints a key for every role, settles the single key as
+    /// `--previous-keys` says, moves the update authority to a level-2 key and
+    /// declares the new level, in one log entry, which also ROTATES the update
+    /// key. A level is never lowered. Raise an identity before setting its
+    /// posture (`dids posture`). The preview is shown first; nothing is
+    /// published until you confirm and approve.
+    UpgradeDid {
+        /// The DID (did:webvh or did:scid).
+        #[arg(long)]
+        did: String,
+        /// The level to raise to. Only 2: level 3 needs a recovery commitment
+        /// this command does not take.
+        #[arg(long, default_value = "2", value_parser = ["2"])]
+        level: String,
+        /// What becomes of the single key: `keep` (default; it stays, bound as
+        /// the `operational` key only, so what it signed and the sessions it
+        /// holds keep working), `retire` (removed; what it signed stays valid)
+        /// or `revoke` (it may have been exposed: marked revoked from
+        /// `--compromised-since`, and everything it signed must be re-issued).
+        #[arg(long, default_value = "keep", value_parser = ["keep", "retire", "revoke"])]
+        previous_keys: String,
+        /// With `--previous-keys revoke` (and only then): when the key may
+        /// first have been exposed, RFC 3339. Err early.
+        #[arg(long, required_if_eq("previous_keys", "revoke"))]
+        compromised_since: Option<String>,
+        /// Reason recorded in the audit trail.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Skip the "Publish?" confirmation prompt (the preview is still
+        /// shown).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
+    },
     /// Set a key-role identity's cryptographic posture
     /// (`vta/dids/posture/set/1.0`, CONVENTIONS §21): `classical`, `hybrid`
     /// or `pq`.
@@ -4178,6 +4268,12 @@ pub(crate) enum WebvhCommands {
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
     },
     /// List or remove the ML-KEM-1024 key-agreement key of an existing DID, and
     /// advertise or withdraw the hybrid post-quantum DIDComm profile
@@ -4672,6 +4768,49 @@ pub(crate) enum DidMgmtDidCommands {
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
     },
+    /// Raise a single-key (level-1) identity to a key-role identity at key
+    /// assurance level 2 (`vta/dids/upgrade/1.3`, CONVENTIONS §3.5), in place
+    /// and without changing its identifier.
+    ///
+    /// The VTA mints a key for every role, settles the single key as
+    /// `--previous-keys` says, moves the update authority to a level-2 key and
+    /// declares the new level, in one log entry, which also ROTATES the update
+    /// key. A level is never lowered. Raise an identity before setting its
+    /// posture (`dids posture`). The preview is shown first; nothing is
+    /// published until you confirm and approve.
+    Upgrade {
+        /// The DID (did:webvh or did:scid).
+        #[arg(long)]
+        did: String,
+        /// The level to raise to. Only 2: level 3 needs a recovery commitment
+        /// this command does not take.
+        #[arg(long, default_value = "2", value_parser = ["2"])]
+        level: String,
+        /// What becomes of the single key: `keep` (default; it stays, bound as
+        /// the `operational` key only, so what it signed and the sessions it
+        /// holds keep working), `retire` (removed; what it signed stays valid)
+        /// or `revoke` (it may have been exposed: marked revoked from
+        /// `--compromised-since`, and everything it signed must be re-issued).
+        #[arg(long, default_value = "keep", value_parser = ["keep", "retire", "revoke"])]
+        previous_keys: String,
+        /// With `--previous-keys revoke` (and only then): when the key may
+        /// first have been exposed, RFC 3339. Err early.
+        #[arg(long, required_if_eq("previous_keys", "revoke"))]
+        compromised_since: Option<String>,
+        /// Reason recorded in the audit trail.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Skip the "Publish?" confirmation prompt (the preview is still
+        /// shown).
+        #[arg(long = "yes", short = 'y', alias = "no-confirm")]
+        no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
+    },
     /// Set a key-role identity's cryptographic posture
     /// (`vta/dids/posture/set/1.0`, CONVENTIONS §21): `classical`, `hybrid`
     /// or `pq`.
@@ -4698,6 +4837,12 @@ pub(crate) enum DidMgmtDidCommands {
         /// shown).
         #[arg(long = "yes", short = 'y', alias = "no-confirm")]
         no_confirm: bool,
+        /// Answer the step-up the VTA asks of this client (a DID-signed
+        /// approval bound to the previewed plan) without asking "Approve this
+        /// change?". Separate from `--yes`, which only skips "Publish?". An
+        /// identity with a passkey still approves with the passkey.
+        #[arg(long)]
+        approve: bool,
     },
     /// List or remove the ML-KEM-1024 key-agreement key of an existing DID, and
     /// advertise or withdraw the hybrid post-quantum DIDComm profile
@@ -4973,18 +5118,37 @@ impl From<DidMgmtCommands> for WebvhCommands {
                     label,
                     no_confirm,
                 },
+                DidMgmtDidCommands::Upgrade {
+                    did,
+                    level,
+                    previous_keys,
+                    compromised_since,
+                    reason,
+                    no_confirm,
+                    approve,
+                } => WebvhCommands::UpgradeDid {
+                    did,
+                    level,
+                    previous_keys,
+                    compromised_since,
+                    reason,
+                    no_confirm,
+                    approve,
+                },
                 DidMgmtDidCommands::Posture {
                     did,
                     posture,
                     attestation_key_type,
                     reason,
                     no_confirm,
+                    approve,
                 } => WebvhCommands::PostureDid {
                     did,
                     posture,
                     attestation_key_type,
                     reason,
                     no_confirm,
+                    approve,
                 },
                 DidMgmtDidCommands::MlKemKey {
                     did,
@@ -5064,6 +5228,19 @@ pub(crate) enum AuthCommands {
     /// If no token is cached, performs a fresh authentication first.
     /// Fails if PNM hasn't been set up (`pnm setup`).
     ShowToken,
+    /// Move this session onto a fresh post-quantum identity.
+    ///
+    /// Mints a `did:peer:2` holding an Ed25519, an X25519, an ML-DSA-65 and
+    /// an ML-KEM-1024 key (and, when the VTA names a DIDComm mediator, a
+    /// DIDComm service through it accepting `didcomm/v2;env=pq-hybrid`), moves
+    /// this session's ACL entry onto it with `acl/swap-key` (the entry's role,
+    /// scope, expiry and granter are unchanged), signs in as it to confirm,
+    /// and replaces the stored session, dropping the old identity. From then
+    /// on every Trust Task this session sends carries an Ed25519 + ML-DSA-65
+    /// proof set — what a VTA whose posture is `pq` requires — and DIDComm to
+    /// it can be the hybrid envelope. Run it again on a post-quantum identity
+    /// minted without the ML-KEM key to move onto one that has it.
+    UpgradePq,
 }
 
 #[derive(Subcommand)]
@@ -5714,10 +5891,13 @@ pub(crate) enum AclCommands {
         /// Let the entry sign attestation artefacts as this identity (a DID),
         /// through `vta/dids/attest` only — a `sign-attestation` grant
         /// qualified by that DID (Appendix C.2). Repeatable. Only an
-        /// `application` entry holds one: a community's or a network's own
-        /// service process, granted its own seal. A grant for this VTA's own
-        /// DID is written only by a super-admin; one for another identity, by
-        /// an administrator whose contexts reach it.
+        /// `initiator` or `application` entry holds one (VTI-ACL-111): a
+        /// community's or a network's own service process, granted its own
+        /// seal — on `initiator` when it also mints its rooms' keys. A grant
+        /// for this VTA's own DID is written only by a super-admin; one for
+        /// another identity, by an administrator whose contexts reach it. The
+        /// grant lasts only while the entry that wrote it holds the capability
+        /// (VTI-ACL-112).
         #[arg(long = "attestation-grant", value_name = "DID")]
         attestation_grants: Vec<String>,
     },
@@ -5847,6 +6027,18 @@ pub(crate) enum AclCommands {
         /// Remove every `sign-attestation` grant from the entry.
         #[arg(long)]
         clear_attestation_grants: bool,
+        /// Remove the `sign-attestation` grant for this identity (a DID),
+        /// keeping the entry's others. Repeatable. To restore a grant that is
+        /// no longer honoured because the entry that wrote it is gone
+        /// (VTI-ACL-112), remove it with this, then grant it again with
+        /// `--attestation-grant`: stating a grant the entry already holds
+        /// keeps it as it is.
+        #[arg(
+            long = "remove-attestation-grant",
+            value_name = "DID",
+            conflicts_with_all = ["attestation_grants", "clear_attestation_grants"]
+        )]
+        remove_attestation_grants: Vec<String>,
         /// Optional rationale, recorded in the audit log (`acl/update/0.3`
         /// `reason`).
         #[arg(long)]
@@ -6707,11 +6899,11 @@ pub(crate) enum KeyCommands {
 
 /// Returns true if this command requires authentication.
 pub(crate) fn requires_auth(cmd: &Commands) -> bool {
-    // VTA restart requires auth; other VTA subcommands don't
+    // VTA restart and tasks require auth; other VTA subcommands don't
     if matches!(
         cmd,
         Commands::Vta {
-            command: VtaCommands::Restart
+            command: VtaCommands::Restart | VtaCommands::Tasks { .. }
         }
     ) {
         return true;
@@ -8072,6 +8264,48 @@ mod removal_verb_tests {
         };
         assert_eq!(did.as_deref(), Some("did:key:z6Mk"));
         assert_eq!(out.as_deref(), Some(std::path::Path::new("vta.svg")));
+    }
+
+    /// `vta tasks` asks the VTA, so it needs the authenticated connection;
+    /// `--check` repeats.
+    #[test]
+    fn vta_tasks_parses_repeated_checks_and_needs_auth() {
+        let cli = Cli::try_parse_from(["pnm", "vta", "tasks"]).unwrap();
+        assert!(requires_auth(&cli.command));
+        let Commands::Vta {
+            command: VtaCommands::Tasks { check },
+        } = cli.command
+        else {
+            panic!("expected `vta tasks`");
+        };
+        assert!(check.is_empty());
+
+        let cli = Cli::try_parse_from([
+            "pnm",
+            "vta",
+            "tasks",
+            "--check",
+            "rooms/owner/retire/0.1",
+            "--check",
+            "https://trusttasks.org/spec/vta/dids/attest",
+        ])
+        .unwrap();
+        let Commands::Vta {
+            command: VtaCommands::Tasks { check },
+        } = cli.command
+        else {
+            panic!("expected `vta tasks`");
+        };
+        assert_eq!(
+            check,
+            [
+                "rooms/owner/retire/0.1",
+                "https://trusttasks.org/spec/vta/dids/attest"
+            ]
+        );
+        // The other `vta` verbs stay offline.
+        let list = Cli::try_parse_from(["pnm", "vta", "list"]).unwrap();
+        assert!(!requires_auth(&list.command));
     }
 
     /// `remove` was the name before removal commands were standardised on

@@ -150,7 +150,7 @@ pub async fn query(
     payload: &entries_query::Payload,
 ) -> Result<entries_query::Response, HcpError> {
     let now = ctx.now();
-    let purpose = payload.purpose.0.clone();
+    let purpose = payload.purpose.to_string();
     let searched: Vec<String> = grant.categories().to_vec();
     let asked = payload
         .max_entries

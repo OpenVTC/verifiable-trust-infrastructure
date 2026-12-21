@@ -342,12 +342,21 @@ pub async fn import_backup(
         .await?;
     state.config_ks.persist().await?;
 
-    // Clear every backed-up keyspace, then replay.
+    // Clear every backed-up keyspace, then replay. The key assurance floors in
+    // `community` are never cleared (L-E): a floor only goes up, and a backup
+    // taken before a raise would otherwise bring the lower level back — or, if
+    // the import dies after the clear, none at all. Each restored floor row is
+    // merged with the one kept, the higher winning.
     for name in keyspaces::BACKED_UP {
         let ks = backed_up_handle(state, name).ok_or_else(|| {
             AppError::Internal(format!("backup: no AppState handle for keyspace '{name}'"))
         })?;
-        clear_keyspace(ks).await?;
+        let keep: &[u8] = if *name == keyspaces::COMMUNITY {
+            crate::credentials::issuer::FLOOR_PREFIX.as_bytes()
+        } else {
+            &[]
+        };
+        clear_keyspace_keeping(ks, keep).await?;
     }
     for dump in &payload.keyspaces {
         // Ignore a keyspace the dump names but we don't back up (forward
@@ -362,6 +371,13 @@ pub async fn import_backup(
             let val = BASE64
                 .decode(v_b64)
                 .map_err(|e| AppError::Validation(format!("backup: bad row value b64: {e}")))?;
+            // A key assurance floor is merged, never overwritten (L-E).
+            if dump.name == keyspaces::COMMUNITY
+                && key.starts_with(crate::credentials::issuer::FLOOR_PREFIX.as_bytes())
+            {
+                crate::credentials::issuer::merge_restored_floor(ks, &key, &val).await?;
+                continue;
+            }
             // An ACL row is written as migrated, never as it arrived.
             let val = match acl_rows.iter().find(|(k, _, _)| *k == key) {
                 Some((_, entry, _)) => serde_json::to_vec(entry)
@@ -445,6 +461,30 @@ pub async fn import_backup(
     if let Err(e) = crate::relationships::storage::rebuild_hash_index(&state.relationships_ks).await
     {
         tracing::warn!(error = %e, "backup import: the relationship digest index could not be rebuilt; boot rebuilds it");
+    }
+    // A restored list carries the reservations pending when the backup was
+    // taken. They are settled by the boot sweep, not here: issuance is live
+    // during an import, and a sweep now could take a reservation made since
+    // the replay for an abandoned one and revoke a new member's credential
+    // (rev3398 should-fix 2). Until the restart those slots read not revoked.
+    match crate::status_list::list_states(&state.status_lists_ks).await {
+        Ok(lists) => {
+            let pending: usize = lists.iter().map(|l| l.pending.len()).sum();
+            if pending > 0 {
+                tracing::warn!(
+                    security_alert = true,
+                    pending,
+                    "backup import: the restored status lists hold reservations whose \
+                     issuance was not settled when the backup was taken; restart the service \
+                     to settle them"
+                );
+            }
+        }
+        Err(e) => tracing::warn!(
+            error = %e,
+            "backup import: the restored status lists could not be read for pending \
+             reservations; restart the service to settle any"
+        ),
     }
     // A backup taken before #2382 holds its room rows in the earlier key layout. Boot
     // runs the same migration, so a failure here is logged and finished there.
@@ -735,11 +775,18 @@ fn backed_up_handle<'a>(state: &'a AppState, name: &str) -> Option<&'a KeyspaceH
 /// Remove every row from a keyspace (whole-keyspace clear — VTC
 /// keyspaces are single-purpose, unlike the VTA's prefix-shared ones).
 async fn clear_keyspace(ks: &KeyspaceHandle) -> Result<(), AppError> {
+    clear_keyspace_keeping(ks, &[]).await
+}
+
+/// [`clear_keyspace`], keeping every row whose key starts with `keep` (none
+/// when `keep` is empty).
+async fn clear_keyspace_keeping(ks: &KeyspaceHandle, keep: &[u8]) -> Result<(), AppError> {
     let keys: Vec<Vec<u8>> = ks
         .prefix_iter_raw(Vec::<u8>::new())
         .await?
         .into_iter()
         .map(|(k, _)| k)
+        .filter(|k| keep.is_empty() || !k.starts_with(keep))
         .collect();
     for k in keys {
         ks.remove(k).await?;

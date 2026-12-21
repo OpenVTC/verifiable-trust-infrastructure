@@ -40,7 +40,7 @@ use serde_json::Value as JsonValue;
 use std::time::Duration;
 use vti_common::error::AppError;
 
-use super::LocalSigner;
+use super::Issuer;
 use super::vmc::CredentialStatusRef;
 
 /// The DTG catalog type a statement carries in `type`.
@@ -122,10 +122,10 @@ pub fn check_claim(claim: &JsonValue) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Build + sign a community statement. `issuer = signer.issuer_did()` (always
+/// Build + sign a community statement. `issuer = issuer.issuer_did()` (always
 /// the community DID).
 pub async fn build_statement(
-    signer: &LocalSigner,
+    issuer: &Issuer,
     params: StatementParams,
 ) -> Result<VerifiableCredential, AppError> {
     dtg_credentials::check_predicate_iri(&params.predicate)
@@ -133,7 +133,7 @@ pub async fn build_statement(
     check_claim(&params.claim)?;
 
     let doc = super::dtg::issue_statement(
-        signer,
+        issuer,
         &params.subject_did,
         &params.predicate,
         params.claim,
@@ -148,6 +148,7 @@ pub async fn build_statement(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::LocalSigner;
     use affinidi_vc::SubjectValue;
     use serde_json::json;
 
@@ -171,7 +172,7 @@ mod tests {
             status_ref(42),
         )
         .with_id("urn:uuid:11111111-1111-1111-1111-111111111111");
-        let vc = build_statement(&signer, params).await.unwrap();
+        let vc = build_statement(&signer.issuer(), params).await.unwrap();
 
         assert!(vc.types.iter().any(|t| t == "VerifiableCredential"));
         assert!(vc.types.iter().any(|t| t == VSC_TYPE));
@@ -191,7 +192,10 @@ mod tests {
         let signer = signer();
         for bad in ["", "dtg:endorses", "IdentityVetting"] {
             let params = StatementParams::new("did:key:zS", bad, json!({}), status_ref(0));
-            assert!(build_statement(&signer, params).await.is_err(), "{bad:?}");
+            assert!(
+                build_statement(&signer.issuer(), params).await.is_err(),
+                "{bad:?}"
+            );
         }
     }
 
@@ -204,7 +208,7 @@ mod tests {
             json!("not an object"),
             status_ref(0),
         );
-        assert!(build_statement(&signer, params).await.is_err());
+        assert!(build_statement(&signer.issuer(), params).await.is_err());
     }
 
     #[tokio::test]
@@ -217,7 +221,7 @@ mod tests {
             json!({ "blob": big_value }),
             status_ref(0),
         );
-        let err = build_statement(&signer, params).await;
+        let err = build_statement(&signer.issuer(), params).await;
         assert!(err.is_err(), "oversized claim must reject");
     }
 }

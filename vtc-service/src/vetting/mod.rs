@@ -339,7 +339,7 @@ pub async fn vetting_facts(
         }
         // `verify_statement` holds the statement to `vetted/1`; a criterion
         // counting another predicate counts none of these.
-        if requirements.statement_type != VETTED_PREDICATE {
+        if requirements.statement_type.as_str() != VETTED_PREDICATE {
             failures.push("wrong-statement-type".to_string());
         }
         // A vetter's statement carries the vetter-only members

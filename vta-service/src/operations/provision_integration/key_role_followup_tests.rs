@@ -384,6 +384,10 @@ async fn reconcile(deps: &ProvisionIntegrationDeps) -> Vec<(String, Reconciled)>
         acl_ks: &deps.acl_ks,
         webvh_ks: &deps.webvh_ks,
         plans_ks: &deps.dids_plans_ks,
+        // The reconciler never runs the held-key guard, which alone reads
+        // these two; these deps carry neither keyspace.
+        collection_ks: &deps.webvh_ks,
+        audit_ks: &deps.webvh_ks,
         audit: &deps.audit,
         key_engine: &deps.key_engine,
         config: &config,
@@ -608,11 +612,13 @@ use crate::operations::did_webvh::key_role_reconcile::{
 use crate::operations::dids::plans::PlanStore;
 use crate::webvh_host::{ServedLog, SlotReading};
 
+/// A reading whose host record URL and resolution URL answer alike.
 fn reading(head: Option<&str>, served: ServedLog) -> Result<SlotReading, AppError> {
-    Ok(SlotReading {
-        head: head.map(str::to_string),
+    Ok(SlotReading::new(
+        head.map(str::to_string),
+        served.clone(),
         served,
-    })
+    ))
 }
 
 fn log_of(version_id: &str) -> ServedLog {
@@ -1247,4 +1253,250 @@ async fn l1_an_owed_retirement_is_performed_after_its_grace() {
         "retired"
     );
     assert!(rollover_rows(&ts).await.is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// The #3388 review: the creation lock keyed per holder and context (S1),
+// absence read at the DID's own resolution URL too (L1), a rollover that can
+// never succeed dropped once (L2), and a rollover bound to the marker it was
+// checked against (L3).
+// ---------------------------------------------------------------------------
+
+/// S1: a provisioning waiting on its host holds the creation lock of its own
+/// holder and context only. Another context's provisioning goes ahead; a copy
+/// in the same holder and context waits for it.
+#[tokio::test]
+async fn s1_3388_the_creation_lock_holds_one_holder_and_context_only() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    community(&ts).await;
+    crate::contexts::create_context(&ts.contexts_ks, "other", "Other")
+        .await
+        .expect("create context");
+    let holder = holder_claims_in(&ts, &["community", "other"]).await;
+
+    // A preview stalled on a slow host, holding the community's lock.
+    let stalled =
+        crate::operations::did_webvh::key_roles::hold_provision_lock(&holder.did, "community")
+            .await;
+
+    let blocked = tokio::time::timeout(Duration::from_millis(500), async {
+        provision_integration(
+            &deps,
+            &holder,
+            params(request_with("community", None).await, "community"),
+        )
+        .await
+    })
+    .await;
+    assert!(blocked.is_err(), "the same holder and context waits");
+    assert!(
+        webvh_dids(&ts).await.is_empty(),
+        "nothing was minted behind the lock"
+    );
+
+    let other = tokio::time::timeout(Duration::from_secs(60), async {
+        provision_integration(
+            &deps,
+            &holder,
+            params(request_with("other", None).await, "other"),
+        )
+        .await
+    })
+    .await
+    .expect("another context does not wait on the stalled host")
+    .expect("provisioned");
+    assert!(other.summary.integration_did.is_some());
+    drop(stalled);
+    assert_eq!(webvh_dids(&ts).await.len(), 1);
+}
+
+fn reading_at(served: ServedLog, resolved: ServedLog) -> Result<SlotReading, AppError> {
+    Ok(SlotReading::new(None, served, resolved))
+}
+
+/// L1: absence needs the DID's own resolution URL to answer not-found too.
+/// The host's record URL answering 404 while the resolution URL serves the
+/// entry is published; while it serves another log, diverged; while it
+/// cannot be told, nothing is concluded.
+#[test]
+fn l1_3388_absence_needs_the_resolution_url_to_answer_not_found_too() {
+    let v = "1-zTarget";
+    assert_eq!(
+        slot_evidence(&reading_at(ServedLog::NotFound, ServedLog::NotFound), v),
+        SlotEvidence::Absent
+    );
+    assert_eq!(
+        slot_evidence(&reading_at(ServedLog::NotFound, log_of(v)), v),
+        SlotEvidence::Serves(v.into()),
+        "the host's record names a wrong path; resolvers read the entry"
+    );
+    assert_eq!(
+        slot_evidence(&reading_at(log_of(v), ServedLog::NotFound), v),
+        SlotEvidence::Serves(v.into())
+    );
+    assert_eq!(
+        slot_evidence(&reading_at(ServedLog::NotFound, log_of("1-zOther")), v),
+        SlotEvidence::Other("1-zOther".into())
+    );
+    assert_eq!(
+        slot_evidence(&reading_at(ServedLog::NotFound, ServedLog::NoUrl), v),
+        SlotEvidence::Unknown,
+        "a DID with no resolution URL tells nothing"
+    );
+    assert_eq!(
+        slot_evidence(
+            &reading_at(ServedLog::NotFound, ServedLog::Log("not json".into())),
+            v
+        ),
+        SlotEvidence::Unknown
+    );
+}
+
+/// L1: the resolution URL is the method's, derived from the DID, never the
+/// host's record.
+#[test]
+fn l1_3388_the_resolution_url_is_derived_from_the_did() {
+    assert_eq!(
+        crate::webvh_host::did_log_url("did:webvh:QmScid:example.com:dids:alice").unwrap(),
+        "https://example.com/dids/alice/did.jsonl"
+    );
+    assert!(crate::webvh_host::did_log_url("did:key:z6Mk").is_err());
+}
+
+/// L2: a hand-off whose entry has expired can never be exercised. The
+/// reconciler alerts and audits it once, drops the row, and writes nothing:
+/// no successor, no second attempt.
+#[tokio::test]
+async fn l2_3388_an_expired_handoff_is_dropped_once_not_retried() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    community(&ts).await;
+    let holder = handoff_holder(&deps).await;
+
+    CRASH_AT
+        .scope(Stage::AnswerRecorded, submit_rollover(&deps, &holder))
+        .await
+        .err()
+        .expect("the injected crash");
+    let owed: Value = serde_json::from_slice(&rollover_rows(&ts).await[0].1).unwrap();
+    let admin_did = owed["adminDid"].as_str().unwrap().to_string();
+    let recorded_at = owed["recordedAt"].as_i64().unwrap();
+
+    // The entry lapses before anything settles it.
+    let mut entry = crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
+        .await
+        .unwrap()
+        .unwrap();
+    entry.expires_at = Some(1);
+    vti_common::acl::store_acl_entry(&ts.acl_ks, &entry)
+        .await
+        .unwrap();
+
+    let due = recorded_at + super::rollover::ROLLOVER_GRACE_SECS;
+    assert_eq!(
+        super::rollover::settle_pending(&deps, due).await.unwrap(),
+        0
+    );
+    assert!(rollover_rows(&ts).await.is_empty(), "dropped, not retried");
+    assert_eq!(handoff_rows(&ts, "failure").await, 1, "audited once");
+    assert!(
+        crate::acl::get_acl_entry(&ts.acl_ks, &admin_did)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    assert_eq!(
+        super::rollover::settle_pending(&deps, due + 60)
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(handoff_rows(&ts, "failure").await, 1, "no second alert");
+}
+
+/// L2: the granter's recorded authority lapsing is terminal too, and so is
+/// it for the pure rule; a live marker is not.
+#[tokio::test]
+async fn l2_3388_a_lapsed_granter_bound_is_never_exercisable() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    community(&ts).await;
+    let holder = handoff_holder(&deps).await;
+    let mut entry = crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
+        .await
+        .unwrap()
+        .unwrap();
+    let binding = super::rollover::HandOffBinding::of(&entry).expect("marked");
+    let now = vti_common::auth::session::now_epoch();
+    assert!(super::rollover::never_exercisable(&entry, Some(&binding), now).is_none());
+    entry.handoff.as_mut().unwrap().bound.expires_at = Some(now - 1);
+    assert!(
+        super::rollover::never_exercisable(&entry, Some(&binding), now)
+            .unwrap()
+            .contains("granter")
+    );
+}
+
+/// L3: the rollover row names the marker it was checked against, and a row
+/// whose holder now carries another marker — a later re-grant of the same
+/// DID — never exercises it: dropped, the new grant left alone.
+#[tokio::test]
+async fn l3_3388_a_rollover_never_exercises_a_later_regrant() {
+    let ts = open_test_store().await;
+    let (_vta_did, deps) = bootstrap_test_vta(&ts).await;
+    community(&ts).await;
+    let holder = handoff_holder(&deps).await;
+
+    CRASH_AT
+        .scope(Stage::AnswerRecorded, submit_rollover(&deps, &holder))
+        .await
+        .err()
+        .expect("the injected crash");
+    let rows = rollover_rows(&ts).await;
+    let owed: Value = serde_json::from_slice(&rows[0].1).unwrap();
+    let admin_did = owed["adminDid"].as_str().unwrap().to_string();
+    let entry = crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
+        .await
+        .unwrap()
+        .unwrap();
+    let marker = entry.handoff.clone().unwrap();
+    assert_eq!(
+        owed["marker"],
+        json!({
+            "grantedBy": marker.granted_by,
+            "grantedAt": marker.granted_at,
+            "entryCreatedAt": entry.created_at,
+        }),
+        "bound to the marker checked before the seal"
+    );
+
+    // The holder DID re-granted since, under a marker set later.
+    let mut regrant = entry.clone();
+    regrant.created_at += 30;
+    regrant.handoff.as_mut().unwrap().granted_at += 30;
+    vti_common::acl::store_acl_entry(&ts.acl_ks, &regrant)
+        .await
+        .unwrap();
+
+    let due = owed["recordedAt"].as_i64().unwrap() + super::rollover::ROLLOVER_GRACE_SECS;
+    assert_eq!(
+        super::rollover::settle_pending(&deps, due).await.unwrap(),
+        0
+    );
+    assert!(rollover_rows(&ts).await.is_empty());
+    let kept = crate::acl::get_acl_entry(&ts.acl_ks, &holder.did)
+        .await
+        .unwrap()
+        .expect("the later grant is untouched");
+    assert_eq!(kept.handoff, regrant.handoff);
+    assert_eq!(kept.created_at, regrant.created_at);
+    assert!(
+        crate::acl::get_acl_entry(&ts.acl_ks, &admin_did)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(handoff_rows(&ts, "success").await, 0);
 }

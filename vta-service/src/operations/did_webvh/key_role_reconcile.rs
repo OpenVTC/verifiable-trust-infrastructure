@@ -837,8 +837,10 @@ pub async fn reconcile_creation(
 
 /// What a creation's slot was read as ([`slot_evidence`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SlotEvidence {
-    /// No head named, and the public log URL answered not-found.
+    /// No head named, and both the public log URL the host names and the
+    /// DID's own resolution URL answered not-found.
     Absent,
     /// Nothing can be told: no answer, or no head and no log to read.
     Unknown,
@@ -850,15 +852,17 @@ pub enum SlotEvidence {
 }
 
 /// Judge one read of a creation's slot by the evidence rule (#3387 review,
-/// M1). Only a host naming **no** head **and** a public log URL answering
-/// not-found is [`SlotEvidence::Absent`]. A head is the host's word that it
-/// holds a log; any log served is read for the entry; an error, a missing
-/// URL, or a log that cannot be read tell nothing. Pure.
+/// M1). Only a host naming **no** head **and** both the public log URL its
+/// record names and the DID's own resolution URL answering not-found is
+/// [`SlotEvidence::Absent`] — the record's URL is the host's word, the
+/// resolution URL is where resolvers read the DID (#3388 review, L1). A head
+/// is the host's word that it holds a log; any log served at either URL is
+/// read for the entry; an error, a missing URL, or a log that cannot be read
+/// tell nothing. Pure.
 pub fn slot_evidence(
     read: &Result<crate::webvh_host::SlotReading, AppError>,
     target_version: &str,
 ) -> SlotEvidence {
-    use crate::webvh_host::ServedLog;
     let Ok(reading) = read else {
         return SlotEvidence::Unknown;
     };
@@ -869,7 +873,22 @@ pub fn slot_evidence(
             SlotEvidence::Other(head.clone())
         };
     }
-    match &reading.served {
+    let served = served_evidence(&reading.served, target_version);
+    let resolved = served_evidence(&reading.resolved, target_version);
+    match (served, resolved) {
+        (SlotEvidence::Absent, SlotEvidence::Absent) => SlotEvidence::Absent,
+        // The entry served at either URL is served.
+        (e @ SlotEvidence::Serves(_), _) | (_, e @ SlotEvidence::Serves(_)) => e,
+        (e @ SlotEvidence::Other(_), _) | (_, e @ SlotEvidence::Other(_)) => e,
+        _ => SlotEvidence::Unknown,
+    }
+}
+
+/// What one URL's answer says of a slot: [`SlotEvidence::Absent`] for
+/// not-found, else as [`slot_evidence`] reads a log. Pure.
+fn served_evidence(served: &crate::webvh_host::ServedLog, target_version: &str) -> SlotEvidence {
+    use crate::webvh_host::ServedLog;
+    match served {
         ServedLog::NotFound => SlotEvidence::Absent,
         ServedLog::NoUrl => SlotEvidence::Unknown,
         ServedLog::Log(log) => match version_ids(log) {
@@ -887,6 +906,7 @@ pub fn slot_evidence(
 
 /// What [`judge_creation`] concluded of a creation's publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CreationVerdict {
     /// Confirmed unpublished: two empty reads at least
     /// [`CREATION_GRACE_SECS`] apart, nothing else read between them.

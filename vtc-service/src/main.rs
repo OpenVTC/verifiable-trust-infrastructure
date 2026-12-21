@@ -103,6 +103,19 @@ enum Commands {
         /// `--from`, the same as `single_admin_mode = true` in the file.
         #[arg(long, conflicts_with = "setup_key_out")]
         single_admin: bool,
+        /// The key assurance level of the community's DID: 2 (the default:
+        /// separated key roles, the VTA signs the community's credentials,
+        /// invitations and status lists through `vta/dids/attest/0.1`) or 1
+        /// (one signing key, held by this VTC). Omitted, the wizard asks,
+        /// defaulting to 2; with `--from`, it replaces `key_assurance_level`.
+        /// Level 2 needs a mediator and a VTA serving `vta/dids/attest/0.1`;
+        /// a did:webs community is always level 1.
+        #[arg(
+            long,
+            conflicts_with = "setup_key_out",
+            value_parser = clap::value_parser!(u8).range(1..=2)
+        )]
+        key_assurance: Option<u8>,
     },
     /// Show VTC status and statistics
     Status,
@@ -546,13 +559,21 @@ async fn main() {
             setup_key_out,
             context,
             single_admin,
+            key_assurance,
         }) => {
             #[cfg(feature = "setup")]
             {
+                let key_assurance = key_assurance.and_then(|n| {
+                    vta_sdk::key_assurance::KeyAssuranceLevel::from_number(u64::from(n))
+                });
                 let result = match (setup_key_out, from) {
                     (Some(out), _) => setup::run_setup_phase1(&out, &context).await,
-                    (None, Some(path)) => setup::run_setup_from_file(path, single_admin).await,
-                    (None, None) => setup::run_setup_wizard(cli.config, single_admin).await,
+                    (None, Some(path)) => {
+                        setup::run_setup_from_file(path, single_admin, key_assurance).await
+                    }
+                    (None, None) => {
+                        setup::run_setup_wizard(cli.config, single_admin, key_assurance).await
+                    }
                 };
                 if let Err(e) = result {
                     eprintln!("Setup failed: {e}");
@@ -561,7 +582,7 @@ async fn main() {
             }
             #[cfg(not(feature = "setup"))]
             {
-                let _ = (from, setup_key_out, context, single_admin);
+                let _ = (from, setup_key_out, context, single_admin, key_assurance);
                 eprintln!("Setup wizard not available (compiled without 'setup' feature)");
                 std::process::exit(1);
             }

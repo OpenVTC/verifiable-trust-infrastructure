@@ -492,7 +492,7 @@ fn scope(
         None => with_action,
         Some(p) => with_action
             .into_iter()
-            .filter(|d| d.purposes.iter().any(|g| &g.code.0 == p))
+            .filter(|d| d.purposes.iter().any(|g| &*g.code == p))
             .collect(),
     };
     if usable.is_empty() {

@@ -142,7 +142,7 @@ pub(crate) async fn register_accepts_inner(
         return Err(AppError::Validation(format!(
             "vetting.statementType `{}` is not a registered endorsement type — register it \
              with vtc/endorsement-types/register first",
-            vetting.statement_type
+            vetting.statement_type.as_str()
         )));
     }
     criterion.id = id.clone();

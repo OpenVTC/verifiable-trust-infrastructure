@@ -429,6 +429,11 @@ async fn build_fixture(public_url: Option<&str>) -> Fixture {
         registry_drift: vtc_service::registry::DriftState::new(),
         syncer_health: vtc_service::registry::SyncerHealth::new(),
         credential_signer: None,
+        issuance: vtc_service::credentials::IssuanceContext::fixed(
+            vta_sdk::key_assurance::KeyAssuranceLevel::SingleKey,
+        ),
+        status_list_publication: Default::default(),
+        vta_link_health: Default::default(),
         audit_ks,
         audit_key_ks,
         audit_checkpoint_ks,

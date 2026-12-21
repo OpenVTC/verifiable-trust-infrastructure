@@ -22,9 +22,12 @@
 //!    store, never resolved.
 //! 2. **Authorize** (Appendix C.2): `sign-attestation` by the `administrator`
 //!    role within its act scope — for the VTA's own identity only by
-//!    unrestricted act scope — or, for an `application` entry, by a grant
-//!    qualified by `did`; for the VTA's own identity, a grant whose writer still
-//!    has a live entry with unrestricted act authority. Otherwise
+//!    unrestricted act scope — or, for an `initiator` or `application` entry,
+//!    by a grant qualified by `did` (VTI-ACL-111) whose writing entry, followed
+//!    through its rotation and hand-off rollover, is live and still holds
+//!    `sign-attestation` for `did` — for the VTA's own identity, with
+//!    unrestricted act authority — checked here at every use, for every
+//!    identity (VTI-ACL-112, `operations::attestation_grants`). Otherwise
 //!    `permissionDenied`. Before the document is read.
 //! 3. **Parse** the document ([`parse`]), repairing nothing.
 //! 4. **Sign** with every active key ([`active_keys`]) through the oracle's
@@ -46,10 +49,11 @@ use vta_sdk::protocols::key_management::sign::SignAlgorithm;
 use vta_signing::di::{Cryptosuite, ProofSetMember};
 use vti_specs::vta::dids::attest::v0_1::ArtefactKind;
 
-use crate::acl::{AclEntry, Capability, Role, entry_has_capability, get_acl_entry};
+use crate::acl::{Capability, Role, entry_has_capability, get_acl_entry};
 use crate::auth::AuthClaims;
 use crate::error::AppError;
 use crate::keys::{KeyRecord, KeyStatus};
+use crate::operations::attestation_grants;
 use crate::operations::dids::DidStores;
 use crate::self_keys::{SelfKey, SelfKeys};
 use crate::store::KeyspaceHandle;
@@ -611,7 +615,8 @@ async fn resolve_and_authorize(
         // A key-role document that gives no usable key (VTI-KEY-072).
         Err(()) => return Err(AttestRefusal::NoAttestationKey),
     };
-    let held_by = authorize(deps, auth, did).await?;
+    let context = reached.and_then(|r| r.context_id);
+    let held_by = authorize(deps, auth, did, context.as_deref()).await?;
     Ok((keys, held_by))
 }
 
@@ -662,10 +667,13 @@ pub async fn preflight(
 /// The caller's `sign-attestation` for `did` (Appendix C.2; the
 /// specification's *Authorization*), read from its stored entry. Reach is
 /// already established: a qualified grant never makes an identity reachable.
+/// `context` is the context the identity belongs to, as the reach check found
+/// it, which a grant's writer must also reach (VTI-ACL-112).
 async fn authorize(
     deps: &AttestDeps<'_>,
     auth: &AuthClaims,
     did: &str,
+    context: Option<&str>,
 ) -> Result<HeldBy, AttestRefusal> {
     let own = deps.is_own(did);
     let deny = |m: String| Err(AttestRefusal::PermissionDenied(m));
@@ -681,6 +689,10 @@ async fn authorize(
             deny(denial(own))
         };
     };
+    let now = crate::auth::session::now_epoch();
+    if entry.is_expired(now) {
+        return deny(denial(own));
+    }
     match entry.role {
         Role::Admin => {
             if !entry_has_capability(&entry, Capability::SignAttestation) {
@@ -694,21 +706,36 @@ async fn authorize(
             }
             Ok(HeldBy::Role)
         }
-        Role::Application => {
+        ref role if attestation_grants::role_admits_grant(role) => {
             let Some(grant) = entry.attestation_grant_for(did) else {
                 return deny(denial(own));
             };
-            if own && !writer_is_unrestricted(deps.acl_ks, &grant.granted_by).await? {
-                return deny(format!(
-                    "the sign-attestation grant for this VTA's own identity was written by \
-                     {}, which no longer holds a live entry with unrestricted act authority; the \
-                     grant is not honoured (Appendix C.2). Ask a super-admin to write it again",
-                    grant.granted_by
-                ));
+            // VTI-ACL-112, checked at every use and for every identity: the
+            // entry that wrote the grant, followed through its rotation and
+            // rollover, must be live and still hold sign-attestation for this
+            // identity (for the VTA's own, with unrestricted act authority).
+            let writer = attestation_grants::writing_entry(deps.acl_ks, grant)
+                .await
+                .map_err(|e| AttestRefusal::TaskFailed(e.to_string()))?;
+            match writer {
+                Some(w) if attestation_grants::holds_sign_attestation(&w, own, context, now) => {
+                    Ok(HeldBy::Grant {
+                        granted_by: w.did.clone(),
+                    })
+                }
+                _ => deny(format!(
+                    "the sign-attestation grant for {did} is not honoured: the entry that wrote \
+                     it (as {}) is no longer live or no longer holds sign-attestation for {did}{} \
+                     (VTI-ACL-112). {}",
+                    grant.granted_by,
+                    if own {
+                        " with unrestricted act authority"
+                    } else {
+                        ""
+                    },
+                    attestation_grants::restate_advice(&auth.did, did)
+                )),
             }
-            Ok(HeldBy::Grant {
-                granted_by: grant.granted_by.clone(),
-            })
         }
         _ => deny(denial(own)),
     }
@@ -717,42 +744,15 @@ async fn authorize(
 fn denial(own: bool) -> String {
     if own {
         "signing as this VTA's own identity needs sign-attestation for it: an administrator \
-         with unrestricted act scope, or an application entry holding a grant qualified by its \
-         DID that a super-admin wrote (Appendix C.2)"
+         with unrestricted act scope, or an initiator or application entry holding a grant \
+         qualified by its DID that a super-admin wrote (Appendix C.2)"
             .into()
     } else {
         "signing as this identity needs sign-attestation for it: an administrator whose act \
-         scope reaches its context, or an application entry holding a grant qualified by its \
-         DID (Appendix C.2)"
+         scope reaches its context, or an initiator or application entry holding a grant \
+         qualified by its DID (Appendix C.2)"
             .into()
     }
-}
-
-/// Whether `writer`'s stored entry still meets [`may_confer_own_identity`]:
-/// what a grant for the VTA's own identity is honoured on, at each use.
-async fn writer_is_unrestricted(
-    acl_ks: &KeyspaceHandle,
-    writer: &str,
-) -> Result<bool, AttestRefusal> {
-    let entry: Option<AclEntry> = get_acl_entry(acl_ks, writer)
-        .await
-        .map_err(|e| AttestRefusal::TaskFailed(e.to_string()))?;
-    Ok(entry.is_some_and(|e| may_confer_own_identity(&e, crate::auth::session::now_epoch())))
-}
-
-/// Whether the stored entry `writer` may confer `sign-attestation` for the
-/// VTA's own identity: live, `administrator`, unrestricted act authority, and
-/// itself holding `sign-attestation` (a super-admin narrowed past it confers
-/// nothing, VTI-ACL-037). The one rule the write (`acl_v0_3`) and every use
-/// ([`writer_is_unrestricted`]) apply, so a grant accepted at write is
-/// honoured at use and stops counting as soon as its writer no longer meets
-/// it. Only a stored entry can be re-read at use, so a writer without one
-/// confers nothing.
-pub(crate) fn may_confer_own_identity(writer: &AclEntry, now: u64) -> bool {
-    !writer.is_expired(now)
-        && writer.role == Role::Admin
-        && writer.act_scope().is_unrestricted()
-        && crate::acl::entry_has_capability(writer, Capability::SignAttestation)
 }
 
 /// The specification's *Parsing*, in its order, repairing nothing; answers

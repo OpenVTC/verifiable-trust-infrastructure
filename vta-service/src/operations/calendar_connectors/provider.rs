@@ -219,10 +219,26 @@ fn client() -> reqwest::Client {
 pub fn reachable(url: &str) -> bool {
     // Tests reach their fake server over loopback HTTP; nothing else ever may.
     #[cfg(test)]
-    if endpoints().allow_private && url.starts_with("http://127.0.0.1:") {
+    if endpoints().allow_private
+        && (url.starts_with("http://127.0.0.1:") || url.starts_with("https://127.0.0.1:"))
+    {
         return true;
     }
     url.starts_with("https://") && vta_sdk::http::guard_foreign_url(url, policy()).is_ok()
+}
+
+/// The address a request to `url` goes to. In production, `url` itself. The
+/// published schemas require an `https://` authorization URL and CalDAV
+/// endpoint, so tests name their loopback fake `https://127.0.0.1:…` and reach
+/// it here over plain HTTP; nothing outside a test build is rewritten.
+fn wire(url: &str) -> std::borrow::Cow<'_, str> {
+    #[cfg(test)]
+    if endpoints().allow_private
+        && let Some(rest) = url.strip_prefix("https://127.0.0.1:")
+    {
+        return std::borrow::Cow::Owned(format!("http://127.0.0.1:{rest}"));
+    }
+    std::borrow::Cow::Borrowed(url)
 }
 
 fn retry_after(resp: &reqwest::Response) -> Option<std::time::Duration> {
@@ -768,11 +784,12 @@ fn microsoft_tenant(tenant: Option<&str>) -> &str {
 }
 
 fn microsoft_token_endpoint(tenant: Option<&str>) -> String {
-    format!(
+    wire(&format!(
         "{}/{}/oauth2/v2.0/token",
         endpoints().microsoft_login,
         enc(microsoft_tenant(tenant))
-    )
+    ))
+    .into_owned()
 }
 
 /// The address the principal's browser is sent to, to grant access (VTI-CAL-101).
@@ -900,7 +917,7 @@ pub async fn microsoft_device_authorize(
         enc(microsoft_tenant(tenant))
     );
     let resp = client()
-        .post(endpoint)
+        .post(wire(&endpoint).as_ref())
         .header(
             reqwest::header::CONTENT_TYPE,
             "application/x-www-form-urlencoded",
@@ -1462,7 +1479,7 @@ impl Caldav<'_> {
             return Err(Fault::of(FaultCode::ProviderRefused));
         }
         let mut rb = client()
-            .request(method(verb), url)
+            .request(method(verb), wire(url).as_ref())
             .basic_auth(self.username, Some(self.password));
         if let Some(d) = depth {
             rb = rb.header("Depth", d);

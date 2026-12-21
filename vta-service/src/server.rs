@@ -895,6 +895,85 @@ pub async fn build_app_state(
         Err(e) => warn!(error = %e, "ACL entries not rewritten with their purposes"),
     }
 
+    // Every entry carries an entry id, and every sign-attestation grant names
+    // its writer as an entry, before anything is served (VTI-ACL-112). A
+    // legacy grant whose writer cannot be shown to be a live entry is settled
+    // as unbound — never honoured until stated anew — and each one is logged
+    // and audited so the operator can re-state it. Failing here leaves legacy
+    // grants without a writing entry, which no use honours: it fails closed.
+    match vti_common::acl::bind_attestation_grant_writers(
+        &acl_ks,
+        crate::auth::session::now_epoch(),
+    )
+    .await
+    {
+        Ok(report) => {
+            if report.entry_ids_assigned > 0 {
+                info!(
+                    assigned = report.entry_ids_assigned,
+                    "ACL entries given entry ids (VTI-ACL-112)"
+                );
+            }
+            for (grantee, did) in &report.bound {
+                info!(
+                    grantee = %grantee,
+                    identity = %did,
+                    "sign-attestation grant bound to its writing entry (VTI-ACL-112)"
+                );
+                let detail = format!(
+                    "legacy grant for {did} bound to the entry stored under its writer's DID \
+                     (VTI-ACL-112)"
+                );
+                vta_audit::record_with_detail_best_effort(
+                    &audit_sink,
+                    "acl.attestation_grant.bound",
+                    "vta",
+                    Some(grantee),
+                    "success",
+                    Some("boot"),
+                    None,
+                    Some(&detail),
+                )
+                .await;
+            }
+            for u in &report.unbound {
+                let restore =
+                    crate::operations::attestation_grants::restate_advice(&u.grantee, &u.did);
+                warn!(
+                    security_alert = true,
+                    grantee = %u.grantee,
+                    identity = %u.did,
+                    granted_by = %u.granted_by,
+                    reason = u.reason,
+                    restore = %restore,
+                    "sign-attestation grant has no writing entry and is no longer honoured \
+                     (VTI-ACL-112)"
+                );
+                let detail = format!(
+                    "grant for {} written by {} not honoured: {} (VTI-ACL-112). {restore}",
+                    u.did, u.granted_by, u.reason
+                );
+                vta_audit::record_with_detail_best_effort(
+                    &audit_sink,
+                    "acl.attestation_grant.unbound",
+                    "vta",
+                    Some(&u.grantee),
+                    "denied",
+                    Some("boot"),
+                    None,
+                    Some(&detail),
+                )
+                .await;
+            }
+        }
+        Err(e) => warn!(
+            security_alert = true,
+            error = %e,
+            "sign-attestation grant writers not migrated; legacy grants are not honoured \
+             (VTI-ACL-112)"
+        ),
+    }
+
     // The did:scid identities this VTA authorises resolve by their bare DID,
     // and refuse a log older than one verified before, from the first request
     // after a restart (VTI-KEY-162).
@@ -1835,7 +1914,9 @@ pub async fn run_with(
 
         // A room's revocation list that a registration left `pending` at its host is
         // delivered again by one sweeper, its single retry owner (`rooms/owner/register/0.2`
-        // item 4). Off the startup path, and ended with everything else at shutdown.
+        // item 4); the same sweeper carries on every room retirement that stopped part way
+        // (`rooms/owner/retire/0.1`, VTI-VTA-021), first at boot. Off the startup path, and
+        // ended with everything else at shutdown.
         {
             let state = app_state.clone();
             let mut stop = shutdown_rx.clone();
@@ -4567,6 +4648,25 @@ impl MessagingConnect {
                         // (`vti_common::mediator_account`). Ends with the session.
                         let account = self.open_own_account(&messaging).await;
 
+                        // Replies an earlier session could not send — it was
+                        // ended by a replacement of this VTA's own keys, which
+                        // the request they answer made (VTI-KEY-125) — go now,
+                        // sealed and signed with the keys this session holds.
+                        // Spawned: a slow peer does not hold up the inbound
+                        // loop, and the session's end signal stops it.
+                        let held_delivery = tokio::spawn({
+                            let messaging = messaging.clone();
+                            let app_state = self.app_state.clone();
+                            let vta_did = self.vta_did.clone();
+                            let end = end.clone();
+                            async move {
+                                crate::messaging::service::deliver_held_replies(
+                                    &messaging, &app_state, &vta_did, &end,
+                                )
+                                .await;
+                            }
+                        });
+
                         // Await the inbound loop rather than detaching it: its
                         // return is the only signal that this session is over.
                         crate::messaging::service::run_inbound_loop_until(
@@ -4581,6 +4681,9 @@ impl MessagingConnect {
                         if let Some(account) = account {
                             account.abort();
                         }
+                        // Not aborted: a delivery in flight finishes or holds
+                        // its replies again once it sees the session ended.
+                        drop(held_delivery);
 
                         // Read before the teardown, which cancels the end
                         // signal whatever ended the session (#3284 re-review,

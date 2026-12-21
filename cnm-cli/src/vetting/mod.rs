@@ -37,6 +37,7 @@ use vta_cli_common::render::{
 };
 use vtc_client::join_requests::manifest::v0_4::{
     CommunityBranding, CommunityBrandingAccentColor, CommunityBrandingDisplayName,
+    CommunityBrandingLogoUrl,
 };
 use vtc_client::vetting::vetters::grant::v0_1 as grant_wire;
 use vtc_client::vetting::{
@@ -769,8 +770,11 @@ fn merged_branding(
                 .map_err(|e| format!("--accent-color must be #rrggbb: {e}"))?,
         );
     }
-    if change.logo_url.is_some() {
-        current.logo_url = change.logo_url;
+    if let Some(url) = change.logo_url {
+        current.logo_url = Some(
+            CommunityBrandingLogoUrl::try_from(url)
+                .map_err(|e| format!("--logo-url is not a valid URL: {e}"))?,
+        );
     }
     Ok(current)
 }
@@ -790,7 +794,10 @@ fn print_branding(branding: &CommunityBranding) -> CliResult {
         "  Accent colour: {}",
         show(branding.accent_color.as_ref().map(|v| v.as_str()))
     );
-    println!("  Logo URL:      {}", show(branding.logo_url.as_deref()));
+    println!(
+        "  Logo URL:      {}",
+        show(branding.logo_url.as_ref().map(|v| v.as_str()))
+    );
     if branding.display_name.is_none()
         && branding.accent_color.is_none()
         && branding.logo_url.is_none()

@@ -103,6 +103,16 @@ use crate::server::AppState;
         vta_sdk::openapi::RoomsCommunityUnarchive01Response,
         vta_sdk::openapi::RoomsCommunityRemove01Payload,
         vta_sdk::openapi::RoomsCommunityRemove01Response,
+        vta_sdk::openapi::RoomsCommunityList05Payload,
+        vta_sdk::openapi::RoomsCommunityList05Response,
+        vta_sdk::openapi::RoomsCommunityGet07Response,
+        vta_sdk::openapi::RoomsCommunityRemove02Payload,
+        vta_sdk::openapi::RoomsCommunityRemove02Response,
+        vta_sdk::openapi::RoomsCommunityRemovalCancel02Payload,
+        vta_sdk::openapi::RoomsCommunityRemovalCancel02Response,
+        vta_sdk::openapi::RoomsCommunityRemovalSettingsShow01Response,
+        vta_sdk::openapi::RoomsCommunityRemovalSettingsUpdate01Payload,
+        vta_sdk::openapi::RoomsCommunityRemovalSettingsUpdate01Response,
         vta_sdk::openapi::RoomsCommunityRemovalCancel01Payload,
         vta_sdk::openapi::RoomsCommunityRemovalCancel01Response,
         vta_sdk::openapi::RoomsCommunityUpdate05Payload,
@@ -1960,7 +1970,10 @@ mod openapi_tests {
         ("GET", "/v1/community/logo"),
         // (The join manifest is now the `join-requests/manifest/1.0` Trust
         // Task verb on `POST /v1/trust-tasks`, not a bespoke public GET.)
-        // Verifier-facing status list — public by the W3C BitstringStatusList model.
+        // Verifier-facing status list — public by the W3C BitstringStatusList
+        // model. Served from the stored signed copy: a request never signs and
+        // never waits for a signature (`status_list::publish::serve`), so it
+        // costs a keyspace read; verifiers poll it, often from one address.
         ("GET", "/v1/status-lists/{purpose}"),
     ];
 

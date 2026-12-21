@@ -1073,8 +1073,14 @@ pub struct CommunityRoomChangedData {
     /// `created`, `detailsUpdated`, `memberOffered`, `memberAdmitted`,
     /// `memberRemoved`, `offerWithdrawn`, `authorityRenewed`,
     /// `authorityRenewalFailed`, or — a room's owner lifecycle — `archived`,
-    /// `unarchived`, `removalScheduled`, `removedNow`, `removalCancelled`,
-    /// `purgeStarted`, `removed` or `memberRestored`.
+    /// `unarchived`, `removalScheduled`, `removedNow`, `removalExpedited` (a
+    /// removal brought forward before the community's minimum, VTI-APV-025),
+    /// `removalCancelled`, `purgeStarted`, `removed`, `memberRestored`, or — the
+    /// community's room-removal settings, under the room `*` —
+    /// `removalSettingsChanged` / `removalSettingsRequested`, or `roomRetired` (the room retired
+    /// at the VTA through `rooms/owner/retire`, its note naming the deactivating
+    /// entry's `versionId`) or — written before room retirement, still read —
+    /// `didRetired` (the room's DID deleted at the VTA by a retry after the purge).
     pub event: String,
     /// The room: its DID.
     pub room_id: String,
@@ -2849,7 +2855,10 @@ pub struct ElectionChangedData {
     /// The election, by the identifier its manifest gives it.
     pub election_id: String,
     /// What happened: `created`, `parked`, `registered`, `registrationRefused`,
-    /// `closed`, `cancelled` or `certified`.
+    /// `closed`, `closedEarly`, `cancelled`, `certified` or `tombstoneRemoved`; and, when the
+    /// ballot box no longer holds a registered election, `registeringAgain` (the community sends
+    /// the registration again, before anything could be cast or kept) or
+    /// `ballotBoxLostElection` (it cannot, and an administrator is asked).
     pub change: String,
     /// The manifest's digest, multibase.
     #[serde(default, skip_serializing_if = "Option::is_none")]

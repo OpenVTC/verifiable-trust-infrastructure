@@ -94,9 +94,9 @@ async fn derive_webvh_keys_at(
         let public_key = engine
             .public_key_at(keys_ks, seed_id, path, &vta_sdk::keys::KeyType::Ed25519)
             .await
-            .map_err(|e| UpdateDidWebvhError::Persistence(format!("derive at `{path}`: {e}")))?;
+            .map_err(|e| derivation_failure(format!("derive at `{path}`"), e))?;
         let hash = Secret::base58_hash_string(&public_key)
-            .map_err(|e| UpdateDidWebvhError::Persistence(format!("public key hash: {e}")))?;
+            .map_err(|e| UpdateDidWebvhError::Library(format!("public key hash: {e}")))?;
         derived.push(DerivedWebvhKey {
             public_key,
             hash,
@@ -360,6 +360,19 @@ pub(in crate::operations::did_webvh) async fn load_pre_rotation_signing_key(
     )))
 }
 
+/// A derivation that failed, by what failed: a read of the key store, the seed store or a KMS
+/// (`AppError::Internal`) is `Persistence` — a retry may succeed — and a deterministic one —
+/// a seed generation whose archive does not decrypt, a path or a key the derivation refuses —
+/// is `Library`, which no retry ends.
+fn derivation_failure(what: String, e: crate::error::AppError) -> UpdateDidWebvhError {
+    match e {
+        crate::error::AppError::Internal(_) => {
+            UpdateDidWebvhError::Persistence(format!("{what}: {e}"))
+        }
+        e => UpdateDidWebvhError::Library(format!("{what}: {e}")),
+    }
+}
+
 /// Re-derive the secret material for a [`WebvhKeyHandle`] from the seed
 /// plus its BIP-32 path. The handle stores the path; the seed lives in
 /// the seed store.
@@ -378,6 +391,21 @@ pub(in crate::operations::did_webvh) async fn derive_secret_for_handle(
     base_path: &str,
     handle: &WebvhKeyHandle,
 ) -> Result<Secret, UpdateDidWebvhError> {
+    // A room being retired signs its log only for its own deactivation, under
+    // the retirement's pass (`room_retirement`, VTI-VTA-021): no other update
+    // of the identifier is signed from its first write on.
+    if let Some(reason) =
+        crate::operations::room_retirement::log_key_refusal(keys_ks, &handle.scid).await
+    {
+        tracing::error!(
+            audit = true,
+            security_alert = true,
+            scid = %handle.scid,
+            reason = %reason,
+            "a key out of force was refused a use",
+        );
+        return Err(UpdateDidWebvhError::Forbidden(reason));
+    }
     // Through key custody: the handle's path must lie under the DID's context
     // base, as every key minted for it was (VTI-KEY-030).
     let mut secret = crate::keys::custody::derive_secret_in_base(
@@ -394,10 +422,32 @@ pub(in crate::operations::did_webvh) async fn derive_secret_for_handle(
             tracing::warn!(security_alert = true, scid = %handle.scid, "{m}");
             UpdateDidWebvhError::Forbidden(m)
         }
-        e => {
-            UpdateDidWebvhError::Persistence(format!("derive at `{}`: {e}", handle.derivation_path))
-        }
+        e => derivation_failure(format!("derive at `{}`", handle.derivation_path), e),
     })?;
     secret.id = format!("did:key:{mb}#{mb}", mb = handle.public_key);
     Ok(secret)
+}
+
+#[cfg(test)]
+mod derivation_failure_tests {
+    use super::*;
+
+    /// #3447: a seed generation whose archive no longer decrypts is deterministic — `Library`,
+    /// which a deactivation reads as refused — never `Persistence`, which it would retry
+    /// quietly for good.
+    #[test]
+    fn an_undecryptable_seed_generation_is_not_persistence() {
+        let e = vti_common::error::key_derivation_error(
+            "retired seed generation 0 could not be decrypted — its archive is stale",
+        );
+        assert!(matches!(
+            derivation_failure("derive at `m/1'`".into(), e),
+            UpdateDidWebvhError::Library(_)
+        ));
+        let read = crate::error::AppError::Internal("the seed store did not answer".into());
+        assert!(matches!(
+            derivation_failure("derive at `m/1'`".into(), read),
+            UpdateDidWebvhError::Persistence(_)
+        ));
+    }
 }

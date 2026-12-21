@@ -558,11 +558,11 @@ async fn start_fake() -> (Shared, String) {
         axum::serve(listener, app).await.unwrap();
     });
     provider::set_test_endpoints(provider::Endpoints {
-        google_auth: format!("{base}/auth"),
+        google_auth: format!("{}/auth", https(&base)),
         google_token_endpoint: format!("{base}/token"),
         google_revoke: format!("{base}/revoke"),
         google_api: format!("{base}/calendar/v3"),
-        microsoft_login: format!("{base}/ms"),
+        microsoft_login: format!("{}/ms", https(&base)),
         microsoft_graph: format!("{base}/graph/v1.0"),
         allow_private: true,
     });
@@ -591,6 +591,12 @@ async fn state() -> (AppState, tempfile::TempDir) {
             Some(vta_config::OAuthClientConfig::new("client-1", vec![REDIRECT.into()]).into());
     }
     (state, dir)
+}
+
+/// The fake's address as the schemas require it be named; the provider
+/// reaches `https://127.0.0.1:…` over plain HTTP in a test build.
+fn https(base: &str) -> String {
+    base.replacen("http://", "https://", 1)
 }
 
 fn alice() -> crate::auth::AuthClaims {
@@ -1075,7 +1081,7 @@ async fn vti_cal_106_a_caldav_connector_takes_its_password_sealed() {
     let _g = SERIAL.lock().await;
     let (fake, base) = start_fake().await;
     let (state, _dir) = state().await;
-    let endpoint = format!("{base}/dav/");
+    let endpoint = format!("{}/dav/", https(&base));
     put_entry(
         &state,
         "evt_AAAAAAAAAAAAAAAA",
@@ -1101,7 +1107,7 @@ async fn vti_cal_106_a_caldav_connector_takes_its_password_sealed() {
         code(&out),
         "vta/calendar/connectors/create:credentialRejected"
     );
-    let closed = "http://127.0.0.1:1/dav/";
+    let closed = "https://127.0.0.1:1/dav/";
     let sealed = sealed_password(&state, closed, "ada", PASSWORD).await;
     let out = handle_create(&state, &alice(), caldav_create(closed, &sealed)).await;
     assert_eq!(
@@ -1302,7 +1308,7 @@ async fn vti_cal_107_an_unreachable_server_is_retryable() {
     let _g = SERIAL.lock().await;
     let (_fake, base) = start_fake().await;
     let (state, _dir) = state().await;
-    let endpoint = format!("{base}/dav/");
+    let endpoint = format!("{}/dav/", https(&base));
     let sealed = sealed_password(&state, &endpoint, "ada", PASSWORD).await;
     let created = ok(&handle_create(&state, &alice(), caldav_create(&endpoint, &sealed)).await);
     let id = created["connector"]["connectorId"]
@@ -1317,9 +1323,9 @@ async fn vti_cal_107_an_unreachable_server_is_retryable() {
         .unwrap();
     // The server moves out of reach.
     let mut rec = conn::get(&state.calendar_ks, &id).await.unwrap().unwrap();
-    rec.caldav_endpoint = Some("http://127.0.0.1:1/dav/".into());
+    rec.caldav_endpoint = Some("https://127.0.0.1:1/dav/".into());
     conn::put(&state.calendar_ks, &rec).await.unwrap();
-    let sealed = sealed_password(&state, "http://127.0.0.1:1/dav/", "ada", PASSWORD).await;
+    let sealed = sealed_password(&state, "https://127.0.0.1:1/dav/", "ada", PASSWORD).await;
     let out = handle_update(
         &state,
         &alice(),
@@ -1562,7 +1568,10 @@ async fn vti_cal_105_a_microsoft_connector_grants_writes_and_reads_back() {
 
     let (id, st, url) = create_microsoft(&state, "busy").await;
     assert!(
-        url.starts_with(&format!("{base}/ms/contoso/oauth2/v2.0/authorize?")),
+        url.starts_with(&format!(
+            "{}/ms/contoso/oauth2/v2.0/authorize?",
+            https(&base)
+        )),
         "{url}"
     );
     assert!(url.contains("code_challenge_method=S256"));
@@ -1717,7 +1726,7 @@ async fn vti_cal_108_a_caldav_creation_that_does_not_finish_is_undone() {
     let _g = SERIAL.lock().await;
     let (fake, base) = start_fake().await;
     let (state, _dir) = state().await;
-    let endpoint = format!("{base}/dav/");
+    let endpoint = format!("{}/dav/", https(&base));
 
     // The server makes the calendar but its answer is lost.
     fake.lock().unwrap().mkcalendar_lost = true;
@@ -3167,7 +3176,7 @@ async fn vti_cal_127_a_caldav_calendar_per_context() {
         "going",
     )
     .await;
-    let endpoint = format!("{base}/dav/");
+    let endpoint = format!("{}/dav/", https(&base));
     let sealed = sealed_password(&state, &endpoint, "ada", PASSWORD).await;
     let made = ok(&handle_create_v3(
         &state,

@@ -170,6 +170,7 @@ pub(crate) async fn run_rest_attempt_full_setup(
             private_key_multibase: setup_privkey_mb.clone(),
             vta_did: vta_did.to_string(),
             verification_method: None,
+            ml_dsa_65: None,
         },
         token_result.access_token,
     )
@@ -372,6 +373,7 @@ pub(crate) async fn run_rest_attempt_admin_rotated(
             private_key_multibase: setup_privkey_mb.clone(),
             vta_did: vta_did.to_string(),
             verification_method: None,
+            ml_dsa_65: None,
         },
         token_result.access_token,
     )
@@ -546,7 +548,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/trust-tasks"))
             .and(body_partial_json(
-                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4}),
+                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "session": {
@@ -730,7 +732,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/trust-tasks"))
             .and(body_partial_json(
-                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4}),
+                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "session": {
@@ -967,7 +969,7 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/trust-tasks"))
             .and(body_partial_json(
-                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4}),
+                json!({"type": crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5}),
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "session": {

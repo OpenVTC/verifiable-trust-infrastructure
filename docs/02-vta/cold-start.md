@@ -315,6 +315,31 @@ If the VTA is unreachable partway through, nothing is half-done: every
 step before the swap leaves the temp DID authoritative, so the whole
 thing is safe to retry.
 
+### Optional: move the session onto a post-quantum identity
+
+A VTA whose own posture is `pq` requires a request that changes a posture or
+creates an identity to carry a verifying ML-DSA proof from the caller's own
+DID. A did:key holds one key, so it cannot. Once the session has rotated, move
+it onto a post-quantum identity:
+
+```bash
+cargo run --package pnm-cli -- auth upgrade-pq
+```
+
+This mints a `did:peer:2` holding an Ed25519, an X25519, an ML-DSA-65 and an
+ML-KEM-1024 key, with a DIDComm service through the VTA's mediator accepting
+`didcomm/v2;env=pq-hybrid` (about 5,100 characters; no service when the VTA
+names no DIDComm mediator), moves the session's ACL entry onto it with the same
+`acl/swap-key/0.1` as step 5 (role, scope, expiry and granter unchanged),
+signs in as it to confirm, and only then replaces the stored session. From
+then on every Trust Task the session sends carries an Ed25519 + ML-DSA-65
+proof set, and DIDComm to the session can be sealed in the hybrid envelope
+(`pnm health` reports `pqHybridDidcomm`). Re-run it on a post-quantum session
+minted before the ML-KEM key was added to move onto one that has it. A
+post-quantum session rotates to a fresh post-quantum did:peer, never back to a
+did:key. It goes over the VTA's REST endpoint; `pnm rooms`
+does not sign as a post-quantum session yet.
+
 ## That's it
 
 A fresh VTA with a rotated admin identity on the operator's workstation.

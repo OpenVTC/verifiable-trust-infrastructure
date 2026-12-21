@@ -145,10 +145,15 @@ When adding a flow, add it here and a line to the root index.
   checks and mints level 1 only, refusing (`Config`, `security_alert`) when
   the `vta` context already names a DID the store does not record **and**
   that DID carries the raise marker — an interrupted level-2 first boot,
-  never minted over (#3382 review, L1). Without the marker it is its own
+  never minted over (#3382 review, L1). The marker is read on the log DID: a
+  `did:scid` context DID is mapped with `webvh_store::log_did_for` first, as
+  `adopt` does, and one that maps to nothing is refused too (#3385 review,
+  L1). Without the marker it is its own
   interrupted level-1 mint (the context DID is written before `tee:vta_did`,
   in another keyspace, and nothing is published before `tee:vta_did` and the
-  KEYS log copy, one batch): it mints again, no alert (#3385 review, S1). At
+  KEYS log copy, one batch): it mints again, no alert (#3385 review, S1), and
+  retires the first attempt's key records once the new identity is recorded
+  (`retire_interrupted_keys`; a retired key is never usable). At
   level 2 it returns and
   `tee_webvh::maybe_generate_key_role_vta_did` (after `tee_webs`) mints
   through the same `create_own_identity` setup calls, its
@@ -226,7 +231,11 @@ When adding a flow, add it here and a line to the root index.
   (`own_identity::session_secrets`) — never re-open a socket beside the old
   one, never keep a session a retired key authenticated. An ended session's
   copies stay dead too: every `TspTransport` taken from it refuses to send,
-  the inbound handlers check its end signal before replying, and its cached
+  the inbound handlers check its end signal before replying — a reply that
+  finds it ended (the answer to the very request that replaced the keys) is
+  held, unsealed, in `DIDCommBridge::held_replies` (bounded, ten-minute TTL)
+  and sealed, signed and sent by the next session
+  (`messaging::service::deliver_held_replies`), never on the old one — and its cached
   mediator token is invalidated, so nothing sends on the retired key's
   authorization (#3284 review); every teardown cancels the end signal, stops
   the ATM's authentication task and empties its copy of the own keys
@@ -279,7 +288,7 @@ When adding a flow, add it here and a line to the root index.
   `retry_owed_switch` is the one retry owner, bounded. `switch_own_keys`
   refuses retired material, so no retry brings an old key back. Never clear
   `RETIRED_OWN_SECRETS`.
-  **Raising the VTA's own identity** (`vta/dids/upgrade/1.3` only,
+  **Raising the VTA's own identity** (`vta/dids/upgrade/1.3` or `1.5` only,
   VTI-KEY-147; `did_webvh::own_raise`): the raise marker
   (`webvh_store::mark_own_raised`) is written before anything is held and
   never removed — once set, boot refuses to start on an own document it
@@ -465,11 +474,13 @@ When adding a flow, add it here and a line to the root index.
 - **Wire** (`POST /auth/` content-negotiates on the body shape; all paths
   converge on `vti_common::auth::handlers::handle_authenticate`):
   - **DI-signed Trust Task (canonical REST)** — a plain JSON
-    `auth/authenticate/0.4` document (or `0.3`, still served under its own
-    2,048-character `principal` bound; 0.4 admits 4,096, a post-quantum
-    `did:key` — trust-tasks-tf #1552; each version is parsed by its own
-    generated type, `trust_tasks::auth::AuthenticateRequest`; the SDK sends
-    0.4 and falls back to 0.3 on a 401 or unsupported answer) whose holder `eddsa-jcs-2022`
+    `auth/authenticate/0.5` document (or `0.4` / `0.3`, still served under
+    their own 4,096- and 2,048-character `principal` bounds; 0.4 admitted a
+    post-quantum `did:key` — trust-tasks-tf #1552 — and 0.5 admits 8,192, a
+    post-quantum `did:peer` — trust-tasks-tf #1648; `sessionKey` stays at
+    4,096; each version is parsed by its own generated type,
+    `trust_tasks::auth::AuthenticateRequest`; the SDK sends 0.5 and falls back
+    to 0.4, then 0.3, on a 401 or unsupported answer) whose holder `eddsa-jcs-2022`
     Data-Integrity proof *is* the authentication. No DIDComm packing /
     mediator needed, so a REST-only VTA (no `atm`) can authenticate. The
     proof's `verificationMethod` DID is the proven signer; `did:key`
@@ -666,10 +677,19 @@ When adding a flow, add it here and a line to the root index.
   (`acl::check_handoff`), written from the `rollover:` row recorded with the
   answer (`provision_integration::rollover`), settled by the resubmission or
   retried by the reconciler — never exercise a key-role hand-off before the
-  record. A creation never resubmitted is settled by the reconciler past the
+  record. The row names the marker it was checked against
+  (`rollover::HandOffBinding`) and exercises only that one; an entry carrying
+  another marker, or a marked entry or granter bound that has expired, is
+  terminal — alerted and audited once, the row dropped, never retried (#3388
+  review, L2, L3). The creation's preview, record and claim run under a lock
+  keyed per holder and context (`provision_lock_key`, the scope a creation
+  plan supersedes within), never a process-wide one: the preview may wait on
+  a hosting service (#3388 review, S1). A creation never resubmitted is settled by the reconciler past the
   lease and `CREATION_GRACE_SECS`: finished when committed here, kept and
   alerted when its host serves it, set aside only when self-published or on
-  positive evidence of absence (no head **and** a public 404, two reads the
+  positive evidence of absence (no head **and** a 404 at both the host
+  record's URL and the DID's own resolution URL, `webvh_host::did_log_url`
+  (#3388 review, L1), two reads the
   grace apart, `judge_creation`) — never on an absent field, an error or a
   lapse alone; a creation whose publish was attempted is kept by the plan
   sweep until that evidence.
@@ -843,8 +863,9 @@ When adding a flow, add it here and a line to the root index.
   base is refused (custodian, SDK producer and verifier alike). A signer
   DID longer than the version's response admits is `failedPrecondition` before
   anything is signed: 2,048 characters through 0.4 (an ML-DSA-65 or -87
-  `did:key` exceeds it), 4,096 at 0.5 (which every `did:key` that signs fits;
-  `operations::keys::SIGNER_DID_MAX_CHARS{,_THROUGH_0_4}`). Gated on `sign-document`
+  `did:key` exceeds it), 4,096 at 0.5 (which every `did:key` that signs fits),
+  8,192 at 0.6 (a post-quantum `did:peer`, trust-tasks-tf #1648;
+  `operations::keys::SIGNER_DID_MAX_CHARS{,_0_5,_THROUGH_0_4}`). Gated on `sign-document`
   **only**; never sign a document that names no signer or already has a proof,
   nor one that carries the member's authority — `auth/oob/{identify,grant}` or
   `auth/signing-key/authorize`, any version or host
@@ -928,10 +949,17 @@ When adding a flow, add it here and a line to the root index.
   set, record (`issued_credentials` ▸ `attest:`, never the document) and audit
   `did.attest` before answering. `sign-attestation` comes from `administrator`
   within its act scope (the VTA's own identity: unrestricted only), or from a
-  DID-qualified grant on an `application` entry (`AclEntry::attestation_grants`);
-  an own-identity grant is written only from, and counts only while, a stored
-  unrestricted admin entry that itself holds `sign-attestation` (`did_attest::may_confer_own_identity`),
-  re-checked at every use. At level 2/3, `credentials/issue` and provisioning's
+  DID-qualified grant on an `initiator` or `application` entry
+  (`AclEntry::attestation_grants`, VTI-ACL-111). Every grant names its writer
+  by **entry** (`AclEntry::entry_id`, carried by rotation and handed to a
+  rollover's successor with the marker's bound in `handoff_bounds`), never by
+  subject, and counts only while that entry is live and holds
+  `sign-attestation` for the identity (`operations::attestation_grants`,
+  VTI-ACL-112), re-checked at every use for every identity; a renewed expired
+  entry takes a new id, so its old grants stay dead. A write of the grantee's
+  entry by another party needs the capability for every grant it keeps, except
+  a removal-only write and a revocation. Legacy grants are bound once at boot
+  (`vti_common::acl::bind_attestation_grant_writers`), failing closed. At level 2/3, `credentials/issue` and provisioning's
   authorization credential go through it from their caller
   (`vta_keys::require_attestation_authority` refuses before anything is
   minted). The internal loaders refuse an `attestation` key
@@ -946,7 +974,7 @@ When adding a flow, add it here and a line to the root index.
   committed change (a revocation), stay best effort: failing those protects
   nobody.
 
-### Cryptographic posture (`vta/dids/posture/set/1.0`, `create/1.5`)
+### Cryptographic posture (`vta/dids/posture/set/1.0` + `1.1`, `create/1.5`)
 - **What**: a key-role identity's posture — `classical`, `hybrid` or `pq`
   (`vta/dids/_shared/0.5` CONVENTIONS §21) — set as one log entry: the suite's
   keys minted, retired keys retired for good, the DIDComm `accept` lists
@@ -955,6 +983,9 @@ When adding a flow, add it here and a line to the root index.
   posture`, else classical) starts an identity in one. `pnm did-mgmt dids
   posture --did <did> classical|hybrid|pq` previews, then applies the
   previewed plan by its `previewId`.
+  A level-1 identity is raised first with `pnm did-mgmt dids upgrade --did
+  <did>` (`vta/dids/upgrade/1.3`, `previousKeys: keep` by default), which the
+  `postureUnsupported` refusal names.
 - **Invariants to preserve**: the plan is `vta_key_roles::posture::plan`, pure;
   the service never trusts a serialised `RoleKeyChange` (the own identity's
   apply recomputes it). The VTA's own DID is refused
@@ -968,20 +999,22 @@ When adding a flow, add it here and a line to the root index.
   `u`+base64url with `keyType: mlkem768x25519` (no private multicodec exists:
   never invent one), and leaves out a key-role identity's never-exportable
   `attestation`/`update` keys rather than failing the bundle; `pq` while the own identity does not reach the hybrid
-  envelope is `ownIdentityClassical`. `[crypto] posture = "pq"` is refused at
-  config load (and by `apply` at boot) while
-  `vti_common::config::PQ_POSTURE_AVAILABLE` is off — it needs Trust Task
-  proof sets (framework #57); the per-request `pqRequired` is defence in depth,
-  and a compile-time assertion makes turning the switch on replace it with the
-  ML-DSA proof check. Never let a config value boot a VTA that then refuses
-  its own operator. The
+  envelope is `ownIdentityClassical`. `[crypto] posture = "pq"` is available
+  (`vti_common::config::PQ_POSTURE_AVAILABLE`, on since Trust Task proof sets
+  landed): under it `posture/set` and `create/1.5` require the request to carry
+  a proof set with an ML-DSA member that verifies, all or nothing
+  (`trust_tasks::received::pq_protected`), else `pqRequired`. Every other task
+  is unchanged, so a classical operator is never locked out: `pnm auth
+  upgrade-pq` moves its session onto a post-quantum did:peer whose requests
+  carry that proof set. Never require the ML-DSA proof on a task that would
+  leave an operator no way back. The
   operational ML-DSA-65 key (`PLAN_OPERATIONAL_ML_DSA`, on) is minted under
   `authentication` for **TSP signing only** (VTI-KEY-223), so `hybrid`
-  publishes the whole suite and declares `cryptoPosture`. Trust Task requests
-  and replies stay single Ed25519: never require or emit an ML-DSA proof on a
-  Trust Task document, and never apply the published-algorithm rule
-  (VTI-KEY-222, attestation only) to authentication proofs, until proof sets
-  land in vta-sdk (`dids_posture_tests` holds this). Never change an existing attestation key's
+  publishes the whole suite and declares `cryptoPosture`. VTA replies stay a
+  single Ed25519 proof; a request's ML-DSA proof is required only as above
+  (`pq`), never elsewhere, and the published-algorithm rule (VTI-KEY-222,
+  attestation only) is never applied to authentication proofs
+  (`dids_posture_tests` holds this). Never change an existing attestation key's
   algorithm; a new one is mldsa44 unless `attestationKeyType` names a draft.
   `[crypto] posture` absent keeps today's behaviour (`pq_hybrid_didcomm`);
   `pq`, once available, derives `min_sealed_transfer_version = 3`, which an
@@ -992,6 +1025,52 @@ When adding a flow, add it here and a line to the root index.
   `vti-common/src/config.rs` (`CryptoPolicyConfig`),
   `vta_sdk::client::VtaClient::set_did_posture`,
   `vta-cli-common/src/commands/webvh.rs` (`cmd_did_posture`).
+
+### Held-key guard (VTI-KEY-230, VTI-KEY-231, VTI-KEY-233)
+- **What**: the interim guard on every break-before-make key change of a DID
+  whose keys a holder outside this VTA uses (`did_webvh::holder_guard`;
+  design note `did-key-change-lifecycle.md`, *Interim guard*): a raise
+  (`vta/dids/upgrade`), lowering a posture, `vta/dids/keys/retire` (by
+  request), `vta/dids/keys/revoke`, `vta/webvh/dids/rotate-keys/1.0` and a
+  `vta/webvh/dids/update` that drops or replaces a key. Run at the preview and
+  again at the apply; never for the VTA's own identity, never for an
+  `attestation` or `update` key (never exported), never for an apply resuming
+  its own signed entry.
+- **Held** = the `provisioned:` marker (collection), the
+  `secrets_exported:` marker (`webvh`, written by `build_did_secrets_bundle`
+  for every release), a `key.secret_export` audit row naming one of its keys
+  (releases before the marker), or the configured mediator DID.
+- **Invariants to preserve**: `heldElsewhere` is overridable only by an
+  explicit acknowledgement — `ext["org.openvtc.holder-break"].acknowledge` on
+  the versions before `vta/dids/_shared/0.6`, the typed
+  `acknowledgeHolderBreak` on §22's (`upgrade/1.5`, `keys/retire/1.5`,
+  `posture/set/1.1`, `vta/webvh/dids/update/1.5`, `rotate-keys/1.1`; each
+  version reads only its own form, `holder_guard::acknowledged`) — audited
+  (`did.keys.holder_break`) with `security_alert`. `wouldStrandTransport` (the
+  mediator's DID) and `lastKeyOfRole` (a revocation leaving the role no other
+  key of the type in force; a raise with `previousKeys: revoke`) have **no
+  online override**; a revocation that leaves one is never blocked
+  (VTI-KEY-182). Codes are `vta/dids:*` for `vta/dids/*` and `vta/webvh:*` for
+  `vta/webvh/dids/*` (SPEC §8.5). §22's versions declare them: the refusal is
+  the declared code with `details.holders` (`[{kind, evidence}]`) and
+  `details.safeSequence` (§22.5); `upgrade/1.5`, which declares no
+  `lastKeyOfRole`, answers a `previousKeys: revoke` raise `heldElsewhere`
+  with no override. The earlier versions declare none, so there each refusal
+  is the existing conflict with the code as its message's first word.
+  `vta-cli-common::render` prints the fix for both. The SDK sends §22's
+  versions and falls back to the earlier one, carrying an acknowledgement as
+  the `ext` form (`VtaClient::dispatch_held_keys`). `notOwner` and
+  `capabilityStranded`, also declared, are not emitted yet (baselined in
+  `error_code_census`). The webvh guard runs only for a
+  caller with standing over the DID, so a refusal never tells a stranger
+  what holds it. The offline revoke/apply command the refusals name does not
+  exist yet.
+- **Code**: `vta-service/src/operations/did_webvh/holder_guard.rs`,
+  `vta-sdk/src/client/dids.rs` (`dispatch_held_keys`),
+  `key_roles_{upgrade,retire,revoke,posture}.rs`,
+  `vta-service/src/trust_tasks/webvh.rs` (`refuse_held_key_change`),
+  `vta-webvh/src/webvh_store.rs` (`mark_secrets_exported`),
+  `vta-service/src/trust_tasks/dids_held_key_guard_tests.rs`.
 
 ### Approvals + task consent (DTTE)
 - **What**: The single answer to "does this operation need an additional
@@ -1129,6 +1208,132 @@ When adding a flow, add it here and a line to the root index.
   `vta-service/src/trust_tasks/{room_owner,room_owner_revoke,room_owner_group,room_list_delivery}.rs`,
   `vtc-service/src/rooms/departures.rs` (`remove_member`).
 - **Docs**: `docs/02-vta/data-rooms.md` (§6), `docs/03-vtc/community-rooms.md`.
+
+### Room retirement (`rooms/owner/retire/0.1`, VTI-VTA-021, VTI-KEY-064)
+- **What**: the room's owner ends the room for good through the VTA holding its keys:
+  the final revocation list (every live entry plus one `room` withdrawal) delivered to
+  every host named, the room's `did:webvh` deactivated, collection / watches / group
+  state ended, every room key destroyed. `pnm rooms retire <room> [--yes]`.
+- **Invariants to preserve**: authority is the room's own chain — `credentialWrite`, the
+  room scope, a key the caller may name and the owner persona's `admin` grant
+  (`HostCall::as_owner`), exactly as `revoke` — **never** delete-identifier or
+  context-admin authority over the room's DID (VTI-VTA-021), and nothing in
+  `did_webvh::deactivation` checks who asks, so no other caller may reach it without
+  deciding that itself. Order is the spec's: `noSigningKey`, `noAuthority`,
+  `notDeactivatable` before anything is signed (a serverless log under pre-rotation is
+  `notDeactivatable`: its deactivation is two entries and `logEntry` carries one). The
+  named key must be the room's own (`room_retirement::key_belongs_to_room`: its public
+  key that of a method under the room's DID that the room's held document — the log this
+  VTA keeps, a `did:key` from the identifier — lists under `assertionMethod`, compared by
+  key material, never id or name), else `noSigningKey`, checked again in `begin` before
+  the first write — never mark, sign with or destroy a key on "the caller may name it"
+  alone. `key_belongs_to_room` returns the matched method id; `begin` keeps it in the
+  record (`verification_method`) and the final list's proof names exactly it
+  (`revocation::sign_next_as` takes the method; `RoomKeySigner::with_method`; the released `sign_next` keeps its signature and names `#key-1`) — never the
+  template's `#key-1` by assumption, or every host refuses the list while the room is
+  deactivated and its keys destroyed. A record without it (kept before) is re-derived by
+  `resume` while the key exists and kept; failing that the final list is refused, never
+  signed under another method. `revoke` and `group/remove` name the matched method too
+  (`revocation::list_method`), `#key-1` only for a room whose document is not held. The
+  room's keys marked **retiring** as the first write (`room_retirement::begin`: one
+  `keys` batch of `room_retiring:{did,key,ns,scid}:` marks — the room DID, so every
+  `<room DID>#…` record whatever its name, the signing record, the DID's owner
+  namespace, the log's SCID — never removed; a mark already held for another room refuses
+  the whole batch, nothing written, answered `noSigningKey`, never overwritten), then the
+  retirement record
+  (`room_groups` ▸ `room-retired/<roomId>`, backed up, never removed), all **before**
+  signing. A marked key is out of force at every door: `key_custody::key_out_of_force`
+  (signing of every kind, export, key agreement, derivation; `sign_payload_bytes`
+  reads it again after the signature is made and drops one a mark overtook) and
+  `did_webvh::update::keys::derive_secret_for_handle` for the log (`key_refusal` reads
+  the owner namespace from the storage id and from the record's `owner_handle`; it and
+  `log_key_refusal` first ask `any_mark`, one bounded `scan_raw` of `room_retiring:`, so a
+  key load pays the per-key mark reads only while some mark exists — a failed scan reads
+  as yes). Inside
+  `begin` and `resume`, the moment the marks are written (`mark_and_stop`, also after a
+  failed batch whose room mark reads as held), collection for the room DID stops
+  (`room_retirement::stop_collection`: identifier lock, `stop`, `kick`), before the record
+  is kept or anything signed; the collector's `may_open` and `candidates` skip a DID
+  marked retiring (`did_marked_retiring`, `keys` alone; in `candidates` an unreadable mark
+  skips that DID with a `security_alert`, never failing the pass). A session already open
+  holds the room's secrets in its own TDK resolver, which the marks do not gate; its
+  `watch_key_force` sees them through `key_out_of_force` in the session fingerprint and
+  cancels it within `KEY_FORCE_POLL` (1 s) even without the stop. Only a `RetirementPass` — private field, made only by the crate-private
+  `room_retirement::{begin,resume}` (`begin` refuses an existing record; `resume` reads
+  the kept record itself, never a caller-built one; the module is `pub(crate)`) —
+  admits the room's keys, only for the future its `run` scopes (a task-local, never a
+  spawned task): the final list and the deactivation. Never add a constructor, never
+  run anything else under it, never clear the marks; then the final list signed under
+  `room_revocation::signing_lock` and kept in the record before delivery; each delivery
+  retained before it is attempted; the deactivating entry signed and kept before it is
+  published; keys retired last. From the record's existence every other `rooms/owner/*`
+  act is refused in `room_owner::require_owner_room_scope` (`refuse_retired_room`: the
+  task's declared `noSigningKey`, else `permissionDenied`; a store error refuses) —
+  never let a new owner task skip that gate. A repeat answers from the record (same
+  `retiredAt`, list, head, deactivation; nothing signed) after re-checking the caller
+  against the record's key name and trust context, and redelivers the kept list; a
+  part-finished retirement resumes from the record and never signs a second final list
+  or entry (`RetrySafe`). `room_list_delivery` is the one retry owner for the list's
+  deliveries, a hosted deactivation's publish (`republish_due`) **and a part-finished
+  retirement** (`resume_due`, at boot and every sweep — no repeat needed): the record
+  keeps the request's `hosts` (`#[serde(default)]`; a record from before has none and
+  waits for a repeat) and `handed_off` (hosts whose delivery is retained or settled),
+  and both the request and the sweep run items 4 – 8 through one implementation,
+  `room_owner_retire::carry_on`, under `room_retirement::lock` (the sweep takes
+  `try_lock` and skips a busy room, `Resumed::Busy`) and the pass from `resume` — never
+  copy those steps. The final list is signed with `signing_key_record`, the stored id,
+  never `signing_key_id` (a name resolves against whoever asks: a later bare record of
+  that name, or the caller's namespace the sweep lacks), and `method_of_record` is
+  re-checked against the kept `verification_method` just before signing. The sweep signs
+  as an admin of exactly the **stored key record's** own context (`key_authority`, as
+  `acting_as` reads a persona's — never the record's `key_context` copy) and delivers as
+  the record's `persona`; never widen either. One it cannot sign (`Resumed::Unsignable`)
+  backs off with a `security_alert` warn and is never dropped; store hiccups are
+  `Pending`, no alert; `rooms.owner.retire.resumed` is audited only on a pass that moved
+  the record. A repeat delivers to its hosts plus every kept undelivered host
+  (`with_undelivered`), answering for its own. A delivery whose `retain_delivery` fails
+  is **not sent** (R2.1), and `carry_on` stops before item 6 (`Stopped::Undelivered`: the
+  request answers `taskFailed` with the deliveries in `details`, the sweep `Pending`) —
+  never send without a retained record, never deactivate before every kept host is
+  handed off. A host past `MAX_HOSTS` — or one whose `keep` failed, so not durably kept —
+  is not kept but is still attempted whenever its `retain_delivery` succeeds (that
+  delivery is its own retry owner); if the retain fails it is not sent, is answered
+  `unreachable` with a warning that nothing carries it on (repeat naming it), and never
+  holds the retirement back — waiting for a host no one carries on would protect nothing.
+  Such a host retained but not answered is redelivered by the sweeper after the
+  deactivation, and that host may refuse it. A repeat of a complete record answers from
+  the record (success, `unreachable` for such a host) and is audited as a repeat.
+  `details.deliveries` of a stopped item 5 holds the request's hosts, then every other
+  host delivered to whose outcome is `unreachable`. A deactivating entry that fails to
+  sign after the record is `taskFailed` (recorded, list signed and retained for every
+  host), never `notDeactivatable`, which says nothing was signed. Deactivation failures
+  are typed (`did_webvh::deactivation::deactivate_classified` →
+  `DeactivateFailure::{Store, Refused}`, classified at each `map_err`) — never classify by
+  message: only true reads and writes (the key store, the seed store, a KMS: an
+  `AppError::Internal` from derivation, `update::keys::derivation_failure`) are `Store` →
+  `Pending`; deterministic key failures — a seed generation whose archive no longer
+  decrypts (`vta_keys::seeds::UndecryptableSeedGeneration`, a key derivation error), a
+  refused path, a public-key hash — are `Refused` → parked with `security_alert`. A failure
+  inside `sign_next_as` cannot be told apart (the proof library wraps the oracle's error
+  into a string), so it stays `Unsignable`. `Pending` escalates from `info` to `warn` after
+  `PENDING_WARN_AFTER` (5) consecutive failures. Downgrade limit: `hosts` and
+  `handed_off` are skipped when empty, but a record holding them does not read in a
+  build before them (`deny_unknown_fields`). A final
+  list that fails to sign after the record is `taskFailed` saying the retirement is
+  recorded, never `noSigningKey`; every `noSigningKey` is one message, never saying
+  a retirement exists. Keys: the signing key's record and every record under the
+  room DID or in its owner namespace (`room_retirement::room_key_records`, the whole
+  of `key:` read, no name pattern or cap) through `key_custody::delete_key_record`, every log handle's derivation path
+  tombstoned (`key_custody::retire_derivation_path`) and superseded — the webvh record
+  and log are kept (withdrawing them is an administrator's act). `reason` is never
+  stored, logged or audited.
+- **Code**: `vta-service/src/trust_tasks/room_owner_retire.rs` (+ `room_owner_retire_tests.rs`),
+  `vta-service/src/operations/room_retirement.rs`,
+  `vta-service/src/operations/did_webvh/update/deactivate.rs`,
+  `vta-service/src/trust_tasks/{room_owner,room_list_delivery}.rs`,
+  `vta_sdk::client::VtaClient::room_owner_retire`,
+  `vta-cli-common/src/commands/rooms/owner.rs` (`cmd_rooms_owner_retire`).
+- **Docs**: `docs/02-vta/data-rooms.md` (§10.7).
 
 ### Hidden-vetting PCS engine (`vta/pcs/*`)
 - **What**: The VTA holds its principal's PCS keys and runs every member-side
@@ -1660,6 +1865,12 @@ When adding a flow, add it here and a line to the root index.
   stop, `conflict:` record, `collection.conflict` audit, cleared by a claim. Rollover / swap-key
   carry claims (`carry_claims`); context deletion purges them and the context's setting; sweeps
   drop claims on DIDs no longer collectable. Keyspace `collection` is backed up (settings included).
+  An identifier is resolved before its keys are loaded (each load is a `key.internal_use` row); one
+  that does not resolve loads nothing, and after `UNRESOLVED_PARK_AFTER` failures in a row is
+  parked (`PARKED_RETRY_DELAY`, one warning with the delete command); a held session is closed
+  after `HELD_CLOSE_AFTER` failures in a row (#3179). A pass where nothing resolved is
+  `Failure::Outage`: backed off, counted apart towards `OUTAGE_PARK_AFTER`, never resetting the plain count. Never delete an identifier for not
+  resolving.
 - **Code**: `vta-service/src/operations/collection.rs` (+ `_tests.rs`),
   `vta-service/src/messaging/collector.rs`, `vta-service/src/trust_tasks/collection.rs`
   (+ `_tests.rs`), `vta_sdk::client` (`collection_*`), `vta-cli-common/src/commands/collection.rs`.

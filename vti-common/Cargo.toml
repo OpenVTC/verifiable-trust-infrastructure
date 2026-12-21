@@ -2,7 +2,7 @@
 name = "vti-common"
 description = "Shared server-side infrastructure for VTA and VTC services"
 readme = "README.md"
-version = "0.90.0"
+version = "0.93.0"
 edition.workspace = true
 publish.workspace = true
 authors.workspace = true
@@ -92,7 +92,7 @@ regorus = { workspace = true, optional = true }
 # `default-features = false` skips the optional client transports
 # (didcomm, sealed-transfer, etc.); we only consume the type
 # definitions in the default feature set.
-vta-sdk = { path = "../vta-sdk", version = "0.114", default-features = false, features = [
+vta-sdk = { path = "../vta-sdk", version = "0.117", default-features = false, features = [
   # The Trust-Task proof verifier lives there now; this crate re-exports it.
   "proof-verify",
   # `[crypto] min_sealed_transfer_version` sets the sealed-transfer floor.

@@ -301,6 +301,38 @@ spec_types! {
     /// `vtc/rooms/community/removal/cancel/0.1#response` — the room, archived with no
     /// access again.
     RoomsCommunityRemovalCancel01Response(rooms_community::removal::cancel::v0_1::Response);
+    /// `vtc/rooms/community/list/0.5` payload — as 0.4.
+    RoomsCommunityList05Payload(rooms_community::list::v0_5::Payload);
+    /// `vtc/rooms/community/list/0.5#response` — as 0.4, each room's `status` carrying
+    /// the removal it is under and its retirement (VTI-APV-025).
+    RoomsCommunityList05Response(rooms_community::list::v0_5::Response);
+    /// `vtc/rooms/community/get/0.7#response` — as 0.6, the room's `status` carrying the
+    /// removal it is under and its retirement.
+    RoomsCommunityGet07Response(rooms_community::get::v0_7::Response);
+    /// `vtc/rooms/community/remove/0.2` payload — remove an archived room no sooner than
+    /// the community's stated minimum, or ask for it sooner (an expedited removal).
+    RoomsCommunityRemove02Payload(rooms_community::remove::v0_2::Payload);
+    /// `vtc/rooms/community/remove/0.2#response` — the room, with the removal it is under.
+    RoomsCommunityRemove02Response(rooms_community::remove::v0_2::Response);
+    /// `vtc/rooms/community/removal/cancel/0.2` payload.
+    RoomsCommunityRemovalCancel02Payload(rooms_community::removal::cancel::v0_2::Payload);
+    /// `vtc/rooms/community/removal/cancel/0.2#response` — the room, archived with no
+    /// access again.
+    RoomsCommunityRemovalCancel02Response(rooms_community::removal::cancel::v0_2::Response);
+    /// `vtc/rooms/community/removal/settings/show/0.1#response` — the community's
+    /// room-removal settings: the minimum, the default and a pending lowering.
+    RoomsCommunityRemovalSettingsShow01Response(
+        rooms_community::removal::settings::show::v0_1::Response
+    );
+    /// `vtc/rooms/community/removal/settings/update/0.1` payload.
+    RoomsCommunityRemovalSettingsUpdate01Payload(
+        rooms_community::removal::settings::update::v0_1::Payload
+    );
+    /// `vtc/rooms/community/removal/settings/update/0.1#response` — the settings as they
+    /// now stand.
+    RoomsCommunityRemovalSettingsUpdate01Response(
+        rooms_community::removal::settings::update::v0_1::Response
+    );
     /// `vtc/rooms/community/update/0.3` payload — a room's new label, description
     /// or tags, and the reason recorded with them; a new label or description is
     /// also written into the room as its profile.

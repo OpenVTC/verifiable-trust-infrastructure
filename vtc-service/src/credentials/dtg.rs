@@ -36,7 +36,7 @@
 //! ## Keys stay in `LocalSigner`
 //!
 //! Issuance signs through the VTC's local issuer key ([`LocalSigner`]); the key
-//! is never exported. `issuer = signer.issuer_did()` for every credential.
+//! is never exported. `issuer = issuer.issuer_did()` for every credential.
 
 use affinidi_vc::VerifiableCredential;
 use dtg_credentials::{DTGCredential, StatementObject};
@@ -46,7 +46,7 @@ use vti_common::error::AppError;
 
 use crate::acl::VtcRole;
 
-use super::signer::LocalSigner;
+use super::issuer::{ArtefactKind, Issuer};
 use super::vmc::CredentialStatusRef;
 
 /// `maxAttenuation` on every community role VAC: `0`, so a role cannot be
@@ -76,7 +76,7 @@ fn window(validity: Duration) -> (SystemTime, SystemTime) {
 /// Serialize a catalog credential's body, splice the optional `id` +
 /// `credentialStatus`, and sign the whole document. Returns the signed VC JSON.
 async fn finalize(
-    signer: &LocalSigner,
+    issuer: &Issuer,
     dtg: DTGCredential,
     id: Option<&str>,
     status_ref: Option<&CredentialStatusRef>,
@@ -118,8 +118,10 @@ async fn finalize(
         );
     }
 
-    // Sign the full document (covers id + credentialStatus + subject scopes).
-    signer.sign_doc(&mut doc).await?;
+    // Sign the full document (covers id + credentialStatus + subject scopes)
+    // as an attestation artefact (VTI-KEY-080), an invitation included (item
+    // 5): at level 2 or 3 through the VTA.
+    issuer.attest(ArtefactKind::Credential, &mut doc).await?;
     Ok(doc)
 }
 
@@ -128,7 +130,7 @@ async fn finalize(
 /// `personhood = true` adds `PersonhoodCredential` to the `type` array (the
 /// catalog's convention) rather than a subject field.
 pub async fn issue_membership(
-    signer: &LocalSigner,
+    issuer: &Issuer,
     member_did: &str,
     id: Option<&str>,
     status_ref: Option<&CredentialStatusRef>,
@@ -137,14 +139,14 @@ pub async fn issue_membership(
 ) -> Result<Value, AppError> {
     let (valid_from, valid_until) = window(validity);
     let dtg = DTGCredential::new_vmc(
-        signer.issuer_did().to_string(),
-        signer.issuer_scope(),
+        issuer.issuer_did().to_string(),
+        issuer.issuer_scope(),
         member_did.to_string(),
         valid_from,
         Some(valid_until),
         personhood,
     );
-    finalize(signer, dtg, id, status_ref, &[]).await
+    finalize(issuer, dtg, id, status_ref, &[]).await
 }
 
 /// Issue a signed community **role** credential as JSON: a VAC conferring
@@ -154,7 +156,7 @@ pub async fn issue_membership(
 /// The action is [`role_action_for`]`(role)` — `role:admin`, `role:moderator`,
 /// `role:custom:<name>` — so `recognition` can map it back to a [`VtcRole`].
 pub async fn issue_role(
-    signer: &LocalSigner,
+    issuer: &Issuer,
     member_did: &str,
     role: &VtcRole,
     id: Option<&str>,
@@ -162,7 +164,7 @@ pub async fn issue_role(
     validity: Duration,
 ) -> Result<Value, AppError> {
     issue_role_action(
-        signer,
+        issuer,
         member_did,
         &role.to_string(),
         id,
@@ -175,7 +177,7 @@ pub async fn issue_role(
 /// [`issue_role`] for a role that is not a [`VtcRole`] — `vetter`, which
 /// vtc/vetting/vetters/grant/0.1 names bare.
 pub async fn issue_role_action(
-    signer: &LocalSigner,
+    issuer: &Issuer,
     member_did: &str,
     role: &str,
     id: Option<&str>,
@@ -184,7 +186,7 @@ pub async fn issue_role_action(
 ) -> Result<Value, AppError> {
     let (valid_from, valid_until) = window(validity);
     issue_role_action_in(
-        signer,
+        issuer,
         member_did,
         role,
         id,
@@ -198,7 +200,7 @@ pub async fn issue_role_action(
 /// [`issue_role_action`] over an explicit validity window — re-signing an
 /// existing grant without moving its `validFrom`/`validUntil`.
 pub async fn issue_role_action_in(
-    signer: &LocalSigner,
+    issuer: &Issuer,
     member_did: &str,
     role: &str,
     id: Option<&str>,
@@ -207,8 +209,8 @@ pub async fn issue_role_action_in(
     valid_until: SystemTime,
 ) -> Result<Value, AppError> {
     let dtg = DTGCredential::new_community_role_vac(
-        signer.issuer_did().to_string(),
-        signer.issuer_scope(),
+        issuer.issuer_did().to_string(),
+        issuer.issuer_scope(),
         member_did.to_string(),
         role,
         valid_from,
@@ -216,7 +218,7 @@ pub async fn issue_role_action_in(
     )
     .and_then(|vac| vac.with_max_attenuation(ROLE_VAC_MAX_ATTENUATION))
     .map_err(|e| AppError::Validation(format!("role credential: {e}")))?;
-    finalize(signer, dtg, id, status_ref, &[]).await
+    finalize(issuer, dtg, id, status_ref, &[]).await
 }
 
 /// The VAC action a community role credential carries for `role`.
@@ -233,7 +235,7 @@ pub fn role_action_for(role: &VtcRole) -> String {
 /// A predicate whose profile requires `taskContext` is refused by
 /// [`finalize`]'s conformance check, since nothing here cites a task.
 pub async fn issue_statement(
-    signer: &LocalSigner,
+    issuer: &Issuer,
     subject_did: &str,
     predicate: &str,
     value: Value,
@@ -243,8 +245,8 @@ pub async fn issue_statement(
 ) -> Result<Value, AppError> {
     let (valid_from, valid_until) = window(validity);
     let dtg = DTGCredential::new_vsc(
-        signer.issuer_did().to_string(),
-        signer.issuer_scope(),
+        issuer.issuer_did().to_string(),
+        issuer.issuer_scope(),
         subject_did.to_string(),
         predicate,
         StatementObject::Value(value),
@@ -252,7 +254,7 @@ pub async fn issue_statement(
         Some(valid_until),
     )
     .map_err(|e| AppError::Validation(format!("statement credential: {e}")))?;
-    finalize(signer, dtg, id, status_ref, &[]).await
+    finalize(issuer, dtg, id, status_ref, &[]).await
 }
 
 /// Issue the community's own **identity check** as a signed `vetted/1`
@@ -269,7 +271,7 @@ pub async fn issue_statement(
 /// `DTGCredential::new_vetted_vsc` so the two cannot disagree. Always
 /// revocable, so `status_ref` is required.
 pub async fn issue_vetted_statement(
-    signer: &LocalSigner,
+    issuer: &Issuer,
     subject_did: &str,
     value: Value,
     request: &Value,
@@ -279,8 +281,8 @@ pub async fn issue_vetted_statement(
 ) -> Result<Value, AppError> {
     let (valid_from, valid_until) = window(validity);
     let dtg = DTGCredential::new_vetted_vsc(
-        signer.issuer_did().to_string(),
-        signer.issuer_scope(),
+        issuer.issuer_did().to_string(),
+        issuer.issuer_scope(),
         subject_did.to_string(),
         value,
         request,
@@ -288,7 +290,7 @@ pub async fn issue_vetted_statement(
         Some(valid_until),
     )
     .map_err(|e| AppError::Validation(format!("vetted/1 statement: {e}")))?;
-    finalize(signer, dtg, Some(id), Some(status_ref), &[]).await
+    finalize(issuer, dtg, Some(id), Some(status_ref), &[]).await
 }
 
 /// Issue a signed **Invitation** credential (VIC) as JSON to a `subject_did`
@@ -296,7 +298,7 @@ pub async fn issue_vetted_statement(
 /// (sealed + delivered out-of-band) is Phase 3; this is the issuance op. Pass a
 /// `status_ref` to make the invite revocable.
 pub async fn issue_invitation(
-    signer: &LocalSigner,
+    issuer: &Issuer,
     subject_did: &str,
     id: Option<&str>,
     status_ref: Option<&CredentialStatusRef>,
@@ -306,18 +308,19 @@ pub async fn issue_invitation(
     let (valid_from, valid_until) = window(validity);
     // A community inviting as itself, under its own scope like every credential here.
     let dtg = DTGCredential::new_vic(
-        signer.issuer_did().to_string(),
-        signer.issuer_scope(),
+        issuer.issuer_did().to_string(),
+        issuer.issuer_scope(),
         subject_did.to_string(),
         valid_from,
         Some(valid_until),
     );
-    finalize(signer, dtg, id, status_ref, subject_scopes).await
+    finalize(issuer, dtg, id, status_ref, subject_scopes).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::credentials::LocalSigner;
     use affinidi_data_integrity::{DataIntegrityProof, VerifyOptions};
 
     const TEST_DID: &str = "did:web:acme.example";
@@ -360,7 +363,7 @@ mod tests {
     async fn membership_issues_with_catalog_shape_and_verifies() {
         let s = signer();
         let doc = issue_membership(
-            &s,
+            &s.issuer(),
             "did:key:zMember",
             Some("urn:uuid:vmc-1"),
             None,
@@ -393,7 +396,7 @@ mod tests {
     async fn personhood_membership_adds_type() {
         let s = signer();
         let doc = issue_membership(
-            &s,
+            &s.issuer(),
             "did:key:zM",
             None,
             None,
@@ -438,7 +441,7 @@ mod tests {
                 (
                     "VMC",
                     issue_membership(
-                        &s,
+                        &s.issuer(),
                         "did:key:zM",
                         None,
                         None,
@@ -451,7 +454,7 @@ mod tests {
                 (
                     "role VAC",
                     issue_role(
-                        &s,
+                        &s.issuer(),
                         "did:key:zM",
                         &VtcRole::Admin,
                         None,
@@ -464,7 +467,7 @@ mod tests {
                 (
                     "VSC",
                     issue_statement(
-                        &s,
+                        &s.issuer(),
                         "did:key:zM",
                         dtg_credentials::ENDORSES_V1,
                         serde_json::json!({ "skill": "moderation" }),
@@ -478,7 +481,7 @@ mod tests {
                 (
                     "VIC",
                     issue_invitation(
-                        &s,
+                        &s.issuer(),
                         "did:key:zI",
                         None,
                         None,
@@ -526,7 +529,7 @@ mod tests {
     async fn role_vac_carries_the_recognition_authority_shape() {
         let s = signer();
         let doc = issue_role(
-            &s,
+            &s.issuer(),
             "did:key:zMember",
             &VtcRole::Admin,
             Some("urn:uuid:vac-1"),
@@ -554,7 +557,7 @@ mod tests {
         // `vetted/1` requires `taskContext`, which a community statement never
         // carries — the conformance check refuses it before signing.
         let err = issue_statement(
-            &signer(),
+            &signer().issuer(),
             "did:key:zMember",
             dtg_credentials::VETTED_V1,
             serde_json::json!({ "community": TEST_DID }),
@@ -574,7 +577,7 @@ mod tests {
         let s = signer();
         let status = CredentialStatusRef::revocation("urn:uuid:invite-list", 3);
         let doc = issue_invitation(
-            &s,
+            &s.issuer(),
             "did:key:zInvitee",
             Some("urn:uuid:vic-1"),
             Some(&status),
@@ -602,7 +605,7 @@ mod tests {
         let s = signer();
         let status = CredentialStatusRef::revocation("urn:uuid:list-1", 42);
         let doc = issue_statement(
-            &s,
+            &s.issuer(),
             "did:key:zMember",
             dtg_credentials::ENDORSES_V1,
             serde_json::json!({ "skill": "rust" }),
@@ -648,6 +651,7 @@ mod tests {
 #[cfg(test)]
 mod catalog_wire_shape {
     use super::*;
+    use crate::credentials::LocalSigner;
 
     const TEST_DID: &str = "did:web:acme.example";
     const CONTEXT: [&str; 2] = [
@@ -680,7 +684,7 @@ mod catalog_wire_shape {
     #[tokio::test]
     async fn membership_credential_wire_shape() {
         let doc = issue_membership(
-            &signer(),
+            &signer().issuer(),
             "did:key:zM",
             None,
             None,
@@ -717,7 +721,7 @@ mod catalog_wire_shape {
     #[tokio::test]
     async fn membership_without_personhood_drops_only_that_type() {
         let doc = issue_membership(
-            &signer(),
+            &signer().issuer(),
             "did:key:zM",
             None,
             None,
@@ -740,7 +744,7 @@ mod catalog_wire_shape {
     #[tokio::test]
     async fn authority_credential_wire_shape() {
         let doc = issue_role(
-            &signer(),
+            &signer().issuer(),
             "did:key:zM",
             &VtcRole::Member,
             None,
@@ -771,7 +775,7 @@ mod catalog_wire_shape {
     #[tokio::test]
     async fn statement_credential_wire_shape() {
         let doc = issue_statement(
-            &signer(),
+            &signer().issuer(),
             "did:key:zM",
             dtg_credentials::ENDORSES_V1,
             serde_json::json!({ "skill": "rust" }),
@@ -843,7 +847,7 @@ mod catalog_wire_shape {
     #[tokio::test]
     async fn invitation_credential_wire_shape() {
         let doc = issue_invitation(
-            &signer(),
+            &signer().issuer(),
             "did:key:zM",
             None,
             None,

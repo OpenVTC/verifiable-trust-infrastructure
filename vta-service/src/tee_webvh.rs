@@ -1112,6 +1112,106 @@ mod tests {
         assert_eq!(config.vta_did.as_deref(), Some(did.as_str()));
     }
 
+    /// #3385 review, L1: when `[dids]` presents the identity as `did:scid`,
+    /// the `vta` context names the did:scid while the raise marker is on the
+    /// log DID. An interrupted level-2 first boot booted at level 1 is still
+    /// refused: `did_autogen` maps the did:scid to its log DID first, as
+    /// `adopt` does.
+    #[tokio::test]
+    async fn an_interrupted_level_two_scid_first_boot_is_not_reminted_at_level_one() {
+        let mut level_two = Enclave::new(Some(2));
+        level_two.config.dids.default_did_method = vta_sdk::did_scid::DidMethod::Scid;
+        level_two.config.dids.scid_also_known_as = true;
+        let did = level_two.boot().await.unwrap().vta_did.unwrap();
+        let contexts = level_two.keyspace(crate::keyspaces::CONTEXTS);
+        let context_did = crate::contexts::get_context(&contexts, "vta")
+            .await
+            .unwrap()
+            .and_then(|c| c.did)
+            .unwrap();
+        assert!(
+            vta_sdk::did_scid::is_scid(&context_did),
+            "presented as did:scid: {context_did}"
+        );
+        let webvh = level_two.keyspace(crate::keyspaces::WEBVH);
+        assert!(
+            !webvh_store::own_raised(&webvh, &context_did).await.unwrap(),
+            "the marker is not on the did:scid"
+        );
+        let keys = level_two.keyspace(crate::keyspaces::KEYS);
+        keys.remove(VTA_DID_STORE_KEY).await.unwrap();
+        keys.remove(TEE_DID_LOG_STORE_KEY).await.unwrap();
+
+        let mut level_one = level_two;
+        level_one
+            .config
+            .tee
+            .kms
+            .as_mut()
+            .unwrap()
+            .key_assurance_level = 1;
+        let refused = level_one.boot().await.expect_err("refused, not re-minted");
+        assert!(matches!(refused, AppError::Config(_)), "{refused:?}");
+        assert!(refused.to_string().contains(&context_did), "{refused}");
+        assert_eq!(level_one.raw(&keys, VTA_DID_STORE_KEY).await, None);
+        assert_eq!(
+            webvh_store::list_dids(&level_one.keyspace(crate::keyspaces::WEBVH))
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "no second identity"
+        );
+        let _ = did;
+    }
+
+    /// #3385 review, nit: a level-1 re-mint after an interrupted first boot
+    /// retires the first attempt's key records, so no key of an identity
+    /// never recorded or published stays usable.
+    #[tokio::test]
+    async fn a_level_one_re_mint_retires_the_interrupted_attempts_keys() {
+        let enclave = Enclave::new(None);
+        let first = enclave.boot().await.unwrap().vta_did.unwrap();
+        let keys = enclave.keyspace(crate::keyspaces::KEYS);
+        keys.remove(VTA_DID_STORE_KEY).await.unwrap();
+        keys.remove(TEE_DID_LOG_STORE_KEY).await.unwrap();
+        let first_keys = |ks: KeyspaceHandle, did: String| async move {
+            let prefix = format!("key:{did}#");
+            ks.prefix_iter_raw("key:")
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|(k, _)| k.starts_with(prefix.as_bytes()))
+                .map(|(_, v)| serde_json::from_slice::<vta_sdk::keys::KeyRecord>(&v).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let before = first_keys(keys.clone(), first.clone()).await;
+        assert!(before.len() >= 3, "#key-0, #key-1, #sealed-transfer-0, …");
+        assert!(
+            before
+                .iter()
+                .all(|r| r.status == vta_sdk::keys::KeyStatus::Active)
+        );
+
+        let did = enclave.boot().await.unwrap().vta_did.unwrap();
+        assert_ne!(did, first);
+        let after = first_keys(keys.clone(), first.clone()).await;
+        assert_eq!(after.len(), before.len());
+        assert!(
+            after
+                .iter()
+                .all(|r| r.status == vta_sdk::keys::KeyStatus::Revoked),
+            "every key of the interrupted attempt is retired"
+        );
+        assert!(
+            first_keys(keys, did)
+                .await
+                .iter()
+                .all(|r| r.status == vta_sdk::keys::KeyStatus::Active),
+            "the new identity's keys are active"
+        );
+    }
+
     /// #3364 review, S1: a parent that deletes both the log and the raise
     /// marker of a level-2 enclave does not get the first entry restored from
     /// `tee:did_log` in their place: the backfill refuses (`Forbidden`, which

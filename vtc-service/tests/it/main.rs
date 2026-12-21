@@ -41,6 +41,10 @@ mod auth_audience;
 mod auth_authcrypt_sender_binding;
 mod auth_di_trust_task;
 mod auth_forged_plaintext;
+// The workspace-wide authcrypt-only census, one file shared with
+// `vta-service`'s test binary so a `vtc-service`-only PR runs it too.
+#[path = "../../../vta-service/tests/it/authcrypt_only_census.rs"]
+mod authcrypt_only_census;
 mod backup;
 mod backup_didcomm;
 mod badges;
@@ -95,6 +99,7 @@ mod install_claim;
 mod install_claim_v0_3;
 mod install_flow;
 mod invitations;
+mod issuer_census;
 mod join_didcomm;
 mod join_requests;
 mod join_tsp;

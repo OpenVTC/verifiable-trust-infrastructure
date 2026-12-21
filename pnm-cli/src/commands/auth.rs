@@ -23,5 +23,6 @@ pub(crate) async fn run(
             auth::sign_unseal_challenge(keyring_key, &challenge)
         }
         AuthCommands::ShowToken => auth::show_token(keyring_key).await,
+        AuthCommands::UpgradePq => auth::upgrade_pq(keyring_key).await,
     }
 }

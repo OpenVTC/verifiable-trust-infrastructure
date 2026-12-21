@@ -713,11 +713,13 @@ async fn run(
         Task::Cast | Task::CastEncrypted => {
             match check_cast(state, task, &doc.payload, now).await {
                 Ok(v) => v,
-                Err(f) => return refuse_failure(&doc, type_uri, f),
+                Err(f) => return refuse_failure(&doc, type_uri, task, None, f),
             }
         }
         _ => None,
     };
+    // Kept for the refusal log; the signer itself moves into the ballot box's thread.
+    let logged_signer = signer.clone();
 
     // The ballot box is synchronous, and journals what it accepts before it answers: hold the
     // election's lock for the call, on a blocking thread so a journal write never stalls the
@@ -793,15 +795,22 @@ async fn run(
                 ),
             }
         }
-        Err(f) => refuse_failure(&doc, type_uri, f),
+        Err(f) => refuse_failure(&doc, type_uri, task, logged_signer.as_deref(), f),
     }
 }
 
 /// Answer a refusal the ballot box reported, under the task's own code where it is not
 /// standard — the extended code's slug read off the request's Type URI.
+///
+/// Logged with the community and election the request named, so an operator can tell which
+/// election a refusal is about, and with the proven signer — except for a cast, whose signer is
+/// the voter's one-time key: logging it beside the time would help link a ballot to whoever sent
+/// it (VTI-VOT-004). The named values come from the request, so they are logged escaped.
 fn refuse_failure(
     doc: &TrustTask<Value>,
     type_uri: &str,
+    task: Task,
+    signer: Option<&str>,
     Failure {
         local,
         standard: is_standard,
@@ -818,7 +827,20 @@ fn refuse_failure(
         TrustTaskCode::new_extended(slug, local)
             .unwrap_or(TrustTaskCode::Standard(StandardCode::TaskFailed))
     };
-    tracing::info!(task = slug, code = %code, %reason, "refused");
+    let (community, election_id) = named_election(task, &doc.payload);
+    let caller = match task {
+        Task::Cast | Task::CastEncrypted => None,
+        _ => signer,
+    };
+    tracing::info!(
+        task = slug,
+        code = %code,
+        %reason,
+        community = ?community,
+        election = ?election_id,
+        caller = ?caller,
+        "refused"
+    );
     reject_with_code(doc, code, reason, None)
 }
 

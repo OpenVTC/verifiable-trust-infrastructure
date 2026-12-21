@@ -2,7 +2,7 @@
 name = "vta-sdk"
 description = "SDK for Verifiable Trust Agents operating in Verifiable Trust Communities"
 readme = "README.md"
-version = "0.114.0"
+version = "0.117.0"
 edition.workspace = true
 publish.workspace = true
 authors.workspace = true
@@ -40,7 +40,7 @@ specs-vtn = ["vti-specs/vtn"]
 # `hcp/*` — the Human Context Protocol.
 specs-hcp = ["vti-specs/hcp"]
 # `rooms/*`.
-specs-rooms = ["vti-specs/rooms"]
+specs-rooms = ["vti-specs/rooms", "dep:vti-specs-rooms"]
 # In-process Trust-Task transport for tests (`client::loopback`). Lets a test
 # drive the real client methods and observe the payloads they build without a
 # VTA, a mediator, or a socket — the producer side was otherwise unreachable
@@ -83,6 +83,10 @@ x509-issuers = ["proof-verify", "dep:x509-parser"]
 key-assurance-webvh = ["proof-verify", "dep:didwebvh-rs"]
 didcomm = [
   "dep:affinidi-tdk",
+  # The resolver itself, for its `mlkem768-x25519` feature (the workspace
+  # dependency turns it on): `did_key::secret_from_entry` loads the hybrid TSP
+  # key from its seed, which `affinidi-tdk` alone does not compile in.
+  "dep:affinidi-secrets-resolver",
   "dep:affinidi-did-resolver-cache-sdk",
   "dep:affinidi-did-resolver-traits",
   "dep:affinidi-did-common",
@@ -398,7 +402,12 @@ didwebvh-rs = { workspace = true, optional = true }
 trust-tasks-rs = { workspace = true }
 # The families are this crate's `specs-*` features; none is on unless one is
 # asked for (the default asks for all of them).
-vti-specs = { path = "../vti-specs", version = "0.33", default-features = false }
+vti-specs = { path = "../vti-specs", version = "0.36", default-features = false }
+# Not used directly: it holds the floor for `vti-specs`' `rooms` family. The
+# client calls `rooms/owner/retire/0.1` (#3406), new in 0.17.1, and the
+# published `vti-specs` 0.34.0 only asks for `0.17`, so without this a build
+# from crates.io resolves 0.17.0 and fails to compile.
+vti-specs-rooms = { path = "../vti-specs-rooms", version = "0.17.1", optional = true }
 # The TSP binding (`tsp` feature). Carries `ENVELOPE_TYPE` — the payload wrapper
 # every Trust-Task TSP frame must use — so `tsp_binding` takes the URI from the
 # crate that defines the binding rather than writing it out locally. A binding
@@ -465,6 +474,9 @@ required-features = ["sealed-transfer", "provision-integration"]
 [dev-dependencies]
 # `test-util`: paused time, so the HCP hold tests wait out `retryAfter` instantly.
 tokio = { workspace = true, features = ["test-util"] }
+# session_hub's cancelled-connect tests accept the client's websocket upgrade
+# on a loopback "mediator". The version affinidi-messaging-sdk already builds.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 tempfile = { workspace = true }
 wiremock = { workspace = true }
 # tests/shared_did_resolver.rs mints a real `did:webvh` log to serve, so the
@@ -515,3 +527,7 @@ syn = { workspace = true, features = ["full", "parsing", "extra-traits", "visit"
 
 [lints]
 workspace = true
+
+# `vti-specs-rooms` is declared only to hold its version floor (see its entry).
+[package.metadata.cargo-machete]
+ignored = ["vti-specs-rooms"]

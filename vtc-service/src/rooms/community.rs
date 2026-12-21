@@ -120,6 +120,12 @@ pub mod codes {
         remove_room::error_codes::KEY_HOLDER_REFUSED.code;
     pub const REMOVAL_CANCEL_NOT_FOUND: &str = removal_cancel::error_codes::NOT_FOUND.code;
     pub const REMOVAL_CANCEL_WRONG_STATE: &str = removal_cancel::error_codes::WRONG_STATE.code;
+    /// `remove/0.2`: a purge before the community's minimum it will not bring forward.
+    pub const REMOVE_ROOM_GRACE_BELOW_MINIMUM: &str =
+        vti_specs::vtc::rooms::community::remove::v0_2::error_codes::GRACE_BELOW_MINIMUM.code;
+    /// `removal/settings/update/0.1`: a default below the minimum asked for.
+    pub const SETTINGS_DEFAULT_BELOW_MINIMUM: &str =
+        vti_specs::vtc::rooms::community::removal::settings::update::v0_1::error_codes::DEFAULT_BELOW_MINIMUM.code;
     pub const REMOVE_NOT_FOUND: &str = remove::error_codes::NOT_FOUND.code;
     pub const REMOVE_NOT_IN_ROOM: &str = remove::error_codes::NOT_IN_ROOM.code;
     pub const REMOVE_KEY_HOLDER_UNAVAILABLE: &str =
@@ -457,14 +463,38 @@ struct DidLog {
 
 /// Why the community's VTA did not do what it was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HolderError {
-    /// No answer, or none this service could read: the outcome is unknown.
+    /// No answer this service could read, or it could not ask (no level, no
+    /// resolver, an answer of the wrong shape): the outcome is unknown.
     Unavailable(String),
+    /// The VTA's transport gave no answer at all: not delivered, or no reply
+    /// within the deadline. The outcome is unknown, and the next request to
+    /// the VTA is likely to fare the same — unlike [`Self::Unavailable`],
+    /// which may be this one request's own trouble.
+    NoAnswer(String),
     /// The VTA answered with a refusal — its own code and message.
     Refused { code: String, message: String },
 }
 
 impl HolderError {
+    /// Whether the VTA may have signed what it was asked to: no answer, or none this service
+    /// could read. A refusal signed nothing. A status-list slot the request named is then
+    /// kept, never reused (`status_list::settle_unissued`).
+    #[must_use]
+    pub fn may_have_signed(&self) -> bool {
+        matches!(self, Self::Unavailable(_) | Self::NoAnswer(_))
+    }
+
+    /// The message, whichever way it was not done.
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            Self::Unavailable(m) | Self::NoAnswer(m) => m.clone(),
+            Self::Refused { code, message } => format!("{code}: {message}"),
+        }
+    }
+
     /// `details` for a `keyHolderRefused`: the VTA's own code and message, bounded as the
     /// specifications bound them.
     pub fn refused_details(code: &str, message: &str) -> Value {
@@ -495,26 +525,37 @@ impl KeyHolder {
         payload: Value,
         timeout: Duration,
     ) -> Result<Value, HolderError> {
+        match self.ask_answered(type_uri, payload, timeout).await? {
+            Ok(response) => Ok(response),
+            Err(error) => Err(HolderError::Refused {
+                code: error["code"].as_str().unwrap_or("unknown").to_string(),
+                message: error["message"].as_str().unwrap_or("").to_string(),
+            }),
+        }
+    }
+
+    /// [`Self::ask`], with a refusal's whole `trust-task-error` payload — `details`
+    /// included — for a caller that must read more than its code.
+    pub async fn ask_answered(
+        &self,
+        type_uri: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Result<Value, Value>, HolderError> {
         let reply = self
             .0
             .exchange(type_uri, &payload, timeout)
             .await
             .map_err(|e| match e {
-                PeerError::Transient(m) => HolderError::Unavailable(format!(
-                    "the community's VTA could not be reached: {m}"
-                )),
+                PeerError::Transient(m) => {
+                    HolderError::NoAnswer(format!("the community's VTA could not be reached: {m}"))
+                }
                 PeerError::NoMatchingProtocol(m) => HolderError::Unavailable(format!(
                     "the community's VTA shares no transport with this community: {m}"
                 )),
             })?;
         if reply.type_uri.slug() == "trust-task-error" {
-            return Err(HolderError::Refused {
-                code: reply.payload["code"]
-                    .as_str()
-                    .unwrap_or("unknown")
-                    .to_string(),
-                message: reply.payload["message"].as_str().unwrap_or("").to_string(),
-            });
+            return Ok(Err(reply.payload));
         }
         if reply.type_uri.to_string() != format!("{type_uri}#response") {
             return Err(HolderError::Unavailable(format!(
@@ -522,7 +563,7 @@ impl KeyHolder {
                 reply.type_uri
             )));
         }
-        Ok(reply.payload)
+        Ok(Ok(reply.payload))
     }
 }
 
@@ -741,12 +782,13 @@ impl CommunityRooms {
     }
 
     /// Forget what this community keeps beside a purged room's record to act on it — the
-    /// renewal of its own authority and the profile it writes — leaving the record itself
-    /// as the room's tombstone.
+    /// profile it writes — leaving the record itself as the room's tombstone.
+    ///
+    /// The renewal record (`authority-renewal:<room>`) is not among them: the community's
+    /// authority over a removed room is renewed until its retirement is settled
+    /// (`vtc/rooms/community/remove/0.2` item 14), and the renewal sweeper forgets the
+    /// record then (`rooms::community_renewal`).
     pub async fn forget_room_state(&self, room_id: &str) -> Result<(), AppError> {
-        self.ks
-            .remove(format!("authority-renewal:{room_id}").into_bytes())
-            .await?;
         self.ks
             .remove(format!("room-profile:{room_id}").into_bytes())
             .await?;
@@ -915,9 +957,99 @@ impl CommunityRooms {
         self.ks.remove(did_log_key(id)).await
     }
 
+    /// Append `entry` — the deactivating `did.jsonl` line the community's VTA answered
+    /// `rooms/owner/retire` with — to the log served under `id`, only once it is verified
+    /// as that log's next entry: the whole extended chain is checked (every proof, the
+    /// chain of `versionId`s, the DID, the served log a byte prefix:
+    /// [`crate::did_log_install::check`]), exactly one entry is added, and that entry
+    /// deactivates the DID. Anything else is [`AppendOutcome::Refused`] and nothing is
+    /// written: this community serves a room's log only as the room signed it.
+    ///
+    /// A repeat after a lost answer carries the same entry: when it is already the log's
+    /// last line, byte for byte, it was appended before ([`AppendOutcome::Appended`]). A
+    /// different line under the same `versionId` is refused.
+    pub async fn append_did_log(
+        &self,
+        id: &str,
+        entry: &str,
+        version_id: &str,
+    ) -> Result<AppendOutcome, AppError> {
+        let Some(mut stored) = self.ks.get::<DidLog>(did_log_key(id)).await? else {
+            return Ok(AppendOutcome::NoLog);
+        };
+        let entry = entry.trim_end_matches(['\n', '\r']);
+        if last_line(&stored.log) == Some(entry) {
+            return Ok(AppendOutcome::Appended);
+        }
+        if last_version_id(&stored.log).as_deref() == Some(version_id) {
+            return Ok(AppendOutcome::Refused(format!(
+                "the served log already ends with an entry {version_id} that differs from the \
+                 one answered"
+            )));
+        }
+        let mut extended = stored.log.clone();
+        if !extended.is_empty() && !extended.ends_with('\n') {
+            extended.push('\n');
+        }
+        extended.push_str(entry);
+        extended.push('\n');
+        if let Err(reason) = verify_deactivating_append(&stored.did, &stored.log, &extended) {
+            return Ok(AppendOutcome::Refused(reason));
+        }
+        stored.log = extended;
+        self.ks.insert(did_log_key(id), &stored).await?;
+        Ok(AppendOutcome::Appended)
+    }
+
     async fn did_log(&self, id: &str) -> Result<Option<String>, AppError> {
         Ok(self.ks.get::<DidLog>(did_log_key(id)).await?.map(|l| l.log))
     }
+}
+
+/// What [`CommunityRooms::append_did_log`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppendOutcome {
+    /// The entry is the served log's last line: appended now, or by an earlier attempt.
+    Appended,
+    /// No log is kept under the id: nothing to append to, and nothing is served.
+    NoLog,
+    /// The entry is not a verified deactivating extension of the served log; nothing was
+    /// written. Why, for the administrator.
+    Refused(String),
+}
+
+/// Whether `extended` is `served` plus exactly one entry, verified as the log of `did`
+/// ([`crate::did_log_install::check`]), whose entry deactivates the DID.
+fn verify_deactivating_append(did: &str, served: &str, extended: &str) -> Result<(), String> {
+    let accepted = crate::did_log_install::check(did, served, extended).map_err(|e| {
+        format!("the deactivating entry does not verify against the served log: {e}")
+    })?;
+    if accepted.entries_added != 1 {
+        return Err(format!(
+            "the answer adds {} entries to the served log, not one",
+            accepted.entries_added
+        ));
+    }
+    let deactivated = last_line(extended)
+        .and_then(|l| serde_json::from_str::<Value>(l).ok())
+        .is_some_and(|v| v["parameters"]["deactivated"] == Value::Bool(true));
+    if !deactivated {
+        return Err("the entry verifies but does not deactivate the DID".into());
+    }
+    Ok(())
+}
+
+/// The last non-blank line of a `did.jsonl` log.
+fn last_line(log: &str) -> Option<&str> {
+    log.lines().rev().find(|l| !l.trim().is_empty())
+}
+
+/// The `versionId` of a `did.jsonl` log's last entry, if it has one.
+fn last_version_id(log: &str) -> Option<String> {
+    let line = last_line(log)?;
+    serde_json::from_str::<Value>(line).ok()?["versionId"]
+        .as_str()
+        .map(str::to_string)
 }
 
 /// Whether `id` is a path segment this service could have issued: lower-case hex.
@@ -972,6 +1104,18 @@ mod tests {
         assert!(!is_room_did_log_path("/room-dids/x/y/did.jsonl"));
         assert!(!is_room_did_log_path("/room-dids//did.jsonl"));
         assert!(!is_room_did_log_path("/room-dids/0a1b/other"));
+    }
+
+    #[test]
+    fn the_last_entry_of_a_log_names_its_version() {
+        let log = "{\"versionId\":\"1-Qa\"}\n{\"versionId\":\"2-Qb\"}\n\n";
+        assert_eq!(last_version_id(log).as_deref(), Some("2-Qb"));
+        assert_eq!(
+            last_version_id("{\"versionId\":\"1-Qa\"}").as_deref(),
+            Some("1-Qa")
+        );
+        assert_eq!(last_version_id(""), None);
+        assert_eq!(last_version_id("not json"), None);
     }
 
     #[test]

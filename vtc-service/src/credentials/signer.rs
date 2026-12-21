@@ -187,6 +187,17 @@ impl LocalSigner {
         self
     }
 
+    /// Whether the bundle carries key roles: attestation key ids, or an
+    /// operational key apart from the primary. A level-1 `did:webs` bundle
+    /// that only records its document's own key ids has none.
+    pub fn has_key_roles(&self) -> bool {
+        self.authentication.is_some()
+            || self
+                .key_role_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.attestation.is_empty())
+    }
+
     /// The ids a key-role identity's bundle gives its keys, if it is one.
     pub fn key_role_ids(&self) -> Option<&vta_sdk::node_keys::NodeKeyIds> {
         self.key_role_ids.as_ref()
@@ -387,6 +398,39 @@ impl LocalSigner {
             .map(|b| ed25519_dalek::SigningKey::from_bytes(&b))
     }
 
+    /// A level-1 [`super::Issuer`] over a copy of this signer, for tests.
+    #[cfg(test)]
+    pub(crate) fn issuer(&self) -> super::Issuer {
+        super::Issuer::local(std::sync::Arc::new(self.clone()))
+    }
+
+    /// The raw Ed25519 key this VTC authenticates with: the `operational` key
+    /// of a key-role identity, the primary otherwise. For audit checkpoints at
+    /// key assurance level 2 or 3, which VTI-KEY-081 puts on the operational
+    /// key. `None` if it is not a 32-byte Ed25519 key.
+    pub fn authentication_ed25519_key(&self) -> Option<ed25519_dalek::SigningKey> {
+        let bytes = self.authentication_key().get_private_bytes();
+        <[u8; 32]>::try_from(bytes)
+            .ok()
+            .map(|b| ed25519_dalek::SigningKey::from_bytes(&b))
+    }
+
+    /// Each signing key as `"<verification method id> <public key, hex>"`, in
+    /// signing order: what identifies the keys a credential signed here is
+    /// signed by, without exposing any of them. A rotation changes it.
+    pub fn key_fingerprints(&self) -> Vec<String> {
+        self.secrets
+            .iter()
+            .map(|s| format!("{} {}", s.id, hex::encode(s.get_public_bytes())))
+            .collect()
+    }
+
+    /// The public key this VTC authenticates with (see
+    /// [`Self::authentication_ed25519_key`]).
+    pub fn authentication_public_bytes(&self) -> &[u8] {
+        self.authentication_key().get_public_bytes()
+    }
+
     /// Sign the supplied VC in place. Appends the
     /// `DataIntegrityProof` to `vc.proof`. Returns
     /// [`AppError::Internal`] on signing failure — every error
@@ -433,10 +477,11 @@ impl LocalSigner {
     /// primary key.
     ///
     /// Only for responses whose specification requires the service's
-    /// `assertionMethod` key: the `auth/oob` step 1 and step 2 responses
-    /// (sign-in contract C5), which a wallet verifies against this VTC's DID
-    /// document before showing anything to the member. Every other response
-    /// is operational and goes through
+    /// `assertionMethod` key: the attested exchange's `auth/oob` step 1 and
+    /// step 2 responses (`claim/0.2`, `prove/0.3`; sign-in contract C5),
+    /// served at key assurance level 1 only (VTI-KEY-087). The operational
+    /// exchange's (`claim/0.4`, `prove/0.6`) are operational, like every
+    /// other response, and go through
     /// [`sign_operational_response`](Self::sign_operational_response).
     pub async fn sign_attested_response(
         &self,

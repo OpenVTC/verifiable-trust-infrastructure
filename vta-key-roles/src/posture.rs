@@ -423,6 +423,24 @@ pub fn reaches_pq_hybrid(document: &Value) -> bool {
             .any(|l| l.iter().any(|a| a == PQ_HYBRID_ACCEPT))
 }
 
+/// Take the post-quantum DIDComm `accept` profile out of every
+/// `DIDCommMessaging` service of `document` unless the document can serve it
+/// ([`reaches_pq_hybrid`]: a live ML-KEM-1024 key in `keyAgreement`); whether
+/// anything was taken out. A document that does not advertise the profile is
+/// left as it is.
+///
+/// Every change that renders a document from keys calls this before the
+/// document is signed, so no entry advertises a capability its keys cannot
+/// serve: a sender following the profile would find no key to encapsulate
+/// to, which `keys/_shared/0.5` §8 makes an error rather than a fallback to
+/// X25519 (`vta/dids/_shared/0.4` CONVENTIONS §14 item 8).
+pub fn drop_unservable_pq_accept(document: &mut Value) -> bool {
+    if reaches_pq_hybrid(document) {
+        return false;
+    }
+    crate::render::drop_pq_hybrid_accept(document)
+}
+
 fn absolute(did: &str, id: &str) -> String {
     if id.starts_with('#') {
         format!("{did}{id}")

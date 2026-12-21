@@ -19,7 +19,7 @@ use vti_common::error::AppError;
 
 use super::Group;
 use super::identity::{self, Failure};
-use crate::rooms::community::{HolderError, SIGN_TIMEOUT};
+use crate::rooms::community::HolderError;
 use crate::server::AppState;
 
 /// A member's credential as issued: what this community keeps of it, and the
@@ -94,28 +94,20 @@ pub async fn issue(state: &AppState, group: &Group, member_did: &str) -> Result<
     })?;
     let credential_id = format!("urn:uuid:{}", uuid::Uuid::new_v4());
     document["id"] = json!(credential_id);
-    let answer = setup
-        .holder
-        .ask(
-            vta_sdk::trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_1,
-            json!({ "keyId": group.signing_key_id, "document": document }),
-            SIGN_TIMEOUT,
-        )
-        .await
-        .map_err(|e| Failure::Holder(e, None))?;
-    let signed: vta_sdk::protocols::key_management::sign_document::SignDocumentResponse =
-        serde_json::from_value(answer).map_err(|e| {
-            Failure::Holder(
-                HolderError::Unavailable(format!(
-                    "keys/sign-document answered a shape not its own: {e}"
-                )),
-                None,
-            )
-        })?;
+    // As the group, by the group's level (VTI-KEY-080, VTI-KEY-110).
+    let credential = crate::credentials::issuer::sign_held(
+        state,
+        &setup.holder,
+        &group.group_did,
+        &group.signing_key_id,
+        document,
+    )
+    .await
+    .map_err(|e| Failure::Holder(e, None))?;
     Ok(Issued {
         credential_id,
         valid_until,
-        credential: Value::Object(signed.document),
+        credential,
     })
 }
 

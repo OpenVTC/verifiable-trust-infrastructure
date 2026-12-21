@@ -40,6 +40,7 @@ use vta_key_roles::{RoleKey, registry};
 use vta_sdk::key_assurance::KeyAssuranceLevel;
 use vta_sdk::specs::vta::dids::create::v1_5::{IdentityKeyRole, KeyType};
 
+use super::holder_guard::{self, Break, Family, redeliver_after};
 use super::key_role_append::{
     self, AppendDeps, ApplyArgs, ApplyError, ApplyOutcome, EntryChange, IdentityHead,
     commitment_of, committed_update_key, read_head, refuse_in_flight,
@@ -105,6 +106,22 @@ pub enum KeyRolePostureError {
 impl From<AppError> for KeyRolePostureError {
     fn from(e: AppError) -> Self {
         Self::App(e)
+    }
+}
+
+/// A held-key refusal as the request's version takes it: the declared code
+/// with its `details` on a `vta/dids/_shared/0.6` §22 version, the conflict
+/// before it (`holder_guard`).
+impl From<holder_guard::CheckError> for KeyRolePostureError {
+    fn from(e: holder_guard::CheckError) -> Self {
+        match e {
+            holder_guard::CheckError::Refused(r) if r.declared => Self::Refused {
+                code: r.code,
+                message: r.message,
+                details: Some(r.details),
+            },
+            e => Self::App(e.into()),
+        }
     }
 }
 
@@ -278,29 +295,20 @@ pub async fn set_posture(
     outcome
 }
 
-// Turning the switch on means replacing the refusal below with the proof check.
-const _: () = assert!(
-    !vti_common::config::PQ_POSTURE_AVAILABLE,
-    "PQ_POSTURE_AVAILABLE is on: replace refuse_unless_pq_protected (and create 1.5's \
-     pqRequired) with the verifying ML-DSA proof check"
-);
-
 /// `vta/dids:pqRequired` (CONVENTIONS §21.5): under `[crypto] posture =
-/// "pq"` a request must carry a verifying ML-DSA proof. Defence in depth only:
-/// such a config is refused at load while
-/// [`vti_common::config::PQ_POSTURE_AVAILABLE`] is off, and this build
-/// verifies no ML-DSA proof on a Trust Task, so a `pq` setting that reached
-/// here anyway refuses rather than serving on a classical proof alone.
-pub(crate) fn refuse_unless_pq_protected(
+/// "pq"` a request must carry a verifying ML-DSA proof — a proof set with an
+/// ML-DSA member, every member verified ([`crate::trust_tasks::received::pq_protected`]).
+pub(crate) async fn refuse_unless_pq_protected(
     config: &crate::config::AppConfig,
+    resolver: &vti_common::auth::TrustTaskVmResolver,
 ) -> Result<(), KeyRolePostureError> {
-    if config.crypto.posture == Some(vti_common::config::CryptoPostureSetting::Pq) {
+    if config.crypto.posture == Some(vti_common::config::CryptoPostureSetting::Pq)
+        && !crate::trust_tasks::received::pq_protected(resolver).await
+    {
         return Err(refused(
             vta_key_roles::posture::PQ_REQUIRED,
             "this VTA's own identity is `pq`, and the request carries no verifying ML-DSA proof: \
-             this build verifies none on a Trust Task yet, so it changes no identity's posture \
-             while [crypto] posture = \"pq\". Set [crypto] posture = \"hybrid\" to make the \
-             change",
+             sign it with a proof set that includes the signer's ML-DSA-65 key",
         ));
     }
     Ok(())
@@ -346,7 +354,11 @@ async fn set(
         )));
     }
     let request = read_request(raw, type_uri, did)?;
-    refuse_unless_pq_protected(deps.config)?;
+    refuse_unless_pq_protected(
+        deps.config,
+        &vti_common::auth::TrustTaskVmResolver::new(deps.did_resolver.clone()),
+    )
+    .await?;
     if summary.method == "webs" {
         return Err(refused(
             POSTURE_UNSUPPORTED,
@@ -404,12 +416,51 @@ async fn set(
             message: format!(
                 "{did} is a single-key (level-1) identity, and `{}` needs key roles. This VTA \
                  does not yet raise it within a posture change: raise it to level 2 \
-                 first with `dids upgrade` (`vta/dids/upgrade/1.3`, `previousKeys: keep`), then \
-                 set the posture again",
+                 first (`vta/dids/upgrade/1.3`, `previousKeys: keep`; from pnm: `pnm did-mgmt \
+                 dids upgrade --did {did}`), then set the posture again",
                 request.posture
             ),
             details: Some(json!({ "missing": ["key assurance level 2"] })),
         });
+    }
+    // Lowering a posture retires the keys the higher one published —
+    // an ML-KEM or hybrid key a holder outside this VTA decrypts with — in
+    // the entry that publishes the change (VTI-KEY-233, VTI-KEY-231;
+    // `holder_guard`). At the preview and again at the apply.
+    let retired: Vec<String> = change
+        .roles
+        .iter()
+        .filter(|r| holder_guard::holder_may_hold(r.role))
+        .flat_map(|r| {
+            r.retire.iter().map(move |k| {
+                format!(
+                    "{} ({} in `{}`)",
+                    k.verification_method.as_deref().unwrap_or("a key"),
+                    k.key_type,
+                    r.role
+                )
+            })
+        })
+        .collect();
+    if !retired.is_empty() {
+        holder_guard::check(
+            deps.guard_stores(),
+            Family::Dids,
+            &auth.did,
+            did,
+            &log_did,
+            type_uri,
+            raw,
+            Break::Planned {
+                what: format!(
+                    "moving it to `{}` retires {}",
+                    request.posture,
+                    retired.join(", ")
+                ),
+                safe: redeliver_after("a posture change"),
+            },
+        )
+        .await?;
     }
 
     if let Some(preview_id) = request.preview_id.filter(|_| !request.dry_run) {
