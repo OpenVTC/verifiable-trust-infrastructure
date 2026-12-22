@@ -154,6 +154,15 @@ pub(crate) const REQUEST_TYPE: &str = <request::Payload as trust_tasks_rs::Paylo
 /// longer served; every 0.1 payload is a valid 0.2 payload.
 pub(crate) const DECISION_TYPE: &str = <decision::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
+/// `task-consent/decision/0.3` — 0.2 with the decision's proof made for
+/// `authentication`, the version an approver at key level 2 or 3 signs with
+/// its `operational` key (VTI-KEY-089), served beside 0.2 (VTI-KEY-234). Its
+/// `pin` evidence kind is accepted only by an executor holding a PIN verifier
+/// for the signer, which this community does not, so it is refused
+/// (`evidenceInvalid`).
+pub(crate) const DECISION_V0_3_TYPE: &str =
+    <vti_specs::task_consent::decision::v0_3::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
 /// The approver set a request to take authority-conferring capabilities away
 /// from another subject names (VTI-APV-019): their holders other than the
 /// requester **and the subject**.
@@ -234,6 +243,14 @@ pub enum Act {
     /// declining dismisses it. The subject is the room's DID. (The serde name is stored:
     /// never rename the variant.)
     RoomDidRetirementReview,
+    /// A **queue** item: an election's ballot box needs an administrator — its registration has
+    /// gone unanswered for a day or was refused, it has not answered for the registered election
+    /// for a day, or it no longer holds the election and the community cannot register it again
+    /// by itself (voting has opened, or a board head was kept: VTI-VOT-050, VTI-VOT-051).
+    /// Decided by a holder of `vtc.elections.manage`: approving asks the ballot box again (a
+    /// refused registration is delivered again), declining dismisses it. The subject is the
+    /// election. (The serde name is stored: never rename the variant.)
+    ElectionBallotBoxReview,
     /// A **direct admission** the community's `admission` policy referred for
     /// approval: adding a member without a join request
     /// (`vtc/members/admit/0.1`), or making an existing ACL entry a
@@ -357,6 +374,7 @@ impl Act {
             Self::VettingReview => "vtc/vetting/revocations",
             Self::EventReportReview => "VTI-EVT-081",
             Self::RoomDidRetirementReview => "rooms/owner/retire",
+            Self::ElectionBallotBoxReview => "VTI-VOT-012",
             // The community's own rule, not a fixed requirement: the
             // `admission` policy referred it.
             Self::DirectAdmission => "the admission policy",
@@ -398,6 +416,7 @@ impl Act {
             | Self::ExpediteRoomRemoval
             | Self::LowerRoomRemovalMinimum
             | Self::RoomRemovalNotice => "room-managers",
+            Self::ElectionBallotBoxReview => "election-managers",
             Self::DirectAdmission => "member-managers-except-subject",
             // The member a change names, or every member of a group a
             // group-wide change reaches.
@@ -437,6 +456,7 @@ impl Act {
                 | Self::VettingReview
                 | Self::EventReportReview
                 | Self::RoomDidRetirementReview
+                | Self::ElectionBallotBoxReview
         )
     }
 
@@ -473,6 +493,7 @@ impl Act {
             | Self::ExpediteRoomRemoval
             | Self::LowerRoomRemovalMinimum
             | Self::RoomRemovalNotice => vec![CapRef::all(Capability::RoomsManage)],
+            Self::ElectionBallotBoxReview => vec![CapRef::all(Capability::ElectionsManage)],
             Self::DirectAdmission => vec![CapRef::all(Capability::MembersManage)],
             Self::ChangeStorage => vec![CapRef::all(Capability::RoomsAdmin)],
             Self::ChangeTrustedWitnesses => vec![CapRef::all(Capability::ConfigAdmin)],
@@ -523,6 +544,7 @@ impl Act {
             Self::VettingReview => s::KIND_VETTING_REVIEW,
             Self::EventReportReview => s::KIND_EVENT_REPORT_REVIEW,
             Self::RoomDidRetirementReview => s::KIND_ROOM_DID_RETIREMENT_REVIEW,
+            Self::ElectionBallotBoxReview => s::KIND_ELECTION_BALLOT_BOX_REVIEW,
             Self::DirectAdmission
                 if type_uri == crate::trust_tasks::admission_tasks::MAKE_MEMBERSHIP_TYPE =>
             {
@@ -1948,7 +1970,8 @@ pub(crate) fn requester_still_authorized(
         | Act::JoinReview
         | Act::VettingReview
         | Act::EventReportReview
-        | Act::RoomDidRetirementReview => true,
+        | Act::RoomDidRetirementReview
+        | Act::ElectionBallotBoxReview => true,
         // Admitting is `vtc.members.manage`'s; a role beyond `member` is
         // re-bounded by the handler when the action executes.
         Act::DirectAdmission => entry.admin.can(Capability::MembersManage, None),
@@ -2029,7 +2052,8 @@ pub(crate) async fn pin_for(
         | Act::JoinReview
         | Act::VettingReview
         | Act::EventReportReview
-        | Act::RoomDidRetirementReview => json!(subject),
+        | Act::RoomDidRetirementReview
+        | Act::ElectionBallotBoxReview => json!(subject),
         // What the approvers were shown is a DID with this ACL entry (none, for
         // an add) and no live membership. Either moving — the entry granted,
         // changed or revoked, a member record written — means the admission

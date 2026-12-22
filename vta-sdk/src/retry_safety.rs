@@ -102,6 +102,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // (challenge spent) or leaves a spare expiring session.
     (trust_tasks::TASK_AUTH_AUTHENTICATE_0_3, RetrySafe),
     (trust_tasks::TASK_AUTH_AUTHENTICATE_0_4, RetrySafe),
+    (trust_tasks::TASK_AUTH_AUTHENTICATE_0_5, RetrySafe),
     // Refresh-token *rotation*: the old token is consumed as the new one is
     // issued, so a lost reply leaves the caller holding a spent token and no
     // replacement — locked out until re-auth. The one auth task that genuinely
@@ -111,6 +112,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // `revokedCount: 0`, which the spec makes a success.
     (trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2, RetrySafe),
     (trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3, RetrySafe),
+    (trust_tasks::TASK_AUTH_REVOKE_SESSION_0_4, RetrySafe),
     (trust_tasks::TASK_AUTH_WHOAMI_0_1, ReadOnly),
     (trust_tasks::TASK_AUTH_SESSIONS_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_AUTH_PASSKEY_LOGIN_START_0_2, RetrySafe),
@@ -120,6 +122,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // No looser for being answerable with `recorded`: a bound approval is
     // still a one-shot, and a lost reply still spends it.
     (trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7, Keyed),
+    // 0.7 signed for `authentication` (VTI-KEY-089): the same one-shot.
+    (trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8, Keyed),
     // ── Device ──────────────────────────────────────────────────────────
     // Registration is keyed by a caller-supplied device identity, so a repeat
     // lands on the same record — but it also mints device credentials, and
@@ -263,6 +267,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_3, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_4, ReadOnly),
     (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_5, ReadOnly),
+    (trust_tasks::TASK_KEYS_SIGN_DOCUMENT_0_6, ReadOnly),
     (trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_0_1, ReadOnly),
     (
         trust_tasks::TASK_KEYS_DERIVE_AND_SIGN_DOCUMENT_0_1,
@@ -315,6 +320,11 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VAULT_RELEASE_0_2, ReadOnly),
     (trust_tasks::TASK_VAULT_PROXY_LOGIN_0_2, ReadOnly),
     (trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_2, ReadOnly),
+    // `Keyed`, not `ReadOnly`: on 0.4 a signature can spend a single-use user
+    // verification (item 7a). A repeat after a lost reply would be refused as
+    // `userVerificationSpent`, and the signature the first attempt made would
+    // be lost; dedup on the idempotency key replays it instead.
+    (trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_4, Keyed),
     // ── did-management (remote DID-hosting control plane) ───────────────
     // Register/publish create a hosted record and a log entry respectively.
     (trust_tasks::TASK_DID_MANAGEMENT_DID_REGISTER_0_1, Keyed),
@@ -417,6 +427,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VTA_DIDS_LIST_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_DIDS_GET_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_DIDS_GET_0_2, ReadOnly),
+    (trust_tasks::TASK_VTA_DIDS_GET_0_3, ReadOnly),
     // A preview (no `previewId`) writes only a plan, and a repeat supersedes it
     // — the sweep destroys the first plan's keys. An apply spends its plan, so a
     // repeat cannot create a second identity: it is refused `previewStale`. But
@@ -488,6 +499,7 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     // Fetches public DID material and changes nothing the VTA keeps.
     (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1, ReadOnly),
     (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2, ReadOnly),
+    (trust_tasks::TASK_VTA_DIDS_RESOLVE_0_3, ReadOnly),
     // The finding that opened all of this. Production callers use
     // `WebvhPathMode::AutoAssign`, so a retried create is assigned a *different*
     // path: the first DID stays published in the log with no local reference.
@@ -611,6 +623,8 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_CONSENT_REQUEST_1_0, RetrySafe),
     (trust_tasks::TASK_CONSENT_DECISION_1_0, RetrySafe),
     (trust_tasks::TASK_TASK_CONSENT_DECISION_0_2, RetrySafe),
+    // 0.2 signed for `authentication` (VTI-KEY-089): the same decision.
+    (trust_tasks::TASK_TASK_CONSENT_DECISION_0_3, RetrySafe),
     (trust_tasks::TASK_CONSENT_REVOKE_1_0, RetrySafe),
     (trust_tasks::TASK_CONSENT_LIST_1_1, ReadOnly),
     (trust_tasks::TASK_CONSENT_APPROVER_SET_1_0, RetrySafe),

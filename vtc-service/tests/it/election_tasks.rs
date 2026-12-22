@@ -54,7 +54,7 @@ const CANCEL_ERR_NOT_OPEN: &str = el::cancel::v0_1::error_codes::NOT_OPEN.code;
 const CANCEL_ERR_BALLOT_BOX_UNAVAILABLE: &str =
     el::cancel::v0_1::error_codes::BALLOT_BOX_UNAVAILABLE.code;
 const CANCEL_ERR_BALLOT_BOX_REFUSED: &str = el::cancel::v0_1::error_codes::BALLOT_BOX_REFUSED.code;
-const SHOW_ERR_ELECTION_UNKNOWN: &str = el::show::v0_6::error_codes::ELECTION_UNKNOWN.code;
+const SHOW_ERR_ELECTION_UNKNOWN: &str = el::show::v0_7::error_codes::ELECTION_UNKNOWN.code;
 const ISSUE_ERR_ELECTION_UNKNOWN: &str =
     el::tickets::issue::v0_3::error_codes::ELECTION_UNKNOWN.code;
 const ISSUE_ERR_NOT_OPEN: &str = el::tickets::issue::v0_3::error_codes::NOT_OPEN.code;
@@ -100,13 +100,13 @@ fn ballot_box_accepted_ids() -> (
     (dir, store, ks)
 }
 
-/// The current version of each `vtc/elections/*` task: create at 0.5 and show at 0.6 (the
-/// voting/_shared/0.4 manifest), list at 0.5, tickets/issue at 0.3, the rest at 0.1.
+/// The current version of each `vtc/elections/*` task: create at 0.5 and show at 0.7 (the
+/// voting/_shared/0.4 manifest), list at 0.6, tickets/issue at 0.3, the rest at 0.1.
 fn uri(task: &str) -> String {
     let version = match task {
         "create" => "0.5",
-        "show" => "0.6",
-        "list" => "0.5",
+        "show" => "0.7",
+        "list" => "0.6",
         "tickets/issue" => "0.3",
         _ => "0.1",
     };
@@ -995,6 +995,273 @@ async fn an_unanswered_registration_is_delivered_again_until_the_ballot_box_answ
         .await
         .unwrap();
     let (_, shown) = call(&tv, &chair, &uri("show"), json!({ "electionId": "later" })).await;
+    assert_eq!(payload(&shown)["state"], "voting", "{shown}");
+}
+
+// ─── the ballot box's health ─────────────────────────────────────────────
+
+const ACTIONS_LIST: &str = "https://trusttasks.org/spec/vtc/admin/actions/list/0.3";
+const KIND_BALLOT_BOX_REVIEW: &str = "elections.ballotBox.review";
+
+/// The ballot-box reviews in `view` of `who`'s action list.
+async fn box_items(tv: &TestVtc, who: &Party, view: &str) -> Vec<Value> {
+    let (_, r) = call(tv, who, ACTIONS_LIST, json!({ "view": view })).await;
+    r["payload"]["actions"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{r}"))
+        .iter()
+        .filter(|a| a["kind"] == KIND_BALLOT_BOX_REVIEW)
+        .cloned()
+        .collect()
+}
+
+async fn record(tv: &TestVtc, id: &str) -> vtc_service::elections::store::ElectionRecord {
+    vtc_service::elections::store::get(tv.state.elections.ks(), id)
+        .await
+        .unwrap()
+        .expect("the election's record")
+}
+
+/// Rewrite the record, as time passing would: the action list reads the wall clock.
+async fn backdate(
+    tv: &TestVtc,
+    id: &str,
+    change: impl FnOnce(&mut vtc_service::elections::store::ElectionRecord),
+) {
+    vtc_service::elections::store::update(tv.state.elections.ks(), id, change)
+        .await
+        .unwrap()
+        .expect("the election's record");
+}
+
+/// The ballot box loses every election it held, as one whose journal was lost does.
+fn lose_journal(bx: &InProcessBox) -> BallotBox {
+    std::mem::replace(&mut *bx.bb.lock().unwrap(), BallotBox::new(BOX))
+}
+
+async fn sweep(tv: &TestVtc, at: SystemTime) {
+    vtc_service::elections::sweeper::pass(&tv.state, at)
+        .await
+        .unwrap();
+    vtc_service::admin_actions::sweep_once(&tv.state)
+        .await
+        .unwrap();
+}
+
+async fn action_id(item: &Value) -> String {
+    item["actionId"].as_str().expect("an action id").to_string()
+}
+
+#[tokio::test]
+async fn a_ballot_box_that_lost_an_election_before_voting_opens_is_sent_it_again() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let chair = admin(&tv).await;
+    let now = SystemTime::now();
+    let mut m = manifest("later-vote", false);
+    m["votingOpensAt"] = json!(stamp(now + clock::hours(2)));
+    m["votingClosesAt"] = json!(stamp(now + clock::hours(3)));
+    let (status, doc) = create(&tv, &chair, m).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(
+        record(&tv, "later-vote").await.standing,
+        vtc_service::elections::store::Standing::Registered
+    );
+
+    // No head is read before voting opens: a probe finds the loss, and since nothing can have
+    // been cast or kept, the registration is delivered again.
+    lose_journal(&bx);
+    sweep(&tv, now).await;
+    assert_eq!(
+        record(&tv, "later-vote").await.standing,
+        vtc_service::elections::store::Standing::PendingRegistration
+    );
+    sweep(&tv, now).await;
+    let rec = record(&tv, "later-vote").await;
+    assert_eq!(
+        rec.standing,
+        vtc_service::elections::store::Standing::Registered
+    );
+    assert!(rec.box_contact.unwrap().unknown_since.is_none());
+    bx.bb
+        .lock()
+        .unwrap()
+        .board_head(
+            Caller::Did(TEST_VTC_DID),
+            &json!({ "community": TEST_VTC_DID, "electionId": "later-vote" }),
+            SystemTime::now(),
+        )
+        .expect("the ballot box holds the election again");
+    assert!(box_items(&tv, &chair, "waitingForMe").await.is_empty());
+}
+
+#[tokio::test]
+async fn vti_vot_051_a_lost_election_with_a_head_kept_is_left_to_an_administrator() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let chair = admin(&tv).await;
+    let (status, doc) = create(&tv, &chair, manifest("kept-head", false)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let now = SystemTime::now();
+    sweep(&tv, now).await;
+    assert_eq!(record(&tv, "kept-head").await.checkpoints.len(), 1);
+
+    // A head was kept: a new board would not be the board voters cast on, so the community
+    // does not register it again — an administrator is asked.
+    let held = lose_journal(&bx);
+    sweep(&tv, now + clock::hours(7)).await;
+    let rec = record(&tv, "kept-head").await;
+    assert_eq!(
+        rec.standing,
+        vtc_service::elections::store::Standing::Registered
+    );
+    assert!(rec.box_contact.unwrap().unknown_since.is_some());
+    let items = box_items(&tv, &chair, "waitingForMe").await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    let id = action_id(&items[0]).await;
+
+    // Asking again while the box still holds nothing leaves the item open.
+    crate::common::second_party::decide(&tv, &chair, &id, "approve").await;
+    assert_eq!(box_items(&tv, &chair, "waitingForMe").await.len(), 1);
+    sweep(&tv, now + clock::hours(7)).await;
+    assert_eq!(
+        box_items(&tv, &chair, "waitingForMe").await.len(),
+        1,
+        "one item for the one loss"
+    );
+
+    // Its journal restored, the box answers again and the item is done.
+    *bx.bb.lock().unwrap() = held;
+    let (status, decided) = crate::common::second_party::decide(&tv, &chair, &id, "approve").await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert!(box_items(&tv, &chair, "waitingForMe").await.is_empty());
+    assert!(
+        record(&tv, "kept-head")
+            .await
+            .box_contact
+            .unwrap()
+            .unknown_since
+            .is_none()
+    );
+}
+
+/// `quiet-box` as `who` reads it with `task`.
+async fn shown(tv: &TestVtc, who: &Party, task: &str) -> Value {
+    let (status, doc) = call(tv, who, task, json!({ "electionId": "quiet-box" })).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    payload(&doc).clone()
+}
+
+#[tokio::test]
+async fn a_ballot_box_unanswering_for_a_day_is_shown_to_an_administrator_until_it_answers() {
+    let bx = InProcessBox::new();
+    let tv = community(bx.clone()).await;
+    let chair = admin(&tv).await;
+    let (status, doc) = create(&tv, &chair, manifest("quiet-box", false)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    let now = SystemTime::now();
+    sweep(&tv, now).await;
+
+    bx.up.store(false, Ordering::SeqCst);
+    sweep(&tv, now + clock::hours(7)).await;
+    let contact = record(&tv, "quiet-box").await.box_contact.unwrap();
+    assert!(contact.failing_since.is_some() && contact.failures >= 1);
+    // Not yet a day: nobody is asked.
+    assert!(box_items(&tv, &chair, "waitingForMe").await.is_empty());
+
+    backdate(&tv, "quiet-box", |r| {
+        let c = r.box_contact.as_mut().unwrap();
+        c.failing_since = Some(SystemTime::now() - clock::hours(25));
+    })
+    .await;
+    sweep(&tv, now + clock::hours(7)).await;
+    let items = box_items(&tv, &chair, "waitingForMe").await;
+    assert_eq!(items.len(), 1, "{items:?}");
+
+    // show/0.7 and list/0.6 say so to a manager (items 9 – 10; list item 7), and to nobody else.
+    let box_view = shown(&tv, &chair, &uri("show")).await["ballotBox"].clone();
+    assert_eq!(box_view["attention"]["reason"], "unreachable", "{box_view}");
+    assert!(box_view["failures"].as_u64().unwrap() >= 1);
+    assert!(box_view.get("failingSince").is_some() && box_view.get("lastAnsweredAt").is_some());
+    let (_, listed) = call(&tv, &chair, &uri("list"), json!({})).await;
+    assert_eq!(
+        payload(&listed)["elections"][0]["ballotBoxAttention"],
+        "unreachable"
+    );
+    // show/0.6 and list/0.5 carry neither, even to a manager.
+    let old = shown(&tv, &chair, &format!("{SPEC}vtc/elections/show/0.6")).await;
+    assert!(old.get("ballotBox").is_none(), "{old}");
+    let (_, listed) = call(
+        &tv,
+        &chair,
+        &format!("{SPEC}vtc/elections/list/0.5"),
+        json!({}),
+    )
+    .await;
+    assert!(
+        payload(&listed)["elections"][0]
+            .get("ballotBoxAttention")
+            .is_none()
+    );
+    // A member never sees it.
+    let voter = member(&tv).await;
+    let theirs = shown(&tv, &voter, &uri("show")).await;
+    assert!(theirs.get("ballotBox").is_none() && theirs.get("ticketsIssued").is_none());
+    let (_, listed) = call(&tv, &voter, &uri("list"), json!({})).await;
+    assert!(
+        payload(&listed)["elections"][0]
+            .get("ballotBoxAttention")
+            .is_none()
+    );
+
+    // The box answers again: the item closes by itself.
+    bx.up.store(true, Ordering::SeqCst);
+    sweep(&tv, now + clock::hours(7)).await;
+    assert!(box_items(&tv, &chair, "waitingForMe").await.is_empty());
+    let box_view = shown(&tv, &chair, &uri("show")).await["ballotBox"].clone();
+    assert!(box_view.get("attention").is_none() && box_view.get("failingSince").is_none());
+    assert!(
+        record(&tv, "quiet-box")
+            .await
+            .box_contact
+            .unwrap()
+            .failing_since
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_registration_unanswered_for_a_day_is_delivered_when_an_administrator_asks() {
+    let bx = InProcessBox::new();
+    bx.up.store(false, Ordering::SeqCst);
+    let tv = community(bx.clone()).await;
+    let chair = admin(&tv).await;
+    let (status, doc) = create(&tv, &chair, manifest("never-heard", false)).await;
+    assert_eq!(status, StatusCode::OK, "{doc}");
+    assert_eq!(payload(&doc)["state"], "pendingRegistration");
+
+    backdate(&tv, "never-heard", |r| {
+        r.created_at = SystemTime::now() - clock::hours(25);
+    })
+    .await;
+    vtc_service::admin_actions::sweep_once(&tv.state)
+        .await
+        .unwrap();
+    let items = box_items(&tv, &chair, "waitingForMe").await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    let id = action_id(&items[0]).await;
+
+    bx.up.store(true, Ordering::SeqCst);
+    let (status, decided) = crate::common::second_party::decide(&tv, &chair, &id, "approve").await;
+    assert_eq!(status, StatusCode::OK, "{decided}");
+    assert!(box_items(&tv, &chair, "waitingForMe").await.is_empty());
+    let (_, shown) = call(
+        &tv,
+        &chair,
+        &uri("show"),
+        json!({ "electionId": "never-heard" }),
+    )
+    .await;
     assert_eq!(payload(&shown)["state"], "voting", "{shown}");
 }
 

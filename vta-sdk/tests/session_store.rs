@@ -240,7 +240,7 @@ async fn mount_authenticate(server: &MockServer, expires_at: u64) {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5,
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "session": {
@@ -431,7 +431,7 @@ async fn ensure_authenticated_re_authenticates_when_token_expired() {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5,
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "session": {
@@ -456,7 +456,7 @@ async fn ensure_authenticated_re_authenticates_when_token_expired() {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5,
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "session": {
@@ -539,7 +539,7 @@ async fn ensure_authenticated_runs_full_rotation_flow() {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5,
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "session": {
@@ -563,7 +563,7 @@ async fn ensure_authenticated_runs_full_rotation_flow() {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5,
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "session": {
@@ -671,7 +671,7 @@ async fn upgrade_to_post_quantum_swaps_onto_a_pq_peer() {
             .and(path("/trust-tasks"))
             .and(header(
                 "Trust-Task",
-                vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
+                vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5,
             ))
             .respond_with(ResponseTemplate::new(200).set_body_json(json!({
                 "session": {
@@ -727,8 +727,93 @@ async fn upgrade_to_post_quantum_swaps_onto_a_pq_peer() {
     let info = s.loaded_session("k").unwrap();
     assert_eq!(info.client_did, upgrade.client_did);
     assert!(s.is_post_quantum("k"));
+    // The identity it moved onto publishes ML-KEM-1024 for hybrid DIDComm.
+    assert!(s.has_ml_kem_key("k"));
     assert!(s.holder_key("k").unwrap().unwrap().signs_post_quantum());
     // The granter moves with the entry (VTI-CLT-029).
+    assert_eq!(s.granted_by("k").as_deref(), Some("did:key:zGranter"));
+}
+
+/// A post-quantum session minted before the identity carried an ML-KEM-1024
+/// key (ML-DSA-65 signing, X25519 key agreement only) is not "already
+/// post-quantum": re-running `upgrade_to_post_quantum` moves its ACL entry
+/// onto a fresh identity that holds the ML-KEM key, through the same
+/// `acl/swap-key` — signed as the old did:peer — and the same confirming
+/// sign-in.
+#[tokio::test]
+async fn upgrade_to_post_quantum_moves_an_ml_dsa_only_session_onto_ml_kem() {
+    let server = MockServer::start().await;
+    mount_challenge(&server).await;
+    let future = now_secs() + 3600;
+    for token in ["old-token", "pq-token"] {
+        let times = if token == "old-token" { Some(1) } else { None };
+        let mut mock = Mock::given(method("POST"))
+            .and(path("/trust-tasks"))
+            .and(header(
+                "Trust-Task",
+                vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5,
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "session": {
+                    "id": "sess",
+                    "subject": "did:example:caller",
+                    "issuedAt": "1970-01-01T00:00:00Z",
+                    "expiresAt": "2099-12-31T23:59:59Z",
+                    "amr": ["did"],
+                    "acr": "aal1"
+                },
+                "tokens": { "accessToken": token, "tokenType": "Bearer", "expiresIn": future }
+            })));
+        if let Some(n) = times {
+            mock = mock.up_to_n_times(n);
+        }
+        mock.mount(&server).await;
+    }
+    let (vta_did, _) = did_key_from_seed(0x20);
+    // The session an older pnm stored: the identity's keys without the
+    // ML-KEM-1024 one.
+    let mut old = vta_sdk::did_peer::mint_pq_client_peer(None).unwrap();
+    old.secrets
+        .retain(|e| e.key_type != vta_sdk::keys::KeyType::MlKem1024);
+    Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "type": "https://trusttasks.org/spec/acl/swap-key/0.1",
+            "payload": { "currentSubject": old.did.clone() },
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                signed_reply(
+                    "https://trusttasks.org/spec/acl/swap-key/0.1#response",
+                    json!({
+                        "entry": {
+                            "subject": "did:peer:2.new",
+                            "role": "admin",
+                            "scopes": ["primary"],
+                            "createdAt": "2023-11-14T22:13:20Z",
+                            "createdBy": "did:key:zGranter",
+                        }
+                    }),
+                )
+                .await,
+            ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let s = store();
+    s.store_direct_pq("k", &old, &vta_did).unwrap();
+    assert!(s.is_post_quantum("k"));
+    assert!(!s.has_ml_kem_key("k"));
+
+    let upgrade = s.upgrade_to_post_quantum(&server.uri(), "k").await.unwrap();
+    assert_eq!(upgrade.previous_did, old.did);
+    assert_ne!(upgrade.client_did, old.did);
+    assert!(upgrade.client_did.starts_with("did:peer:2"));
+    assert!(s.is_post_quantum("k"));
+    assert!(s.has_ml_kem_key("k"));
+    assert!(s.holder_key("k").unwrap().unwrap().signs_post_quantum());
     assert_eq!(s.granted_by("k").as_deref(), Some("did:key:zGranter"));
 }
 
@@ -738,7 +823,7 @@ async fn upgrade_to_post_quantum_swaps_onto_a_pq_peer() {
 async fn upgrade_to_post_quantum_refuses_a_pq_session() {
     let server = MockServer::start().await;
     let (vta_did, _) = did_key_from_seed(0x20);
-    let bundle = vta_sdk::did_peer::mint_pq_client_peer().unwrap();
+    let bundle = vta_sdk::did_peer::mint_pq_client_peer(Some("did:web:mediator.example")).unwrap();
     let s = store();
     s.store_direct_pq("k", &bundle, &vta_did).unwrap();
     let err = s
@@ -841,7 +926,7 @@ async fn connect_with_url_override_uses_rest_and_attaches_token() {
         .and(path("/trust-tasks"))
         .and(header(
             "Trust-Task",
-            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_4,
+            vta_sdk::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5,
         ))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "session": {

@@ -410,6 +410,30 @@ impl Publication {
             .collect()
     }
 
+    /// The community's VTA answers again (`crate::vta_link::health`): bring
+    /// every waiting list's next attempt forward to now and wake the
+    /// publisher. Only the wait changes: `consecutiveFailures`,
+    /// `failingSince` and the last error stay, so a link that flaps keeps
+    /// backing off from where it was, and the report stays until a
+    /// signature lands. Never panics: it runs from the link's recovery hook,
+    /// inside another task's exchange.
+    pub fn wake(&self) {
+        {
+            let mut map = self
+                .inner
+                .by_purpose
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let now = Instant::now();
+            for s in map.values_mut() {
+                if s.next_attempt.is_some_and(|at| at > now) {
+                    s.next_attempt = Some(now);
+                }
+            }
+        }
+        changed();
+    }
+
     fn with<T>(&self, purpose: &str, f: impl FnOnce(&mut PurposeState) -> T) -> T {
         let mut map = self.inner.by_purpose.lock().expect("publication lock");
         f(map.entry(purpose.to_string()).or_default())

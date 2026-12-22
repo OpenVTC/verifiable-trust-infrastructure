@@ -55,6 +55,11 @@ pub enum TrustTaskSignError {
     TypeUri(String),
     /// Serialising the document, or signing it, failed.
     Sign(String),
+    /// The document is a version of an approval task whose proof purpose this
+    /// build does not know
+    /// ([`crate::trust_task_proof::UnclassifiedVersion`]), so it is not signed
+    /// for either purpose (VTI-KEY-089).
+    UnclassifiedVersion(String),
 }
 
 impl std::fmt::Display for TrustTaskSignError {
@@ -73,6 +78,7 @@ impl std::fmt::Display for TrustTaskSignError {
             Self::BadPrivateKey(e) => write!(f, "decode holder private key: {e}"),
             Self::TypeUri(e) => write!(f, "Trust Task type URI parse: {e}"),
             Self::Sign(e) => write!(f, "sign Trust Task: {e}"),
+            Self::UnclassifiedVersion(e) => write!(f, "not signed: {e}"),
         }
     }
 }
@@ -298,10 +304,14 @@ pub async fn sign_in_place(
 /// module docs for why that matters.
 ///
 /// The proof's `proofPurpose` is decided by the document's own `type`
-/// ([`crate::trust_task_proof::purpose_for_document_type`]), never a default
-/// this signer picks: `assertionMethod` only for the registry's attestation
-/// types (an approver's decision, a subject's confirmation), `authentication`
-/// for everything else (VTI-KEY-022, VTI-KEY-106). `doc.type_uri` is already a
+/// ([`crate::trust_task_proof::required_proof_purpose`]), never a default
+/// this signer picks: `assertionMethod` only for the versions of the
+/// registry's approval types that require it (an approver's decision, a
+/// subject's confirmation, before `auth/oob/grant/0.5`,
+/// `auth/step-up/approve-response/0.8` and `task-consent/decision/0.3`),
+/// `authentication` for everything else (VTI-KEY-022, VTI-KEY-089,
+/// VTI-KEY-106). A version of an approval type whose purpose this build does
+/// not know is refused ([`TrustTaskSignError::UnclassifiedVersion`]). `doc.type_uri` is already a
 /// parsed [`trust_tasks_rs::TypeUri`] — a document whose `type` did not parse
 /// as one cannot exist as a `TrustTask<Value>` in the first place, so there is
 /// no separate "not a type URI" case to refuse here; [`build_unsigned`] is
@@ -311,7 +321,8 @@ pub async fn sign_in_place_with(
     doc: &mut TrustTask<Value>,
     key: &HolderKey,
 ) -> Result<(), TrustTaskSignError> {
-    let purpose = crate::trust_task_proof::purpose_for_document_type(&doc.type_uri);
+    let purpose = crate::trust_task_proof::required_proof_purpose(&doc.type_uri)
+        .map_err(|e| TrustTaskSignError::UnclassifiedVersion(e.to_string()))?;
     let signing_doc =
         serde_json::to_value(&*doc).map_err(|e| TrustTaskSignError::Sign(e.to_string()))?;
     let proof_json = proof_over(signing_doc, key, purpose.as_str()).await?;

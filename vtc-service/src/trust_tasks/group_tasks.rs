@@ -494,7 +494,7 @@ fn holder_refusal(
     group_did: Option<String>,
 ) -> TrustTaskOutcome {
     match e {
-        HolderError::Unavailable(why) => {
+        HolderError::Unavailable(why) | HolderError::NoAnswer(why) => {
             let details = group_did.map(|d| json!({ "groupDid": d }));
             match details {
                 Some(d) => declared_with(doc, unavailable, why, d),
@@ -695,13 +695,16 @@ async fn handle_create(
     )
     .await
     {
+        identity::abandon_authority(state, group.authority.as_ref()).await;
         return app_error_to_reject(&doc, &e);
     }
     // Step 3: only now is the group stored. A dynamic group's members are
     // computed after (item 6).
     if let Err(e) = groups::put(state.directory.ks(), &group).await {
+        identity::abandon_authority(state, group.authority.as_ref()).await;
         return app_error_to_reject(&doc, &e);
     }
+    identity::confirm_authority(state, group.authority.as_ref()).await;
     if dynamic {
         groups::dynamic::kick();
     }
@@ -853,7 +856,7 @@ async fn handle_update(
                 Err(Failure::Local(e)) => return app_error_to_reject(&doc, &e),
                 Err(Failure::Holder(e, _)) => {
                     let why = match e {
-                        HolderError::Unavailable(m) => m,
+                        HolderError::Unavailable(m) | HolderError::NoAnswer(m) => m,
                         HolderError::Refused { code, message } => {
                             format!("the community's VTA refused: {code} {message}")
                         }
@@ -888,12 +891,15 @@ async fn handle_update(
     )
     .await
     {
+        identity::abandon_authority(state, issued_now(&before, &next)).await;
         return app_error_to_reject(&doc, &e);
     }
     // Item 4: a narrowing applies at once — every read decides from the record.
     if let Err(e) = groups::put(state.directory.ks(), &next).await {
+        identity::abandon_authority(state, issued_now(&before, &next)).await;
         return app_error_to_reject(&doc, &e);
     }
+    identity::confirm_authority(state, next.authority.as_ref()).await;
     // Item 6: a changed rule recomputes the membership.
     if next.rule != before.rule {
         groups::dynamic::kick();
@@ -3114,4 +3120,15 @@ async fn handle_bindings_list(
         ),
         Err(e) => app_error_to_reject(&doc, &e),
     }
+}
+
+/// The authority an update issued, if it issued one: only that may be abandoned when the
+/// update is not stored. An authority carried over unchanged is the group's in force.
+fn issued_now<'a>(
+    before: &groups::Group,
+    next: &'a groups::Group,
+) -> Option<&'a groups::Authority> {
+    next.authority
+        .as_ref()
+        .filter(|a| before.authority.as_ref() != Some(*a))
 }

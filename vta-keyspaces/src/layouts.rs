@@ -305,6 +305,14 @@ pub const ACL_LAYOUT: KeyspaceLayout = KeyspaceLayout {
             head: b"uv-pin:",
             segments: &[Segment::hidden_rest()],
         },
+        // `uv-pin-salt:<hex SHA-256 of the salt>` — the device that enrolled a
+        // PIN salt, so no other enrolment uses it (decision/0.3 consumer
+        // item 7).
+        Family {
+            name: "uv_pin_salt",
+            head: b"uv-pin-salt:",
+            segments: &[Segment::hidden_rest()],
+        },
         // The list-cursor signing key (`vti_common::pagination::CursorKey`).
         Family {
             name: "pag_key",
@@ -1311,6 +1319,13 @@ pub const TASK_CONSENT_LAYOUT: KeyspaceLayout = KeyspaceLayout {
         Family {
             name: "oob_grant",
             head: b"oob-grant:",
+            segments: &[Segment::hidden_rest()],
+        },
+        // `uv-decision:<hex SHA-256 of the decision id>` — a user-verification
+        // decision spent on a `vault/sign-trust-task/0.4` signature (item 7a).
+        Family {
+            name: "uv_decision",
+            head: b"uv-decision:",
             segments: &[Segment::hidden_rest()],
         },
         Family {

@@ -5494,12 +5494,16 @@ pub(crate) enum AuthCommands {
     ShowToken,
     /// Move this session onto a fresh post-quantum identity.
     ///
-    /// Mints a `did:peer:2` holding an Ed25519, an X25519 and an ML-DSA-65
-    /// key, moves this session's ACL entry onto it with `acl/swap-key` (the
-    /// entry's role, scope, expiry and granter are unchanged), signs in as it
-    /// to confirm, and replaces the stored session, dropping the old did:key.
-    /// From then on every Trust Task this session sends carries an Ed25519 +
-    /// ML-DSA-65 proof set — what a VTA whose posture is `pq` requires.
+    /// Mints a `did:peer:2` holding an Ed25519, an X25519, an ML-DSA-65 and
+    /// an ML-KEM-1024 key (and, when the VTA names a DIDComm mediator, a
+    /// DIDComm service through it accepting `didcomm/v2;env=pq-hybrid`), moves
+    /// this session's ACL entry onto it with `acl/swap-key` (the entry's role,
+    /// scope, expiry and granter are unchanged), signs in as it to confirm,
+    /// and replaces the stored session, dropping the old identity. From then
+    /// on every Trust Task this session sends carries an Ed25519 + ML-DSA-65
+    /// proof set — what a VTA whose posture is `pq` requires — and DIDComm to
+    /// it can be the hybrid envelope. Run it again on a post-quantum identity
+    /// minted without the ML-KEM key to move onto one that has it.
     UpgradePq,
 }
 

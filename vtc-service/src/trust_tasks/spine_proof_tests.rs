@@ -700,6 +700,10 @@ const DISPATCHED_WITHOUT_PROOF: &[(&str, &str)] = &[
         "approve-response 0.7 makes a user-verified WebAuthn assertion by the approver's own registered passkey evidence on its own; the handler requires a proof for every other answer (didSigned, approverSigned, any denial) and hears an unsigned one only as an approval carrying such an assertion",
     ),
     (
+        STEP_UP_APPROVE_RESPONSE_V0_8_TYPE,
+        "approve-response 0.8 is 0.7 with the proof made for authentication (VTI-KEY-089), served by the same handler: a user-verified WebAuthn assertion by the approver's own registered passkey is evidence on its own, and every other answer needs a proof",
+    ),
+    (
         step_up_passkey_tasks::REDEEM_START_TYPE,
         "redeems a single-use invite token; the handler requires a proof regardless (VTI-APV passkey redemption), the token itself being the thing that makes an unsigned attempt refusable",
     ),
@@ -925,6 +929,16 @@ const DISPATCHED_WITHOUT_PROOF: &[(&str, &str)] = &[
     #[cfg(feature = "voting")]
     (
         election_tasks::SHOW_0_3_TYPE,
+        "a roll-scoped read; `election_tasks::caller` takes the caller from the proof and refuses an unsigned one as `proofRequired`",
+    ),
+    #[cfg(feature = "voting")]
+    (
+        election_tasks::SHOW_0_6_TYPE,
+        "a roll-scoped read; `election_tasks::caller` takes the caller from the proof and refuses an unsigned one as `proofRequired`",
+    ),
+    #[cfg(feature = "voting")]
+    (
+        election_tasks::LIST_0_5_TYPE,
         "a roll-scoped read; `election_tasks::caller` takes the caller from the proof and refuses an unsigned one as `proofRequired`",
     ),
     #[cfg(feature = "voting")]
@@ -1341,6 +1355,218 @@ async fn approve_response_0_7_item_1a_an_unsigned_answer_without_a_passkey_is_re
             error_code(&out).as_deref(),
             Some("proofRequired"),
             "{}",
+            String::from_utf8_lossy(&out.body)
+        );
+    }
+}
+
+// ── Level-2 approvals: approve-response 0.8 and decision 0.3 ────────────
+//
+// VTI-KEY-089: 0.8 and 0.3 are the versions an approver at key level 2 or 3
+// signs, with its `operational` key for `authentication`. The spine's approval
+// verifier picks the relationship by version (VTI-KEY-234).
+
+/// 0.8 and 0.3 signed for `authentication` by a key listed there pass the
+/// proof; signed for `assertionMethod` — 0.7's and 0.2's relationship — or by
+/// a key listed only under `assertionMethod`, they are refused at the proof.
+#[tokio::test]
+async fn vti_key_089_approve_response_0_8_and_decision_0_3_are_verified_under_authentication() {
+    let tv = build_test_vtc().await;
+    let (did, secret) = key_signer(0x71);
+    let (asserting, asserting_secret) = peer('A', 0x72);
+    for uri in [
+        crate::acl::admin_consent::DECISION_V0_3_TYPE,
+        STEP_UP_APPROVE_RESPONSE_V0_8_TYPE,
+    ] {
+        let payload = |subject: &str| {
+            if uri == STEP_UP_APPROVE_RESPONSE_V0_8_TYPE {
+                approve_response_payload(subject)
+            } else {
+                decision_payload()
+            }
+        };
+        let doc = approval(uri, payload(&did), &did, &secret, "authentication").await;
+        let out = dispatch(&tv.state, &doc).await;
+        let body = String::from_utf8_lossy(&out.body);
+        assert!(!body.contains("proof"), "{uri} passes the proof: {body}");
+
+        let doc = approval(uri, payload(&did), &did, &secret, "assertionMethod").await;
+        let out = dispatch(&tv.state, &doc).await;
+        let body = String::from_utf8_lossy(&out.body);
+        assert!(refused_at_the_proof(&out), "{uri}: {body}");
+        assert!(body.contains("authentication"), "{uri}: {body}");
+
+        let doc = approval(
+            uri,
+            payload(&asserting),
+            &asserting,
+            &asserting_secret,
+            "authentication",
+        )
+        .await;
+        let out = dispatch(&tv.state, &doc).await;
+        assert!(
+            refused_at_the_proof(&out),
+            "{uri}: {}",
+            String::from_utf8_lossy(&out.body)
+        );
+    }
+}
+
+/// VTI-KEY-235: a key this community records as acting for someone — a
+/// console signing key, or a portal sign-in key armed to sign as a member — is
+/// refused on every approval, in every served version, whatever relationship
+/// its proof names. On an approve-response it is `subjectMismatch`
+/// (approve-response 0.7 / 0.8 consumer item 1a).
+#[tokio::test]
+async fn vti_key_235_a_delegated_key_is_refused_on_every_approval_version() {
+    let tv = build_test_vtc().await;
+    let (console, console_secret) = key_signer(0x73);
+    let now = std::time::SystemTime::now();
+    crate::acl::console_key::store_delegation(
+        &tv.state.console_keys_ks,
+        &crate::acl::console_key::ConsoleKeyDelegation {
+            console_did: console.clone(),
+            admin_did: "did:key:z6MkTheAdministrator".into(),
+            scope: Default::default(),
+            label: None,
+            created_at: now,
+            expires_at: now + std::time::Duration::from_secs(3600),
+            last_used_at: None,
+            revoked_at: None,
+            revoked_by: None,
+        },
+    )
+    .await
+    .unwrap();
+    let (portal, portal_secret) = key_signer(0x74);
+    crate::member_portal::delegation::record(
+        &tv.state.member_sessions_ks,
+        &portal,
+        &crate::member_portal::delegation::Delegation {
+            member_did: "did:key:z6MkTheMember".into(),
+            session_id: "s-1".into(),
+            scope: vec!["vtc/directory".into()],
+            not_after: crate::auth::session::now_epoch() + 3600,
+            grant_id: None,
+        },
+    )
+    .await
+    .unwrap();
+
+    for (key, secret) in [(&console, &console_secret), (&portal, &portal_secret)] {
+        for (uri, purpose) in [
+            (crate::acl::admin_consent::DECISION_TYPE, "assertionMethod"),
+            (
+                crate::acl::admin_consent::DECISION_V0_3_TYPE,
+                "authentication",
+            ),
+            (STEP_UP_APPROVE_RESPONSE_TYPE, "assertionMethod"),
+            (STEP_UP_APPROVE_RESPONSE_V0_8_TYPE, "authentication"),
+        ] {
+            let payload = if uri.contains("approve-response") {
+                approve_response_payload(key)
+            } else {
+                decision_payload()
+            };
+            let doc = approval(uri, payload, key, secret, purpose).await;
+            let out = dispatch(&tv.state, &doc).await;
+            let body = String::from_utf8_lossy(&out.body);
+            if uri.contains("approve-response") {
+                assert!(body.contains("subjectMismatch"), "{uri} by {key}: {body}");
+            } else {
+                assert_eq!(
+                    error_code(&out).as_deref(),
+                    Some("permissionDenied"),
+                    "{uri} by {key}: {body}"
+                );
+                assert!(body.contains("delegated"), "{uri} by {key}: {body}");
+            }
+        }
+    }
+}
+
+/// VTI-KEY-234 end to end, through the production verifier: an approver whose
+/// resolved DID document separates its keys by role (key level 2) is accepted
+/// only under its `operational` key. Its `attestation` key — the only key its
+/// `assertionMethod` lists — is refused on 0.7 and 0.2 though the signature
+/// and relationship check out, and a key bound to `authenticator` is refused
+/// on 0.8 and 0.3 though `authentication` lists it.
+#[tokio::test]
+async fn vti_key_234_a_key_role_approver_is_accepted_only_under_its_operational_key() {
+    use affinidi_secrets_resolver::secrets::Secret;
+    let tv = crate::test_support::TestVtc::builder()
+        .with_did_resolver(true)
+        .build()
+        .await;
+    let did = "did:web:level2-approver.example";
+    let key = |fragment: &str, seed: u8| {
+        let id = format!("{did}#{fragment}");
+        let secret = Secret::generate_ed25519(Some(&id), Some(&[seed; 32]));
+        let mb = secret.get_public_keymultibase().expect("public key");
+        (id, mb, secret)
+    };
+    let (op_id, op_mb, op) = key("op-0", 0x81);
+    let (att_id, att_mb, att) = key("att-0", 0x82);
+    let (pk_id, pk_mb, passkey) = key("pk-0", 0x83);
+    let vm = |id: &str, mb: &str| json!({ "id": id, "type": "Multikey", "controller": did, "publicKeyMultibase": mb });
+    let document = json!({
+        "@context": ["https://www.w3.org/ns/did/v1"],
+        "id": did,
+        "verificationMethod": [vm(&op_id, &op_mb), vm(&att_id, &att_mb), vm(&pk_id, &pk_mb)],
+        "authentication": [op_id, pk_id],
+        "assertionMethod": [att_id],
+        "keyAssurance": { "level": 2 },
+        "keyRoles": {
+            "operational": [op_id],
+            "attestation": [att_id],
+            "authenticator": [pk_id],
+        },
+    });
+    let mut resolver = tv.state.did_resolver.clone().expect("resolver attached");
+    resolver
+        .add_did_document(
+            did,
+            serde_json::from_value(document).expect("a DID document"),
+        )
+        .await;
+
+    let payload = |uri: &str| {
+        if uri.contains("approve-response") {
+            approve_response_payload(did)
+        } else {
+            decision_payload()
+        }
+    };
+    for uri in [
+        crate::acl::admin_consent::DECISION_V0_3_TYPE,
+        STEP_UP_APPROVE_RESPONSE_V0_8_TYPE,
+    ] {
+        let doc = approval(uri, payload(uri), did, &op, "authentication").await;
+        let out = dispatch(&tv.state, &doc).await;
+        let body = String::from_utf8_lossy(&out.body);
+        assert!(
+            !body.contains("proof"),
+            "{uri} under the operational key passes the proof: {body}"
+        );
+
+        let doc = approval(uri, payload(uri), did, &passkey, "authentication").await;
+        let out = dispatch(&tv.state, &doc).await;
+        assert!(
+            refused_at_the_proof(&out),
+            "{uri} under an authenticator key: {}",
+            String::from_utf8_lossy(&out.body)
+        );
+    }
+    for uri in [
+        crate::acl::admin_consent::DECISION_TYPE,
+        STEP_UP_APPROVE_RESPONSE_TYPE,
+    ] {
+        let doc = approval(uri, payload(uri), did, &att, "assertionMethod").await;
+        let out = dispatch(&tv.state, &doc).await;
+        assert!(
+            refused_at_the_proof(&out),
+            "{uri} under the attestation key: {}",
             String::from_utf8_lossy(&out.body)
         );
     }

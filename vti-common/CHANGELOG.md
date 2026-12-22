@@ -2,6 +2,191 @@
 
 Notable changes to the published crates. Generated from conventional commits by
 [git-cliff](https://git-cliff.org) when a release is cut — do not edit by hand.
+## [0.93.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.92.0...vti-common-v0.93.0) — 2026-12-20
+
+
+### Added
+
+- **vta-sdk**: 8,192-character DID task versions (trust-tasks-tf #1648) ([#3439](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3439))
+
+* feat(vti-specs): pin the 8,192-character DID versions (trust-tasks-tf #1648)
+
+  Pins auth/authenticate 0.5, auth/revoke-session 0.4 and keys/sign-document
+  0.6 in vti-specs-core, and vta/dids/get 0.3 and vta/dids/resolve 0.3 in
+  vti-specs-vta. Each raises its DID members to 8,192 characters;
+  authenticate 0.5 keeps sessionKey at 4,096. The older bundles gain only
+  their 'superseded by' deprecation notes.
+
+- **vta-service**: Attestation grants on initiator entries, bounded by their writing entry (VTI-ACL-111, VTI-ACL-112) ([#3419](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3419))
+
+Implements trustoverip/dtgwg-vti-spec#200 (VTI-ACL-111, VTI-ACL-112, Appendix C.2) and the `vta/dids/attest/0.1` *Authorization* prose from trustoverip/dtgwg-trust-tasks-tf#1642. The bundle digest is unchanged, so there is no re-pin (`trust-tasks -C vti-specs-vta check` passes).
+
+  ## What changes
+
+  **1. `initiator` may hold a grant (VTI-ACL-111, Appendix C.2).**
+  - A DID-qualified `sign-attestation` grant is now accepted on `initiator` entries as well as `application` ones. It is still refused on `reader`, `monitor` and `admin`, and an unqualified grant is still refused.
+  - This applies at create, at update and at change of role. A change between `initiator` and `application` keeps the grant. A change to `reader`, `monitor` or `admin` that would keep a grant is refused. A write that changes the role and removes the grants together is accepted.
+  - The shared rule is `operations::attestation_grants::require_grants_admitted`. It replaces `require_attestation_grants_on_application` and the `Role::Application` check in `acl_v0_3::qualified_attestation`.
+
+  **2. The writer is an entry, not a subject (VTI-ACL-112).**
+  - `AclEntry` gains `entry_id`. It is assigned at creation and carried unchanged by rotation (`swap_acl` clones the entry). A hand-off rollover passes it to the successor (`prepare_handoff`), and the successor also records the marker's bound in `AclEntry::handoff_bounds` (VTI-ACL-055).
+  - `AttestationGrant` gains `writer_entry` (the writing entry's id) and `writer_unbound`.
+  - A grant stated anew takes the writing party's stored entry as its writer. A party with no stored entry is refused when it writes, because its grant could never be honoured.
+  - `did_attest::authorize` now checks the writer at every use, for every identity, not only the VTA's own. The check (`attestation_grants::writing_entry` and `holds_sign_attestation`) finds the writing entry by id, first under the subject that wrote the grant and then across the ACL if the writer has since rotated. The grant is honoured only while that entry is live, is an administrator holding `sign-attestation`, and reaches the identity's context; for the VTA's own identity it must have unrestricted act authority. Every hand-off bound on the entry must pass the same test.
+  - A removed entry is never found again, so its grants stay dead. A re-enrolled subject gets a new id, so it does not revive them. An entry renewed by `acl/update` after it expired also takes a new id (VTI-ACL-087, 088).
+  - `writer_is_unrestricted` (which looked the writer up by DID) and `may_confer_own_identity` are removed.
+
+  **3. Rewrites by another party (VTI-ACL-053, VTI-ACL-112).**
+  - `update_acl` and `change_role` now call `require_rewriter_holds_every_grant` on the resulting entry, inside their compare-and-swap loop. It refuses the write unless the writing party holds `sign-attestation` for the identity of every grant the entry will carry.
+  - A grant the entry already held stays unchanged and keeps its writer. A grant for a new identity takes the writing party as its writer. Which is which is decided inside the compare-and-swap loop, against the row that attempt actually read (`attestation_grants::reconcile_stated_grants`). A retry after a concurrent removal therefore states the grant anew with the writing party as writer; it never puts back the removed grant with its old writer.
+  - These are never refused: a write that only removes grants, an `acl/revoke` narrowing (`revoke_from_params`), removal of the entry, and the offline local-CLI principal.
+  - `acl/change-role/0.3` now builds an `AttestationGrantWriter`.
+
+  **3a. Restoring a grant that is not honoured.**
+  - Under #200, "stated anew" means a grant for an identity the entry did not carry before the write. Restating a grant the entry already carries keeps it unchanged, writer included. Restoring a dead grant therefore takes two writes: remove it, then state it again.
+  - `pnm acl update` gains `--remove-attestation-grant <did>` (repeatable). It reads the entry's grants, drops the named ones, and writes the rest. Naming a grant the entry does not hold is refused, not written as a no-op.
+  - Only a true no-op is refused (`Forbidden`, VTI-ACL-112): an update that states exactly the grant set the entry carries (the same identities, the same count), changes nothing else, and restates a grant that is not honoured. The refusal prints the two exact commands.
+  - Every other write is never refused for a dead grant it keeps. That includes removing one dead grant beside another, re-adding a grant beside a dead one, adding a new grant, and any narrowing. Such a write is judged only by the remove-only exemption and the rewriter check, and the kept grant is logged at `warn`.
+  - A grant whose identity the caller cannot see is treated as unknown, never as dead.
+  - **Remove-only means a grant actually goes.** The resulting grants must be a strict subset. So a no-op restatement is judged by the rewriter check (VTI-ACL-112: the party must hold every grant the entry carries) and is not exempt as vacuously remove-only.
+  - A kept dead grant is logged (best effort, never refusing) before the remove-only return, so a removal that keeps one reports it too.
+  - `reconcile_stated_grants` keeps an identity stated twice only once, so `[A, A]` over a stored `[A, B]` reads as a removal of B, not as the same grant set.
+  - The same two commands are given by the boot alert and audit detail for an unbound grant (`server.rs`), by the `vta/dids/attest` refusal (`did_attest.rs`), by the community node's fixes (`vta_access.rs`, a new step before the seal command), and in `docs/03-vtc/community-rooms.md` and `docs/02-vta/did-templates.md`. All of them use `attestation_grants::restate_advice`, apart from the community node and docs, which spell out the same commands.
+  - **Visibility.** The pinned AclEntry has no member for a grant's standing, so `render` still lists the grant as `sign-attestation@<did>`. It now also adds `ext["org.openvtc.unbound-attestation-grants"]`, which lists the grants with no writing entry. The wire shape is unchanged: this rides in `ext`, like the rooms and presentation-lifetime members. `AclEntryResponse::unbound_attestation_grants` reads it, and `pnm acl get`/`list`/`create`/`update` show such a grant as `NOT HONOURED`, followed by the two commands. One limit is documented: a grant whose writer lapsed *later* (expired, removed or narrowed) is not marked. Only a use, or a restating update, shows it.
+
+  **4. Storage migration.** See *Migration* below.
+
+  **4a. Smaller fixes from review.**
+  - Offline `vta acl update --role` now applies `require_grants_admitted` (VTI-ACL-111), like the service does.
+  - `AttestationGrant::legacy` is `#[cfg(test)]`.
+  - Stale `may_confer_own_identity` references in `vta-cli-common` and `client_round_trip.rs` are removed.
+  - `writing_entry` is not cached. Its docs say why: a stale index would honour a removed writer, and the common case is a single read.
+
+  **5. Community node.**
+  - `vtc-service/src/rooms/vta_access.rs` and `docs/03-vtc/community-rooms.md` now name the community's seal (`--attestation-grant <vtc-did>`) beside the room capabilities on its one `initiator` entry. They give the exact `pnm acl create … --role initiator … --attestation-grant <vtc-did>` command, plus `pnm acl update <vtc-did> --attestation-grant <vtc-did>` for an existing entry. For a grant that is not honoured, they give `pnm acl update <vtc-did> --remove-attestation-grant <vtc-did>` first.
+  - `vta-cli-common`'s `cmd_acl_create` used to refuse `--attestation-grant` on any role but `application`. It now accepts `initiator` (`role_admits_attestation_grant`), and the refusal text names both roles. The `pnm` help text is updated to match.
+
+  ## Migration (fails closed)
+
+  Existing rows record a grant's writer by DID only. `vti_common::acl::bind_attestation_grant_writers` runs once at boot, before anything is served (`server.rs`, beside `state_purposes_on_every_entry`):
+
+  1. Every entry without an `entry_id` gets a fresh one.
+  2. A legacy grant is **bound** to the entry stored under its writer's DID only if all of these hold:
+     - that entry is live;
+     - it is not the grantee itself;
+     - it was **created strictly before the grant was written** (`created_at < granted_at`).
+
+     Otherwise the grant is settled as **unbound** (`writer_unbound = true`) and is never honoured until an administrator holding the capability states it anew. That covers: no entry under the DID (the writer was removed, rotated, rolled over, or was an offline or configured writer), an expired writer, and an entry created at or after the grant (the DID was removed and enrolled again, so it is a different entry).
+
+  Why this choice:
+  - A DID maps to at most one stored entry. The creation-time test excludes the case a row can show, re-enrolment after the grant, and the use-time check still re-reads the bound writer every time.
+  - **Residual pre-upgrade cases.** A legacy row cannot show these, so a binding in these cases may name an entry that did not write the grant:
+    - a writer that expired and was renewed by an update before this upgrade (the row keeps its `created_at`);
+    - another entry rotated onto the writer's former DID (`swap_acl` keeps `created_at`);
+    - clock skew between the grant's and the entry's time stamps.
+
+    In each case the bound entry is an administrator that holds `sign-attestation` for the identity at every use, so the grant is never honoured beyond what that live entry could write itself. Legacy rows carry no renewal or rotation marker, so these cases cannot be tightened cheaply. They are recorded in the `bind_attestation_grant_writers` docs.
+  - Settling is recorded on the grant, so a later boot can never bind it to an entry enrolled afterwards. The same applies to one renewed after expiry, which keeps its `created_at`.
+  - `AttestationGrant::new` (the no-writer constructor) settles the grant as unbound immediately, so an offline-written grant is never bound by DID later.
+  - Each unbound grant is logged at `warn` with `security_alert = true` and audited as `acl.attestation_grant.unbound` (outcome `denied`, with the reason and the two restoring commands in `detail`). Each bound grant is audited as `acl.attestation_grant.bound` (outcome `success`), so an operator can review every binding the migration made, not only the refusals.
+  - If the migration itself fails, legacy grants have no writing entry and are not honoured. This follows the standing rule that anything retired or revoked is refused at every use.
+
+  ## Deliberately stricter than the specification (not divergences)
+
+  - **Flagged for a spec note.** Only an **administrator** writes a grant (`holds_by_role` requires `Role::Admin`). Appendix C.2 and VTI-ACL-112 ask only that the writer "holds `sign-attestation`". This check matters: `create_acl` admits an `initiator` through `require_manage`, and an initiator may now hold a grant. Without the check, a community's service process could create an `application` entry that carries its own seal, a re-delegation that VTI-ACL-053 and VTI-ACL-073 do not ask a node to admit. Test: `vti_acl_112_an_initiator_never_passes_its_grant_on`. Documented in `docs/02-vta/did-templates.md`. A successor or writer later reduced to a non-admin role stops counting as a writer.
+  - A grant written by a rollover's predecessor stays bounded by the marker's recorded authority, including its recorded expiry, even if an administrator later widens the successor.
+
+  ## Divergence register (Appendix F.1)
+
+  This PR closes every divergence in the F.1 row for VTI-ACL-111 / VTI-ACL-112 / Appendix C.2 (observed 2026-12-19 at 25740d64a), so a spec PR can move it to F.7:
+
+  1. **Closed.** The grant was refused on any role but `application` at create, update and change of role, so an `application` entry could not move to `initiator`. Now `initiator` admits the grant, and a change between the two keeps it.
+  2. **Closed.** The community node's guidance gave its entry `initiator` and the room capabilities with no way to hold its seal too. The guidance now names the grant on the same `initiator` entry, with the exact command.
+  3. **Closed.** The writer was re-checked at each use only for the VTA's own identity. Now every grant is checked, for every identity.
+  4. **Closed.** The writer was recorded by subject, so it was not followed through its rotation. It is now an entry id carried by rotation and handed to a rollover's successor, bounded by the marker.
+  5. **Closed.** A grant for the VTA's own identity whose writer was removed counted again if that DID was enrolled again. Removal and expiry are now final; a re-enrolled DID is a new entry.
+  6. **Closed.** A grant kept unchanged by a later write of the grantee's entry was not checked against the party making that write. Such a write now needs the capability for every grant the entry keeps.
+
+  ## Breaking changes
+
+  - `vti-common`: `AclEntry` gains the public fields `entry_id` and `handoff_bounds`. It is not `#[non_exhaustive]`, so this is breaking for struct literals. `AttestationGrant` is `#[non_exhaustive]`; its new fields are additive.
+  - `vta-service`: `update_from_params`, `change_role_by_subject` and `acl_v0_3::change_role` take an `Option<&AttestationGrantWriter>`. `did_attest::may_confer_own_identity` is removed.
+  - Additive: `vta-sdk` gains `UNBOUND_ATTESTATION_GRANTS_EXT_MEMBER`, its `ext` helpers and `AclEntryResponse::unbound_attestation_grants`. `vta-cli-common` gains `attestation_grants_without` and `format_entry_attestation_grants`.
+  - **Follow-up:** make `AclEntry` `#[non_exhaustive]`, so that the next field is not breaking. It is left out of this PR to keep its scope.
+
+  ## Tests
+
+  - **Review fixes:**
+    - `vta_keys` end to end, through the write path, for the own identity and a non-own one:
+      - a legacy unbound grant; restating it is refused with both commands;
+      - remove it, then state it anew, through `update_from_params`;
+      - the stored writer is the new entry, and `vta/dids/attest` honours it.
+    - `acl_v0_3`:
+      - a retry after a concurrent removal (injected by `write_hook`) states the grant anew with the writing party;
+      - an initiator holding a grant never writes one, for its own identity or any other;
+      - a grant with no writer is marked in `ext` and read back by the SDK.
+    - `attestation_grants`:
+      - `reconcile_stated_grants`;
+      - a removal that restates the role's ceiling as a list is still only a removal.
+    - `client_round_trip`: an entry-written grant is not marked.
+    - Re-review: `vti_acl_112_a_dead_grant_never_blocks_a_change_of_the_grants` and `vti_acl_112_a_scoped_administrators_removal_is_not_refused`:
+      - with two dead grants A and B, the no-op restatement is refused;
+      - removing A, then B, lands;
+      - re-adding A beside a dead B lands, with the writing party as A's writer;
+      - adding C beside a dead B is refused only by the rewriter check (scoped admin) and otherwise lands;
+      - a scoped admin's removals, including a grant for an identity it cannot see, land.
+    - Third review:
+      - `vti_acl_112_an_unseen_identity_reads_as_unknown_not_dead` pins `grant_is_honoured`'s `None` for an unseen identity, and that a scoped admin's no-op over one is refused by the rewriter check, not as a restatement;
+      - `vti_acl_112_a_no_op_restatement_is_judged_as_a_rewrite`: refused for a party lacking the capability, passes for one holding it;
+      - `vti_acl_112_a_repeated_grant_is_kept_once`;
+      - the remove-only unit test covers keeping every grant.
+  - **vti-common:** legacy binding (bound / re-enrolled / expired / missing / self-written, and a second run after re-enrolment binds nothing); a grant names its writing entry or none.
+  - **`attestation_grants` (unit):** role admission (initiator and application admitted; reader, monitor and admin refused); the writer test (scope, own identity, expiry, narrowing, demotion); hand-off bound; the removal-only exemption.
+  - **`acl_v0_3`:**
+    - qualified grant on initiator and application, beside the room powers on initiator;
+    - every role-change case: initiator↔application keeps the grant with its writer; to reader, monitor or admin is refused; a role change with the grants removed passes;
+    - third-party rewrite refused without the capability (relabel, change of role, no-writer path), while remove-only, act-scope revocation and entry removal pass;
+    - a grant stated anew takes the writing party, and an unchanged one keeps its writer;
+    - an entry renewed after expiry takes a new id, while a live one keeps its id.
+  - **`vta_keys`, end to end through `vta/dids/attest`, for both the own identity and a non-own one:**
+    - an initiator grant is honoured;
+    - it follows the writer's rotation;
+    - it lapses when the writer is narrowed (and counts again when restored), expired or removed;
+    - re-enrolling the writer's DID does not revive it;
+    - an offline-writer grant is never honoured;
+    - a hand-off rollover's successor carries the grant, and a successor narrowed past `sign-attestation` lapses it.
+  - **`vta-cli-common`:** `--attestation-grant` is accepted on initiator and refused on admin, reader and monitor.
+  - **`vtc-service`:** the room fixes name the seal command.
+
+  ## Local runs (at 3e41bcc13)
+
+  - `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings` are clean. `python3 scripts/check-docs.py` passes.
+  - `cargo nextest run --workspace --exclude vtc-service --exclude vtc-client`: 10,410 of 10,412 passed.
+    - Two hit the 300 s cap under load, the same two as on every earlier run: `vta-backup` `restore_tests::every_backed_up_keyspace_survives_a_round_trip` and `vta-service` `audit_coverage::every_consequential_task_records_an_audit_entry`.
+    - The audit test passes on its own under `cargo test` (23 s). The backup test passed on its own on an earlier commit (191 s); this PR doesn't touch `vta-backup`.
+  - `cargo nextest run -p vtc-service -p vtc-client`: 4,266 of 4,266 passed.
+  - Doc tests (workspace and VTC) pass.
+  - The `release bump is large enough` check is a known misfire (`RELEASE_BOT_LOGINS` names the PR author). It is accepted, and no version is bumped.
+
+
+
+### Fixed
+
+- **vti-voting-service**: Refuse a run without --config, and log what a refusal is about ([#3438](https://github.com/OpenVTC/verifiable-trust-infrastructure/pull/3438))
+
+A bare `vti-voting-service run` started a test did:key over HTTPS only, with
+  no mediator session, while the provisioned identity's TSP/DIDComm traffic
+  queued at its mediator for days. `run` now needs `--config`, or `--data-dir`
+  named explicitly for the test did:key, and logs the configuration file it
+  loaded, the ballot box DID and its mediator at startup.
+
+  A ballot-box refusal now logs the community and election the request named,
+  and the proven signer — never for a cast, whose signer is the voter's
+  one-time key (VTI-VOT-004). Named values are logged escaped. Before this, an
+  `electionUnknown` gave no clue which election or community was asking.
+
+
+
 ## [0.92.0](https://github.com/OpenVTC/verifiable-trust-infrastructure/compare/vti-common-v0.90.0...vti-common-v0.92.0) — 2026-12-18
 
 

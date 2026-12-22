@@ -69,8 +69,17 @@ impl VtaClient {
 const DIDS_TT_TIMEOUT: u64 = 30;
 
 /// Round-trip timeout (seconds) for a posture change, which mints keys and
-/// may publish an entry.
-const POSTURE_TT_TIMEOUT: u64 = 120;
+/// may publish an entry. Long enough for a change to the VTA's own DID: that
+/// ends the VTA's mediator session (VTI-KEY-125), and the answer, held by the
+/// VTA, arrives once it has reconnected with its new keys — which the
+/// mediator may hold off for its DID cache's lifetime (five minutes by
+/// default).
+const POSTURE_TT_TIMEOUT: u64 = OWN_KEY_CHANGE_TT_TIMEOUT;
+
+/// Round-trip timeout (seconds) for a change that may replace the VTA's own
+/// keys: the mediator's default DID cache lifetime (300 s) and a minute for
+/// the VTA's reconnect.
+const OWN_KEY_CHANGE_TT_TIMEOUT: u64 = 360;
 
 /// What [`VtaClient::set_did_posture`] asks for
 /// (`vta/dids/posture/set/1.1`, or 1.0 of a VTA without it; CONVENTIONS §21).
@@ -136,8 +145,9 @@ impl PostureRequest {
 }
 
 /// Round-trip timeout (seconds) for a level raise, which mints a key for
-/// every role and may publish an entry.
-const UPGRADE_TT_TIMEOUT: u64 = 120;
+/// every role and may publish an entry; as [`POSTURE_TT_TIMEOUT`], long
+/// enough for the answer to a raise of the VTA's own identity.
+const UPGRADE_TT_TIMEOUT: u64 = OWN_KEY_CHANGE_TT_TIMEOUT;
 
 /// What [`VtaClient::upgrade_did`] asks for (`vta/dids/upgrade/1.5`, or 1.3
 /// of a VTA without it; CONVENTIONS §3.5): raise an identity's key assurance
@@ -308,19 +318,26 @@ impl VtaClient {
         })
     }
 
-    /// [`Self::dids_call`] at `current`, or at `earlier` when the VTA does not
-    /// serve `current`. Only for a pair whose request and answer are the same
-    /// shape, `current` admitting more.
-    async fn dids_call_or_earlier<R: serde::de::DeserializeOwned>(
+    /// [`Self::dids_call`] at the first of `versions` (newest first) the VTA
+    /// serves: each one it answers `unsupportedType` is followed by the next.
+    /// The last version's answer, whatever it is, is returned. Only for
+    /// versions whose request and answer are the same shape, each newer one
+    /// admitting more.
+    async fn dids_call_newest<R: serde::de::DeserializeOwned>(
         &self,
-        current: &str,
-        earlier: &str,
+        versions: &[&str],
         payload: Value,
     ) -> Result<R, VtaError> {
-        match self.dids_call(current, payload.clone()).await {
-            Err(VtaError::UnsupportedTaskType { .. }) => self.dids_call(earlier, payload).await,
-            other => other,
+        let (last, newer) = versions
+            .split_last()
+            .ok_or_else(|| VtaError::Validation("no task version to send".into()))?;
+        for uri in newer {
+            match self.dids_call(uri, payload.clone()).await {
+                Err(VtaError::UnsupportedTaskType { .. }) => continue,
+                other => return other,
+            }
         }
+        self.dids_call(last, payload).await
     }
 
     /// `vta/dids/attest/0.1`: the VTA signs `document`, an unsigned W3C
@@ -504,18 +521,21 @@ impl VtaClient {
         )))
     }
 
-    /// `vta/dids/get/0.2` — one identity's summary. `vta/dids/get:notFound`
+    /// `vta/dids/get/0.3` — one identity's summary. `vta/dids/get:notFound`
     /// (as [`VtaError::Rejected`]) for one the VTA does not hold **or** the
     /// caller cannot see.
     ///
-    /// 0.2 admits a `did` of up to 4,096 characters (an ML-DSA-65 or -87
-    /// `did:key`); a VTA that does not serve it is asked 0.1, whose answer is
-    /// the same shape.
-    pub async fn get_did(&self, did: &str) -> Result<dids::get::v0_2::DidSummary, VtaError> {
-        let r: dids::get::v0_2::Response = self
-            .dids_call_or_earlier(
-                trust_tasks::TASK_VTA_DIDS_GET_0_2,
-                trust_tasks::TASK_VTA_DIDS_GET_0_1,
+    /// 0.3 admits a `did` of up to 8,192 characters (a post-quantum
+    /// `did:peer:2`, trust-tasks-tf #1648); a VTA that does not serve it is
+    /// asked 0.2 (4,096), then 0.1 (2,048), whose answers are the same shape.
+    pub async fn get_did(&self, did: &str) -> Result<dids::get::v0_3::DidSummary, VtaError> {
+        let r: dids::get::v0_3::Response = self
+            .dids_call_newest(
+                &[
+                    trust_tasks::TASK_VTA_DIDS_GET_0_3,
+                    trust_tasks::TASK_VTA_DIDS_GET_0_2,
+                    trust_tasks::TASK_VTA_DIDS_GET_0_1,
+                ],
                 json!({ "did": did }),
             )
             .await?;
@@ -533,11 +553,11 @@ impl VtaClient {
         Ok(r.methods)
     }
 
-    /// `vta/dids/resolve/0.2` — resolve **any** DID through this VTA, under its
+    /// `vta/dids/resolve/0.3` — resolve **any** DID through this VTA, under its
     /// public-hosts-only egress policy, as the W3C DID Resolution result.
-    /// 0.2 admits a `did` of up to 4,096 characters (an ML-DSA-65 or -87
-    /// `did:key`); a VTA that does not serve it is asked 0.1, whose answer is
-    /// the same shape.
+    /// 0.3 admits a `did` of up to 8,192 characters (a post-quantum
+    /// `did:peer:2`, trust-tasks-tf #1648); a VTA that does not serve it is
+    /// asked 0.2 (4,096), then 0.1 (2,048), whose answers are the same shape.
     ///
     /// At most one of `version_time` (RFC 3339) and `version_id`; both is
     /// `vta/dids/resolve:invalidDid`. A refusal arrives as
@@ -549,7 +569,7 @@ impl VtaClient {
         did: &str,
         version_time: Option<&str>,
         version_id: Option<&str>,
-    ) -> Result<dids::resolve::v0_2::Response, VtaError> {
+    ) -> Result<dids::resolve::v0_3::Response, VtaError> {
         let mut payload = json!({ "did": did });
         if let Some(t) = version_time {
             payload["versionTime"] = json!(t);
@@ -557,9 +577,12 @@ impl VtaClient {
         if let Some(v) = version_id {
             payload["versionId"] = json!(v);
         }
-        self.dids_call_or_earlier(
-            trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2,
-            trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1,
+        self.dids_call_newest(
+            &[
+                trust_tasks::TASK_VTA_DIDS_RESOLVE_0_3,
+                trust_tasks::TASK_VTA_DIDS_RESOLVE_0_2,
+                trust_tasks::TASK_VTA_DIDS_RESOLVE_0_1,
+            ],
             payload,
         )
         .await

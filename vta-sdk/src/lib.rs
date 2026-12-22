@@ -190,7 +190,10 @@ pub mod x509_issuer;
 pub mod didcomm_light;
 #[cfg(feature = "session")]
 pub mod didcomm_session;
+// A `DIDCommSession`'s inbound pump: its one subscriber, read all the time.
 pub mod display_name;
+#[cfg(feature = "session")]
+mod session_inbound;
 // Pins rustls to the aws-lc-rs backend; every binary calls this at startup.
 #[cfg(feature = "crypto-provider")]
 pub mod crypto_init;
@@ -267,6 +270,8 @@ pub mod tee_bootstrap;
 // One TDK + one ATM per process, with a session per identity on it. Every
 // session type in this SDK runs on a hub; the legacy constructors just build a
 // private one (#830).
+#[cfg(feature = "session")]
+pub(crate) mod connect_teardown;
 /// Trust Task payload schemas compiled once per process, not per call (#2622).
 pub mod schema_cache;
 #[cfg(feature = "session")]

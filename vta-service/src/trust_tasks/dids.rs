@@ -167,21 +167,27 @@ pub(super) async fn handle_list(
     respond::<t::Response>(&doc, v)
 }
 
-/// `vta/dids/get/0.2` and `0.1`.
+/// `vta/dids/get/0.3`, `0.2` and `0.1`.
 ///
-/// 0.2 differs only in its `did` bound: 4,096 characters to 0.1's 2,048, so an
-/// ML-DSA-65 or -87 `did:key` can be asked for (trust-tasks-tf #1552). The
-/// request is read with the version asked for, so 0.1 still refuses a longer
-/// one; both answer the same summary, which bounds no DID.
+/// They differ only in their `did` bound: 2,048 characters at 0.1, 4,096 at
+/// 0.2, so an ML-DSA-65 or -87 `did:key` can be asked for (trust-tasks-tf
+/// #1552), and 8,192 at 0.3, so a post-quantum `did:peer:2` can be
+/// (trust-tasks-tf #1648). The request is read with the version asked for, so
+/// an earlier version still refuses a longer one; all answer the same summary,
+/// which bounds no DID.
 pub(super) async fn handle_get(
     state: &AppState,
     auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    use spec::get::v0_2 as t;
-    let parsed = if doc.type_uri.to_string() == vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_1 {
-        #[allow(deprecated)] // 0.1, superseded by 0.2, still served
+    use spec::get::v0_3 as t;
+    let type_uri = doc.type_uri.to_string();
+    let parsed = if type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_1 {
+        #[allow(deprecated)] // 0.1, superseded by 0.3, still served
         parse_payload::<spec::get::v0_1::Payload>(&doc).map(drop)
+    } else if type_uri == vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_2 {
+        #[allow(deprecated)] // 0.2, superseded by 0.3, still served
+        parse_payload::<spec::get::v0_2::Payload>(&doc).map(drop)
     } else {
         parse_payload::<t::Payload>(&doc).map(drop)
     };
@@ -292,6 +298,38 @@ mod tests {
         assert_ne!(
             refused, "vta/dids/get:notFound",
             "0.1 admits 2,048 characters"
+        );
+        assert_ne!(refused, "<success>");
+    }
+
+    /// A post-quantum `did:peer:2` (over 4,096 characters) is a `did`
+    /// 0.3 can ask about (trust-tasks-tf #1648) — answered as any DID this VTA
+    /// does not hold is — and 0.2 cannot.
+    #[tokio::test]
+    async fn a_pq_client_peer_is_asked_at_0_3_and_refused_at_0_2() {
+        let did = crate::test_support::did_over_4096();
+        assert!((4097..=8192).contains(&did.len()), "{}", did.len());
+        let (state, _dir) = crate::test_support::build_signing_test_app_state().await;
+        let claims = crate::test_support::super_admin_claims();
+
+        let out = handle_get(
+            &state,
+            &claims,
+            get_at(vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_3, &did),
+        )
+        .await;
+        assert_eq!(code(&out), "vta/dids/get:notFound");
+
+        let out = handle_get(
+            &state,
+            &claims,
+            get_at(vta_sdk::trust_tasks::TASK_VTA_DIDS_GET_0_2, &did),
+        )
+        .await;
+        let refused = code(&out);
+        assert_ne!(
+            refused, "vta/dids/get:notFound",
+            "0.2 admits 4,096 characters"
         );
         assert_ne!(refused, "<success>");
     }

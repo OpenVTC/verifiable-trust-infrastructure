@@ -7,7 +7,7 @@
 //! crate asked for; the crate's own checks — lock, clocks, number, context,
 //! replay, recipient, freshness and order — run as in production.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
@@ -57,6 +57,11 @@ struct NetworkHost {
     attested: bool,
     /// `serves_attested_steps` fails (the level cannot be read).
     level_unreadable: bool,
+    /// The DID documents of approvers whose keys are judged by role, as the
+    /// host's resolver would return them; an approver not here is level 1.
+    approver_documents: HashMap<String, Value>,
+    /// Keys this host records as acting for an approver (VTI-KEY-235).
+    acting_keys: HashSet<String>,
 }
 
 #[async_trait::async_trait]
@@ -91,8 +96,22 @@ impl OobHost for NetworkHost {
     async fn verify_authentication(&self, received: &Value) -> Result<String, AppError> {
         signed_for(received, "authentication")
     }
-    async fn verify_assertion(&self, received: &Value, _: &str) -> Result<String, AppError> {
-        signed_for(received, "assertionMethod")
+    /// The approval verifier's two rules, over a trusted issuer: the
+    /// relationship the version names, and an `operational` method from an
+    /// approver that separates its keys by role (VTI-KEY-234).
+    async fn verify_grant(&self, received: &Value, type_uri: &str) -> Result<String, AppError> {
+        let purpose = vti_common::auth::required_proof_purpose(&type_uri.parse().unwrap())
+            .map_err(|e| AppError::Unauthorized(e.to_string()))?;
+        let signer = signed_for(received, purpose.as_str())?;
+        if let Some(document) = self.approver_documents.get(&signer) {
+            let vm = received["proof"]["verificationMethod"].as_str().unwrap();
+            vta_sdk::key_assurance::approver::require_approver_method(document, vm)
+                .map_err(|e| AppError::Unauthorized(e.to_string()))?;
+        }
+        Ok(signer)
+    }
+    async fn acts_for_approver(&self, signer: &str) -> Result<bool, AppError> {
+        Ok(self.acting_keys.contains(signer))
     }
     fn accepted_ids(&self) -> &dyn AcceptedIdStore {
         &self.accepted
@@ -276,6 +295,8 @@ async fn host_at(approvers: &[&str], attested: bool) -> (NetworkHost, tempfile::
             audited: Mutex::new(Vec::new()),
             attested,
             level_unreadable: false,
+            approver_documents: HashMap::new(),
+            acting_keys: HashSet::new(),
         },
         dir,
     )
@@ -1088,7 +1109,7 @@ async fn respond_0_3_is_refused_as_unsupported_after_prove_0_6_and_at_level_2() 
         } else {
             assert!(
                 message.contains(&format!(
-                    "answers only {}, {} and {}",
+                    "answers only {}, {}, {} and {RESPOND_0_5}",
                     t2("claim"),
                     t2("prove"),
                     t2("respond")
@@ -1343,4 +1364,258 @@ async fn an_unreadable_level_refuses_the_attested_exchange_and_changes_nothing()
         .unwrap();
     assert_eq!(rec.state, vti_oob_server::OobState::Claimed);
     assert_eq!(*h.audited.lock().unwrap(), ["requested", "claimed"]);
+}
+
+// ── respond/0.5: the grant signed for `authentication` (VTI-KEY-089) ────────
+
+/// A level-2 approver's DID document: its `operational` key under
+/// `authentication`, its `attestation` key alone under `assertionMethod`.
+fn level_2_approver(did: &str) -> Value {
+    json!({
+        "id": did,
+        "keyAssurance": { "level": 2 },
+        "authentication": ["#op-0"],
+        "assertionMethod": ["#att-0"],
+        "keyRoles": { "operational": ["#op-0"], "attestation": ["#att-0"] }
+    })
+}
+
+/// Claim and prove with the operational exchange, then deliver `grant_type`
+/// in `respond_type`, signed for `purpose` by `vm`. Returns the request id,
+/// the respond's answer and `K_b`.
+async fn respond_with(
+    h: &NetworkHost,
+    alice: &str,
+    seeds: (u8, u8),
+    respond_type: &str,
+    grant_type: &str,
+    purpose: &str,
+    vm: &str,
+) -> (String, Value, String) {
+    let (id, s2, k_b, k_a) =
+        claim_then_prove(h, alice, seeds, &t2("claim"), &t2("prove"), &t2("identify")).await;
+    assert_eq!(s2["payload"]["identifiedAs"], alice, "{s2}");
+    let mut grant = typed(
+        alice,
+        grant_type,
+        json!({
+            "requestId": id,
+            "purpose": "login",
+            "decision": "approve",
+            "sessionKey": k_b,
+            "approverKey": k_a,
+            "origin": ORIGIN,
+            "contextDigest": vti_oob_server::context_digest(&s2).unwrap(),
+            "sessionEndsAt": vti_oob_server::rfc3339(now_epoch() + 600),
+            "signingScope": [SCOPE],
+        }),
+        None,
+        purpose,
+    );
+    grant["proof"]["verificationMethod"] = json!(vm);
+    let respond = typed(
+        &k_a,
+        respond_type,
+        json!({ "grant": grant }),
+        None,
+        "authentication",
+    );
+    let (rs, _) = send(h, respond, "192.0.2.40", None).await;
+    (id, rs, k_b)
+}
+
+const RESPOND_0_5: &str = "https://trusttasks.org/spec/auth/oob/respond/0.5";
+const GRANT_0_5: &str = "https://trusttasks.org/spec/auth/oob/grant/0.5";
+
+/// VTI-KEY-089, VTI-KEY-234: a level-2 approver's `grant/0.5`, signed for
+/// `authentication` with its `operational` key, approves the request and
+/// arms `K_b`; the same grant signed with its `attestation` key is refused
+/// and declines it.
+#[tokio::test]
+async fn vti_key_234_a_level_2_grant_0_5_is_accepted_only_under_its_operational_key() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.approver_documents
+        .insert(alice.to_string(), level_2_approver(alice));
+
+    let (id, rs, k_b) = respond_with(
+        &h,
+        alice,
+        (41, 42),
+        RESPOND_0_5,
+        GRANT_0_5,
+        "authentication",
+        &format!("{alice}#op-0"),
+    )
+    .await;
+    assert_eq!(rs["payload"]["status"], "approved", "{rs}");
+    assert_eq!(rs["type"], format!("{RESPOND_0_5}#response"));
+    assert_eq!(rs["proof"]["proofPurpose"], "authentication");
+    let (done, _) = send(
+        &h,
+        typed(
+            &k_b,
+            &t("redeem"),
+            json!({ "requestId": id }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        Some(ORIGIN),
+    )
+    .await;
+    assert_eq!(done["payload"]["subject"], alice, "{done}");
+    delegation::armed::<Delegation, _>(
+        &h.ks,
+        &k_b,
+        "https://trusttasks.org/spec/vtn/groups/register/0.1",
+        &AlwaysLive,
+    )
+    .await
+    .unwrap()
+    .expect("a grant/0.5 arms K_b like a grant/0.4");
+
+    // The attestation key, for `authentication`: not an operational method.
+    let (id, rs, _) = respond_with(
+        &h,
+        alice,
+        (43, 44),
+        RESPOND_0_5,
+        GRANT_0_5,
+        "authentication",
+        &format!("{alice}#att-0"),
+    )
+    .await;
+    assert_eq!(code(&rs), "auth/oob:notAuthorized", "{rs}");
+    let rec = vti_oob_server::load::<Only>(&h.ks, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.state, vti_oob_server::OobState::Declined);
+
+    // A grant/0.4 from the same approver can only have been made by its
+    // attestation key, under `assertionMethod`: refused too (VTI-KEY-234).
+    let (_, rs, _) = respond_with(
+        &h,
+        alice,
+        (45, 46),
+        &t2("respond"),
+        &t2("grant"),
+        "assertionMethod",
+        &format!("{alice}#att-0"),
+    )
+    .await;
+    assert_eq!(code(&rs), "auth/oob:notAuthorized", "{rs}");
+}
+
+/// `respond/0.5` carries `grant/0.5` only, verified under `authentication`:
+/// a `grant/0.5` signed for `assertionMethod`, or a `grant/0.4` inside
+/// `respond/0.5`, is refused. A level-1 approver may still answer with
+/// `respond/0.4` and `grant/0.4`.
+#[tokio::test]
+async fn respond_0_5_carries_only_a_grant_0_5_signed_for_authentication() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (h, _dir) = host_at(&[alice], false).await;
+    let vm = format!("{alice}#key-0");
+
+    let (_, rs, _) = respond_with(
+        &h,
+        alice,
+        (51, 52),
+        RESPOND_0_5,
+        GRANT_0_5,
+        "assertionMethod",
+        &vm,
+    )
+    .await;
+    assert_eq!(code(&rs), "auth/oob:notAuthorized", "{rs}");
+
+    let (_, rs, _) = respond_with(
+        &h,
+        alice,
+        (53, 54),
+        RESPOND_0_5,
+        &t2("grant"),
+        "authentication",
+        &vm,
+    )
+    .await;
+    assert_ne!(rs["payload"]["status"], "approved", "{rs}");
+
+    let (_, rs, _) = respond_with(
+        &h,
+        alice,
+        (55, 56),
+        RESPOND_0_5,
+        GRANT_0_5,
+        "authentication",
+        &vm,
+    )
+    .await;
+    assert_eq!(rs["payload"]["status"], "approved", "{rs}");
+
+    let (_, rs, _) = respond_with(
+        &h,
+        alice,
+        (57, 58),
+        &t2("respond"),
+        &t2("grant"),
+        "assertionMethod",
+        &vm,
+    )
+    .await;
+    assert_eq!(rs["payload"]["status"], "approved", "{rs}");
+
+    // respond/0.4 carries only grant/0.4: a grant 0.5 in it is refused, even
+    // signed for `authentication` as 0.5 requires.
+    let (_, rs, _) = respond_with(
+        &h,
+        alice,
+        (59, 60),
+        &t2("respond"),
+        GRANT_0_5,
+        "authentication",
+        &vm,
+    )
+    .await;
+    assert_ne!(rs["payload"]["status"], "approved", "{rs}");
+}
+
+/// VTI-KEY-235: a grant whose signer the service records as acting for an
+/// approver is refused, in every version, whatever its proof names.
+#[tokio::test]
+async fn vti_key_235_a_key_acting_for_an_approver_never_signs_a_grant() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let delegated = did_key(60);
+    let (mut h, _dir) = host_at(&[delegated.as_str()], true).await;
+    h.acting_keys.insert(delegated.clone());
+    let vm = format!("{delegated}#key-0");
+    for (seeds, respond_type, grant_type, purpose) in [
+        (
+            (61, 62),
+            RESPOND_0_5.to_string(),
+            GRANT_0_5.to_string(),
+            "authentication",
+        ),
+        ((63, 64), t2("respond"), t2("grant"), "assertionMethod"),
+    ] {
+        let (id, rs, _) = respond_with(
+            &h,
+            &delegated,
+            seeds,
+            &respond_type,
+            &grant_type,
+            purpose,
+            &vm,
+        )
+        .await;
+        assert_eq!(code(&rs), "auth/oob:notAuthorized", "{respond_type}: {rs}");
+        let rec = vti_oob_server::load::<Only>(&h.ks, &id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec.state, vti_oob_server::OobState::Declined);
+    }
 }

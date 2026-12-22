@@ -231,7 +231,11 @@ When adding a flow, add it here and a line to the root index.
   (`own_identity::session_secrets`) — never re-open a socket beside the old
   one, never keep a session a retired key authenticated. An ended session's
   copies stay dead too: every `TspTransport` taken from it refuses to send,
-  the inbound handlers check its end signal before replying, and its cached
+  the inbound handlers check its end signal before replying — a reply that
+  finds it ended (the answer to the very request that replaced the keys) is
+  held, unsealed, in `DIDCommBridge::held_replies` (bounded, ten-minute TTL)
+  and sealed, signed and sent by the next session
+  (`messaging::service::deliver_held_replies`), never on the old one — and its cached
   mediator token is invalidated, so nothing sends on the retired key's
   authorization (#3284 review); every teardown cancels the end signal, stops
   the ATM's authentication task and empties its copy of the own keys
@@ -470,11 +474,13 @@ When adding a flow, add it here and a line to the root index.
 - **Wire** (`POST /auth/` content-negotiates on the body shape; all paths
   converge on `vti_common::auth::handlers::handle_authenticate`):
   - **DI-signed Trust Task (canonical REST)** — a plain JSON
-    `auth/authenticate/0.4` document (or `0.3`, still served under its own
-    2,048-character `principal` bound; 0.4 admits 4,096, a post-quantum
-    `did:key` — trust-tasks-tf #1552; each version is parsed by its own
-    generated type, `trust_tasks::auth::AuthenticateRequest`; the SDK sends
-    0.4 and falls back to 0.3 on a 401 or unsupported answer) whose holder `eddsa-jcs-2022`
+    `auth/authenticate/0.5` document (or `0.4` / `0.3`, still served under
+    their own 4,096- and 2,048-character `principal` bounds; 0.4 admitted a
+    post-quantum `did:key` — trust-tasks-tf #1552 — and 0.5 admits 8,192, a
+    post-quantum `did:peer` — trust-tasks-tf #1648; `sessionKey` stays at
+    4,096; each version is parsed by its own generated type,
+    `trust_tasks::auth::AuthenticateRequest`; the SDK sends 0.5 and falls back
+    to 0.4, then 0.3, on a 401 or unsupported answer) whose holder `eddsa-jcs-2022`
     Data-Integrity proof *is* the authentication. No DIDComm packing /
     mediator needed, so a REST-only VTA (no `atm`) can authenticate. The
     proof's `verificationMethod` DID is the proven signer; `did:key`
@@ -857,8 +863,9 @@ When adding a flow, add it here and a line to the root index.
   base is refused (custodian, SDK producer and verifier alike). A signer
   DID longer than the version's response admits is `failedPrecondition` before
   anything is signed: 2,048 characters through 0.4 (an ML-DSA-65 or -87
-  `did:key` exceeds it), 4,096 at 0.5 (which every `did:key` that signs fits;
-  `operations::keys::SIGNER_DID_MAX_CHARS{,_THROUGH_0_4}`). Gated on `sign-document`
+  `did:key` exceeds it), 4,096 at 0.5 (which every `did:key` that signs fits),
+  8,192 at 0.6 (a post-quantum `did:peer`, trust-tasks-tf #1648;
+  `operations::keys::SIGNER_DID_MAX_CHARS{,_0_5,_THROUGH_0_4}`). Gated on `sign-document`
   **only**; never sign a document that names no signer or already has a proof,
   nor one that carries the member's authority — `auth/oob/{identify,grant}` or
   `auth/signing-key/authorize`, any version or host
@@ -981,10 +988,18 @@ When adding a flow, add it here and a line to the root index.
   `postureUnsupported` refusal names.
 - **Invariants to preserve**: the plan is `vta_key_roles::posture::plan`, pure;
   the service never trusts a serialised `RoleKeyChange` (the own identity's
-  apply recomputes it). The VTA's own DID is refused
-  (`vta/dids:ownIdentityPostureUnsupported`, naming
-  `own_raise::apply_own_role_change`); did:webs, level 3 and a level-1
-  raise are `postureUnsupported`. A TSP service under hybrid/pq gets one
+  apply recomputes it). The VTA's own DID moves in place only from
+  `classical` to `hybrid` (additive: nothing retired, the running VTA's keys
+  stay first in their roles, no session ends); once the entry applies it
+  loads the new ML-KEM-1024 and post-quantum TSP secrets
+  (`install_own_posture_keys`). Lowering it, `pq`, or `hybrid` while
+  `[crypto]` withholds the hybrid profile is
+  `vta/dids:ownIdentityPostureUnsupported`. The own ML-DSA-65
+  (`authentication`) and `mlkem768x25519` (`keyAgreement`) keys load
+  wherever the ML-KEM-1024 ones do — boot, the messaging session, a switch —
+  through `server::load_own_pq_tsp_secrets` (`self_keys::pq_tsp_keys`);
+  the messaging SDK signs and opens TSP with them only where the document
+  lists them. did:webs, level 3 and a level-1 raise are `postureUnsupported`. A TSP service under hybrid/pq gets one
   `mlkem768x25519` `messaging` key (keys/_shared/0.5 §10), derived on its own
   path under its own label and never from the X25519 secret (§10.4), named in
   every TSP service's `encryptionKey`; going classical retires it and drops a
@@ -1268,8 +1283,52 @@ When adding a flow, add it here and a line to the root index.
   `retiredAt`, list, head, deactivation; nothing signed) after re-checking the caller
   against the record's key name and trust context, and redelivers the kept list; a
   part-finished retirement resumes from the record and never signs a second final list
-  or entry (`RetrySafe`). `room_list_delivery` is the one retry owner for both the
-  list's deliveries and a hosted deactivation's publish (`republish_due`). A final
+  or entry (`RetrySafe`). `room_list_delivery` is the one retry owner for the list's
+  deliveries, a hosted deactivation's publish (`republish_due`) **and a part-finished
+  retirement** (`resume_due`, at boot and every sweep — no repeat needed): the record
+  keeps the request's `hosts` (`#[serde(default)]`; a record from before has none and
+  waits for a repeat) and `handed_off` (hosts whose delivery is retained or settled),
+  and both the request and the sweep run items 4 – 8 through one implementation,
+  `room_owner_retire::carry_on`, under `room_retirement::lock` (the sweep takes
+  `try_lock` and skips a busy room, `Resumed::Busy`) and the pass from `resume` — never
+  copy those steps. The final list is signed with `signing_key_record`, the stored id,
+  never `signing_key_id` (a name resolves against whoever asks: a later bare record of
+  that name, or the caller's namespace the sweep lacks), and `method_of_record` is
+  re-checked against the kept `verification_method` just before signing. The sweep signs
+  as an admin of exactly the **stored key record's** own context (`key_authority`, as
+  `acting_as` reads a persona's — never the record's `key_context` copy) and delivers as
+  the record's `persona`; never widen either. One it cannot sign (`Resumed::Unsignable`)
+  backs off with a `security_alert` warn and is never dropped; store hiccups are
+  `Pending`, no alert; `rooms.owner.retire.resumed` is audited only on a pass that moved
+  the record. A repeat delivers to its hosts plus every kept undelivered host
+  (`with_undelivered`), answering for its own. A delivery whose `retain_delivery` fails
+  is **not sent** (R2.1), and `carry_on` stops before item 6 (`Stopped::Undelivered`: the
+  request answers `taskFailed` with the deliveries in `details`, the sweep `Pending`) —
+  never send without a retained record, never deactivate before every kept host is
+  handed off. A host past `MAX_HOSTS` — or one whose `keep` failed, so not durably kept —
+  is not kept but is still attempted whenever its `retain_delivery` succeeds (that
+  delivery is its own retry owner); if the retain fails it is not sent, is answered
+  `unreachable` with a warning that nothing carries it on (repeat naming it), and never
+  holds the retirement back — waiting for a host no one carries on would protect nothing.
+  Such a host retained but not answered is redelivered by the sweeper after the
+  deactivation, and that host may refuse it. A repeat of a complete record answers from
+  the record (success, `unreachable` for such a host) and is audited as a repeat.
+  `details.deliveries` of a stopped item 5 holds the request's hosts, then every other
+  host delivered to whose outcome is `unreachable`. A deactivating entry that fails to
+  sign after the record is `taskFailed` (recorded, list signed and retained for every
+  host), never `notDeactivatable`, which says nothing was signed. Deactivation failures
+  are typed (`did_webvh::deactivation::deactivate_classified` →
+  `DeactivateFailure::{Store, Refused}`, classified at each `map_err`) — never classify by
+  message: only true reads and writes (the key store, the seed store, a KMS: an
+  `AppError::Internal` from derivation, `update::keys::derivation_failure`) are `Store` →
+  `Pending`; deterministic key failures — a seed generation whose archive no longer
+  decrypts (`vta_keys::seeds::UndecryptableSeedGeneration`, a key derivation error), a
+  refused path, a public-key hash — are `Refused` → parked with `security_alert`. A failure
+  inside `sign_next_as` cannot be told apart (the proof library wraps the oracle's error
+  into a string), so it stays `Unsignable`. `Pending` escalates from `info` to `warn` after
+  `PENDING_WARN_AFTER` (5) consecutive failures. Downgrade limit: `hosts` and
+  `handed_off` are skipped when empty, but a record holding them does not read in a
+  build before them (`deny_unknown_fields`). A final
   list that fails to sign after the record is `taskFailed` saying the retirement is
   recorded, never `noSigningKey`; every `noSigningKey` is one message, never saying
   a retirement exists. Keys: the signing key's record and every record under the

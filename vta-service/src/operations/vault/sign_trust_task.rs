@@ -1,4 +1,4 @@
-//! `vault/sign-trust-task/0.1` business logic — attach an `eddsa-jcs-2022`
+//! `vault/sign-trust-task` (0.1, 0.2 and 0.4) business logic — attach an `eddsa-jcs-2022`
 //! Data-Integrity proof to a Trust Task envelope, signing as the principal DID
 //! of a `did-self-issued` / `didcomm-peer` vault entry (P2.4).
 //!
@@ -60,8 +60,49 @@ pub enum SignTrustTaskError {
     ExpiresAtNotRfc3339 { value: String },
     /// `expiresAt` is in the past.
     Expired { value: String },
+    /// The envelope's type is signed for `assertionMethod`, and the principal
+    /// is a key-role identity, whose `assertionMethod` lists only its
+    /// `attestation` keys. This door may not sign with one: an `attestation`
+    /// key signs only material parsed as an attestation artefact under a
+    /// capability gating that (VTI-VTA-009), and a Trust Task document is
+    /// `operational` material (VTI-KEY-081). Refused before any key is
+    /// loaded, as a policy answer rather than a custody alert. Answered as
+    /// `policyDeny`, which the pinned 0.1 and 0.2 declare; the draft
+    /// sign-trust-task/0.4 (trust-tasks-tf #1652) moves it to `notSignable`,
+    /// and this follows when 0.4 is pinned.
+    AssertionMethodNeedsAttestationKey {
+        /// The envelope's `type`.
+        envelope_type: String,
+        /// The principal DID.
+        principal_did: String,
+    },
+    /// An approval signed for `authentication` (`auth/oob/grant/0.5`,
+    /// `auth/step-up/approve-response/0.8`, `task-consent/decision/0.3`) that
+    /// does not decline, on `vault/sign-trust-task/0.4` without item 7a user
+    /// verification bound to it (VTI-KEY-089). The handler verifies item 7a
+    /// before signing; this is the signer's own refusal should it be reached
+    /// without one. Answered `notSignable`, `userVerificationRequired`.
+    UserVerificationRequired {
+        /// The envelope's `type`.
+        envelope_type: String,
+    },
     /// Internal failure (key load, sign, serialise).
     App(AppError),
+}
+
+/// What vouches for an approval the vault signs for `authentication`
+/// (VTI-KEY-089: `auth/oob/grant/0.5`, `auth/step-up/approve-response/0.8`,
+/// `task-consent/decision/0.3`).
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum ApprovalUserVerification<'a> {
+    /// `vault/sign-trust-task` 0.1 and 0.2, which take no user verification:
+    /// such an approval is refused for every principal.
+    NotTaken,
+    /// `vault/sign-trust-task/0.4` item 7a: the principal's user verification
+    /// of this envelope, or `None` for an envelope that declines (which needs
+    /// none).
+    ItemSevenA(Option<&'a super::user_verification::VerifiedUserVerification>),
 }
 
 impl From<AppError> for SignTrustTaskError {
@@ -74,6 +115,7 @@ impl From<AppError> for SignTrustTaskError {
 /// attach an `eddsa-jcs-2022` proof signed as that principal.
 ///
 /// The caller has already gated capability + context scope + step-up.
+#[allow(clippy::too_many_arguments)]
 pub async fn sign_envelope(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
@@ -84,6 +126,42 @@ pub async fn sign_envelope(
     entry_context_id: &str,
     secret: &VaultSecret,
     unsigned_envelope: &Value,
+) -> Result<SignedEnvelope, SignTrustTaskError> {
+    sign_envelope_with_uv(
+        keys_ks,
+        imported_ks,
+        contexts_ks,
+        audit,
+        engine,
+        persona,
+        entry_context_id,
+        secret,
+        unsigned_envelope,
+        ApprovalUserVerification::NotTaken,
+    )
+    .await
+}
+
+/// [`sign_envelope`], with what vouches for an approval signed for
+/// `authentication` (`vault/sign-trust-task/0.4` item 7a, VTI-KEY-089). With
+/// [`ApprovalUserVerification::NotTaken`] it is [`sign_envelope`]; with
+/// [`ApprovalUserVerification::ItemSevenA`] such an approval is signed —
+/// with the principal's `operational` key where it separates its keys by role
+/// — only if the user verification binds this exact envelope, or the envelope
+/// declines. Every other check, custody gate and key choice is
+/// [`sign_envelope`]'s.
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_envelope_with_uv(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    engine: &crate::keys::engine::KeyEngine,
+    persona: crate::operations::persona::PersonaStores<'_>,
+    entry_context_id: &str,
+    secret: &VaultSecret,
+    unsigned_envelope: &Value,
+    approval_uv: ApprovalUserVerification<'_>,
 ) -> Result<SignedEnvelope, SignTrustTaskError> {
     // Only DID-anchored kinds carry a principal identity to sign as.
     let (principal_did, signing_key_id) = match secret {
@@ -116,17 +194,19 @@ pub async fn sign_envelope(
     }
     // The proof purpose is decided by the document type alone (VTI-KEY-022,
     // VTI-KEY-106): an operational document is signed for `authentication`,
-    // and only the approver/attestation types the registry names for
-    // `assertionMethod`. The requester has no say, so a relying party that
+    // and only the approval versions the registry names for `assertionMethod`
+    // are signed for it. The requester has no say, so a relying party that
     // refuses `assertionMethod` on operational tasks accepts what the vault
     // signs, and an operational document can never be passed off as an
-    // attestation.
-    let proof_purpose = envelope_obj
+    // attestation. A version of an approval task neither list names is
+    // refused rather than signed under a guessed relationship.
+    let document_type = envelope_obj
         .get("type")
         .and_then(|v| v.as_str())
         .and_then(|t| t.parse::<trust_tasks_rs::TypeUri>().ok())
-        .map(|t| vti_common::auth::purpose_for_document_type(&t))
         .ok_or(SignTrustTaskError::TypeNotTypeUri)?;
+    let proof_purpose = vti_common::auth::required_proof_purpose(&document_type)
+        .map_err(|e| AppError::Forbidden(format!("not signed: {e}")))?;
 
     if envelope_obj.contains_key("proof") {
         return Err(SignTrustTaskError::AlreadyProofed);
@@ -162,37 +242,104 @@ pub async fn sign_envelope(
         }
     }
 
+    // VTI-KEY-089: an approval by an identity at key level 2 or 3 is signed
+    // with its `operational` key, for `authentication`, in the versions that
+    // say so (grant 0.5, approve-response 0.8, decision 0.3), and only after a
+    // user-verification decision bound to that document. `vault/sign-trust-task`
+    // 0.1 / 0.2 cannot take one, so on those the versions are refused for
+    // every principal: signed with the operational key, receivers would accept
+    // them with no user verification. 0.4's item 7a takes one, verified by the
+    // handler; it is held to this exact envelope here. The `assertionMethod` versions (0.7, 0.2,
+    // grant 0.4) still sign for a level-1 principal; a key-role principal's
+    // `assertionMethod` key is an attestation key, refused below
+    // (`AssertionMethodNeedsAttestationKey`, VTI-KEY-081).
+    if vti_common::auth::is_approval_document_type(&document_type)
+        && proof_purpose != ProofPurpose::AssertionMethod
+    {
+        use super::user_verification::{Requirement, requirement};
+        match approval_uv {
+            ApprovalUserVerification::NotTaken => {
+                return Err(AppError::Forbidden(format!(
+                    "not signed: {document_type} is an approval signed for authentication, \
+                     which needs a user-verification decision bound to the document \
+                     (VTI-KEY-089) that vault/sign-trust-task 0.1 and 0.2 cannot take"
+                ))
+                .into());
+            }
+            // Item 7a: bound to exactly this envelope.
+            ApprovalUserVerification::ItemSevenA(Some(uv)) if uv.binds(unsigned_envelope) => {}
+            ApprovalUserVerification::ItemSevenA(None)
+                if requirement(unsigned_envelope) == Requirement::Declines => {}
+            ApprovalUserVerification::ItemSevenA(_) => {
+                return Err(SignTrustTaskError::UserVerificationRequired {
+                    envelope_type: document_type.to_string(),
+                });
+            }
+        }
+    }
+
     // A key-role identity publishes a different key for each purpose
     // (VTI-KEY-072): its `operational` key under `authentication`, its
     // `attestation` key under `assertionMethod`. An entry stores one key id, so
     // signing every document with it leaves one of the two purposes naming a
     // method the principal's document does not list for it, and a verifier
-    // refuses the proof (VTI-KEY-022). Where the principal is such an identity
-    // this agent holds, the purpose decides the key; the entry's own key is
-    // used for every other principal. Either way the key is held to the
-    // entry's context below (custody rule 7).
+    // refuses the proof (VTI-KEY-022). And the identity moves on after the
+    // entry is written: a rotation, a planned switch, a raise to level 2 retire
+    // the key it names (VTI-KEY-122, VTI-KEY-125, VTI-KEY-147). Where the
+    // principal is an identity this agent holds, its current document decides
+    // the key for the purpose; the entry's own key is used for every other
+    // principal. Either way the key is held to the entry's context, to general
+    // signing and to being in force below (custody rule 7, VTI-VTA-009).
     let relationship = match proof_purpose {
         ProofPurpose::AssertionMethod => crate::operations::persona::Relationship::AssertionMethod,
         _ => crate::operations::persona::Relationship::Authentication,
     };
-    let signing_key_id =
-        crate::operations::persona::role_key_id_for(persona, &principal_did, relationship)
-            .await?
-            .unwrap_or(signing_key_id);
+    let chosen =
+        super::entry_signing_key(persona, &principal_did, &signing_key_id, relationship).await?;
 
-    // Sign with the key in custody. The proof's verificationMethod kid IS the
-    // key record's id.
+    // Custody first (rule 7): a key outside the entry's context is refused,
+    // audited, whatever the purpose.
+    crate::operations::key_custody::require_referenced_key_in_scope(
+        keys_ks,
+        &chosen.key_id,
+        entry_context_id,
+        audit,
+        "internal:vault-sign-trust-task",
+        "vault-sign-trust-task",
+    )
+    .await?;
+    // A key-role identity's `assertionMethod` key is an `attestation` key,
+    // which this door never signs with (VTI-VTA-009, VTI-KEY-081). Say so
+    // before the role gate refuses it as a custody alert.
+    if relationship == crate::operations::persona::Relationship::AssertionMethod
+        && crate::operations::dids::role_keys::binding(keys_ks, &chosen.key_id)
+            .await?
+            .is_some_and(|b| b.role == "attestation")
+    {
+        return Err(SignTrustTaskError::AssertionMethodNeedsAttestationKey {
+            envelope_type: envelope_obj
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            principal_did,
+        });
+    }
+
+    // Sign with the key in custody. The proof names the method the
+    // principal's document lists the key under.
     let signer = super::load_entry_signer(
         keys_ks,
         imported_ks,
         contexts_ks,
         engine,
         audit,
-        &signing_key_id,
+        &chosen.key_id,
         entry_context_id,
         super::EntrySigningPurpose::SignTrustTask,
     )
-    .await?;
+    .await?
+    .with_verification_method(chosen.verification_method.clone());
     let proof = affinidi_data_integrity::DataIntegrityProof::sign(
         unsigned_envelope,
         &signer,
@@ -202,6 +349,15 @@ pub async fn sign_envelope(
     .map_err(|e| AppError::Internal(format!("DataIntegrityProof sign failed: {e}")))?;
     let proof_value = serde_json::to_value(&proof)
         .map_err(|e| AppError::Internal(format!("serialize proof: {e}")))?;
+    super::audit_entry_key_followed(
+        audit,
+        None,
+        entry_context_id,
+        &signing_key_id,
+        &chosen,
+        super::EntrySigningPurpose::SignTrustTask,
+    )
+    .await;
 
     // Attach the proof, preserving every other field byte-for-byte.
     let mut signed = unsigned_envelope.clone();

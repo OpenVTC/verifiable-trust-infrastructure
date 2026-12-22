@@ -119,9 +119,7 @@ impl NextStep {
             .find(|e| {
                 e.get("typeUri")
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(|t| {
-                        bare(t) == bare(crate::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7)
-                    })
+                    .is_some_and(names_step_up_approval)
             })
             .and_then(|e| e.get("hint"))
             .filter(|h| h.is_object())
@@ -154,10 +152,21 @@ impl NextStep {
     pub fn holds_for_approval_of(&self, request_type: &str) -> bool {
         self.asks_resubmission_of(request_type)
             || (self.continuation == Continuation::Resubmit
-                && self.expects.iter().any(|t| {
-                    bare(t) == bare(crate::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7)
-                }))
+                && self.expects.iter().any(|t| names_step_up_approval(t)))
     }
+}
+
+/// Whether `type_uri` names a version of `auth/step-up/approve-response` this
+/// SDK knows: 0.7, or 0.8, which a holder names beside it so that an approver
+/// at key level 2 or 3 is never asked only for a version it may not sign
+/// (VTI-KEY-234; approve-response/0.8 consumer item 6a).
+fn names_step_up_approval(type_uri: &str) -> bool {
+    [
+        crate::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_7,
+        crate::trust_tasks::TASK_AUTH_STEP_UP_APPROVE_RESPONSE_0_8,
+    ]
+    .iter()
+    .any(|v| bare(type_uri) == bare(v))
 }
 
 impl std::fmt::Display for NextStep {

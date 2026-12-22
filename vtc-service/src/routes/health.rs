@@ -198,6 +198,7 @@ pub struct DiagnosticsExt {
 /// What OpenVTC adds to the standard diagnostics payload.
 #[derive(Serialize, utoipa::ToSchema)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct OpenVtcDiagnostics {
     /// What the document-versus-binary comparison actually *means*, from
     /// [`transport_capability::findings_for_build`](crate::transport_capability::findings_for_build)
@@ -276,6 +277,12 @@ pub struct OpenVtcDiagnostics {
     /// after a key rotation or raise until the list is signed again. Derived
     /// at each look, so it goes `true` again once a signature lands (R6.2).
     pub status_lists: Vec<crate::status_list::publish::PublicationStatus>,
+    /// Whether the community's VTA is answering (decision D2): fed by every
+    /// exchange with it and by a prober, reported `unknown` once its last
+    /// reading is older than ten minutes (R6.2). At key assurance level 2 a
+    /// VTA that does not answer means nothing can be signed and the status
+    /// lists fall behind.
+    pub vta_link: crate::vta_link::health::VtaLinkReport,
 }
 
 /// Pending jobs scheduled for a later attempt after a failure.
@@ -516,6 +523,7 @@ pub(crate) async fn diagnostics(state: &AppState) -> Result<DiagnosticsResponse,
                 registry_drift,
                 backing_off,
                 status_lists: state.status_list_publication.report(),
+                vta_link: state.vta_link_health.report(),
             },
         },
     })

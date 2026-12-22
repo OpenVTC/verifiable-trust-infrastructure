@@ -2856,7 +2856,10 @@ pub struct ElectionChangedData {
     /// The election, by the identifier its manifest gives it.
     pub election_id: String,
     /// What happened: `created`, `parked`, `registered`, `registrationRefused`,
-    /// `closed`, `cancelled` or `certified`.
+    /// `closed`, `closedEarly`, `cancelled`, `certified` or `tombstoneRemoved`; and, when the
+    /// ballot box no longer holds a registered election, `registeringAgain` (the community sends
+    /// the registration again, before anything could be cast or kept) or
+    /// `ballotBoxLostElection` (it cannot, and an administrator is asked).
     pub change: String,
     /// The manifest's digest, multibase.
     #[serde(default, skip_serializing_if = "Option::is_none")]

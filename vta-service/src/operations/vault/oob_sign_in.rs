@@ -196,6 +196,12 @@ pub use vti_specs::auth::oob::grant::v0_4::OobPurpose as GrantPurposeV0_4;
 /// `auth/oob/grant/0.4` payload: `grant/0.3`'s with a required `purpose`;
 /// `sessionEndsAt` is `login` only, and `aclScope` `deviceEnrol` only.
 pub use vti_specs::auth::oob::grant::v0_4::Payload as GrantPayloadV0_4;
+/// The purpose a `grant/0.5` states.
+pub use vti_specs::auth::oob::grant::v0_5::OobPurpose as GrantPurposeV0_5;
+/// `auth/oob/grant/0.5` payload: `grant/0.4`'s, the grant signed for
+/// `authentication` (`respond/0.5`), which the vault signs only through
+/// `vault/sign-trust-task/0.4` and its item 7a user verification.
+pub use vti_specs::auth::oob::grant::v0_5::Payload as GrantPayloadV0_5;
 /// `auth/oob/identify/0.1` payload, generated from the specification. Its
 /// newtypes enforce the schema's patterns (`requestId`, `approverKey`,
 /// `enteredNumber`) when the payload is parsed.
@@ -223,9 +229,40 @@ struct GrantFields {
 
 impl GrantFields {
     /// Read a grant's payload as the version `minor` of `auth/oob/grant` it
-    /// says it is (3 or 4; [`classify`] admits no other).
+    /// says it is (3 or 4; and 5 on `vault/sign-trust-task/0.4`).
     fn read(payload: Value, minor: u32) -> Result<Self, OobError> {
         let bad = |e: serde_json::Error| OobError::DocumentInvalid(format!("grant payload: {e}"));
+        if minor == 5 {
+            // `grant/0.4`'s payload, read through 0.5's own generated type.
+            let p: GrantPayloadV0_5 = serde_json::from_value(payload).map_err(bad)?;
+            if p.purpose != GrantPurposeV0_5::Login {
+                return Err(OobError::DocumentInvalid(format!(
+                    "a grant for purpose '{}' is not signed: this VTA signs sign-in grants \
+                     (purpose 'login') only, and does not serve device enrolment",
+                    p.purpose
+                )));
+            }
+            if p.acl_scope.is_some() {
+                return Err(OobError::DocumentInvalid(
+                    "aclScope is for deviceEnrol only; a login grant must not carry it".into(),
+                ));
+            }
+            let ends = p.session_ends_at.ok_or_else(|| {
+                OobError::DocumentInvalid("a login grant must carry sessionEndsAt".into())
+            })?;
+            return Ok(Self {
+                request_id: p.request_id.to_string(),
+                session_key: p.session_key.to_string(),
+                approver_key: p.approver_key.to_string(),
+                origin: p.origin.to_string(),
+                context_digest: p.context_digest.to_string(),
+                not_after: u64::try_from(crate::clock::unix_secs(ends.system_time())).unwrap_or(0),
+                signing_scope: p
+                    .signing_scope
+                    .map(|s| s.iter().map(|f| f.to_string()).collect())
+                    .unwrap_or_default(),
+            });
+        }
         if minor == 4 {
             let p: GrantPayloadV0_4 = serde_json::from_value(payload).map_err(bad)?;
             if p.purpose != GrantPurposeV0_4::Login {
@@ -389,6 +426,12 @@ pub enum OobError {
     /// The persona's DID document does not authorise the signing key for
     /// `assertionMethod`, so the service could not accept the grant.
     AssertionMethodMissing,
+    /// The principal is a key-role identity: the key its document lists under
+    /// `assertionMethod`, which a grant is signed for, is an `attestation`
+    /// key, and a vault entry never signs with one (VTI-VTA-009, VTI-KEY-081).
+    /// Refused before the UV decision is checked, so no approval is spent and
+    /// no id burned.
+    AssertionMethodNeedsAttestationKey,
     /// Storage or configuration failure.
     App(AppError),
 }
@@ -481,6 +524,17 @@ impl OobError {
                 "the persona's DID document does not list its signing key under \
                  assertionMethod, so no service can accept a grant it signs; add the key to \
                  assertionMethod"
+                    .into(),
+            ),
+            // `policyDeny`, which the pinned sign-trust-task 0.1 and 0.2
+            // declare. The draft 0.4 (trust-tasks-tf #1652) moves this refusal
+            // to `notSignable`; this follows when 0.4 is pinned.
+            OobError::AssertionMethodNeedsAttestationKey => (
+                "policyDeny",
+                "the persona is a key-role identity (key assurance level 2 or higher): a grant \
+                 is signed for assertionMethod, which lists only its attestation keys, and a \
+                 vault entry never signs with an attestation key (VTI-VTA-009, VTI-KEY-081). \
+                 Approve with an identity at level 1, or with a client that holds its own key"
                     .into(),
             ),
             OobError::App(e) => ("internal", e.to_string()),
@@ -580,6 +634,13 @@ pub struct OobDeps<'a> {
 /// (another version, a `#response`, a `#request` spelling, `claim`,
 /// `respond`, …) is refused rather than signed unattended.
 pub fn classify(envelope: &Value) -> Result<Option<OobDocument>, OobError> {
+    classify_with(envelope, false)
+}
+
+/// [`classify`], admitting `auth/oob/grant/0.5` too when `grant_v0_5`: the
+/// grant signed for `authentication`, which only `vault/sign-trust-task/0.4`
+/// signs, on its item 7a user verification (VTI-KEY-089).
+fn classify_with(envelope: &Value, grant_v0_5: bool) -> Result<Option<OobDocument>, OobError> {
     let Some(type_uri) = envelope
         .get("type")
         .and_then(Value::as_str)
@@ -604,7 +665,9 @@ pub fn classify(envelope: &Value) -> Result<Option<OobDocument>, OobError> {
     }
     if identify.iter().any(|u| u.as_ref() == Some(&type_uri)) {
         Ok(Some(OobDocument::Identify))
-    } else if grant.iter().any(|u| u.as_ref() == Some(&type_uri)) {
+    } else if grant.iter().any(|u| u.as_ref() == Some(&type_uri))
+        || (grant_v0_5 && TypeUri::canonical(GRANT_SLUG, 0, 5).ok().as_ref() == Some(&type_uri))
+    {
         Ok(Some(OobDocument::Grant))
     } else {
         Err(OobError::UnsupportedType)
@@ -654,6 +717,11 @@ fn grant_digest_bytes(unsigned_grant: &Value) -> Result<[u8; 32], AppError> {
 /// On success for a grant, the grant `id` is already recorded as signed: a
 /// grant that passes here is never signed a second time, even if this
 /// signature then fails (the wallet builds a new grant).
+///
+/// A grant's key is checked against the persona's document as the entry
+/// names it. [`authorize_with_key`] takes the key the vault will actually sign
+/// with, which follows the persona's rotations; the vault's own door uses
+/// that.
 #[allow(clippy::too_many_arguments)]
 pub async fn authorize(
     deps: &OobDeps<'_>,
@@ -664,7 +732,123 @@ pub async fn authorize(
     payload_ext: Option<&Value>,
     now: SystemTime,
 ) -> Result<Option<OobAuthorization>, OobError> {
-    let Some(document) = classify(envelope)? else {
+    authorize_with_key(
+        deps,
+        None,
+        device_did,
+        entry,
+        secret,
+        envelope,
+        payload_ext,
+        now,
+    )
+    .await
+}
+
+/// The key a grant will be signed with, as the vault chose it for
+/// `assertionMethod` (`operations::vault::entry_signing_key`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GrantKey {
+    /// The verification method the proof will name.
+    pub verification_method: String,
+    /// Whether the key is bound to the persona's `attestation` role: a grant
+    /// as a key-role identity, which the vault does not sign.
+    pub attestation_role: bool,
+}
+
+impl GrantKey {
+    /// A grant key.
+    pub fn new(verification_method: impl Into<String>, attestation_role: bool) -> Self {
+        Self {
+            verification_method: verification_method.into(),
+            attestation_role,
+        }
+    }
+}
+
+/// [`authorize`], with the key the grant will be signed with. A grant whose
+/// key is an `attestation` key is refused before its UV decision is checked —
+/// no approval spent, no id burned — and the persona's document must list
+/// `grant_key` (not the entry's stored key) under `assertionMethod`. `None`:
+/// the entry's stored key, as [`authorize`].
+#[allow(clippy::too_many_arguments)]
+pub async fn authorize_with_key(
+    deps: &OobDeps<'_>,
+    grant_key: Option<&GrantKey>,
+    device_did: &str,
+    entry: &VaultEntry,
+    secret: &VaultSecret,
+    envelope: &Value,
+    payload_ext: Option<&Value>,
+    now: SystemTime,
+) -> Result<Option<OobAuthorization>, OobError> {
+    authorize_inner(
+        deps,
+        grant_key,
+        device_did,
+        entry,
+        secret,
+        envelope,
+        payload_ext,
+        None,
+        now,
+    )
+    .await
+}
+
+/// [`authorize_with_key`] for `vault/sign-trust-task/0.4`, which also signs
+/// `auth/oob/grant/0.5`: a grant signed for `authentication`, with the
+/// persona's `operational` key at key level 2 or 3 (VTI-KEY-089). Its user
+/// verification is item 7a's, verified by the caller
+/// ([`super::user_verification::verify`]) and passed as `uv`: `None` only for
+/// a grant that declines. Every other rule of a grant applies to it as to
+/// `grant/0.4` — the exact shape, an enrolled device, the entry's principal
+/// and target, `login` only, a never-reused id. The identify, the grants 0.3
+/// and 0.4 and the key authorization are gated exactly as by
+/// [`authorize_with_key`].
+#[allow(clippy::too_many_arguments)]
+pub async fn authorize_v0_4(
+    deps: &OobDeps<'_>,
+    grant_key: Option<&GrantKey>,
+    device_did: &str,
+    entry: &VaultEntry,
+    secret: &VaultSecret,
+    envelope: &Value,
+    payload_ext: Option<&Value>,
+    uv: Option<&super::user_verification::VerifiedUserVerification>,
+    now: SystemTime,
+) -> Result<Option<OobAuthorization>, OobError> {
+    authorize_inner(
+        deps,
+        grant_key,
+        device_did,
+        entry,
+        secret,
+        envelope,
+        payload_ext,
+        Some(uv),
+        now,
+    )
+    .await
+}
+
+/// The gate. `item_7a` is `Some` on `vault/sign-trust-task/0.4`, carrying the
+/// item 7a user verification for a `grant/0.5` (`None` inside when there is
+/// none); `None` on 0.1 / 0.2, which do not sign `grant/0.5`.
+#[allow(clippy::too_many_arguments)]
+async fn authorize_inner(
+    deps: &OobDeps<'_>,
+    grant_key: Option<&GrantKey>,
+    device_did: &str,
+    entry: &VaultEntry,
+    secret: &VaultSecret,
+    envelope: &Value,
+    payload_ext: Option<&Value>,
+    item_7a: Option<Option<&super::user_verification::VerifiedUserVerification>>,
+    now: SystemTime,
+) -> Result<Option<OobAuthorization>, OobError> {
+    let Some(document) = classify_with(envelope, item_7a.is_some())? else {
         return Ok(None);
     };
     // Shapes the ordinary path refuses with its own codes: let it.
@@ -745,31 +929,67 @@ pub async fn authorize(
         OobDocument::Grant => {
             let p = GrantFields::read(payload, minor)?;
             check_grant(&p, now)?;
-            let grant_ctx = GrantContext {
-                replay_key: grant_replay_key(&envelope_id),
-                persona: &principal,
-                origin: &p.origin,
-                not_after: p.not_after,
-                authorized_did: None,
+            let uv = if minor == 5 {
+                // `grant/0.5`, on `vault/sign-trust-task/0.4` only: signed for
+                // `authentication`, so its user verification is item 7a's,
+                // bound to exactly this unsigned grant (VTI-KEY-089).
+                match item_7a.flatten() {
+                    Some(v) if v.binds(envelope) => Some(UvApproval {
+                        kind: v.kind(),
+                        signer: v.signer().to_string(),
+                        decision_id: v.decision_id().to_string(),
+                        digest: v.digest_multibase(),
+                        remote_grant: None,
+                    }),
+                    Some(_) => {
+                        return Err(OobError::UvInvalid(
+                            "the user verification approves another envelope".into(),
+                        ));
+                    }
+                    None if super::user_verification::requirement(envelope)
+                        == super::user_verification::Requirement::Declines =>
+                    {
+                        None
+                    }
+                    None => return Err(OobError::UvRequired),
+                }
+            } else {
+                // Before the UV decision: nothing below may be spent or burned
+                // for a grant this door will not sign.
+                if grant_key.is_some_and(|k| k.attestation_role) {
+                    return Err(OobError::AssertionMethodNeedsAttestationKey);
+                }
+                let grant_ctx = GrantContext {
+                    replay_key: grant_replay_key(&envelope_id),
+                    persona: &principal,
+                    origin: &p.origin,
+                    not_after: p.not_after,
+                    authorized_did: None,
+                };
+                let uv = verify_uv_decision(
+                    deps,
+                    device_did,
+                    binding,
+                    envelope,
+                    payload_ext,
+                    &grant_ctx,
+                    now,
+                )
+                .await?;
+                check_assertion_method(deps, &principal, secret, grant_key).await?;
+                spend_remote_approval(deps, device_did, &uv, now).await?;
+                Some(uv)
             };
-            let uv = verify_uv_decision(
-                deps,
-                device_did,
-                binding,
-                envelope,
-                payload_ext,
-                &grant_ctx,
-                now,
-            )
-            .await?;
-            check_assertion_method(deps, &principal, secret).await?;
-            spend_remote_approval(deps, device_did, &uv, now).await?;
+            let digest = match &uv {
+                Some(uv) => uv.digest.clone(),
+                None => grant_digest(envelope)?,
+            };
             // Last, so a refusal above never burns the id. One signature per
             // grant id, ever (base design §11 item 3).
             let marker = json!({
                 "grantId": envelope_id,
                 "requestId": p.request_id,
-                "digest": uv.digest,
+                "digest": digest,
                 "device": device_did,
                 "signedAt": crate::clock::rfc3339_offset(now),
                 "notAfter": p.not_after,
@@ -778,7 +998,7 @@ pub async fn authorize(
             if !deps.task_consent_ks.insert_if_absent(key, &marker).await? {
                 return Err(OobError::Replayed);
             }
-            (p.request_id.to_string(), Some(uv))
+            (p.request_id.to_string(), uv)
         }
         OobDocument::KeyAuthorization => {
             let terms = check_key_authorization(&payload, &principal, now)?;
@@ -1478,6 +1698,11 @@ async fn check_pin(
                 PinRefusal::NotAPin => OobError::App(AppError::Internal(
                     "the stored PIN verifier is unreadable".into(),
                 )),
+                PinRefusal::SaltReused => OobError::UvInvalid(
+                    "this PIN's salt is not registered to this device (another enrolment holds it, or it was never claimed), so it is no longer accepted; \
+                     enrol a new PIN"
+                        .into(),
+                ),
                 PinRefusal::App(e) => OobError::App(e),
             })
         }
@@ -1748,14 +1973,23 @@ pub(crate) async fn verify_passkey(
 /// (VTI-KEY-022). Checked against the locally hosted `did:webvh` log; a
 /// `did:key` authorises its key for every purpose; any other DID is not ours
 /// to read, and the service checks it.
+///
+/// The key checked is the one the grant will be signed with (`grant_key`),
+/// which follows the persona's rotations; the entry's stored key only where
+/// none is given.
 async fn check_assertion_method(
     #[cfg_attr(not(feature = "webvh"), allow(unused_variables))] deps: &OobDeps<'_>,
     principal: &str,
     secret: &VaultSecret,
+    grant_key: Option<&GrantKey>,
 ) -> Result<(), OobError> {
-    let signing_key_id = match secret {
-        VaultSecret::DidSelfIssued { signing_key_id, .. }
-        | VaultSecret::DidcommPeer { signing_key_id, .. } => signing_key_id,
+    let signing_key_id = match (grant_key, secret) {
+        (Some(k), _) => k.verification_method.as_str(),
+        (
+            None,
+            VaultSecret::DidSelfIssued { signing_key_id, .. }
+            | VaultSecret::DidcommPeer { signing_key_id, .. },
+        ) => signing_key_id.as_str(),
         _ => return Ok(()),
     };
     if principal.starts_with("did:key:") {

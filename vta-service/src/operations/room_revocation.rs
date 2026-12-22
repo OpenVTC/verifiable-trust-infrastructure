@@ -72,6 +72,33 @@ pub struct OutstandingDelivery {
     pub persona: String,
 }
 
+/// A delivery record that fails to write, for a test of what its caller does then.
+#[cfg(test)]
+pub(crate) mod test_faults {
+    use std::collections::HashSet;
+    use std::sync::{LazyLock, Mutex};
+
+    static RETAIN_FAILS: LazyLock<Mutex<HashSet<String>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+
+    /// Every [`retain_delivery`](super::retain_delivery) for `room_id` fails while `fail`.
+    pub(crate) fn fail_retain(room_id: &str, fail: bool) {
+        let mut set = RETAIN_FAILS.lock().unwrap_or_else(|p| p.into_inner());
+        if fail {
+            set.insert(room_id.to_string());
+        } else {
+            set.remove(room_id);
+        }
+    }
+
+    pub(super) fn retain_fails(room_id: &str) -> bool {
+        RETAIN_FAILS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(room_id)
+    }
+}
+
 /// Retain `delivery` durably — **before** the delivery it stands for is attempted, so a
 /// process that dies mid-delivery leaves the record for the redelivery sweeper rather than a
 /// host silently serving the room without its withdrawals.
@@ -79,6 +106,12 @@ pub async fn retain_delivery(
     groups: &KeyspaceHandle,
     delivery: &OutstandingDelivery,
 ) -> Result<(), AppError> {
+    #[cfg(test)]
+    if test_faults::retain_fails(&delivery.room_id) {
+        return Err(AppError::Internal(
+            "a delivery record could not be written (test fault)".into(),
+        ));
+    }
     groups
         .insert(delivery_key(&delivery.room_id, &delivery.host), delivery)
         .await?;

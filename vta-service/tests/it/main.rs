@@ -24,6 +24,7 @@ mod attestation_door_census;
 mod audit_sink;
 mod auth_authcrypt_sender_binding;
 mod auth_flow;
+mod authcrypt_only_census;
 mod authenticate_trust_task;
 mod client_round_trip;
 mod context_reprovision;

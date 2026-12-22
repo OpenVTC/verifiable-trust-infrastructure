@@ -546,17 +546,25 @@ impl vti_trust_task_server::SpineHooks for VtcSpine<'_> {
     ) -> Option<TrustTaskOutcome> {
         let state = self.state;
         // A delegated signing key is an operational credential, never an
-        // approver's attestation (auth/signing-key/enroll item 7): no approval
-        // is accepted under its proof, whatever its state.
+        // approver's own (auth/signing-key/enroll item 7): no approval is
+        // accepted under its proof, whatever its state. VTI-KEY-235: that holds
+        // for every key this community records as acting for someone — a
+        // console signing key or a portal sign-in key — in every version,
+        // whatever relationship the proof names; from approve-response 0.8 and
+        // decision 0.3 the approver signs for `authentication` as such a key
+        // does, so only this record tells them apart.
         if helpers::is_approval_type(type_uri) {
-            match crate::acl::console_key::get_delegation(&state.console_keys_ks, signer).await {
-                Ok(None) => {}
-                // approve-response 0.7 names this case (consumer item 1a): a
-                // delegated key's proof never establishes an approver —
+            match helpers::acts_for_approver(state, signer).await {
+                Ok(false) => {}
+                // approve-response 0.7 and 0.8 name this case (consumer item
+                // 1a): a delegated key's proof never establishes an approver —
                 // `subjectMismatch`, whatever the evidence, before the pending
                 // step-up is looked up. Same refusal, at the same point; only
                 // the code is the task's own.
-                Ok(Some(_)) if type_uri == STEP_UP_APPROVE_RESPONSE_TYPE => {
+                Ok(true)
+                    if type_uri == STEP_UP_APPROVE_RESPONSE_TYPE
+                        || type_uri == STEP_UP_APPROVE_RESPONSE_V0_8_TYPE =>
+                {
                     return Some(reject_with_code(
                         doc,
                         helpers::extended_code(
@@ -568,7 +576,7 @@ impl vti_trust_task_server::SpineHooks for VtcSpine<'_> {
                         None,
                     ));
                 }
-                Ok(Some(_)) => {
+                Ok(true) => {
                     return Some(reject_with(
                         doc,
                         RejectReason::PermissionDenied {
@@ -977,6 +985,14 @@ pub(crate) const ACL_REVOKE_TYPE: &str =
 /// the subject's own DID signs. 0.4 and 0.6 are no longer served.
 pub(crate) const STEP_UP_APPROVE_RESPONSE_TYPE: &str =
     <step_up_approve_response::Payload as trust_tasks_rs::Payload>::TYPE_URI;
+
+/// `auth/step-up/approve-response/0.8` — 0.7 with the approver's proof made
+/// for `authentication`: the version an approver at key level 2 or 3 signs
+/// with its `operational` key (VTI-KEY-089). Served beside 0.7 by the same
+/// handler (VTI-KEY-234); the spine's approval verifier picks the relationship
+/// by version.
+pub(crate) const STEP_UP_APPROVE_RESPONSE_V0_8_TYPE: &str =
+    <vti_specs::auth::step_up::approve_response::v0_8::Payload as trust_tasks_rs::Payload>::TYPE_URI;
 
 /// `vtc/join-requests/submit:presentationInvalid` — the presentation is not
 /// the applicant's own.

@@ -381,6 +381,109 @@ pub fn ml_kem_keys_of(
         .collect()
 }
 
+/// The post-quantum TSP keys of the VTA's own document (`keys/_shared/0.5`
+/// §10, `vta/dids/_shared/0.5` §21.3): every ML-DSA-65 key under
+/// `authentication`, which signs TSP, and every `mlkem768x25519` key under
+/// `keyAgreement`, which opens hybrid TSP. Named as [`ml_kem_keys`] names its
+/// keys. The messaging SDK uses the first of each it holds the secret of, and
+/// only those the document lists, so these are loaded wherever the
+/// ML-KEM-1024 keys are (`server::load_own_pq_tsp_secrets`). Empty for a
+/// `did:key` VTA and for one whose document is not held locally.
+pub async fn pq_tsp_keys(
+    vta_did: &str,
+    webvh_ks: Option<&KeyspaceHandle>,
+    webs_ks: Option<&KeyspaceHandle>,
+) -> Vec<SelfKey> {
+    if vta_did.starts_with("did:key:") {
+        return Vec::new();
+    }
+    let key_record_did = key_record_did_for(vta_did, webvh_ks).await;
+    let Some(document) = own_document(&key_record_did, webvh_ks, webs_ks).await else {
+        return Vec::new();
+    };
+    pq_tsp_keys_of(vta_did, &key_record_did, &document)
+}
+
+/// [`pq_tsp_keys`] over a document already read.
+pub fn pq_tsp_keys_of(
+    vta_did: &str,
+    key_record_did: &str,
+    document: &serde_json::Value,
+) -> Vec<SelfKey> {
+    use vta_sdk::keys::KeyType;
+    [
+        ("authentication", KeyType::MlDsa65),
+        ("keyAgreement", KeyType::MlKem768X25519),
+    ]
+    .into_iter()
+    .flat_map(|(relationship, key_type)| method_ids_of_type(document, relationship, key_type))
+    .filter_map(|id| node_keys::fragment(&id).map(str::to_string))
+    .filter(|fragment| !fragment.is_empty())
+    .map(|fragment| SelfKey {
+        record_id: format!("{key_record_did}#{fragment}"),
+        vm_id: format!("{vta_did}#{fragment}"),
+    })
+    .collect()
+}
+
+/// The ids of the methods `document` lists under `relationship` whose
+/// Multikey is a `key_type` key: a reference is read from
+/// `verificationMethod` (a relative one, `#x`, matches an id ending in it),
+/// an embedded method from the relationship itself.
+fn method_ids_of_type(
+    document: &serde_json::Value,
+    relationship: &str,
+    key_type: vta_sdk::keys::KeyType,
+) -> Vec<String> {
+    use serde_json::Value;
+    let methods = document
+        .get("verificationMethod")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let is_type = |method: &Value| {
+        method
+            .get("publicKeyMultibase")
+            .and_then(Value::as_str)
+            .and_then(vta_sdk::keys::KeyType::from_public_multibase)
+            .is_some_and(|t| t == key_type)
+    };
+    document
+        .get(relationship)
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|entry| match entry {
+            Value::String(reference) => methods
+                .iter()
+                .find(|m| {
+                    m.get("id").and_then(Value::as_str).is_some_and(|id| {
+                        id == reference || (reference.starts_with('#') && id.ends_with(reference))
+                    })
+                })
+                .filter(|m| is_type(m))
+                .map(|_| reference.clone()),
+            Value::Object(_) if is_type(entry) => {
+                entry.get("id").and_then(Value::as_str).map(str::to_string)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// [`pq_tsp_keys`] for the running service.
+pub async fn pq_tsp_keys_from_state(
+    state: &crate::server::AppState,
+    vta_did: &str,
+) -> Vec<SelfKey> {
+    #[cfg(feature = "webvh")]
+    let webvh_ks = Some(&state.webvh_ks);
+    #[cfg(not(feature = "webvh"))]
+    let webvh_ks = None;
+    pq_tsp_keys(vta_did, webvh_ks, Some(&state.webs_ks)).await
+}
+
 /// [`ml_kem_keys`] for the running service.
 pub async fn ml_kem_keys_from_state(
     state: &crate::server::AppState,

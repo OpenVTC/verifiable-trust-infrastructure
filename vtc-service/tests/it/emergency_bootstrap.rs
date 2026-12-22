@@ -439,6 +439,7 @@ async fn build_fixture(public_url: Option<&str>) -> Fixture {
             vta_sdk::key_assurance::KeyAssuranceLevel::SingleKey,
         ),
         status_list_publication: Default::default(),
+        vta_link_health: Default::default(),
         audit_ks,
         audit_key_ks,
         audit_checkpoint_ks,

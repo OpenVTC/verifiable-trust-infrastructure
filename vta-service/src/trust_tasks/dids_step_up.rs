@@ -9,9 +9,10 @@
 //! - **no `previewId`**: the plan is computed and stored as for a dry run, and
 //!   the next step's one entry names the task itself, with the dry run's
 //!   `#response` payload as its hint ([`hold_with_preview`]);
-//! - **a live `previewId`, not yet approved**: the next step's one entry names
-//!   `approve-response/0.7`, with an `approve-request/0.6` payload as its hint —
-//!   `boundTo` the plan, no `sessionId` ([`hold_for_step_up`]).
+//! - **a live `previewId`, not yet approved**: the next step's two entries name
+//!   `approve-response/0.7` and `0.8` (0.8 item 6a, VTI-KEY-234), each with the
+//!   same `approve-request/0.6` payload as its hint — `boundTo` the plan, no
+//!   `sessionId` ([`hold_for_step_up`]).
 //!
 //! The approver's answer is consumed by `step_up::handle_approve_response`,
 //! which hands a plan-bound one to [`answer`]: it marks the plan approved, or
@@ -27,6 +28,7 @@ use vta_key_roles::plan::{Plan, step_up_binding};
 use vti_common::auth::step_up::{PendingStepUp, new_pending_step_up, store_pending_step_up};
 use vti_specs::auth::step_up::approve_request::v0_6 as approve_request;
 use vti_specs::auth::step_up::approve_response::v0_7 as approve_response;
+use vti_specs::auth::step_up::approve_response::v0_8 as approve_response_v0_8;
 
 use crate::audit::audit;
 use crate::operations::dids::plans::{MarkOutcome, PlanStore};
@@ -205,8 +207,16 @@ pub(crate) async fn hold_for_step_up(
     next_step(
         doc,
         json!({
+            // approve-response/0.8 item 6a, VTI-KEY-234: the entries are
+            // alternatives, and 0.8 is named beside 0.7 with the same hint, so
+            // an approver at key level 2 or 3 — who may sign only 0.8 — is
+            // never asked only for a version it cannot sign.
             "expects": [{
                 "typeUri": <approve_response::Payload as trust_tasks_rs::Payload>::TYPE_URI,
+                "reason": "a step-up bound to this change's preview is required",
+                "hint": hint,
+            }, {
+                "typeUri": <approve_response_v0_8::Payload as trust_tasks_rs::Payload>::TYPE_URI,
                 "reason": "a step-up bound to this change's preview is required",
                 "hint": hint,
             }],

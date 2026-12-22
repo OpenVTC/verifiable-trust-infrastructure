@@ -384,7 +384,8 @@ pub const WORKFLOWS: &[Workflow] = &[
             Step {
                 task: "vtc/elections/show",
                 what: "Follow it: whether the ballot box has registered it, the schedule, the \
-                       tickets issued, and later the result. `vtc/elections/list` lists them.",
+                       tickets issued, whether the ballot box is answering (`ballotBox`), and \
+                       later the result. `vtc/elections/list` lists them.",
                 parks: None,
             },
             Step {

@@ -2925,6 +2925,11 @@ async fn verify_evidence(
             }
             Ok(format!("approverSigned:{}", verified.approver_did()))
         }
+        // decision/0.3 consumer item 7: a `pin` proof is accepted only by an
+        // executor that holds a PIN verifier enrolled for the signer. This
+        // community enrols none, so it is refused unchecked; the proof is
+        // neither logged nor kept.
+        Some("pin") => Err(DecisionError::EvidenceInvalid("pinNotEnrolled")),
         _ => Err(DecisionError::EvidenceInvalid("unknownKind")),
     }
 }
@@ -3109,6 +3114,9 @@ pub(crate) async fn list(
             // session, for as long as it is in effect — this is the signed
             // read every console page makes.
             "singleAdminMode": admin_consent::single_admin_mode(state).await,
+            // Decision D2: whether the community's VTA answers, and how far the
+            // status lists are behind — `critical` at key assurance level 2.
+            "vtaLink": crate::vta_link::health::attention(state).await,
         }),
     })
 }
@@ -4382,6 +4390,13 @@ pub(crate) async fn sign_requests(
             "Approving asks the community's VTA again to retire the removed room \
              (`rooms/owner/retire`): deactivate its DID and destroy its keys; declining dismisses \
              this item and the community keeps asking by itself.",
+        ),
+        Act::ElectionBallotBoxReview => (
+            "electionBallotBoxReview",
+            json!({ "electionId": rec.subject }),
+            "Approving asks the election's ballot box again now (a refused registration is \
+             delivered again); declining dismisses this item, and the community keeps asking by \
+             itself.",
         ),
         Act::DirectAdmission => (
             "memberAdmission",

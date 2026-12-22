@@ -25,7 +25,9 @@
 
 use serde_json::Value;
 use trust_tasks_rs::TrustTask;
+#[allow(deprecated)] // 0.4, superseded by 0.5: what `sign_authenticate_doc` signs
 use vti_specs::auth::authenticate::v0_4 as authenticate;
+use vti_specs::auth::authenticate::v0_5 as authenticate_v5;
 use vti_specs::auth::challenge::v0_1 as challenge;
 use vti_specs::auth::refresh::v0_2 as refresh;
 
@@ -156,8 +158,10 @@ pub async fn sign_authenticate_doc_v0_3(
 /// [`sign_authenticate_doc`] for a holder of any DID method: the proof is
 /// made with `key` — a proof set when it holds an ML-DSA-65 key
 /// ([`trust_task_sign::HolderKey::with_ml_dsa_65`]) — and `issuer` is its DID.
-/// `type_uri` is [`TASK_AUTH_AUTHENTICATE_0_4`] or
-/// [`TASK_AUTH_AUTHENTICATE_0_3`].
+/// `type_uri` is [`crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5`],
+/// [`TASK_AUTH_AUTHENTICATE_0_4`] or [`TASK_AUTH_AUTHENTICATE_0_3`]; the
+/// payload (`challenge`, `sessionId`) is the same at each, and at 0.5 it is
+/// built by 0.5's own generated type.
 pub async fn sign_authenticate_doc_with(
     type_uri: &str,
     key: &trust_task_sign::HolderKey,
@@ -165,10 +169,36 @@ pub async fn sign_authenticate_doc_with(
     challenge: &str,
     session_id: &str,
 ) -> Result<String, AuthDiError> {
-    let payload = authenticate_payload(challenge, session_id)?;
+    let payload = if type_uri == crate::trust_tasks::TASK_AUTH_AUTHENTICATE_0_5 {
+        authenticate_payload_v0_5(challenge, session_id)?
+    } else {
+        authenticate_payload(challenge, session_id)?
+    };
     Ok(trust_task_sign::build_signed_with(type_uri, payload, key, vta_did).await?)
 }
 
+/// The `auth/authenticate/0.5` payload: 0.4's, with `principal` admitting
+/// 8,192 characters (trust-tasks-tf #1648). This builder sets neither
+/// `principal` nor `sessionKey`.
+fn authenticate_payload_v0_5(
+    challenge: &str,
+    session_id: &str,
+) -> Result<serde_json::Value, AuthDiError> {
+    let payload: authenticate_v5::Payload = authenticate_v5::Payload::builder()
+        .challenge(
+            authenticate_v5::PayloadChallenge::try_from(challenge.to_string())
+                .map_err(|e| AuthDiError::Payload(format!("challenge: {e}")))?,
+        )
+        .session_id(
+            authenticate_v5::PayloadSessionId::try_from(session_id.to_string())
+                .map_err(|e| AuthDiError::Payload(format!("sessionId: {e}")))?,
+        )
+        .try_into()
+        .map_err(|e| AuthDiError::Payload(format!("authenticate payload: {e}")))?;
+    serde_json::to_value(&payload).map_err(|e| AuthDiError::Payload(e.to_string()))
+}
+
+#[allow(deprecated)] // 0.4 and 0.3 are built by 0.4's type, still sent
 fn authenticate_payload(
     challenge: &str,
     session_id: &str,

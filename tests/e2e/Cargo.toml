@@ -20,6 +20,8 @@ autobins = false
 [dev-dependencies]
 # Embedded mediator fixture from affinidi-tdk-rs.
 affinidi-messaging-test-mediator = { workspace = true }
+# `MediatorStore::inbox_status`: what the mediator still holds for a DID.
+affinidi-messaging-mediator-common = { workspace = true }
 
 # VTA: enable the `test-support` feature so we can stand up complete VTA
 # state (in-memory keyspaces, default `AppConfig`, bootstrap helpers)
@@ -49,7 +51,7 @@ serde_json_canonicalizer = { workspace = true }
 trust-tasks-rs = { workspace = true }
 # The generated Trust Task wire types, at the versions VTI pins (CLAUDE.md,
 # "Pinning a task version").
-vti-specs = { path = "../../vti-specs", version = "0.35" }
+vti-specs = { path = "../../vti-specs", version = "0.36" }
 
 affinidi-tdk = { workspace = true }
 affinidi-secrets-resolver = { workspace = true }

@@ -1,5 +1,11 @@
-//! Inbound `task-consent/decision/0.2` — an approver signs off on a specific
-//! privileged task execution, bound to the payload digest they were shown.
+//! Inbound `task-consent/decision/0.2` and `0.3` — an approver signs off on a
+//! specific privileged task execution, bound to the payload digest they were
+//! shown. 0.3 is 0.2 with the decision's proof made for `authentication` (the
+//! version an approver at key level 2 or 3 signs with its `operational` key,
+//! VTI-KEY-089, VTI-KEY-234) and a `pin` evidence kind; this VTA verifies no
+//! evidence kind on a decision it executes, `pin` included — it holds no PIN
+//! verifier outside the vault (`vault/sign-trust-task/0.4`) — so a decision
+//! carrying any is refused (`evidenceInvalid`, decision/0.3 consumer item 7).
 //!
 //! This is the decision half of the PDP's `requireConsent` flow (the gate mints
 //! the pending request and wakes approvers). The approver's authority is the
@@ -26,6 +32,38 @@ const GRANT_TTL_SECS: u64 = 600;
 // rather than a bool, so a missing or falsy value can never read as assent:
 // silence, timeouts and dismissals are denials.
 use vti_specs::task_consent::decision::v0_2 as decision;
+use vti_specs::task_consent::decision::v0_3 as decision_v0_3;
+
+/// Read a decision of either served version: the payload as 0.2's generated
+/// type, and whether it carried `evidence`.
+///
+/// 0.3's payload schema is 0.2's plus the `pin` evidence kind; the versions
+/// otherwise differ only in the relationship the proof is verified under,
+/// which the approval verifier reads from the document's own type. A 0.3
+/// payload is parsed as 0.3's generated type first, so it is held to its own
+/// schema, and read as 0.2's without its `evidence` — which this VTA refuses
+/// in any kind, so nothing it would act on is lost.
+fn read_decision(doc: &TrustTask<Value>) -> Result<(decision::Payload, bool), TrustTaskOutcome> {
+    if doc.type_uri.bare().to_string() != vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_3 {
+        let payload: decision::Payload = parse_payload(doc)?;
+        let evidence = payload.evidence.is_some();
+        return Ok((payload, evidence));
+    }
+    let v0_3: decision_v0_3::Payload = parse_payload(doc)?;
+    let mut without_evidence = doc.payload.clone();
+    if let Some(obj) = without_evidence.as_object_mut() {
+        obj.remove("evidence");
+    }
+    let payload = serde_json::from_value(without_evidence).map_err(|e| {
+        reject_with(
+            doc,
+            RejectReason::MalformedRequest {
+                reason: format!("payload parse: {e}"),
+            },
+        )
+    })?;
+    Ok((payload, v0_3.evidence.is_some()))
+}
 
 fn now_secs() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -153,17 +191,19 @@ pub(super) async fn handle_decision(
     _auth: &AuthClaims,
     doc: TrustTask<Value>,
 ) -> TrustTaskOutcome {
-    let payload: decision::Payload = match parse_payload(&doc) {
+    let (payload, carries_evidence) = match read_decision(&doc) {
         Ok(p) => p,
         Err(o) => return o,
     };
 
     // Authority is the proof: verify it and take the *proven* signer DID.
     //
-    // A decision is the approver's attestation, so the proof must be made for
-    // `assertionMethod` with a key listed under the approver's
-    // `assertionMethod` (the did-hosting RP's `verify_approval` holds decisions
-    // to the same rule). One made for `authentication` is refused.
+    // The proof must be made for the relationship the decision's version
+    // names, with a key listed there: `assertionMethod` on 0.2 (the
+    // did-hosting RP's `verify_approval` holds decisions to the same rule),
+    // `authentication` on 0.3 (VTI-KEY-089). The other is refused, and from an
+    // approver that separates its keys by role only its `operational` key is
+    // accepted (VTI-KEY-234).
     //
     // Over the document as received (VTI-45), which the spine recorded.
     let approver =
@@ -344,10 +384,12 @@ pub(super) async fn handle_decision(
     }
 
     // `evidence` is a factor on top of the proof, and present evidence MUST be
-    // verified (`task-consent/decision/0.2`, consumer step 7). This VTA
-    // verifies no evidence kind, so a decision carrying one is refused rather
-    // than accepted with the factor unchecked: recording it would let the
-    // decision document claim an assurance nobody established.
+    // verified (`task-consent/decision/0.2` and `0.3`, consumer step 7). This
+    // VTA verifies no evidence kind, so a decision carrying one is refused
+    // rather than accepted with the factor unchecked: recording it would let
+    // the decision document claim an assurance nobody established. That
+    // includes 0.3's `pin`, accepted only by an executor holding a PIN
+    // verifier for the signer, which this gate does not.
     //
     // A waiting payment's decision is the exception: its instrument's rules
     // may ask for a proof that the owner was verified on their device, and
@@ -397,7 +439,7 @@ pub(super) async fn handle_decision(
     };
     #[cfg(not(feature = "payments"))]
     let payment_proof: Option<()> = None;
-    if payment_proof.is_none() && payload.evidence.is_some() {
+    if payment_proof.is_none() && carries_evidence {
         crate::audit::record_consent(
             &state.audit_sink,
             "consent.decision",
@@ -938,9 +980,27 @@ mod tests {
         let claims = crate::test_support::super_admin_claims();
 
         let mut replies = Vec::new();
-        for extra in [
-            json!({ "actionId": "act-1" }),
-            json!({ "evidence": { "kind": "approverSigned", "statement": {} } }),
+        // decision/0.3 consumer item 7: `pin` is accepted only by an executor
+        // holding a PIN verifier for the signer, which this gate does not —
+        // so a 0.3 decision carrying one, signed for `authentication`
+        // (VTI-KEY-089), is refused `evidenceInvalid` like any other kind.
+        let pin = json!({ "evidence": { "kind": "pin", "proof": "A".repeat(86) } });
+        for (extra, type_uri, purpose) in [
+            (
+                json!({ "actionId": "act-1" }),
+                vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2,
+                "assertionMethod",
+            ),
+            (
+                json!({ "evidence": { "kind": "approverSigned", "statement": {} } }),
+                vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2,
+                "assertionMethod",
+            ),
+            (
+                pin,
+                vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_3,
+                "authentication",
+            ),
         ] {
             let mut payload = json!({
                 "challenge": challenge,
@@ -952,7 +1012,7 @@ mod tests {
             }
             let mut doc = json!({
                 "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
-                "type": vta_sdk::trust_tasks::TASK_TASK_CONSENT_DECISION_0_2,
+                "type": type_uri,
                 "issuer": approver,
                 "recipient": vta_did,
                 "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
@@ -961,7 +1021,7 @@ mod tests {
             let proof = DataIntegrityProof::sign(
                 &doc,
                 &secret,
-                SignOptions::new().with_proof_purpose("assertionMethod"),
+                SignOptions::new().with_proof_purpose(purpose),
             )
             .await
             .expect("sign the decision");
@@ -979,6 +1039,11 @@ mod tests {
             replies[1].contains("task-consent/decision:evidenceInvalid"),
             "{}",
             replies[1]
+        );
+        assert!(
+            replies[2].contains("task-consent/decision:evidenceInvalid"),
+            "{}",
+            replies[2]
         );
         let pending = consent::pending_by_wire_digest(&state.task_consent_ks, &wire_digest, now)
             .await

@@ -75,6 +75,12 @@ export const EVENT_REPORT_REVIEW_URI = "urn:openvtc:vtc:events:report-review";
 export const KIND_ROOM_DID_RETIREMENT_REVIEW = "rooms.didRetirement.review";
 export const ROOM_DID_RETIREMENT_REVIEW_URI =
   "urn:openvtc:vtc:rooms:did-retirement-review";
+/** An election whose ballot box needs an administrator: a registration
+ *  unanswered or refused, a box not answering, or a box that no longer holds
+ *  the election. Approve asks the ballot box again, decline dismisses. */
+export const KIND_ELECTION_BALLOT_BOX_REVIEW = "elections.ballotBox.review";
+export const ELECTION_BALLOT_BOX_REVIEW_URI =
+  "urn:openvtc:vtc:elections:ballot-box-review";
 /** An expedited removal of a community room, held for another holder of
  *  `vtc.rooms.manage` to agree (`vtc/rooms/community/remove/0.2`, VTI-APV-025). */
 export const KIND_ROOM_REMOVAL_EXPEDITE = "rooms.community.removal.expedite";
@@ -212,6 +218,9 @@ export const PINNED_TEMPLATE_DIGESTS: Readonly<Record<string, string>> = Object.
   // A removed community room's DID the VTA has not deleted (#3179).
   [pinKey(KIND_ROOM_DID_RETIREMENT_REVIEW, ROOM_DID_RETIREMENT_REVIEW_URI)]:
     "zQmaKFiQhCTp8yvGqWQgkMSL22LsA28Ra1mXWA5Z1x6xSvH",
+  // An election whose ballot box needs an administrator.
+  [pinKey(KIND_ELECTION_BALLOT_BOX_REVIEW, ELECTION_BALLOT_BOX_REVIEW_URI)]:
+    "zQmdTWjp5zvf6hvsfLfM8TmPag1Wdxjao3c3v2zcy8K6L59",
   // A community room's removal: an expedited request, its notices, the settings
   // (VTI-APV-025).
   [pinKey(KIND_ROOM_REMOVAL_EXPEDITE, `${SPEC}/vtc/rooms/community/remove/0.2`)]:

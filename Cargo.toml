@@ -585,7 +585,7 @@ aws-lc-rs = "1.19.0"
 # **Remove this the moment `aws-config` ships a release on json 0.64.** The
 # bound is `< 1.7` rather than `= 1.6.3` so patch releases in the working line
 # are still picked up; it is an exclusion of the break, not a freeze.
-aws-smithy-types = ">=1.6.1, <1.10"
+aws-smithy-types = ">=1.6.1, <1.11"
 
 # Trust-Tasks framework — wire-envelope for the trust-task migration
 # initiative (docs/05-design-notes/trust-task-uri-registry.md). On
@@ -992,7 +992,7 @@ ipnetwork = { version = "0.21", features = ["serde"] }
 # (`vtc-service` `geoip`): reads DB-IP / MaxMind `.mmdb` files from disk, never
 # a network call (base design §12.6). No default features — the file is read
 # into memory, so `mmap` (and its `unsafe`) stays off.
-maxminddb = { version = "0.33", default-features = false }
+maxminddb = { version = "0.34", default-features = false }
 
 # OpenAPI 3.1 generation. `utoipa` derives schemas (ToSchema) + per-handler
 # path metadata; `utoipa-axum` (`OpenApiRouter`) makes the router the single
@@ -1079,7 +1079,12 @@ k8s-openapi = { version = "0.29", features = ["latest"] }
 # 0.11: the TDK 0.55 generation (data-integrity 0.11).
 # 0.11.1 resolves with did-webs 0.17 (affinidi-tdk-rs #1248), the release the
 # controller below creates with: one did-webs and one KERI stack in the graph.
-affinidi-did-resolver-cache-sdk = { version = "0.11.3", features = ["network", "did-webs"] }
+# 0.11.4: the size guard leaves one ML-KEM / X-Wing key under `E` of a
+# `did:peer:2` uncounted, as `ml-dsa` leaves one ML-DSA key, so a post-quantum
+# client `did:peer:2` (ML-DSA-65 + ML-KEM-1024, ~5 KB) resolves on the default
+# bound. `ml-dsa` adds nothing to the graph (`affinidi-did-common/ml-dsa` is on
+# below, `affinidi-encoding` is already a dependency of it).
+affinidi-did-resolver-cache-sdk = { version = "0.11.4", features = ["network", "did-webs", "ml-dsa"] }
 # The local-only resolvers, for methods that carry their keys in the identifier. Not a
 # second resolver: the cache SDK already depends on this and uses the same types, but does
 # not re-export them, and a verifier promising "no I/O" needs to reach them directly.
@@ -1113,7 +1118,10 @@ agent-names = "0.3"
 # decodes to its ML-DSA key (length-checked, `priv` refused), so an ML-DSA
 # key published as a JWK resolves for Data Integrity as a Multikey does.
 # 0.6.4: ML-KEM-1024 key-agreement verification methods.
-affinidi-did-common = { version = "0.6.6", features = ["ml-dsa"] }
+# 0.6.7: a `did:peer:2` carries and resolves an ML-KEM-512/768/1024 or X-Wing
+# key under purpose `E` (kept a Multikey on expansion), and its resolved
+# services keep the short-form `a` / `r`; it requires affinidi-encoding 0.2.5.
+affinidi-did-common = { version = "0.6.7", features = ["ml-dsa"] }
 
 # WebAuthn / passkey infrastructure: the relying party is our own
 # (`vti_webauthn::rp`, aws-lc-rs + ciborium), used through `vti-passkey` by the
@@ -1191,6 +1199,9 @@ affinidi-messaging-didcomm = "0.17.3"
 # 0.66 is the first on didwebvh-rs 0.11, the workspace's own line, so the graph
 # holds one didwebvh-rs again.
 affinidi-messaging-test-mediator = { version = "0.68", features = ["tsp"] }
+# The test mediator's store trait, for tests that inspect what it holds
+# (already in the graph through the test mediator, same release line).
+affinidi-messaging-mediator-common = "0.68"
 openmls_rust_crypto = "0.6"
 # Hidden vetting and community voting (`vti-vetting-pcs`, `vti-voting`, and
 # their hosts).

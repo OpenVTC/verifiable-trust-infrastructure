@@ -70,7 +70,7 @@ impl From<AppError> for ProxyLoginError {
 pub(crate) async fn proxy_login(
     atm: &ATM,
     vault_ks: &KeyspaceHandle,
-    keys_ks: &KeyspaceHandle,
+    persona: crate::operations::persona::PersonaStores<'_>,
     imported_ks: &KeyspaceHandle,
     contexts_ks: &KeyspaceHandle,
     audit: &vta_audit::SharedAuditSink,
@@ -98,26 +98,19 @@ pub(crate) async fn proxy_login(
             let ttl_secs = ttl_hint
                 .map(|t| (t as u64).min(super::PROXY_LOGIN_ID_TOKEN_TTL_SECS))
                 .unwrap_or(super::PROXY_LOGIN_ID_TOKEN_TTL_SECS);
-            let signer = super::load_entry_signer(
-                keys_ks,
+            let id_token = super::entry_siop_id_token(
+                persona,
                 imported_ks,
                 contexts_ks,
                 engine,
                 audit,
-                signing_key_id,
+                Some(holder_did),
                 &stored.entry.context_id,
-                super::EntrySigningPurpose::ProxyLogin,
-            )
-            .await?;
-            let iat = crate::clock::now_secs().max(0) as u64;
-            let id_token = super::build_siop_id_token(
                 siop_did,
                 signing_key_id,
                 &audience,
                 nonce.as_deref(),
-                iat,
                 ttl_secs,
-                &signer,
             )
             .await?;
             build_session_blob_with_bearer(id_token, bind_origin, ttl_secs)

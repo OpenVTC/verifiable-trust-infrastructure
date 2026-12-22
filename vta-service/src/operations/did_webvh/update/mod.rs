@@ -45,6 +45,7 @@ mod state;
 mod validate;
 mod xwing;
 
+pub(crate) use deactivate::{DeactivateFailure, deactivate_classified};
 pub use deactivate::{
     Deactivated, NotDeactivatable, check_deactivatable, deactivate, publish_deactivation,
 };

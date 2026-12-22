@@ -697,6 +697,9 @@ fn last_log_state(log: &str) -> Option<Value> {
 pub enum AttestFailure {
     /// The VTA was not reached, or answered something unreadable.
     Unavailable(String),
+    /// The VTA's transport gave no answer: not delivered, or no reply within
+    /// the deadline. The VTA may have signed.
+    NoAnswer(String),
     /// The VTA refused, with its own code and message.
     Refused { code: String, message: String },
     /// The VTA answered, and the answer is not the artefact asked for
@@ -714,7 +717,7 @@ impl AttestFailure {
     /// definitive.
     pub fn may_have_signed(&self) -> bool {
         match self {
-            Self::Unavailable(_) | Self::NotVerified(_) => true,
+            Self::Unavailable(_) | Self::NoAnswer(_) | Self::NotVerified(_) => true,
             Self::Refused { .. } | Self::NotAsked(_) => false,
         }
     }
@@ -723,7 +726,7 @@ impl AttestFailure {
 impl std::fmt::Display for AttestFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unavailable(m) => f.write_str(m),
+            Self::Unavailable(m) | Self::NoAnswer(m) => f.write_str(m),
             Self::NotAsked(m) => write!(f, "the attestation request could not be built: {m}"),
             Self::Refused { code, message } => {
                 write!(f, "the community's VTA refused to attest: {code} {message}")
@@ -740,6 +743,7 @@ impl From<AttestFailure> for HolderError {
     fn from(f: AttestFailure) -> Self {
         match f {
             AttestFailure::Refused { code, message } => HolderError::Refused { code, message },
+            AttestFailure::NoAnswer(m) => HolderError::NoAnswer(m),
             other => HolderError::Unavailable(other.to_string()),
         }
     }
@@ -776,6 +780,7 @@ pub async fn attest_via(
         .await
         .map_err(|e| match e {
             HolderError::Unavailable(m) => AttestFailure::Unavailable(m),
+            HolderError::NoAnswer(m) => AttestFailure::NoAnswer(m),
             HolderError::Refused { code, message } => AttestFailure::Refused { code, message },
         })?;
     verify_attest_reply(&payload, &reply, resolver)

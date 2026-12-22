@@ -532,6 +532,7 @@ mod tests {
             persona: false,
             checked_in: None,
             ticket: None,
+            ticket_slot: None,
             occurrence: None,
             occurrence_check_ins: Default::default(),
             created_at: t,

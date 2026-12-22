@@ -2,11 +2,16 @@
 //!
 //! - **Registration delivery** (create item 8). The one retry owner for a registration the
 //!   ballot box has not answered: each pending election is delivered again when its backoff
-//!   allows. A refusal on a later delivery leaves the election `registrationRefused`, which only
-//!   a cancellation clears.
+//!   allows. A refusal on a later delivery leaves the election `registrationRefused`, which a
+//!   cancellation clears, or an administrator asking again from the action list.
 //! - **Checkpoints** (show item 5): a board head kept when voting opens, every
 //!   [`CHECKPOINT_EVERY`] while it is open, and once it has closed, so certification can hold the
 //!   final board to each.
+//! - **The ballot box's health**: what each head request (and, before voting opens, a probe every
+//!   [`ops::PROBE_EVERY`]) heard from the box is kept on the record (`store::BoxContact`). A box
+//!   that answers `electionUnknown` before anything can have been cast or kept is sent the
+//!   registration again (`ops::may_register_again`); otherwise, and after a day without an answer
+//!   or a registration, the action list asks an administrator (`elections.ballotBox.review`).
 //! - **Pre-credentials** (tickets/issue item 10): discarded once voting has closed, when no
 //!   resend can be useful.
 //! - **Member-party notifications** (VTI-NTF-061): `crate::notifications::election`, whose
@@ -176,6 +181,10 @@ async fn settle(
                 }
             } else if now >= rec.voting_opens && checkpoint_due(&rec, now) {
                 ops::checkpoint(state, &rec.election_id, false).await;
+            } else if ops::probe_due(&rec, now) {
+                // Before voting opens no head is read: probe, so a ballot box that lost the
+                // election is found while it can still be registered again.
+                ops::probe(state, &rec.election_id, now).await;
             }
             // The trustees form the key before voting opens, at the latest; keep reading until
             // it is held.
@@ -237,7 +246,7 @@ async fn discard_pre_credentials(state: &AppState, election_id: &str) -> Result<
     Ok(())
 }
 
-async fn audit(state: &AppState, election_id: &str, change: &str, answer: String) {
+pub(super) async fn audit(state: &AppState, election_id: &str, change: &str, answer: String) {
     let Some(writer) = state.audit_writer.as_ref() else {
         return;
     };

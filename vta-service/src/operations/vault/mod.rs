@@ -31,6 +31,9 @@ pub mod release;
 pub mod sign_trust_task;
 /// `vault/upsert/0.1` sealed-secret unsealing.
 pub mod upsert;
+/// `vault/sign-trust-task/0.4` item 7a: an approval is signed only on the
+/// principal's user verification for that envelope (VTI-KEY-089).
+pub mod user_verification;
 
 /// DIDComm `Message.typ` for the proxy-login envelope's cleartext (a
 /// `SessionBlob` per `vault/_shared/0.1/session-blob`). Workspace-namespaced,
@@ -65,8 +68,10 @@ pub const RELEASE_INNER_MSG_TYPE: &str = "https://openvtc.org/vault/release/secr
 
 /// Authcrypt `body` from the VTA (`vta_did`) to `holder_did`, returning the
 /// JWE. Shared by the release + proxy-login flows — both seal a cleartext body
-/// (a `VaultSecret` / a `SessionBlob`) to the calling holder, signed and
-/// encrypted as the VTA. `inner_type` is the inner DIDComm `Message.typ`.
+/// (a `VaultSecret` / a `SessionBlob`) to the calling holder, authcrypted as
+/// the VTA and never signed first (`vti_common::didcomm_pack`): the holder may
+/// be the browser wallet, whose JS DIDComm library binds the plaintext `from`
+/// to the authcrypt `skid`. `inner_type` is the inner DIDComm `Message.typ`.
 pub async fn authcrypt_to_holder(
     atm: &ATM,
     vta_did: &str,
@@ -78,11 +83,9 @@ pub async fn authcrypt_to_holder(
         .from(vta_did.to_string())
         .to(holder_did.to_string())
         .finalize();
-    let (jwe, _metadata) = atm
-        .pack_encrypted(&msg, holder_did, Some(vta_did), Some(vta_did))
+    vti_common::didcomm_pack::pack_authcrypt(atm, &msg, holder_did, vta_did)
         .await
-        .map_err(|e| AppError::Internal(format!("pack_encrypted failed: {e}")))?;
-    Ok(jwe)
+        .map_err(|e| AppError::Internal(format!("pack_authcrypt failed: {e}")))
 }
 
 /// HTTP-POST driver for vault/proxy-login/0.1 against
@@ -177,6 +180,368 @@ pub enum EntrySigningPurpose {
     ProxyLogin,
     /// `vault/sign-trust-task`'s envelope proof.
     SignTrustTask,
+}
+
+/// The key a vault entry signs with **as** its DID, and the method a proof
+/// names it by ([`entry_signing_key`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EntrySigningKey {
+    /// The key record the signer loads.
+    pub key_id: String,
+    /// The verification method the proof (or the id_token's `kid`) names:
+    /// under the DID as the entry names it. For a `did:scid` this is
+    /// `{scid}#…` while the record is `{log_did}#…`.
+    pub verification_method: String,
+    /// Whether this is not the key the entry names: the identity moved on, or
+    /// publishes another key for this purpose.
+    pub replaced_entry_key: bool,
+}
+
+impl EntrySigningKey {
+    fn entry(entry_key: &str) -> Self {
+        Self {
+            key_id: entry_key.to_string(),
+            verification_method: entry_key.to_string(),
+            replaced_entry_key: false,
+        }
+    }
+}
+
+/// The key a vault entry signs with **as** `did` for `relationship`: the
+/// entry's own `signingKeyId` while `did`'s current document lists its public
+/// key there and it is in force, otherwise the key `did`'s current document
+/// lists there now.
+///
+/// An entry stores one key id when it is written, but the identity it acts as
+/// moves on: a rotation of its keys, a planned switch to a staged successor
+/// (VTI-KEY-122), a raise to key assurance level 2 that retires every level-1
+/// key (VTI-KEY-147). A retired or revoked key is used for nothing
+/// (VTI-KEY-125), so an entry still naming it would be refused at every use.
+/// The identity decides which key signs as it, not the stored id: for a
+/// key-role identity, its `operational` key signs Trust Task documents and
+/// every other artefact that is no attestation (VTI-KEY-081, VTI-KEY-082),
+/// and the document lists it under `authentication`, and nothing else
+/// (VTI-KEY-072). Read at each use, so no rotation path has to rewrite
+/// entries, a scheduled switch is followed when it happens, and no crash
+/// leaves an entry behind its identity (R2.1).
+///
+/// Only identities this agent holds the history of are followed, from that
+/// history and never from the network (`persona::own_document`): a
+/// `did:webvh`, a `did:scid` whose log this agent holds (its methods are
+/// named `{scid}#…`, its records `{log_did}#…`), and a `did:webs`, whose
+/// key-role records answer first (`persona::role_key_id_for`). Every other
+/// DID signs with the entry's key. A method is matched to a key by public
+/// key, never by id alone; a candidate must be an active Ed25519 record named
+/// by the method's fragment under the record DID, and in force now. When none
+/// is, the entry's key is returned, and the gates refuse it if it is out of
+/// force — a retired key is never fallen back to.
+///
+/// `own_document` reads the head of the log this agent holds, which can be
+/// ahead of what its host has published while an entry is being published;
+/// the key gates (`retirement_pending`, the rotation schedule) are what keep
+/// a key out of use until its switch, not the document.
+///
+/// This chooses a key and authorises nothing: [`load_entry_signer`] still
+/// holds the answer to the entry's context (custody rule 7), to general
+/// signing (an `attestation` key listed under `assertionMethod` is refused
+/// there, VTI-VTA-009) and to being in force.
+pub async fn entry_signing_key(
+    persona: crate::operations::persona::PersonaStores<'_>,
+    did: &str,
+    entry_key: &str,
+    relationship: crate::operations::persona::Relationship,
+) -> Result<EntrySigningKey, AppError> {
+    use crate::operations::key_custody::key_out_of_force;
+    if did.contains('#') {
+        return Ok(EntrySigningKey::entry(entry_key));
+    }
+    if let Some(role_key) =
+        crate::operations::persona::role_key_id_for(persona, did, relationship).await?
+    {
+        return Ok(EntrySigningKey {
+            replaced_entry_key: role_key != entry_key,
+            verification_method: role_key.clone(),
+            key_id: role_key,
+        });
+    }
+    // The DID the key records are named under.
+    let record_did = if did.starts_with("did:webvh:") || did.starts_with("did:webs:") {
+        did.to_string()
+    } else {
+        match scid_log_did(persona, did).await? {
+            Some(log_did) => log_did,
+            None => return Ok(EntrySigningKey::entry(entry_key)),
+        }
+    };
+    let Some(document) = crate::operations::persona::own_document(persona, did).await? else {
+        return Ok(EntrySigningKey::entry(entry_key));
+    };
+    let listed = listed_methods(&document, relationship);
+    let entry_record = active_ed25519(persona.keys_ks, entry_key).await?;
+    if let Some(record) = &entry_record
+        && let Some((fragment, _)) = listed
+            .iter()
+            .find(|(_, pk)| record_is(pk, &record.public_key))
+        && key_out_of_force(persona.keys_ks, entry_key).await.is_none()
+    {
+        return Ok(EntrySigningKey {
+            key_id: entry_key.to_string(),
+            verification_method: format!("{did}#{fragment}"),
+            replaced_entry_key: false,
+        });
+    }
+    for (fragment, public_key) in &listed {
+        let key_id = format!("{record_did}#{fragment}");
+        let Some(record) = active_ed25519(persona.keys_ks, &key_id).await? else {
+            continue;
+        };
+        if !record_is(public_key, &record.public_key)
+            || key_out_of_force(persona.keys_ks, &key_id).await.is_some()
+        {
+            continue;
+        }
+        tracing::info!(
+            did,
+            entry_key,
+            key_id = %key_id,
+            relationship = relationship.as_str(),
+            "a vault entry names a key its identity no longer signs with for this; signing with \
+             the key the identity's current document lists"
+        );
+        return Ok(EntrySigningKey {
+            replaced_entry_key: key_id != entry_key,
+            verification_method: format!("{did}#{fragment}"),
+            key_id,
+        });
+    }
+    Ok(EntrySigningKey::entry(entry_key))
+}
+
+/// The log DID a `did:scid` this agent holds names its key records under.
+#[cfg(feature = "webvh")]
+async fn scid_log_did(
+    persona: crate::operations::persona::PersonaStores<'_>,
+    did: &str,
+) -> Result<Option<String>, AppError> {
+    if !vta_sdk::did_scid::is_scid(did) {
+        return Ok(None);
+    }
+    crate::webvh_store::log_did_for(persona.webvh_ks, did).await
+}
+
+#[cfg(not(feature = "webvh"))]
+async fn scid_log_did(
+    _persona: crate::operations::persona::PersonaStores<'_>,
+    _did: &str,
+) -> Result<Option<String>, AppError> {
+    Ok(None)
+}
+
+/// An active Ed25519 key record named `key_id`.
+async fn active_ed25519(
+    keys_ks: &KeyspaceHandle,
+    key_id: &str,
+) -> Result<Option<vta_sdk::keys::KeyRecord>, AppError> {
+    let record: Option<vta_sdk::keys::KeyRecord> =
+        keys_ks.get(crate::keys::store_key(key_id)).await?;
+    Ok(record.filter(|r| {
+        r.status == vta_sdk::keys::KeyStatus::Active
+            && r.key_type == vta_sdk::keys::KeyType::Ed25519
+    }))
+}
+
+/// Whether a key record's multibase Ed25519 public key is `key`, compared as
+/// key bytes (a key recorded with its multicodec prefix and one without are
+/// the same key).
+fn record_is(key: &[u8; 32], record_public_key: &str) -> bool {
+    vta_sdk::did_key::decode_ed25519_public_key_multibase(record_public_key)
+        .is_ok_and(|k| &k == key)
+}
+
+/// The Ed25519 public key a verification method publishes, as a
+/// `publicKeyMultibase` or as an OKP / Ed25519 `publicKeyJwk` (`x`,
+/// base64url) — a `did:webs` document carries the latter — and only under a
+/// method type that holds an Ed25519 signing key.
+fn method_ed25519(method: &serde_json::Value) -> Option<[u8; 32]> {
+    use serde_json::Value;
+    const ED25519_TYPES: [&str; 5] = [
+        "Multikey",
+        "Ed25519VerificationKey2018",
+        "Ed25519VerificationKey2020",
+        "JsonWebKey2020",
+        "JsonWebKey",
+    ];
+    if !method
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| ED25519_TYPES.contains(&t))
+    {
+        return None;
+    }
+    if let Some(mb) = method.get("publicKeyMultibase").and_then(Value::as_str) {
+        return vta_sdk::did_key::decode_ed25519_public_key_multibase(mb).ok();
+    }
+    let jwk = method.get("publicKeyJwk")?;
+    if jwk.get("kty").and_then(Value::as_str) != Some("OKP")
+        || jwk.get("crv").and_then(Value::as_str) != Some("Ed25519")
+    {
+        return None;
+    }
+    let x = jwk.get("x").and_then(Value::as_str)?;
+    URL_SAFE_NO_PAD.decode(x).ok()?.as_slice().try_into().ok()
+}
+
+/// The methods `document` lists under `relationship` that are its own
+/// (relative, or under the document's own `id`) and hold an Ed25519 key, in
+/// the document's order, as `(fragment, public key)`.
+fn listed_methods(
+    document: &serde_json::Value,
+    relationship: crate::operations::persona::Relationship,
+) -> Vec<(String, [u8; 32])> {
+    use serde_json::Value;
+    let own = document["id"].as_str().map(|id| format!("{id}#"));
+    let fragment_of = |id: &str| -> Option<String> {
+        if let Some(f) = id.strip_prefix('#') {
+            return Some(f.to_string());
+        }
+        let own = own.as_deref()?;
+        id.strip_prefix(own).map(str::to_string)
+    };
+    let mut keys: Vec<(String, [u8; 32])> = Vec::new();
+    let mut add = |m: &Value| {
+        if let Some(id) = m.get("id").and_then(Value::as_str)
+            && let Some(f) = fragment_of(id)
+            && let Some(pk) = method_ed25519(m)
+        {
+            keys.push((f, pk));
+        }
+    };
+    for m in document["verificationMethod"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        add(m);
+    }
+    for m in document[relationship.as_str()]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        add(m);
+    }
+    document[relationship.as_str()]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| match entry {
+            Value::String(s) => Some(s.as_str()),
+            other => other.get("id").and_then(Value::as_str),
+        })
+        .filter_map(fragment_of)
+        .filter_map(|f| keys.iter().find(|(k, _)| *k == f).map(|(_, pk)| (f, *pk)))
+        .collect()
+}
+
+/// Audit, best effort, that a vault entry signed with a key other than the
+/// one it names (`entry_key`), and which. Called once the signature is made.
+/// `actor`: the caller the signature was made for, where the door knows it.
+pub async fn audit_entry_key_followed(
+    audit: &vta_audit::SharedAuditSink,
+    actor: Option<&str>,
+    entry_context_id: &str,
+    entry_key: &str,
+    chosen: &EntrySigningKey,
+    purpose: EntrySigningPurpose,
+) {
+    if !chosen.replaced_entry_key {
+        return;
+    }
+    let tag = match purpose {
+        EntrySigningPurpose::ProxyLogin => "vault-proxy-login",
+        EntrySigningPurpose::SignTrustTask => "vault-sign-trust-task",
+    };
+    crate::audit::record_with_detail_best_effort(
+        audit,
+        ENTRY_KEY_FOLLOWED_ACTION,
+        &actor.map_or_else(|| format!("internal:{tag}"), str::to_string),
+        Some(&chosen.key_id),
+        "success",
+        Some(tag),
+        Some(entry_context_id),
+        Some(&format!(
+            "entry_key={entry_key} key={} method={}",
+            chosen.key_id, chosen.verification_method
+        )),
+    )
+    .await;
+}
+
+/// Audit action: a vault entry signed with the key its identity uses now in
+/// place of the one it names ([`entry_signing_key`]).
+pub const ENTRY_KEY_FOLLOWED_ACTION: &str = "vault.entry_key_followed";
+
+/// A SIOP id_token signed as a `did-self-issued` entry's DID `siop_did`: the
+/// key [`entry_signing_key`] chooses for `authentication` (an id_token
+/// proves control of the identifier and asserts no decision, so a key-role
+/// identity's `operational` key signs it, VTI-KEY-082), loaded through
+/// [`load_entry_signer`]. The `kid` is the method of the key that signed.
+#[allow(clippy::too_many_arguments)]
+pub async fn entry_siop_id_token(
+    persona: crate::operations::persona::PersonaStores<'_>,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    engine: &crate::keys::engine::KeyEngine,
+    audit: &vta_audit::SharedAuditSink,
+    actor: Option<&str>,
+    entry_context_id: &str,
+    siop_did: &str,
+    entry_key: &str,
+    audience: &str,
+    nonce: Option<&str>,
+    ttl_secs: u64,
+) -> Result<String, AppError> {
+    let chosen = entry_signing_key(
+        persona,
+        siop_did,
+        entry_key,
+        crate::operations::persona::Relationship::Authentication,
+    )
+    .await?;
+    let signer = load_entry_signer(
+        persona.keys_ks,
+        imported_ks,
+        contexts_ks,
+        engine,
+        audit,
+        &chosen.key_id,
+        entry_context_id,
+        EntrySigningPurpose::ProxyLogin,
+    )
+    .await?
+    .with_verification_method(chosen.verification_method.clone());
+    let iat = crate::clock::now_secs().max(0) as u64;
+    let token = build_siop_id_token(
+        siop_did,
+        &chosen.verification_method,
+        audience,
+        nonce,
+        iat,
+        ttl_secs,
+        &signer,
+    )
+    .await?;
+    audit_entry_key_followed(
+        audit,
+        actor,
+        entry_context_id,
+        entry_key,
+        &chosen,
+        EntrySigningPurpose::ProxyLogin,
+    )
+    .await;
+    Ok(token)
 }
 
 /// Build a SIOPv2 id_token (compact Ed25519 JWS) on behalf of a

@@ -1,32 +1,30 @@
 //! Dispatch for `pnm health` — the multi-section diagnostic run.
 //!
-//! Sections:
-//!   - VTA: DID, resolution, advertised mode (REST / DIDComm / both)
-//!   - Authentication: token freshness against the resolved REST URL
-//!   - Mediator + DIDComm pings: trust-ping over the configured mediator
+//! What it probes, in order (the `--json` `checks` keep these section names):
+//!   - `vta`: DID resolution, the advertised transports, the REST service
+//!   - `authentication`: token freshness against the resolved REST URL
+//!   - `mediator`, `vta-didcomm`: trust-pings over the configured mediator
+//!   - `vta-tsp`: a ping to the VTA over TSP
 //!   - Crypto: key assurance, posture and post-quantum protection of the VTA
 //!     and mediator DIDs, and of each leg this run used (informational — it
 //!     never makes the run unhealthy; see `health_crypto`)
 //!
-//! Sections are intentionally individually fault-tolerant — a failure
-//! in one row never aborts the rest, since the operator's most common
-//! reason to run `pnm health` is precisely to find the broken row.
+//! Probes are individually fault-tolerant — a failure in one never aborts
+//! the rest, since the operator's most common reason to run `pnm health` is
+//! precisely to find the broken one. The run collects; `health_render` lays
+//! the human output out once at the end, and `--json` serializes the same
+//! report.
 
-use vta_cli_common::render::{CYAN, DIM, GREEN, RED, RESET, YELLOW, print_section};
+use std::io::{IsTerminal, Write};
+
 use vta_sdk::client::VtaClient;
 
 use crate::auth;
 use crate::commands::health_crypto::{self, CryptoSummary};
-
-/// `println!` that stays quiet when the caller asked for JSON — the
-/// document is emitted once at the end instead.
-macro_rules! hprintln {
-    ($($arg:tt)*) => {
-        if !vta_cli_common::render::is_json_output() {
-            println!($($arg)*);
-        }
-    };
-}
+use crate::commands::health_render::{
+    self, AuthView, DeploymentView, FailedCheck, HealthFlags, HealthView, MediatorView, Probe,
+    RenderOptions, RestoreRecord, RestoreView, TeeView, VtaView,
+};
 
 /// One probe's verdict.
 #[derive(Debug, serde::Serialize)]
@@ -40,8 +38,8 @@ struct Check {
 }
 
 /// What this run found. Built as the run goes, so the sequence that
-/// prints the human rows is the one that yields the JSON document and
-/// the two cannot disagree. Owned by `run` rather than held globally —
+/// yields the JSON document is the one the human view is built beside,
+/// and the two cannot disagree. Owned by `run` rather than held globally —
 /// it is per-run data, and a second run must not inherit the first's
 /// verdicts.
 #[derive(Debug, Default)]
@@ -51,13 +49,9 @@ struct Report {
 }
 
 impl Report {
-    /// Open a section. Prints its heading for a human; under `--json` it
-    /// only sets what subsequent checks are filed under.
-    fn section(&mut self, name: &'static str, label: &str) {
+    /// Open a section: what subsequent checks are filed under.
+    fn section(&mut self, name: &'static str) {
         self.section = name;
-        if !vta_cli_common::render::is_json_output() {
-            print_section(label);
-        }
     }
 
     fn record(&mut self, name: &'static str, ok: bool, detail: Option<String>) {
@@ -83,12 +77,92 @@ impl Report {
     }
 }
 
+/// The `--json` document: `healthy`, `checks` and, when anything was read,
+/// `crypto`. A contract — its shape does not follow the human layout.
+fn json_document(
+    report: &Report,
+    crypto: &CryptoSummary,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let mut doc = serde_json::json!({
+        "healthy": report.healthy(),
+        "checks": report.checks,
+    });
+    if !crypto.is_empty() {
+        doc["crypto"] = serde_json::to_value(crypto)?;
+    }
+    Ok(doc)
+}
+
+/// A one-line note on stderr naming the probe in flight, so the seconds
+/// before the report (a probe may wait out its timeout) are not silent.
+/// Only on a terminal and never under `--json`; cleared when dropped.
+struct Progress {
+    on: bool,
+}
+
+impl Progress {
+    /// Off under `verbose`, whose debug logs share stderr with it.
+    fn new(verbose: bool) -> Self {
+        Self {
+            on: !verbose
+                && !vta_cli_common::render::is_json_output()
+                && std::io::stderr().is_terminal(),
+        }
+    }
+
+    fn step(&self, what: &str) {
+        if self.on {
+            let mut err = std::io::stderr();
+            let _ = write!(err, "\r\x1b[2K  {what}…");
+            let _ = err.flush();
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if self.on {
+            let mut err = std::io::stderr();
+            let _ = write!(err, "\r\x1b[2K");
+            let _ = err.flush();
+        }
+    }
+}
+
+/// The terminal's width: the terminal itself, else `COLUMNS`, else the
+/// rendering's cap.
+fn terminal_width() -> usize {
+    ratatui::crossterm::terminal::size()
+        .ok()
+        .map(|(w, _)| usize::from(w))
+        .filter(|w| *w > 0)
+        .or_else(|| {
+            std::env::var("COLUMNS")
+                .ok()
+                .and_then(|c| c.trim().parse().ok())
+        })
+        .unwrap_or(health_render::MAX_WIDTH)
+}
+
+fn did_method(did: &str) -> String {
+    did.strip_prefix("did:")
+        .and_then(|s| s.split(':').next())
+        .unwrap_or("?")
+        .to_string()
+}
+
+/// Run `pnm health`. `verbose` (`--verbose`) — like `--full-display` — shows
+/// every DID unabbreviated and the full reason for each leg, and turns the
+/// progress note off.
 pub(crate) async fn run(
     url_override: Option<&str>,
     keyring_key: &str,
     fresh_tsp_probe: bool,
+    verbose: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let full_dids = verbose || vta_cli_common::render::is_full_display();
     let mut report = Report::default();
+    let progress = Progress::new(verbose);
     let session = auth::loaded_session(keyring_key);
 
     // The process-shared DID resolver — the same one the SDK's own entry points
@@ -103,61 +177,53 @@ pub(crate) async fn run(
     let mut mediator_doc: Option<affinidi_did_common::Document> = None;
     let mut crypto = CryptoSummary::default();
     let upgrade_available = dids_upgrade_command_available();
+    let mut vta = VtaView {
+        has_session: session.is_some(),
+        ..VtaView::default()
+    };
+    let mut mediator_notes: Vec<String> = Vec::new();
 
     // ── VTA ────────────────────────────────────────────────────────
-    report.section("vta", "VTA");
+    report.section("vta");
+    progress.step("resolving the VTA's DID");
 
     if let Some(ref info) = session {
-        match info.vta_did.as_deref() {
-            Some(vta_did) => {
-                hprintln!("  {CYAN}{:<13}{RESET} {vta_did}", "DID");
-                if let Some(ref resolver) = did_resolver {
-                    match resolver.resolve(vta_did).await {
-                        Ok(resolved) => {
-                            let method = vta_did
-                                .strip_prefix("did:")
-                                .and_then(|s| s.split(':').next())
-                                .unwrap_or("?");
-                            report.record("resolution", true, Some(method.to_string()));
-                            hprintln!("                {GREEN}✓{RESET} resolves ({method})");
-                            // Names the document claims via `alsoKnownAs`.
-                            // Free — the document is already in hand — and
-                            // marked as claims because that half of the
-                            // binding is self-asserted until resolved forward.
-                            for claim in &resolved.doc.also_known_as {
-                                hprintln!(
-                                    "                {DIM}claims (unverified): {claim}{RESET}"
-                                );
-                            }
-                            vta_doc = Some(resolved.doc);
-                        }
-                        Err(e) => {
-                            report.record("resolution", false, Some(e.to_string()));
-                            hprintln!("                {RED}✗{RESET} resolution failed: {e}")
-                        }
-                    }
+        vta.did = info.vta_did.clone();
+        if let Some(vta_did) = info.vta_did.as_deref()
+            && let Some(ref resolver) = did_resolver
+        {
+            match resolver.resolve(vta_did).await {
+                Ok(resolved) => {
+                    let method = did_method(vta_did);
+                    report.record("resolution", true, Some(method.clone()));
+                    vta.resolution = Some(Ok(method));
+                    // Names the document claims via `alsoKnownAs`. Free — the
+                    // document is already in hand — and shown as claims because
+                    // that half of the binding is self-asserted until resolved
+                    // forward.
+                    vta.claims = resolved
+                        .doc
+                        .also_known_as
+                        .iter()
+                        .map(|c| c.to_string())
+                        .collect();
+                    vta_doc = Some(resolved.doc);
                 }
-            }
-            None => {
-                hprintln!(
-                    "  {CYAN}{:<13}{RESET} {DIM}(pending — run `pnm setup continue <slug>`){RESET}",
-                    "DID"
-                );
+                Err(e) => {
+                    report.record("resolution", false, Some(e.to_string()));
+                    vta.resolution = Some(Err(e.to_string()));
+                }
             }
         }
     }
 
     // What the VTA's DID document actually advertises — the source of truth for
-    // the "Mode" label below, and for whether to show URL / probe Service /
-    // attempt REST authentication. Parse advertised transports by service
-    // **type** (TSPTransport / DIDCommMessaging / VTARest) via the SDK's
-    // canonical matcher — never by the `#id` fragment. This is what makes a
-    // TSP-enabled VTA show as "TSP + DIDComm" rather than the old TSP-blind
-    // "DIDComm-only" (the previous `resolve_vta_endpoint` had no TSP variant and
-    // matched REST by `#vta-rest` id). An explicit `--url` override (or
+    // the Transport row, and for whether to show URL / probe REST / attempt REST
+    // authentication. Parse advertised transports by service **type**
+    // (TSPTransport / DIDCommMessaging / VTARest) via the SDK's canonical
+    // matcher — never by the `#id` fragment. An explicit `--url` override (or
     // `[vta] url = "..."` in pnm config) is still the only thing that can light
     // up the REST rows when the DID document doesn't advertise REST itself.
-    // Uses the shared cached resolver rather than spinning up its own.
     let caps = vta_doc
         .as_ref()
         .and_then(|doc| serde_json::to_value(doc).ok())
@@ -204,12 +270,14 @@ pub(crate) async fn run(
         ),
         None => ("(pending DID setup)".to_string(), None, false),
     };
-    hprintln!("  {CYAN}{:<13}{RESET} {mode_label}", "Mode");
+    vta.transport = mode_label;
+    vta.advertises_messaging = advertises_messaging;
+    vta.advertises_tsp = caps.as_ref().map(|c| c.tsp.is_some());
 
     // Effective URL = explicit override (CLI / config) OR what the DID
     // doc advertised. When neither is present (DIDComm-only VTA, no
-    // override), `effective_rest_url` stays None and the URL / Service
-    // / Authentication rows below are suppressed entirely.
+    // override), `effective_rest_url` stays None and the URL / REST /
+    // authentication rows are left out entirely.
     let override_url = url_override
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -219,80 +287,62 @@ pub(crate) async fn run(
     let effective_rest_url = override_url.clone().or_else(|| advertised_rest_url.clone());
 
     if let Some(ref url) = effective_rest_url {
-        let suffix = if url_overridden {
-            format!(" {DIM}(--url override){RESET}")
-        } else {
-            format!(" {DIM}(from DID){RESET}")
-        };
-        hprintln!("  {CYAN}{:<13}{RESET} {url}{suffix}", "URL");
-
+        vta.rest_url = Some((url.clone(), url_overridden));
+        progress.step("probing the VTA over REST");
         let probe_client = VtaClient::new(url);
         match probe_client.health().await {
             Ok(resp) => {
-                let ver = resp
-                    .version
-                    .as_deref()
-                    .map(|v| format!(" (v{v})"))
-                    .unwrap_or_default();
                 report.record("service", true, None);
-                hprintln!("  {CYAN}{:<13}{RESET} {GREEN}✓{RESET} ok{ver}", "Service");
+                vta.reach_rest = Some(Probe::Ok(resp.version.map(|v| format!("v{v}"))));
             }
             Err(e) => {
                 report.record("service", false, Some(e.to_string()));
-                hprintln!(
-                    "  {CYAN}{:<13}{RESET} {RED}✗{RESET} unreachable ({e})",
-                    "Service"
-                );
+                vta.reach_rest = Some(Probe::Failed("unreachable".to_string()));
             }
         }
     }
 
     // ── Authentication ─────────────────────────────────────────────
-    report.section("authentication", "Authentication");
+    report.section("authentication");
 
     if let Some(ref url) = effective_rest_url {
         if let Some(ref info) = session {
-            hprintln!("  {CYAN}{:<13}{RESET} {}", "Client DID", info.client_did);
-            match auth::ensure_authenticated(url, keyring_key).await {
-                Ok(_token) => {
-                    if let Some(status) = auth::session_status(keyring_key) {
-                        match status.token_status {
-                            vta_sdk::session::TokenStatus::Valid { expires_in_secs } => {
-                                report.record(
-                                    "token",
-                                    true,
-                                    Some(format!("expires in {expires_in_secs}s")),
-                                );
-                                hprintln!(
-                                    "  {CYAN}{:<13}{RESET} {GREEN}✓{RESET} valid (expires in {expires_in_secs}s)",
-                                    "Token"
-                                );
-                            }
-                            _ => {
-                                report.record("token", true, None);
-                                hprintln!("  {CYAN}{:<13}{RESET} {GREEN}✓{RESET} valid", "Token");
-                            }
-                        }
+            progress.step("authenticating over REST");
+            let token = match auth::ensure_authenticated(url, keyring_key).await {
+                Ok(_token) => match auth::session_status(keyring_key).map(|s| s.token_status) {
+                    Some(vta_sdk::session::TokenStatus::Valid { expires_in_secs }) => {
+                        report.record(
+                            "token",
+                            true,
+                            Some(format!("expires in {expires_in_secs}s")),
+                        );
+                        Some(Ok(Some(expires_in_secs)))
                     }
-                }
+                    Some(_) => {
+                        report.record("token", true, None);
+                        Some(Ok(None))
+                    }
+                    // Nothing recorded, so nothing claimed.
+                    None => None,
+                },
                 Err(e) => {
                     report.record("token", false, Some(e.to_string()));
-                    hprintln!("  {CYAN}{:<13}{RESET} {RED}✗{RESET} {e}", "Token");
+                    Some(Err(e.to_string()))
                 }
-            }
+            };
+            vta.auth = Some(AuthView::Session {
+                client_did: info.client_did.clone(),
+                token,
+            });
         } else {
-            hprintln!("  {DIM}Not authenticated{RESET}");
+            vta.auth = Some(AuthView::NoSession);
         }
-    } else if advertises_messaging {
-        hprintln!("  {DIM}Messaging-only VTA (TSP/DIDComm) — no REST auth{RESET}");
-    } else {
-        hprintln!("  {DIM}No transport advertised{RESET}");
     }
 
     // Re-read the session before anything below uses its key material.
     //
     // The `session` above is a snapshot taken at the top of `run`, but the
-    // Authentication section just called `ensure_authenticated`, which rotates a
+    // authentication step just called `ensure_authenticated`, which rotates a
     // `needs_rotation` temp did:key: it mints a fresh DID, moves the ACL entry
     // onto it and *deletes the temp entry at the VTA*. The snapshot's
     // `client_did` / `private_key_multibase` are the dead temp identity from
@@ -309,11 +359,13 @@ pub(crate) async fn run(
     // A did:key or did:peer resolves locally — no network.
     let client_doc = match (session.as_ref(), did_resolver.as_ref()) {
         (Some(info), Some(resolver)) => {
+            let doc = resolver.resolve(&info.client_did).await.ok().map(|r| r.doc);
             crypto.client = Some(health_crypto::client_crypto(
                 &info.client_did,
                 auth::store().is_post_quantum(keyring_key),
+                doc.as_ref(),
             ));
-            resolver.resolve(&info.client_did).await.ok().map(|r| r.doc)
+            doc
         }
         _ => None,
     };
@@ -329,29 +381,33 @@ pub(crate) async fn run(
         && (effective_rest_url.is_some() || advertises_messaging)
         && !vta_cli_common::render::is_json_output()
     {
-        print_section("Deployment");
-        match auth::connect(
-            url_override,
-            None,
-            vta_sdk::session::TransportChoice::Auto,
-            keyring_key,
-        )
-        .await
-        {
-            Ok(client) => {
-                print_deployment(&client).await;
-                client.shutdown().await;
-            }
-            Err(e) => println!("  {DIM}(could not connect: {e}){RESET}"),
-        }
+        progress.step("asking the VTA about itself");
+        vta.deployment = Some(
+            match auth::connect(
+                url_override,
+                None,
+                vta_sdk::session::TransportChoice::Auto,
+                keyring_key,
+            )
+            .await
+            {
+                Ok(client) => {
+                    let d = fetch_deployment(&client).await;
+                    client.shutdown().await;
+                    d
+                }
+                Err(e) => DeploymentView::CouldNotConnect(e.to_string()),
+            },
+        );
     }
 
     // ── Mediator + DIDComm pings ──────────────────────────────────
-    report.section("mediator", "Mediator");
+    report.section("mediator");
 
-    if let Some(ref info) = session
+    let mediator = if let Some(ref info) = session
         && let Some(vta_did) = info.vta_did.as_deref()
     {
+        progress.step("finding the mediator");
         // Resolve mediator DID using the shared resolver (avoids creating a second one)
         let mediator_result = if let Some(ref resolver) = did_resolver {
             vta_sdk::session::resolve_mediator_did_with_resolver(vta_did, resolver).await
@@ -366,27 +422,26 @@ pub(crate) async fn run(
                 // Fallback: query VTA's REST status endpoint for mediator info.
                 if let Some(url) = effective_rest_url.as_deref() {
                     match auth::ensure_authenticated(url, keyring_key).await {
-                        Ok(_token) => {
-                            let client = match auth::authenticated_client(url, keyring_key).await {
-                                Ok(c) => c,
-                                // The outer arm already handled an auth
-                                // failure; this can only be a missing session,
-                                // which the DIDComm probe below reports.
-                                Err(_) => return Ok(()),
-                            };
-                            match client.didcomm_status().await {
+                        Ok(_token) => match auth::authenticated_client(url, keyring_key).await {
+                            Ok(client) => match client.didcomm_status().await {
                                 Ok(status) if status.enabled => {
                                     Ok(status.mediator_did.map(|did| (did, true)))
                                 }
                                 Ok(_) => Ok(None),
                                 Err(e) => {
-                                    hprintln!("  {DIM}(status check failed: {e}){RESET}");
+                                    mediator_notes.push(format!("(status check failed: {e})"));
                                     Ok(None)
                                 }
+                            },
+                            // The outer arm already handled an auth failure;
+                            // this can only be a missing session.
+                            Err(e) => {
+                                mediator_notes.push(format!("(status check failed: {e})"));
+                                Ok(None)
                             }
-                        }
+                        },
                         Err(e) => {
-                            hprintln!("  {DIM}(auth for status check failed: {e}){RESET}");
+                            mediator_notes.push(format!("(auth for status check failed: {e})"));
                             Ok(None)
                         }
                     }
@@ -399,36 +454,30 @@ pub(crate) async fn run(
 
         match mediator_result {
             Ok(Some((mediator_did, via_status_endpoint))) => {
-                hprintln!("  {CYAN}{:<13}{RESET} {mediator_did}", "DID");
-                if via_status_endpoint {
-                    hprintln!("                {DIM}discovered via vta/services/get{RESET}");
-                }
-
                 // Resolve mediator DID document (uses cached resolver)
-                if let Some(ref resolver) = did_resolver {
-                    match resolver.resolve(&mediator_did).await {
+                let resolution = match did_resolver {
+                    Some(ref resolver) => match resolver.resolve(&mediator_did).await {
                         Ok(resolved) => {
                             crypto.mediator = Some(health_crypto::summarize_party(
                                 &resolved.doc,
                                 upgrade_available,
                             ));
                             mediator_doc = Some(resolved.doc);
-                            let method = mediator_did
-                                .strip_prefix("did:")
-                                .and_then(|s| s.split(':').next())
-                                .unwrap_or("?");
-                            report.record("resolution", true, Some(method.to_string()));
-                            hprintln!("                {GREEN}✓{RESET} resolves ({method})");
+                            let method = did_method(&mediator_did);
+                            report.record("resolution", true, Some(method.clone()));
+                            Some(Ok(method))
                         }
                         Err(e) => {
                             report.record("resolution", false, Some(e.to_string()));
-                            hprintln!("                {RED}✗{RESET} resolution failed: {e}");
+                            Some(Err(e.to_string()))
                         }
-                    }
-                }
+                    },
+                    None => None,
+                };
 
                 // Set up a single DIDComm session and reuse for both pings
-                match tokio::time::timeout(
+                progress.step("pinging the mediator over DIDComm");
+                let pong = match tokio::time::timeout(
                     std::time::Duration::from_secs(15),
                     auth::store().trust_ping_session(keyring_key, &mediator_did),
                 )
@@ -455,7 +504,7 @@ pub(crate) async fn run(
                         session.provision_client_acl("pnm").await;
 
                         // Ping mediator (steady-state: warm-up + measured)
-                        match tokio::time::timeout(
+                        let pong = match tokio::time::timeout(
                             std::time::Duration::from_secs(20),
                             steady_ping(&session, None),
                         )
@@ -463,76 +512,73 @@ pub(crate) async fn run(
                         {
                             Ok(Ok(latency)) => {
                                 report.record("trust-ping", true, Some(format!("{latency}ms")));
-                                hprintln!("                {GREEN}✓{RESET} pong ({latency}ms)");
+                                Probe::Ok(Some(format!("{latency}ms")))
                             }
                             Ok(Err(e)) => {
                                 report.record("trust-ping", false, Some(e.to_string()));
-                                hprintln!("                {RED}✗{RESET} trust-ping failed: {e}");
+                                Probe::Failed("trust-ping failed".to_string())
                             }
                             Err(_) => {
                                 report.record("trust-ping", false, None);
-                                hprintln!("                {RED}✗{RESET} trust-ping timed out");
+                                Probe::Failed("trust-ping timed out".to_string())
                             }
-                        }
+                        };
 
                         // Ping VTA through the same session (steady-state)
-                        report.section("vta-didcomm", "VTA DIDComm");
-
-                        match tokio::time::timeout(
-                            std::time::Duration::from_secs(30),
-                            steady_ping(&session, Some(vta_did)),
-                        )
-                        .await
-                        {
-                            Ok(Ok(latency)) => {
-                                report.record("trust-ping", true, Some(format!("{latency}ms")));
-                                hprintln!(
-                                    "  {CYAN}{:<13}{RESET} {GREEN}✓{RESET} pong ({latency}ms)",
-                                    "Trust-ping"
-                                );
-                            }
-                            Ok(Err(e)) => {
-                                report.record("trust-ping", false, Some(e.to_string()));
-                                hprintln!(
-                                    "  {CYAN}{:<13}{RESET} {RED}✗{RESET} trust-ping failed: {e}",
-                                    "Trust-ping"
-                                );
-                            }
-                            Err(_) => {
-                                report.record("trust-ping", false, None);
-                                hprintln!(
-                                    "  {CYAN}{:<13}{RESET} {RED}✗{RESET} trust-ping timed out",
-                                    "Trust-ping"
-                                );
-                            }
-                        }
+                        report.section("vta-didcomm");
+                        progress.step("pinging the VTA over DIDComm");
+                        vta.reach_didcomm = Some(
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(30),
+                                steady_ping(&session, Some(vta_did)),
+                            )
+                            .await
+                            {
+                                Ok(Ok(latency)) => {
+                                    report.record("trust-ping", true, Some(format!("{latency}ms")));
+                                    Probe::Ok(Some(format!("{latency}ms")))
+                                }
+                                Ok(Err(e)) => {
+                                    report.record("trust-ping", false, Some(e.to_string()));
+                                    Probe::Failed("failed".to_string())
+                                }
+                                Err(_) => {
+                                    report.record("trust-ping", false, None);
+                                    Probe::Failed("timed out".to_string())
+                                }
+                            },
+                        );
 
                         session.shutdown().await;
+                        pong
                     }
                     Ok(Err(e)) => {
                         report.record("setup", false, Some(e.to_string()));
-                        hprintln!("                {RED}✗{RESET} DIDComm setup failed: {e}");
+                        vta.reach_didcomm = Some(Probe::Failed("no DIDComm session".to_string()));
+                        Probe::Failed("DIDComm setup failed".to_string())
                     }
                     Err(_) => {
                         report.record("setup", false, None);
-                        hprintln!("                {RED}✗{RESET} DIDComm setup timed out");
+                        vta.reach_didcomm = Some(Probe::Failed("no DIDComm session".to_string()));
+                        Probe::Failed("DIDComm setup timed out".to_string())
                     }
+                };
+                MediatorView::Found {
+                    did: mediator_did,
+                    via_status_endpoint,
+                    resolution,
+                    pong,
                 }
             }
-            Ok(None) => {
-                hprintln!("  {DIM}(not configured){RESET}");
-            }
+            Ok(None) => MediatorView::NotConfigured,
             Err(e) => {
                 report.record("vta-did", false, Some(e.to_string()));
-                hprintln!(
-                    "  {CYAN}{:<13}{RESET} {RED}✗{RESET} could not resolve VTA DID: {e}",
-                    "DID"
-                );
+                MediatorView::VtaDidError(e.to_string())
             }
         }
     } else {
-        hprintln!("  {DIM}(no session){RESET}");
-    }
+        MediatorView::NoSession
+    };
 
     // ── VTA TSP ────────────────────────────────────────────────────
     // TSP is the highest-preference transport; probe it when the VTA's DID
@@ -545,7 +591,8 @@ pub(crate) async fn run(
     if let (Some(tsp_mediator), Some(info)) = (tsp_mediator, session.as_ref())
         && let Some(vta_did) = info.vta_did.as_deref()
     {
-        report.section("vta-tsp", "VTA TSP");
+        report.section("vta-tsp");
+        progress.step("pinging the VTA over TSP");
         #[cfg(feature = "tsp")]
         crypto.legs.push(health_crypto::tsp_leg(
             vta_doc.as_ref(),
@@ -559,14 +606,10 @@ pub(crate) async fn run(
         // has no ACL entry and isn't a registered mediator account, so it can't
         // complete a round-trip. Session identity (`cold = false`) does the full
         // pong round-trip.
-        if fresh_tsp_probe {
+        vta.reach_tsp = Some(if fresh_tsp_probe {
             let (fresh_did, fresh_key) =
                 vta_cli_common::local_keygen::generate_unbound_admin_did_key();
-            hprintln!(
-                "  {DIM}cold send probe — fresh throwaway DID (no prior relationship possible):{RESET}"
-            );
-            hprintln!("  {CYAN}{:<13}{RESET} {fresh_did}", "Probe DID");
-            tsp_probe(
+            let probe = tsp_probe(
                 ProbeIdentity::Fresh {
                     did: &fresh_did,
                     private_key_multibase: &fresh_key,
@@ -577,6 +620,8 @@ pub(crate) async fn run(
                 &mut report,
             )
             .await;
+            vta.probe_did = Some(fresh_did);
+            probe
         } else {
             tsp_probe(
                 ProbeIdentity::Session { keyring_key },
@@ -585,55 +630,58 @@ pub(crate) async fn run(
                 false,
                 &mut report,
             )
-            .await;
-        }
+            .await
+        });
     }
+    drop(progress);
 
     let failed = report.failures();
 
-    if report.checks.is_empty() {
-        // Nothing was probed. Saying so beats an empty document that
-        // reads as a pass.
-        hprintln!();
-        hprintln!("  {RED}✗{RESET} no checks ran — is a VTA configured? (`pnm vta list`)");
-    }
-
-    // ── Crypto ─────────────────────────────────────────────────────
-    // Informational: nothing here is recorded as a check, so a classical
-    // deployment never turns `healthy` false.
-    if !crypto.is_empty() && !vta_cli_common::render::is_json_output() {
-        print_section("Crypto");
-        for line in health_crypto::render_lines(&crypto) {
-            println!("{line}");
-        }
-    }
-
     if vta_cli_common::render::is_json_output() {
-        let mut doc = serde_json::json!({
-            "healthy": report.healthy(),
-            "checks": report.checks,
-        });
-        if !crypto.is_empty() {
-            doc["crypto"] = serde_json::to_value(&crypto)?;
-        }
-        vta_cli_common::render::print_json(&doc)?;
-    } else if !report.checks.is_empty() {
-        print_section("Checks");
-        for line in checks_table(&report.checks) {
+        vta_cli_common::render::print_json(&json_document(&report, &crypto)?)?;
+    } else {
+        let view = HealthView {
+            vta,
+            mediator,
+            mediator_notes,
+            crypto,
+            failures: report
+                .checks
+                .iter()
+                .filter(|c| !c.ok)
+                .map(|c| FailedCheck {
+                    section: c.section,
+                    name: c.name,
+                    detail: c.detail.clone(),
+                })
+                .collect(),
+            no_checks: report.checks.is_empty(),
+        };
+        let options = RenderOptions {
+            width: terminal_width(),
+            full_dids,
+            color: vta_cli_common::render::color_enabled(),
+        };
+        for line in health_render::render(&view, &options) {
             println!("{line}");
         }
     }
 
-    // The rows above are printed whether they passed or not; without this
-    // the command exits 0 over a broken VTA and a pipeline gating on it
-    // stays green.
+    // Every row is printed whether it passed or not; without this the
+    // command exits 0 over a broken VTA and a pipeline gating on it stays
+    // green.
     if report.checks.is_empty() {
         return Err("no health checks ran — no VTA is configured for this profile".into());
     }
 
     if failed > 0 {
+        let see = if vta_cli_common::render::is_json_output() {
+            "see `checks` in the JSON document"
+        } else {
+            "see Failed above"
+        };
         return Err(format!(
-            "{failed} health check{} failed (see the rows above)",
+            "{failed} health check{} failed ({see})",
             if failed == 1 { "" } else { "s" }
         )
         .into());
@@ -652,41 +700,6 @@ fn dids_upgrade_command_available() -> bool {
         .and_then(|c| c.find_subcommand("dids"))
         .and_then(|c| c.find_subcommand("upgrade"))
         .is_some()
-}
-
-/// The checks as a table: section, check, ok, detail.
-fn checks_table(checks: &[Check]) -> Vec<String> {
-    let w_section = checks
-        .iter()
-        .map(|c| c.section.len())
-        .chain(["section".len()])
-        .max()
-        .unwrap_or(0);
-    let w_name = checks
-        .iter()
-        .map(|c| c.name.len())
-        .chain(["check".len()])
-        .max()
-        .unwrap_or(0);
-    let mut out = vec![format!(
-        "  {DIM}{:<w_section$}  {:<w_name$}  {:<2}  detail{RESET}",
-        "section", "check", "ok"
-    )];
-    for c in checks {
-        let mark = if c.ok {
-            format!("{GREEN}✓{RESET} ")
-        } else {
-            format!("{RED}✗{RESET} ")
-        };
-        let line = format!(
-            "  {:<w_section$}  {:<w_name$}  {mark}  {}",
-            c.section,
-            c.name,
-            c.detail.as_deref().unwrap_or("")
-        );
-        out.push(line.trim_end().to_string());
-    }
-    out
 }
 
 /// Ping `target` twice through `session`, discarding the first and returning the
@@ -718,7 +731,7 @@ async fn tsp_probe(
     vta_did: &str,
     cold: bool,
     report: &mut Report,
-) {
+) -> Probe {
     let open = async {
         match identity {
             ProbeIdentity::Fresh {
@@ -738,23 +751,17 @@ async fn tsp_probe(
     };
     match tokio::time::timeout(std::time::Duration::from_secs(15), open).await {
         Ok(Ok(mut session)) => {
-            if cold {
+            let probe = if cold {
                 // The cold routed SEND is the whole §3 test here — no reply wait,
                 // because a throwaway VID can never complete the round-trip.
                 match session.probe_send(vta_did).await {
                     Ok(()) => {
                         report.record("cold-send", true, None);
-                        hprintln!(
-                            "  {CYAN}{:<13}{RESET} {GREEN}✓{RESET} cold send accepted — relationship-free routed send (§3 = 3c)",
-                            "Cold-send"
-                        );
+                        Probe::Ok(Some("cold send accepted".to_string()))
                     }
                     Err(e) => {
                         report.record("cold-send", false, Some(e.to_string()));
-                        hprintln!(
-                            "  {CYAN}{:<13}{RESET} {RED}✗{RESET} cold send failed: {e}",
-                            "Cold-send"
-                        );
+                        Probe::Failed("cold send failed".to_string())
                     }
                 }
             } else {
@@ -780,41 +787,31 @@ async fn tsp_probe(
                 match measured {
                     Ok(latency) => {
                         report.record("ping", true, Some(format!("{latency}ms")));
-                        hprintln!(
-                            "  {CYAN}{:<13}{RESET} {GREEN}✓{RESET} pong ({latency}ms)",
-                            "Trust-ping"
-                        );
+                        Probe::Ok(Some(format!("{latency}ms")))
                     }
                     Err(e) => {
                         report.record("ping", false, Some(e.to_string()));
-                        hprintln!(
-                            "  {CYAN}{:<13}{RESET} {RED}✗{RESET} TSP ping failed: {e}",
-                            "Trust-ping"
-                        );
+                        Probe::Failed("failed".to_string())
                     }
                 }
-            }
+            };
             session.shutdown().await;
+            probe
         }
         Ok(Err(e)) => {
             report.record("setup", false, Some(e.to_string()));
-            hprintln!(
-                "  {CYAN}{:<13}{RESET} {RED}✗{RESET} TSP setup failed: {e}",
-                "Trust-ping"
-            );
+            Probe::Failed("setup failed".to_string())
         }
         Err(_) => {
             report.record("setup", false, None);
-            hprintln!(
-                "  {CYAN}{:<13}{RESET} {RED}✗{RESET} TSP setup timed out",
-                "Trust-ping"
-            );
+            Probe::Failed("setup timed out".to_string())
         }
     }
 }
 
 /// Whose identity a TSP probe speaks as: a throwaway `did:key` (`--fresh`),
 /// or the stored session's own, which may be a post-quantum did:peer.
+#[cfg_attr(not(feature = "tsp"), allow(dead_code))]
 enum ProbeIdentity<'a> {
     Fresh {
         did: &'a str,
@@ -825,7 +822,7 @@ enum ProbeIdentity<'a> {
     },
 }
 
-/// Without the `tsp` feature the probe machinery isn't compiled in; note that
+/// Without the `tsp` feature the probe machinery isn't compiled in; say that
 /// TSP is advertised but not exercised so the operator isn't misled into
 /// thinking the transport was tested.
 #[cfg(not(feature = "tsp"))]
@@ -835,117 +832,83 @@ async fn tsp_probe(
     _vta_did: &str,
     _cold: bool,
     _report: &mut Report,
-) {
-    hprintln!("  {DIM}advertised — rebuild pnm with `--features tsp` to probe over TSP{RESET}");
+) -> Probe {
+    Probe::Skipped("rebuild pnm with `--features tsp`".to_string())
 }
 
-/// The "Deployment" rows: `vta/health/details/0.1` for everyone, then
+/// The VTA's report on itself: `vta/health/details/0.1` for everyone, then
 /// `vta/restore/status/0.1`, which answers only an administrator — anyone else
-/// gets a dim note rather than a failure, since not being an admin is not a
+/// gets a note rather than a failure, since not being an admin is not a
 /// health problem.
-async fn print_deployment(client: &VtaClient) {
-    let yes_no = |b: bool, yes: &str, no: &str| {
-        if b {
-            format!("{GREEN}{yes}{RESET}")
-        } else {
-            no.to_string()
-        }
-    };
-    match client.health_details().await {
+async fn fetch_deployment(client: &VtaClient) -> DeploymentView {
+    let health = match client.health_details().await {
         Ok(h) => {
             let h = serde_json::to_value(&h).unwrap_or_default();
             let flag = |k: &str| h.get(k).and_then(serde_json::Value::as_bool) == Some(true);
-            println!(
-                "  {CYAN}{:<13}{RESET} {}",
-                "Sealed",
-                yes_no(flag("sealed"), "yes", "no")
-            );
-            println!(
-                "  {CYAN}{:<13}{RESET} {}",
-                "Storage",
-                yes_no(
-                    flag("storageEncrypted"),
-                    "encrypted at rest",
-                    "not encrypted"
-                )
-            );
-            println!(
-                "  {CYAN}{:<13}{RESET} {}",
-                "TSP",
-                yes_no(flag("tspEnabled"), "enabled", "disabled")
-            );
-            if let Some(tee) = h.get("teeStatus") {
-                let kind = tee.get("teeType").and_then(|v| v.as_str()).unwrap_or("?");
-                let detected = tee.get("detected").and_then(|v| v.as_bool()) == Some(true);
-                let version = tee
-                    .get("platformVersion")
-                    .and_then(|v| v.as_str())
-                    .map(|v| format!(" {DIM}({v}){RESET}"))
-                    .unwrap_or_default();
-                let state = if detected {
-                    format!("{GREEN}detected{RESET}")
-                } else {
-                    format!("{RED}configured but not detected{RESET}")
-                };
-                println!("  {CYAN}{:<13}{RESET} {kind}, {state}{version}", "TEE");
-            }
+            Ok(HealthFlags {
+                sealed: flag("sealed"),
+                storage_encrypted: flag("storageEncrypted"),
+                tsp_enabled: flag("tspEnabled"),
+                tee: h.get("teeStatus").map(|tee| TeeView {
+                    kind: tee
+                        .get("teeType")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                        .to_string(),
+                    detected: tee.get("detected").and_then(|v| v.as_bool()) == Some(true),
+                    platform_version: tee
+                        .get("platformVersion")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                }),
+            })
         }
-        Err(e) => println!("  {CYAN}{:<13}{RESET} {RED}✗{RESET} {e}", "Health"),
-    }
+        Err(e) => Err(e.to_string()),
+    };
 
-    match client.restore_status().await {
+    let restore = match client.restore_status().await {
         Ok(r) => {
-            println!("  {CYAN}{:<13}{RESET} {}", "Version", r.version.as_str());
+            let version = r.version.as_str().to_string();
             let r = serde_json::to_value(&r).unwrap_or_default();
-            match r.get("restore") {
-                None => println!("  {CYAN}{:<13}{RESET} no", "Restored"),
-                Some(rec) => {
-                    let s = |k: &str| rec.get(k).and_then(|v| v.as_str()).unwrap_or("?");
-                    println!(
-                        "  {CYAN}{:<13}{RESET} {YELLOW}yes{RESET} — applied {}, staged by {}",
-                        "Restored",
-                        s("appliedAt"),
-                        s("stagedBy")
-                    );
-                    if let Some(src) = rec.get("sourceDid").and_then(|v| v.as_str()) {
-                        println!("                from {src}");
-                    }
-                    println!(
-                        "                {} → {}",
-                        rec.get("sourceEnvironment")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown"),
-                        s("targetEnvironment")
-                    );
-                    for key in rec
-                        .get("internalKeysLost")
+            let restore = r.get("restore").map(|rec| {
+                let s = |k: &str| {
+                    rec.get(k)
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("?")
+                        .to_string()
+                };
+                let list = |k: &str| -> Vec<String> {
+                    rec.get(k)
                         .and_then(|v| v.as_array())
                         .into_iter()
                         .flatten()
-                        .filter_map(|v| v.as_str())
-                    {
-                        println!("                {YELLOW}lost{RESET} internal key {key}");
-                    }
-                    for did in rec
-                        .get("hostedDidsDetached")
-                        .and_then(|v| v.as_array())
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|v| v.as_str())
-                    {
-                        println!(
-                            "                {YELLOW}detached{RESET} {did} — re-register: \
-                             pnm did-mgmt dids register --did {did} --server <id>"
-                        );
-                    }
-                }
-            }
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                };
+                Box::new(RestoreRecord {
+                    applied_at: s("appliedAt"),
+                    staged_by: s("stagedBy"),
+                    source_did: rec
+                        .get("sourceDid")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    source_environment: rec
+                        .get("sourceEnvironment")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("unknown")
+                        .to_string(),
+                    target_environment: s("targetEnvironment"),
+                    internal_keys_lost: list("internalKeysLost"),
+                    hosted_dids_detached: list("hostedDidsDetached"),
+                })
+            });
+            RestoreView::Status { version, restore }
         }
-        Err(e) if e.is_auth() => {
-            println!("  {DIM}(version and restore record are shown to administrators only){RESET}")
-        }
-        Err(e) => println!("  {CYAN}{:<13}{RESET} {RED}✗{RESET} {e}", "Restore"),
-    }
+        Err(e) if e.is_auth() => RestoreView::AdminOnly,
+        Err(e) => RestoreView::Error(e.to_string()),
+    };
+
+    DeploymentView::Report { health, restore }
 }
 
 #[cfg(test)]
@@ -955,9 +918,9 @@ mod tests {
     #[test]
     fn test_report_files_checks_under_the_open_section() {
         let mut r = Report::default();
-        r.section("vta", "VTA");
+        r.section("vta");
         r.record("resolution", true, Some("webvh".into()));
-        r.section("mediator", "Mediator");
+        r.section("mediator");
         r.record("trust-ping", false, None);
 
         let sections: Vec<_> = r.checks.iter().map(|c| c.section).collect();
@@ -967,7 +930,7 @@ mod tests {
     #[test]
     fn test_report_failures_counts_only_failed_checks() {
         let mut r = Report::default();
-        r.section("vta", "VTA");
+        r.section("vta");
         r.record("a", true, None);
         r.record("b", false, None);
         r.record("c", false, None);
@@ -986,15 +949,128 @@ mod tests {
     #[test]
     fn test_report_all_passing_is_healthy() {
         let mut r = Report::default();
-        r.section("vta", "VTA");
+        r.section("vta");
         r.record("resolution", true, None);
         assert!(r.healthy());
+    }
+
+    /// `--json` is a contract: the document's members, their order and their
+    /// spelling do not follow the human layout.
+    /// `pnm health --json` with every member populated, pinned byte for byte.
+    const FULL_JSON_DOCUMENT: &str = concat!(
+        r#"{"checks":[{"detail":"webvh","name":"resolution","ok":true,"section":"vta"},"#,
+        r#"{"detail":"webvh","name":"resolution","ok":true,"section":"mediator"},{"detail":"70ms","#,
+        r#""name":"trust-ping","ok":true,"section":"mediator"},{"name":"trust-ping","#,
+        r#""ok":false,"section":"vta-didcomm"},{"detail":"94ms","name":"ping","ok":true,"#,
+        r#""section":"vta-tsp"}],"crypto":{"client":{"didMethod":"key","postQuantum":false,"#,
+        r#""pqHybridDidcomm":false,"verdict":"PQC: no — classical did:key, Ed25519 Trust Task proofs (raise: pnm auth upgrade-pq)"},"#,
+        r#""legs":[{"leg":"tsp-vta","protection":"classical","reason":"the long reason"}],"#,
+        r#""mediator":{"declaredPosture":"hybrid","did":"did:webvh:Qm2:m.example","#,
+        r#""effectivePosture":"classical","keyAgreement":["X25519"],"keyAssuranceLevel":2,"#,
+        r#""keyRoles":true,"postureGaps":["no ML-KEM-1024 key under keyAgreement"],"#,
+        r#""pq":{"attestation":true,"didcomm":false,"signing":false,"tsp":false},"signing":["Ed25519","#,
+        r#""ML-DSA-44"],"verdict":"PQC: partial"},"vta":{"declaredPosture":null,"did":"did:webvh:Qm1:vta.example","#,
+        r#""effectivePosture":"classical","keyAgreement":["X25519"],"keyAssuranceLevel":2,"#,
+        r#""keyRoles":true,"postureGaps":["no ML-KEM-1024 key under keyAgreement"],"#,
+        r#""pq":{"attestation":true,"didcomm":false,"signing":false,"tsp":false},"signing":["Ed25519","#,
+        r#""ML-DSA-44"],"verdict":"PQC: partial"}},"healthy":false}"#,
+    );
+
+    #[test]
+    fn test_json_document_is_unchanged() {
+        let mut r = Report::default();
+        r.section("vta");
+        r.record("resolution", true, Some("webvh".into()));
+        r.section("authentication");
+        r.section("mediator");
+        r.record("resolution", true, Some("webvh".into()));
+        r.record("trust-ping", true, Some("70ms".into()));
+        r.section("vta-didcomm");
+        r.record("trust-ping", false, None);
+        r.section("vta-tsp");
+        r.record("ping", true, Some("94ms".into()));
+
+        let empty = json_document(&r, &CryptoSummary::default()).unwrap();
+        assert_eq!(
+            serde_json::to_string(&empty).unwrap(),
+            concat!(
+                r#"{"checks":["#,
+                r#"{"detail":"webvh","name":"resolution","ok":true,"section":"vta"},"#,
+                r#"{"detail":"webvh","name":"resolution","ok":true,"section":"mediator"},"#,
+                r#"{"detail":"70ms","name":"trust-ping","ok":true,"section":"mediator"},"#,
+                r#"{"name":"trust-ping","ok":false,"section":"vta-didcomm"},"#,
+                r#"{"detail":"94ms","name":"ping","ok":true,"section":"vta-tsp"}"#,
+                r#"],"healthy":false}"#
+            )
+        );
+
+        let crypto = CryptoSummary {
+            vta: None,
+            mediator: None,
+            legs: vec![health_crypto::Leg {
+                leg: "tsp-vta",
+                protection: health_crypto::Protection::Classical,
+                reason: "the long reason".to_string(),
+                summary: "a short one the JSON never carries".to_string(),
+            }],
+            client: Some(health_crypto::client_crypto("did:key:z6Mk", false, None)),
+        };
+        let doc = json_document(&r, &crypto).unwrap();
+        assert_eq!(
+            serde_json::to_string(&doc["crypto"]).unwrap(),
+            concat!(
+                r#"{"client":{"didMethod":"key","postQuantum":false,"pqHybridDidcomm":false,"#,
+                r#""verdict":"PQC: no — classical did:key, Ed25519 Trust Task proofs "#,
+                r#"(raise: pnm auth upgrade-pq)"},"#,
+                r#""legs":[{"leg":"tsp-vta","protection":"classical","reason":"the long reason"}]}"#
+            )
+        );
+
+        // The whole document, with both parties' crypto: the human-only
+        // `upgradeCommandAvailable` and `summary` never appear.
+        use affinidi_did_common::posture::CryptoPosture;
+        let party = |did: &str, posture: CryptoPosture, declared: Option<CryptoPosture>| {
+            health_crypto::PartyCrypto {
+                did: did.to_string(),
+                key_assurance_level: Some(2),
+                level_declaration_error: None,
+                key_roles: true,
+                declared_posture: declared,
+                effective_posture: posture,
+                key_agreement: vec!["X25519".to_string()],
+                signing: vec!["Ed25519".to_string(), "ML-DSA-44".to_string()],
+                pq: health_crypto::PqOffer {
+                    didcomm: false,
+                    tsp: false,
+                    signing: false,
+                    attestation: true,
+                },
+                posture_gaps: vec!["no ML-KEM-1024 key under keyAgreement".to_string()],
+                verdict: "PQC: partial".to_string(),
+                upgrade_command_available: true,
+            }
+        };
+        let crypto = CryptoSummary {
+            vta: Some(party(
+                "did:webvh:Qm1:vta.example",
+                CryptoPosture::Classical,
+                None,
+            )),
+            mediator: Some(party(
+                "did:webvh:Qm2:m.example",
+                CryptoPosture::Classical,
+                Some(CryptoPosture::Hybrid),
+            )),
+            ..crypto
+        };
+        let doc = json_document(&r, &crypto).unwrap();
+        assert_eq!(serde_json::to_string(&doc).unwrap(), FULL_JSON_DOCUMENT);
     }
 
     #[test]
     fn test_check_serializes_camel_case_and_omits_absent_detail() {
         let mut r = Report::default();
-        r.section("vta", "VTA");
+        r.section("vta");
         r.record("resolution", true, None);
         let v = serde_json::to_value(&r.checks).expect("checks should serialize");
         let first = &v[0];

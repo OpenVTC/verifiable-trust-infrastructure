@@ -1113,10 +1113,22 @@ impl VtaClient {
         // traffic flows without waiting for an accept (§3.6). `relate` is
         // idempotent, so a reconnect against a durable relationship store is a
         // no-op rather than an `InvalidTransition`.
-        session
+        // Cancelled during the relate, the finished session would be dropped
+        // without `shutdown()`: tear it down then too (`connect_teardown`).
+        let teardown = session.arm_teardown();
+        let related = session
             .relate(vta_did)
             .await
-            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()))?;
+            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()));
+        if let Err(e) = related {
+            // The session is live: close it rather than drop it, so a caller
+            // that falls back to another transport for the same DID does not
+            // meet it on the mediator's one socket per DID.
+            session.shutdown().await;
+            teardown.disarm();
+            return Err(e);
+        }
+        teardown.disarm();
 
         Ok(Self::tsp_transport(
             session,
@@ -1157,10 +1169,22 @@ impl VtaClient {
                 .await
                 .map_err(|e| VtaError::TspTransport(e.to_string()))?;
         // §7.2.2: relate before any Trust Task, as `connect_tsp` does.
-        session
+        // Cancelled during the relate, the finished session would be dropped
+        // without `shutdown()`: tear it down then too (`connect_teardown`).
+        let teardown = session.arm_teardown();
+        let related = session
             .relate(vta_did)
             .await
-            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()))?;
+            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()));
+        if let Err(e) = related {
+            // The session is live: close it rather than drop it, so a caller
+            // that falls back to another transport for the same DID does not
+            // meet it on the mediator's one socket per DID.
+            session.shutdown().await;
+            teardown.disarm();
+            return Err(e);
+        }
+        teardown.disarm();
         Ok(Self::tsp_transport(
             session,
             vta_did,
@@ -1208,10 +1232,22 @@ impl VtaClient {
         // traffic flows without waiting for an accept (§3.6). `relate` is
         // idempotent, so a reconnect against a durable relationship store is a
         // no-op rather than an `InvalidTransition`.
-        session
+        // Cancelled during the relate, the finished session would be dropped
+        // without `shutdown()`: tear it down then too (`connect_teardown`).
+        let teardown = session.arm_teardown();
+        let related = session
             .relate(vta_did)
             .await
-            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()))?;
+            .map_err(|e| crate::error::tsp_relate_error(vta_did, e.as_ref()));
+        if let Err(e) = related {
+            // The session is live: close it rather than drop it, so a caller
+            // that falls back to another transport for the same DID does not
+            // meet it on the mediator's one socket per DID.
+            session.shutdown().await;
+            teardown.disarm();
+            return Err(e);
+        }
+        teardown.disarm();
 
         Ok(Self::tsp_transport(
             session,
@@ -3379,14 +3415,18 @@ impl VtaClient {
         if let Some(reason) = reason {
             payload["reason"] = serde_json::Value::String(reason.to_string());
         }
-        // revoke-session/0.3 admits a `subject` of up to 4,096 characters (a
-        // post-quantum `did:key`); the request is otherwise the same at 0.2,
-        // so a VTA that predates 0.3 is asked at 0.2, and a 0.2 answer reads
-        // as a 0.3 one (0.3 extends 0.2).
-        let resp: vti_specs::auth::revoke_session::v0_3::Response = self
-            .rpc_tt_or_earlier(
-                crate::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3,
-                crate::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2,
+        // revoke-session/0.4 admits a `subject` of up to 8,192 characters (a
+        // post-quantum `did:peer:2`, trust-tasks-tf #1648), 0.3 of up to
+        // 4,096 (a post-quantum `did:key`); the request is otherwise the same
+        // at 0.2, so a VTA that predates a version is asked the one before, and
+        // an earlier answer reads as a 0.4 one (each extends the one before).
+        let resp: vti_specs::auth::revoke_session::v0_4::Response = self
+            .rpc_tt_newest(
+                &[
+                    crate::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_4,
+                    crate::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_3,
+                    crate::trust_tasks::TASK_AUTH_REVOKE_SESSION_0_2,
+                ],
                 payload,
                 30,
             )

@@ -465,6 +465,15 @@ async fn enrol_uv_key(state: &AppState, key: Value) {
             enrolled_at: "2026-12-15T00:00:00Z".into(),
         }),
     });
+    // A PIN's salt is claimed by its enrolment (decision/0.3 consumer item 7),
+    // as device enrolment does: an unclaimed salt is refused at use.
+    if let Some(salt) = key.get("salt").and_then(serde_json::Value::as_str) {
+        assert!(
+            crate::operations::uv_pin::claim_salt(&state.acl_ks, &owner, salt, true)
+                .await
+                .unwrap()
+        );
+    }
     store_acl_entry(&state.acl_ks, &entry).await.unwrap();
 }
 

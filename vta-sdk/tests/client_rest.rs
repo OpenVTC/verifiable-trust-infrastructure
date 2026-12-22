@@ -3037,3 +3037,86 @@ async fn room_list_asks_for_labels_only_when_told() {
     let asked = asked.lock().unwrap().clone();
     assert_eq!(asked, vec![json!({}), json!({ "includePersonal": true })]);
 }
+
+// ── vta/dids/resolve 0.3, falling back to 0.2, then 0.1 ────────────────────
+
+/// `vta/dids/resolve/0.3` (trust-tasks-tf #1648): a VTA that serves neither
+/// 0.3 nor 0.2 refuses each `unsupportedType`, and is asked the same request at
+/// 0.1, whose answer is read as 0.3's.
+#[tokio::test]
+async fn resolve_did_via_vta_falls_back_to_0_1_at_a_vta_without_0_2() {
+    let server = MockServer::start().await;
+    let _v3 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/vta/dids/resolve/0.3",
+        1,
+    )
+    .await;
+    let _v2 = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/vta/dids/resolve/0.2",
+        1,
+    )
+    .await;
+    let did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    let _v1 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type(
+            "https://trusttasks.org/spec/vta/dids/resolve/0.1",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                signed_response_typed(
+                    "https://trusttasks.org/spec/vta/dids/resolve/0.1#response",
+                    json!({
+                        "didDocument": { "id": did },
+                        "didDocumentMetadata": {},
+                        "didResolutionMetadata": { "contentType": "application/did+json" },
+                    }),
+                )
+                .await,
+            ),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let c = client(&server).await;
+    let r = c.resolve_did_via_vta(did, None, None).await.unwrap();
+    assert_eq!(serde_json::to_value(&r).unwrap()["didDocument"]["id"], did);
+}
+
+/// A VTA that serves `vta/dids/resolve/0.3` is asked 0.3 and nothing else.
+#[tokio::test]
+async fn resolve_did_via_vta_asks_0_3_first() {
+    let server = MockServer::start().await;
+    let did = "did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK";
+    let _v3 = Mock::given(method("POST"))
+        .and(path("/trust-tasks"))
+        .and(task_type(
+            "https://trusttasks.org/spec/vta/dids/resolve/0.3",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                signed_response_typed(
+                    "https://trusttasks.org/spec/vta/dids/resolve/0.3#response",
+                    json!({
+                        "didDocument": { "id": did },
+                        "didDocumentMetadata": {},
+                        "didResolutionMetadata": { "contentType": "application/did+json" },
+                    }),
+                )
+                .await,
+            ),
+        )
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let _older = mount_unsupported(
+        &server,
+        "https://trusttasks.org/spec/vta/dids/resolve/0.2",
+        0,
+    )
+    .await;
+    let c = client(&server).await;
+    c.resolve_did_via_vta(did, None, None).await.unwrap();
+}

@@ -43,6 +43,40 @@ impl std::fmt::Display for NotDeactivatable {
     }
 }
 
+/// Why [`deactivate`] did not deactivate, classified where it failed: a read or a write of
+/// this VTA's own store, seed or key derivation that failed (`Store`: a retry may succeed,
+/// and a deactivated log is found kept), or an identifier this VTA will not or cannot
+/// deactivate as it stands (`Refused`). Crate-private: the public surface keeps
+/// [`NotDeactivatable`], whose message is the same either way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DeactivateFailure {
+    Store(String),
+    Refused(String),
+}
+
+impl DeactivateFailure {
+    fn into_message(self) -> String {
+        match self {
+            Self::Store(m) | Self::Refused(m) => m,
+        }
+    }
+
+    /// A key-loading failure, classified by what the loader says it was: a persistence,
+    /// seed or derivation failure is `Store`; anything else refuses.
+    fn of_key_error(e: super::errors::UpdateDidWebvhError, message: String) -> Self {
+        match e {
+            super::errors::UpdateDidWebvhError::Persistence(_) => Self::Store(message),
+            _ => Self::Refused(message),
+        }
+    }
+}
+
+impl From<DeactivateFailure> for NotDeactivatable {
+    fn from(f: DeactivateFailure) -> Self {
+        NotDeactivatable(f.into_message())
+    }
+}
+
 /// The deactivating entry, kept as the identifier's local head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Deactivated {
@@ -61,9 +95,9 @@ async fn signing_handle(
     deps: &super::super::WebvhDeps<'_>,
     record: &vta_sdk::webvh::WebvhDidRecord,
     state: &didwebvh_rs::DIDWebVHState,
-) -> Result<Option<(WebvhKeyHandle, String)>, NotDeactivatable> {
+) -> Result<Option<(WebvhKeyHandle, String)>, DeactivateFailure> {
     let Some(last) = state.log_entries().last() else {
-        return Err(NotDeactivatable(format!(
+        return Err(DeactivateFailure::Refused(format!(
             "{} has no log entries this VTA can read",
             record.did
         )));
@@ -72,7 +106,7 @@ async fn signing_handle(
         return Ok(None);
     }
     if !vta_key_roles::is_single_key_identity(last.log_entry.get_state()) {
-        return Err(NotDeactivatable(format!(
+        return Err(DeactivateFailure::Refused(format!(
             "{} is an identity with key roles; its history is written only by the key-role \
              append, which defines no deactivation yet",
             record.did
@@ -80,9 +114,11 @@ async fn signing_handle(
     }
     let context = crate::contexts::get_context(deps.contexts_ks, &record.context_id)
         .await
-        .map_err(|e| NotDeactivatable(format!("read context `{}`: {e}", record.context_id)))?
+        .map_err(|e| {
+            DeactivateFailure::Store(format!("read context `{}`: {e}", record.context_id))
+        })?
         .ok_or_else(|| {
-            NotDeactivatable(format!(
+            DeactivateFailure::Refused(format!(
                 "context `{}` of {} is missing",
                 record.context_id, record.did
             ))
@@ -99,7 +135,7 @@ async fn signing_handle(
     // the log to append. Given only that line it would serve a broken chain, so such a log
     // is refused before anything is signed rather than answered with half of what it needs.
     if !next_hashes.is_empty() && record.server_id == super::super::SERVERLESS_SERVER_ID {
-        return Err(NotDeactivatable(format!(
+        return Err(DeactivateFailure::Refused(format!(
             "{} is serverless and uses pre-rotation: deactivating it appends two log entries \
              (the end of pre-rotation, then the deactivation), and the answer carries only \
              the final one, so the party serving the log could not append a valid chain",
@@ -127,10 +163,8 @@ async fn signing_handle(
         .await
     }
     .map_err(|e| {
-        NotDeactivatable(format!(
-            "this VTA holds no key that may update {}: {e}",
-            record.did
-        ))
+        let message = format!("this VTA holds no key that may update {}: {e}", record.did);
+        DeactivateFailure::of_key_error(e, message)
     })?;
     Ok(Some((handle, context.base_path)))
 }
@@ -145,17 +179,19 @@ async fn load(
         String,
         didwebvh_rs::DIDWebVHState,
     ),
-    NotDeactivatable,
+    DeactivateFailure,
 > {
     let record = webvh_store::get_did(deps.webvh_ks, did)
         .await
-        .map_err(|e| NotDeactivatable(format!("read {did}: {e}")))?
-        .ok_or_else(|| NotDeactivatable(format!("{did} is not a did:webvh this VTA holds")))?;
+        .map_err(|e| DeactivateFailure::Store(format!("read {did}: {e}")))?
+        .ok_or_else(|| {
+            DeactivateFailure::Refused(format!("{did} is not a did:webvh this VTA holds"))
+        })?;
     let log = webvh_store::get_did_log(deps.webvh_ks, did)
         .await
-        .map_err(|e| NotDeactivatable(format!("read the log of {did}: {e}")))?
-        .ok_or_else(|| NotDeactivatable(format!("this VTA holds no log of {did}")))?;
-    let state = state_from_jsonl(&log).map_err(|e| NotDeactivatable(e.to_string()))?;
+        .map_err(|e| DeactivateFailure::Store(format!("read the log of {did}: {e}")))?
+        .ok_or_else(|| DeactivateFailure::Refused(format!("this VTA holds no log of {did}")))?;
+    let state = state_from_jsonl(&log).map_err(|e| DeactivateFailure::Refused(e.to_string()))?;
     Ok((record, log, state))
 }
 
@@ -167,7 +203,10 @@ pub async fn check_deactivatable(
     did: &str,
 ) -> Result<(), NotDeactivatable> {
     let (record, _, state) = load(deps, did).await?;
-    signing_handle(deps, &record, &state).await.map(|_| ())
+    signing_handle(deps, &record, &state)
+        .await
+        .map(|_| ())
+        .map_err(NotDeactivatable::from)
 }
 
 /// Sign `did`'s deactivating entry and keep it as the log's local head — not yet published
@@ -183,17 +222,31 @@ pub async fn deactivate(
     actor: &str,
     channel: &str,
 ) -> Result<Deactivated, NotDeactivatable> {
+    deactivate_classified(deps, did, actor, channel)
+        .await
+        .map_err(NotDeactivatable::from)
+}
+
+/// [`deactivate`], its failure classified ([`DeactivateFailure`]): what a retry owner reads
+/// to tell a store that failed from an identifier it cannot deactivate.
+pub(crate) async fn deactivate_classified(
+    deps: &super::super::WebvhDeps<'_>,
+    did: &str,
+    actor: &str,
+    channel: &str,
+) -> Result<Deactivated, DeactivateFailure> {
     let _guard = DID_UPDATE_LOCKS.acquire(did).await;
     let (mut record, _, state) = load(deps, did).await?;
     let serverless = record.server_id == super::super::SERVERLESS_SERVER_ID;
     let before = state.log_entries().len();
-    let last_line = |state: &didwebvh_rs::DIDWebVHState| -> Result<String, NotDeactivatable> {
+    let last_line = |state: &didwebvh_rs::DIDWebVHState| -> Result<String, DeactivateFailure> {
         let last = state
             .log_entries()
             .last()
-            .ok_or_else(|| NotDeactivatable(format!("{did} has no log entries")))?;
-        serde_json::to_string(&last.log_entry)
-            .map_err(|e| NotDeactivatable(format!("serialise the last entry of {did}: {e}")))
+            .ok_or_else(|| DeactivateFailure::Refused(format!("{did} has no log entries")))?;
+        serde_json::to_string(&last.log_entry).map_err(|e| {
+            DeactivateFailure::Refused(format!("serialise the last entry of {did}: {e}"))
+        })
     };
     let Some((handle, base_path)) = signing_handle(deps, &record, &state).await? else {
         return Ok(Deactivated {
@@ -204,7 +257,10 @@ pub async fn deactivate(
     let secret: Secret =
         derive_secret_for_handle(deps.keys_ks, deps.key_engine, &base_path, &handle)
             .await
-            .map_err(|e| NotDeactivatable(format!("derive the update key of {did}: {e}")))?;
+            .map_err(|e| {
+                let message = format!("derive the update key of {did}: {e}");
+                DeactivateFailure::of_key_error(e, message)
+            })?;
     // `didwebvh-rs` stamps the deactivating entries `now()` itself; wait out the head's
     // second so they are strictly later than it, as every other entry this VTA appends.
     if let Some(prior) = state.log_entries().last() {
@@ -215,29 +271,31 @@ pub async fn deactivate(
         .signing_key(secret)
         .deactivate(true)
         .build()
-        .map_err(|e| NotDeactivatable(format!("build the deactivation of {did}: {e}")))?;
-    let result = update_did(cfg)
-        .await
-        .map_err(|e| NotDeactivatable(format!("the log of {did} refused deactivation: {e}")))?;
-    let log = state_to_jsonl(result.state()).map_err(|e| NotDeactivatable(e.to_string()))?;
+        .map_err(|e| DeactivateFailure::Refused(format!("build the deactivation of {did}: {e}")))?;
+    let result = update_did(cfg).await.map_err(|e| {
+        DeactivateFailure::Refused(format!("the log of {did} refused deactivation: {e}"))
+    })?;
+    let log =
+        state_to_jsonl(result.state()).map_err(|e| DeactivateFailure::Refused(e.to_string()))?;
     let added = result.state().log_entries().len().saturating_sub(before);
-    let entry = serde_json::to_string(result.log_entry())
-        .map_err(|e| NotDeactivatable(format!("serialise the deactivation of {did}: {e}")))?;
+    let entry = serde_json::to_string(result.log_entry()).map_err(|e| {
+        DeactivateFailure::Refused(format!("serialise the deactivation of {did}: {e}"))
+    })?;
 
     // Kept before anything else changes: from here the local head is the deactivation.
     webvh_store::store_did_log(deps.webvh_ks, did, &log)
         .await
-        .map_err(|e| NotDeactivatable(format!("keep the deactivation of {did}: {e}")))?;
+        .map_err(|e| DeactivateFailure::Store(format!("keep the deactivation of {did}: {e}")))?;
     super::super::refresh_resolver_doc_from_log(deps.did_resolver, did, &log, channel).await;
     crate::operations::did_webvh::webvh_keys::supersede_all(deps.keys_ks, &record.scid)
         .await
-        .map_err(|e| NotDeactivatable(format!("supersede the handles of {did}: {e}")))?;
+        .map_err(|e| DeactivateFailure::Store(format!("supersede the handles of {did}: {e}")))?;
     record.log_entry_count += u32::try_from(added).unwrap_or(1);
     record.pre_rotation_count = 0;
     record.updated_at = crate::clock::now();
     webvh_store::store_did(deps.webvh_ks, &record)
         .await
-        .map_err(|e| NotDeactivatable(format!("record the deactivation of {did}: {e}")))?;
+        .map_err(|e| DeactivateFailure::Store(format!("record the deactivation of {did}: {e}")))?;
     vta_audit::record_with_detail_best_effort(
         deps.audit,
         "did.deactivate",
@@ -304,4 +362,53 @@ pub async fn publish_deactivation(
         webvh_store::set_published_version(deps.webvh_ks, did, version).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::errors::UpdateDidWebvhError;
+    use super::*;
+
+    /// A persistence failure — the key store, the seed or a derivation — is `Store`: retried,
+    /// never reported as an identifier that cannot be deactivated.
+    #[test]
+    fn a_store_seed_or_derivation_failure_is_store() {
+        let f = DeactivateFailure::of_key_error(
+            UpdateDidWebvhError::Persistence("derive at `m/1'`: the seed did not load".into()),
+            "derive the update key of did:webvh:x: …".into(),
+        );
+        assert_eq!(
+            f,
+            DeactivateFailure::Store("derive the update key of did:webvh:x: …".into())
+        );
+    }
+
+    /// A key the log does not authorize, a refusal of the retiring room's key, or a library
+    /// refusal is `Refused`.
+    #[test]
+    fn a_refusal_is_refused() {
+        for e in [
+            UpdateDidWebvhError::Forbidden("the room is being retired".into()),
+            UpdateDidWebvhError::Library("no update key held".into()),
+        ] {
+            assert!(matches!(
+                DeactivateFailure::of_key_error(e, "m".into()),
+                DeactivateFailure::Refused(_)
+            ));
+        }
+    }
+
+    /// The public surface keeps the same message, whichever class.
+    #[test]
+    fn the_public_error_keeps_the_message() {
+        for f in [
+            DeactivateFailure::Store("keep the deactivation of x: disk".into()),
+            DeactivateFailure::Refused("x is not a did:webvh this VTA holds".into()),
+        ] {
+            let m = match &f {
+                DeactivateFailure::Store(m) | DeactivateFailure::Refused(m) => m.clone(),
+            };
+            assert_eq!(NotDeactivatable::from(f).0, m);
+        }
+    }
 }

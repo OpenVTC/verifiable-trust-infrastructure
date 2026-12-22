@@ -509,7 +509,9 @@ fn listed_record_members(profile: &serde_json::Map<String, Value>) -> Option<Vec
 
 fn holder_error(e: &HolderError) -> String {
     match e {
-        HolderError::Unavailable(m) => format!("rooms/keys/profile/write: {m}"),
+        HolderError::Unavailable(m) | HolderError::NoAnswer(m) => {
+            format!("rooms/keys/profile/write: {m}")
+        }
         HolderError::Refused { code, message } => {
             format!("rooms/keys/profile/write: the community's VTA refused: {code} {message}")
         }

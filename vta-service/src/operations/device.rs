@@ -68,6 +68,36 @@ pub fn extension_uv_key<'a>(
         .map_err(|e| AppError::Validation(format!("device:uvKeyInvalid — {e}")))
 }
 
+/// Claim a `vtaPin` enrolment's salt before the enrolment is written: each
+/// PIN enrolment has a salt no other enrolment used, this device's earlier
+/// PINs included (`task-consent/decision/0.3` consumer item 7). Any other kind
+/// passes. A salt used before refuses the enrolment, naming the fix.
+///
+/// Also where an enrolment meets the device it is for: a `hardwareKey` or
+/// `prfSealedKey` that is the device's own transport key is refused
+/// ([`UvKeyEnrolment::validate_for_device`]).
+async fn claim_enrolment_salt(
+    acl_ks: &KeyspaceHandle,
+    did: &str,
+    enrolment: &UvKeyEnrolment,
+) -> Result<(), AppError> {
+    enrolment
+        .validate_for_device(did)
+        .map_err(|e| AppError::Validation(format!("device:uvKeyInvalid — {e}")))?;
+    let UvKeyMaterial::VtaPin { salt, .. } = &enrolment.key else {
+        return Ok(());
+    };
+    if uv_pin::claim_salt(acl_ks, did, salt, true).await? {
+        Ok(())
+    } else {
+        Err(AppError::Validation(
+            "device:uvKeyInvalid — this PIN salt has been used by an earlier enrolment; \
+             derive the PIN key with a fresh random salt of at least 16 bytes"
+                .into(),
+        ))
+    }
+}
+
 /// Ceiling on a display name, mirroring the `device/register` schema's
 /// `maxLength: 128`. The `ext` slot is untyped, so a bound the schema would have
 /// enforced has to be enforced here — a heartbeat must not become a way to store
@@ -137,6 +167,9 @@ pub async fn register_device(
     channel: &str,
 ) -> Result<Value, AppError> {
     let did = auth.did.clone();
+    if let Some(enrolment) = &uv_key {
+        claim_enrolment_salt(acl_ks, &did, enrolment).await?;
+    }
 
     let now = vta_sdk::tt_time::now_rfc3339_offset();
     let binding = DeviceBinding {
@@ -408,6 +441,11 @@ pub async fn heartbeat_device_with_remote(
                 ))
                 .into());
             }
+            // Structural, before the change is authorized: a replacement that
+            // could never be enrolled counts no wrong PIN and resets no count.
+            enrolment
+                .validate_for_device(&did)
+                .map_err(|e| AppError::Validation(format!("device:uvKeyInvalid — {e}")))?;
             if let Some(current) = binding.uv_key.as_ref() {
                 if matches!(current.enrolment.key, UvKeyMaterial::VtaPin { .. }) {
                     authorize_pin_change(
@@ -447,6 +485,9 @@ pub async fn heartbeat_device_with_remote(
                     .await?;
                 }
             }
+            // After the change is authorized, so a refused change claims no
+            // salt.
+            claim_enrolment_salt(acl_ks, &did, &enrolment).await?;
             let replaced = binding.uv_key.is_some();
             let key = UvKey {
                 enrolment,
@@ -798,6 +839,12 @@ async fn authorize_pin_change(
                 PinRefusal::NotAPin => HeartbeatError::App(AppError::Internal(
                     "the stored PIN verifier is unreadable".into(),
                 )),
+                PinRefusal::SaltReused => refuse(
+                    "device:uvKeyChangeProofInvalid",
+                    "this PIN's salt is not registered to this device (another enrolment holds it, or it was never claimed), so it is no longer \
+                     accepted; an administrator re-provisions the device",
+                    json!({ "code": "device:uvKeyChangeProofInvalid" }),
+                ),
                 PinRefusal::App(e) => HeartbeatError::App(e),
             })
         }

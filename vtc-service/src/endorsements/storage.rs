@@ -23,6 +23,20 @@ fn decode(bytes: &[u8]) -> Result<Endorsement, AppError> {
         .map_err(|e| AppError::Internal(format!("Endorsement decode: {e}")))
 }
 
+/// Every row's revocation slot, for the status list's boot sweep
+/// (`status_list::pending::sweep`). A row that does not decode is skipped
+/// (logged): its slot is then kept, never handed out again.
+pub(crate) async fn status_list_indexes(ks: &KeyspaceHandle) -> Result<Vec<u32>, AppError> {
+    let mut out = Vec::new();
+    for (_, raw) in ks.prefix_iter_raw(ENDORSEMENTS_PREFIX.to_vec()).await? {
+        match decode(&raw) {
+            Ok(row) => out.push(row.status_list_index),
+            Err(e) => tracing::warn!(error = %e, "skipping an unreadable endorsement row"),
+        }
+    }
+    Ok(out)
+}
+
 pub async fn get_endorsement(
     ks: &KeyspaceHandle,
     id: Uuid,

@@ -92,6 +92,18 @@ const NOT_CREDENTIALS: &[(&str, &str, &str)] = &[
          (VTI-KEY-087)",
     ),
     (
+        "setup/wizard.rs",
+        "vta/dids/attest",
+        "names the task only to ask the VTA whether it serves it (trust-task-discovery) \
+         and to explain a level-2 community to the operator; signs nothing",
+    ),
+    (
+        "vta_link/health.rs",
+        "vta/dids/attest",
+        "names the task only to ask the VTA whether it serves it (trust-task-discovery, \
+         the link-health probe) and to tell the administrator when it does not; signs nothing",
+    ),
+    (
         "server.rs",
         "ed25519_seed",
         "derives the keys that open storage credentials sealed to the community's DID \

@@ -94,7 +94,7 @@ The wizard prompts:
 | 2 | VTC base URL | The URL the daemon will publish (e.g. `https://community.example.com`) |
 | 3 | VTA DID | The VTA's `did:webvh:...` identifier. Transport endpoints are resolved from the DID document — no separate VTA URL prompt |
 | 4 | Context name | The context inside the VTA that will own this VTC (created via `cnm contexts create` if it doesn't already exist) |
-| 5 | DIDComm messaging | Use the VTA's mediator, supply a different one, or skip |
+| 5 | DIDComm messaging | Use the VTA's mediator, supply a different one, or skip. A community at key assurance level 2 (the default, below) needs one |
 
 The wizard prints an ephemeral `did:key` and pauses. **Authorise it
 on the VTA** (this is the operator's choice — it's how you prove
@@ -138,6 +138,47 @@ then runs over the auto-selected transport (DIDComm-first when both are
 advertised). If the VTA DID can't be resolved or reached, the wizard
 falls back to the VTA's own 0-or-1-server auto-selection (no path
 prompt — the VTA picks a server or self-hosts).
+
+### Key assurance level
+
+Next the wizard asks the **key assurance level** of the community's DID
+(VTI-KEY-070 onward), offering level 2 first, as the default:
+
+- **Level 2** — separated key roles, minted from `vtc-key-roles`. The VTA keeps
+  the keys that sign the community's credentials (Ed25519 and ML-DSA-44) and
+  update its DID; this VTC holds only its operational and messaging keys. Every
+  credential, invitation and status list is signed by the VTA as the community
+  (`vta/dids/attest/0.1`); if the VTA is unreachable, issuing fails rather than
+  falling back to a key of the VTC's own.
+- **Level 1** — one signing key, held by this VTC (`vtc-host`), as before.
+
+`vtc setup --key-assurance 1` (or `2`) answers in advance. Only a new community
+chooses: the level is part of the DID minted now.
+
+A did:webs community is level 1, and the wizard says so without asking. If
+level 2 is not possible — no mediator was chosen, the VTA shares neither TSP
+nor DIDComm with the transports chosen (the community's link to its VTA has no
+REST arm), or the VTA does not serve
+`vta/dids/attest/0.1` (asked with the setup key; `pnm vta tasks --check
+vta/dids/attest/0.1` shows the same) — the wizard says why and asks whether to
+go on at level 1, defaulting to no, which stops setup before anything is
+minted.
+
+`--key-assurance 2` is checked against the mediator and transports before the
+ACL step, so nothing is granted at the VTA for a setup that would be refused.
+
+At level 2, once the DID is minted and saved, setup writes the community's entry at the
+VTA, as the admin DID the setup DID handed off to: `initiator` in the context,
+with the capabilities its [rooms](community-rooms.md) use and its **seal**, a
+`sign-attestation` grant for its own DID (VTI-ACL-111). If that write fails, the
+summary prints the `pnm acl create … --attestation-grant <vtc-did>` command to
+run instead; until it runs, the community can issue nothing. The grant lasts
+only while the admin DID that wrote it stays an administrator (VTI-ACL-112):
+before retiring that DID, have another administrator write it again. The key bundle
+also stores a derivation root generated for it, so the at-rest storage key, the
+install-token signer, the audit key and the hidden-vetting and voting keys
+never derive from the operational key (VTI-KEY-079, VTI-KEY-114). See
+[non-interactive setup](non-interactive-setup.md#key-assurance-level).
 
 ### Secret storage
 

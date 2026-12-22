@@ -891,11 +891,8 @@ async fn handle_inbound_frame(
         .to(to.clone())
         .thid(reply.thid)
         .finalize();
-    match atm
-        .pack_encrypted(&reply_msg, &to, Some(vtc_did), Some(vtc_did))
-        .await
-    {
-        Ok((packed, _)) => {
+    match vti_common::didcomm_pack::pack_authcrypt(atm, &reply_msg, &to, vtc_did).await {
+        Ok(packed) => {
             match service
                 .send(&to, packed.into_bytes(), Delivery::BestEffort)
                 .await

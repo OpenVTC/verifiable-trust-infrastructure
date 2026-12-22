@@ -41,6 +41,7 @@ pub(crate) const NEXT_STEP_TYPE: &str = <next_step::Payload as Payload>::TYPE_UR
 /// Register every task this family serves (#2579).
 pub(super) fn register(routes: Routes) -> Routes {
     let routes = on!(routes, vti_specs::task_consent::decision::v0_2::Payload => handle_decision);
+    let routes = on!(routes, vti_specs::task_consent::decision::v0_3::Payload => handle_decision);
     let routes = on!(routes, list::Payload => |state, ctx, doc| handle_list(state, ctx, doc));
     let routes = on!(routes, show::Payload => |state, ctx, doc| handle_show(state, ctx, doc));
     let routes = on!(routes, cancel::Payload => |state, ctx, doc| handle_cancel(state, ctx, doc));
@@ -305,7 +306,25 @@ pub(super) async fn handle_decision(
         Ok(a) => a,
         Err(reject) => return reject,
     };
-    let input = {
+    // 0.3 is 0.2 signed for `authentication` (VTI-KEY-089), with a `pin`
+    // evidence kind; each version is read through its own generated type.
+    let input = if doc.type_uri.for_routing().to_string()
+        == crate::acl::admin_consent::DECISION_V0_3_TYPE
+    {
+        use vti_specs::task_consent::decision::v0_3 as decision_v0_3;
+        let p: decision_v0_3::Payload = match parse_spec_payload(&doc) {
+            Ok(p) => p,
+            Err(reject) => return reject,
+        };
+        DecisionInput {
+            challenge: p.challenge.to_string(),
+            payload_digest: p.payload_digest.to_string(),
+            approve: p.decision == decision_v0_3::Decision::Approve,
+            reason: p.reason.as_ref().map(|r| r.to_string()),
+            action_id: p.action_id.as_ref().map(|a| a.to_string()),
+            evidence: doc.payload.get("evidence").cloned(),
+        }
+    } else {
         let p: decision::Payload = match parse_spec_payload(&doc) {
             Ok(p) => p,
             Err(reject) => return reject,
