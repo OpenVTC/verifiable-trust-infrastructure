@@ -225,6 +225,37 @@ async fn gate_decided_refuses_a_did_removed_meanwhile() {
     );
 }
 
+/// The provider arms no delegate keys, so `acts_for_approver` answers `false`
+/// for every signer. That must not let a delegate act as the approver: a key
+/// that is not the approver's own admitted identity is refused at the gate
+/// (fail closed), both before and after its proof is read.
+#[tokio::test]
+async fn a_delegate_that_is_not_the_approver_is_refused() {
+    let h = harness();
+    let aud = Default::default();
+    let delegate = party(99);
+    assert_ne!(delegate.did, h.alice.did);
+    // No delegation record exists to consult, for the approver or for anyone.
+    assert!(!h.host.acts_for_approver(&h.alice.did).await.unwrap());
+    assert!(!h.host.acts_for_approver(&delegate.did).await.unwrap());
+    // The delegate is not admitted, so every gate refuses it.
+    for gate in [Gate::Known, Gate::Proved, Gate::Decided] {
+        let got = h.host.gate(gate, aud, &delegate.did).await.unwrap();
+        assert!(
+            matches!(
+                got,
+                Eligibility::Refused { .. } | Eligibility::RefusedTelling { .. }
+            ),
+            "{gate:?}: {got:?}"
+        );
+    }
+    // The approver themselves is admitted.
+    assert_eq!(
+        h.host.gate(Gate::Decided, aud, &h.alice.did).await.unwrap(),
+        Eligibility::Eligible
+    );
+}
+
 #[tokio::test]
 async fn an_unavailable_allow_list_refuses() {
     let h = harness();

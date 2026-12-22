@@ -231,6 +231,15 @@ impl OobHost for ProviderOobHost {
 
     /// The provider arms no sign-in starter, console or session key as an
     /// approver's delegate, so no signer acts for an approver (VTI-KEY-235).
+    ///
+    /// `Ok(false)` does not let a delegate in. A grant is accepted only from a
+    /// signer that proved it is a DID the provider's admission admits
+    /// ([`Gate::Decided`]); a key that is not the approver's own identity is
+    /// some other DID, and is refused there ("not on the allow list"), so this
+    /// stays closed without a delegation record to consult. If the provider
+    /// ever arms delegate keys, this must answer `true` for them, and
+    /// `a_delegate_that_is_not_the_approver_is_refused` in `tests/door.rs`
+    /// must then be extended to cover that key.
     async fn acts_for_approver(&self, _signer: &str) -> Result<bool, AppError> {
         Ok(false)
     }
