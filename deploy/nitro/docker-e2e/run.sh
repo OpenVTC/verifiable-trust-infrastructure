@@ -84,8 +84,9 @@ data_dir = "/var/lib/vta/data"
 EOF
 
 step "first boot (PCR0 ${PCR0:0:16}…)"
-docker compose build -q
-docker compose up -d
+# Named, so compose leaves pnm (and the claim key in its keyring) alone.
+docker compose build -q --with-dependencies enclave tls
+docker compose up -d enclave tls
 wait_health || fail "no /health on first boot"
 seen_ge "$GDK" 1 || fail "first boot did not use attested GenerateDataKey"
 
