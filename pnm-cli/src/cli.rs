@@ -5240,6 +5240,11 @@ pub(crate) enum AuthCommands {
     /// proof set — what a VTA whose posture is `pq` requires — and DIDComm to
     /// it can be the hybrid envelope. Run it again on a post-quantum identity
     /// minted without the ML-KEM key to move onto one that has it.
+    ///
+    /// Goes through the mediator the VTA advertises (TSP, else DIDComm), else
+    /// its REST service; `--transport` picks one. If it is interrupted or an
+    /// answer is lost, run it again: the new identity is kept until the VTA
+    /// has answered to it.
     UpgradePq,
 }
 
