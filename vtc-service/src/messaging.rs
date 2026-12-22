@@ -125,23 +125,42 @@ pub struct VtcMessaging {
 /// serving the document could shape, and no fallback to `#key-0` / `#key-1`,
 /// which such a document does not have.
 ///
+/// The receive key is read apart from the sending key: a key-role VTC without
+/// a `messaging` key still signs, and [`VtcKeyIds::key_agreement`] names the
+/// missing role to every receive path, which never takes `#key-1` or another
+/// key in its place.
+///
 /// # Errors
 /// The VTC's resolved document separates its keys by role but gives no usable
-/// `operational` or `messaging` key, or its `keyRoles` / `keyAssurance` cannot
-/// be read ([`vta_sdk::node_keys::NodeKeyError`]). Nothing positional —
-/// `#key-0` / `#key-1` included — is used in their place (VTI-KEY-081,
-/// VTI-VTA-009, VTI-KEY-234).
+/// `operational` key, or its `keyRoles` / `keyAssurance` cannot be read
+/// ([`vta_sdk::node_keys::NodeKeyError`]). Nothing positional —
+/// `#key-0` included — is used in its place (VTI-KEY-081, VTI-VTA-009,
+/// VTI-KEY-234).
 pub(crate) async fn vtc_key_ids(
     did_resolver: Option<&DIDCacheClient>,
     vtc_did: &str,
     key_roles: Option<&vta_sdk::node_keys::NodeKeyIds>,
-) -> Result<(String, Option<String>), vta_sdk::node_keys::NodeKeyError> {
+) -> Result<VtcKeyIds, vta_sdk::node_keys::NodeKeyError> {
+    use vta_sdk::node_keys::{NodeKeyError, NodeKeyIds};
     if let Some(ids) = key_roles {
-        return Ok((ids.authentication.clone(), ids.key_agreement.clone()));
+        // Local key-role ids (the bundle's): a key-role identity's receive key
+        // is its `messaging` key, never absent in silence.
+        let key_agreement = match &ids.key_agreement {
+            Some(ka) => Ok(Some(ka.clone())),
+            None if ids.attestation.is_empty() => Ok(None),
+            None => Err(NodeKeyError::NoMessagingKey(vtc_did.to_string())),
+        };
+        return Ok(VtcKeyIds {
+            authentication: ids.authentication.clone(),
+            key_agreement,
+        });
     }
     let conventional = || {
-        let ids = vta_sdk::node_keys::NodeKeyIds::conventional(vtc_did);
-        (ids.authentication, ids.key_agreement)
+        let ids = NodeKeyIds::conventional(vtc_did);
+        VtcKeyIds {
+            authentication: ids.authentication,
+            key_agreement: Ok(ids.key_agreement),
+        }
     };
 
     let Some(resolver) = did_resolver else {
@@ -163,15 +182,32 @@ pub(crate) async fn vtc_key_ids(
     let Ok(doc) = serde_json::to_value(&resolved.doc) else {
         return Ok(conventional());
     };
-    match vta_sdk::node_keys::NodeKeyIds::from_document(vtc_did, &doc) {
-        Ok(ids) => Ok((ids.authentication, ids.key_agreement)),
+    match NodeKeyIds::operational_from_document(vtc_did, &doc) {
+        Ok(authentication) => Ok(VtcKeyIds {
+            authentication,
+            key_agreement: NodeKeyIds::messaging_from_document(vtc_did, &doc),
+        }),
         // A document with no usable verification method at all — keep the old
         // behaviour so the failure surfaces as the existing "signing secret
         // not found" warn rather than some new path.
-        Err(vta_sdk::node_keys::NodeKeyError::NoSigningKey(_)) => Ok(conventional()),
-        // A key-role identity without its role keys: never a position instead.
+        Err(NodeKeyError::NoSigningKey(_)) => Ok(conventional()),
+        // A key-role identity without its operational key: never a position
+        // instead.
         Err(e) => Err(e),
     }
+}
+
+/// The VTC's own key ids, as [`vtc_key_ids`] reads them.
+#[derive(Debug)]
+pub(crate) struct VtcKeyIds {
+    /// The key DIDComm and the mediator session authenticate with.
+    pub authentication: String,
+    /// The key the VTC receives with: `Ok(None)` only for a level-1 document
+    /// that lists none (the `#key-1` convention then applies), and
+    /// [`vta_sdk::node_keys::NodeKeyError::NoMessagingKey`] for a key-role
+    /// identity that binds no `messaging` key, which only a receive path
+    /// refuses on.
+    pub key_agreement: Result<Option<String>, vta_sdk::node_keys::NodeKeyError>,
 }
 
 /// Build the delivery-layer [`MessagingService`] over a `DidCommTransport`
@@ -501,10 +537,19 @@ pub async fn run_didcomm_service(
         .credential_signer
         .as_ref()
         .and_then(|s| s.key_role_ids().cloned());
+    // Messaging receives, so it needs the receive key as well as the
+    // authentication key.
     let (signing_id, ka_id) =
         match vtc_key_ids(state.did_resolver.as_ref(), vtc_did, key_roles.as_ref()).await {
-            Ok(ids) => ids,
-            Err(e) => {
+            Ok(VtcKeyIds {
+                authentication,
+                key_agreement: Ok(ka),
+            }) => (authentication, ka),
+            Ok(VtcKeyIds {
+                key_agreement: Err(e),
+                ..
+            })
+            | Err(e) => {
                 error!(%vtc_did, error = %e, "VTC key ids unreadable — messaging disabled");
                 let _ = shutdown_rx.changed().await;
                 return;

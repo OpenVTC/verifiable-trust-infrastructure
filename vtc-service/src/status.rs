@@ -347,9 +347,10 @@ async fn send_trust_ping(
     )
     .await
     .ok();
-    let (signing_id, ka_id) =
-        crate::messaging::vtc_key_ids(resolver.as_ref(), vtc_did, own.key_role_ids.as_ref())
-            .await?;
+    // A trust ping is a round trip, so it needs the receive key too.
+    let ids = crate::messaging::vtc_key_ids(resolver.as_ref(), vtc_did, own.key_role_ids.as_ref())
+        .await?;
+    let (signing_id, ka_id) = (ids.authentication, ids.key_agreement?);
 
     // The authenticating key: a key-role identity's operational key, else the
     // Ed25519 key that serves both relationships.

@@ -37,6 +37,19 @@ pub struct SelfKey {
 }
 
 impl SelfKey {
+    /// The key stored as `record_id` (an id the document of the DID the
+    /// records are minted for gives it), named under `vta_did` as a proof or
+    /// `kid` names it.
+    pub fn named(vta_did: &str, record_id: &str) -> Self {
+        Self {
+            vm_id: match node_keys::fragment(record_id) {
+                Some(fragment) => format!("{vta_did}#{fragment}"),
+                None => record_id.to_string(),
+            },
+            record_id: record_id.to_string(),
+        }
+    }
+
     /// The method's fragment, without `#`.
     pub fn fragment(&self) -> &str {
         node_keys::fragment(&self.vm_id).unwrap_or_default()
@@ -74,13 +87,7 @@ impl SelfKeys {
     /// The keys `ids` (from the document of `key_record_did`) give a VTA
     /// configured as `vta_did`.
     pub fn from_ids(vta_did: &str, key_record_did: &str, ids: &NodeKeyIds) -> Self {
-        let key = |record_id: &str| SelfKey {
-            vm_id: match node_keys::fragment(record_id) {
-                Some(fragment) => format!("{vta_did}#{fragment}"),
-                None => record_id.to_string(),
-            },
-            record_id: record_id.to_string(),
-        };
+        let key = |record_id: &str| SelfKey::named(vta_did, record_id);
         let _ = key_record_did;
         Self {
             signing: key(&ids.signing),
@@ -205,8 +212,21 @@ pub async fn self_keys(
             );
             return SelfKeys::unusable(vta_did, &key_record_did);
         }
-        Some(document) => match NodeKeyIds::from_document(&key_record_did, &document) {
-            Ok(ids) => ids,
+        // Read for signing and sending: a key-role identity without a
+        // `messaging` key still signs, and only receiving fails, for want of
+        // the key-agreement key, which no other key stands in for.
+        Some(document) => match NodeKeyIds::for_sending(&key_record_did, &document) {
+            Ok(ids) => {
+                if let Err(e) = NodeKeyIds::messaging_from_document(&key_record_did, &document) {
+                    tracing::error!(
+                        did = %key_record_did, error = %e, security_alert = true,
+                        "this VTA's own DID document binds no `messaging` key; it signs and \
+                         sends, but receives nothing (DIDComm, auth) until a `messaging` key \
+                         is added"
+                    );
+                }
+                ids
+            }
             // A key-role document names its keys by role and no convention
             // stands in for them: a `#key-0` record left from before a raise
             // is a key the document no longer lists. Serve no key at all

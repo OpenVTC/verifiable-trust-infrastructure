@@ -47,7 +47,12 @@
 //! whose `operational` key is also bound to `attestation` or `authenticator`,
 //! is refused ([`NodeKeyError::NoOperationalKey`]), and one with no
 //! `messaging` key too ([`NodeKeyError::NoMessagingKey`]): nothing else is
-//! used in their place. An `update` key is no verification method of the
+//! used in their place. A reader that needs one role reads only that role
+//! ([`NodeKeyIds::attestation_from_document`],
+//! [`NodeKeyIds::operational_from_document`],
+//! [`NodeKeyIds::messaging_from_document`]), so a missing `messaging` key
+//! fails a receive path and nothing else ([`NodeKeyIds::for_sending`]). An
+//! `update` key is no verification method of the
 //! document (VTI-KEY-072), so no id here is one.
 
 use serde_json::Value;
@@ -116,64 +121,119 @@ impl NodeKeyIds {
     /// - [`NodeKeyError::Malformed`] if its `keyRoles` or `keyAssurance`
     ///   cannot be read.
     pub fn from_document(did: &str, document: &Value) -> Result<Self, NodeKeyError> {
-        let first = |relationship: &str, skip: &[String]| -> Option<String> {
+        let mut ids = Self::for_sending(did, document)?;
+        ids.key_agreement = Self::messaging_from_document(did, document)?;
+        Ok(ids)
+    }
+
+    /// [`Self::from_document`] for a node that signs and sends but whose
+    /// receive key may be missing: a key-role identity that binds no
+    /// `messaging` key answers with [`Self::key_agreement`] `None` here, where
+    /// [`Self::from_document`] refuses it. A receive path never reads `None`
+    /// as licence to take another key: it asks
+    /// [`Self::messaging_from_document`], which names the missing `messaging`
+    /// role ([`NodeKeyError::NoMessagingKey`]).
+    ///
+    /// # Errors
+    /// As [`Self::from_document`], except [`NodeKeyError::NoMessagingKey`].
+    pub fn for_sending(did: &str, document: &Value) -> Result<Self, NodeKeyError> {
+        let signing = Self::signing_from_document(did, document)?;
+        let attestation = Self::attestation_from_document(did, document)?;
+        let authentication = Self::operational_from_document(did, document)?;
+        let key_agreement = match Self::messaging_from_document(did, document) {
+            Ok(key_agreement) => key_agreement,
+            Err(NodeKeyError::NoMessagingKey(_)) => None,
+            Err(e) => return Err(e),
+        };
+        let sealed_transfer = if separates(did, document)? {
+            // The producer assertion is operational material (VTI-KEY-082).
+            Some(authentication.clone())
+        } else {
             document
-                .get(relationship)?
-                .as_array()?
-                .iter()
+                .get("assertionMethod")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
                 .filter_map(entry_id)
                 .map(|id| absolute(did, &id))
-                .find(|id| !skip.contains(id))
+                .find(|id| fragment(id) == Some(SEALED_TRANSFER_FRAGMENT))
         };
+        Ok(Self {
+            signing,
+            authentication,
+            key_agreement,
+            sealed_transfer,
+            attestation,
+        })
+    }
 
+    /// The keys `document` binds to `attestation`, in document order — all a
+    /// reader that signs attestation artefacts needs, whatever else the
+    /// identity lacks. Empty for a level-1 document, whose one signing key
+    /// ([`Self::signing_from_document`]) signs them.
+    ///
+    /// # Errors
+    /// [`NodeKeyError::Malformed`] if its `keyRoles` or `keyAssurance` cannot
+    /// be read.
+    pub fn attestation_from_document(
+        did: &str,
+        document: &Value,
+    ) -> Result<Vec<String>, NodeKeyError> {
+        Ok(if separates(did, document)? {
+            role_keys(did, document, "attestation")
+        } else {
+            Vec::new()
+        })
+    }
+
+    /// The key a node signs its operational material with (Trust Tasks,
+    /// DIDComm, sessions, sealed-transfer assertions): a key-role identity's
+    /// `operational` key and nothing else — never an `attestation` key
+    /// (VTI-KEY-081, VTI-KEY-082, VTI-VTA-009), never an `authenticator` key
+    /// (VTI-KEY-155, VTI-KEY-234), never whatever `authentication` lists
+    /// first; a level-1 document's first `authentication` entry that is not
+    /// an `authenticator` key, else its signing key.
+    ///
+    /// # Errors
+    /// [`NodeKeyError::NoOperationalKey`] for a key-role identity without a
+    /// usable `operational` key; [`NodeKeyError::NoSigningKey`] for a level-1
+    /// document with no key at all; [`NodeKeyError::Malformed`].
+    pub fn operational_from_document(did: &str, document: &Value) -> Result<String, NodeKeyError> {
+        let authenticator = role_keys(did, document, "authenticator");
         if separates(did, document)? {
             let attestation = role_keys(did, document, "attestation");
-            let authenticator = role_keys(did, document, "authenticator");
-            let signing = Self::signing_from_document(did, document)?;
-            // Operational material (Trust Tasks, messaging, the sealed-transfer
-            // producer assertion) is signed with the `operational` key alone:
-            // never an `attestation` key (VTI-KEY-081, VTI-KEY-082,
-            // VTI-VTA-009), never an `authenticator` key (VTI-KEY-155,
-            // VTI-KEY-234), and never whatever `authentication` lists first.
-            let authentication = role_keys(did, document, "operational")
+            return role_keys(did, document, "operational")
                 .into_iter()
                 .next()
                 .filter(|id| !attestation.contains(id) && !authenticator.contains(id))
-                .ok_or_else(|| NodeKeyError::NoOperationalKey(did.to_string()))?;
-            // And it receives with the `messaging` key alone.
-            let key_agreement = role_keys(did, document, "messaging")
+                .ok_or_else(|| NodeKeyError::NoOperationalKey(did.to_string()));
+        }
+        match first(did, document, "authentication", &authenticator) {
+            Some(id) => Ok(id),
+            None => Self::signing_from_document(did, document),
+        }
+    }
+
+    /// The key a node receives with (key agreement): a key-role identity's
+    /// `messaging` key and nothing else — its first `keyAgreement` entry is
+    /// never taken instead (VTI-KEY-081); a level-1 document's first
+    /// `keyAgreement` entry, `None` if it lists none.
+    ///
+    /// # Errors
+    /// [`NodeKeyError::NoMessagingKey`] for a key-role identity that binds no
+    /// `messaging` key; [`NodeKeyError::Malformed`].
+    pub fn messaging_from_document(
+        did: &str,
+        document: &Value,
+    ) -> Result<Option<String>, NodeKeyError> {
+        if separates(did, document)? {
+            return role_keys(did, document, "messaging")
                 .into_iter()
                 .next()
-                .ok_or_else(|| NodeKeyError::NoMessagingKey(did.to_string()))?;
-            return Ok(Self {
-                key_agreement: Some(key_agreement),
-                sealed_transfer: Some(authentication.clone()),
-                authentication,
-                signing,
-                attestation,
-            });
+                .map(Some)
+                .ok_or_else(|| NodeKeyError::NoMessagingKey(did.to_string()));
         }
-
-        // Level 1: by position, but never a passkey a persona DID binds to
-        // `authenticator` (VTI-KEY-155).
-        let authenticator = role_keys(did, document, "authenticator");
-        let signing = Self::signing_from_document(did, document)?;
-        let sealed_transfer = document
-            .get("assertionMethod")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(entry_id)
-            .map(|id| absolute(did, &id))
-            .find(|id| fragment(id) == Some(SEALED_TRANSFER_FRAGMENT));
-        Ok(Self {
-            authentication: first("authentication", &authenticator)
-                .unwrap_or_else(|| signing.clone()),
-            key_agreement: first("keyAgreement", &[]),
-            sealed_transfer,
-            signing,
-            attestation: Vec::new(),
-        })
+        Ok(first(did, document, "keyAgreement", &[]))
     }
 
     /// The id of the signing key `document`, the current DID document of
@@ -275,6 +335,18 @@ fn separates(did: &str, document: &Value) -> Result<bool, NodeKeyError> {
         }
         _ => NodeKeyError::Malformed(did.to_string(), "keyAssurance"),
     })
+}
+
+/// The first entry of `relationship` in `document`, made absolute under
+/// `did`, that is not in `skip`.
+fn first(did: &str, document: &Value, relationship: &str, skip: &[String]) -> Option<String> {
+    document
+        .get(relationship)?
+        .as_array()?
+        .iter()
+        .filter_map(entry_id)
+        .map(|id| absolute(did, &id))
+        .find(|id| !skip.contains(id))
 }
 
 /// The absolute ids `document` binds to `role`, in document order.
@@ -554,6 +626,77 @@ mod tests {
             NodeKeyIds::from_document(did, &doc),
             Err(NodeKeyError::NoMessagingKey(did.to_string()))
         );
+        assert_eq!(
+            NodeKeyIds::messaging_from_document(did, &doc),
+            Err(NodeKeyError::NoMessagingKey(did.to_string()))
+        );
+    }
+
+    /// Only a receive path needs the `messaging` key: a key-role identity
+    /// with `operational` and `attestation` keys and no `messaging` key still
+    /// attests and signs, and only receive-key selection refuses it, naming
+    /// the missing role.
+    #[test]
+    fn a_missing_messaging_key_fails_only_the_receive_path() {
+        let did = "did:webvh:QmScid:host.example";
+        let doc = json!({
+            "id": did,
+            "assertionMethod": ["#a"],
+            "authentication": ["#op"],
+            "keyRoles": { "attestation": ["#a"], "operational": ["#op"] },
+        });
+        assert_eq!(
+            NodeKeyIds::attestation_from_document(did, &doc),
+            Ok(vec![format!("{did}#a")])
+        );
+        assert_eq!(
+            NodeKeyIds::signing_from_document(did, &doc),
+            Ok(format!("{did}#a"))
+        );
+        assert_eq!(
+            NodeKeyIds::operational_from_document(did, &doc),
+            Ok(format!("{did}#op"))
+        );
+        let sending = NodeKeyIds::for_sending(did, &doc).unwrap();
+        assert_eq!(sending.authentication, format!("{did}#op"));
+        assert_eq!(sending.sealed_transfer, Some(format!("{did}#op")));
+        assert_eq!(sending.attestation, vec![format!("{did}#a")]);
+        assert_eq!(sending.key_agreement, None);
+        assert_eq!(
+            NodeKeyIds::messaging_from_document(did, &doc),
+            Err(NodeKeyError::NoMessagingKey(did.to_string()))
+        );
+        assert_eq!(
+            NodeKeyIds::from_document(did, &doc),
+            Err(NodeKeyError::NoMessagingKey(did.to_string()))
+        );
+    }
+
+    /// The per-role readers agree with the whole mapping.
+    #[test]
+    fn the_per_role_readers_agree_with_the_whole_mapping() {
+        for (did, doc) in [
+            (DID, webvh_vta_document()),
+            (
+                "did:webs:host.example:EAid",
+                level_two_document("did:webs:host.example:EAid"),
+            ),
+        ] {
+            let ids = NodeKeyIds::from_document(did, &doc).unwrap();
+            assert_eq!(NodeKeyIds::for_sending(did, &doc).unwrap(), ids);
+            assert_eq!(
+                NodeKeyIds::operational_from_document(did, &doc).unwrap(),
+                ids.authentication
+            );
+            assert_eq!(
+                NodeKeyIds::messaging_from_document(did, &doc).unwrap(),
+                ids.key_agreement
+            );
+            assert_eq!(
+                NodeKeyIds::attestation_from_document(did, &doc).unwrap(),
+                ids.attestation
+            );
+        }
     }
 
     /// VTI-KEY-155, VTI-KEY-234: an `operational` key that is also bound to

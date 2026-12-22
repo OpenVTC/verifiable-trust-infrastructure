@@ -55,7 +55,7 @@ use crate::error::AppError;
 use crate::keys::{KeyRecord, KeyStatus};
 use crate::operations::attestation_grants;
 use crate::operations::dids::DidStores;
-use crate::self_keys::{SelfKey, SelfKeys};
+use crate::self_keys::SelfKey;
 use crate::store::KeyspaceHandle;
 
 /// The audit action of every `vta/dids/attest` request, refusals included.
@@ -361,27 +361,34 @@ fn kind_name(kind: ArtefactKind) -> &'static str {
 /// apply to (VTI-KEY-195) — answers `false`, and so does one whose document
 /// this VTA does not hold.
 pub async fn is_key_role_identity(deps: &AttestDeps<'_>, did: &str) -> bool {
-    matches!(identity_keys(deps, did).await, Ok(Some(keys)) if !keys.attestation.is_empty())
+    matches!(attestation_keys(deps, did).await, Ok(Some(keys)) if !keys.is_empty())
 }
 
-/// `did`'s keys by role, from its own document in this VTA's store. `None`
-/// for a level-1 identity: one that does not separate its keys by role
+/// `did`'s `attestation` keys, from its own document in this VTA's store —
+/// the one role attesting signs with, so an identity that lacks a role it
+/// does not use (its `messaging` key, say) still attests. `None` for a
+/// level-1 identity: one that does not separate its keys by role
 /// (`vta_sdk::key_assurance::separates_keys_by_role`, VTI-KEY-101). A
-/// document that declares level 2 or 3 without `keyRoles`, or whose
-/// `keyRoles` / `keyAssurance` cannot be read, is not read as level 1.
-async fn identity_keys(deps: &AttestDeps<'_>, did: &str) -> Result<Option<SelfKeys>, ()> {
+/// document that declares level 2 or 3 without `keyRoles` is not read as
+/// level 1. `Err` only for a `keyRoles` or `keyAssurance` that cannot be read.
+async fn attestation_keys(
+    deps: &AttestDeps<'_>,
+    did: &str,
+) -> Result<Option<Vec<SelfKey>>, vta_sdk::node_keys::NodeKeyError> {
     let record_did = crate::self_keys::key_record_did_for(did, deps.webvh()).await;
     let Some(document) =
         crate::self_keys::own_document(&record_did, deps.webvh(), Some(deps.webs_ks)).await
     else {
         return Ok(None);
     };
-    if !vta_sdk::key_assurance::separates_keys_by_role(&document).map_err(|_| ())? {
+    let separates = vta_sdk::key_assurance::separates_keys_by_role(&document).map_err(|_| {
+        vta_sdk::node_keys::NodeKeyError::Malformed(record_did.clone(), "keyRoles or keyAssurance")
+    })?;
+    if !separates {
         return Ok(None);
     }
-    let ids =
-        vta_sdk::node_keys::NodeKeyIds::from_document(&record_did, &document).map_err(|_| ())?;
-    Ok(Some(SelfKeys::from_ids(did, &record_did, &ids)))
+    let ids = vta_sdk::node_keys::NodeKeyIds::attestation_from_document(&record_did, &document)?;
+    Ok(Some(ids.iter().map(|id| SelfKey::named(did, id)).collect()))
 }
 
 /// Sign `document` as `did` (see the module documentation). `origin` names
@@ -478,7 +485,7 @@ async fn attest_inner(
     let digest = parse(&document, did, kind)?;
 
     // 4. Sign with every active key.
-    let members = active_keys(deps, auth, did, &keys.attestation, channel).await?;
+    let members = active_keys(deps, auth, did, &keys, channel).await?;
     let created = vta_sdk::tt_time::truncate_to_seconds(crate::clock::now());
     let created_str = crate::clock::rfc3339_secs(created);
     let unsigned = Value::Object(document.clone());
@@ -605,18 +612,20 @@ async fn resolve_and_authorize(
     deps: &AttestDeps<'_>,
     auth: &AuthClaims,
     did: &str,
-) -> Result<(SelfKeys, HeldBy), AttestRefusal> {
+) -> Result<(Vec<SelfKey>, HeldBy), AttestRefusal> {
     let reached = crate::operations::dids::get(deps.stores(), auth, did)
         .await
         .map_err(|e| AttestRefusal::TaskFailed(e.to_string()))?;
     if reached.is_none() {
         return Err(AttestRefusal::NotFound);
     }
-    let keys = match identity_keys(deps, did).await {
-        Ok(Some(keys)) if !keys.attestation.is_empty() => keys,
-        Ok(_) => return Err(AttestRefusal::NotKeyRoleIdentity),
-        // A key-role document that gives no usable key (VTI-KEY-072).
-        Err(()) => return Err(AttestRefusal::NoAttestationKey),
+    let keys = match attestation_keys(deps, did).await {
+        Ok(Some(keys)) if !keys.is_empty() => keys,
+        // A key-role identity that binds no `attestation` key (VTI-KEY-072).
+        Ok(Some(_)) => return Err(AttestRefusal::NoAttestationKey),
+        Ok(None) => return Err(AttestRefusal::NotKeyRoleIdentity),
+        // The document's roles cannot be read: not a missing key.
+        Err(e) => return Err(AttestRefusal::TaskFailed(e.to_string())),
     };
     let context = reached.and_then(|r| r.context_id);
     let held_by = authorize(deps, auth, did, context.as_deref()).await?;
@@ -639,7 +648,7 @@ pub async fn preflight(
     channel: &str,
 ) -> Result<(), AttestRefusal> {
     let checked = match resolve_and_authorize(deps, auth, did).await {
-        Ok((keys, _)) => active_keys(deps, auth, did, &keys.attestation, channel)
+        Ok((keys, _)) => active_keys(deps, auth, did, &keys, channel)
             .await
             .map(|_| ()),
         Err(refusal) => Err(refusal),
