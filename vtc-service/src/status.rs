@@ -348,7 +348,8 @@ async fn send_trust_ping(
     .await
     .ok();
     let (signing_id, ka_id) =
-        crate::messaging::vtc_key_ids(resolver.as_ref(), vtc_did, own.key_role_ids.as_ref()).await;
+        crate::messaging::vtc_key_ids(resolver.as_ref(), vtc_did, own.key_role_ids.as_ref())
+            .await?;
 
     // The authenticating key: a key-role identity's operational key, else the
     // Ed25519 key that serves both relationships.

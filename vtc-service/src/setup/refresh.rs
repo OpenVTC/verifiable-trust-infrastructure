@@ -148,7 +148,12 @@ pub fn stale_signing_key(bundle: &VtcKeyBundle, document: &Value) -> Option<Stri
     if !did.starts_with("did:webs:") || bundle.has_key_roles() {
         return None;
     }
-    let ids = NodeKeyIds::from_document(did, document).ok()?;
+    // A document whose key ids cannot be read is not one the stored key is
+    // known to sign for: stale, never silently current.
+    let ids = match NodeKeyIds::from_document(did, document) {
+        Ok(ids) => ids,
+        Err(e) => return Some(format!("{did}'s document: {e}")),
+    };
     let stored = bundle.ed25519_key_id.as_str();
     let public =
         vta_sdk::did_key::decode_ed25519_public_key_multibase(&bundle.ed25519_public_multibase)

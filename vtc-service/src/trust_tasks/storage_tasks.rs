@@ -834,11 +834,13 @@ async fn handle_credentials_recipient(
         None => None,
     };
     if let Some(document) = resolved {
-        let published = vta_sdk::node_keys::NodeKeyIds::from_document(did, &document)
+        // The signing key alone: whether the node can authenticate is no
+        // concern of this check.
+        let published = vta_sdk::node_keys::NodeKeyIds::signing_from_document(did, &document)
             .ok()
-            .and_then(|ids| {
-                vta_sdk::node_keys::ed25519_public_key(did, &document, &ids.signing)
-                    .map(|k| (ids.signing, k))
+            .and_then(|signing| {
+                vta_sdk::node_keys::ed25519_public_key(did, &document, &signing)
+                    .map(|k| (signing, k))
             });
         match published {
             Some((id, published)) if published == key => method = id,

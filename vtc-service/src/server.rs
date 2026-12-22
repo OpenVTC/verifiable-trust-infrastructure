@@ -1067,7 +1067,8 @@ pub async fn run(
             .and_then(|s| s.key_role_ids().cloned());
         let (_, ka_id) =
             crate::messaging::vtc_key_ids(did_resolver.as_ref(), &vtc_did, local_ids.as_ref())
-                .await;
+                .await
+                .map_err(|e| AppError::Config(e.to_string()))?;
         let mut storage = crate::rooms::vta_storage::VtaStorage::new(link, vtc_did, secrets);
         if let Some(ka_id) = ka_id {
             storage = storage.with_key_agreement_id(ka_id);
@@ -2858,7 +2859,9 @@ async fn init_auth(
     // Under the ids the VTC's own document gives its keys, by role
     // (VTI-KEY-150; `#key-0` / `#key-1` on the VTC's own did:webvh).
     let (signing_id, ka_id) =
-        crate::messaging::vtc_key_ids(Some(&did_resolver), &vtc_did, key_role_ids.as_ref()).await;
+        crate::messaging::vtc_key_ids(Some(&did_resolver), &vtc_did, key_role_ids.as_ref())
+            .await
+            .map_err(|e| AppError::Config(e.to_string()))?;
     match authentication_secret {
         // A key-role identity authenticates (DIDComm, mediator login) with its
         // operational key; its attestation key is held too, under its own id.

@@ -124,13 +124,20 @@ pub struct VtcMessaging {
 /// — and they are used without resolving: local state, not an answer the host
 /// serving the document could shape, and no fallback to `#key-0` / `#key-1`,
 /// which such a document does not have.
+///
+/// # Errors
+/// The VTC's resolved document separates its keys by role but gives no usable
+/// `operational` or `messaging` key, or its `keyRoles` / `keyAssurance` cannot
+/// be read ([`vta_sdk::node_keys::NodeKeyError`]). Nothing positional —
+/// `#key-0` / `#key-1` included — is used in their place (VTI-KEY-081,
+/// VTI-VTA-009, VTI-KEY-234).
 pub(crate) async fn vtc_key_ids(
     did_resolver: Option<&DIDCacheClient>,
     vtc_did: &str,
     key_roles: Option<&vta_sdk::node_keys::NodeKeyIds>,
-) -> (String, Option<String>) {
+) -> Result<(String, Option<String>), vta_sdk::node_keys::NodeKeyError> {
     if let Some(ids) = key_roles {
-        return (ids.authentication.clone(), ids.key_agreement.clone());
+        return Ok((ids.authentication.clone(), ids.key_agreement.clone()));
     }
     let conventional = || {
         let ids = vta_sdk::node_keys::NodeKeyIds::conventional(vtc_did);
@@ -138,7 +145,7 @@ pub(crate) async fn vtc_key_ids(
     };
 
     let Some(resolver) = did_resolver else {
-        return conventional();
+        return Ok(conventional());
     };
     let resolved = match resolver.resolve(vtc_did).await {
         Ok(r) => r,
@@ -148,20 +155,22 @@ pub(crate) async fn vtc_key_ids(
                 error = %e,
                 "could not resolve the VTC DID for its key ids — falling back to #key-0/#key-1",
             );
-            return conventional();
+            return Ok(conventional());
         }
     };
     // By relationship and role (`vta_sdk::node_keys`): DIDComm signs with the
     // authentication key and decrypts with the key agreement key.
-    let ids = serde_json::to_value(&resolved.doc)
-        .ok()
-        .and_then(|doc| vta_sdk::node_keys::NodeKeyIds::from_document(vtc_did, &doc).ok());
-    match ids {
-        Some(ids) => (ids.authentication, ids.key_agreement),
+    let Ok(doc) = serde_json::to_value(&resolved.doc) else {
+        return Ok(conventional());
+    };
+    match vta_sdk::node_keys::NodeKeyIds::from_document(vtc_did, &doc) {
+        Ok(ids) => Ok((ids.authentication, ids.key_agreement)),
         // A document with no usable verification method at all — keep the old
         // behaviour so the failure surfaces as the existing "signing secret
         // not found" warn rather than some new path.
-        None => conventional(),
+        Err(vta_sdk::node_keys::NodeKeyError::NoSigningKey(_)) => Ok(conventional()),
+        // A key-role identity without its role keys: never a position instead.
+        Err(e) => Err(e),
     }
 }
 
@@ -493,7 +502,14 @@ pub async fn run_didcomm_service(
         .as_ref()
         .and_then(|s| s.key_role_ids().cloned());
     let (signing_id, ka_id) =
-        vtc_key_ids(state.did_resolver.as_ref(), vtc_did, key_roles.as_ref()).await;
+        match vtc_key_ids(state.did_resolver.as_ref(), vtc_did, key_roles.as_ref()).await {
+            Ok(ids) => ids,
+            Err(e) => {
+                error!(%vtc_did, error = %e, "VTC key ids unreadable — messaging disabled");
+                let _ = shutdown_rx.changed().await;
+                return;
+            }
+        };
     let mut secrets = Vec::new();
     if let Some(s) = secrets_resolver.get_secret(&signing_id).await {
         secrets.push(s);

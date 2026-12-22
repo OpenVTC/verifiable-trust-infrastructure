@@ -193,7 +193,8 @@ impl DidSecretsBundle {
     /// The bundle's Trust Task signing key as `document` — the current DID
     /// document of [`Self::did`] — assigns it: the key it lists for
     /// authentication, by role (VTI-KEY-150, [`crate::node_keys`]: a key-role
-    /// document's `operational` key, otherwise `authentication[0]`).
+    /// identity's `operational` key and nothing else, a level-1 document's
+    /// `authentication[0]`).
     ///
     /// Not "the first Ed25519 key": a `did:webs` names every key by itself and
     /// a VTA also holds its pre-rotated successors, so position says nothing

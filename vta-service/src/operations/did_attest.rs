@@ -365,7 +365,10 @@ pub async fn is_key_role_identity(deps: &AttestDeps<'_>, did: &str) -> bool {
 }
 
 /// `did`'s keys by role, from its own document in this VTA's store. `None`
-/// for an identity whose document binds no key roles.
+/// for a level-1 identity: one that does not separate its keys by role
+/// (`vta_sdk::key_assurance::separates_keys_by_role`, VTI-KEY-101). A
+/// document that declares level 2 or 3 without `keyRoles`, or whose
+/// `keyRoles` / `keyAssurance` cannot be read, is not read as level 1.
 async fn identity_keys(deps: &AttestDeps<'_>, did: &str) -> Result<Option<SelfKeys>, ()> {
     let record_did = crate::self_keys::key_record_did_for(did, deps.webvh()).await;
     let Some(document) =
@@ -373,7 +376,7 @@ async fn identity_keys(deps: &AttestDeps<'_>, did: &str) -> Result<Option<SelfKe
     else {
         return Ok(None);
     };
-    if !document.get("keyRoles").is_some_and(Value::is_object) {
+    if !vta_sdk::key_assurance::separates_keys_by_role(&document).map_err(|_| ())? {
         return Ok(None);
     }
     let ids =

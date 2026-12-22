@@ -28,6 +28,8 @@ const SERVICE: &str = "did:webvh:scidvtn:vtn.example.org";
 const ORIGIN: &str = "https://vtn.example.org";
 const BASE: &str = "https://trusttasks.org/spec/auth/oob";
 const SCOPE: &str = "vtn/groups";
+/// A `proofValue` the test host's verifier refuses.
+const FORGED: &str = "zForged";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum Only {
@@ -62,6 +64,11 @@ struct NetworkHost {
     approver_documents: HashMap<String, Value>,
     /// Keys this host records as acting for an approver (VTI-KEY-235).
     acting_keys: HashSet<String>,
+    /// [`OobHost::prove_refusal_floor`]: zero unless a test measures it.
+    prove_floor: std::time::Duration,
+    /// How long verifying a carried proof takes: the resolution of a DID the
+    /// host knows, which a DID it does not know never reaches (T15).
+    resolve_delay: std::time::Duration,
 }
 
 #[async_trait::async_trait]
@@ -94,7 +101,14 @@ impl OobHost for NetworkHost {
         Ok(())
     }
     async fn verify_authentication(&self, received: &Value) -> Result<String, AppError> {
+        tokio::time::sleep(self.resolve_delay).await;
+        if received["proof"]["proofValue"] == FORGED {
+            return Err(AppError::Unauthorized("the proof does not verify".into()));
+        }
         signed_for(received, "authentication")
+    }
+    fn prove_refusal_floor(&self) -> std::time::Duration {
+        self.prove_floor
     }
     /// The approval verifier's two rules, over a trusted issuer: the
     /// relationship the version names, and an `operational` method from an
@@ -297,6 +311,8 @@ async fn host_at(approvers: &[&str], attested: bool) -> (NetworkHost, tempfile::
             level_unreadable: false,
             approver_documents: HashMap::new(),
             acting_keys: HashSet::new(),
+            prove_floor: std::time::Duration::ZERO,
+            resolve_delay: std::time::Duration::ZERO,
         },
         dir,
     )
@@ -1618,4 +1634,99 @@ async fn vti_key_235_a_key_acting_for_an_approver_never_signs_a_grant() {
             .unwrap();
         assert_eq!(rec.state, vti_oob_server::OobState::Declined);
     }
+}
+
+/// Prove on a fresh request as `issuer`, with `edit` applied to the carried
+/// identify. Returns the answer and how long the `prove` took.
+async fn timed_prove(
+    h: &NetworkHost,
+    seeds: (u8, u8),
+    issuer: &str,
+    edit: impl FnOnce(&mut Value),
+) -> (Value, std::time::Duration) {
+    let (k_b, k_a) = (did_key(seeds.0), did_key(seeds.1));
+    let (id, _, _, number) = open_and_claim(h, &k_b, &k_a, &t2("claim")).await;
+    let mut identify = typed(
+        issuer,
+        &t2("identify"),
+        json!({ "requestId": id, "approverKey": k_a, "enteredNumber": number }),
+        None,
+        "authentication",
+    );
+    edit(&mut identify);
+    let prove = typed(
+        &k_a,
+        &t2("prove"),
+        json!({ "identify": identify }),
+        None,
+        "authentication",
+    );
+    let started = std::time::Instant::now();
+    let (answer, _) = send(h, prove, "192.0.2.40", None).await;
+    (answer, started.elapsed())
+}
+
+/// T15, VTI-OPS-035, prove/0.6 service item 7: a DID the service does not
+/// know is refused after one local lookup, a known DID with a bad signature
+/// only after its resolution. Both get the same `notAuthorized`, and both are
+/// held to the floor, so neither the answer nor its timing says whether the
+/// DID is in the service's records. A success is not held.
+#[tokio::test]
+async fn t15_every_refused_prove_is_held_to_the_floor_and_a_success_is_not() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let floor = std::time::Duration::from_millis(1500);
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.prove_floor = floor;
+    h.resolve_delay = std::time::Duration::from_millis(50);
+
+    let (stranger, stranger_took) =
+        timed_prove(&h, (91, 92), "did:webvh:scidm:mallory.example.org", |_| {}).await;
+    let (forged, forged_took) = timed_prove(&h, (93, 94), alice, |identify| {
+        identify["proof"]["proofValue"] = json!(FORGED);
+    })
+    .await;
+    for (answer, took) in [(&stranger, stranger_took), (&forged, forged_took)] {
+        assert_eq!(code(answer), "auth/oob:notAuthorized", "{answer}");
+        assert!(
+            took >= floor,
+            "a refusal answered in {took:?}, under the floor"
+        );
+    }
+    // Which check failed is not the caller's to learn: the answers differ only
+    // in the document they answer.
+    let without_thread = |answer: &Value| {
+        let mut payload = answer["payload"].clone();
+        payload.as_object_mut().unwrap().remove("inResponseTo");
+        payload
+    };
+    assert_eq!(without_thread(&stranger), without_thread(&forged));
+
+    let (ok, ok_took) = timed_prove(&h, (95, 96), alice, |_| {}).await;
+    assert_eq!(ok["payload"]["identifiedAs"], alice, "{ok}");
+    assert!(ok_took < floor, "a success was held ({ok_took:?})");
+}
+
+/// A carried document's `expiresAt` only shortens the window (the default
+/// `freshness_policy`): one past its `expiresAt` is refused though young, and
+/// one older than five minutes is refused whatever later `expiresAt` it
+/// states.
+#[tokio::test]
+async fn a_carried_expires_at_only_shortens_the_window() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (h, _dir) = host_at(&[alice], false).await;
+    let now = now_epoch();
+    let (expired, _) = timed_prove(&h, (81, 82), alice, |identify| {
+        identify["issuedAt"] = json!(vti_oob_server::rfc3339(now - 30));
+        identify["expiresAt"] = json!(vti_oob_server::rfc3339(now - 5));
+    })
+    .await;
+    assert_eq!(code(&expired), "auth/oob:notAuthorized", "{expired}");
+    let (stretched, _) = timed_prove(&h, (83, 84), alice, |identify| {
+        identify["issuedAt"] = json!(vti_oob_server::rfc3339(now - 400));
+        identify["expiresAt"] = json!(vti_oob_server::rfc3339(now + 29 * 86_400));
+    })
+    .await;
+    assert_eq!(code(&stretched), "auth/oob:notAuthorized", "{stretched}");
 }

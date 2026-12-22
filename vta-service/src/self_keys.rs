@@ -228,13 +228,29 @@ pub async fn self_keys(
                 );
                 return SelfKeys::unusable(vta_did, &key_record_did);
             }
-            Err(e) => {
+            // A level-1 document that lists no signing key at all: the
+            // did:webvh convention, as before. Never for a document that
+            // separates its keys by role (declared level 2 or 3 included, or
+            // one whose `keyRoles` / `keyAssurance` cannot be read): no
+            // position stands in for a role key (VTI-KEY-081, VTI-KEY-101).
+            Err(e @ vta_sdk::node_keys::NodeKeyError::NoSigningKey(_))
+                if vta_sdk::key_assurance::separates_keys_by_role(&document) == Ok(false) =>
+            {
                 tracing::warn!(
                     did = %key_record_did, error = %e,
                     "this VTA's own DID document lists no signing key; using the did:webvh \
                      convention (#key-0, #key-1, #sealed-transfer-0)"
                 );
                 NodeKeyIds::conventional(&key_record_did)
+            }
+            Err(e) => {
+                tracing::error!(
+                    did = %key_record_did, error = %e, security_alert = true,
+                    "this VTA's own DID document separates its keys by role, or cannot be read \
+                     as level 1, but gives no usable key for them; the VTA signs, decrypts and \
+                     asserts with no key until its document is corrected"
+                );
+                return SelfKeys::unusable(vta_did, &key_record_did);
             }
         },
         None if raised => {

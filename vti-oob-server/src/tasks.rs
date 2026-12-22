@@ -619,6 +619,12 @@ async fn verify_carried<H: OobHost>(
     inner
         .validate_freshness(now, &policy)
         .map_err(|_| "carried document is stale")?;
+    // `validate_freshness` bounds the window and leaves a stated `expiresAt`
+    // itself to `validate_basic` (SPEC §7.2 item 4): an `expiresAt` only ever
+    // shortens what the policy accepts.
+    inner
+        .validate_basic(now, &service_did)
+        .map_err(|_| "carried document is expired or malformed")?;
     // Every member of a proof set declares the purpose (framework SPEC §4.7.4).
     let proof = inner.proof.as_ref().ok_or("carried document is unsigned")?;
     if proof.iter().any(|p| p.proof_purpose != purpose.as_str()) {
@@ -1005,6 +1011,33 @@ async fn handle_prove<H: OobHost>(
         _ => return not_authorized(&doc, "prove"),
     }
 
+    // From here every refusal is held to the floor (T15, VTI-OPS-035): the
+    // checks below read the carried identify, and a DID the service does not
+    // know is refused at the cost of one local lookup, while one it knows is
+    // resolved first. The refusal is the same `notAuthorized` either way, and
+    // the floor makes it take the same time. A success is not held. Nothing
+    // is locked or reserved during the wait: every refusal has already
+    // declined the request, and the caller had to open and claim it, which
+    // `request`'s limits bound, to get one held answer.
+    let started = tokio::time::Instant::now();
+    let outcome = prove_claimed(host, &doc, rec, approver, exchange, identify).await;
+    if !outcome.status.is_success() {
+        tokio::time::sleep_until(started + host.prove_refusal_floor()).await;
+    }
+    outcome
+}
+
+/// `prove` from step 1a on, for the lock holder of a claimed request. Every
+/// failure declines the request.
+async fn prove_claimed<H: OobHost>(
+    host: &H,
+    doc: &TrustTask<Value>,
+    rec: OobRequest<H::Audience>,
+    approver: String,
+    exchange: Exchange,
+    identify: Value,
+) -> TrustTaskOutcome {
+    let ks = host.records();
     // From here every failure declines the request (base design §7.4).
     let fail = |member: Option<String>, reason: String| {
         let rec = rec.clone();
@@ -1028,7 +1061,7 @@ async fn handle_prove<H: OobHost>(
             ),
         )
         .await;
-        return not_authorized(&doc, "prove");
+        return not_authorized(doc, "prove");
     }
 
     // 2. The carried identify names this request and this lock.
@@ -1042,7 +1075,7 @@ async fn handle_prove<H: OobHost>(
         .and_then(|p| IdentifyView::read(exchange, p));
     let (Some(member), Some(identify_payload)) = (identify_issuer, identify_payload) else {
         fail(None, "identify is malformed".into()).await;
-        return not_authorized(&doc, "prove");
+        return not_authorized(doc, "prove");
     };
     if identify_payload.request_id != rec.request_id || identify_payload.approver_key != approver {
         fail(
@@ -1050,7 +1083,7 @@ async fn handle_prove<H: OobHost>(
             "identify names another request or lock".into(),
         )
         .await;
-        return not_authorized(&doc, "prove");
+        return not_authorized(doc, "prove");
     }
 
     // 3. The issuer string is someone this service knows for the audience —
@@ -1060,9 +1093,9 @@ async fn handle_prove<H: OobHost>(
         Ok(Eligibility::Eligible) => {}
         Ok(Eligibility::Refused { reason } | Eligibility::RefusedTelling { reason, .. }) => {
             fail(Some(member), reason).await;
-            return not_authorized(&doc, "prove");
+            return not_authorized(doc, "prove");
         }
-        Err(e) => return host.reject_app_error(&doc, &e),
+        Err(e) => return host.reject_app_error(doc, &e),
     }
 
     // 4. The proof verifies against the approver's `authentication` key
@@ -1078,14 +1111,14 @@ async fn handle_prove<H: OobHost>(
     {
         tracing::info!(reason, "auth/oob/prove: identify refused");
         fail(Some(member), reason.into()).await;
-        return not_authorized(&doc, "prove");
+        return not_authorized(doc, "prove");
     }
 
     // 5. The number the approver typed.
     if Some(identify_payload.entered_number.as_str()) != rec.match_number.as_deref() {
         fail(Some(member), "wrong number".into()).await;
         return reject_with_code(
-            &doc,
+            doc,
             code("prove", "numberMismatch"),
             "that is not the number on the screen; refresh the code on the website and scan again",
             None,
@@ -1099,7 +1132,7 @@ async fn handle_prove<H: OobHost>(
         Ok(Eligibility::Eligible) => {}
         Ok(Eligibility::Refused { reason }) => {
             fail(Some(member), reason).await;
-            return not_authorized(&doc, "prove");
+            return not_authorized(doc, "prove");
         }
         Ok(Eligibility::RefusedTelling {
             reason,
@@ -1115,15 +1148,15 @@ async fn handle_prove<H: OobHost>(
                 Some(&told),
             )
             .await;
-            return refused_telling(&doc, "prove", &told, &message);
+            return refused_telling(doc, "prove", &told, &message);
         }
-        Err(e) => return host.reject_app_error(&doc, &e),
+        Err(e) => return host.reject_app_error(doc, &e),
     }
 
     // 6. Step 2: step 1 repeated, plus the starter.
     let Some(step1) = rec.step1.clone() else {
         return reject_with(
-            &doc,
+            doc,
             RejectReason::InternalError {
                 reason: "claimed request has no step 1".into(),
             },
@@ -1134,7 +1167,7 @@ async fn handle_prove<H: OobHost>(
     // grant's `contextDigest` covers.
     let Value::Object(mut step2_json) = step1 else {
         return reject_with(
-            &doc,
+            doc,
             RejectReason::InternalError {
                 reason: "stored step 1 is not an object".into(),
             },
@@ -1159,13 +1192,13 @@ async fn handle_prove<H: OobHost>(
     }
     let step_proof = exchange.step_proof();
     let signed_step2 = match exchange {
-        Exchange::Attested => match wire::<Step2>(&doc, "step 2", Value::Object(step2_json)) {
-            Ok(s) => signed(host, &doc, &s, step_proof).await,
+        Exchange::Attested => match wire::<Step2>(doc, "step 2", Value::Object(step2_json)) {
+            Ok(s) => signed(host, doc, &s, step_proof).await,
             Err(e) => return e,
         },
         Exchange::Operational => {
-            match wire::<Step2V0_6>(&doc, "step 2", Value::Object(step2_json)) {
-                Ok(s) => signed(host, &doc, &s, step_proof).await,
+            match wire::<Step2V0_6>(doc, "step 2", Value::Object(step2_json)) {
+                Ok(s) => signed(host, doc, &s, step_proof).await,
                 Err(e) => return e,
             }
         }
@@ -1176,7 +1209,7 @@ async fn handle_prove<H: OobHost>(
     };
     let digest = match util::context_digest(&signed_step2) {
         Ok(d) => d,
-        Err(e) => return host.reject_app_error(&doc, &e),
+        Err(e) => return host.reject_app_error(doc, &e),
     };
     let res = record::transition::<H::Audience, _, _>(ks, &rec.request_id, |r| {
         if r.effective_state(now_epoch()) != OobState::Claimed
@@ -1207,8 +1240,8 @@ async fn handle_prove<H: OobHost>(
             .await;
             outcome
         }
-        Err(TransitionError::Store(e)) => host.reject_app_error(&doc, &e),
-        Err(_) => expired(&doc, "prove"),
+        Err(TransitionError::Store(e)) => host.reject_app_error(doc, &e),
+        Err(_) => expired(doc, "prove"),
     }
 }
 

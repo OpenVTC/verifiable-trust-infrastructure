@@ -18,7 +18,8 @@
 //! | Identity | [`OobHost::service_did`], [`OobHost::public_url`], [`OobHost::service_name`] | Its DID, its public origin, the name a wallet shows |
 //! | Step signer | [`OobHost::sign_step`], [`OobHost::serves_attested_steps`] | Signs steps 1 and 2, `respond` and `cancel`, for `assertionMethod` (the attested exchange) or `authentication` (the operational one, [`types::StepProof`]); whether it may serve the attested exchange at all (not at key assurance level 2 or 3, VTI-KEY-087) |
 //! | Carried proofs | [`OobHost::verify_authentication`], [`OobHost::verify_assertion`] | Its DID resolver |
-//! | Replay of carried documents | [`OobHost::accepted_ids`] | Its accepted-id record |
+//! | Replay of carried documents | [`OobHost::accepted_ids`], [`OobHost::freshness_policy`] | Its accepted-id record; the window, by default [`carried_freshness_policy`] (five minutes, an `expiresAt` only shortening it) |
+//! | Refusal timing | [`OobHost::prove_refusal_floor`] | Nothing: every refused `prove` is held to [`DEFAULT_PROVE_REFUSAL_FLOOR`] unless a test lowers it (T15) |
 //! | Audiences | [`Audience`] | What a request may ask for (`ext["org.openvtc.session"]`) |
 //! | Who may approve | [`OobHost::gate`] | The eligibility rule per audience and the refusal it gives |
 //! | Delegation offered | [`OobHost::signing_scope`] | The `signingScope` step 2 offers, per audience |
@@ -44,7 +45,10 @@ pub mod types;
 pub mod util;
 
 pub use audience::{Audience, SESSION_EXT};
-pub use host::{Approved, Completion, Eligibility, Gate, OobHost, OobMessages, SignInEvent};
+pub use host::{
+    Approved, CARRIED_MAX_AGE, Completion, DEFAULT_PROVE_REFUSAL_FLOOR, Eligibility, Gate, OobHost,
+    OobMessages, SignInEvent, carried_freshness_policy,
+};
 pub use http::HttpContext;
 pub use poll::{NOTIFIER, Notifier, PollGuard, PollRefused};
 pub use record::{

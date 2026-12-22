@@ -281,9 +281,11 @@ impl OobHost for VtcOobHost<'_> {
         super::helpers::acts_for_approver(self.state, signer).await
     }
 
-    fn freshness_policy(&self) -> trust_tasks_rs::FreshnessPolicy {
-        super::freshness_policy()
-    }
+    // `freshness_policy` and `prove_refusal_floor` are the crate's defaults:
+    // a carried identify or grant is accepted for five minutes, a stated
+    // `expiresAt` only shortening it, so its `id` is remembered for minutes,
+    // not the thirty days the spine's window honours for an outer document;
+    // and every refused `prove` is held to two seconds (T15, VTI-OPS-035).
 
     fn accepted_ids(&self) -> &dyn AcceptedIdStore {
         &self.accepted_ids
