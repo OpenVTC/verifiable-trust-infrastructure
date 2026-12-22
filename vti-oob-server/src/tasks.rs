@@ -76,6 +76,8 @@ use vti_trust_task_server::reject::{
     extended_code, parse_payload, reject_with, reject_with_code, success_response,
 };
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::audience::Audience;
 use crate::host::{Approved, Completion, Eligibility, Gate, OobHost, SignInEvent};
 use crate::http::HttpContext;
@@ -482,6 +484,21 @@ fn expired(doc: &TrustTask<Value>, task: &str) -> TrustTaskOutcome {
     )
 }
 
+/// [`expired`] at `redeem`, for a request whose approver was refused with a
+/// reason the starter is told just as its window lapsed: `details.reason`, as
+/// [`declined`] gives it.
+fn expired_telling<H: OobHost>(host: &H, doc: &TrustTask<Value>, told: &str) -> TrustTaskOutcome {
+    let message = host.told_message(told).unwrap_or_else(|| {
+        "this sign-in request has expired; refresh the code on the website and scan again".into()
+    });
+    reject_with_code(
+        doc,
+        code("redeem", "requestExpired"),
+        message,
+        Some(json!({ "reason": told })),
+    )
+}
+
 /// The one refusal for an identity the service does not accept, a bad
 /// signature, a stale or replayed carried document, or a mismatched lock
 /// (T15): which of them failed is not the caller's to learn.
@@ -528,6 +545,12 @@ async fn decline<H: OobHost>(
 /// (`details.reason`). Only for a reason the identity that signed has
 /// already proved it holds, never one that would tell a bystander anything
 /// about someone else's DID (T15).
+///
+/// A request whose window lapsed while the step ran is settled as expired,
+/// not declined, keeping `starter_reason` for `redeem`; the refusal is
+/// audited (`proofFailed`, its reason marked as past the deadline) and logged
+/// all the same. Every refusal is audited, unless another caller already
+/// ended the request.
 async fn decline_telling<H: OobHost>(
     host: &H,
     rec: &OobRequest<H::Audience>,
@@ -539,50 +562,102 @@ async fn decline_telling<H: OobHost>(
     let now = now_epoch();
     let lock = rec.approver_key.clone();
     let res = record::transition::<H::Audience, _, _>(host.records(), &rec.request_id, |r| {
+        if r.approver_key != lock {
+            return Err(());
+        }
         // The effective state, not the stored one: a request whose window
-        // lapsed is expired (settled as such by its next reader or the
-        // sweep), never turned into a declined one.
-        if r.effective_state(now) != from || r.approver_key != lock {
+        // lapsed while this step ran is expired, never turned into a declined
+        // one. It is settled as expired here (unless a reader or the sweep
+        // already did), keeping the reason the starter is told, so `redeem`
+        // can still give it.
+        if r.effective_state(now) == OobState::Expired
+            && (r.state == from || r.state == OobState::Expired)
+        {
+            let settled = r.state == from;
+            if settled {
+                r.end(OobState::Expired, now);
+            }
+            if r.decline_reason.is_none() {
+                r.decline_reason = starter_reason.map(str::to_string);
+            }
+            return Ok(Some(settled));
+        }
+        if r.effective_state(now) != from {
             return Err(());
         }
         r.decline_reason = starter_reason.map(str::to_string);
         r.end(OobState::Declined, now);
-        Ok(())
+        Ok(None)
     })
     .await;
-    if let Err(TransitionError::Store(e)) = &res {
-        tracing::warn!(
-            request_id = %rec.request_id,
-            stage = from.as_str(),
-            error = %e,
-            "wallet sign-in could not be declined"
-        );
-    }
-    if let Ok((_, ended)) = res {
-        // The operator's half of the story: the wire answer stays the
-        // deliberately vague `notAuthorized` (T15), and until this line the
-        // reason reached only the audit log, so a refused sign-in could not be
-        // diagnosed from the service log at all. The request id and the stage
-        // are enough to find the audit row; no DID is logged here, as no other
-        // line in this module logs one.
-        tracing::info!(
-            request_id = %rec.request_id,
-            stage = from.as_str(),
-            audience = ?rec.audience,
-            reason,
-            "wallet sign-in declined"
-        );
-        let actor = lock.as_deref().unwrap_or("unknown");
-        audit(
-            host,
-            actor,
-            "proofFailed",
-            &ended,
-            member,
-            Some(reason),
-            None,
-        )
-        .await;
+    let actor = lock.as_deref().unwrap_or("unknown");
+    // Every refusal is audited, whatever became of the row: one timed to land
+    // just past the deadline included, or a forged `prove` naming someone's
+    // DID would go unrecorded.
+    match res {
+        Ok((None, ended)) => {
+            // The operator's half of the story: the wire answer stays the
+            // deliberately vague `notAuthorized` (T15), and until this line
+            // the reason reached only the audit log, so a refused sign-in
+            // could not be diagnosed from the service log at all. The request
+            // id and the stage are enough to find the audit row; no DID is
+            // logged here, as no other line in this module logs one.
+            tracing::info!(
+                request_id = %rec.request_id,
+                stage = from.as_str(),
+                audience = ?rec.audience,
+                reason,
+                "wallet sign-in declined"
+            );
+            audit(
+                host,
+                actor,
+                "proofFailed",
+                &ended,
+                member,
+                Some(reason),
+                None,
+            )
+            .await;
+        }
+        Ok((Some(settled), ended)) => {
+            tracing::info!(
+                request_id = %rec.request_id,
+                stage = from.as_str(),
+                audience = ?rec.audience,
+                reason,
+                "wallet sign-in refused after its request expired"
+            );
+            let reason = format!("{reason} (the request had already expired)");
+            audit(
+                host,
+                actor,
+                "proofFailed",
+                &ended,
+                member,
+                Some(&reason),
+                None,
+            )
+            .await;
+            if settled {
+                audit(host, actor, "expired", &ended, None, None, None).await;
+            }
+        }
+        // Another caller already ended the request (cancelled it, or this
+        // step's own handled refusal declined it) and audited that, or the
+        // lock moved: nothing of this caller's to record.
+        Err(TransitionError::Refused(())) => {}
+        Err(e) => {
+            if let TransitionError::Store(e) = &e {
+                tracing::warn!(
+                    request_id = %rec.request_id,
+                    stage = from.as_str(),
+                    error = %e,
+                    "wallet sign-in could not be declined"
+                );
+            }
+            audit(host, actor, "proofFailed", rec, member, Some(reason), None).await;
+        }
     }
 }
 
@@ -1041,14 +1116,27 @@ async fn handle_prove<H: OobHost>(
     // resolved first. The refusal is the same `notAuthorized` either way, and
     // the floor makes it take the same time. A success is not held.
     let started = tokio::time::Instant::now();
-    let outcome = prove_claimed(host, &doc, rec.clone(), approver, exchange, identify).await;
+    let declined = AtomicBool::new(false);
+    let outcome = prove_claimed(
+        host,
+        &doc,
+        rec.clone(),
+        approver,
+        exchange,
+        identify,
+        &declined,
+    )
+    .await;
     if !outcome.status.is_success() {
         // Every refusal from here declines the request, so a held answer is
         // one per request: a lock holder cannot resend the prove and be held
         // again. The handled refusals have declined it already; this covers
-        // the rest (a gate or store error, an internal one), and leaves a
-        // request another caller has moved on alone.
-        decline(host, &rec, OobState::Claimed, None, "prove refused").await;
+        // the rest (a gate or store error, an internal one, a request that
+        // lapsed mid-step), and leaves a request another caller has moved on
+        // alone. Only once: a second decline would audit the refusal twice.
+        if !declined.load(Ordering::Relaxed) {
+            decline(host, &rec, OobState::Claimed, None, "prove refused").await;
+        }
         // Give back any shared slot the transport handed this handler (its
         // inbound pool's permit) before waiting: the wait holds the reply,
         // never a slot every other frame needs (`vti_common::inbound_slot`).
@@ -1076,12 +1164,15 @@ async fn prove_claimed<H: OobHost>(
     approver: String,
     exchange: Exchange,
     identify: Value,
+    declined: &AtomicBool,
 ) -> TrustTaskOutcome {
     let ks = host.records();
-    // From here every failure declines the request (base design §7.4).
+    // From here every failure declines the request (base design §7.4), and
+    // says so in `declined`, so the caller's catch-all does not again.
     let fail = |member: Option<String>, reason: String| {
         let rec = rec.clone();
         async move {
+            declined.store(true, Ordering::Relaxed);
             decline(host, &rec, OobState::Claimed, member.as_deref(), &reason).await;
         }
     };
@@ -1179,6 +1270,7 @@ async fn prove_claimed<H: OobHost>(
             told,
             message,
         }) => {
+            declined.store(true, Ordering::Relaxed);
             decline_telling(
                 host,
                 &rec,
@@ -1890,7 +1982,12 @@ async fn handle_redeem<H: OobHost>(
                 {
                     audit(host, &starter, "expired", &current, None, None, None).await;
                 }
-                return expired(&doc, "redeem");
+                // A refusal the starter is told that landed past the
+                // deadline settled the request as expired: still say why.
+                return match current.decline_reason.as_deref() {
+                    Some(told) => expired_telling(host, &doc, told),
+                    None => expired(&doc, "redeem"),
+                };
             }
             s @ (OobState::Pending | OobState::Claimed | OobState::Identified) => {
                 let number_owed = s == OobState::Claimed && !current.match_number_delivered;

@@ -343,9 +343,10 @@ pub trait OobHost: Send + Sync {
     /// `prove` is never held.
     ///
     /// Only a `prove` from the request's lock holder, on a claimed request,
-    /// is held, and every refusal declines the request, so a held answer is
-    /// one per request a caller has opened and claimed. Nothing shared is
-    /// held during the wait: the request has been declined, and the handler
+    /// is held, and every refusal ends the request (declined, or expired if
+    /// its window lapsed while the step ran; audited either way), so a held
+    /// answer is one per request a caller has opened and claimed. Nothing
+    /// shared is held during the wait: the request has ended, and the handler
     /// gives back the slot a messaging transport handed it
     /// ([`vti_common::inbound_slot::release`]) before it waits, so a burst of
     /// held answers cannot pin the pool every other inbound frame needs. A

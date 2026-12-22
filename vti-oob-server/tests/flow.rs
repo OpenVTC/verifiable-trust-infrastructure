@@ -74,6 +74,9 @@ struct NetworkHost {
     /// [`OobHost::carried_proof_timeout`]: the default unless a test
     /// shortens it.
     carried_timeout: std::time::Duration,
+    /// A reason the starter is told when an approver is refused at
+    /// [`Gate::Proved`]; `None` lets every known approver through.
+    tell_at_proved: Option<String>,
 }
 
 #[async_trait::async_trait]
@@ -138,7 +141,16 @@ impl OobHost for NetworkHost {
     fn accepted_ids(&self) -> &dyn AcceptedIdStore {
         &self.accepted
     }
-    async fn gate(&self, _: Gate, _: Only, did: &str) -> Result<Eligibility, AppError> {
+    async fn gate(&self, gate: Gate, _: Only, did: &str) -> Result<Eligibility, AppError> {
+        if let (Gate::Proved, Some(told), true) =
+            (gate, &self.tell_at_proved, self.approvers.contains(did))
+        {
+            return Ok(Eligibility::RefusedTelling {
+                reason: "refused at the proved gate".into(),
+                told: told.clone(),
+                message: "you may not sign in here".into(),
+            });
+        }
         Ok(if self.approvers.contains(did) {
             Eligibility::Eligible
         } else {
@@ -326,6 +338,7 @@ async fn host_at(approvers: &[&str], attested: bool) -> (NetworkHost, tempfile::
             prove_floor: std::time::Duration::ZERO,
             resolve_delay: std::time::Duration::ZERO,
             carried_timeout: vti_oob_server::DEFAULT_CARRIED_PROOF_TIMEOUT,
+            tell_at_proved: None,
         },
         dir,
     )
@@ -1830,5 +1843,115 @@ async fn a_resolution_slower_than_the_floor_still_signs_in_and_only_the_resource
             .iter()
             .any(|r| r.contains("approver DID did not resolve in time")),
         "{reasons:?}"
+    );
+}
+
+/// Claim a request, bring its decision deadline to `secs` from now, and prove
+/// as `issuer`. Returns the request id and the prove's answer.
+async fn prove_with_deadline_in(
+    h: &NetworkHost,
+    seeds: (u8, u8),
+    issuer: &str,
+    secs: u64,
+) -> (String, Value) {
+    let (k_b, k_a) = (did_key(seeds.0), did_key(seeds.1));
+    let (id, _, _, number) = open_and_claim(h, &k_b, &k_a, &t2("claim")).await;
+    let key = vti_oob_server::record_key(&id);
+    let mut rec: vti_oob_server::OobRequest<Only> = h.ks.get(key.clone()).await.unwrap().unwrap();
+    rec.decision_deadline = Some(now_epoch() + secs);
+    h.ks.insert(key, &rec).await.unwrap();
+    let identify = typed(
+        issuer,
+        &t2("identify"),
+        json!({ "requestId": id, "approverKey": k_a, "enteredNumber": number }),
+        None,
+        "authentication",
+    );
+    let prove = typed(
+        &k_a,
+        &t2("prove"),
+        json!({ "identify": identify }),
+        None,
+        "authentication",
+    );
+    let (answer, _) = send(h, prove, "192.0.2.40", None).await;
+    (id, answer)
+}
+
+async fn redeem_of(h: &NetworkHost, id: &str, seed: u8) -> Value {
+    let (answer, _) = send(
+        h,
+        typed(
+            &did_key(seed),
+            &t("redeem"),
+            json!({ "requestId": id }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        Some(ORIGIN),
+    )
+    .await;
+    answer
+}
+
+/// Every refusal is audited: a prove whose request lapses while its
+/// approver's DID resolves still records `proofFailed` with its reason (the
+/// request settled as expired, not declined), so a forged prove timed to land
+/// just past the deadline is not lost.
+#[tokio::test]
+async fn a_refusal_landing_past_the_deadline_is_still_audited() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.resolve_delay = std::time::Duration::from_secs(10);
+    h.carried_timeout = std::time::Duration::from_secs(3);
+    let (id, answer) = prove_with_deadline_in(&h, (51, 52), alice, 1).await;
+    assert_eq!(code(&answer), "auth/oob:notAuthorized", "{answer}");
+    let audited = h.audited.lock().unwrap().clone();
+    assert!(
+        audited.ends_with(&["proofFailed".to_string(), "expired".to_string()]),
+        "{audited:?}"
+    );
+    let reasons = h.reasons.lock().unwrap().clone();
+    assert!(
+        reasons
+            .iter()
+            .any(|r| r.contains("approver DID did not resolve in time")
+                && r.contains("already expired")),
+        "{reasons:?}"
+    );
+    let redeemed = redeem_of(&h, &id, 51).await;
+    assert_eq!(code(&redeemed), "auth/oob:requestExpired", "{redeemed}");
+    assert!(
+        redeemed["payload"]["details"].get("reason").is_none(),
+        "{redeemed}"
+    );
+}
+
+/// A refusal the starter is told that lands past the deadline settles the
+/// request as expired and keeps the told reason, which `redeem` still gives.
+#[tokio::test]
+async fn a_told_refusal_past_the_deadline_still_reaches_the_starter() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.resolve_delay = std::time::Duration::from_secs(3);
+    h.tell_at_proved = Some("notAnAdmin".into());
+    let (id, answer) = prove_with_deadline_in(&h, (53, 54), alice, 1).await;
+    assert_eq!(code(&answer), "auth/oob:notAuthorized", "{answer}");
+    assert!(
+        h.audited
+            .lock()
+            .unwrap()
+            .contains(&"proofFailed".to_string()),
+        "{:?}",
+        h.audited.lock().unwrap()
+    );
+    let redeemed = redeem_of(&h, &id, 53).await;
+    assert_eq!(code(&redeemed), "auth/oob:requestExpired", "{redeemed}");
+    assert_eq!(
+        redeemed["payload"]["details"]["reason"], "notAnAdmin",
+        "{redeemed}"
     );
 }
