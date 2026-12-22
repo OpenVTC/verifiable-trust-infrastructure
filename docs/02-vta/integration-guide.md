@@ -357,6 +357,31 @@ scoped to the context:
 pnm acl change-role --did <integration-did> --from application --to admin
 ```
 
+A context's **owner** is the exception, for `vta/contexts/secrets/1.0` only. The
+caller recorded as having created that exact context under `context-create`, and
+still holding that capability, may fetch the context DID's keys without being an
+admin. It
+gets a narrower bundle than an admin: only keys recorded as verification methods
+of the DID, never an update, pre-rotation, never-exportable, internal or
+free-standing key.
+
+The owner is refused the whole bundle, before any key is released, with a
+`denied` audit row, if: the request arrives over REST (even when the set would be
+empty); the context DID is a `did:key` (its key is the DID and may be an access
+credential, so it is an administrator's to release) or anything but a
+`did:webvh`/`did:scid` whose log this VTA holds; the DID or its alias is an ACL
+subject; a key is an ACL subject as its own `did:key`; a key is the DID log's
+update authority (a level-1 `did:webvh` without pre-rotation signs its log with
+`#key-0`); a key is held out of use or marked non-exportable; or anything it must
+check cannot be read. A failure inside the release itself can still leave the
+audit rows of keys released before it.
+
+Nothing else is opened: not `keys/export-secret`, not a descendant, parent or
+sibling context, not the seed or mnemonic. A role that derives `key-export`,
+narrowed without it, is not let in by ownership. Each key's audit row records
+`authority=context-owner` (or `authority=key-export`). Ownership is the creating
+DID, so a control-DID rotation ends it until the new DID is made owner.
+
 An admin whose capabilities were narrowed without `key-export` is refused
 too. The fix restates its narrowing with `key-export` added
 (`pnm acl update <did> --capabilities <existing>,key-export`).

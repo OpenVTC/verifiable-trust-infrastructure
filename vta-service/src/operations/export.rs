@@ -76,11 +76,22 @@ pub struct ExportDeps<'a> {
 /// - [`AuthClaims::require_context`], inside [`build_did_secrets_bundle`], on the context
 ///   asked for — so an admin of another context is refused before a single key is read,
 ///   and before the context is even looked up. The entitlement is a scope, not a rank;
-/// - [`super::keys::get_key_secret`]'s own per-key context gate, and its per-key
-///   `key.secret_export` audit record — the "MUST be audited" half of VTI-VTA-003.
+/// - the per-key context gate and `key.secret_export` audit record of
+///   [`super::keys::release_context_key`] (the same release as
+///   [`super::keys::get_key_secret`], minus the capability read the bundle did once) —
+///   the "MUST be audited" half of VTI-VTA-003; each row says which authority released it.
 ///
 /// The capability gate runs before either, and its answer does not depend on whether the
 /// context exists, so a refused caller learns nothing about ids it may not reach.
+///
+/// # The context's owner
+///
+/// The recorded provisioner of exactly this context (not a descendant, parent or sibling),
+/// still holding `context-create`, may fetch without `key-export`
+/// ([`super::keys::is_context_owner`]), but gets only what [`owner_release_set`] clears:
+/// verification-method keys of the DID, with the whole release refused when the DID or a key
+/// is an ACL subject or a key is the log's update authority. `keys/export-secret` stays
+/// `key-export` alone.
 ///
 /// # Why it delegates
 ///
@@ -96,13 +107,21 @@ pub async fn get_context_secrets(
     context_id: &str,
     channel: ExportChannel<'_>,
 ) -> Result<DidSecretsBundle, AppError> {
-    super::keys::ensure_may_export(deps.acl_ks, auth, "vta/contexts/secrets").await?;
-    let bundle = build_did_secrets_bundle(deps, auth, context_id, channel).await?;
+    let authority = super::keys::context_release_authority(
+        deps.acl_ks,
+        deps.contexts_ks,
+        auth,
+        "vta/contexts/secrets",
+        context_id,
+    )
+    .await?;
+    let bundle = build_bundle(deps, auth, context_id, channel, Some(authority.clone())).await?;
     tracing::info!(
         channel = channel.audit_channel(),
         context = %context_id,
         did = %bundle.did,
         keys = bundle.secrets.len(),
+        authority = ?authority.audit_detail(),
         "context secrets released to the service that operates them"
     );
     Ok(bundle)
@@ -126,6 +145,19 @@ pub async fn build_did_secrets_bundle(
     context_id: &str,
     export_channel: ExportChannel<'_>,
 ) -> Result<DidSecretsBundle, AppError> {
+    build_bundle(deps, auth, context_id, export_channel, None).await
+}
+
+/// [`build_did_secrets_bundle`]; with `Some(authority)` the caller has already
+/// passed the release gate for the whole bundle, so each key is released under it
+/// without re-reading the caller's entry. `None` gates every key on `key-export`.
+async fn build_bundle(
+    deps: &ExportDeps<'_>,
+    auth: &AuthClaims,
+    context_id: &str,
+    export_channel: ExportChannel<'_>,
+    authority: Option<super::keys::ReleaseAuthority>,
+) -> Result<DidSecretsBundle, AppError> {
     let channel = export_channel.audit_channel();
     auth.require_context(context_id)?;
 
@@ -138,8 +170,9 @@ pub async fn build_did_secrets_bundle(
 
     // Page through active keys in the context. `list_keys` already
     // applies context-access gating based on `auth`; we only traverse
-    // what the caller is allowed to see.
-    let mut secrets = Vec::new();
+    // what the caller is allowed to see. Collected first, so an owner's checks
+    // (below) run over every key before any is released.
+    let mut all_keys = Vec::new();
     let page_size = 100u64;
     let mut cursor: Option<String> = None;
     loop {
@@ -159,7 +192,22 @@ pub async fn build_did_secrets_bundle(
         if page.keys.is_empty() {
             break;
         }
-        for key in &page.keys {
+        all_keys.extend(page.keys);
+        match page.next_cursor {
+            Some(next) => cursor = Some(next),
+            None => break,
+        }
+    }
+
+    let mut secrets = Vec::new();
+    {
+        let mut owner_keys: Option<std::collections::BTreeSet<String>> = None;
+        if authority.as_ref().is_some_and(|a| a.is_owner()) {
+            owner_keys = Some(
+                owner_release_set(deps, auth, context_id, &did, &all_keys, export_channel).await?,
+            );
+        }
+        for key in &all_keys {
             // Update authority is never an operating key (VTI-KEY-021): with
             // a `did:webvh`'s pre-rotated key a service could write the next
             // entry of the identifier's log. Left out before its secret is
@@ -191,18 +239,42 @@ pub async fn build_did_secrets_bundle(
                 );
                 continue;
             }
-            let secret = super::keys::get_key_secret(
-                deps.keys_ks,
-                deps.imported_ks,
-                deps.contexts_ks,
-                deps.acl_ks,
-                deps.engine,
-                deps.audit,
-                auth,
-                &key.key_id,
-                export_channel,
-            )
-            .await?;
+            // An owner releases only the set `owner_release_set` cleared.
+            if let Some(set) = &owner_keys
+                && !set.contains(&key.key_id)
+            {
+                continue;
+            }
+            let secret = match &authority {
+                Some(authority) => {
+                    super::keys::release_context_key(
+                        deps.keys_ks,
+                        deps.imported_ks,
+                        deps.contexts_ks,
+                        deps.engine,
+                        deps.audit,
+                        auth,
+                        &key.key_id,
+                        export_channel,
+                        authority,
+                    )
+                    .await?
+                }
+                None => {
+                    super::keys::get_key_secret(
+                        deps.keys_ks,
+                        deps.imported_ks,
+                        deps.contexts_ks,
+                        deps.acl_ks,
+                        deps.engine,
+                        deps.audit,
+                        auth,
+                        &key.key_id,
+                        export_channel,
+                    )
+                    .await?
+                }
+            };
             // The kid a mediator matches inbound JWE recipients against MUST be
             // a verification-method id of *this* context's DID. Resolve it from
             // the authoritative store key_id (falling back to the label only
@@ -231,10 +303,6 @@ pub async fn build_did_secrets_bundle(
                 }
             }
         }
-        match page.next_cursor {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
     }
 
     // The DID's operating keys now have a holder outside this VTA: recorded
@@ -250,6 +318,202 @@ pub async fn build_did_secrets_bundle(
     restrict_to_webs_document(deps, &mut bundle).await;
     debug!(channel, %context_id, did = %bundle.did, secret_count = bundle.secrets.len(), "built did-secrets bundle from local store");
     Ok(bundle)
+}
+
+/// The key ids a context's **owner** may take, decided over every key of the
+/// context **before any is released**, so a refusal made here leaves no export
+/// row behind. (A failure inside the release itself, after this, can leave the
+/// rows of the keys released before it.)
+///
+/// An owner gets a narrower set than an admin: only a key that
+///
+/// - is recorded as a verification method of the DID (`DidVerificationMethod`)
+///   and whose **key id** names it as one of `did` (a label is not enough), and
+/// - is not a never-exportable role key.
+///
+/// Update keys, credentials and free-standing keys are not in it, and are never
+/// loaded. The whole release is **refused** (fail closed, audited as a `denied`
+/// `key.secret_export` row) if any of these holds:
+///
+/// - the channel is not end-to-end confidential (REST), even when the set is empty;
+/// - the DID is a `did:key` (the key *is* the DID, and may be an ACL subject), or
+///   anything but a `did:webvh` or `did:scid` whose log this VTA holds;
+/// - the DID, or its `did:scid`/`did:webvh` alias, is an ACL subject — releasing
+///   its keys would let the owner authenticate as that entry;
+/// - a key of the set is an ACL subject as its own `did:key`;
+/// - a key of the set is the head's **update authority**: in its update keys when
+///   no pre-rotation commits the next key, else the key whose hash is committed
+///   (a level-1 `did:webvh` without pre-rotation uses its signing key as its
+///   update key, so the owner could write the log);
+/// - the ACL, the log or a key's state cannot be read, a key is internal, held
+///   for rotation or marked non-exportable. (Reach is bounded by `list_keys`,
+///   which only lists keys the caller's scope covers, and again at release.)
+async fn owner_release_set(
+    deps: &ExportDeps<'_>,
+    auth: &AuthClaims,
+    context_id: &str,
+    did: &str,
+    keys: &[vta_sdk::keys::KeyRecord],
+    export_channel: ExportChannel<'_>,
+) -> Result<std::collections::BTreeSet<String>, AppError> {
+    let channel = export_channel.audit_channel();
+    let refuse = |why: String| async move {
+        tracing::warn!(
+            security_alert = true, caller = %auth.did, context = %context_id, reason = %why,
+            "release to a context's owner refused"
+        );
+        vta_audit::record_with_detail_best_effort(
+            deps.audit,
+            "key.secret_export",
+            &auth.did,
+            Some(context_id),
+            "denied",
+            Some(channel),
+            Some(context_id),
+            Some("authority=context-owner"),
+        )
+        .await;
+        AppError::Forbidden(format!("release to the context's owner refused: {why}"))
+    };
+
+    if let ExportChannel::HopByHop(_) = export_channel {
+        return Err(refuse(
+            "a private key is released only over DIDComm or TSP, not REST/HTTPS".into(),
+        )
+        .await);
+    }
+
+    #[cfg(not(feature = "webvh"))]
+    if did.starts_with("did:webvh:") || vta_sdk::did_scid::is_scid(did) {
+        return Err(refuse("this build holds no did:webvh logs".into()).await);
+    }
+
+    // 1. The DID, under every name it is known by, is no ACL subject.
+    let mut names = vec![did.to_string()];
+    #[cfg(feature = "webvh")]
+    let log_did: Option<String>;
+    if let Some((bare, _)) = vta_sdk::did_scid::scid_forms(did) {
+        names.push(bare);
+    }
+    if did.starts_with("did:webvh:") {
+        #[cfg(feature = "webvh")]
+        {
+            log_did = Some(did.to_string());
+        }
+    } else if vta_sdk::did_scid::is_scid(did) {
+        names.push(vta_sdk::did_scid::identity(did));
+        #[cfg(feature = "webvh")]
+        match crate::webvh_store::get_scid_identity(deps.webvh_ks, did).await {
+            Ok(Some(identity)) => {
+                names.push(identity.webvh_did.clone());
+                log_did = Some(identity.webvh_did);
+            }
+            Ok(None) => return Err(refuse("the DID's log is not held here".into()).await),
+            Err(_) => return Err(refuse("the DID's log could not be read".into()).await),
+        }
+    } else if did.starts_with("did:key:") {
+        return Err(refuse(
+            "a did:key context DID is the key itself and may be an access credential; \
+             its keys are an administrator's to release"
+                .into(),
+        )
+        .await);
+    } else {
+        return Err(refuse("only a did:webvh or did:scid context DID is served".into()).await);
+    }
+    for name in &names {
+        match vti_common::acl::get_acl_entry(deps.acl_ks, name).await {
+            Ok(None) => {}
+            Ok(Some(_)) => return Err(refuse("the DID is an access credential".into()).await),
+            Err(_) => return Err(refuse("the ACL could not be read".into()).await),
+        }
+    }
+
+    // 2. The keys that would be released.
+    let mut set = Vec::new();
+    for key in keys {
+        if key.effective_purpose() != Some(vta_sdk::keys::KeyPurpose::DidVerificationMethod)
+            || select_secret_kid(did, &key.key_id, None).is_none()
+        {
+            continue;
+        }
+        match crate::operations::dids::role_keys::binding(deps.keys_ks, &key.key_id).await {
+            Ok(Some(b)) if b.export.never_exportable => continue,
+            Ok(_) => {}
+            Err(_) => return Err(refuse("a key's role binding could not be read".into()).await),
+        }
+        set.push(key);
+    }
+
+    // 3. Update authority in force.
+    #[cfg(feature = "webvh")]
+    let head = match &log_did {
+        Some(log_did) => {
+            match crate::operations::did_webvh::key_role_append::read_head(deps.webvh_ks, log_did)
+                .await
+            {
+                Ok(Some(head)) => Some(head),
+                Ok(None) => return Err(refuse("the DID's log is not held here".into()).await),
+                Err(_) => return Err(refuse("the DID's log could not be read".into()).await),
+            }
+        }
+        None => None,
+    };
+    for key in &set {
+        match vti_common::acl::get_acl_entry(deps.acl_ks, &format!("did:key:{}", key.public_key))
+            .await
+        {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return Err(refuse(format!("key `{}` is an access credential", key.key_id)).await);
+            }
+            Err(_) => return Err(refuse("the ACL could not be read".into()).await),
+        }
+        #[cfg(feature = "webvh")]
+        if let Some(head) = &head {
+            // The head's own update authority, as `key_custody` reads it: the
+            // update keys in force, or - once pre-rotation commits the next -
+            // exactly the key whose hash is committed.
+            let authority = if head.next_key_hashes.is_empty() {
+                head.active_update_keys.contains(&key.public_key)
+            } else {
+                match affinidi_tdk::secrets_resolver::secrets::Secret::base58_hash_string(
+                    &key.public_key,
+                ) {
+                    Ok(h) => head.next_key_hashes.contains(&h),
+                    Err(_) => {
+                        return Err(refuse("a key's public key could not be hashed".into()).await);
+                    }
+                }
+            };
+            if authority {
+                return Err(refuse(format!(
+                    "key `{}` is the DID's update authority",
+                    key.key_id
+                ))
+                .await);
+            }
+        }
+        if key.origin == vta_sdk::keys::KeyOrigin::Internal {
+            return Err(refuse(format!("key `{}` is an internal key", key.key_id)).await);
+        }
+        if key.exportable == Some(false) {
+            return Err(refuse(format!("key `{}` is marked non-exportable", key.key_id)).await);
+        }
+        if super::key_custody::require_key_in_force(
+            deps.keys_ks,
+            deps.audit,
+            &auth.did,
+            &key.key_id,
+            channel,
+        )
+        .await
+        .is_err()
+        {
+            return Err(refuse(format!("key `{}` is held out of use", key.key_id)).await);
+        }
+    }
+    Ok(set.into_iter().map(|k| k.key_id.clone()).collect())
 }
 
 /// A `did:webs` bundle holds exactly the keys its current document lists,
@@ -1130,6 +1394,62 @@ mod tests {
                 auth.did
             )),
             "{msg}"
+        );
+    }
+
+    /// Make `owner` the recorded provisioner of `context_id`, keeping its record.
+    async fn make_provisioned(env: &TestEnv, context_id: &str, owner: &str) {
+        let record = crate::contexts::get_context(&env.contexts_ks, context_id)
+            .await
+            .unwrap()
+            .unwrap();
+        crate::contexts::delete_context(&env.contexts_ks, context_id)
+            .await
+            .unwrap();
+        assert!(
+            crate::contexts::store_new_provisioned_context(&env.contexts_ks, &record, owner)
+                .await
+                .unwrap()
+        );
+    }
+
+    async fn store_initiator(env: &TestEnv, did: &str, contexts: &[&str]) -> AuthClaims {
+        let auth = AuthClaims {
+            did: did.into(),
+            ..scoped(crate::acl::Role::Initiator, contexts)
+        };
+        vti_common::acl::store_acl_entry(
+            &env.acl_ks,
+            &crate::acl::AclEntry::new(did, crate::acl::Role::Initiator, "did:key:zRoot")
+                .with_contexts(auth.allowed_contexts.clone())
+                .with_capabilities(vec![Capability::ContextCreate]),
+        )
+        .await
+        .unwrap();
+        auth
+    }
+
+    /// A context's owner is served only for a DID whose log this VTA holds:
+    /// for the seeded `did:webvh`, which has no log here, it is
+    /// refused and nothing is released. The positive paths run against real
+    /// identities in `trust_tasks::dids_posture_tests::owner_release`.
+    #[tokio::test]
+    async fn vti_vta_003_the_owner_is_refused_a_did_whose_log_is_not_held() {
+        let env = open_env().await;
+        seed_context_with_keys(&env, "med-ctx").await;
+        make_provisioned(&env, "med-ctx", "did:key:zOwner").await;
+        let owner = store_initiator(&env, "did:key:zOwner", &["med-ctx"]).await;
+        let err = get_context_secrets(
+            &deps_of(&env),
+            &owner,
+            "med-ctx",
+            ExportChannel::EndToEnd("test"),
+        )
+        .await
+        .expect_err("fail closed");
+        assert!(
+            matches!(&err, AppError::Forbidden(m) if m.contains("log is not held")),
+            "{err:?}"
         );
     }
 

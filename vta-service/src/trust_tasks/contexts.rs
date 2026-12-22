@@ -227,7 +227,9 @@ pub(super) async fn handle_get(
 /// no other context's keys.
 ///
 /// Both checks live in [`operations::export::get_context_secrets`] rather than here, so a
-/// second entry point cannot acquire a different set of them. A refusal rides out as
+/// second entry point cannot acquire a different set of them. A context's owner (its recorded
+/// provisioner) is served by `get_context_secrets` without `key-export`, for `did:webvh` and
+/// `did:scid` context DIDs only. A refusal rides out as
 /// `permissionDenied` carrying the command that fixes it, which the SDK surfaces as
 /// `VtaError::Forbidden` on every transport.
 pub(super) async fn handle_secrets(

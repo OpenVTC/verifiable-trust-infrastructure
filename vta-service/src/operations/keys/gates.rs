@@ -81,6 +81,135 @@ pub(crate) async fn ensure_may_export(
     )))
 }
 
+/// What entitled a caller to release a context's secrets; recorded in the
+/// audit row of each key released.
+///
+/// A token: its field is private to this module, so the only way to hold one is
+/// to have passed [`context_release_authority`]. A function taking one has been
+/// told the gate ran.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReleaseAuthority {
+    kind: AuthorityKind,
+    /// The one context an owner's authority covers; `None` for `key-export`.
+    context: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthorityKind {
+    KeyExport,
+    ContextOwner,
+}
+
+impl ReleaseAuthority {
+    /// The audit `detail` for a row written under this authority.
+    pub(crate) fn audit_detail(&self) -> &'static str {
+        match self.kind {
+            AuthorityKind::KeyExport => "authority=key-export",
+            AuthorityKind::ContextOwner => "authority=context-owner",
+        }
+    }
+
+    /// The token for a caller that has just passed [`ensure_may_export`]. Only the
+    /// `keys` module can make it, so the per-key door that did gate can.
+    pub(super) fn key_export() -> Self {
+        Self {
+            kind: AuthorityKind::KeyExport,
+            context: None,
+        }
+    }
+
+    /// Whether this is the context owner's narrower authority.
+    pub(crate) fn is_owner(&self) -> bool {
+        self.kind == AuthorityKind::ContextOwner
+    }
+
+    /// The context an owner's authority is bound to.
+    pub(crate) fn owned_context(&self) -> Option<&str> {
+        self.context.as_deref()
+    }
+
+    /// A token without the gate, for tests of what is done under one.
+    #[cfg(test)]
+    pub(crate) fn for_test(owner: bool, context: &str) -> Self {
+        Self {
+            kind: if owner {
+                AuthorityKind::ContextOwner
+            } else {
+                AuthorityKind::KeyExport
+            },
+            context: owner.then(|| context.to_string()),
+        }
+    }
+}
+
+/// Whether `auth` is the **owner** of exactly `context_id`, for the one act of
+/// releasing that context DID's operating secrets (`vta/contexts/secrets`): it
+/// is the recorded provisioner ([`crate::contexts::context_provisioner`]) of
+/// that context, still reaches it, and still holds [`Capability::ContextCreate`].
+///
+/// Narrow by construction:
+///
+/// - only a context created under `context-create` has a provisioner, so a
+///   context an administrator made (or one that predates the record) has no
+///   owner here and stays admin-only;
+/// - the context itself and nothing else: not a descendant, parent or sibling,
+///   whoever made them;
+/// - a role that derives `key-export` is excluded: an admin narrowed without
+///   it was refused on purpose, and being a provisioner must not undo that;
+/// - a store error answers `false`.
+pub(crate) async fn is_context_owner(
+    contexts_ks: &KeyspaceHandle,
+    acl_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    context_id: &str,
+) -> bool {
+    if auth.require_context(context_id).is_err()
+        || vti_common::acl::role_has_capability(&auth.role, Capability::KeyExport)
+        || !crate::operations::acl::caller_has_capability(acl_ks, auth, Capability::ContextCreate)
+            .await
+    {
+        return false;
+    }
+    match crate::contexts::context_provisioner(contexts_ks, context_id).await {
+        Ok(provisioner) => provisioner.as_deref() == Some(auth.did.as_str()),
+        Err(e) => {
+            tracing::error!(
+                error = %e, did = %auth.did, context = %context_id,
+                "could not read a context's provisioner; refusing"
+            );
+            false
+        }
+    }
+}
+
+/// The authority under which `auth` may release `context_id`'s secrets:
+/// [`ensure_may_export`], or else ownership of that context.
+///
+/// Used only by `vta/contexts/secrets`. Every other export (`keys/export-secret`,
+/// the seed and mnemonic, provisioning) keeps [`ensure_may_export`] alone. A
+/// caller that is neither gets the `key-export` refusal unchanged, so nothing is
+/// learned about which contexts have owners.
+pub(crate) async fn context_release_authority(
+    acl_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    auth: &AuthClaims,
+    what: &str,
+    context_id: &str,
+) -> Result<ReleaseAuthority, AppError> {
+    let refusal = match ensure_may_export(acl_ks, auth, what).await {
+        Ok(()) => return Ok(ReleaseAuthority::key_export()),
+        Err(e @ AppError::Forbidden(_)) => e,
+        Err(e) => return Err(e),
+    };
+    if is_context_owner(contexts_ks, acl_ks, auth, context_id).await {
+        return Ok(ReleaseAuthority {
+            kind: AuthorityKind::ContextOwner,
+            context: Some(context_id.to_string()),
+        });
+    }
+    Err(refusal)
+}
+
 /// The generic signing-oracle gate: the caller must hold [`Capability::Sign`].
 ///
 /// `Sign` is "the capability to use the key" VTI-VTA-003 distinguishes export
@@ -482,5 +611,259 @@ mod tests {
                 "{channel:?}: {err:?}"
             );
         }
+    }
+
+    // ── the context owner releases its own context's keys ────────────────
+
+    /// Store `id` as a context cloned from `test-ctx`, recording `provisioner`
+    /// as its creator under `context-create` when given.
+    async fn add_context(h: &TestHarness, id: &str, provisioner: Option<&str>) {
+        let mut record = crate::contexts::get_context(&h.contexts_ks, "test-ctx")
+            .await
+            .unwrap()
+            .expect("the harness context");
+        record.id = id.to_string();
+        let stored = match provisioner {
+            Some(did) => {
+                crate::contexts::store_new_provisioned_context(&h.contexts_ks, &record, did).await
+            }
+            None => crate::contexts::store_new_context(&h.contexts_ks, &record).await,
+        };
+        assert!(stored.expect("store the context"), "{id} is new");
+    }
+
+    async fn mint_in(h: &TestHarness, context: &str, key_id: &str) {
+        create_key(
+            &h.keys_ks,
+            &h.internal_ks,
+            &h.contexts_ks,
+            &h.engine,
+            &h.audit,
+            &h.acl_ks,
+            &h.super_admin_auth(),
+            CreateKeyParams {
+                owner_handle: None,
+                internal: false,
+                key_type: KeyType::Ed25519,
+                derivation_path: None,
+                key_id: Some(key_id.to_string()),
+                mnemonic: None,
+                label: None,
+                context_id: Some(context.to_string()),
+            },
+            "test",
+        )
+        .await
+        .expect("mint a key");
+    }
+
+    /// A caller on `role` scoped to `contexts`, holding `capabilities`.
+    async fn caller_in(
+        h: &TestHarness,
+        did: &str,
+        role: Role,
+        contexts: &[&str],
+        capabilities: Vec<Capability>,
+    ) -> AuthClaims {
+        let auth = AuthClaims {
+            did: did.to_string(),
+            role: role.clone(),
+            allowed_contexts: contexts.iter().map(|c| (*c).to_string()).collect(),
+            session_id: format!("{did}-session"),
+            access_expires_at: 0,
+            issued_at: 0,
+            amr: Vec::new(),
+            acr: String::new(),
+        };
+        vti_common::acl::store_acl_entry(
+            &h.acl_ks,
+            &vti_common::acl::AclEntry::new(did, role, "did:key:zRoot")
+                .with_contexts(auth.allowed_contexts.clone())
+                .with_capabilities(capabilities),
+        )
+        .await
+        .expect("store the caller's entry");
+        auth
+    }
+
+    const OWNER: &str = "did:key:zOwner";
+
+    /// Tree: `gw` (admin-made), `gw/a` (OWNER's), `gw/a/sub` (admin-made),
+    /// `gw/a/sub2` (another provisioner's), `gw/ab` (another provisioner's, a
+    /// look-alike of `gw/a`), `gw/b` (another provisioner's), `other` (unrelated).
+    async fn owner_tree(h: &TestHarness) {
+        add_context(h, "gw", None).await;
+        add_context(h, "gw/a", Some(OWNER)).await;
+        add_context(h, "gw/a/sub", None).await;
+        add_context(h, "gw/a/sub2", Some("did:key:zOther")).await;
+        add_context(h, "gw/ab", Some("did:key:zOther")).await;
+        add_context(h, "gw/b", Some("did:key:zOther")).await;
+        add_context(h, "other", None).await;
+        mint_in(h, "gw/a", "k-a").await;
+    }
+
+    async fn owner_auth(h: &TestHarness) -> AuthClaims {
+        caller_in(
+            h,
+            OWNER,
+            Role::Initiator,
+            &["gw"],
+            vec![Capability::ContextCreate],
+        )
+        .await
+    }
+
+    async fn authority_for(
+        h: &TestHarness,
+        auth: &AuthClaims,
+        context: &str,
+    ) -> Result<ReleaseAuthority, AppError> {
+        context_release_authority(
+            &h.acl_ks,
+            &h.contexts_ks,
+            auth,
+            "vta/contexts/secrets",
+            context,
+        )
+        .await
+    }
+
+    /// VTI-VTA-003: the recorded provisioner of a context releases that context.
+    #[tokio::test]
+    async fn vti_vta_003_the_owner_releases_its_own_context() {
+        let h = TestHarness::new().await;
+        owner_tree(&h).await;
+        let auth = owner_auth(&h).await;
+        assert_eq!(
+            authority_for(&h, &auth, "gw/a").await.unwrap(),
+            ReleaseAuthority::for_test(true, "gw/a")
+        );
+    }
+
+    /// Exactly that context: not a descendant (made by an admin or by another
+    /// provisioner), not a parent, a sibling, a look-alike prefix or an
+    /// unrelated context. Each is the plain `key-export` refusal.
+    #[tokio::test]
+    async fn vti_vta_003_ownership_is_exactly_the_one_context() {
+        let h = TestHarness::new().await;
+        owner_tree(&h).await;
+        let auth = owner_auth(&h).await;
+        for ctx in [
+            "gw",
+            "gw/a/sub",
+            "gw/a/sub2",
+            "gw/ab",
+            "gw/b",
+            "other",
+            "gw/nope",
+        ] {
+            let err = authority_for(&h, &auth, ctx).await.expect_err(ctx);
+            assert!(
+                matches!(&err, AppError::Forbidden(m) if m.contains("key-export")),
+                "{ctx}: {err:?}"
+            );
+        }
+        // And the look-alike cannot be reached through `gw/a`'s ownership the
+        // other way round: an owner of `gw/ab` does not own `gw/a`.
+        let neighbour = caller_in(
+            &h,
+            "did:key:zOther",
+            Role::Initiator,
+            &["gw"],
+            vec![Capability::ContextCreate],
+        )
+        .await;
+        authority_for(&h, &neighbour, "gw/a")
+            .await
+            .expect_err("owner of gw/ab does not own gw/a");
+    }
+
+    /// A scoped initiator that did not create the context, or that no longer
+    /// holds `context-create`, is a non-owner.
+    #[tokio::test]
+    async fn vti_vta_003_a_non_owner_initiator_is_refused() {
+        let h = TestHarness::new().await;
+        owner_tree(&h).await;
+        let stranger = caller_in(
+            &h,
+            "did:key:zStranger",
+            Role::Initiator,
+            &["gw"],
+            vec![Capability::ContextCreate],
+        )
+        .await;
+        let lapsed = caller_in(&h, OWNER, Role::Initiator, &["gw"], vec![Capability::Sign]).await;
+        for auth in [stranger, lapsed] {
+            let err = authority_for(&h, &auth, "gw/a")
+                .await
+                .expect_err("not the owner");
+            assert!(
+                matches!(err, AppError::Forbidden(_)),
+                "{}: {err:?}",
+                auth.did
+            );
+        }
+    }
+
+    /// An admin narrowed without `key-export` stays refused even as the
+    /// provisioner: the owner path never undoes a narrowing.
+    #[tokio::test]
+    async fn vti_vta_003_a_narrowed_admin_owner_stays_refused() {
+        let h = TestHarness::new().await;
+        owner_tree(&h).await;
+        let auth = caller_in(
+            &h,
+            OWNER,
+            Role::Admin,
+            &["gw"],
+            vec![Capability::ContextCreate, Capability::Sign],
+        )
+        .await;
+        authority_for(&h, &auth, "gw/a")
+            .await
+            .expect_err("narrowed away");
+    }
+
+    /// The owner path opens nothing else: no per-key `keys/export-secret`, no
+    /// REST, no mnemonic.
+    #[tokio::test]
+    async fn vti_vta_003_the_owner_has_no_per_key_door_and_no_mnemonic() {
+        let h = TestHarness::new().await;
+        owner_tree(&h).await;
+        let auth = owner_auth(&h).await;
+        for channel in every_channel() {
+            let err = export(&h, &h.audit, &auth, "k-a", channel)
+                .await
+                .expect_err("keys/export-secret stays key-export only");
+            assert!(
+                matches!(&err, AppError::Forbidden(m) if m.contains("key-export")),
+                "{channel:?}: {err:?}"
+            );
+        }
+        let err = ensure_may_export(&h.acl_ks, &auth, "attestation/mnemonic-export")
+            .await
+            .expect_err("the mnemonic stays admin-only");
+        assert!(matches!(err, AppError::Forbidden(_)), "{err:?}");
+    }
+
+    /// Admins are unchanged: authority is `key-export`, owner or not.
+    #[tokio::test]
+    async fn vti_vta_003_an_admin_keeps_key_export_authority() {
+        let h = TestHarness::new().await;
+        owner_tree(&h).await;
+        let auth = caller_in(&h, "did:key:zAdmin", Role::Admin, &["gw"], vec![]).await;
+        assert_eq!(
+            authority_for(&h, &auth, "gw/b").await.unwrap(),
+            ReleaseAuthority::for_test(false, "")
+        );
+        export(
+            &h,
+            &h.audit,
+            &auth,
+            "k-a",
+            ExportChannel::EndToEnd("didcomm"),
+        )
+        .await
+        .expect("an admin of gw exports a key of gw/a");
     }
 }
