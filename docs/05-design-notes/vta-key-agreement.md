@@ -1,12 +1,14 @@
 # VTA key agreement: unwrapping a DIDComm content-encryption key remotely
 
-**Status:** proposal, **not accepted**. Nothing in this note is implemented,
-and nothing in it is decided. The "proposed decisions" below are what the note
-argues for; none of them may be built until the specification requirements
-listed under [Specification first](#specification-first) exist in the VTI
-specification and the task specification exists in dtgwg-trust-tasks-tf. Read
-against `origin/main` at `ffb184227` (2026-12-21); every "today" claim carries
-that date.
+**Status:** one choice made, the design still a proposal. The first delivery
+for the Agent Gateway uses custody, as today (see [First delivery](#first-delivery)).
+The VTA mode this note designs is a proposal, **not accepted**, and nothing in
+it is implemented. The "proposed decisions" below are what the note argues for;
+none of them may be built until the specification requirements listed under
+[Specification first](#specification-first) exist in the VTI specification and
+the task specification exists in dtgwg-trust-tasks-tf. Read against
+`origin/main` at `55315495e` (2026-12-22); every "today" claim carries that
+date.
 
 A service whose DIDComm identity the VTA manages (the Agent Gateway is the
 first) has to decrypt what peers send it. Today it can only do that by holding
@@ -802,17 +804,16 @@ needs one, at least:
 
 ## First delivery
 
-The first delivery for the Agent Gateway uses custody as today: the VTA creates
-the service's `messaging` keys and delivers them, and the service holds them
-where decryption happens (VTI-VTA-033, VTI-KEY-114; [key roles](key-roles.md)).
+**Decided:** the first delivery for the Agent Gateway uses custody, the
+alternative [Proposed decision 1](#proposed-decision-1-keys-are-non-exportable)
+describes and the specification permits: the VTA creates the service's
+`messaging` keys and delivers them, and the service decrypts locally
+([key roles](key-roles.md)).
 
-The mode this note proposes remains open, for deployments that want the key
-never to leave the VTA. It would be separate, later work, and nothing in the
-proposed decisions above changes.
-
-A key delivered to the service makes the service a holder of record
-(VTI-KEY-227). Moving that identity to the VTA mode later is therefore a
-rotation to a fresh key, not a re-marking of the delivered one.
+The VTA mode stays a proposal, for deployments that want the key never to
+leave the VTA; it is separate, later work, and the proposed decisions above are
+unchanged. Moving an identity into it later is a rotation to a fresh key, as
+[Migration](#migration) says.
 
 ## Open questions
 
