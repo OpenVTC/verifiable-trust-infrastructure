@@ -892,12 +892,20 @@ audience, and `redeem` issues only the session the record says, after
 checking it is the one signed into step 1.
 
 The console's gate is the ACL role, read now, by the same check passkey login
-makes. A DID that is a member but not an administrator can still prove it
-holds its DID, and is then told **"This identity isn't an administrator of
-this community."**: `prove` (or `respond`, or `redeem` if the entry changed
-in between) declines the request, and `redeem` answers `declined` with
-`details.reason: "notAnAdmin"`. No session of either kind is issued, and the
-request is spent. A DID the community does not know at all is refused before
+makes, and it is decided only **after the person approves**. A DID that is a
+member but not an administrator passes `prove` like any member and is shown
+step 2 — the requester, its location and the `sameNetwork` signal — before it
+decides. If it declines, or never answers, the console sees only a plain
+decline or an expiry. If it approves, `respond` (or `redeem`, if the entry
+changed in between) declines the request, and `redeem` answers `declined`
+with `details.reason: "notAdministrator"`, which the console shows as **"This
+identity is not an administrator of this community."** No session of either
+kind is issued, and the request is spent. Refusing at `prove` instead would
+let anyone who relays a console sign-in code to a chosen person learn that
+they are a member but not an administrator, without their approval
+(VTI-OPS-035; the told reason is the divergence recorded in
+dtgwg-vti-spec#208 until `auth/oob/redeem/0.7` declares it). The wallet's own
+`notAuthorized` answers never carry a reason. A DID the community does not know at all is refused before
 anything is resolved, as on the portal. Each step is audited as
 `AdminWalletSignIn`.
 

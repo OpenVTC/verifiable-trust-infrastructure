@@ -76,6 +76,8 @@ use vti_trust_task_server::reject::{
     extended_code, parse_payload, reject_with, reject_with_code, success_response,
 };
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use crate::audience::Audience;
 use crate::host::{Approved, Completion, Eligibility, Gate, OobHost, SignInEvent};
 use crate::http::HttpContext;
@@ -484,30 +486,17 @@ fn expired(doc: &TrustTask<Value>, task: &str) -> TrustTaskOutcome {
 
 /// The one refusal for an identity the service does not accept, a bad
 /// signature, a stale or replayed carried document, or a mismatched lock
-/// (T15): which of them failed is not the caller's to learn.
+/// (T15): which of them failed is not the caller's to learn. Also the
+/// wallet's answer to an approver refused after approving
+/// ([`Eligibility::RefusedTelling`] at [`Gate::Decided`]): the wallet is told
+/// no reason, in `details` or in the message (CONVENTIONS §5 rule 7, §6;
+/// `redeem/0.7`); only the starter is, at `redeem`.
 fn not_authorized(doc: &TrustTask<Value>, task: &str) -> TrustTaskOutcome {
     reject_with_code(
         doc,
         code(task, "notAuthorized"),
         "this sign-in was not authorised",
         None,
-    )
-}
-
-/// The refusal for an identity that has proved it holds its DID but may not
-/// sign in for this audience, saying why: the family's generic
-/// `notAuthorized` code, with `details.reason`.
-fn refused_telling(
-    doc: &TrustTask<Value>,
-    task: &str,
-    told: &str,
-    message: &str,
-) -> TrustTaskOutcome {
-    reject_with_code(
-        doc,
-        code(task, "notAuthorized"),
-        message,
-        Some(json!({ "reason": told })),
     )
 }
 
@@ -525,9 +514,20 @@ async fn decline<H: OobHost>(
 }
 
 /// [`decline`], recording a reason `redeem` passes on to the starter
-/// (`details.reason`). Only for a reason the identity that signed has
-/// already proved it holds, never one that would tell a bystander anything
-/// about someone else's DID (T15).
+/// (`details.reason`). Only for a decline decided **after the approver
+/// approved** — an approving grant at `respond` (`from` is
+/// [`OobState::Identified`]). A decline at `prove` (`from` is
+/// [`OobState::Claimed`]) never records one, whatever the caller passes: at
+/// `prove` the person has only chosen an identity and typed the number, and
+/// has not yet seen step 2's requester and `sameNetwork` signals, so a
+/// starter who relayed the code to them would learn something about their DID
+/// they never agreed to tell (VTI-OPS-035, dtgwg-vti-spec#208).
+///
+/// A request whose window lapsed while the step ran is settled as expired,
+/// not declined, keeping `starter_reason` on the record (`redeem` answers
+/// only `requestExpired`, which declares no `details`). Every refusal is
+/// audited (`proofFailed`) and logged, whatever became of the row: its
+/// reason is marked when the request had already expired or ended.
 async fn decline_telling<H: OobHost>(
     host: &H,
     rec: &OobRequest<H::Audience>,
@@ -536,42 +536,130 @@ async fn decline_telling<H: OobHost>(
     reason: &str,
     starter_reason: Option<&str>,
 ) {
+    // Told only after an approval (VTI-OPS-035): enforced here, for every
+    // host, not left to each host's gate.
+    debug_assert!(
+        starter_reason.is_none() || from == OobState::Identified,
+        "a starter reason is told only for a decline after approval"
+    );
+    let starter_reason = starter_reason.filter(|_| from == OobState::Identified);
     let now = now_epoch();
     let lock = rec.approver_key.clone();
     let res = record::transition::<H::Audience, _, _>(host.records(), &rec.request_id, |r| {
-        if r.state != from || r.approver_key != lock {
+        if r.approver_key != lock {
+            return Err(());
+        }
+        // The effective state, not the stored one: a request whose window
+        // lapsed while this step ran is expired, never turned into a declined
+        // one. It is settled as expired here (unless a reader or the sweep
+        // already did), keeping the reason the starter is told on the record.
+        if r.effective_state(now) == OobState::Expired
+            && (r.state == from || r.state == OobState::Expired)
+        {
+            let settled = r.state == from;
+            if settled {
+                r.end(OobState::Expired, now);
+            }
+            if r.decline_reason.is_none() {
+                r.decline_reason = starter_reason.map(str::to_string);
+            }
+            return Ok(Some(settled));
+        }
+        if r.effective_state(now) != from {
             return Err(());
         }
         r.decline_reason = starter_reason.map(str::to_string);
         r.end(OobState::Declined, now);
-        Ok(())
+        Ok(None)
     })
     .await;
-    if let Ok((_, ended)) = res {
-        // The operator's half of the story: the wire answer stays the
-        // deliberately vague `notAuthorized` (T15), and until this line the
-        // reason reached only the audit log, so a refused sign-in could not be
-        // diagnosed from the service log at all. The request id and the stage
-        // are enough to find the audit row; no DID is logged here, as no other
-        // line in this module logs one.
-        tracing::info!(
-            request_id = %rec.request_id,
-            stage = from.as_str(),
-            audience = ?rec.audience,
-            reason,
-            "wallet sign-in declined"
-        );
-        let actor = lock.as_deref().unwrap_or("unknown");
-        audit(
-            host,
-            actor,
-            "proofFailed",
-            &ended,
-            member,
-            Some(reason),
-            None,
-        )
-        .await;
+    let actor = lock.as_deref().unwrap_or("unknown");
+    // Every refusal is audited, whatever became of the row: one timed to land
+    // just past the deadline included, or a forged `prove` naming someone's
+    // DID would go unrecorded.
+    match res {
+        Ok((None, ended)) => {
+            // The operator's half of the story: the wire answer stays the
+            // deliberately vague `notAuthorized` (T15), and until this line
+            // the reason reached only the audit log, so a refused sign-in
+            // could not be diagnosed from the service log at all. The request
+            // id and the stage are enough to find the audit row; no DID is
+            // logged here, as no other line in this module logs one.
+            tracing::info!(
+                request_id = %rec.request_id,
+                stage = from.as_str(),
+                audience = ?rec.audience,
+                reason,
+                "wallet sign-in declined"
+            );
+            audit(
+                host,
+                actor,
+                "proofFailed",
+                &ended,
+                member,
+                Some(reason),
+                None,
+            )
+            .await;
+        }
+        Ok((Some(settled), ended)) => {
+            tracing::info!(
+                request_id = %rec.request_id,
+                stage = from.as_str(),
+                audience = ?rec.audience,
+                reason,
+                "wallet sign-in refused after its request expired"
+            );
+            let reason = match starter_reason {
+                Some(told) => format!(
+                    "{reason} (the request had already expired; the starter is told {told})"
+                ),
+                None => format!("{reason} (the request had already expired)"),
+            };
+            audit(
+                host,
+                actor,
+                "proofFailed",
+                &ended,
+                member,
+                Some(&reason),
+                None,
+            )
+            .await;
+            if settled {
+                audit(host, actor, "expired", &ended, None, None, None).await;
+            }
+        }
+        // Another caller ended the request first (the starter cancelled it
+        // while this step resolved, or a concurrent step's refusal ended it).
+        // This refusal is still this caller's to record: otherwise a forged
+        // prove naming someone's DID could be hidden by cancelling the request
+        // while it resolves. Each step declines once (a handled refusal marks
+        // itself so the catch-all in `handle_prove` does not decline again),
+        // so this writes one row per refusal.
+        Err(TransitionError::Refused(())) => {
+            tracing::info!(
+                request_id = %rec.request_id,
+                stage = from.as_str(),
+                audience = ?rec.audience,
+                reason,
+                "wallet sign-in refused after its request ended"
+            );
+            let reason = format!("{reason} (the request had already ended)");
+            audit(host, actor, "proofFailed", rec, member, Some(&reason), None).await;
+        }
+        Err(e) => {
+            if let TransitionError::Store(e) = &e {
+                tracing::warn!(
+                    request_id = %rec.request_id,
+                    stage = from.as_str(),
+                    error = %e,
+                    "wallet sign-in could not be declined"
+                );
+            }
+            audit(host, actor, "proofFailed", rec, member, Some(reason), None).await;
+        }
     }
 }
 
@@ -619,16 +707,35 @@ async fn verify_carried<H: OobHost>(
     inner
         .validate_freshness(now, &policy)
         .map_err(|_| "carried document is stale")?;
+    // `validate_freshness` bounds the window and leaves a stated `expiresAt`
+    // itself to `validate_basic` (SPEC §7.2 item 4): an `expiresAt` only ever
+    // shortens what the policy accepts.
+    inner
+        .validate_basic(now, &service_did)
+        .map_err(|_| "carried document is expired or malformed")?;
     // Every member of a proof set declares the purpose (framework SPEC §4.7.4).
     let proof = inner.proof.as_ref().ok_or("carried document is unsigned")?;
     if proof.iter().any(|p| p.proof_purpose != purpose.as_str()) {
         return Err("carried document signed for the wrong purpose");
     }
     let signer = match carried {
-        Carried::Grant => host.verify_grant(received, expected_type).await,
-        Carried::Identify => host.verify_authentication(received).await,
-    }
-    .map_err(|_| "carried document proof does not verify")?;
+        Carried::Grant => host
+            .verify_grant(received, expected_type)
+            .await
+            .map_err(|_| "carried document proof does not verify")?,
+        // Bounded only as a resource (`OobHost::carried_proof_timeout`), well
+        // past the floor: a cold approver DID that takes longer than the floor
+        // to resolve still signs in. The cost, accepted, is that a resolution
+        // slower than the floor shows through it (T15; see
+        // `OobHost::prove_refusal_floor`).
+        Carried::Identify => tokio::time::timeout(
+            host.carried_proof_timeout(),
+            host.verify_authentication(received),
+        )
+        .await
+        .map_err(|_| "approver DID did not resolve in time")?
+        .map_err(|_| "carried document proof does not verify")?,
+    };
     if signer != issuer {
         return Err("carried document signed by another DID");
     }
@@ -1005,10 +1112,69 @@ async fn handle_prove<H: OobHost>(
         _ => return not_authorized(&doc, "prove"),
     }
 
-    // From here every failure declines the request (base design §7.4).
+    // From here every refusal is held to the floor (T15, VTI-OPS-035): the
+    // checks below read the carried identify, and a DID the service does not
+    // know is refused at the cost of one local lookup, while one it knows is
+    // resolved first. The refusal is the same `notAuthorized` either way, and
+    // the floor makes it take the same time. A success is not held.
+    let started = tokio::time::Instant::now();
+    let declined = AtomicBool::new(false);
+    let outcome = prove_claimed(
+        host,
+        &doc,
+        rec.clone(),
+        approver,
+        exchange,
+        identify,
+        &declined,
+    )
+    .await;
+    if !outcome.status.is_success() {
+        // Every refusal from here declines the request, so a held answer is
+        // one per request: a lock holder cannot resend the prove and be held
+        // again. The handled refusals have declined it already; this covers
+        // the rest (a gate or store error, an internal one, a request that
+        // lapsed mid-step), and leaves a request another caller has moved on
+        // alone. Only once: a second decline would audit the refusal twice.
+        if !declined.load(Ordering::Relaxed) {
+            decline(host, &rec, OobState::Claimed, None, "prove refused").await;
+        }
+        // Give back any shared slot the transport handed this handler (its
+        // inbound pool's permit) before waiting: the wait holds the reply,
+        // never a slot every other frame needs (`vti_common::inbound_slot`).
+        // Over HTTPS only the caller's own connection waits.
+        if !vti_common::inbound_slot::release() && HttpContext::current().is_none() {
+            // Off HTTPS a transport with a shared pool should have handed this
+            // handler its slot (`inbound_slot::hold`). None here means it
+            // installs none — or it links another copy of `vti-common`, whose
+            // slot this one cannot see — and the wait keeps its permit.
+            tracing::debug!("auth/oob/prove: no inbound slot to release before the refusal floor");
+        }
+        // Held to max(floor, elapsed): a refusal already slower than the
+        // floor is answered at once.
+        tokio::time::sleep_until(started + host.prove_refusal_floor()).await;
+    }
+    outcome
+}
+
+/// `prove` from step 1a on, for the lock holder of a claimed request. Every
+/// failure declines the request.
+async fn prove_claimed<H: OobHost>(
+    host: &H,
+    doc: &TrustTask<Value>,
+    rec: OobRequest<H::Audience>,
+    approver: String,
+    exchange: Exchange,
+    identify: Value,
+    declined: &AtomicBool,
+) -> TrustTaskOutcome {
+    let ks = host.records();
+    // From here every failure declines the request (base design §7.4), and
+    // says so in `declined`, so the caller's catch-all does not again.
     let fail = |member: Option<String>, reason: String| {
         let rec = rec.clone();
         async move {
+            declined.store(true, Ordering::Relaxed);
             decline(host, &rec, OobState::Claimed, member.as_deref(), &reason).await;
         }
     };
@@ -1028,7 +1194,7 @@ async fn handle_prove<H: OobHost>(
             ),
         )
         .await;
-        return not_authorized(&doc, "prove");
+        return not_authorized(doc, "prove");
     }
 
     // 2. The carried identify names this request and this lock.
@@ -1042,7 +1208,7 @@ async fn handle_prove<H: OobHost>(
         .and_then(|p| IdentifyView::read(exchange, p));
     let (Some(member), Some(identify_payload)) = (identify_issuer, identify_payload) else {
         fail(None, "identify is malformed".into()).await;
-        return not_authorized(&doc, "prove");
+        return not_authorized(doc, "prove");
     };
     if identify_payload.request_id != rec.request_id || identify_payload.approver_key != approver {
         fail(
@@ -1050,7 +1216,7 @@ async fn handle_prove<H: OobHost>(
             "identify names another request or lock".into(),
         )
         .await;
-        return not_authorized(&doc, "prove");
+        return not_authorized(doc, "prove");
     }
 
     // 3. The issuer string is someone this service knows for the audience —
@@ -1060,9 +1226,9 @@ async fn handle_prove<H: OobHost>(
         Ok(Eligibility::Eligible) => {}
         Ok(Eligibility::Refused { reason } | Eligibility::RefusedTelling { reason, .. }) => {
             fail(Some(member), reason).await;
-            return not_authorized(&doc, "prove");
+            return not_authorized(doc, "prove");
         }
-        Err(e) => return host.reject_app_error(&doc, &e),
+        Err(e) => return host.reject_app_error(doc, &e),
     }
 
     // 4. The proof verifies against the approver's `authentication` key
@@ -1078,52 +1244,42 @@ async fn handle_prove<H: OobHost>(
     {
         tracing::info!(reason, "auth/oob/prove: identify refused");
         fail(Some(member), reason.into()).await;
-        return not_authorized(&doc, "prove");
+        return not_authorized(doc, "prove");
     }
 
     // 5. The number the approver typed.
     if Some(identify_payload.entered_number.as_str()) != rec.match_number.as_deref() {
         fail(Some(member), "wrong number".into()).await;
         return reject_with_code(
-            &doc,
+            doc,
             code("prove", "numberMismatch"),
             "that is not the number on the screen; refresh the code on the website and scan again",
             None,
         );
     }
 
-    // 5a. The audience's own gate, now the DID has proved it is theirs, so
-    //     saying why is no oracle about anyone else (T15), and the browser
-    //     that started it is told too (`redeem`'s `details.reason`).
+    // 5a. The audience's own gate, now the DID has proved it is theirs. A
+    //     refusal here is told to no one: the person has not yet seen step 2's
+    //     requester and `sameNetwork` signals, nor approved, so a starter who
+    //     relayed the code would learn something about their DID they never
+    //     agreed to tell (VTI-OPS-035, CONVENTIONS §5 rule 7,
+    //     dtgwg-vti-spec#208). [`Eligibility::RefusedTelling`] is read as
+    //     [`Eligibility::Refused`]: the wallet gets the vague `notAuthorized`,
+    //     the starter a plain `declined`. A host that wants to say why decides
+    //     it after approval ([`Gate::Decided`], [`Completion::Declined`]).
     match host.gate(Gate::Proved, rec.audience, &member).await {
         Ok(Eligibility::Eligible) => {}
-        Ok(Eligibility::Refused { reason }) => {
+        Ok(Eligibility::Refused { reason } | Eligibility::RefusedTelling { reason, .. }) => {
             fail(Some(member), reason).await;
-            return not_authorized(&doc, "prove");
+            return not_authorized(doc, "prove");
         }
-        Ok(Eligibility::RefusedTelling {
-            reason,
-            told,
-            message,
-        }) => {
-            decline_telling(
-                host,
-                &rec,
-                OobState::Claimed,
-                Some(&member),
-                &reason,
-                Some(&told),
-            )
-            .await;
-            return refused_telling(&doc, "prove", &told, &message);
-        }
-        Err(e) => return host.reject_app_error(&doc, &e),
+        Err(e) => return host.reject_app_error(doc, &e),
     }
 
     // 6. Step 2: step 1 repeated, plus the starter.
     let Some(step1) = rec.step1.clone() else {
         return reject_with(
-            &doc,
+            doc,
             RejectReason::InternalError {
                 reason: "claimed request has no step 1".into(),
             },
@@ -1134,7 +1290,7 @@ async fn handle_prove<H: OobHost>(
     // grant's `contextDigest` covers.
     let Value::Object(mut step2_json) = step1 else {
         return reject_with(
-            &doc,
+            doc,
             RejectReason::InternalError {
                 reason: "stored step 1 is not an object".into(),
             },
@@ -1159,13 +1315,13 @@ async fn handle_prove<H: OobHost>(
     }
     let step_proof = exchange.step_proof();
     let signed_step2 = match exchange {
-        Exchange::Attested => match wire::<Step2>(&doc, "step 2", Value::Object(step2_json)) {
-            Ok(s) => signed(host, &doc, &s, step_proof).await,
+        Exchange::Attested => match wire::<Step2>(doc, "step 2", Value::Object(step2_json)) {
+            Ok(s) => signed(host, doc, &s, step_proof).await,
             Err(e) => return e,
         },
         Exchange::Operational => {
-            match wire::<Step2V0_6>(&doc, "step 2", Value::Object(step2_json)) {
-                Ok(s) => signed(host, &doc, &s, step_proof).await,
+            match wire::<Step2V0_6>(doc, "step 2", Value::Object(step2_json)) {
+                Ok(s) => signed(host, doc, &s, step_proof).await,
                 Err(e) => return e,
             }
         }
@@ -1176,7 +1332,7 @@ async fn handle_prove<H: OobHost>(
     };
     let digest = match util::context_digest(&signed_step2) {
         Ok(d) => d,
-        Err(e) => return host.reject_app_error(&doc, &e),
+        Err(e) => return host.reject_app_error(doc, &e),
     };
     let res = record::transition::<H::Audience, _, _>(ks, &rec.request_id, |r| {
         if r.effective_state(now_epoch()) != OobState::Claimed
@@ -1207,8 +1363,8 @@ async fn handle_prove<H: OobHost>(
             .await;
             outcome
         }
-        Err(TransitionError::Store(e)) => host.reject_app_error(&doc, &e),
-        Err(_) => expired(&doc, "prove"),
+        Err(TransitionError::Store(e)) => host.reject_app_error(doc, &e),
+        Err(_) => expired(doc, "prove"),
     }
 }
 
@@ -1366,11 +1522,11 @@ async fn handle_respond<H: OobHost>(
                 fail(reason).await;
                 return not_authorized(&doc, "respond");
             }
-            Ok(Eligibility::RefusedTelling {
-                reason,
-                told,
-                message,
-            }) => {
+            // The approver approved, having seen step 2's signals, so the
+            // starter may be told why (`redeem`'s `details.reason`); the
+            // wallet's `notAuthorized` stays generic: no `details`, and the
+            // family's own message, never one that says why.
+            Ok(Eligibility::RefusedTelling { reason, told }) => {
                 decline_telling(
                     host,
                     &rec,
@@ -1380,7 +1536,7 @@ async fn handle_respond<H: OobHost>(
                     Some(&told),
                 )
                 .await;
-                return refused_telling(&doc, "respond", &told, &message);
+                return not_authorized(&doc, "respond");
             }
             Err(e) => return host.reject_app_error(&doc, &e),
         }
@@ -1711,7 +1867,14 @@ fn pending<A: Audience>(doc: &TrustTask<Value>, rec: &OobRequest<A>, now: u64) -
 }
 
 /// `redeem`'s `declined`, with `details.reason` when the starter is told why
-/// ([`Eligibility::RefusedTelling`], [`Completion::Declined`]).
+/// ([`Eligibility::RefusedTelling`] at [`Gate::Decided`],
+/// [`Completion::Declined`]) — only ever for a decline decided after the
+/// approver approved ([`decline_telling`]).
+///
+/// `redeem/0.2` declares no `reason` in `declined`'s `details`: sending it is
+/// a recorded divergence (dtgwg-vti-spec#208, Appendix F), kept until
+/// `redeem/0.7` (dtgwg-trust-tasks-tf#1656), which declares it for exactly
+/// this case, is published and pinned.
 fn declined<H: OobHost>(
     host: &H,
     doc: &TrustTask<Value>,
@@ -1817,6 +1980,11 @@ async fn handle_redeem<H: OobHost>(
                 {
                     audit(host, &starter, "expired", &current, None, None, None).await;
                 }
+                // A told refusal that landed past the deadline keeps its
+                // reason on the record and in the audit only: redeem 0.2
+                // declares no `details` for `requestExpired`, and a code
+                // carries `details` only where its specification says so
+                // (framework §8.5).
                 return expired(&doc, "redeem");
             }
             s @ (OobState::Pending | OobState::Claimed | OobState::Identified) => {

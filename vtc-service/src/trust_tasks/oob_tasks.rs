@@ -45,8 +45,13 @@
 //!   [`super::helpers::acts_for_approver`]).
 //! - **Gates.** For the member portal, an active member
 //!   ([`crate::member_portal::active_member`]); for the operator console, an
-//!   administrator in the ACL ([`crate::acl::resolve_auth_role`]), told so
-//!   once the DID is proved (`details.reason: notAnAdmin`).
+//!   administrator in the ACL ([`crate::acl::resolve_auth_role`]), decided
+//!   only after the person approved — at `respond` and again at `redeem` —
+//!   and only then told to the console (`details.reason: notAdministrator`).
+//!   At `prove` a member who is not an administrator passes like any member:
+//!   they have not yet seen step 2's signals or approved, so a refusal there
+//!   would tell whoever relayed the code something they never agreed to
+//!   (VTI-OPS-035, dtgwg-vti-spec#208).
 //! - **Signing scope.** [`PORTAL_SIGNING_SCOPE`] for the member portal; none
 //!   for the console.
 //! - **Audit.** `MemberWalletSignIn` or `AdminWalletSignIn`.
@@ -84,7 +89,7 @@ use vti_trust_task_server::AcceptedIdStore;
 
 use super::JoinAuthCtx;
 use super::helpers::TrustTaskOutcome;
-use crate::member_portal::oob::{self, NOT_AN_ADMIN, SessionAudience};
+use crate::member_portal::oob::{self, NOT_ADMINISTRATOR, SessionAudience};
 use crate::member_portal::{MemberAuthBackend, active_member, cookies};
 use crate::server::AppState;
 
@@ -116,9 +121,10 @@ pub(crate) const PORTAL_SIGNING_SCOPE: &[&str] = &[
     "git-ns/account/link-status",
 ];
 
-/// The message an identity that is not an administrator gets, on the
-/// wallet's side (`prove`, `respond`) and the console's (`redeem`).
-const NOT_AN_ADMIN_MESSAGE: &str = "This identity isn't an administrator of this community.";
+/// The message the console gets at `redeem` for an identity that approved but
+/// is not an administrator ([`OobHost::told_message`]). Never the wallet's:
+/// its `notAuthorized` says no reason (CONVENTIONS §5 rule 7).
+const NOT_ADMINISTRATOR_MESSAGE: &str = "This identity is not an administrator of this community.";
 
 /// Run before the spine verifies the proof of an `auth/oob` document: the
 /// signer must be an Ed25519 `did:key` (T21, [`vti_oob_server::precheck`]).
@@ -167,8 +173,7 @@ impl<'a> VtcOobHost<'a> {
     fn refused_admin(reason: &str) -> Eligibility {
         Eligibility::RefusedTelling {
             reason: reason.into(),
-            told: NOT_AN_ADMIN.into(),
-            message: NOT_AN_ADMIN_MESSAGE.into(),
+            told: NOT_ADMINISTRATOR.into(),
         }
     }
 }
@@ -281,9 +286,11 @@ impl OobHost for VtcOobHost<'_> {
         super::helpers::acts_for_approver(self.state, signer).await
     }
 
-    fn freshness_policy(&self) -> trust_tasks_rs::FreshnessPolicy {
-        super::freshness_policy()
-    }
+    // `freshness_policy` and `prove_refusal_floor` are the crate's defaults:
+    // a carried identify or grant is accepted for five minutes, a stated
+    // `expiresAt` only shortening it, so its `id` is remembered for minutes,
+    // not the thirty days the spine's window honours for an outer document;
+    // and every refused `prove` is held to two seconds (T15, VTI-OPS-035).
 
     fn accepted_ids(&self) -> &dyn AcceptedIdStore {
         &self.accepted_ids
@@ -300,10 +307,9 @@ impl OobHost for VtcOobHost<'_> {
         Ok(match (gate, audience) {
             // `prove` step 3, before any DID is resolved (T15). For the portal,
             // an active member. For the console, an active member or an
-            // administrator: a member who is not an administrator is let
-            // through to the signature check only so that, once they have
-            // proved the DID is theirs, they can be told why they cannot sign
-            // in (step 5a).
+            // administrator: a member who is not an administrator goes on like
+            // any member, and is refused only after approving (`respond`), so
+            // that a refusal they can be told about is one they agreed to.
             (Gate::Known, SessionAudience::Member) => {
                 if member().await? {
                     Eligibility::Eligible
@@ -322,18 +328,15 @@ impl OobHost for VtcOobHost<'_> {
                     }
                 }
             }
-            // `prove` step 5a: the console's gate, by the same check every
-            // console sign-in makes. The portal's was step 3.
-            (Gate::Proved, SessionAudience::Member) => Eligibility::Eligible,
-            (Gate::Proved, SessionAudience::Admin) => {
-                if is_administrator(state, did).await? {
-                    Eligibility::Eligible
-                } else {
-                    Self::refused_admin("not an administrator")
-                }
-            }
-            // `respond` step 5: still a member — or, for the console, still an
-            // administrator.
+            // `prove` step 5a: nothing more. The console's administrator check
+            // is an entitlement the console is told about, so it waits for the
+            // approval (`Gate::Decided`, then `redeem`): refused here it would
+            // reach the starter before the person saw step 2 (VTI-OPS-035).
+            // The portal's check was step 3.
+            (Gate::Proved, _) => Eligibility::Eligible,
+            // `respond` step 5, an approving grant: still a member — or, for
+            // the console, an administrator, now that the person has approved
+            // and the console may be told why not.
             (Gate::Decided, SessionAudience::Member) => {
                 if member().await? {
                     Eligibility::Eligible
@@ -347,14 +350,14 @@ impl OobHost for VtcOobHost<'_> {
                 if is_administrator(state, did).await? {
                     Eligibility::Eligible
                 } else {
-                    Self::refused_admin("no longer an administrator")
+                    Self::refused_admin("not an administrator")
                 }
             }
         })
     }
 
     fn told_message(&self, told: &str) -> Option<String> {
-        (told == NOT_AN_ADMIN).then(|| NOT_AN_ADMIN_MESSAGE.into())
+        (told == NOT_ADMINISTRATOR).then(|| NOT_ADMINISTRATOR_MESSAGE.into())
     }
 
     /// A member sign-in offers the portal's signing scope. The console offers
@@ -401,7 +404,7 @@ impl OobHost for VtcOobHost<'_> {
     ///   issues ([`crate::routes::auth::mint_admin_cookie_session`]), for a
     ///   DID the ACL holds as an administrator now, ending no later than the
     ///   grant's `sessionEndsAt`. Anyone else is `declined` with
-    ///   `details.reason: notAnAdmin`, and the request stays spent.
+    ///   `details.reason: notAdministrator`, and the request stays spent.
     ///
     /// Either way the grant's `sessionEndsAt` is stored as the session's
     /// absolute end ([`vti_common::auth::session::Session::not_after`]):
@@ -490,18 +493,7 @@ async fn redeem_admin(
     // Administrator again, now: an entry removed or narrowed since the
     // approval opens no console. The request is already spent.
     if !is_administrator(state, admin_did).await? {
-        host.audit(SignInEvent {
-            actor: admin_did,
-            stage: "declined",
-            record: consumed,
-            member: Some(admin_did),
-            reason: Some(NOT_AN_ADMIN),
-            grant: None,
-        })
-        .await;
-        return Ok(Completion::Declined {
-            told: NOT_AN_ADMIN.into(),
-        });
+        return Ok(declined_not_administrator(host, consumed, admin_did).await);
     }
     let session_key = oob::did_key_multikey(&consumed.start_key).map(str::to_string);
     let minted = match crate::routes::auth::mint_admin_cookie_session(
@@ -514,11 +506,10 @@ async fn redeem_admin(
     .await
     {
         Ok(m) => m,
-        // Removed between the check above and the mint.
+        // Removed between the check above and the mint: declined, and
+        // audited, the same as above.
         Err(crate::error::AppError::Forbidden(_)) => {
-            return Ok(Completion::Declined {
-                told: NOT_AN_ADMIN.into(),
-            });
+            return Ok(declined_not_administrator(host, consumed, admin_did).await);
         }
         Err(e) => return Err(e),
     };
@@ -534,6 +525,28 @@ async fn redeem_admin(
         display_name,
         ends_at: minted.minted.refresh_expires_at,
     })
+}
+
+/// `redeem`'s re-check found `admin_did` is not an administrator (now): audit
+/// the `declined` step and tell the console why. The person approved, so the
+/// reason may be told (VTI-OPS-035).
+async fn declined_not_administrator(
+    host: &VtcOobHost<'_>,
+    consumed: &oob::OobRequest,
+    admin_did: &str,
+) -> Completion {
+    host.audit(SignInEvent {
+        actor: admin_did,
+        stage: "declined",
+        record: consumed,
+        member: Some(admin_did),
+        reason: Some(NOT_ADMINISTRATOR),
+        grant: None,
+    })
+    .await;
+    Completion::Declined {
+        told: NOT_ADMINISTRATOR.into(),
+    }
 }
 
 /// Create the member session and the cookies that carry it, through the same

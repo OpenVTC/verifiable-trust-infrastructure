@@ -1065,14 +1065,27 @@ pub async fn run(
         let local_ids = credential_signer
             .as_ref()
             .and_then(|s| s.key_role_ids().cloned());
-        let (_, ka_id) =
+        let ids =
             crate::messaging::vtc_key_ids(did_resolver.as_ref(), &vtc_did, local_ids.as_ref())
-                .await;
-        let mut storage = crate::rooms::vta_storage::VtaStorage::new(link, vtc_did, secrets);
-        if let Some(ka_id) = ka_id {
-            storage = storage.with_key_agreement_id(ka_id);
+                .await
+                .map_err(|e| AppError::Config(e.to_string()))?;
+        // Presigned requests are sealed to the receive key: without it there
+        // is nothing to open them with, and no other key stands in.
+        match ids.key_agreement {
+            Ok(ka_id) => {
+                let mut storage =
+                    crate::rooms::vta_storage::VtaStorage::new(link, vtc_did, secrets);
+                if let Some(ka_id) = ka_id {
+                    storage = storage.with_key_agreement_id(ka_id);
+                }
+                room_storage.set_vta_storage(Arc::new(storage)).await?;
+            }
+            Err(e) => error!(
+                %vtc_did,
+                error = %e,
+                "room files through the community's VTA are off: no receive key"
+            ),
         }
-        room_storage.set_vta_storage(Arc::new(storage)).await?;
     }
 
     // Bind TCP listener on the main thread for early port validation
@@ -2857,8 +2870,12 @@ async fn init_auth(
 
     // Under the ids the VTC's own document gives its keys, by role
     // (VTI-KEY-150; `#key-0` / `#key-1` on the VTC's own did:webvh).
-    let (signing_id, ka_id) =
-        crate::messaging::vtc_key_ids(Some(&did_resolver), &vtc_did, key_role_ids.as_ref()).await;
+    let crate::messaging::VtcKeyIds {
+        authentication: signing_id,
+        key_agreement: ka_id,
+    } = crate::messaging::vtc_key_ids(Some(&did_resolver), &vtc_did, key_role_ids.as_ref())
+        .await
+        .map_err(|e| AppError::Config(e.to_string()))?;
     match authentication_secret {
         // A key-role identity authenticates (DIDComm, mediator login) with its
         // operational key; its attestation key is held too, under its own id.
@@ -2878,12 +2895,21 @@ async fn init_auth(
         }
     }
 
-    match Secret::generate_x25519(None, Some(&*x25519_bytes)) {
-        Ok(mut ka_secret) => {
+    match (ka_id, Secret::generate_x25519(None, Some(&*x25519_bytes))) {
+        (Ok(ka_id), Ok(mut ka_secret)) => {
             ka_secret.id = ka_id.unwrap_or_else(|| format!("{vtc_did}#key-1"));
             secrets_resolver.insert(ka_secret).await;
         }
-        Err(e) => warn!("failed to create VTC key-agreement secret: {e}"),
+        // A key-role identity without a `messaging` key: it signs, and
+        // receives nothing, rather than hold its X25519 key under an id the
+        // document does not give it.
+        (Err(e), _) => error!(
+            %vtc_did,
+            error = %e,
+            "no VTC key-agreement secret: this VTC receives nothing until its document binds a \
+             `messaging` key"
+        ),
+        (_, Err(e)) => warn!("failed to create VTC key-agreement secret: {e}"),
     }
 
     // 3. JWT signing key from config (random key, not derived from VTC keys)

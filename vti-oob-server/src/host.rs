@@ -7,6 +7,7 @@
 //! move a check by implementing it.
 
 use std::net::IpAddr;
+use std::time::Duration;
 
 use serde_json::Value;
 use trust_tasks_rs::{FreshnessPolicy, TrustTask};
@@ -18,6 +19,50 @@ use crate::audience::Audience;
 use crate::http::HttpContext;
 use crate::record::OobRequest;
 use crate::types::{GRANT_TYPE, GRANT_V0_4_TYPE, GRANT_V0_5_TYPE, StepProof};
+
+/// The least time a refused `prove` takes to answer, by default
+/// ([`OobHost::prove_refusal_floor`]).
+///
+/// [`Gate::Known`] refuses a DID the service does not know after one local
+/// lookup, while a DID it does know goes on to be resolved and its proof
+/// verified before it can fail. Unpadded, the difference in response time
+/// says whether a DID is in the service's records — the membership oracle
+/// T15 exists to close, and a refusal that discloses a subject's existence
+/// (VTI-OPS-035). `auth/oob/prove` service item 7 requires a non-member and a
+/// bad signature to get the same `auth/oob:notAuthorized`; the floor makes
+/// them the same in time too. Two seconds covers an ordinary resolution; a
+/// resolution slower than the floor still shows. The successful path is not
+/// held: only the approver's own key reaches it.
+pub const DEFAULT_PROVE_REFUSAL_FLOOR: Duration = Duration::from_secs(2);
+
+/// The default [`OobHost::carried_proof_timeout`]: how long resolving an
+/// approver's DID to verify its carried `identify` may take. Generous, as the
+/// workspace's other resolution bounds are (5 to 10 s): it bounds a resource,
+/// it is not a timing defence.
+pub const DEFAULT_CARRIED_PROOF_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The greatest age of a carried document's `issuedAt` the default
+/// [`OobHost::freshness_policy`] accepts, before the clock-skew tolerance.
+///
+/// A carried `identify` or `grant` is signed moments before it is carried,
+/// inside a decision window of [`crate::DECISION_WINDOW_SECS`], so five
+/// minutes is ample. A stated `expiresAt` can only shorten it: the policy's
+/// expiry horizon is this same age, so a sender cannot make the service
+/// accept its document — or remember its `id` (VTI-OPS-029) — for longer.
+pub const CARRIED_MAX_AGE: Duration = Duration::from_secs(300);
+
+/// The acceptance window carried documents are held to by default
+/// ([`OobHost::freshness_policy`]): `issuedAt` required, at most
+/// [`CARRIED_MAX_AGE`] old (plus the skew), and an `expiresAt` honoured only
+/// up to that same age, never beyond it. The accepted-id record for a carried
+/// document is then kept for minutes, not the thirty days a stated
+/// `expiresAt` may claim under the spine's window (VTI-OPS-028).
+pub fn carried_freshness_policy() -> FreshnessPolicy {
+    FreshnessPolicy::default()
+        .with_max_age(CARRIED_MAX_AGE)
+        .with_expiry_horizon(CARRIED_MAX_AGE)
+        .requiring_issued_at()
+}
 
 /// Where in the flow [`OobHost::gate`] is asked about the identity that is
 /// signing in.
@@ -31,11 +76,19 @@ pub enum Gate {
     /// [`Eligibility::Refused`] at this gate.
     Known,
     /// `prove`, step 5a: after the identify's proof verified and the number
-    /// matched. The DID has proved it is the approver's, so a refusal here
-    /// may say why ([`Eligibility::RefusedTelling`]).
+    /// matched. The person has only chosen an identity and typed the number:
+    /// they have not seen step 2's requester and `sameNetwork` signals, nor
+    /// approved. So a refusal here is told to no one — the wallet gets the
+    /// vague `notAuthorized` and the starter a plain `declined` — and
+    /// [`Eligibility::RefusedTelling`] is read as [`Eligibility::Refused`]
+    /// (VTI-OPS-035, dtgwg-vti-spec#208). An entitlement the starter may be
+    /// told about (the console's "not an administrator") is decided after
+    /// approval instead: at [`Gate::Decided`] or in [`OobHost::complete`].
     Proved,
-    /// `respond`, step 5: an approving grant's issuer, again, now. Not asked
-    /// for a declining grant.
+    /// `respond`, step 5: an approving grant's issuer, again, now — after the
+    /// person approved, having seen step 2. Not asked for a declining grant.
+    /// The one gate whose [`Eligibility::RefusedTelling`] reaches the
+    /// starter.
     Decided,
 }
 
@@ -47,17 +100,20 @@ pub enum Eligibility {
     /// Decline the request with the family's vague `notAuthorized` (T15).
     /// `reason` reaches the audit row and the service log only.
     Refused { reason: String },
-    /// Decline the request and say why, to the wallet now and to the starter
-    /// at `redeem` (`details.reason`). Only for a reason the identity has
-    /// already proved it holds ([`Gate::Proved`], [`Gate::Decided`]), never
-    /// one that tells a bystander anything about someone else's DID (T15).
+    /// Decline the request and tell the starter why, at `redeem`
+    /// (`details.reason`). Honoured only at [`Gate::Decided`], after the
+    /// person approved; at [`Gate::Known`] and [`Gate::Proved`] it is read as
+    /// [`Eligibility::Refused`] and nothing is told (T15, VTI-OPS-035). The
+    /// wallet is told no reason: it gets the family's generic
+    /// `notAuthorized`, with no `details` and the family's own message
+    /// (CONVENTIONS §5 rule 7, §6). The starter's message comes from
+    /// [`OobHost::told_message`].
     RefusedTelling {
         /// For the audit row and the service log.
         reason: String,
-        /// The `details.reason` both sides receive, recorded on the request.
+        /// The `details.reason` the starter receives at `redeem`, recorded on
+        /// the request.
         told: String,
-        /// The message the wallet receives.
-        message: String,
     },
 }
 
@@ -153,8 +209,9 @@ pub enum Completion {
     /// qualifies, and is not told why (T18).
     NotAuthorized,
     /// Refused as `redeem`'s `declined`, with `details.reason: told` and the
-    /// message [`OobHost::told_message`] gives. The host audits it, if it
-    /// should be.
+    /// message [`OobHost::told_message`] gives. The person approved, so this
+    /// is a decline decided after approval and may say why. The host audits
+    /// it, if it should be.
     Declined { told: String },
 }
 
@@ -279,10 +336,54 @@ pub trait OobHost: Send + Sync {
     /// does. `Err` is refused too (fails closed).
     async fn acts_for_approver(&self, signer: &str) -> Result<bool, AppError>;
 
-    /// The acceptance window carried documents are held to. The spine's
-    /// default unless the host's own differs.
+    /// The acceptance window carried documents (the `identify` inside
+    /// `prove`, the `grant` inside `respond`) are held to, and so how long
+    /// their `id`s are kept in [`Self::accepted_ids`].
+    ///
+    /// The default, [`carried_freshness_policy`], accepts a carried document
+    /// up to [`CARRIED_MAX_AGE`] old and lets a stated `expiresAt` only
+    /// shorten that. A host that widens it widens the accepted-id record with
+    /// it: never honour an `expiresAt` beyond the window, or a sender chooses
+    /// how long the service must remember its `id`.
     fn freshness_policy(&self) -> FreshnessPolicy {
-        vti_trust_task_server::default_freshness_policy()
+        carried_freshness_policy()
+    }
+
+    /// The least time a refused `prove` takes to answer, counted from the
+    /// first check that reads the carried `identify` (see
+    /// [`DEFAULT_PROVE_REFUSAL_FLOOR`], T15, VTI-OPS-035). A successful
+    /// `prove` is never held.
+    ///
+    /// Only a `prove` from the request's lock holder, on a claimed request,
+    /// is held, and every refusal ends the request (declined, or expired if
+    /// its window lapsed while the step ran; every refusal audited, even one whose request another caller ended), so a held
+    /// answer is one per request a caller has opened and claimed. Nothing
+    /// shared is held during the wait: the request has ended, and the handler
+    /// gives back the slot a messaging transport handed it
+    /// ([`vti_common::inbound_slot::release`]) before it waits, so a burst of
+    /// held answers cannot pin the pool every other inbound frame needs. A
+    /// transport that bounds its handlers with a shared pool **must** run
+    /// each one inside [`vti_common::inbound_slot::hold`]; over HTTPS only
+    /// the caller's own connection waits.
+    ///
+    /// A refusal is answered at `max(floor, elapsed)`. A resolution of the
+    /// approver's DID slower than the floor therefore still shows through it:
+    /// accepted, because bounding resolution below the floor would refuse a
+    /// legitimate approver whose DID is slow to resolve (availability wins).
+    /// Resolution is bounded only as a resource, by
+    /// [`Self::carried_proof_timeout`].
+    ///
+    /// Lower it only in tests.
+    fn prove_refusal_floor(&self) -> Duration {
+        DEFAULT_PROVE_REFUSAL_FLOOR
+    }
+
+    /// The longest verifying a carried `identify` (resolving the approver's
+    /// DID) may take before the `prove` is refused, with the audited reason
+    /// "approver DID did not resolve in time". A resource bound, far past
+    /// any ordinary resolution: [`DEFAULT_CARRIED_PROOF_TIMEOUT`].
+    fn carried_proof_timeout(&self) -> Duration {
+        DEFAULT_CARRIED_PROOF_TIMEOUT
     }
 
     /// The accepted-id record the spine keeps for outer documents: a carried
@@ -300,7 +401,8 @@ pub trait OobHost: Send + Sync {
     ) -> Result<Eligibility, AppError>;
 
     /// The message `redeem`'s `declined` carries for a request declined with
-    /// `told` ([`Eligibility::RefusedTelling`], [`Completion::Declined`]).
+    /// `told` ([`Eligibility::RefusedTelling`] at [`Gate::Decided`],
+    /// [`Completion::Declined`]).
     /// `None`: the generic "the sign-in was declined".
     fn told_message(&self, _told: &str) -> Option<String> {
         None
@@ -332,5 +434,48 @@ pub trait OobHost: Send + Sync {
     /// The wire messages that name this service's surface.
     fn messages(&self) -> OobMessages {
         OobMessages::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn at(epoch: u64) -> String {
+        crate::rfc3339(epoch)
+    }
+
+    /// A stated `expiresAt` cannot make the service remember a carried
+    /// document's `id` for longer than the window: thirty days out is kept
+    /// for five minutes and the skew, an earlier one only until itself
+    /// (VTI-OPS-029).
+    #[test]
+    fn the_default_carried_window_bounds_the_accepted_id_record() {
+        let policy = carried_freshness_policy();
+        let issued = 1_800_000_000u64;
+        let now = UNIX_EPOCH + Duration::from_secs(issued + 1);
+        let doc = |expires: Option<u64>| -> TrustTask<serde_json::Value> {
+            let mut d = json!({
+                "id": "urn:uuid:5f0c5b7e-6d1a-4c55-8f0e-0d6c1c2b9a11",
+                "type": "https://trusttasks.org/spec/auth/oob/identify/0.2",
+                "issuer": "did:web:alice.example",
+                "issuedAt": at(issued),
+                "payload": {},
+            });
+            if let Some(e) = expires {
+                d["expiresAt"] = json!(at(e));
+            }
+            serde_json::from_value(d).unwrap()
+        };
+        let end = |d: &TrustTask<serde_json::Value>| -> SystemTime {
+            vti_trust_task_server::retain_until(&policy, d, now).unwrap()
+        };
+        let bound = UNIX_EPOCH + Duration::from_secs(issued) + CARRIED_MAX_AGE + policy.skew;
+        assert_eq!(end(&doc(None)), bound);
+        assert_eq!(end(&doc(Some(issued + 30 * 86_400))), bound);
+        assert!(end(&doc(Some(issued + 60))) < bound);
+        assert!(policy.require_issued_at);
     }
 }

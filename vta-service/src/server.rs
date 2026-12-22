@@ -3778,8 +3778,8 @@ async fn init_auth(
 
         let Some(ka_key) = self_keys.key_agreement.clone() else {
             warn!(
-                "this VTA's DID document lists no key-agreement key — auth endpoints will not \
-                 work"
+                "this VTA's DID document lists no key-agreement key (a key-role identity: no \
+                 `messaging` key) — auth endpoints will not work"
             );
             return AuthInit {
                 did_resolver: Some(did_resolver),
@@ -4266,7 +4266,12 @@ pub(crate) async fn find_vta_key_records(
             .key_agreement
             .as_ref()
             .map(|k| k.record_id.clone())
-            .ok_or_else(|| AppError::NotFound("VTA key-agreement key not listed".into()))?;
+            .ok_or_else(|| {
+                AppError::NotFound(
+                    "VTA key-agreement key not listed (a key-role identity: no `messaging` key)"
+                        .into(),
+                )
+            })?;
         let ka: KeyRecord = keys_ks
             .get(crate::keys::store_key(&ka_key_id))
             .await?

@@ -146,7 +146,9 @@ struct Derived {
 impl Derived {
     fn of(record: &WebsDidRecord) -> Result<Self, AppError> {
         let document = document_of(record)?;
-        let ids = vta_sdk::node_keys::NodeKeyIds::from_document(&record.did, &document)
+        // Binding reads the `attestation` and `operational` keys only, so an
+        // identity without a `messaging` key is not refused for it here.
+        let ids = vta_sdk::node_keys::NodeKeyIds::for_sending(&record.did, &document)
             .map_err(|e| AppError::Internal(format!("{}: {e}", record.did)))?;
         let level = level_of(&document);
         Ok(Self {

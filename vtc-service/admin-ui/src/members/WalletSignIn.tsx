@@ -41,7 +41,7 @@ import {
   generateSessionKey,
   keepSessionKeyForPortal,
   missingDidServices,
-  NOT_AN_ADMIN,
+  NOT_ADMINISTRATOR,
   retryAfterMs,
   OobError,
   openRequest,
@@ -61,7 +61,7 @@ type Phase =
   | { kind: "lapsed" }
   | { kind: "claimed"; requestId: string; matchNumber: string }
   | { kind: "confirm"; result: RedeemResult }
-  | { kind: "ended"; reason: "declined" | "cancelled" | "expired" | "notAnAdmin" }
+  | { kind: "ended"; reason: "declined" | "cancelled" | "expired" | "notAdministrator" }
   | { kind: "error"; message: string };
 
 /** Tries for the config on page load, and for a code request a rate limit
@@ -136,8 +136,8 @@ const MIN_CODE_LIFE_MS = 10_000;
 /** What an ended sign-in says. */
 function endedMessage(reason: Extract<Phase, { kind: "ended" }>["reason"]): string {
   switch (reason) {
-    case "notAnAdmin":
-      return "This identity isn't an administrator of this community.";
+    case "notAdministrator":
+      return "This identity is not an administrator of this community.";
     case "declined":
       return "The sign-in was declined.";
     case "cancelled":
@@ -325,8 +325,8 @@ export function WalletSignIn({
               setPhase({
                 kind: "ended",
                 reason:
-                  e.details.reason === NOT_AN_ADMIN
-                    ? "notAnAdmin"
+                  e.details.reason === NOT_ADMINISTRATOR
+                    ? "notAdministrator"
                     : e.details.state === "cancelled"
                       ? "cancelled"
                       : "declined",
@@ -570,7 +570,7 @@ export function WalletSignIn({
       {phase.kind === "ended" && (
         <div className="alert" role="alert">
           <p className="alert-title">{endedMessage(phase.reason)}</p>
-          {phase.reason === "notAnAdmin" && (
+          {phase.reason === "notAdministrator" && (
             <p>
               The console admits identities this community's ACL holds as administrators. If
               you hold more than one identity, approve with the one that administers it.
