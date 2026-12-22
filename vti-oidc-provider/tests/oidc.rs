@@ -3263,3 +3263,71 @@ async fn userinfo_accepts_only_the_bearer_scheme_and_reads_a_form_only_from_a_po
     .await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }
+
+// ── polish: a refused Origin is logged ──────────────────────────────────────
+
+/// A `tracing` writer that keeps what it is given.
+#[derive(Clone, Default)]
+struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(b);
+        Ok(b.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+    type Writer = LogBuf;
+    fn make_writer(&'a self) -> LogBuf {
+        self.clone()
+    }
+}
+
+impl LogBuf {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+#[tokio::test]
+async fn a_form_post_refused_on_its_origin_logs_a_warning_without_secrets() {
+    let logs = LogBuf::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish(),
+    );
+    let op = op();
+    let mut br = Browser::default();
+    let alice = op.h.alice.clone();
+    br.sign_in_as(&op, &q(&[]), &alice, in_secs(600)).await;
+    let id = br.jar[AUTHZ_COOKIE].clone();
+    let body = form(&[("authz_id", &id), ("action", "continue")]);
+    for origin in [Some("null"), Some("https://evil.example.org"), None] {
+        let r = br
+            .send(
+                &op,
+                Method::POST,
+                "/authorize/resume",
+                origin,
+                Some(body.clone()),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    let text = logs.text();
+    assert_eq!(text.matches("WARN").count(), 3, "{text}");
+    assert!(text.contains("/authorize/resume"), "{text}");
+    assert!(text.contains("null"), "{text}");
+    assert!(text.contains("https://evil.example.org"), "{text}");
+    assert!(text.contains("missing"), "{text}");
+    // No cookie value, no authorization id, no form body.
+    assert!(!text.contains(&id), "{text}");
+    assert!(!text.contains("continue"), "{text}");
+}

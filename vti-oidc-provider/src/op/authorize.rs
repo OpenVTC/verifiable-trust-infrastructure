@@ -507,6 +507,21 @@ pub async fn resume_post(State(st): State<Arc<OpState>>, request: Request) -> Re
         .and_then(|v| v.to_str().ok())
         .is_some_and(|o| o == st.origin());
     if !origin_ok {
+        // Silent refusals made a real-browser failure slow to find: say what
+        // arrived (an origin names a site, it is no secret) and nothing else
+        // (no cookie, no form, no id).
+        let seen = headers.get(header::ORIGIN).map(|v| {
+            String::from_utf8_lossy(v.as_bytes())
+                .chars()
+                .take(100)
+                .collect::<String>()
+        });
+        tracing::warn!(
+            path = "/authorize/resume",
+            origin = seen.as_deref().unwrap_or("missing"),
+            expected = st.origin(),
+            "form POST refused: its Origin is not this provider's"
+        );
         return error_page(
             StatusCode::FORBIDDEN,
             "The request did not come from this site.",
