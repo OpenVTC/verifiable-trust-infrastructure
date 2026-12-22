@@ -122,7 +122,16 @@ pub enum ResolveError {
 impl std::fmt::Display for ResolveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Conflict(why) => write!(f, "subject_conflict: {why}"),
+            Self::Conflict(why) => write!(
+                f,
+                "this member cannot sign in yet: {why}, so the provider will not give this DID a \
+                 sign-in identity (`sub`) that might belong to someone else (reason: \
+                 subject_conflict). If it is the same person, add a `[[continuity]]` entry for \
+                 them to the file named by `[vtc] continuity_file` (`did` is their DID at the \
+                 VTC now, `previous_dids` the DIDs they used before, oldest first) and restart \
+                 the provider. If it is someone else, they need a different DID: the member can \
+                 remove themselves from the community and join again under a new DID"
+            ),
             Self::Store(why) => write!(f, "the continuity ledger failed: {why}"),
         }
     }

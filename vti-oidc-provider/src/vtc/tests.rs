@@ -399,6 +399,51 @@ fn the_configured_transport_maps_to_the_clients_choice() {
     assert_eq!(adapter::transport_choice(C::Https), T::Rest);
 }
 
+/// The declined reason tells the operator what happened and what to do, in
+/// plain words, and still carries the reason code for a log search.
+fn assert_plain_conflict(text: &str) {
+    assert!(text.contains("cannot sign in yet"), "{text}");
+    assert!(text.contains("[[continuity]]"), "{text}");
+    assert!(text.contains("continuity_file"), "{text}");
+    assert!(text.contains("remove themselves"), "{text}");
+    assert!(text.contains("subject_conflict"), "{text}");
+}
+
+#[test]
+fn a_subject_conflict_says_plainly_how_to_fix_it() {
+    let text = continuity::ResolveError::Conflict("the DID belongs to another member").to_string();
+    assert_plain_conflict(&text);
+    assert!(text.contains("the DID belongs to another member"), "{text}");
+}
+
+#[test]
+fn a_refused_tsp_session_under_auto_says_it_is_deliberate_and_names_the_setting() {
+    let e = vtc_client::VtcError::NoTransport {
+        vtc_did: "did:webvh:QmV:vtc.example.org".into(),
+        detail: "the community advertises TSP or DIDComm but no session could be opened (TSP via \
+                 did:webvh:QmM:m.example.org: refused)"
+            .into(),
+    };
+    let text = adapter::explain_connect_error(crate::config::VtcTransportChoice::Auto, &e);
+    assert!(
+        text.contains("TSP via did:webvh:QmM"),
+        "the cause is kept: {text}"
+    );
+    assert!(text.contains("on purpose"), "{text}");
+    assert!(text.contains("[vtc] transport"), "{text}");
+    assert!(text.contains("provider.toml"), "{text}");
+    // A pinned transport, or any other error, is left as it was.
+    assert_eq!(
+        adapter::explain_connect_error(crate::config::VtcTransportChoice::Tsp, &e),
+        e.to_string()
+    );
+    let other = vtc_client::VtcError::Session("boom".into());
+    assert_eq!(
+        adapter::explain_connect_error(crate::config::VtcTransportChoice::Auto, &other),
+        other.to_string()
+    );
+}
+
 // ---- continuity (note §5) ----
 
 const ALICE2: &str = "did:webvh:QmAlice2:people.example.org:alice";
@@ -498,7 +543,7 @@ async fn a_file_entry_contradicting_the_ledger_fails_closed() {
         ContinuityStore::new(a.ks.clone(), vec![entry(ALICE, &[OLD])]),
     );
     let refused = contradicting.decide(ALICE).await.unwrap_err();
-    assert!(refused.0.contains("subject_conflict"), "{refused}");
+    assert_plain_conflict(&refused.0);
 }
 
 #[tokio::test]
@@ -512,7 +557,7 @@ async fn a_did_that_is_another_members_old_did_is_refused() {
     // Someone else (another slot) now presents Alice's first DID.
     fake.set(|s| s.members = vec![at(ALICE, Some(9), 2_000)]);
     let refused = a.decide(ALICE).await.unwrap_err();
-    assert!(refused.0.contains("subject_conflict"), "{refused}");
+    assert_plain_conflict(&refused.0);
 }
 
 #[tokio::test]
@@ -726,14 +771,7 @@ async fn the_operator_can_say_a_rejoining_member_is_the_same_person() {
         settings(),
         ContinuityStore::new(first.ks.clone(), Vec::new()),
     );
-    assert!(
-        refused
-            .decide(ALICE)
-            .await
-            .unwrap_err()
-            .0
-            .contains("subject_conflict")
-    );
+    assert_plain_conflict(&refused.decide(ALICE).await.unwrap_err().0);
 
     // The operator's file says "same person": the entry names the key.
     let allowed = VtcMembers::new(

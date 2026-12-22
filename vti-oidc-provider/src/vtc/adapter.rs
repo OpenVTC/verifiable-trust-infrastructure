@@ -31,6 +31,28 @@ pub fn transport_choice(choice: VtcTransportChoice) -> TransportChoice {
     }
 }
 
+/// The text of a failed connect. Under `auto`, a VTC that advertises TSP or
+/// DIDComm whose session cannot be opened is refused, and the provider does not
+/// fall back to HTTPS (its replies are not proof-checked yet). Say so, and name
+/// the setting, instead of leaving the operator to wonder why HTTPS was not tried.
+pub fn explain_connect_error(choice: VtcTransportChoice, e: &VtcError) -> String {
+    let text = e.to_string();
+    match (choice, e) {
+        (VtcTransportChoice::Auto, VtcError::NoTransport { detail, .. })
+            if detail.contains("no session could be opened") =>
+        {
+            format!(
+                "{text}. The provider refuses on purpose to use HTTPS in place of a TSP or \
+                 DIDComm transport the VTC advertises. To change what it does, set `[vtc] \
+                 transport` in provider.toml: `didcomm` or `tsp` to use only that one (the one \
+                 that works), or `https` to use HTTPS only (not for a real community: HTTPS \
+                 replies are not proof-checked yet)"
+            )
+        }
+        _ => text,
+    }
+}
+
 /// The provider's identity at the VTC and how to reach it.
 pub struct ClientSource {
     vtc_did: String,
@@ -63,7 +85,8 @@ impl ClientSource {
     }
 
     async fn connect(&self) -> Result<VtcClient, SourceError> {
-        let failed = |e: VtcError| SourceError::Failed(e.to_string());
+        let choice = self.choice;
+        let failed = |e: VtcError| SourceError::Failed(explain_connect_error(choice, &e));
         if self.choice == VtcTransportChoice::Https {
             // No DID resolution is needed to post signed documents to a URL.
             let base = self.rest_url.as_deref().ok_or_else(|| {
