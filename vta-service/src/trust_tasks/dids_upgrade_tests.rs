@@ -3184,6 +3184,215 @@ mod own_identity {
         );
     }
 
+    /// The level-2 wallet sign-in end to end on `vault/sign-trust-task/0.4`
+    /// (VTI-KEY-089, item 7a): a device with a UV key; a persona entry as an
+    /// identity raised to level 2. `grant/0.4` (`assertionMethod`) is refused
+    /// as `assertionMethodVersion` without spending its approval; `grant/0.5`
+    /// approved by the UV key is signed with the `operational` key for
+    /// `authentication`, and verifies as a sign-in host verifies a carried
+    /// grant (`vti_trust_task_server::verify::verify_received_approval_proof`:
+    /// VTI-KEY-022 against the published document, and VTI-KEY-101's
+    /// operational-only approver method).
+    #[tokio::test]
+    async fn a_level_two_sign_in_grant_0_5_is_signed_on_user_verification_and_verifies() {
+        use affinidi_data_integrity::{DataIntegrityProof as Dip, SignOptions};
+        use affinidi_secrets_resolver::secrets::Secret;
+        use vti_common::vault::{SiteTarget, put_stored_vault_entry};
+
+        const VTC: &str = "did:web:vtc.example";
+        const SIGN_TT_0_4: &str = "https://trusttasks.org/spec/vault/sign-trust-task/0.4";
+
+        let h = H::new().await;
+        let did = own_level_one(&h, true, None).await;
+        let mut entry = self_issued_entry(&did, &format!("{did}#key-0"));
+        entry.entry.targets = vec![SiteTarget::Did { did: VTC.into() }];
+        put_stored_vault_entry(&h.state.vault_ks, &entry)
+            .await
+            .unwrap();
+        let (_, b) = raise_own(
+            &h,
+            json!({ "did": did, "toLevel": 2, "previousKeys": "retire" }),
+        )
+        .await;
+        assert_eq!(b["payload"]["outcome"], "applied", "{b}");
+
+        // The wallet: an enrolled device whose UV key is an Ed25519 key
+        // sealed under its PRF passkey.
+        let device_sk = SigningKey::from_bytes(&[0x91; 32]);
+        let device = did_key(&device_sk).0;
+        let uv_probe = Secret::generate_ed25519(None, Some(&[0x92; 32]));
+        let uv_mb = uv_probe.get_public_keymultibase().unwrap();
+        let uv_did = format!("did:key:{uv_mb}");
+        let uv_secret =
+            Secret::generate_ed25519(Some(&format!("{uv_did}#{uv_mb}")), Some(&[0x92; 32]));
+        let mut acl = crate::acl::AclEntry::new(&device, Role::Admin, "test");
+        acl.allowed_contexts = vec![CONTEXT.into()];
+        acl.device = Some(vti_common::acl::DeviceBinding {
+            device_id: "wallet".into(),
+            display_name: "wallet".into(),
+            platform: None,
+            registered_at: "2026-12-01T00:00:00Z".into(),
+            last_seen_at: None,
+            disabled_at: None,
+            wiped_at: None,
+            hpke_public_key: None,
+            wake: None,
+            uv_key: Some(vti_common::acl::UvKey {
+                enrolment: serde_json::from_value(json!({
+                    "kind": "prfSealedKey",
+                    "did": uv_did,
+                    "hardwareBacked": false,
+                    "biometricGated": false,
+                }))
+                .unwrap(),
+                enrolled_at: "2026-12-01T00:00:00Z".into(),
+            }),
+        });
+        crate::acl::store_acl_entry(&h.state.acl_ks, &acl)
+            .await
+            .unwrap();
+        let auth = auth_as(&device, Role::Admin, &[CONTEXT]);
+        let vta_did = h.state.config.read().await.vta_did.clone().unwrap();
+
+        let grant = |type_uri: &str| {
+            let mut payload = json!({
+                "requestId": "q1w2e3r4t5y6u7i8o9p0aA",
+                "decision": "approve",
+                "purpose": "login",
+                "sessionKey": did_key(&SigningKey::from_bytes(&[0x0b; 32])).0,
+                "approverKey": did_key(&SigningKey::from_bytes(&[0x0a; 32])).0,
+                "origin": "https://portal.vtc.example",
+                "contextDigest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR",
+                "sessionEndsAt": vta_sdk::tt_time::stamp_secs(
+                    affinidi_time::now() + std::time::Duration::from_secs(3600),
+                ),
+            });
+            if type_uri.ends_with("/0.3") {
+                payload.as_object_mut().unwrap().remove("purpose");
+            }
+            json!({
+                "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                "type": type_uri,
+                "issuer": did,
+                "recipient": VTC,
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+                "payload": payload,
+            })
+        };
+        let decision = |type_uri: &'static str, purpose: &'static str, envelope: &Value| {
+            let digest = crate::operations::vault::oob_sign_in::grant_digest(envelope).unwrap();
+            let unsigned = json!({
+                "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                "type": type_uri,
+                "issuer": uv_did,
+                "recipient": vta_did,
+                "issuedAt": vta_sdk::tt_time::now_rfc3339_secs(),
+                "payload": { "challenge": digest, "payloadDigest": digest, "decision": "approve" },
+            });
+            let uv_secret = uv_secret.clone();
+            async move {
+                let proof = Dip::sign(
+                    &unsigned,
+                    &uv_secret,
+                    SignOptions::new().with_proof_purpose(purpose),
+                )
+                .await
+                .unwrap();
+                let mut signed = unsigned;
+                signed["proof"] = serde_json::to_value(proof).unwrap();
+                signed
+            }
+        };
+        let sign = |payload: Value| async {
+            body(
+                &crate::trust_tasks::vault::handle_sign_trust_task_v0_4(
+                    &h.state,
+                    &auth,
+                    doc_with(&device, SIGN_TT_0_4, payload),
+                )
+                .await,
+            )
+        };
+
+        // grant/0.4, signed for assertionMethod, as a level-2 identity:
+        // `assertionMethodVersion`, and its approval is not spent.
+        let g4 = grant(OOB_GRANT);
+        let d4 = decision(
+            "https://trusttasks.org/spec/task-consent/decision/0.2",
+            "assertionMethod",
+            &g4,
+        )
+        .await;
+        let b = sign(json!({
+            "entryId": entry.entry.id,
+            "unsignedEnvelope": g4,
+            "ext": { "org.openvtc.uv-consent": { "decision": d4 } },
+        }))
+        .await;
+        assert_eq!(
+            b.pointer("/payload/details/reason").and_then(Value::as_str),
+            Some("assertionMethodVersion"),
+            "{b}"
+        );
+        assert!(!b.to_string().contains("signedEnvelope"), "{b}");
+
+        // grant/0.5 without user verification: refused.
+        let g5 = grant("https://trusttasks.org/spec/auth/oob/grant/0.5");
+        let b = sign(json!({ "entryId": entry.entry.id, "unsignedEnvelope": g5 })).await;
+        assert_eq!(
+            b.pointer("/payload/details/reason").and_then(Value::as_str),
+            Some("userVerificationRequired"),
+            "{b}"
+        );
+
+        // With the UV key's decision/0.3 over exactly this grant: signed with
+        // the operational key, for authentication.
+        let d5 = decision(
+            "https://trusttasks.org/spec/task-consent/decision/0.3",
+            "authentication",
+            &g5,
+        )
+        .await;
+        let b = sign(json!({
+            "entryId": entry.entry.id,
+            "unsignedEnvelope": g5,
+            "userVerification": d5,
+        }))
+        .await;
+        let signed = b["payload"]["signedEnvelope"].clone();
+        assert_eq!(signed["proof"]["proofPurpose"], "authentication", "{b}");
+        let doc = h.document(&did).await;
+        let vm = signed["proof"]["verificationMethod"].as_str().unwrap();
+        assert_eq!(vm, auth_id(&did, &doc), "the operational key signed it");
+
+        // As the sign-in host verifies the carried grant.
+        let mut resolver = h.state.did_resolver.clone().unwrap();
+        resolver
+            .add_did_document(&did, serde_json::from_value(doc.clone()).unwrap())
+            .await;
+        let signer = vti_trust_task_server::verify::verify_received_approval_proof(
+            &vta_sdk::trust_task_proof::TrustTaskVmResolver::new(resolver),
+            &signed,
+            "https://trusttasks.org/spec/auth/oob/grant/0.5",
+        )
+        .await
+        .expect("the grant verifies as a level-2 approver's");
+        assert_eq!(signer, did);
+
+        // Single use: the decision cannot sign again.
+        let b = sign(json!({
+            "entryId": entry.entry.id,
+            "unsignedEnvelope": g5,
+            "userVerification": d5,
+        }))
+        .await;
+        assert_eq!(
+            b.pointer("/payload/details/reason").and_then(Value::as_str),
+            Some("userVerificationSpent"),
+            "{b}"
+        );
+    }
+
     /// VTI-KEY-161 / VTI-KEY-125: a VTA whose DID is its log's `did:scid`. An
     /// entry acting as the `did:scid` and naming the log DID's `#key-0`
     /// record signs, at level 1 and after the raise, with the key its

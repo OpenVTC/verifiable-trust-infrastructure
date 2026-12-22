@@ -116,7 +116,12 @@ async fn call(app: &App, type_uri: &str, payload: Value) -> (StatusCode, Value) 
 /// caller registered as a mobile device with that UV key enrolment
 /// (`Some(Value::Null)` registers with no UV key; `None` does not register).
 async fn app(uv_key: Option<Value>) -> App {
-    let (router, ctx) = build_test_app().await;
+    app_over(build_test_app().await, uv_key).await
+}
+
+/// [`app`] over a test app already built (a sealed one, say).
+async fn app_over(built: (axum::Router, TestAppContext), uv_key: Option<Value>) -> App {
+    let (router, ctx) = built;
     vta_service::contexts::create_context(&ctx.contexts_ks, CONTEXT, "Wallet personas")
         .await
         .expect("context");
@@ -1481,10 +1486,12 @@ fn prove(k: &[u8; 32], message: &str) -> String {
     b64(&pin_signing_key(k).sign(message.as_bytes()).to_bytes())
 }
 
+/// A PIN enrolment from `k`, under a fresh random salt: a salt is used by one
+/// enrolment only (decision/0.3 consumer item 7).
 fn pin_enrolment(k: &[u8; 32]) -> Value {
     json!({
         "kind": "vtaPin",
-        "salt": b64(&[0x5a; 16]),
+        "salt": b64(uuid::Uuid::new_v4().as_bytes()),
         "iterations": 600_000,
         "verifier": b64(&pin_signing_key(k).verifying_key().to_bytes()),
         "hardwareBacked": false,
@@ -1675,6 +1682,7 @@ async fn five_wrong_pins_lock_and_each_lock_after_one_expires_is_twice_as_long()
 async fn the_pin_verifier_never_leaves_the_vta() {
     let app = app(None).await;
     let verifier = b64(&PIN_K);
+    let enrolment = pin_enrolment(&PIN_K);
 
     // Register (its response carries the binding).
     let (s, register) = call(
@@ -1683,14 +1691,14 @@ async fn the_pin_verifier_never_leaves_the_vta() {
         json!({
             "consumerKind": { "kind": "companion", "formFactor": "browser" },
             "displayName": "Chromium on Linux",
-            "ext": { "org.openvtc.uv-key": pin_enrolment(&PIN_K) },
+            "ext": { "org.openvtc.uv-key": enrolment.clone() },
         }),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{register}");
     let summary = find(&register, "uvKey").expect("summary").clone();
     assert_eq!(summary["kind"], "vtaPin", "{summary}");
-    assert_eq!(summary["salt"], b64(&[0x5a; 16]), "{summary}");
+    assert_eq!(summary["salt"], enrolment["salt"], "{summary}");
     assert_eq!(summary["iterations"], 600_000, "{summary}");
     assert_eq!(summary["failedAttempts"], 0, "{summary}");
     assert_eq!(summary["lockedUntil"], Value::Null, "{summary}");
@@ -2643,4 +2651,464 @@ async fn a_device_has_a_bounded_number_of_remote_key_changes_in_flight() {
         assert!(b.to_string().contains(want), "#{i}: {b}");
     }
     assert_eq!(key_changes_raised(&app).await.len(), 2);
+}
+
+// ─── vault/sign-trust-task/0.4: item 7a (VTI-KEY-089) ───────────────────────
+//
+// An approval signed for `authentication` — `auth/oob/grant/0.5`,
+// `auth/step-up/approve-response/0.8`, `task-consent/decision/0.3` — is signed
+// only on the principal's user verification for exactly that envelope, carried
+// in `userVerification`: a `task-consent/decision` by the device's UV key, or
+// by the device's own key with `webauthn` or `pin` evidence (form 1). The
+// decision is spent once, when the signature is made.
+
+const SIGN_TT_0_4: &str = "https://trusttasks.org/spec/vault/sign-trust-task/0.4";
+const GRANT_V0_5: &str = "https://trusttasks.org/spec/auth/oob/grant/0.5";
+const DECISION_V0_3: &str = "https://trusttasks.org/spec/task-consent/decision/0.3";
+const APPROVE_RESPONSE_V0_8: &str = "https://trusttasks.org/spec/auth/step-up/approve-response/0.8";
+
+/// [`grant`] as a `login` `grant/0.5`, signed for `authentication`.
+fn grant_v0_5(app: &App) -> Value {
+    let mut g = grant_v0_4(app);
+    g["type"] = json!(GRANT_V0_5);
+    g
+}
+
+/// A `task-consent/decision/0.3` approving `digest`, issued and signed — for
+/// `authentication`, as 0.3 is — by `signer`, optionally carrying `evidence`.
+async fn decision_v0_3(
+    app: &App,
+    issuer: &str,
+    signer: &Secret,
+    digest: &str,
+    evidence: Option<Value>,
+) -> Value {
+    let mut payload =
+        json!({ "challenge": digest, "payloadDigest": digest, "decision": "approve" });
+    if let Some(e) = evidence {
+        payload["evidence"] = e;
+    }
+    let unsigned = json!({
+        "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+        "type": DECISION_V0_3,
+        "issuer": issuer,
+        "recipient": app.vta_did,
+        "issuedAt": now(),
+        "payload": payload,
+    });
+    let proof = DataIntegrityProof::sign(
+        &unsigned,
+        signer,
+        SignOptions::new().with_proof_purpose("authentication"),
+    )
+    .await
+    .expect("sign the decision");
+    let mut signed = unsigned;
+    signed["proof"] = serde_json::to_value(proof).unwrap();
+    signed
+}
+
+async fn uv_decision(app: &App, uv: &(String, Secret), envelope: &Value) -> Value {
+    let digest = grant_digest(envelope).unwrap();
+    decision_v0_3(app, &uv.0, &uv.1, &digest, None).await
+}
+
+/// The device's PIN decision over `envelope`: by its transport key, carrying
+/// a `pin` proof by `k` over the decision/0.3 PIN message.
+async fn pin_decision(app: &App, envelope: &Value, k: &[u8; 32]) -> Value {
+    let digest = grant_digest(envelope).unwrap();
+    let message =
+        vta_service::operations::uv_pin::decision_pin_message(&app.vta_did, &digest, &digest);
+    let (device, _) = did_for_seed(DEVICE_SEED);
+    decision_v0_3(
+        app,
+        &device,
+        &transport_secret(DEVICE_SEED),
+        &digest,
+        Some(json!({ "kind": "pin", "proof": prove(k, &message) })),
+    )
+    .await
+}
+
+async fn sign_v0_4(app: &App, envelope: &Value, uv: Option<Value>) -> (StatusCode, Value) {
+    let mut payload = json!({ "entryId": ENTRY, "unsignedEnvelope": envelope });
+    if let Some(uv) = uv {
+        payload["userVerification"] = uv;
+    }
+    call(app, SIGN_TT_0_4, payload).await
+}
+
+/// A `notSignable` refusal with `reason`, and never a signature.
+fn assert_not_signable(status: StatusCode, body: &Value, reason: &str) {
+    assert_refused(status, body, "notSignable");
+    assert_eq!(
+        find(body, "reason").and_then(Value::as_str),
+        Some(reason),
+        "{body}"
+    );
+}
+
+/// A test app over a sealed store: the PIN verifier is encrypted at rest.
+async fn sealed_app(uv_key: Option<Value>) -> App {
+    app_over(
+        vta_service::test_support::build_sealed_test_app([0x3c; 32]).await,
+        uv_key,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_grant_0_5_approved_by_the_uv_key_is_signed_for_authentication_once() {
+    let uv = hardware_key(0x5b);
+    let app = app_with_hardware(&uv).await;
+    let g = grant_v0_5(&app);
+    let d = uv_decision(&app, &uv, &g).await;
+    let (s, b) = sign_v0_4(&app, &g, Some(d.clone())).await;
+    assert_signed(s, &b, "authentication");
+    let audit = audit_text(&app).await;
+    assert!(
+        audit.contains("vault.sign-trust-task.user-verification"),
+        "the approval is audited"
+    );
+    assert!(audit.contains("hardwareKey"), "with its factor");
+
+    // The decision is spent: the same one, even for the same envelope, is
+    // refused before the grant's own replay check.
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_not_signable(s, &b, "userVerificationSpent");
+    // A fresh approval of a grant already signed meets the grant's own
+    // single-use id.
+    let d = uv_decision(&app, &uv, &g).await;
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_refused(s, &b, "oobGrantReplayed");
+}
+
+#[tokio::test]
+async fn a_grant_0_5_approved_by_the_prf_sealed_uv_key_is_signed() {
+    let uv = prf_sealed_key(0x5c);
+    let app = app(Some(prf_sealed_enrolment(&uv.0))).await;
+    let g = grant_v0_5(&app);
+    let d = uv_decision(&app, &uv, &g).await;
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_signed(s, &b, "authentication");
+}
+
+#[tokio::test]
+async fn an_approval_without_user_verification_is_not_signed_unless_it_declines() {
+    let uv = hardware_key(0x5b);
+    let app = app_with_hardware(&uv).await;
+    let g = grant_v0_5(&app);
+    let (s, b) = sign_v0_4(&app, &g, None).await;
+    assert_not_signable(s, &b, "userVerificationRequired");
+
+    // Exactly the declining value needs none.
+    let mut declined = grant_v0_5(&app);
+    declined["payload"]["decision"] = json!("decline");
+    let (s, b) = sign_v0_4(&app, &declined, None).await;
+    assert_signed(s, &b, "authentication");
+
+    // The other approval types, which the sign-in gate does not know.
+    for (t, payload) in [
+        (
+            DECISION_V0_3,
+            json!({ "challenge": "c1", "payloadDigest": "zQmbWqxBEKC3P8tqsKc98xmWNzrzDtRLMiMPL8wBuTGsMnR", "decision": "approve" }),
+        ),
+        (
+            APPROVE_RESPONSE_V0_8,
+            json!({ "subject": app.principal, "challenge": "c1", "decision": "approved" }),
+        ),
+    ] {
+        let env = json!({
+            "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+            "type": t,
+            "issuer": app.principal,
+            "recipient": VTC,
+            "issuedAt": now(),
+            "payload": payload,
+        });
+        let (s, b) = sign_v0_4(&app, &env, None).await;
+        assert_not_signable(s, &b, "userVerificationRequired");
+        let d = uv_decision(&app, &uv, &env).await;
+        let (s, b) = sign_v0_4(&app, &env, Some(d)).await;
+        assert_signed(s, &b, "authentication");
+    }
+}
+
+#[tokio::test]
+async fn a_decision_for_another_envelope_is_refused_and_not_spent() {
+    let uv = hardware_key(0x5b);
+    let app = app_with_hardware(&uv).await;
+    let g = grant_v0_5(&app);
+    let other = grant_v0_5(&app);
+    let d = uv_decision(&app, &uv, &other).await;
+    let (s, b) = sign_v0_4(&app, &g, Some(d.clone())).await;
+    assert_not_signable(s, &b, "userVerificationInvalid");
+    assert!(
+        audit_text(&app)
+            .await
+            .contains("vault.sign-trust-task.uv-refused")
+    );
+    // Refused, it was not spent: it still approves the envelope it was for.
+    let (s, b) = sign_v0_4(&app, &other, Some(d)).await;
+    assert_signed(s, &b, "authentication");
+}
+
+#[tokio::test]
+async fn a_decision_not_by_the_devices_keys_or_not_approving_is_refused() {
+    let uv = hardware_key(0x5b);
+    let app = app_with_hardware(&uv).await;
+    let g = grant_v0_5(&app);
+    let digest = grant_digest(&g).unwrap();
+
+    // Another key's decision.
+    let stranger = hardware_key(0x5d);
+    let d = decision_v0_3(&app, &stranger.0, &stranger.1, &digest, None).await;
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_not_signable(s, &b, "userVerificationInvalid");
+
+    // The device's own key with no evidence.
+    let (device, _) = did_for_seed(DEVICE_SEED);
+    let d = decision_v0_3(&app, &device, &transport_secret(DEVICE_SEED), &digest, None).await;
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_not_signable(s, &b, "userVerificationInvalid");
+
+    // A decision/0.2 signed for authentication fails its proof.
+    let mut d = uv_decision(&app, &uv, &g).await;
+    d["type"] = json!(DECISION);
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_not_signable(s, &b, "userVerificationInvalid");
+
+    // A decision/0.2 signed for assertionMethod is accepted.
+    let d = hardware_decision(&app, &uv, &g).await;
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_signed(s, &b, "authentication");
+}
+
+#[tokio::test]
+async fn remote_and_approver_signed_factors_are_refused_by_policy() {
+    let app = app(Some(Value::Null)).await;
+    let g = grant_v0_5(&app);
+    let (s, b) = sign_v0_4(&app, &g, Some(json!({ "remote": true }))).await;
+    assert_not_signable(s, &b, "userVerificationFactorRefused");
+
+    let digest = grant_digest(&g).unwrap();
+    let (device, _) = did_for_seed(DEVICE_SEED);
+    let d = decision_v0_3(
+        &app,
+        &device,
+        &transport_secret(DEVICE_SEED),
+        &digest,
+        Some(json!({ "kind": "approverSigned", "statement": { "id": "urn:uuid:1" } })),
+    )
+    .await;
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_not_signable(s, &b, "userVerificationFactorRefused");
+}
+
+#[tokio::test]
+async fn a_grant_0_5_approved_with_the_passkey_and_uv_is_signed() {
+    let auth = SoftAuthenticator::new(0x63);
+    let app = app(Some(passkey_enrolment(&auth))).await;
+    let g = grant_v0_5(&app);
+    let digest = grant_digest(&g).unwrap();
+    let a = auth.assert(
+        ORIGIN,
+        ORIGIN,
+        &URL_SAFE_NO_PAD.encode(digest.as_bytes()),
+        true,
+    );
+    let evidence = json!({
+        "kind": "webauthn",
+        "assertion": {
+            "id": a.credential_id,
+            "rawId": a.credential_id,
+            "type": "public-key",
+            "response": {
+                "clientDataJSON": a.client_data_json,
+                "authenticatorData": a.authenticator_data,
+                "signature": a.signature,
+            },
+        },
+    });
+    let (device, _) = did_for_seed(DEVICE_SEED);
+    let d = decision_v0_3(
+        &app,
+        &device,
+        &transport_secret(DEVICE_SEED),
+        &digest,
+        Some(evidence.clone()),
+    )
+    .await;
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_signed(s, &b, "authentication");
+
+    // Without the user-verified flag, refused.
+    let g = grant_v0_5(&app);
+    let digest = grant_digest(&g).unwrap();
+    let a = auth.assert(
+        ORIGIN,
+        ORIGIN,
+        &URL_SAFE_NO_PAD.encode(digest.as_bytes()),
+        false,
+    );
+    let mut evidence = evidence;
+    evidence["assertion"]["response"] = json!({
+        "clientDataJSON": a.client_data_json,
+        "authenticatorData": a.authenticator_data,
+        "signature": a.signature,
+    });
+    let d = decision_v0_3(
+        &app,
+        &device,
+        &transport_secret(DEVICE_SEED),
+        &digest,
+        Some(evidence),
+    )
+    .await;
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_not_signable(s, &b, "userVerificationInvalid");
+}
+
+#[tokio::test]
+async fn a_pin_is_refused_where_its_verifier_is_not_encrypted_at_rest() {
+    let app = app(Some(pin_enrolment(&PIN_K))).await;
+    let g = grant_v0_5(&app);
+    let d = pin_decision(&app, &g, &PIN_K).await;
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_not_signable(s, &b, "userVerificationFactorRefused");
+}
+
+#[tokio::test]
+async fn a_grant_0_5_approved_with_the_pin_is_signed_and_the_proof_is_not_kept() {
+    let app = sealed_app(Some(pin_enrolment(&PIN_K))).await;
+    let g = grant_v0_5(&app);
+    let d = pin_decision(&app, &g, &PIN_K).await;
+    let proof = d["payload"]["evidence"]["proof"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_signed(s, &b, "authentication");
+
+    // Neither the audit trail nor the spent record holds the proof.
+    assert!(!audit_text(&app).await.contains(&proof));
+    for (_, v) in app
+        .ctx
+        .state
+        .task_consent_ks
+        .prefix_iter_raw(Vec::new())
+        .await
+        .unwrap()
+    {
+        assert!(!String::from_utf8_lossy(&v).contains(&proof));
+    }
+}
+
+#[tokio::test]
+async fn wrong_pins_count_down_then_lock() {
+    let app = sealed_app(Some(pin_enrolment(&PIN_K))).await;
+    for left in (1..5u64).rev() {
+        let g = grant_v0_5(&app);
+        let d = pin_decision(&app, &g, &OTHER_K).await;
+        let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+        assert_not_signable(s, &b, "userVerificationInvalid");
+        assert_eq!(find(&b, "attemptsRemaining"), Some(&json!(left)), "{b}");
+    }
+    // The fifth wrong PIN imposes the lock.
+    let g = grant_v0_5(&app);
+    let d = pin_decision(&app, &g, &OTHER_K).await;
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_not_signable(s, &b, "userVerificationInvalid");
+    assert_eq!(find(&b, "attemptsRemaining"), Some(&json!(0)), "{b}");
+    assert!(find(&b, "lockedUntil").is_some(), "{b}");
+
+    // Locked: even the right PIN is refused unchecked, with the lock's end.
+    let g = grant_v0_5(&app);
+    let d = pin_decision(&app, &g, &PIN_K).await;
+    let (s, b) = sign_v0_4(&app, &g, Some(d.clone())).await;
+    assert_not_signable(s, &b, "userVerificationLocked");
+    assert!(
+        find(&b, "lockedUntil")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.parse::<affinidi_time::Rfc3339Timestamp>().is_ok()),
+        "{b}"
+    );
+
+    // Once the lock has passed, the right PIN signs — the same decision, which
+    // the lock left unspent.
+    expire_pin_lock(&app).await;
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_signed(s, &b, "authentication");
+}
+
+#[tokio::test]
+async fn a_weak_or_reused_pin_enrolment_is_refused() {
+    let app = sealed_app(None).await;
+    let register = |uv: Value| {
+        json!({
+            "consumerKind": { "kind": "companion", "formFactor": "browser" },
+            "displayName": "Chromium",
+            "ext": { "org.openvtc.uv-key": uv },
+        })
+    };
+    // A salt under 128 bits.
+    let mut short = pin_enrolment(&PIN_K);
+    short["salt"] = json!(b64(&[0x11; 8]));
+    let (s, b) = call(&app, REGISTER, register(short)).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+    // Under 600,000 iterations.
+    let mut few = pin_enrolment(&PIN_K);
+    few["iterations"] = json!(100_000);
+    let (s, b) = call(&app, REGISTER, register(few)).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+
+    // A salt is one enrolment's: a second device enrolling it is refused.
+    let first = pin_enrolment(&PIN_K);
+    let (s, b) = call(&app, REGISTER, register(first.clone())).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let other = device(&app, BROWSER_A, None, "Browser A", None).await;
+    let (s, b) = call_as(&app, &other, REGISTER, register(first)).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+    assert!(b.to_string().contains("uvKeyInvalid"), "{b}");
+}
+
+#[tokio::test]
+async fn sign_in_documents_that_are_not_approvals_sign_as_on_0_2() {
+    let app = app(Some(Value::Null)).await;
+    let (s, b) = sign_v0_4(&app, &identify(&app), None).await;
+    assert_signed(s, &b, "authentication");
+    let mut id = identify(&app);
+    id["type"] = json!(IDENTIFY_V0_2);
+    let (s, b) = sign_v0_4(&app, &id, None).await;
+    assert_signed(s, &b, "authentication");
+}
+
+#[tokio::test]
+async fn grant_0_5_is_still_refused_on_0_2() {
+    let uv = hardware_key(0x5b);
+    let app = app_with_hardware(&uv).await;
+    let g = grant_v0_5(&app);
+    let d = uv_decision(&app, &uv, &g).await;
+    let (s, b) = sign(&app, &g, Some(d)).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+    assert!(!b.to_string().contains("signedEnvelope"), "{b}");
+}
+
+#[tokio::test]
+async fn a_grant_0_3_on_0_4_keeps_the_extension_uv_policy() {
+    let uv = hardware_key(0x5b);
+    let app = app_with_hardware(&uv).await;
+    let g = grant(&app);
+    let d = hardware_decision(&app, &uv, &g).await;
+    let (s, b) = call(
+        &app,
+        SIGN_TT_0_4,
+        json!({
+            "entryId": ENTRY,
+            "unsignedEnvelope": g,
+            "ext": { "org.openvtc.uv-consent": { "decision": d } },
+        }),
+    )
+    .await;
+    assert_signed(s, &b, "assertionMethod");
 }

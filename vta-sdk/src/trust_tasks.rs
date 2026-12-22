@@ -1685,6 +1685,16 @@ pub const TASK_VAULT_PROXY_LOGIN_0_2: &str = "https://trusttasks.org/spec/vault/
 pub const TASK_VAULT_SIGN_TRUST_TASK_0_2: &str =
     "https://trusttasks.org/spec/vault/sign-trust-task/0.2";
 
+/// `spec/vault/sign-trust-task/0.4` — 0.2's signature, with item 7a: an
+/// approval signed for `authentication` (`auth/oob/grant/0.5`,
+/// `auth/step-up/approve-response/0.8`, `task-consent/decision/0.3`) that does
+/// not decline is signed only on the principal's user verification for that
+/// envelope, carried in `userVerification` (VTI-KEY-089). The proof purpose is
+/// decided by the envelope's type and version (item 9).
+/// Auth: SignTrustTask capability.
+pub const TASK_VAULT_SIGN_TRUST_TASK_0_4: &str =
+    "https://trusttasks.org/spec/vault/sign-trust-task/0.4";
+
 // ─── Credential-vault slice (spec/vault/credentials/*) ───────────────────
 //
 // The VTA's *credential* vault — the W3C / SD-JWT-VC credentials a holder
@@ -5853,6 +5863,7 @@ pub const ALL_URIS: &[&str] = &[
     TASK_VAULT_RELEASE_0_2,
     TASK_VAULT_PROXY_LOGIN_0_2,
     TASK_VAULT_SIGN_TRUST_TASK_0_2,
+    TASK_VAULT_SIGN_TRUST_TASK_0_4,
     // DID-management slice (canonical spec/did-management/*)
     TASK_DID_MANAGEMENT_DID_REGISTER_0_1,
     TASK_DID_MANAGEMENT_DID_DELETE_0_1,

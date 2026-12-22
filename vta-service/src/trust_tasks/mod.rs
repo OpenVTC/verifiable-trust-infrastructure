@@ -3477,6 +3477,8 @@ dispatch_table! {
         [ Mutating Secret true ],
     vta_sdk::trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_2 => vault::handle_sign_trust_task
         [ Mutating None true ],
+    vta_sdk::trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_4 => vault::handle_sign_trust_task_v0_4
+        [ Mutating None true ],
     // Vault archival lifecycle (openvtc extension). `delete` above is now soft.
     vta_sdk::trust_tasks::TASK_VAULT_ARCHIVE_0_1 => vault::handle_archive
         [ Mutating None false ],

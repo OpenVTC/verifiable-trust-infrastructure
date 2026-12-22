@@ -20,8 +20,19 @@
 //! The count is persisted in the ACL keyspace beside the device's row, under
 //! `uv-pin:<did>` (outside the `acl:` prefix, so nothing that enumerates ACL
 //! entries sees it), and every update is a conditional write against the row as
-//! read: two guesses racing each other both count. It is keyed to the PIN's
-//! enrolment instant, so a new PIN starts from a clean record.
+//! read: two guesses racing each other both count.
+//!
+//! The count is the **signer's**, not the enrolment's
+//! (`task-consent/decision/0.3` consumer item 7, `vault/sign-trust-task/0.4`
+//! item 7a): enrolling a new PIN for the same device does not reset it or end
+//! a lock. Records written before that rule carried the enrolment instant and
+//! were read as fresh for a new PIN; that field is now ignored, so an existing
+//! count carries over. A record that does not read is refused, never read as
+//! fresh — a migration that fails closed.
+//!
+//! Every PIN enrolment's salt is unique ([`claim_salt`]): at least 128 bits
+//! (the enrolment's own validation) and never one another enrolment used, so
+//! one offline dictionary never serves two verifiers.
 //!
 //! Nothing here logs, audits or returns the verifier or a proof.
 
@@ -51,12 +62,36 @@ fn guard_key(device_did: &str) -> String {
     format!("uv-pin:{device_did}")
 }
 
+/// Key prefix, in the ACL keyspace, of the record that a PIN salt has been
+/// used: `uv-pin-salt:<hex SHA-256 of the decoded salt>`. Outside the `acl:`
+/// prefix, like the guard.
+const SALT_PREFIX: &str = "uv-pin-salt:";
+
+fn salt_key(salt: &[u8]) -> String {
+    format!("{SALT_PREFIX}{}", hex::encode(Sha256::digest(salt)))
+}
+
+/// The prefix of the message a `task-consent/decision/0.3` `pin` proof signs
+/// (decision/0.3 producer item 4).
+pub const DECISION_PIN_PREFIX: &str = "task-consent/decision/0.3/pin|";
+
+/// The **PIN message** of a `task-consent/decision/0.3` carrying `pin`
+/// evidence: `task-consent/decision/0.3/pin|<recipient>|<challenge>|<payloadDigest>`,
+/// from the decision's members as received (decision/0.3 producer item 4).
+#[must_use]
+pub fn decision_pin_message(recipient: &str, challenge: &str, payload_digest: &str) -> String {
+    format!("{DECISION_PIN_PREFIX}{recipient}|{challenge}|{payload_digest}")
+}
+
 /// The persisted guess-limit state of one device's PIN.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PinGuard {
-    /// `enrolledAt` of the PIN this record counts for. A record for another
-    /// enrolment is stale and reads as fresh.
+    /// `enrolledAt` of the PIN this record was last written for. Kept for the
+    /// records written before the count became the signer's; it no longer
+    /// decides anything: a new enrolment keeps the count (decision/0.3
+    /// consumer item 7).
+    #[serde(default)]
     pub enrolled_at: String,
     /// Consecutive wrong proofs since the last correct one.
     pub failed_attempts: u32,
@@ -73,6 +108,11 @@ impl PinGuard {
             enrolled_at: enrolled_at.to_string(),
             ..Self::default()
         }
+    }
+
+    /// Whether nothing is counted: no wrong proof, no lock served.
+    fn is_clean(&self) -> bool {
+        self.failed_attempts == 0 && self.locks == 0 && self.locked_until.is_none()
     }
 
     /// The lock in force at `now`, if any.
@@ -141,6 +181,10 @@ pub enum PinRefusal {
     Malformed,
     /// The key is not a `vtaPin` key, or its stored verifier is unreadable.
     NotAPin,
+    /// The enrolment's salt was used by another enrolment, so its verifier
+    /// shares an offline dictionary with that one (decision/0.3 consumer item
+    /// 7). Refused unchecked and not counted; the device enrols a new PIN.
+    SaltReused,
     App(AppError),
 }
 
@@ -183,11 +227,59 @@ async fn read(
 ) -> Result<(Option<Vec<u8>>, PinGuard), AppError> {
     let raw = acl_ks.get_raw(guard_key(device_did)).await?;
     let guard = match raw.as_deref().map(serde_json::from_slice::<PinGuard>) {
-        Some(Ok(g)) if g.enrolled_at == enrolled_at => g,
-        // Absent, unreadable, or for an earlier PIN: a fresh record.
-        _ => PinGuard::fresh(enrolled_at),
+        // The signer's count, whichever enrolment it was written for.
+        Some(Ok(g)) => g,
+        None => PinGuard::fresh(enrolled_at),
+        // Fails closed: an unreadable record might be hiding a lock.
+        Some(Err(_)) => {
+            return Err(AppError::Internal(format!(
+                "the PIN guess-limit record for {device_did} is unreadable; the PIN is refused \
+                 until an administrator repairs it"
+            )));
+        }
     };
     Ok((raw, guard))
+}
+
+/// Who a salt was first used by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SaltClaim {
+    device: String,
+}
+
+/// Record that `device_did` uses the PIN salt `salt_b64` (base64url), or say
+/// it may not.
+///
+/// - At enrolment (`enrolling`): the salt must never have been used, by any
+///   enrolment of any device, this device's earlier PINs included — each
+///   enrolment has a salt of its own (decision/0.3 consumer item 7).
+/// - At use: an enrolment that predates the registry claims its salt now
+///   (the migration), and one whose salt another device claimed first is
+///   refused ([`PinRefusal::SaltReused`]) — it fails closed rather than keep
+///   accepting a verifier that shares a dictionary.
+pub async fn claim_salt(
+    acl_ks: &KeyspaceHandle,
+    device_did: &str,
+    salt_b64: &str,
+    enrolling: bool,
+) -> Result<bool, AppError> {
+    use base64::Engine as _;
+    let salt = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(salt_b64.trim_end_matches('='))
+        .map_err(|_| AppError::Validation("a PIN UV key's salt must be base64url".into()))?;
+    let key = salt_key(&salt);
+    let claim = SaltClaim {
+        device: device_did.to_string(),
+    };
+    if acl_ks.insert_if_absent(key.clone(), &claim).await? {
+        return Ok(true);
+    }
+    if enrolling {
+        return Ok(false);
+    }
+    let held: Option<SaltClaim> = acl_ks.get(key).await?;
+    Ok(held.is_some_and(|h| h.device == device_did))
 }
 
 /// Write `next` only while the row is still `expected`. `false` on a lost race.
@@ -208,7 +300,7 @@ async fn write_if_unchanged(
 }
 
 /// The guard's state for the summary. Never fails the caller: an unreadable
-/// record reads as a clean one.
+/// record reads as a clean one here, for display only — [`check`] refuses it.
 pub async fn status(acl_ks: &KeyspaceHandle, device_did: &str, key: &UvKey, now: i64) -> PinStatus {
     match read(acl_ks, device_did, &key.enrolled_at).await {
         Ok((_, g)) => PinStatus {
@@ -230,13 +322,17 @@ pub async fn check(
     proof_b64: &str,
     now: i64,
 ) -> Result<(), PinRefusal> {
-    let UvKeyMaterial::VtaPin { verifier, .. } = &key.enrolment.key else {
+    let UvKeyMaterial::VtaPin { verifier, salt, .. } = &key.enrolment.key else {
         return Err(PinRefusal::NotAPin);
     };
     let verifying = verifier
         .key_bytes()
         .and_then(|b| VerifyingKey::from_bytes(&b).ok())
         .ok_or(PinRefusal::NotAPin)?;
+    // A salt another enrolment used is refused before any guess is counted.
+    if !claim_salt(acl_ks, device_did, salt, false).await? {
+        return Err(PinRefusal::SaltReused);
+    }
 
     for _ in 0..WRITE_ATTEMPTS {
         let (raw, guard) = read(acl_ks, device_did, &key.enrolled_at).await?;
@@ -255,8 +351,8 @@ pub async fn check(
         // Strict: no malleable or small-order signatures.
         if verifying.verify_strict(message.as_bytes(), &proof).is_ok() {
             let clean = PinGuard::fresh(&key.enrolled_at);
-            if guard == clean {
-                // Nothing to reset (an absent or stale row already reads clean).
+            if guard.is_clean() {
+                // Nothing to reset.
                 return Ok(());
             }
             if write_if_unchanged(acl_ks, device_did, raw, &clean).await? {
@@ -387,5 +483,149 @@ mod tests {
         assert_eq!(g.locked_at(later), None);
         g = g.after_wrong(later);
         assert_eq!(g.locked_until, Some(later + 30 * 60));
+    }
+
+    fn pin_key(k: &[u8; 32], salt: u8, enrolled_at: &str) -> UvKey {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        UvKey {
+            enrolment: vta_sdk::protocols::device_management::UvKeyEnrolment {
+                key: UvKeyMaterial::VtaPin {
+                    salt: b64.encode([salt; 16]),
+                    iterations: 600_000,
+                    verifier: vta_sdk::protocols::device_management::PinVerifier(
+                        b64.encode(pin_signing_key(k).verifying_key().to_bytes()),
+                    ),
+                },
+                hardware_backed: false,
+                biometric_gated: false,
+                attestation: None,
+            },
+            enrolled_at: enrolled_at.into(),
+        }
+    }
+
+    fn proof(k: &[u8; 32], message: &str) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(pin_signing_key(k).sign(message.as_bytes()).to_bytes())
+    }
+
+    const DEVICE: &str = "did:key:z6MkDevice";
+    const RIGHT: [u8; 32] = [1; 32];
+    const WRONG: [u8; 32] = [2; 32];
+
+    /// decision/0.3 consumer item 7, sign-trust-task/0.4 item 7a: enrolling a
+    /// new PIN for the same signer neither resets the count nor ends a lock.
+    #[tokio::test]
+    async fn the_guess_count_survives_a_new_enrolment() {
+        let ts = crate::test_support::open_test_store().await;
+        let first = pin_key(&RIGHT, 0x11, "2026-01-01T00:00:00Z");
+        for _ in 0..4 {
+            let r = check(&ts.acl_ks, DEVICE, &first, "m", &proof(&WRONG, "m"), 1_000).await;
+            assert!(matches!(r, Err(PinRefusal::Wrong { .. })), "{r:?}");
+        }
+        // A new PIN, a new salt, a later enrolment: the fifth wrong proof
+        // still locks.
+        let second = pin_key(&RIGHT, 0x12, "2026-02-01T00:00:00Z");
+        let r = check(&ts.acl_ks, DEVICE, &second, "m", &proof(&WRONG, "m"), 1_000).await;
+        let Err(PinRefusal::Wrong {
+            locked_until,
+            attempts_remaining,
+            ..
+        }) = r
+        else {
+            panic!("{r:?}");
+        };
+        assert_eq!(attempts_remaining, 0);
+        assert_eq!(locked_until, Some(1_000 + FIRST_LOCK_SECS));
+        // And a third enrolment does not end the lock: even the right PIN is
+        // refused unchecked.
+        let third = pin_key(&RIGHT, 0x13, "2026-03-01T00:00:00Z");
+        let r = check(&ts.acl_ks, DEVICE, &third, "m", &proof(&RIGHT, "m"), 1_001).await;
+        assert!(matches!(r, Err(PinRefusal::Locked { .. })), "{r:?}");
+    }
+
+    /// The migration fails closed: a guard record that does not read is a
+    /// refusal, never a clean count.
+    #[tokio::test]
+    async fn an_unreadable_guard_refuses_the_pin() {
+        let ts = crate::test_support::open_test_store().await;
+        ts.acl_ks
+            .insert_raw(guard_key(DEVICE), b"not json".to_vec())
+            .await
+            .unwrap();
+        let key = pin_key(&RIGHT, 0x21, "2026-01-01T00:00:00Z");
+        let r = check(&ts.acl_ks, DEVICE, &key, "m", &proof(&RIGHT, "m"), 1_000).await;
+        assert!(matches!(r, Err(PinRefusal::App(_))), "{r:?}");
+    }
+
+    /// A guard written before the count became the signer's (for another
+    /// enrolment instant) keeps its count.
+    #[tokio::test]
+    async fn a_guard_for_an_earlier_enrolment_keeps_its_count() {
+        let ts = crate::test_support::open_test_store().await;
+        let old = PinGuard {
+            enrolled_at: "2025-01-01T00:00:00Z".into(),
+            failed_attempts: 4,
+            locks: 0,
+            locked_until: None,
+        };
+        ts.acl_ks.insert(guard_key(DEVICE), &old).await.unwrap();
+        let key = pin_key(&RIGHT, 0x31, "2026-01-01T00:00:00Z");
+        let r = check(&ts.acl_ks, DEVICE, &key, "m", &proof(&WRONG, "m"), 1_000).await;
+        assert!(
+            matches!(
+                r,
+                Err(PinRefusal::Wrong {
+                    locked_until: Some(_),
+                    ..
+                })
+            ),
+            "{r:?}"
+        );
+    }
+
+    /// Each enrolment's salt is its own: a salt used once is refused at the
+    /// next enrolment, this device's included, and a verifier whose salt
+    /// another device holds is refused at use, unchecked and uncounted.
+    #[tokio::test]
+    async fn a_salt_is_used_by_one_enrolment_only() {
+        use base64::Engine as _;
+        let ts = crate::test_support::open_test_store().await;
+        let salt = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x41u8; 16]);
+        assert!(claim_salt(&ts.acl_ks, DEVICE, &salt, true).await.unwrap());
+        assert!(!claim_salt(&ts.acl_ks, DEVICE, &salt, true).await.unwrap());
+        assert!(
+            !claim_salt(&ts.acl_ks, "did:key:z6MkOther", &salt, true)
+                .await
+                .unwrap()
+        );
+        // At use, the holder keeps using it; another device does not.
+        assert!(claim_salt(&ts.acl_ks, DEVICE, &salt, false).await.unwrap());
+        let other = pin_key(&RIGHT, 0x41, "2026-01-01T00:00:00Z");
+        let r = check(
+            &ts.acl_ks,
+            "did:key:z6MkOther",
+            &other,
+            "m",
+            &proof(&RIGHT, "m"),
+            1,
+        )
+        .await;
+        assert!(matches!(r, Err(PinRefusal::SaltReused)), "{r:?}");
+        // An enrolment from before the registry claims its salt on first use.
+        let legacy = pin_key(&RIGHT, 0x42, "2025-01-01T00:00:00Z");
+        check(&ts.acl_ks, DEVICE, &legacy, "m", &proof(&RIGHT, "m"), 1)
+            .await
+            .expect("the legacy enrolment's salt is claimed");
+    }
+
+    #[test]
+    fn the_decision_pin_message_is_the_specifications() {
+        assert_eq!(
+            decision_pin_message("did:web:vta.example", "zC", "zD"),
+            "task-consent/decision/0.3/pin|did:web:vta.example|zC|zD"
+        );
     }
 }

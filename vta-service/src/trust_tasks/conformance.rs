@@ -2939,6 +2939,34 @@ fn table() -> Vec<(&'static str, Conformance)> {
                 } })
             ),
         ),
+        (
+            uris::TASK_VAULT_SIGN_TRUST_TASK_0_4,
+            checked!(
+                specs::vault::sign_trust_task::v0_4::Payload,
+                specs::vault::sign_trust_task::v0_4::Response,
+                json!({
+                    "entryId": "01HVAULTENTRY",
+                    "unsignedEnvelope": {
+                        "id": "urn:uuid:7c12",
+                        "type": "https://trusttasks.org/spec/messaging/ping/0.2",
+                        "issuer": SUBJECT,
+                        "recipient": "did:web:vta.example",
+                        "issuedAt": TS,
+                        "payload": { "nonce": "n-1" },
+                    },
+                    "userVerification": { "remote": true },
+                }),
+                json!({ "signedEnvelope": {
+                    "id": "urn:uuid:7c12",
+                    "type": "https://trusttasks.org/spec/messaging/ping/0.2",
+                    "issuer": SUBJECT,
+                    "recipient": "did:web:vta.example",
+                    "issuedAt": TS,
+                    "payload": { "nonce": "n-1" },
+                    "proof": { "type": "DataIntegrityProof" },
+                } })
+            ),
+        ),
         // ─── vta/credentials ─────────────────────────────────────
         (
             uris::TASK_VTA_CREDENTIALS_ISSUE_0_2,
