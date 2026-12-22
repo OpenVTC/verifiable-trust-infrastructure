@@ -3379,6 +3379,32 @@ mod own_identity {
         .expect("the grant verifies as a level-2 approver's");
         assert_eq!(signer, did);
 
+        // A request that loses the spend to a concurrent one carrying the
+        // same decision is withheld its signature (R2.1).
+        let g6 = grant("https://trusttasks.org/spec/auth/oob/grant/0.5");
+        let d6 = decision(
+            "https://trusttasks.org/spec/task-consent/decision/0.3",
+            "authentication",
+            &g6,
+        )
+        .await;
+        let b = crate::trust_tasks::vault::LOSE_UV_SPEND_RACE
+            .scope(
+                true,
+                sign(json!({
+                    "entryId": entry.entry.id,
+                    "unsignedEnvelope": g6,
+                    "userVerification": d6,
+                })),
+            )
+            .await;
+        assert_eq!(
+            b.pointer("/payload/details/reason").and_then(Value::as_str),
+            Some("userVerificationSpent"),
+            "{b}"
+        );
+        assert!(!b.to_string().contains("signedEnvelope"), "{b}");
+
         // Single use: the decision cannot sign again.
         let b = sign(json!({
             "entryId": entry.entry.id,

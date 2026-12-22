@@ -3112,3 +3112,130 @@ async fn a_grant_0_3_on_0_4_keeps_the_extension_uv_policy() {
     .await;
     assert_signed(s, &b, "assertionMethod");
 }
+
+/// Everything written to the log while it is held.
+#[derive(Clone, Default)]
+struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+    type Writer = Captured;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// decision/0.3 consumer item 7: a PIN proof is never returned, logged or
+/// audited — not by the schema check (whose error quotes the instance), not
+/// by a wrong PIN, not by the right one.
+#[tokio::test]
+async fn a_pin_proof_reaches_no_log_no_answer_and_no_record() {
+    let log = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(log.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let app = sealed_app(Some(pin_enrolment(&PIN_K))).await;
+    let mut proofs = Vec::new();
+
+    // Out of schema: a decision with no proof of its own fails the
+    // `userVerification` oneOf, with the PIN proof inside it.
+    let g = grant_v0_5(&app);
+    let mut d = pin_decision(&app, &g, &PIN_K).await;
+    proofs.push(
+        d["payload"]["evidence"]["proof"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    );
+    d.as_object_mut().unwrap().remove("proof");
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_ne!(s, StatusCode::OK, "{b}");
+    assert!(b.to_string().contains("does not conform"), "{b}");
+
+    // A wrong PIN.
+    let g = grant_v0_5(&app);
+    let d = pin_decision(&app, &g, &OTHER_K).await;
+    proofs.push(
+        d["payload"]["evidence"]["proof"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    );
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_not_signable(s, &b, "userVerificationInvalid");
+
+    // The right one.
+    let g = grant_v0_5(&app);
+    let d = pin_decision(&app, &g, &PIN_K).await;
+    proofs.push(
+        d["payload"]["evidence"]["proof"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    );
+    let (s, b) = sign_v0_4(&app, &g, Some(d)).await;
+    assert_signed(s, &b, "authentication");
+    let answers = b.to_string();
+
+    let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+    assert!(
+        logged.contains("payload failed schema validation"),
+        "the log was captured"
+    );
+    let st = &app.ctx.state;
+    let mut kept = String::new();
+    for ks in [
+        &st.audit_ks,
+        &st.task_consent_ks,
+        &st.acl_ks,
+        &st.accepted_ids_ks,
+        &st.idempotency_ks,
+        &st.vault_ks,
+    ] {
+        for (k, v) in ks.prefix_iter_raw(Vec::new()).await.unwrap() {
+            kept.push_str(&String::from_utf8_lossy(&k));
+            kept.push_str(&String::from_utf8_lossy(&v));
+        }
+    }
+    for p in &proofs {
+        assert!(!logged.contains(p.as_str()), "a PIN proof reached the log");
+        assert!(!kept.contains(p.as_str()), "a PIN proof was kept");
+        assert!(!answers.contains(p.as_str()), "a PIN proof was answered");
+    }
+}
+
+/// A UV key is a key of its own: the device's transport key enrolled as its
+/// `hardwareKey` or `prfSealedKey` is refused, since a decision by the UV key
+/// carries no other evidence (item 7a).
+#[tokio::test]
+async fn a_uv_key_that_is_the_devices_own_key_is_refused() {
+    let app = app(None).await;
+    let (device, _) = did_for_seed(DEVICE_SEED);
+    for uv in [hardware_enrolment(&device), prf_sealed_enrolment(&device)] {
+        let (s, b) = call(
+            &app,
+            REGISTER,
+            json!({
+                "consumerKind": { "kind": "companion", "formFactor": "mobile" },
+                "displayName": "Phone",
+                "ext": { "org.openvtc.uv-key": uv },
+            }),
+        )
+        .await;
+        assert_ne!(s, StatusCode::OK, "{b}");
+        assert!(b.to_string().contains("transport key"), "{b}");
+    }
+}

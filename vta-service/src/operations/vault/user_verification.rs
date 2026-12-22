@@ -132,6 +132,7 @@ pub fn declining_value(type_uri: &TypeUri) -> Option<&'static str> {
 
 /// What item 7a asks of an envelope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Requirement {
     /// Not a type item 7a covers.
     NotCovered,
@@ -302,6 +303,9 @@ pub struct VerifiedUserVerification {
     decision_id: String,
     digest: [u8; 32],
     device_did: String,
+    /// The decision's `issuedAt`: its spent record is kept until the
+    /// acceptance window around it has passed.
+    issued_at: SystemTime,
 }
 
 impl VerifiedUserVerification {
@@ -343,6 +347,7 @@ impl VerifiedUserVerification {
 }
 
 /// What [`verify`] and [`spend`] read and write.
+#[non_exhaustive]
 pub struct UvDeps<'a> {
     /// ACL rows: each device's binding, UV key and PIN guess limit.
     pub acl_ks: &'a KeyspaceHandle,
@@ -353,6 +358,24 @@ pub struct UvDeps<'a> {
     pub vta_did: Option<&'a str>,
     /// Where refused PIN proofs are audited.
     pub audit: &'a vta_audit::SharedAuditSink,
+}
+
+impl<'a> UvDeps<'a> {
+    /// What [`verify`] and [`spend`] read and write.
+    #[must_use]
+    pub fn new(
+        acl_ks: &'a KeyspaceHandle,
+        task_consent_ks: &'a KeyspaceHandle,
+        vta_did: Option<&'a str>,
+        audit: &'a vta_audit::SharedAuditSink,
+    ) -> Self {
+        Self {
+            acl_ks,
+            task_consent_ks,
+            vta_did,
+            audit,
+        }
+    }
 }
 
 /// The evidence a decision carries, as this gate reads it.
@@ -626,6 +649,7 @@ pub async fn verify(
         decision_id,
         digest: expected,
         device_did: device_did.to_string(),
+        issued_at,
     })
 }
 
@@ -669,7 +693,7 @@ async fn check_pin(
                     "the PIN proof must be a 64-byte Ed25519 signature in base64url".into(),
                 ),
                 PinRefusal::SaltReused => UvRefusal::Invalid(
-                    "this PIN's salt is used by another enrolment, so it is no longer accepted; \
+                    "this PIN's salt is not registered to this device (another enrolment holds it, or it was never claimed), so it is no longer accepted; \
                      enrol a new PIN"
                         .into(),
                 ),
@@ -703,6 +727,7 @@ pub async fn spend(
         "digest": sha256_digest_multibase(&uv.digest),
         "envelopeId": envelope_id,
         "spentAt": crate::clock::rfc3339_offset(now),
+        "keepUntil": spent_keep_until(uv.issued_at),
     });
     if deps
         .task_consent_ks
@@ -713,6 +738,48 @@ pub async fn spend(
     } else {
         Err(UvRefusal::Spent)
     }
+}
+
+/// Until when (unix seconds) a spent decision's record is kept: past the
+/// acceptance window around its `issuedAt`, after which [`verify`] refuses the
+/// decision as stale anyway — doubled, so a clock step never reopens it.
+fn spent_keep_until(issued_at: SystemTime) -> i64 {
+    crate::clock::unix_secs(issued_at).saturating_add(2 * MAX_SKEW_SECS)
+}
+
+/// Delete the spent records ([`spend`]) whose decision can no longer be
+/// accepted. The storage thread runs this on its interval. A row without a
+/// readable `keepUntil` is kept: removing it could reopen a decision.
+pub async fn sweep_spent(
+    task_consent_ks: &KeyspaceHandle,
+    now: SystemTime,
+) -> Result<usize, AppError> {
+    let now = crate::clock::unix_secs(now);
+    let mut removed = 0;
+    for (key, value) in task_consent_ks.prefix_iter_raw(SPENT_PREFIX).await? {
+        let keep_until = serde_json::from_slice::<Value>(&value)
+            .ok()
+            .and_then(|v| v.get("keepUntil").and_then(Value::as_i64));
+        if keep_until.is_some_and(|t| t < now) {
+            task_consent_ks.remove(key).await?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+/// Record `decision_id` as spent, as a concurrent request carrying the same
+/// decision would between this request's verification and its spend: the
+/// handler's lost-race path is tested through it.
+#[cfg(test)]
+pub(crate) async fn spend_ahead(task_consent_ks: &KeyspaceHandle, decision_id: &str) {
+    task_consent_ks
+        .insert(
+            spent_key(decision_id),
+            &json!({ "decisionId": decision_id, "keepUntil": i64::MAX }),
+        )
+        .await
+        .expect("record the decision spent");
 }
 
 #[cfg(test)]
@@ -819,5 +886,267 @@ mod tests {
             let d = r.details();
             assert_eq!(d.as_object().unwrap().len(), 1, "{d}");
         }
+    }
+}
+
+/// The checks of form 1, one at a time: each test changes one thing about an
+/// otherwise valid decision and asserts the refusal names that rule, so
+/// removing a check fails its test.
+#[cfg(test)]
+mod form_one_tests {
+    use super::*;
+    use affinidi_data_integrity::{DataIntegrityProof, SignOptions};
+    use affinidi_secrets_resolver::secrets::Secret;
+
+    const DEVICE_SEED: u8 = 0xd1;
+    const UV_SEED: u8 = 0xd2;
+
+    struct Fixture {
+        state: crate::server::AppState,
+        _dir: tempfile::TempDir,
+        vta_did: String,
+        device: String,
+        uv_did: String,
+        uv: Secret,
+        envelope: Value,
+    }
+
+    fn ed25519(seed: u8) -> (String, Secret) {
+        let probe = Secret::generate_ed25519(None, Some(&[seed; 32]));
+        let mb = probe.get_public_keymultibase().unwrap();
+        let did = format!("did:key:{mb}");
+        let secret = Secret::generate_ed25519(Some(&format!("{did}#{mb}")), Some(&[seed; 32]));
+        (did, secret)
+    }
+
+    /// An enrolled device whose UV key is a PRF-sealed Ed25519 key, and an
+    /// unsigned `grant/0.5` to approve.
+    async fn fixture(binding: impl FnOnce(&mut vti_common::acl::DeviceBinding)) -> Fixture {
+        let (state, dir) = crate::test_support::build_signing_test_app_state().await;
+        let vta_did = state.config.read().await.vta_did.clone().unwrap();
+        let (device, _) = ed25519(DEVICE_SEED);
+        let (uv_did, uv) = ed25519(UV_SEED);
+        let mut b = vti_common::acl::DeviceBinding {
+            device_id: "wallet".into(),
+            display_name: "wallet".into(),
+            platform: None,
+            registered_at: "2026-12-01T00:00:00Z".into(),
+            last_seen_at: None,
+            disabled_at: None,
+            wiped_at: None,
+            hpke_public_key: None,
+            wake: None,
+            uv_key: Some(UvKey {
+                enrolment: serde_json::from_value(json!({
+                    "kind": "prfSealedKey",
+                    "did": uv_did,
+                    "hardwareBacked": false,
+                    "biometricGated": false,
+                }))
+                .unwrap(),
+                enrolled_at: "2026-12-01T00:00:00Z".into(),
+            }),
+        };
+        binding(&mut b);
+        let mut entry = vti_common::acl::AclEntry::new(&device, vti_common::acl::Role::Admin, "t");
+        entry.device = Some(b);
+        vti_common::acl::store_acl_entry(&state.acl_ks, &entry)
+            .await
+            .unwrap();
+        let envelope = json!({
+            "id": "urn:uuid:7a7a7a7a-0000-4000-8000-000000000001",
+            "type": "https://trusttasks.org/spec/auth/oob/grant/0.5",
+            "issuer": "did:key:z6MkPrincipal",
+            "recipient": "did:web:vtc.example",
+            "issuedAt": crate::clock::rfc3339_secs(crate::clock::now()),
+            "payload": { "decision": "approve" },
+        });
+        Fixture {
+            state,
+            _dir: dir,
+            vta_did,
+            device,
+            uv_did,
+            uv,
+            envelope,
+        }
+    }
+
+    impl Fixture {
+        fn deps(&self) -> UvDeps<'_> {
+            UvDeps::new(
+                &self.state.acl_ks,
+                &self.state.task_consent_ks,
+                Some(&self.vta_did),
+                &self.state.audit_sink,
+            )
+        }
+
+        /// A decision/0.3 by the UV key approving the envelope, `tweak`ed
+        /// before it is signed.
+        async fn decision(&self, tweak: impl FnOnce(&mut Value)) -> Value {
+            let digest = sha256_digest_multibase(&envelope_digest(&self.envelope).unwrap());
+            let mut unsigned = json!({
+                "id": format!("urn:uuid:{}", uuid::Uuid::new_v4()),
+                "type": "https://trusttasks.org/spec/task-consent/decision/0.3",
+                "issuer": self.uv_did,
+                "recipient": self.vta_did,
+                "issuedAt": crate::clock::rfc3339_secs(crate::clock::now()),
+                "payload": { "challenge": digest, "payloadDigest": digest, "decision": "approve" },
+            });
+            tweak(&mut unsigned);
+            let proof = DataIntegrityProof::sign(
+                &unsigned,
+                &self.uv,
+                SignOptions::new().with_proof_purpose("authentication"),
+            )
+            .await
+            .unwrap();
+            unsigned["proof"] = serde_json::to_value(proof).unwrap();
+            unsigned
+        }
+
+        async fn verify(&self, decision: &Value) -> Result<VerifiedUserVerification, UvRefusal> {
+            verify(
+                &self.deps(),
+                &self.device,
+                Some(decision),
+                &self.envelope,
+                crate::clock::now(),
+            )
+            .await
+        }
+    }
+
+    fn refused_for(r: Result<VerifiedUserVerification, UvRefusal>, rule: &str) {
+        match r {
+            Err(UvRefusal::Invalid(why)) => assert!(why.contains(rule), "{why}"),
+            other => panic!("expected an invalid refusal naming {rule:?}: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_unchanged_decision_is_accepted() {
+        let f = fixture(|_| {}).await;
+        let d = f.decision(|_| {}).await;
+        let v = f.verify(&d).await.expect("accepted");
+        assert_eq!(v.kind(), "prfSealedKey");
+        assert!(v.binds(&f.envelope));
+    }
+
+    #[tokio::test]
+    async fn a_decision_addressed_to_another_party_is_refused() {
+        let f = fixture(|_| {}).await;
+        let d = f
+            .decision(|d| d["recipient"] = json!("did:web:elsewhere.example"))
+            .await;
+        refused_for(f.verify(&d).await, "addressed to this VTA");
+    }
+
+    #[tokio::test]
+    async fn a_stale_decision_is_refused() {
+        let f = fixture(|_| {}).await;
+        let stale = crate::clock::rfc3339_secs(crate::clock::add_secs(
+            crate::clock::now(),
+            -(MAX_SKEW_SECS + 60),
+        ));
+        let d = f.decision(|d| d["issuedAt"] = json!(stale)).await;
+        refused_for(f.verify(&d).await, "acceptance window");
+    }
+
+    #[tokio::test]
+    async fn an_expired_decision_is_refused() {
+        let f = fixture(|_| {}).await;
+        let past = crate::clock::rfc3339_secs(crate::clock::add_secs(crate::clock::now(), -1));
+        let d = f.decision(|d| d["expiresAt"] = json!(past)).await;
+        refused_for(f.verify(&d).await, "expired");
+    }
+
+    #[tokio::test]
+    async fn a_decision_whose_issuer_did_not_sign_it_is_refused() {
+        let f = fixture(|_| {}).await;
+        let device = f.device.clone();
+        let d = f.decision(|d| d["issuer"] = json!(device)).await;
+        refused_for(f.verify(&d).await, "issuer did not sign it");
+    }
+
+    #[tokio::test]
+    async fn a_disabled_or_wiped_device_is_refused() {
+        let f = fixture(|b| b.disabled_at = Some("2026-12-02T00:00:00Z".into())).await;
+        let d = f.decision(|_| {}).await;
+        refused_for(f.verify(&d).await, "disabled");
+        let f = fixture(|b| b.wiped_at = Some("2026-12-02T00:00:00Z".into())).await;
+        let d = f.decision(|_| {}).await;
+        refused_for(f.verify(&d).await, "disabled");
+    }
+
+    /// A consumer holding `SignTrustTask` that is no enrolled device (an agent
+    /// service) satisfies no form, its own key and decision notwithstanding.
+    #[tokio::test]
+    async fn a_caller_that_is_not_a_device_is_refused() {
+        let f = fixture(|_| {}).await;
+        let d = f.decision(|_| {}).await;
+        // An ACL entry with no device binding.
+        let agent = "did:key:z6MkAgentAgentAgentAgentAgentAgentAgentAgentAg";
+        vti_common::acl::store_acl_entry(
+            &f.state.acl_ks,
+            &vti_common::acl::AclEntry::new(agent, vti_common::acl::Role::Admin, "t"),
+        )
+        .await
+        .unwrap();
+        let r = verify(&f.deps(), agent, Some(&d), &f.envelope, crate::clock::now()).await;
+        refused_for(r, "not an enrolled device");
+        // No ACL entry at all.
+        let r = verify(
+            &f.deps(),
+            "did:key:z6MkNobody",
+            Some(&d),
+            &f.envelope,
+            crate::clock::now(),
+        )
+        .await;
+        refused_for(r, "not an enrolled device");
+    }
+
+    /// Two requests carrying one decision both verify; the spend is the one
+    /// conditional write, so only the first signature is released.
+    #[tokio::test]
+    async fn a_decision_is_spent_once_when_two_requests_race() {
+        let f = fixture(|_| {}).await;
+        let d = f.decision(|_| {}).await;
+        let first = f.verify(&d).await.expect("accepted");
+        let second = f.verify(&d).await.expect("accepted: nothing spent yet");
+        spend(&f.deps(), first, "urn:uuid:e1", crate::clock::now())
+            .await
+            .expect("the first spend wins");
+        let r = spend(&f.deps(), second, "urn:uuid:e1", crate::clock::now()).await;
+        assert!(matches!(r, Err(UvRefusal::Spent)), "{r:?}");
+        // And a later request meets the spent record at verification.
+        assert!(matches!(f.verify(&d).await, Err(UvRefusal::Spent)));
+    }
+
+    /// The sweep removes a spent record only once its decision would be
+    /// refused as stale; the record holds no proof.
+    #[tokio::test]
+    async fn a_spent_record_is_swept_after_the_acceptance_window() {
+        let f = fixture(|_| {}).await;
+        let d = f.decision(|_| {}).await;
+        let v = f.verify(&d).await.unwrap();
+        spend(&f.deps(), v, "urn:uuid:e1", crate::clock::now())
+            .await
+            .unwrap();
+        let ks = &f.state.task_consent_ks;
+        let now = crate::clock::now();
+        assert_eq!(
+            sweep_spent(ks, now).await.unwrap(),
+            0,
+            "still in its window"
+        );
+        assert!(matches!(f.verify(&d).await, Err(UvRefusal::Spent)));
+        let later = crate::clock::add_secs(now, 2 * MAX_SKEW_SECS + 60);
+        assert_eq!(sweep_spent(ks, later).await.unwrap(), 1);
+        // Gone from the record, the decision is stale by then all the same.
+        let r = verify(&f.deps(), &f.device, Some(&d), &f.envelope, later).await;
+        refused_for(r, "acceptance window");
     }
 }

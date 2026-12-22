@@ -1699,7 +1699,7 @@ async fn check_pin(
                     "the stored PIN verifier is unreadable".into(),
                 )),
                 PinRefusal::SaltReused => OobError::UvInvalid(
-                    "this PIN's salt is used by another enrolment, so it is no longer accepted; \
+                    "this PIN's salt is not registered to this device (another enrolment holds it, or it was never claimed), so it is no longer accepted; \
                      enrol a new PIN"
                         .into(),
                 ),

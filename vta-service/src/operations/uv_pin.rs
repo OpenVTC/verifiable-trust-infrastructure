@@ -32,7 +32,9 @@
 //!
 //! Every PIN enrolment's salt is unique ([`claim_salt`]): at least 128 bits
 //! (the enrolment's own validation) and never one another enrolment used, so
-//! one offline dictionary never serves two verifiers.
+//! one offline dictionary never serves two verifiers. Enrolments made before
+//! the registry are claimed once at boot ([`claim_enrolled_salts`]); at use,
+//! a salt the device has not claimed is refused.
 //!
 //! Nothing here logs, audits or returns the verifier or a proof.
 
@@ -181,9 +183,10 @@ pub enum PinRefusal {
     Malformed,
     /// The key is not a `vtaPin` key, or its stored verifier is unreadable.
     NotAPin,
-    /// The enrolment's salt was used by another enrolment, so its verifier
-    /// shares an offline dictionary with that one (decision/0.3 consumer item
-    /// 7). Refused unchecked and not counted; the device enrols a new PIN.
+    /// The enrolment's salt is not registered to this device: another
+    /// enrolment holds it, so the verifiers share an offline dictionary, or it
+    /// was never claimed (decision/0.3 consumer item 7). Refused unchecked and
+    /// not counted; the device enrols a new PIN.
     SaltReused,
     App(AppError),
 }
@@ -253,33 +256,94 @@ struct SaltClaim {
 ///
 /// - At enrolment (`enrolling`): the salt must never have been used, by any
 ///   enrolment of any device, this device's earlier PINs included — each
-///   enrolment has a salt of its own (decision/0.3 consumer item 7).
-/// - At use: an enrolment that predates the registry claims its salt now
-///   (the migration), and one whose salt another device claimed first is
-///   refused ([`PinRefusal::SaltReused`]) — it fails closed rather than keep
-///   accepting a verifier that shares a dictionary.
+///   enrolment has a salt of its own (decision/0.3 consumer item 7). The claim
+///   is written here.
+/// - At use: only the device that claimed the salt may use it. Nothing is
+///   written: a salt nobody claimed is refused ([`PinRefusal::SaltReused`]),
+///   as is one another device claimed. Enrolments made before the registry
+///   are claimed once, at boot, before anything is served
+///   ([`claim_enrolled_salts`]); a claim made lazily on first use would let
+///   another device, which reads the salt from `device/list`, enrol it first
+///   and so lock the PIN's owner out.
 pub async fn claim_salt(
     acl_ks: &KeyspaceHandle,
     device_did: &str,
     salt_b64: &str,
     enrolling: bool,
 ) -> Result<bool, AppError> {
-    use base64::Engine as _;
-    let salt = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(salt_b64.trim_end_matches('='))
-        .map_err(|_| AppError::Validation("a PIN UV key's salt must be base64url".into()))?;
-    let key = salt_key(&salt);
-    let claim = SaltClaim {
-        device: device_did.to_string(),
-    };
-    if acl_ks.insert_if_absent(key.clone(), &claim).await? {
-        return Ok(true);
-    }
+    let key = salt_key(&decode_salt(salt_b64)?);
     if enrolling {
-        return Ok(false);
+        let claim = SaltClaim {
+            device: device_did.to_string(),
+        };
+        return acl_ks.insert_if_absent(key, &claim).await;
     }
     let held: Option<SaltClaim> = acl_ks.get(key).await?;
     Ok(held.is_some_and(|h| h.device == device_did))
+}
+
+fn decode_salt(salt_b64: &str) -> Result<Vec<u8>, AppError> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(salt_b64.trim_end_matches('='))
+        .map_err(|_| AppError::Validation("a PIN UV key's salt must be base64url".into()))
+}
+
+/// What [`claim_enrolled_salts`] did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SaltMigration {
+    /// PIN enrolments whose salt was claimed now.
+    pub claimed: usize,
+    /// PIN enrolments whose salt another device had already claimed: their
+    /// PIN is refused at use (fails closed) until the device enrols a new one.
+    pub collisions: usize,
+}
+
+/// Claim the salt of every PIN enrolment made before the salt registry, once,
+/// at boot and before anything is served (decision/0.3 consumer item 7).
+///
+/// Idempotent: a salt already claimed by its own device is left alone. A salt
+/// two enrolments share is claimed by the first one read; the other is
+/// counted as a collision and refused at use, never quietly accepted. A store
+/// error aborts the pass; an enrolment left unclaimed is refused at use until
+/// a later boot claims it.
+pub async fn claim_enrolled_salts(acl_ks: &KeyspaceHandle) -> Result<SaltMigration, AppError> {
+    let mut out = SaltMigration::default();
+    for entry in vti_common::acl::list_acl_entries(acl_ks).await? {
+        let Some(UvKeyMaterial::VtaPin { salt, .. }) = entry
+            .device
+            .as_ref()
+            .and_then(|d| d.uv_key.as_ref())
+            .map(|k| &k.enrolment.key)
+        else {
+            continue;
+        };
+        let Ok(salt) = decode_salt(salt) else {
+            // Enrolment validation admits no such salt; refused at use.
+            out.collisions += 1;
+            continue;
+        };
+        let key = salt_key(&salt);
+        let claim = SaltClaim {
+            device: entry.did.clone(),
+        };
+        if acl_ks.insert_if_absent(key.clone(), &claim).await? {
+            out.claimed += 1;
+            continue;
+        }
+        let held: Option<SaltClaim> = acl_ks.get(key).await?;
+        if held.is_none_or(|h| h.device != entry.did) {
+            out.collisions += 1;
+            tracing::warn!(
+                security_alert = true,
+                device = %entry.did,
+                "uv-pin: this device's PIN salt is claimed by another enrolment; its PIN is \
+                 refused until it enrols a new one"
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// Write `next` only while the row is still `expected`. `false` on a lost race.
@@ -329,7 +393,8 @@ pub async fn check(
         .key_bytes()
         .and_then(|b| VerifyingKey::from_bytes(&b).ok())
         .ok_or(PinRefusal::NotAPin)?;
-    // A salt another enrolment used is refused before any guess is counted.
+    // A salt not claimed by this device (another enrolment holds it, or it
+    // was never claimed) is refused before any guess is counted.
     if !claim_salt(acl_ks, device_did, salt, false).await? {
         return Err(PinRefusal::SaltReused);
     }
@@ -513,6 +578,14 @@ mod tests {
 
     const DEVICE: &str = "did:key:z6MkDevice";
     const RIGHT: [u8; 32] = [1; 32];
+
+    /// Claim `key`'s salt for `device`, as `device/register` does.
+    async fn enrol(acl_ks: &KeyspaceHandle, device: &str, key: &UvKey) {
+        let UvKeyMaterial::VtaPin { salt, .. } = &key.enrolment.key else {
+            panic!("not a PIN");
+        };
+        assert!(claim_salt(acl_ks, device, salt, true).await.unwrap());
+    }
     const WRONG: [u8; 32] = [2; 32];
 
     /// decision/0.3 consumer item 7, sign-trust-task/0.4 item 7a: enrolling a
@@ -521,6 +594,7 @@ mod tests {
     async fn the_guess_count_survives_a_new_enrolment() {
         let ts = crate::test_support::open_test_store().await;
         let first = pin_key(&RIGHT, 0x11, "2026-01-01T00:00:00Z");
+        enrol(&ts.acl_ks, DEVICE, &first).await;
         for _ in 0..4 {
             let r = check(&ts.acl_ks, DEVICE, &first, "m", &proof(&WRONG, "m"), 1_000).await;
             assert!(matches!(r, Err(PinRefusal::Wrong { .. })), "{r:?}");
@@ -528,6 +602,7 @@ mod tests {
         // A new PIN, a new salt, a later enrolment: the fifth wrong proof
         // still locks.
         let second = pin_key(&RIGHT, 0x12, "2026-02-01T00:00:00Z");
+        enrol(&ts.acl_ks, DEVICE, &second).await;
         let r = check(&ts.acl_ks, DEVICE, &second, "m", &proof(&WRONG, "m"), 1_000).await;
         let Err(PinRefusal::Wrong {
             locked_until,
@@ -542,6 +617,7 @@ mod tests {
         // And a third enrolment does not end the lock: even the right PIN is
         // refused unchecked.
         let third = pin_key(&RIGHT, 0x13, "2026-03-01T00:00:00Z");
+        enrol(&ts.acl_ks, DEVICE, &third).await;
         let r = check(&ts.acl_ks, DEVICE, &third, "m", &proof(&RIGHT, "m"), 1_001).await;
         assert!(matches!(r, Err(PinRefusal::Locked { .. })), "{r:?}");
     }
@@ -556,6 +632,7 @@ mod tests {
             .await
             .unwrap();
         let key = pin_key(&RIGHT, 0x21, "2026-01-01T00:00:00Z");
+        enrol(&ts.acl_ks, DEVICE, &key).await;
         let r = check(&ts.acl_ks, DEVICE, &key, "m", &proof(&RIGHT, "m"), 1_000).await;
         assert!(matches!(r, Err(PinRefusal::App(_))), "{r:?}");
     }
@@ -573,6 +650,7 @@ mod tests {
         };
         ts.acl_ks.insert(guard_key(DEVICE), &old).await.unwrap();
         let key = pin_key(&RIGHT, 0x31, "2026-01-01T00:00:00Z");
+        enrol(&ts.acl_ks, DEVICE, &key).await;
         let r = check(&ts.acl_ks, DEVICE, &key, "m", &proof(&WRONG, "m"), 1_000).await;
         assert!(
             matches!(
@@ -614,11 +692,81 @@ mod tests {
         )
         .await;
         assert!(matches!(r, Err(PinRefusal::SaltReused)), "{r:?}");
-        // An enrolment from before the registry claims its salt on first use.
+        // A salt nobody claimed is refused at use, never claimed there: that
+        // claim is the boot migration's.
         let legacy = pin_key(&RIGHT, 0x42, "2025-01-01T00:00:00Z");
-        check(&ts.acl_ks, DEVICE, &legacy, "m", &proof(&RIGHT, "m"), 1)
+        let r = check(&ts.acl_ks, DEVICE, &legacy, "m", &proof(&RIGHT, "m"), 1).await;
+        assert!(matches!(r, Err(PinRefusal::SaltReused)), "{r:?}");
+        assert!(
+            !claim_salt(&ts.acl_ks, DEVICE, &salt_of(&legacy), false)
+                .await
+                .unwrap(),
+            "use claims nothing"
+        );
+    }
+
+    fn salt_of(key: &UvKey) -> String {
+        let UvKeyMaterial::VtaPin { salt, .. } = &key.enrolment.key else {
+            panic!("not a PIN");
+        };
+        salt.clone()
+    }
+
+    async fn store_device(acl_ks: &KeyspaceHandle, did: &str, key: UvKey) {
+        let mut entry = vti_common::acl::AclEntry::new(did, vti_common::acl::Role::Admin, "test");
+        entry.device = Some(vti_common::acl::DeviceBinding {
+            device_id: did.into(),
+            display_name: did.into(),
+            platform: None,
+            registered_at: "2025-01-01T00:00:00Z".into(),
+            last_seen_at: None,
+            disabled_at: None,
+            wiped_at: None,
+            hpke_public_key: None,
+            wake: None,
+            uv_key: Some(key),
+        });
+        vti_common::acl::store_acl_entry(acl_ks, &entry)
             .await
-            .expect("the legacy enrolment's salt is claimed");
+            .unwrap();
+    }
+
+    /// The boot migration claims every enrolment made before the registry,
+    /// once; a salt two enrolments share is claimed by one, and the other's
+    /// PIN is refused at use (fails closed).
+    #[tokio::test]
+    async fn the_boot_migration_claims_every_enrolled_salt_once() {
+        let ts = crate::test_support::open_test_store().await;
+        let a = "did:key:z6MkLegacyA";
+        let b = "did:key:z6MkLegacyB";
+        let c = "did:key:z6MkLegacyC";
+        store_device(&ts.acl_ks, a, pin_key(&RIGHT, 0x51, "2025-01-01T00:00:00Z")).await;
+        store_device(&ts.acl_ks, b, pin_key(&RIGHT, 0x52, "2025-01-01T00:00:00Z")).await;
+        store_device(&ts.acl_ks, c, pin_key(&RIGHT, 0x52, "2025-01-01T00:00:00Z")).await;
+        let key_a = pin_key(&RIGHT, 0x51, "2025-01-01T00:00:00Z");
+        let r = check(&ts.acl_ks, a, &key_a, "m", &proof(&RIGHT, "m"), 1).await;
+        assert!(matches!(r, Err(PinRefusal::SaltReused)), "unclaimed: {r:?}");
+
+        let m = claim_enrolled_salts(&ts.acl_ks).await.unwrap();
+        assert_eq!((m.claimed, m.collisions), (2, 1), "{m:?}");
+        check(&ts.acl_ks, a, &key_a, "m", &proof(&RIGHT, "m"), 1)
+            .await
+            .expect("a's salt is claimed");
+        let shared = pin_key(&RIGHT, 0x52, "2025-01-01T00:00:00Z");
+        let mut ok = 0;
+        for d in [b, c] {
+            if check(&ts.acl_ks, d, &shared, "m", &proof(&RIGHT, "m"), 1)
+                .await
+                .is_ok()
+            {
+                ok += 1;
+            }
+        }
+        assert_eq!(ok, 1, "exactly one of the two sharing a salt keeps its PIN");
+
+        // Idempotent.
+        let m = claim_enrolled_salts(&ts.acl_ks).await.unwrap();
+        assert_eq!((m.claimed, m.collisions), (0, 1), "{m:?}");
     }
 
     #[test]

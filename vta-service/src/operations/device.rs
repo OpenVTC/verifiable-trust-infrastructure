@@ -72,11 +72,18 @@ pub fn extension_uv_key<'a>(
 /// PIN enrolment has a salt no other enrolment used, this device's earlier
 /// PINs included (`task-consent/decision/0.3` consumer item 7). Any other kind
 /// passes. A salt used before refuses the enrolment, naming the fix.
+///
+/// Also where an enrolment meets the device it is for: a `hardwareKey` or
+/// `prfSealedKey` that is the device's own transport key is refused
+/// ([`UvKeyEnrolment::validate_for_device`]).
 async fn claim_enrolment_salt(
     acl_ks: &KeyspaceHandle,
     did: &str,
     enrolment: &UvKeyEnrolment,
 ) -> Result<(), AppError> {
+    enrolment
+        .validate_for_device(did)
+        .map_err(|e| AppError::Validation(format!("device:uvKeyInvalid — {e}")))?;
     let UvKeyMaterial::VtaPin { salt, .. } = &enrolment.key else {
         return Ok(());
     };
@@ -829,7 +836,7 @@ async fn authorize_pin_change(
                 )),
                 PinRefusal::SaltReused => refuse(
                     "device:uvKeyChangeProofInvalid",
-                    "this PIN's salt is used by another enrolment, so it is no longer \
+                    "this PIN's salt is not registered to this device (another enrolment holds it, or it was never claimed), so it is no longer \
                      accepted; an administrator re-provisions the device",
                     json!({ "code": "device:uvKeyChangeProofInvalid" }),
                 ),

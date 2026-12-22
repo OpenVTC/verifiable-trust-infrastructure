@@ -2053,6 +2053,13 @@ pub(super) async fn handle_sign_trust_task(
     sign_trust_task(state, auth, doc, false).await
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Set by a test to have a concurrent request spend this request's
+    /// user verification between its verification and its own spend.
+    pub(crate) static LOSE_UV_SPEND_RACE: bool;
+}
+
 /// Handler for `spec/vault/sign-trust-task/0.4`: 0.2's, with item 7a.
 ///
 /// An approval signed for `authentication` (`auth/oob/grant/0.5`,
@@ -2207,12 +2214,12 @@ async fn sign_trust_task(
     use crate::operations::vault::oob_sign_in;
     use crate::operations::vault::user_verification as uv7a;
     let vta_did = state.config.read().await.vta_did.clone();
-    let uv_deps = uv7a::UvDeps {
-        acl_ks: &state.acl_ks,
-        task_consent_ks: &state.task_consent_ks,
-        vta_did: vta_did.as_deref(),
-        audit: &state.audit_sink,
-    };
+    let uv_deps = uv7a::UvDeps::new(
+        &state.acl_ks,
+        &state.task_consent_ks,
+        vta_did.as_deref(),
+        &state.audit_sink,
+    );
 
     // 0.4 item 7a, before anything else is spent: an approval signed for
     // `authentication` that does not decline is signed only on the principal's
@@ -2604,6 +2611,10 @@ async fn sign_trust_task(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        #[cfg(test)]
+        if LOSE_UV_SPEND_RACE.try_with(|lose| *lose).unwrap_or(false) {
+            uv7a::spend_ahead(&state.task_consent_ks, &decision_id).await;
+        }
         match uv7a::spend(&uv_deps, uv, &envelope_id, crate::clock::now()).await {
             Ok(()) => {}
             Err(uv7a::UvRefusal::App(e)) => return app_error_to_reject(&doc, e),

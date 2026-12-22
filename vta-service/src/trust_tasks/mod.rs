@@ -850,6 +850,21 @@ async fn validate_payload(
             // (`rooms/keys/label/0.1` recipient item 10); the caller, who wrote it, still
             // gets the full reason.
             // Nor may an HCP access token (hcp.md §3, "Retained copies").
+            // Nor a PIN proof, which may not even go back to its sender
+            // (decision/0.3 consumer item 7): the reason is withheld too.
+            if carries_pin_proof(type_uri) {
+                tracing::info!(type_uri, "payload failed schema validation");
+                return Some(helpers::reject_with(
+                    doc,
+                    RejectReason::MalformedRequest {
+                        reason: format!(
+                            "payload does not conform to {type_uri} (the validator's detail is \
+                             withheld: this payload can carry a PIN proof, which is never \
+                             logged or returned)"
+                        ),
+                    },
+                ));
+            }
             if carries_personal_state(type_uri) || carries_token(type_uri) {
                 tracing::info!(type_uri, "payload failed schema validation");
             } else {
@@ -863,6 +878,16 @@ async fn validate_payload(
             ))
         }
     }
+}
+
+/// Whether a task's request can carry a PIN proof: `vault/sign-trust-task/0.4`,
+/// whose `userVerification` may be a `task-consent/decision/0.3` with `pin`
+/// evidence. A PIN can be guessed offline from its proof, so the executor never
+/// returns, logs or audits one (decision/0.3 consumer item 7): a schema error,
+/// which quotes the offending instance, is neither logged nor returned for it.
+fn carries_pin_proof(type_uri: &str) -> bool {
+    let bare = type_uri.split('#').next().unwrap_or(type_uri);
+    bare == vta_sdk::trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_4
 }
 
 /// Whether a task's request or response can carry a member's personal label — text a

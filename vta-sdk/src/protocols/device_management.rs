@@ -417,6 +417,27 @@ impl UvKeyEnrolment {
         Ok(enrolment)
     }
 
+    /// [`Self::validate`], and the rule that needs the enrolling device: a
+    /// `hardwareKey` or `prfSealedKey` UV key is a key of its own, never the
+    /// device's transport key `device_did`. A decision by the UV key carries
+    /// no other evidence (`vault/sign-trust-task/0.4` item 7a), so a UV key
+    /// that is the transport key would let anything holding the device key
+    /// approve without the person.
+    pub fn validate_for_device(&self, device_did: &str) -> Result<(), UvKeyError> {
+        self.validate()?;
+        if let UvKeyMaterial::HardwareKey { did } | UvKeyMaterial::PrfSealedKey { did } = &self.key
+        {
+            let bare = |d: &str| d.split('#').next().unwrap_or(d).to_string();
+            if bare(did) == bare(device_did) {
+                return Err(UvKeyError(
+                    "a UV key must not be the device's own transport key; enrol a separate key \
+                     the platform uses only after user verification",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// The structural rules: a key the VTA can verify, and for a raw hardware
     /// key, the device's statement that it is biometric-gated (a key the
     /// platform will use without one is not a user-verification key).
