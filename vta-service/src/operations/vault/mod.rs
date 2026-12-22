@@ -31,6 +31,9 @@ pub mod release;
 pub mod sign_trust_task;
 /// `vault/upsert/0.1` sealed-secret unsealing.
 pub mod upsert;
+/// `vault/sign-trust-task/0.4` item 7a: an approval is signed only on the
+/// principal's user verification for that envelope (VTI-KEY-089).
+pub mod user_verification;
 
 /// DIDComm `Message.typ` for the proxy-login envelope's cleartext (a
 /// `SessionBlob` per `vault/_shared/0.1/session-blob`). Workspace-namespaced,

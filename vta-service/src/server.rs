@@ -1740,6 +1740,24 @@ pub async fn run_with(
             }
         }
 
+        // PIN enrolments made before the salt registry claim their salts
+        // before anything is served (decision/0.3 consumer item 7): a salt
+        // left for its first use could be enrolled first by another device
+        // that read it from `device/list`, locking its owner's PIN out. An
+        // unclaimed salt is refused at use, so a failure fails closed and is
+        // retried next boot.
+        match crate::operations::uv_pin::claim_enrolled_salts(&app_state.acl_ks).await {
+            Ok(m) if m.claimed == 0 && m.collisions == 0 => {}
+            Ok(m) => info!(
+                claimed = m.claimed,
+                collisions = m.collisions,
+                "uv-pin: claimed the salts of PIN enrolments made before the salt registry"
+            ),
+            Err(e) => {
+                warn!(error = %e, "uv-pin: could not claim enrolled PIN salts; those PINs are refused until a later boot claims them")
+            }
+        }
+
         // Key records written before owner namespaces get an owner before
         // anything is served (VTI-B084): the creator the audit log names, the
         // VTA otherwise. Idempotent and marked done; a failure is logged and
@@ -2737,6 +2755,20 @@ fn run_storage_thread(
                             Ok(n) if n > 0 => debug!("task-consent sweeper pruned {n} rows"),
                             Ok(_) => {}
                             Err(e) => warn!("task-consent sweeper error: {e}"),
+                        }
+                        // Spent user-verification decisions
+                        // (`vault/sign-trust-task/0.4` item 7a), once each
+                        // decision's acceptance window has passed and it
+                        // would be refused as stale anyway.
+                        match crate::operations::vault::user_verification::sweep_spent(
+                            &task_consent_ks,
+                            crate::clock::now(),
+                        )
+                        .await
+                        {
+                            Ok(n) if n > 0 => debug!("spent user-verification sweeper pruned {n} rows"),
+                            Ok(_) => {}
+                            Err(e) => warn!("spent user-verification sweeper error: {e}"),
                         }
                         // Expire & retention-prune in-flight backup
                         // bundles (descriptor-pattern slice). TTL

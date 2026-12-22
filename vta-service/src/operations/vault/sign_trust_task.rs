@@ -1,4 +1,4 @@
-//! `vault/sign-trust-task/0.1` business logic — attach an `eddsa-jcs-2022`
+//! `vault/sign-trust-task` (0.1, 0.2 and 0.4) business logic — attach an `eddsa-jcs-2022`
 //! Data-Integrity proof to a Trust Task envelope, signing as the principal DID
 //! of a `did-self-issued` / `didcomm-peer` vault entry (P2.4).
 //!
@@ -76,8 +76,33 @@ pub enum SignTrustTaskError {
         /// The principal DID.
         principal_did: String,
     },
+    /// An approval signed for `authentication` (`auth/oob/grant/0.5`,
+    /// `auth/step-up/approve-response/0.8`, `task-consent/decision/0.3`) that
+    /// does not decline, on `vault/sign-trust-task/0.4` without item 7a user
+    /// verification bound to it (VTI-KEY-089). The handler verifies item 7a
+    /// before signing; this is the signer's own refusal should it be reached
+    /// without one. Answered `notSignable`, `userVerificationRequired`.
+    UserVerificationRequired {
+        /// The envelope's `type`.
+        envelope_type: String,
+    },
     /// Internal failure (key load, sign, serialise).
     App(AppError),
+}
+
+/// What vouches for an approval the vault signs for `authentication`
+/// (VTI-KEY-089: `auth/oob/grant/0.5`, `auth/step-up/approve-response/0.8`,
+/// `task-consent/decision/0.3`).
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum ApprovalUserVerification<'a> {
+    /// `vault/sign-trust-task` 0.1 and 0.2, which take no user verification:
+    /// such an approval is refused for every principal.
+    NotTaken,
+    /// `vault/sign-trust-task/0.4` item 7a: the principal's user verification
+    /// of this envelope, or `None` for an envelope that declines (which needs
+    /// none).
+    ItemSevenA(Option<&'a super::user_verification::VerifiedUserVerification>),
 }
 
 impl From<AppError> for SignTrustTaskError {
@@ -90,6 +115,7 @@ impl From<AppError> for SignTrustTaskError {
 /// attach an `eddsa-jcs-2022` proof signed as that principal.
 ///
 /// The caller has already gated capability + context scope + step-up.
+#[allow(clippy::too_many_arguments)]
 pub async fn sign_envelope(
     keys_ks: &KeyspaceHandle,
     imported_ks: &KeyspaceHandle,
@@ -100,6 +126,42 @@ pub async fn sign_envelope(
     entry_context_id: &str,
     secret: &VaultSecret,
     unsigned_envelope: &Value,
+) -> Result<SignedEnvelope, SignTrustTaskError> {
+    sign_envelope_with_uv(
+        keys_ks,
+        imported_ks,
+        contexts_ks,
+        audit,
+        engine,
+        persona,
+        entry_context_id,
+        secret,
+        unsigned_envelope,
+        ApprovalUserVerification::NotTaken,
+    )
+    .await
+}
+
+/// [`sign_envelope`], with what vouches for an approval signed for
+/// `authentication` (`vault/sign-trust-task/0.4` item 7a, VTI-KEY-089). With
+/// [`ApprovalUserVerification::NotTaken`] it is [`sign_envelope`]; with
+/// [`ApprovalUserVerification::ItemSevenA`] such an approval is signed —
+/// with the principal's `operational` key where it separates its keys by role
+/// — only if the user verification binds this exact envelope, or the envelope
+/// declines. Every other check, custody gate and key choice is
+/// [`sign_envelope`]'s.
+#[allow(clippy::too_many_arguments)]
+pub async fn sign_envelope_with_uv(
+    keys_ks: &KeyspaceHandle,
+    imported_ks: &KeyspaceHandle,
+    contexts_ks: &KeyspaceHandle,
+    audit: &vta_audit::SharedAuditSink,
+    engine: &crate::keys::engine::KeyEngine,
+    persona: crate::operations::persona::PersonaStores<'_>,
+    entry_context_id: &str,
+    secret: &VaultSecret,
+    unsigned_envelope: &Value,
+    approval_uv: ApprovalUserVerification<'_>,
 ) -> Result<SignedEnvelope, SignTrustTaskError> {
     // Only DID-anchored kinds carry a principal identity to sign as.
     let (principal_did, signing_key_id) = match secret {
@@ -183,23 +245,37 @@ pub async fn sign_envelope(
     // VTI-KEY-089: an approval by an identity at key level 2 or 3 is signed
     // with its `operational` key, for `authentication`, in the versions that
     // say so (grant 0.5, approve-response 0.8, decision 0.3), and only after a
-    // user-verification decision bound to that document — which this path
-    // (`vault/sign-trust-task` 0.1 / 0.2) cannot take; 0.4's item 7a does. So
-    // until 0.4 is served those versions are refused here for every
-    // principal: signed with the operational key, receivers would accept them
-    // with no user verification. The `assertionMethod` versions (0.7, 0.2,
+    // user-verification decision bound to that document. `vault/sign-trust-task`
+    // 0.1 / 0.2 cannot take one, so on those the versions are refused for
+    // every principal: signed with the operational key, receivers would accept
+    // them with no user verification. 0.4's item 7a takes one, verified by the
+    // handler; it is held to this exact envelope here. The `assertionMethod` versions (0.7, 0.2,
     // grant 0.4) still sign for a level-1 principal; a key-role principal's
     // `assertionMethod` key is an attestation key, refused below
     // (`AssertionMethodNeedsAttestationKey`, VTI-KEY-081).
     if vti_common::auth::is_approval_document_type(&document_type)
         && proof_purpose != ProofPurpose::AssertionMethod
     {
-        return Err(AppError::Forbidden(format!(
-            "not signed: {document_type} is an approval signed for authentication, which needs a \
-             user-verification decision bound to the document (VTI-KEY-089) that \
-             vault/sign-trust-task 0.1 and 0.2 cannot take"
-        ))
-        .into());
+        use super::user_verification::{Requirement, requirement};
+        match approval_uv {
+            ApprovalUserVerification::NotTaken => {
+                return Err(AppError::Forbidden(format!(
+                    "not signed: {document_type} is an approval signed for authentication, \
+                     which needs a user-verification decision bound to the document \
+                     (VTI-KEY-089) that vault/sign-trust-task 0.1 and 0.2 cannot take"
+                ))
+                .into());
+            }
+            // Item 7a: bound to exactly this envelope.
+            ApprovalUserVerification::ItemSevenA(Some(uv)) if uv.binds(unsigned_envelope) => {}
+            ApprovalUserVerification::ItemSevenA(None)
+                if requirement(unsigned_envelope) == Requirement::Declines => {}
+            ApprovalUserVerification::ItemSevenA(_) => {
+                return Err(SignTrustTaskError::UserVerificationRequired {
+                    envelope_type: document_type.to_string(),
+                });
+            }
+        }
     }
 
     // A key-role identity publishes a different key for each purpose

@@ -320,6 +320,11 @@ pub const RETRY_SAFETY: &[(&str, RetrySafety)] = &[
     (trust_tasks::TASK_VAULT_RELEASE_0_2, ReadOnly),
     (trust_tasks::TASK_VAULT_PROXY_LOGIN_0_2, ReadOnly),
     (trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_2, ReadOnly),
+    // `Keyed`, not `ReadOnly`: on 0.4 a signature can spend a single-use user
+    // verification (item 7a). A repeat after a lost reply would be refused as
+    // `userVerificationSpent`, and the signature the first attempt made would
+    // be lost; dedup on the idempotency key replays it instead.
+    (trust_tasks::TASK_VAULT_SIGN_TRUST_TASK_0_4, Keyed),
     // ── did-management (remote DID-hosting control plane) ───────────────
     // Register/publish create a hosted record and a log entry respectively.
     (trust_tasks::TASK_DID_MANAGEMENT_DID_REGISTER_0_1, Keyed),
