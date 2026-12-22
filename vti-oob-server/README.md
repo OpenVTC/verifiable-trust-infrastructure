@@ -45,7 +45,7 @@ The crate owns the request store and its compare-and-set, the claim and decision
 | `freshness_policy`, `accepted_ids` | The acceptance window and the accepted-id record carried documents are held to. The default window, `carried_freshness_policy`, accepts a carried document up to five minutes old (plus the skew), `issuedAt` required, and lets a stated `expiresAt` only shorten that, so a carried `id` is remembered for minutes, never the thirty days a sender's `expiresAt` could claim under the spine's window |
 | `prove_refusal_floor` | The least time a refused `prove` takes to answer: two seconds by default (`DEFAULT_PROVE_REFUSAL_FLOOR`). Lower it only in tests |
 | `carried_proof_timeout` | The longest verifying a carried `identify` (resolving the approver's DID) may take: ten seconds by default (`DEFAULT_CARRIED_PROOF_TIMEOUT`). A resource bound, not a timing defence |
-| `gate` | Who may approve, per audience, at three fixed points (`Gate::Known` before resolution, `Gate::Proved`, `Gate::Decided`), and how a refusal reads |
+| `gate` | Who may approve, per audience, at three fixed points (`Gate::Known` before resolution, `Gate::Proved`, `Gate::Decided`), and how a refusal reads. Only a `RefusedTelling` at `Gate::Decided` (an approving grant at `respond`) tells the starter why; at `Known` and `Proved` the person has not yet seen step 2 or approved, so the crate reads it as a plain `Refused` (VTI-OPS-035). The wallet's `notAuthorized` never carries `details` |
 | `told_message` | The message `redeem` carries for a reason the starter is told |
 | `signing_scope` | The `signingScope` step 2 offers, per audience |
 | `audit` | The audit sink |

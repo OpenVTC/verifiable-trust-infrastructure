@@ -76,9 +76,10 @@ struct NetworkHost {
     /// [`OobHost::carried_proof_timeout`]: the default unless a test
     /// shortens it.
     carried_timeout: std::time::Duration,
-    /// A reason the starter is told when an approver is refused at
-    /// [`Gate::Proved`]; `None` lets every known approver through.
-    tell_at_proved: Option<String>,
+    /// The gate at which a known approver is refused with a reason the
+    /// starter is to be told ([`Eligibility::RefusedTelling`]); `None` lets
+    /// every known approver through.
+    tell: Option<(Gate, String)>,
 }
 
 #[async_trait::async_trait]
@@ -144,11 +145,11 @@ impl OobHost for NetworkHost {
         &self.accepted
     }
     async fn gate(&self, gate: Gate, _: Only, did: &str) -> Result<Eligibility, AppError> {
-        if let (Gate::Proved, Some(told), true) =
-            (gate, &self.tell_at_proved, self.approvers.contains(did))
+        if let (Some((at, told)), true) = (&self.tell, self.approvers.contains(did))
+            && *at == gate
         {
             return Ok(Eligibility::RefusedTelling {
-                reason: "refused at the proved gate".into(),
+                reason: format!("refused at the {gate:?} gate"),
                 told: told.clone(),
                 message: "you may not sign in here".into(),
             });
@@ -345,7 +346,7 @@ async fn host_at(approvers: &[&str], attested: bool) -> (NetworkHost, tempfile::
             prove_floor: std::time::Duration::ZERO,
             resolve_delay: std::time::Duration::ZERO,
             carried_timeout: vti_oob_server::DEFAULT_CARRIED_PROOF_TIMEOUT,
-            tell_at_proved: None,
+            tell: None,
         },
         dir,
     )
@@ -1441,6 +1442,31 @@ async fn respond_with(
     purpose: &str,
     vm: &str,
 ) -> (String, Value, String) {
+    respond_deciding(
+        h,
+        alice,
+        seeds,
+        respond_type,
+        grant_type,
+        purpose,
+        vm,
+        "approve",
+    )
+    .await
+}
+
+/// [`respond_with`], with the grant's `decision`.
+#[allow(clippy::too_many_arguments)]
+async fn respond_deciding(
+    h: &NetworkHost,
+    alice: &str,
+    seeds: (u8, u8),
+    respond_type: &str,
+    grant_type: &str,
+    purpose: &str,
+    vm: &str,
+    decision: &str,
+) -> (String, Value, String) {
     let (id, s2, k_b, k_a) =
         claim_then_prove(h, alice, seeds, &t2("claim"), &t2("prove"), &t2("identify")).await;
     assert_eq!(s2["payload"]["identifiedAs"], alice, "{s2}");
@@ -1450,7 +1476,7 @@ async fn respond_with(
         json!({
             "requestId": id,
             "purpose": "login",
-            "decision": "approve",
+            "decision": decision,
             "sessionKey": k_b,
             "approverKey": k_a,
             "origin": ORIGIN,
@@ -1936,18 +1962,20 @@ async fn a_refusal_landing_past_the_deadline_is_still_audited() {
     );
 }
 
-/// A refusal the starter is told that lands past the deadline settles the
-/// request as expired. The told reason stays in the record and the audit:
-/// redeem 0.2 declares no `details` for `requestExpired` (framework §8.5).
+/// A refusal at `prove` that a host would tell, landing past the deadline,
+/// settles the request as expired and records no starter reason: a decline
+/// at `prove` is told to no one (VTI-OPS-035), and redeem 0.2 declares no
+/// `details` for `requestExpired` (framework §8.5).
 #[tokio::test]
-async fn a_told_refusal_past_the_deadline_is_audited_and_redeem_says_expired() {
+async fn a_told_refusal_at_prove_past_the_deadline_is_audited_and_tells_no_one() {
     vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
     let alice = "did:webvh:scidalice:alice.example.org";
     let (mut h, _dir) = host_at(&[alice], false).await;
     h.resolve_delay = std::time::Duration::from_secs(3);
-    h.tell_at_proved = Some("notAnAdmin".into());
+    h.tell = Some((Gate::Proved, "notAdministrator".into()));
     let (id, answer) = prove_with_deadline_in(&h, (53, 54), alice, 1).await;
     assert_eq!(code(&answer), "auth/oob:notAuthorized", "{answer}");
+    assert!(answer["payload"].get("details").is_none(), "{answer}");
     assert!(
         h.audited
             .lock()
@@ -1956,24 +1984,131 @@ async fn a_told_refusal_past_the_deadline_is_audited_and_redeem_says_expired() {
         "{:?}",
         h.audited.lock().unwrap()
     );
+    let reasons = h.reasons.lock().unwrap().clone();
     assert!(
-        h.reasons
-            .lock()
-            .unwrap()
+        reasons
             .iter()
-            .any(|r| r.contains("told notAnAdmin")),
-        "{:?}",
-        h.reasons.lock().unwrap()
+            .any(|r| r.contains("refused at the Proved gate")),
+        "{reasons:?}"
     );
+    assert!(!reasons.iter().any(|r| r.contains("told")), "{reasons:?}");
     let rec: vti_oob_server::OobRequest<Only> =
         h.ks.get(vti_oob_server::record_key(&id))
             .await
             .unwrap()
             .unwrap();
-    assert_eq!(rec.decline_reason.as_deref(), Some("notAnAdmin"));
+    assert_eq!(rec.decline_reason, None);
     let redeemed = redeem_of(&h, &id, 53).await;
     assert_eq!(code(&redeemed), "auth/oob:requestExpired", "{redeemed}");
     assert!(redeemed["payload"].get("details").is_none(), "{redeemed}");
+}
+
+/// VTI-OPS-035: a gate's told refusal at `prove` (step 5a) is read as a plain
+/// refusal. The person has only chosen an identity and typed the number, not
+/// seen step 2 or approved, so neither the wallet (`notAuthorized`, no
+/// `details`) nor the starter (`declined`, no `reason`) learns why.
+#[tokio::test]
+async fn vti_ops_035_a_refusal_at_prove_never_carries_a_reason() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.tell = Some((Gate::Proved, "notAdministrator".into()));
+    let (id, answer, _, _) = claim_then_prove(
+        &h,
+        alice,
+        (61, 62),
+        &t2("claim"),
+        &t2("prove"),
+        &t2("identify"),
+    )
+    .await;
+    assert_eq!(code(&answer), "auth/oob:notAuthorized", "{answer}");
+    assert_eq!(
+        answer["payload"]["message"],
+        "this sign-in was not authorised"
+    );
+    assert!(answer["payload"].get("details").is_none(), "{answer}");
+    let rec = vti_oob_server::load::<Only>(&h.ks, &id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.state, vti_oob_server::OobState::Declined);
+    assert_eq!(rec.decline_reason, None);
+    let redeemed = redeem_of(&h, &id, 61).await;
+    assert_eq!(code(&redeemed), "auth/oob/redeem:declined", "{redeemed}");
+    assert_eq!(
+        redeemed["payload"]["details"],
+        json!({ "state": "declined" })
+    );
+    // The reason is the operator's: in the audit row.
+    assert!(
+        h.reasons
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.contains("refused at the Proved gate")),
+        "{:?}",
+        h.reasons.lock().unwrap()
+    );
+}
+
+/// An entitlement decided after approval: the approver passes `prove`, and
+/// only an approving grant meets the told refusal. The starter's `redeem` is
+/// `declined` with `details.reason`; the wallet's `notAuthorized` carries the
+/// host's message and no `details` (its code is generic by specification).
+#[tokio::test]
+async fn a_refusal_after_approval_is_told_to_the_starter_only() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.tell = Some((Gate::Decided, "notAdministrator".into()));
+    let (id, rs, _) = respond_with(
+        &h,
+        alice,
+        (63, 64),
+        &t2("respond"),
+        &t2("grant"),
+        "assertionMethod",
+        &format!("{alice}#key-0"),
+    )
+    .await;
+    assert_eq!(code(&rs), "auth/oob:notAuthorized", "{rs}");
+    assert_eq!(rs["payload"]["message"], "you may not sign in here");
+    assert!(rs["payload"].get("details").is_none(), "{rs}");
+    let redeemed = redeem_of(&h, &id, 63).await;
+    assert_eq!(code(&redeemed), "auth/oob/redeem:declined", "{redeemed}");
+    assert_eq!(
+        redeemed["payload"]["details"],
+        json!({ "state": "declined", "reason": "notAdministrator" })
+    );
+}
+
+/// The same approver declining instead: the told gate is never asked, and the
+/// starter sees a plain decline.
+#[tokio::test]
+async fn a_declining_approver_reveals_nothing_to_the_starter() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (mut h, _dir) = host_at(&[alice], false).await;
+    h.tell = Some((Gate::Decided, "notAdministrator".into()));
+    let (id, rs, _) = respond_deciding(
+        &h,
+        alice,
+        (65, 66),
+        &t2("respond"),
+        &t2("grant"),
+        "assertionMethod",
+        &format!("{alice}#key-0"),
+        "decline",
+    )
+    .await;
+    assert_eq!(rs["payload"]["status"], "declined", "{rs}");
+    let redeemed = redeem_of(&h, &id, 65).await;
+    assert_eq!(code(&redeemed), "auth/oob/redeem:declined", "{redeemed}");
+    assert_eq!(
+        redeemed["payload"]["details"],
+        json!({ "state": "declined" })
+    );
 }
 
 /// A forged prove whose request the starter cancels while the approver's DID

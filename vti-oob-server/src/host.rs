@@ -76,11 +76,19 @@ pub enum Gate {
     /// [`Eligibility::Refused`] at this gate.
     Known,
     /// `prove`, step 5a: after the identify's proof verified and the number
-    /// matched. The DID has proved it is the approver's, so a refusal here
-    /// may say why ([`Eligibility::RefusedTelling`]).
+    /// matched. The person has only chosen an identity and typed the number:
+    /// they have not seen step 2's requester and `sameNetwork` signals, nor
+    /// approved. So a refusal here is told to no one — the wallet gets the
+    /// vague `notAuthorized` and the starter a plain `declined` — and
+    /// [`Eligibility::RefusedTelling`] is read as [`Eligibility::Refused`]
+    /// (VTI-OPS-035, dtgwg-vti-spec#208). An entitlement the starter may be
+    /// told about (the console's "not an administrator") is decided after
+    /// approval instead: at [`Gate::Decided`] or in [`OobHost::complete`].
     Proved,
-    /// `respond`, step 5: an approving grant's issuer, again, now. Not asked
-    /// for a declining grant.
+    /// `respond`, step 5: an approving grant's issuer, again, now — after the
+    /// person approved, having seen step 2. Not asked for a declining grant.
+    /// The one gate whose [`Eligibility::RefusedTelling`] reaches the
+    /// starter.
     Decided,
 }
 
@@ -92,16 +100,19 @@ pub enum Eligibility {
     /// Decline the request with the family's vague `notAuthorized` (T15).
     /// `reason` reaches the audit row and the service log only.
     Refused { reason: String },
-    /// Decline the request and say why, to the wallet now and to the starter
-    /// at `redeem` (`details.reason`). Only for a reason the identity has
-    /// already proved it holds ([`Gate::Proved`], [`Gate::Decided`]), never
-    /// one that tells a bystander anything about someone else's DID (T15).
+    /// Decline the request and tell the starter why, at `redeem`
+    /// (`details.reason`). Honoured only at [`Gate::Decided`], after the
+    /// person approved; at [`Gate::Known`] and [`Gate::Proved`] it is read as
+    /// [`Eligibility::Refused`] and nothing is told (T15, VTI-OPS-035). The
+    /// wallet's `notAuthorized` never carries `details`: its code is generic
+    /// by specification.
     RefusedTelling {
         /// For the audit row and the service log.
         reason: String,
-        /// The `details.reason` both sides receive, recorded on the request.
+        /// The `details.reason` the starter receives at `redeem`, recorded on
+        /// the request.
         told: String,
-        /// The message the wallet receives.
+        /// The message the wallet receives with its `notAuthorized`.
         message: String,
     },
 }
@@ -198,8 +209,9 @@ pub enum Completion {
     /// qualifies, and is not told why (T18).
     NotAuthorized,
     /// Refused as `redeem`'s `declined`, with `details.reason: told` and the
-    /// message [`OobHost::told_message`] gives. The host audits it, if it
-    /// should be.
+    /// message [`OobHost::told_message`] gives. The person approved, so this
+    /// is a decline decided after approval and may say why. The host audits
+    /// it, if it should be.
     Declined { told: String },
 }
 
@@ -389,7 +401,8 @@ pub trait OobHost: Send + Sync {
     ) -> Result<Eligibility, AppError>;
 
     /// The message `redeem`'s `declined` carries for a request declined with
-    /// `told` ([`Eligibility::RefusedTelling`], [`Completion::Declined`]).
+    /// `told` ([`Eligibility::RefusedTelling`] at [`Gate::Decided`],
+    /// [`Completion::Declined`]).
     /// `None`: the generic "the sign-in was declined".
     fn told_message(&self, _told: &str) -> Option<String> {
         None
