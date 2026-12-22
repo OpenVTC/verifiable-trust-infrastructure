@@ -15,6 +15,26 @@ VTC-specific REST shapes (member records, pagination) live here.
 Pass the **full** API base including the mount (default `/v1`), e.g.
 `https://vtc.example.com/v1`.
 
+## HTTPS replies are verified
+
+Every reply to a signed document posted over HTTPS must carry a proof that
+verifies, made with the `authentication` key of the community DID the client was
+built with, answering the document it sent (`threadId` equals the request `id`).
+`eddsa-jcs-2022` alone and the hybrid set (`eddsa-jcs-2022` with
+`mldsa44-jcs-2024`, every member verifying) are accepted; anything else is
+`VtcError::UnverifiedReply`, naming a `ReplyRefusal`. Error replies are held to
+the same rule. The signer's DID is resolved with the SDK's resolver; use
+`VtcClient::with_reply_resolver` to supply another. Not yet checked: the role
+the signing key holds (VTI-KEY-087/088), and replies that are not documents
+(`member/sign-in/config`).
+
+**HTTPS replies were not verified before this change**, so until a client has
+this check, do not use VTC admission over HTTPS for a real community. The DIDComm
+and TSP session transports were always verified.
+
+Tests that fake a community sign its replies with `vtc_client::test_support`
+(feature `test-support`).
+
 ## Status
 
 First cut: authentication + member listing. Join / removal / policy methods are
