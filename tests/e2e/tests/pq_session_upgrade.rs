@@ -132,13 +132,13 @@ async fn moves_over(transport: TransportChoice) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a test mediator that admits a DID over 2,048 bytes (affinidi-messaging-mediator after 0.70.3)"]
+#[ignore = "needs a test mediator that admits a DID with two key-encapsulation keys (affinidi-messaging-mediator 0.71)"]
 async fn a_session_moves_onto_a_pq_did_peer_by_default() {
     moves_over(TransportChoice::Auto).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a test mediator that admits a DID over 2,048 bytes (affinidi-messaging-mediator after 0.70.3)"]
+#[ignore = "needs a test mediator that admits a DID with two key-encapsulation keys (affinidi-messaging-mediator 0.71)"]
 async fn a_session_moves_onto_a_pq_did_peer_over_didcomm() {
     moves_over(TransportChoice::Didcomm).await;
 }
@@ -146,7 +146,7 @@ async fn a_session_moves_onto_a_pq_did_peer_over_didcomm() {
 /// A swap that never reached the VTA is repeated onto the identity already
 /// parked, never onto a second one.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a test mediator that admits a DID over 2,048 bytes (affinidi-messaging-mediator after 0.70.3)"]
+#[ignore = "needs a test mediator that admits a DID with two key-encapsulation keys (affinidi-messaging-mediator 0.71)"]
 async fn a_parked_identity_is_used_again() {
     let mock = vta_behind_a_mediator().await;
     let (did, private_key) = vta_cli_common::local_keygen::generate_unbound_admin_did_key();
@@ -173,7 +173,7 @@ async fn a_parked_identity_is_used_again() {
 /// names its mediator by URL, which the upgrade reads as no TSP mediator, so
 /// the tests above run over DIDComm; this one connects to it by DID.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a test mediator that admits a DID over 2,048 bytes (affinidi-messaging-mediator after 0.70.3)"]
+#[ignore = "needs a test mediator that admits a DID with two key-encapsulation keys (affinidi-messaging-mediator 0.71)"]
 async fn a_pq_did_peer_is_served_over_tsp() {
     let mock = vta_behind_a_mediator().await;
     let bundle = vta_sdk::did_peer::mint_pq_client_peer(Some(mock.mediator_did())).unwrap();
@@ -196,7 +196,7 @@ async fn a_pq_did_peer_is_served_over_tsp() {
 /// its administrator has added it. The refused attempt moves nothing and keeps
 /// that identity, so once it is registered the next attempt finishes with it.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs a test mediator that admits a DID over 2,048 bytes (affinidi-messaging-mediator after 0.70.3)"]
+#[ignore = "needs a test mediator that admits a DID with two key-encapsulation keys (affinidi-messaging-mediator 0.71)"]
 async fn a_closed_mediator_is_told_of_the_new_identity_first() {
     use affinidi_messaging_test_mediator::{AccessListModeType, MediatorACLSet};
     let mock = MockVta::start_with_transports_using(|b| {

@@ -265,6 +265,12 @@ pub async fn upgrade_pq(
              envelope (didcomm/v2;env=pq-hybrid)."
         );
     }
+    if store().has_tsp_kem_key(keyring_key) {
+        println!(
+            "It publishes an MLKEM768-X25519 key, so TSP to it is sealed with the hybrid \
+             post-quantum KEM."
+        );
+    }
     Ok(())
 }
 
