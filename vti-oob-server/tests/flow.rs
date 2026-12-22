@@ -2579,3 +2579,189 @@ async fn redeem_0_2_is_unchanged_beside_0_7() {
     let (again, _) = send(&h, redeem(), "192.0.2.40", Some(ORIGIN)).await;
     assert_eq!(code(&again), "auth/oob:alreadyDecided", "{again}");
 }
+
+// ── A redeem hold that outlives the request's state (the timeout path) ─────
+
+/// The hold these tests use: long enough for a deadline one second away to
+/// pass while a poll is held.
+const LONG_HOLD: std::time::Duration = std::time::Duration::from_millis(2500);
+
+/// Open an unclaimed request from `k_b` whose claim window closes within a
+/// second.
+async fn closing_request(h: &NetworkHost, k_b: &str) -> String {
+    let (r, _) = send(
+        h,
+        typed(
+            k_b,
+            &t("request"),
+            json!({ "purpose": "login", "mode": "scan" }),
+            None,
+            "authentication",
+        ),
+        "192.0.2.40",
+        Some(ORIGIN),
+    )
+    .await;
+    let id = r["payload"]["requestId"].as_str().unwrap().to_string();
+    let key = vti_oob_server::record_key(&id);
+    let mut rec: vti_oob_server::OobRequest<Only> = h.ks.get(key.clone()).await.unwrap().unwrap();
+    rec.claim_deadline = now_epoch() + 1;
+    h.ks.insert(key, &rec).await.unwrap();
+    id
+}
+
+/// A claimed request (its number already shown) whose decision window
+/// closes within a second.
+async fn closing_claimed(h: &NetworkHost, seeds: (u8, u8)) -> (String, String) {
+    let (k_b, k_a) = (did_key(seeds.0), did_key(seeds.1));
+    let (id, _, _, number) = open_and_claim(h, &k_b, &k_a, &t2("claim")).await;
+    assert_eq!(number.len(), 2);
+    let key = vti_oob_server::record_key(&id);
+    let mut rec: vti_oob_server::OobRequest<Only> = h.ks.get(key.clone()).await.unwrap().unwrap();
+    rec.decision_deadline = Some(now_epoch() + 1);
+    h.ks.insert(key, &rec).await.unwrap();
+    (id, k_b)
+}
+
+/// An approved request rolled back to `identified`, and the approved row, to
+/// be written back during a held poll without waking it — an approval landing
+/// at the timeout boundary.
+async fn approval_in_flight(
+    h: &NetworkHost,
+    alice: &str,
+    seeds: (u8, u8),
+) -> (String, String, vti_oob_server::OobRequest<Only>) {
+    let (id, rs, k_b) = respond_with(
+        h,
+        alice,
+        seeds,
+        &t2("respond"),
+        &t2("grant"),
+        "assertionMethod",
+        &format!("{alice}#key-0"),
+    )
+    .await;
+    assert_eq!(rs["payload"]["status"], "approved", "{rs}");
+    let key = vti_oob_server::record_key(&id);
+    let approved: vti_oob_server::OobRequest<Only> = h.ks.get(key.clone()).await.unwrap().unwrap();
+    let mut identified = approved.clone();
+    identified.state = vti_oob_server::OobState::Identified;
+    h.ks.insert(key, &identified).await.unwrap();
+    (id, k_b, approved)
+}
+
+/// Write `rec` back half-way through the hold, without notifying the poll.
+async fn land_quietly(h: &NetworkHost, rec: &vti_oob_server::OobRequest<Only>) {
+    tokio::time::sleep(LONG_HOLD / 2).await;
+    h.ks.insert(vti_oob_server::record_key(&rec.request_id), rec)
+        .await
+        .unwrap();
+}
+
+/// Over 0.7, a poll held across the claim deadline answers `requestExpired`
+/// (service item 3), never a next step: `PendingHint` has no `expired`.
+#[tokio::test]
+async fn redeem_0_7_a_poll_held_across_the_claim_deadline_is_expired() {
+    vti_oob_server::set_redeem_hold_for_tests(LONG_HOLD);
+    let (h, _dir) = host(&[]).await;
+    let k_b = did_key(101);
+    let id = closing_request(&h, &k_b).await;
+    let answer = redeem_0_7(&h, &k_b, &id).await;
+    assert_eq!(code(&answer), "auth/oob:requestExpired", "{answer}");
+}
+
+/// Over 0.7, a poll held across the decision deadline answers
+/// `requestExpired`.
+#[tokio::test]
+async fn redeem_0_7_a_poll_held_across_the_decision_deadline_is_expired() {
+    vti_oob_server::set_redeem_hold_for_tests(LONG_HOLD);
+    let (h, _dir) = host(&[]).await;
+    let (id, k_b) = closing_claimed(&h, (102, 103)).await;
+    let answer = redeem_0_7(&h, &k_b, &id).await;
+    assert_eq!(code(&answer), "auth/oob:requestExpired", "{answer}");
+}
+
+/// Over 0.7, an approval that lands during the hold without waking the poll
+/// is redeemed when the hold runs out: the session, not a next step that
+/// would leave the browser to drop `K_b`.
+#[tokio::test]
+async fn redeem_0_7_an_approval_landing_at_the_timeout_is_redeemed() {
+    vti_oob_server::set_redeem_hold_for_tests(LONG_HOLD);
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (h, _dir) = host_at(&[alice], false).await;
+    let (id, k_b, approved) = approval_in_flight(&h, alice, (104, 105)).await;
+    let (answer, ()) = tokio::join!(redeem_0_7(&h, &k_b, &id), land_quietly(&h, &approved));
+    let p = response_0_7(&answer);
+    assert_eq!(p["subject"], alice, "{answer}");
+    assert!(h.audited.lock().unwrap().contains(&"redeemed".to_string()));
+}
+
+/// `redeem/0.2` is unchanged on the timeout path: `pending` whatever the
+/// request became during the hold, and the next poll answers the decision —
+/// expiry as `requestExpired`, an approval as the session.
+#[tokio::test]
+async fn redeem_0_2_timeout_answers_are_unchanged() {
+    vti_oob_server::set_redeem_hold_for_tests(LONG_HOLD);
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (h, _dir) = host_at(&[alice], false).await;
+    let poll = |k_b: &str, id: &str| {
+        typed(
+            k_b,
+            &t("redeem"),
+            json!({ "requestId": id }),
+            None,
+            "authentication",
+        )
+    };
+
+    // Across the claim deadline.
+    let k_b = did_key(106);
+    let id = closing_request(&h, &k_b).await;
+    let (held, _) = send(&h, poll(&k_b, &id), "192.0.2.40", Some(ORIGIN)).await;
+    assert_eq!(code(&held), "auth/oob/redeem:pending", "{held}");
+    let (next, _) = send(&h, poll(&k_b, &id), "192.0.2.40", Some(ORIGIN)).await;
+    assert_eq!(code(&next), "auth/oob:requestExpired", "{next}");
+
+    // Across the decision deadline.
+    let (id, k_b) = closing_claimed(&h, (107, 108)).await;
+    let (held, _) = send(&h, poll(&k_b, &id), "192.0.2.40", Some(ORIGIN)).await;
+    assert_eq!(code(&held), "auth/oob/redeem:pending", "{held}");
+    let (next, _) = send(&h, poll(&k_b, &id), "192.0.2.40", Some(ORIGIN)).await;
+    assert_eq!(code(&next), "auth/oob:requestExpired", "{next}");
+
+    // An approval landing at the timeout.
+    let (id, k_b, approved) = approval_in_flight(&h, alice, (109, 110)).await;
+    let ((held, _), ()) = tokio::join!(
+        send(&h, poll(&k_b, &id), "192.0.2.40", Some(ORIGIN)),
+        land_quietly(&h, &approved)
+    );
+    assert_eq!(code(&held), "auth/oob/redeem:pending", "{held}");
+    let (next, _) = send(&h, poll(&k_b, &id), "192.0.2.40", Some(ORIGIN)).await;
+    assert_eq!(next["payload"]["subject"], alice, "{next}");
+}
+
+/// Over 0.7, a grant whose `sessionEndsAt` passed before redeem is answered
+/// `requestExpired`: the request is consumed and nothing can be issued.
+#[tokio::test]
+async fn redeem_0_7_a_lapsed_grant_is_expired() {
+    vti_oob_server::set_redeem_hold_for_tests(std::time::Duration::from_millis(200));
+    let alice = "did:webvh:scidalice:alice.example.org";
+    let (h, _dir) = host_at(&[alice], false).await;
+    let (id, _, k_b) = respond_with(
+        &h,
+        alice,
+        (111, 112),
+        &t2("respond"),
+        &t2("grant"),
+        "assertionMethod",
+        &format!("{alice}#key-0"),
+    )
+    .await;
+    let key = vti_oob_server::record_key(&id);
+    let mut rec: vti_oob_server::OobRequest<Only> = h.ks.get(key.clone()).await.unwrap().unwrap();
+    rec.grant.as_mut().unwrap()["payload"]["sessionEndsAt"] =
+        json!(vti_oob_server::rfc3339(now_epoch() - 1));
+    h.ks.insert(key, &rec).await.unwrap();
+    let answer = redeem_0_7(&h, &k_b, &id).await;
+    assert_eq!(code(&answer), "auth/oob:requestExpired", "{answer}");
+}

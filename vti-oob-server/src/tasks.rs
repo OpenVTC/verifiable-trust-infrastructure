@@ -2113,6 +2113,9 @@ async fn handle_redeem<H: OobHost>(
     };
     let deadline = tokio::time::Instant::now() + record::redeem_hold();
     let entry_state = rec.effective_state(now_epoch());
+    // Set once the hold has run out under 0.7: the next pass answers whatever
+    // the request now is, and "not yet" only for a request still undecided.
+    let mut timed_out = false;
 
     loop {
         let notify = NOTIFIER.handle(&rec.request_id);
@@ -2150,7 +2153,7 @@ async fn handle_redeem<H: OobHost>(
             }
             s @ (OobState::Pending | OobState::Claimed | OobState::Identified) => {
                 let number_owed = s == OobState::Claimed && !current.match_number_delivered;
-                if s != entry_state || number_owed || _poll.is_none() {
+                if timed_out || s != entry_state || number_owed || _poll.is_none() {
                     if current.match_number.is_some() && !current.match_number_delivered {
                         let _ =
                             record::transition::<H::Audience, _, _>(ks, &current.request_id, |r| {
@@ -2164,11 +2167,26 @@ async fn handle_redeem<H: OobHost>(
             }
         }
         if tokio::time::timeout_at(deadline, notified).await.is_err() {
-            let current: OobRequest<H::Audience> = match record::load(ks, &rec.request_id).await {
-                Ok(Some(r)) => r,
-                _ => return not_found(&doc, "redeem"),
-            };
-            return pending(&doc, &current, now_epoch(), version);
+            match version {
+                // 0.2's wire is kept as it always was: `pending` whatever the
+                // request became during the hold (its `details.state` may
+                // then name a state 0.2's enum lacks), and the next poll
+                // answers the decision.
+                RedeemVersion::V0_2 => {
+                    let current: OobRequest<H::Audience> =
+                        match record::load(ks, &rec.request_id).await {
+                            Ok(Some(r)) => r,
+                            _ => return not_found(&doc, "redeem"),
+                        };
+                    return pending(&doc, &current, now_epoch(), version);
+                }
+                // 0.7's `PendingHint` admits only an undecided state, and a
+                // decision is a response (service items 2, 3): run the same
+                // dispatch once more on the request as it now stands — a
+                // window that closed during the hold is `requestExpired`, an
+                // approval that landed is redeemed, never answered "not yet".
+                RedeemVersion::V0_7 => timed_out = true,
+            }
         }
     }
 }
@@ -2235,8 +2253,15 @@ async fn redeem_approved<H: OobHost>(
         .and_then(|p| p.get("sessionEndsAt"))
         .and_then(util::epoch_of)
         .unwrap_or(now);
+    // The grant's `sessionEndsAt` has passed: nothing can be issued under
+    // it. 0.2 keeps its `notAuthorized`; under 0.7 the request is now
+    // consumed and this is a lapse of time, not a refusal of the subject, so
+    // it is answered as service item 3 answers a consumed or expired request.
     if not_after <= now {
-        return refused_at_redeem(host, doc, version);
+        return match version {
+            RedeemVersion::V0_2 => refused_at_redeem(host, doc, version),
+            RedeemVersion::V0_7 => expired(doc, "redeem"),
+        };
     }
     let completion = host
         .complete(Approved {
