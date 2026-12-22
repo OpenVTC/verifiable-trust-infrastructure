@@ -1134,3 +1134,51 @@ Assumptions made running the suite's Back-Channel Logout OP plan against the ste
 - **Not covered by the suite:** the encrypted logout token check is skipped (no client JWKS; the provider never encrypts),
   "Not me", the retry and backoff, a client that requires no `sid`, and several clients per session. The provider's own
   `tests/logout.rs` holds the retry, backoff and unreachable-app cases.
+
+## Polish after the by-hand Chrome run (P entries, 2026-12-21)
+
+Source: a real-Chrome run of the sign-in demo (findings 1 to 8 of the C3 results). Investigated by reading
+`src/op/authorize.rs`, `src/binding.rs`, `web/signin.js` and the `vti-oob-server` redeem codes; nothing here was run in
+a browser.
+
+### P1. The page's own stylesheet serves the error and confirmation pages
+
+- **Assumption:** `PLAIN_PAGE_CSP` gains `style-src 'self'` and the plain pages link `/signin/signin.css`, instead of an
+  inline `<style>` (which needs `unsafe-inline`). Same origin, no external asset, no new route (`serve` already merges
+  `signin::routes`).
+- **Fallback:** a dedicated `/pages.css` route with its own copy of the rules, if the sign-in stylesheet should not
+  style other pages.
+
+### P2. `app_name` is the display name, and nothing else is shown about the app
+
+- **Assumption:** one optional `[[clients]]` key, `app_name` (the key `oidc-provider-app-naming.md` already plans for
+  step 7, without `app_origin`), 1 to 80 characters, no control characters, no space at either end, shown on the
+  sign-in and confirmation pages and the back link; the client id when absent. It is display only.
+- **Fallback:** derive the name from the host of the first redirect URI when `app_name` is absent (not done: a host is
+  no more a name than the client id, and it is configured text either way).
+
+### P3. The back link is the origin of a registered redirect URI, and only when a session names the app
+
+- **Assumption:** on the "gone" page, the link comes from the browser's live provider session: the last client it
+  confirmed, if still registered, as the origin of its first redirect URI. A browser with no such session gets none.
+  It never uses `Referer` (the pages send none), a query value or the cookie.
+- **Fallback:** no link at all, text only.
+
+### P4. A code nobody scanned shows "get a new code" instead of going to the app with an error
+
+- **Assumption:** when `redeem` ends with `requestExpired` and the request was never claimed, the page stays and offers a
+  reload (a new request and cookie). After a claim, `requestExpired` still goes to `/authorize/resume`, which answers
+  `access_denied` to the app as before.
+- **Fallback:** keep the redirect and give the app the message (the starter's job, finding 3).
+
+### P5. One sign-in per browser at a time is left as it was
+
+- **Open (not changed):** a second sign-in in another tab replaces `__Host-oidc_authz`; the first tab then resumes the
+  second's request. The fix touches the browser binding of §3.2 rule 3 and is a decision for the maintainer; see the
+  results note of this change for the options.
+
+### P6. "Log out" is documented, not changed
+
+- **Assumption:** no end-session endpoint is added. The confirmation page and the README state that an app's Log out ends
+  the app's session only and "Not me" ends the provider session. Options and a recommendation are in the results note.
+

@@ -246,7 +246,12 @@ Rules:
    request whatever `complete` answers, so `/authorize/resume` decides from the stored approval alone. `GET
    /authorize/resume` requires the cookie and an approved record (or a live session, rule 2) and shows a confirmation:
    the signed-in DID and the app's name, with "Continue" and "Not me" (`auth/oob/redeem` 0.2 asks the starter to show
-   the identity and let the person refuse it before the session is used; refusing signs out at once). `POST
+   the identity and let the person refuse it before the session is used; refusing signs out at once). The page names the
+   app by its configured `app_name` (the client id when there is none), shows the DID shortened with the full value
+   available, and says that "Not me" also ends the person's sign-in with this provider while an app's own "Log out" does
+   not (the provider has no end-session endpoint). Every provider page, errors included, carries a viewport and the
+   provider's own stylesheet under `style-src 'self'`; an error page links back to an app only when the browser's live
+   session already confirmed a registered client, to the origin of its registered redirect URI. `POST
    /authorize/resume` requires an `Origin` header equal to the provider's origin (a missing one is refused) and a form
    field carrying the authorization request id, equal to the cookie's; it asks admission again; "Continue" mints a one-use code (256 random
    bits, 60 s), adds the client to the session's confirmed clients, and redirects with `code`, `state` and `iss`; "Not me" ends the provider session and redirects with
