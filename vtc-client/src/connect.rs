@@ -176,6 +176,28 @@ async fn advertised_by(vtc_did: &str) -> Result<Advertised, VtcError> {
     Ok(out)
 }
 
+/// Which messaging sessions `connect_resolved` may open: `(TSP, DIDComm)`.
+///
+/// `Auto` is the best transport both sides speak. When the community
+/// advertises TSP and this build can speak it, TSP is that transport, and
+/// DIDComm is not a second chance: a TSP session that cannot be opened is
+/// refused, because answering over a transport the community ranks lower
+/// would be the client deciding the transport. A build without the `tsp`
+/// feature does not speak TSP, so there DIDComm is the best common transport.
+/// A pinned choice tries only that one.
+#[cfg(feature = "didcomm")]
+fn sessions_to_try(
+    choice: TransportChoice,
+    tsp_built: bool,
+    advertised: &Advertised,
+) -> (bool, bool) {
+    let auto = choice == TransportChoice::Auto;
+    let try_tsp = choice == TransportChoice::Tsp || (auto && tsp_built);
+    let tsp_in_play = try_tsp && advertised.tsp_mediator.is_some();
+    let try_didcomm = choice == TransportChoice::Didcomm || (auto && !tsp_in_play);
+    (try_tsp, try_didcomm)
+}
+
 #[cfg(feature = "didcomm")]
 impl VtcClient {
     /// Connect to the community `vtc_did` as `identity`, over the transport
@@ -218,8 +240,7 @@ impl VtcClient {
             Ok(Self::with_key(base, vtc_did, signer.clone()))
         };
 
-        let try_tsp = matches!(choice, TransportChoice::Auto | TransportChoice::Tsp);
-        let try_didcomm = matches!(choice, TransportChoice::Auto | TransportChoice::Didcomm);
+        let (try_tsp, try_didcomm) = sessions_to_try(choice, cfg!(feature = "tsp"), &advertised);
         if choice == TransportChoice::Rest {
             return https(&rest);
         }
@@ -557,5 +578,63 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(leg.calls(), ["enable", "close"]);
+    }
+
+    #[cfg(feature = "didcomm")]
+    fn advertising(tsp: bool, didcomm: bool) -> Advertised {
+        Advertised {
+            tsp_mediator: tsp.then(|| "did:key:zTsp".to_string()),
+            didcomm_mediator: didcomm.then(|| "did:key:zDidcomm".to_string()),
+            rest: Some("https://vtc.example.com/v1".into()),
+        }
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[test]
+    fn auto_never_falls_back_to_didcomm_when_the_community_advertises_tsp() {
+        // TSP and DIDComm both advertised: TSP is the transport, and a TSP
+        // session that cannot be opened is refused, not answered over DIDComm.
+        assert_eq!(
+            sessions_to_try(TransportChoice::Auto, true, &advertising(true, true)),
+            (true, false)
+        );
+        assert_eq!(
+            sessions_to_try(TransportChoice::Auto, true, &advertising(true, false)),
+            (true, false)
+        );
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[test]
+    fn auto_uses_didcomm_only_when_tsp_is_not_in_play() {
+        // The community advertises no TSP.
+        assert_eq!(
+            sessions_to_try(TransportChoice::Auto, true, &advertising(false, true)),
+            (true, true)
+        );
+        // This build has no TSP transport: that is the client's own
+        // capability, so DIDComm is the best transport both sides speak.
+        assert_eq!(
+            sessions_to_try(TransportChoice::Auto, false, &advertising(true, true)),
+            (false, true)
+        );
+    }
+
+    #[cfg(feature = "didcomm")]
+    #[test]
+    fn a_pinned_transport_tries_only_that_one() {
+        let both = advertising(true, true);
+        assert_eq!(
+            sessions_to_try(TransportChoice::Tsp, true, &both),
+            (true, false)
+        );
+        assert_eq!(
+            sessions_to_try(TransportChoice::Didcomm, true, &both),
+            (false, true)
+        );
+        assert_eq!(
+            sessions_to_try(TransportChoice::Rest, true, &both),
+            (false, false)
+        );
     }
 }
