@@ -151,7 +151,6 @@ impl OobHost for NetworkHost {
             return Ok(Eligibility::RefusedTelling {
                 reason: format!("refused at the {gate:?} gate"),
                 told: told.clone(),
-                message: "you may not sign in here".into(),
             });
         }
         Ok(if self.approvers.contains(did) {
@@ -2073,7 +2072,7 @@ async fn a_refusal_after_approval_is_told_to_the_starter_only() {
     )
     .await;
     assert_eq!(code(&rs), "auth/oob:notAuthorized", "{rs}");
-    assert_eq!(rs["payload"]["message"], "you may not sign in here");
+    assert_eq!(rs["payload"]["message"], "this sign-in was not authorised");
     assert!(rs["payload"].get("details").is_none(), "{rs}");
     let redeemed = redeem_of(&h, &id, 63).await;
     assert_eq!(code(&redeemed), "auth/oob/redeem:declined", "{redeemed}");

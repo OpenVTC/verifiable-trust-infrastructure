@@ -1396,6 +1396,11 @@ async fn an_admin_request_approved_by_a_member_only_did_is_declined_with_no_sess
     let rs = respond(&f, &p, g).await;
     assert_eq!(code(&rs), "auth/oob:notAuthorized", "{}", rs.body);
     assert!(rs.body["payload"].get("details").is_none(), "{}", rs.body);
+    // The wallet is told no reason, in the message either.
+    assert_eq!(
+        rs.body["payload"]["message"],
+        "this sign-in was not authorised"
+    );
     // The request is spent.
     let rec = record(&f, &id).await;
     assert_eq!(rec.state, OobState::Declined);

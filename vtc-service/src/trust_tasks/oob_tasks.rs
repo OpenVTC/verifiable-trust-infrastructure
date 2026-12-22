@@ -121,8 +121,9 @@ pub(crate) const PORTAL_SIGNING_SCOPE: &[&str] = &[
     "git-ns/account/link-status",
 ];
 
-/// The message an identity that is not an administrator gets after approving,
-/// on the wallet's side (`respond`) and the console's (`redeem`).
+/// The message the console gets at `redeem` for an identity that approved but
+/// is not an administrator ([`OobHost::told_message`]). Never the wallet's:
+/// its `notAuthorized` says no reason (CONVENTIONS §5 rule 7).
 const NOT_ADMINISTRATOR_MESSAGE: &str = "This identity is not an administrator of this community.";
 
 /// Run before the spine verifies the proof of an `auth/oob` document: the
@@ -173,7 +174,6 @@ impl<'a> VtcOobHost<'a> {
         Eligibility::RefusedTelling {
             reason: reason.into(),
             told: NOT_ADMINISTRATOR.into(),
-            message: NOT_ADMINISTRATOR_MESSAGE.into(),
         }
     }
 }
@@ -493,18 +493,7 @@ async fn redeem_admin(
     // Administrator again, now: an entry removed or narrowed since the
     // approval opens no console. The request is already spent.
     if !is_administrator(state, admin_did).await? {
-        host.audit(SignInEvent {
-            actor: admin_did,
-            stage: "declined",
-            record: consumed,
-            member: Some(admin_did),
-            reason: Some(NOT_ADMINISTRATOR),
-            grant: None,
-        })
-        .await;
-        return Ok(Completion::Declined {
-            told: NOT_ADMINISTRATOR.into(),
-        });
+        return Ok(declined_not_administrator(host, consumed, admin_did).await);
     }
     let session_key = oob::did_key_multikey(&consumed.start_key).map(str::to_string);
     let minted = match crate::routes::auth::mint_admin_cookie_session(
@@ -517,11 +506,10 @@ async fn redeem_admin(
     .await
     {
         Ok(m) => m,
-        // Removed between the check above and the mint.
+        // Removed between the check above and the mint: declined, and
+        // audited, the same as above.
         Err(crate::error::AppError::Forbidden(_)) => {
-            return Ok(Completion::Declined {
-                told: NOT_ADMINISTRATOR.into(),
-            });
+            return Ok(declined_not_administrator(host, consumed, admin_did).await);
         }
         Err(e) => return Err(e),
     };
@@ -537,6 +525,28 @@ async fn redeem_admin(
         display_name,
         ends_at: minted.minted.refresh_expires_at,
     })
+}
+
+/// `redeem`'s re-check found `admin_did` is not an administrator (now): audit
+/// the `declined` step and tell the console why. The person approved, so the
+/// reason may be told (VTI-OPS-035).
+async fn declined_not_administrator(
+    host: &VtcOobHost<'_>,
+    consumed: &oob::OobRequest,
+    admin_did: &str,
+) -> Completion {
+    host.audit(SignInEvent {
+        actor: admin_did,
+        stage: "declined",
+        record: consumed,
+        member: Some(admin_did),
+        reason: Some(NOT_ADMINISTRATOR),
+        grant: None,
+    })
+    .await;
+    Completion::Declined {
+        told: NOT_ADMINISTRATOR.into(),
+    }
 }
 
 /// Create the member session and the cookies that carry it, through the same

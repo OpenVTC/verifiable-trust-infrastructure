@@ -104,16 +104,16 @@ pub enum Eligibility {
     /// (`details.reason`). Honoured only at [`Gate::Decided`], after the
     /// person approved; at [`Gate::Known`] and [`Gate::Proved`] it is read as
     /// [`Eligibility::Refused`] and nothing is told (T15, VTI-OPS-035). The
-    /// wallet's `notAuthorized` never carries `details`: its code is generic
-    /// by specification.
+    /// wallet is told no reason: it gets the family's generic
+    /// `notAuthorized`, with no `details` and the family's own message
+    /// (CONVENTIONS §5 rule 7, §6). The starter's message comes from
+    /// [`OobHost::told_message`].
     RefusedTelling {
         /// For the audit row and the service log.
         reason: String,
         /// The `details.reason` the starter receives at `redeem`, recorded on
         /// the request.
         told: String,
-        /// The message the wallet receives with its `notAuthorized`.
-        message: String,
     },
 }
 

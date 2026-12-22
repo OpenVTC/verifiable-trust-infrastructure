@@ -221,8 +221,10 @@ pub enum AuditEvent {
     /// started by the console's login page with the `admin` session audience
     /// (`ext["org.openvtc.session"]`). It ends in a console session only for
     /// a DID the ACL holds as an administrator; any other identity is
-    /// declined (`reason: notAdministrator`, recorded at `respond` or
-    /// `redeem`, after the identity approved). Its own variant so console access
+    /// declined. Refused at `respond` after approving, the step is
+    /// `proofFailed` with the operator's reason ("not an administrator");
+    /// refused at `redeem`'s re-check, it is `declined` with `reason:
+    /// notAdministrator`. Its own variant so console access
     /// reads beside the other console sign-ins rather than the portal's.
     AdminWalletSignIn(MemberWalletSignInData),
 

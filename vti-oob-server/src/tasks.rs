@@ -486,7 +486,11 @@ fn expired(doc: &TrustTask<Value>, task: &str) -> TrustTaskOutcome {
 
 /// The one refusal for an identity the service does not accept, a bad
 /// signature, a stale or replayed carried document, or a mismatched lock
-/// (T15): which of them failed is not the caller's to learn.
+/// (T15): which of them failed is not the caller's to learn. Also the
+/// wallet's answer to an approver refused after approving
+/// ([`Eligibility::RefusedTelling`] at [`Gate::Decided`]): the wallet is told
+/// no reason, in `details` or in the message (CONVENTIONS §5 rule 7, §6;
+/// `redeem/0.7`); only the starter is, at `redeem`.
 fn not_authorized(doc: &TrustTask<Value>, task: &str) -> TrustTaskOutcome {
     reject_with_code(
         doc,
@@ -494,17 +498,6 @@ fn not_authorized(doc: &TrustTask<Value>, task: &str) -> TrustTaskOutcome {
         "this sign-in was not authorised",
         None,
     )
-}
-
-/// The wallet's refusal for an approver who approved but may not sign in for
-/// this audience ([`Eligibility::RefusedTelling`] at [`Gate::Decided`]): the
-/// family's generic `notAuthorized`, with the host's message and **no**
-/// `details`. `respond`'s `notAuthorized` declares no `detailsSchema`, and a
-/// code carries `details` only where its specification says so (framework
-/// §8.5); the reason stays in the audit row and the service log. The starter
-/// is told at `redeem` (`details.reason`).
-fn refused_after_approval(doc: &TrustTask<Value>, task: &str, message: &str) -> TrustTaskOutcome {
-    reject_with_code(doc, code(task, "notAuthorized"), message, None)
 }
 
 /// End a request as declined after a failed step from the lock holder — one
@@ -1531,12 +1524,9 @@ async fn handle_respond<H: OobHost>(
             }
             // The approver approved, having seen step 2's signals, so the
             // starter may be told why (`redeem`'s `details.reason`); the
-            // wallet's `notAuthorized` stays generic, without `details`.
-            Ok(Eligibility::RefusedTelling {
-                reason,
-                told,
-                message,
-            }) => {
+            // wallet's `notAuthorized` stays generic: no `details`, and the
+            // family's own message, never one that says why.
+            Ok(Eligibility::RefusedTelling { reason, told }) => {
                 decline_telling(
                     host,
                     &rec,
@@ -1546,7 +1536,7 @@ async fn handle_respond<H: OobHost>(
                     Some(&told),
                 )
                 .await;
-                return refused_after_approval(&doc, "respond", &message);
+                return not_authorized(&doc, "respond");
             }
             Err(e) => return host.reject_app_error(&doc, &e),
         }
