@@ -242,6 +242,8 @@ Instead of an allow list, the members of one community can sign in. Set `[admiss
 `max_age_secs`, `request_timeout_secs`, `refresh_timeout_secs`, `admit_roles`, `continuity_file`, `decide_cache_secs`,
 `[vtc.group_map]`). `allow_file` and `[vtc]` are not both allowed.
 
+**Transport: do not use HTTPS yet.** VTC admission over HTTPS (`transport = "https"`, or `auto` falling to HTTPS) does not verify reply proofs in `vtc-client` yet (a separate `vtc-client` security change is coming), so do not use it for a real community until that lands. Use `didcomm` or `tsp`. With `transport = "auto"` the provider uses HTTPS only when the VTC's DID advertises no TSP or DIDComm (it never replaces a messaging session that fails with HTTPS); set `transport = "tsp"` or `"didcomm"` explicitly to rule HTTPS out. For a client that picks "the best transport both documents advertise" to find the provider, set `mediator_did` in the setup file so the provider's own DID document lists `TSPTransport` and `DIDCommMessaging` (only for a mediator that routes both protocols to the provider).
+
 **Give the provider an entry at the VTC.** The provider reads as its own service DID, so its entry is that DID, with a role
 that can read the member list and nothing else:
 

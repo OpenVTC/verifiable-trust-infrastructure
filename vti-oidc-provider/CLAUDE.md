@@ -73,6 +73,8 @@ vti-oidc-provider-conformance`, which must find nothing.
 
 ## Invariants to preserve
 
+- **VTC admission over HTTPS is not safe for a real community yet.** VTC admission over HTTPS (`transport = "https"`, or `auto` falling to HTTPS) does not verify reply proofs in `vtc-client` yet (a separate `vtc-client` security change is coming), so do not use it for a real community until that lands. Use `didcomm` or `tsp`. Never add a fallback from a failed TSP or DIDComm session to HTTPS.
+
 - **Pages a person reads share one shell** (`op::errors::page_shell`: viewport meta, `/signin/signin.css`, no script). Their CSP is `PLAIN_PAGE_CSP` = `default-src 'none'; style-src 'self'; frame-ancestors 'none'`: no inline style, no external asset. An error page links back to an application only when the browser's live provider session already confirmed a registered client, and the link is the origin of that client's first registered redirect URI (`ClientConfig::origin`), never a value from the request.
 - **One word for the person's identity: "your VTA".** The phone app is named once, on the sign-in page ("approve on your phone in your wallet app (it holds your VTA sign-in)"); no page says a bare "wallet". `the_pages_say_your_vta_and_explain_the_wallet_app_once` and `web/signin.test.js` hold it.
 - **One authorization cookie, one sign-in per browser at a time.** A second sign-in started in another tab replaces `__Host-oidc_authz`, so the first tab's resume reads the second's request. This is known and open (the fix changes the browser binding of note §3.2 rule 3); see the polish results note.

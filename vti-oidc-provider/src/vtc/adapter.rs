@@ -1,8 +1,13 @@
 //! [`ClientSource`]: the [`MemberSource`] over `vtc-client` (note §7).
 //!
 //! The transport is `vtc-client`'s: TSP, then DIDComm, then HTTPS, by the
-//! service types the VTC's DID advertises (never the `#id`), with session,
-//! reply-proof checking and retry done there. This module writes none of it;
+//! service types the VTC's DID advertises (never the `#id`), with session and
+//! retry done there. Over TSP and DIDComm the session authenticates the
+//! reply's sender. Over HTTPS the reply proof is NOT verified yet: only TLS
+//! protects it (`post_document` in `vtc-client` returns the payload without
+//! checking its proof), and a separate `vtc-client` security change is
+//! coming. Do not use VTC admission over HTTPS for a real community until it
+//! lands; configure `transport = "didcomm"` or `"tsp"`. This module writes none of it;
 //! it connects lazily (a VTC that is down at start is reached when it is back,
 //! and `/readyz` says not ready meanwhile), maps what comes back to the two
 //! reads, and drops every roster field the provider does not use.
