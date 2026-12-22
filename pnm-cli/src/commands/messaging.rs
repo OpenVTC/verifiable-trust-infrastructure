@@ -14,6 +14,12 @@
 //!
 //! The pnm session's own `did:key` is also offered: its key is already this
 //! client's (VTI-CLT-002), so using it exports nothing.
+//!
+//! The VTA is needed only until the console has its identity and the names for
+//! its address book. pnm's own mediator session is closed then, before the
+//! console connects ([`connect`]): a mediator keeps one live session per DID,
+//! so a console left open for hours would otherwise fight every other `pnm`
+//! command for it. Only a console opened *as* the pnm session still does.
 
 use affinidi_messaging_mediator_admin::{
     AddressBook, ConsoleError, Identity, IdentityChoice, IdentitySource, MediatorConsole,
@@ -138,7 +144,6 @@ pub(crate) async fn run(
                 "connecting to the mediator as {} …",
                 choice_line(&choice)
             ));
-            let console = connect(&source, &choice, mediator.as_deref(), mediator_hint).await?;
 
             // The console's address book, with every DID this VTA can name
             // filled in (not saved: the VTA stays the source of those names,
@@ -150,6 +155,10 @@ pub(crate) async fn run(
                 None => AddressBook::new(),
             };
             seed_address_book(client, &choices, &mut book).await;
+
+            // The VTA is not used past this point: `connect` closes pnm's
+            // session with it.
+            let console = connect(&source, &choice, mediator.as_deref(), mediator_hint).await?;
 
             let result = App::new(console)
                 .with_address_book(book, book_path)
@@ -207,6 +216,11 @@ impl Drop for ConsoleScreen {
 
 /// Connect to the mediator as `choice`: to `mediator` when given, else the
 /// one in the DID's document, else the mediator this pnm is configured with.
+///
+/// Loads the identity from the VTA, then **closes the VTA client's session**
+/// before connecting (module docs), so nothing after this may use the client.
+/// Closing it first also keeps a console opened as the pnm session from
+/// competing with this process's own session for that DID.
 async fn connect(
     source: &VtaIdentitySource<'_>,
     choice: &IdentityChoice,
@@ -215,6 +229,7 @@ async fn connect(
 ) -> Result<MediatorConsole, Box<dyn std::error::Error>> {
     let mut identity = source.load(choice).await?;
     identity.mediator_did = mediator.map(str::to_string);
+    source.client.shutdown().await;
     match MediatorConsole::connect(identity.clone()).await {
         // No mediator given and none in the DID document: fall back to the
         // mediator this pnm is configured with.
@@ -358,7 +373,7 @@ impl Group {
         match self {
             Group::Admin => "likely mediator admins",
             Group::Context => "contexts",
-            Group::Session => "this pnm session",
+            Group::Session => "this pnm session (interrupts other pnm commands while open)",
             Group::Resource => "rooms and groups (per-resource DIDs)",
         }
     }
@@ -750,7 +765,8 @@ impl VtaIdentitySource<'_> {
     /// Export the DID's verification-method keys one at a time through
     /// `keys/export-secret` (KeyExport-gated, audited — VTI-VTA-003). Keys in
     /// the context that are not verification methods of the DID are never
-    /// exported.
+    /// exported, nor are its update keys (`#pre-rotation-<n>`): the console
+    /// signs messages, not the DID's log.
     async fn export_did_keys(
         &self,
         context_id: &str,
@@ -759,6 +775,9 @@ impl VtaIdentitySource<'_> {
         let mut secrets = Vec::new();
         let keys = self.active_keys(context_id).await?;
         for key in &keys {
+            if key.effective_purpose() == Some(vta_sdk::keys::KeyPurpose::DidUpdate) {
+                continue;
+            }
             // Decided from the key record alone, before anything is exported.
             let Some(kid) = select_secret_kid(did, &key.key_id, key.label.as_deref()) else {
                 continue;

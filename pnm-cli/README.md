@@ -491,6 +491,12 @@ this VTA can name:
   admin; otherwise this source is skipped);
 - the VTA itself and this pnm session.
 
+pnm closes its own connection to the VTA once the console has its identity and
+these names, so a console can stay open for hours while you use other `pnm`
+commands. The exception is `--as-session` (or picking "this pnm session"): the
+console then holds pnm's own DID, and the mediator keeps one live session per
+DID, so other `pnm` commands and the console interrupt each other.
+
 Those names aren't saved. Names you add in the console with `n` are saved to
 the same address book the standalone `mediator-console` uses
 (`~/.config/mediator-console/address-book.json`), and a name you saved wins.
